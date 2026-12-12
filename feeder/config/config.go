@@ -212,6 +212,53 @@ func (c *Config) Validate() error {
 	return c.ValidateWithMode(false)
 }
 
+// HyperliquidMarketDomain selects the SHM venue for a raw subscription coin.
+func HyperliquidMarketDomain(coin string) string {
+	prefix, market, prefixed := strings.Cut(coin, ":")
+	if !prefixed && coin != "" {
+		return "hyperliquid"
+	}
+	if market != "" {
+		switch prefix {
+		case "io":
+			return "entropy"
+		case "xyz":
+			return "tradexyz"
+		}
+	}
+	return ""
+}
+
+// marketKey uses the same identity as the venue subscription. Lighter market
+// IDs are numeric, Binance stream names are lowercase, and HIP-3 shares a
+// connection with Hyperliquid while publishing to separate venue slots.
+type marketKey struct{ venue, remote string }
+
+// BinanceMarketSymbol returns the uppercase symbol used in bookTicker frames.
+func BinanceMarketSymbol(remote string) string {
+	return strings.ToUpper(strings.TrimSpace(remote))
+}
+
+func feederMarketKey(venue, remote string) (marketKey, error) {
+	switch venue {
+	case "lighter", "lighter_robinhood":
+		id, err := strconv.Atoi(remote)
+		if err != nil || id < 0 {
+			return marketKey{}, fmt.Errorf("expected a non-negative market ID, got %q", remote)
+		}
+		remote = strconv.Itoa(id)
+	case "binance":
+		remote = BinanceMarketSymbol(remote)
+	case "hyperliquid", "entropy", "tradexyz":
+		domain := HyperliquidMarketDomain(remote)
+		if domain == "" || (venue != "hyperliquid" && venue != domain) {
+			return marketKey{}, fmt.Errorf("unsupported %s market %q", venue, remote)
+		}
+		venue = domain
+	}
+	return marketKey{venue, remote}, nil
+}
+
 // ValidateWithMode validates symbol tables and per-venue mappings. When
 // publicOnly is true, [lighter] is not bound to the single-market private
 // account-stats SHM limit and may subscribe multiple public markets directly.
@@ -231,6 +278,10 @@ func (c *Config) ValidateWithMode(publicOnly bool) error {
 	}
 	symbols := c.SymbolTable()
 	exchanges := c.ToExchangeMap()
+	type slotKey struct{ venue, ticker string }
+	type writer struct{ remote, url string }
+	remoteTickers := make(map[marketKey]string)
+	slotWriters := make(map[slotKey]writer)
 	for name, exchange := range exchanges {
 		if !exchange.Enabled {
 			continue
@@ -246,30 +297,26 @@ func (c *Config) ValidateWithMode(publicOnly bool) error {
 			if strings.TrimSpace(remote) == "" {
 				return fmt.Errorf("%s feeder maps %q to an empty remote market", name, ticker)
 			}
-			switch name {
-			case "lighter", "lighter_robinhood":
-				idx, err := strconv.Atoi(remote)
-				if err != nil || idx < 0 {
-					return fmt.Errorf("%s feeder market for %q must be a non-negative integer, got %q", name, ticker, remote)
-				}
-			case "entropy":
-				if !strings.HasPrefix(remote, "io:") || len(remote) <= 3 {
-					return fmt.Errorf("entropy feeder market for %q must have io: prefix, got %q", ticker, remote)
-				}
-			case "tradexyz":
-				if !strings.HasPrefix(remote, "xyz:") || len(remote) <= 4 {
-					return fmt.Errorf("tradexyz feeder market for %q must have xyz: prefix, got %q", ticker, remote)
-				}
-			case "hyperliquid":
-				if strings.Contains(remote, ":") && !strings.HasPrefix(remote, "io:") && !strings.HasPrefix(remote, "xyz:") {
-					return fmt.Errorf("hyperliquid feeder market %q has unsupported HIP-3 prefix", remote)
+			market, err := feederMarketKey(name, remote)
+			if err != nil {
+				return fmt.Errorf("%s feeder market for %q: %w", name, ticker, err)
+			}
+			if pub, exists := exchange.PublicSymbols[ticker]; exists && pub != remote {
+				publicKey, err := feederMarketKey(name, pub)
+				if err != nil || publicKey != market {
+					return fmt.Errorf("%s feeder maps %q to conflicting markets %q and %q", name, ticker, remote, pub)
 				}
 			}
-		}
-		for ticker, primary := range exchange.Symbols {
-			if pub, dup := exchange.PublicSymbols[ticker]; dup && pub != primary {
-				return fmt.Errorf("%s feeder maps %q to conflicting markets %q and %q", name, ticker, primary, pub)
+			if prior, exists := remoteTickers[market]; exists && prior != ticker {
+				return fmt.Errorf("%s market %q maps to both %q and %q", market.venue, market.remote, prior, ticker)
 			}
+			remoteTickers[market] = ticker
+			slot := slotKey{market.venue, ticker}
+			source := writer{market.remote, exchange.WSURL}
+			if prior, exists := slotWriters[slot]; exists && prior != source {
+				return fmt.Errorf("%s slot for %q has conflicting market subscriptions", slot.venue, ticker)
+			}
+			slotWriters[slot] = source
 		}
 	}
 	if c.Lighter.FeederEnabled && !publicOnly && len(c.Lighter.FeederSymbols) != 1 {

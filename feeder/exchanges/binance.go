@@ -3,6 +3,7 @@ package exchanges
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -28,6 +29,11 @@ type Binance struct {
 }
 
 func NewBinance(cfg config.ExchangeConfig, matrix *shm.Matrix) *Binance {
+	symbols := make(map[string]string, len(cfg.Symbols))
+	for local, remote := range cfg.Symbols {
+		symbols[local] = config.BinanceMarketSymbol(remote)
+	}
+	cfg.Symbols = symbols
 	return &Binance{
 		cfg:    cfg,
 		matrix: matrix,
@@ -52,6 +58,13 @@ type binanceBookTicker struct {
 	EventTimeRaw []byte
 	Status       int
 	HasStatus    bool
+}
+
+type binanceSymbolState struct {
+	updateID  uint64
+	tradeTime int64
+	eventTime int64
+	halted    bool
 }
 
 var (
@@ -245,7 +258,7 @@ func parseJSONNumberInt64OrNull(b []byte, i int) (int64, []byte, bool, int, bool
 			return 0, nil, false, i, false
 		}
 		if !isValidJSONNumberSyntax(str) {
-			return 0, str, false, next, false
+			return 0, str, false, next, true
 		}
 		val, err := strconv.ParseInt(unsafeString(str), 10, 64)
 		if err != nil {
@@ -259,7 +272,10 @@ func parseJSONNumberInt64OrNull(b []byte, i int) (int64, []byte, bool, int, bool
 	}
 	raw := b[start:i]
 	if !isValidJSONNumberSyntax(raw) {
-		return 0, raw, false, i, false
+		// A well-formed nonnumeric value still allows us to inspect the
+		// symbol and status. An undated halt requires a fresh connection.
+		next, ok := skipJSONValue(b, start)
+		return 0, nil, false, next, ok && json.Valid(b[start:next])
 	}
 	val, err := strconv.ParseInt(unsafeString(raw), 10, 64)
 	if err != nil {
@@ -548,7 +564,7 @@ func (b *Binance) connect(ctx context.Context) error {
 	var frameBuf bytes.Buffer
 	frameBuf.Grow(4096 + bytes.MinRead)
 
-	lastUpdateID := make(map[uint16]uint64, len(b.symMap))
+	states := make(map[uint16]binanceSymbolState, len(b.symMap))
 	for {
 		msgType, r, err := c.Reader(ctx)
 		if err != nil {
@@ -567,17 +583,17 @@ func (b *Binance) connect(ctx context.Context) error {
 		if b.onFrameRead != nil {
 			b.onFrameRead(ctx)
 		}
-		if err := b.processMessageAt(frameBuf.Bytes(), receivedAt, lastUpdateID); err != nil {
+		if err := b.processMessageAt(frameBuf.Bytes(), receivedAt, states); err != nil {
 			return err
 		}
 	}
 }
 
-func (b *Binance) processMessage(data []byte, nowMs int64, lastUpdateID map[uint16]uint64) error {
-	return b.processMessageAt(data, time.UnixMilli(nowMs), lastUpdateID)
+func (b *Binance) processMessage(data []byte, nowMs int64, states map[uint16]binanceSymbolState) error {
+	return b.processMessageAt(data, time.UnixMilli(nowMs), states)
 }
 
-func (b *Binance) processMessageAt(data []byte, receivedAt time.Time, lastUpdateID map[uint16]uint64) error {
+func (b *Binance) processMessageAt(data []byte, receivedAt time.Time, states map[uint16]binanceSymbolState) error {
 	nowMs := receivedAt.UnixMilli()
 	receiptNs := receiptNsFromTime(receivedAt)
 	ticker, matched, err := parseBinanceBookTicker(data)
@@ -594,26 +610,37 @@ func (b *Binance) processMessageAt(data []byte, receivedAt time.Time, lastUpdate
 		return nil
 	}
 
-	// Non-trading symbol state immediately invalidates any cached BBO.
-	if ticker.HasStatus && ticker.Status != 1 {
-		if b.matrix != nil {
-			b.matrix.InvalidateBBO(ExchangeBinance, symID)
-		}
-		delete(lastUpdateID, symID)
+	prior := states[symID]
+	halt := ticker.HasStatus && ticker.Status != 1
+	if !halt && (ticker.UpdateID == 0 || ticker.UpdateID <= prior.updateID) {
 		return nil
 	}
-
-	if ticker.UpdateID == 0 || ticker.UpdateID <= lastUpdateID[symID] {
-		return nil
-	}
-
-	// Preserve pure exchange source time; never substitute local clock on missing/corrupt fields.
 	if !ticker.HasTradeTime || !ticker.HasEventTime || ticker.TradeTime <= 0 || ticker.EventTime <= 0 || ticker.TradeTime > ticker.EventTime {
+		if halt {
+			// We cannot order this halt against subsequent frames. The connection
+			// teardown invalidates its quotes and establishes a fresh stream.
+			return fmt.Errorf("market %s: unsequenced non-trading status", ticker.Symbol)
+		}
 		log.Printf("binance: invalid timestamps T=%q E=%q for %s", string(ticker.TradeTimeRaw), string(ticker.EventTimeRaw), string(ticker.Symbol))
 		return nil
 	}
 	if ticker.TradeTime > nowMs+1000 || ticker.EventTime > nowMs+1000 {
 		return fmt.Errorf("market %s: future bookTicker timestamp", string(ticker.Symbol))
+	}
+	if ticker.TradeTime < prior.tradeTime || ticker.EventTime < prior.eventTime {
+		return nil
+	}
+	if halt {
+		if b.matrix != nil && !prior.halted {
+			b.matrix.InvalidateBBO(ExchangeBinance, symID)
+		}
+		states[symID] = binanceSymbolState{tradeTime: ticker.TradeTime, eventTime: ticker.EventTime, halted: true}
+		return nil
+	}
+	if prior.halted && (!ticker.HasStatus || ticker.TradeTime == prior.tradeTime || ticker.EventTime == prior.eventTime) {
+		// A halt wins ties. A new trading epoch needs an explicit trading
+		// status with both source clocks later than the halt.
+		return nil
 	}
 
 	bidPx, ok := parsePositiveFiniteBytes(ticker.BidPrice)
@@ -645,6 +672,6 @@ func (b *Binance) processMessageAt(data []byte, receivedAt time.Time, lastUpdate
 	if b.matrix != nil {
 		b.matrix.WriteBBOWithReceipt(ExchangeBinance, symID, tsNs, receiptNs, bidPx, bidSz, askPx, askSz)
 	}
-	lastUpdateID[symID] = ticker.UpdateID
+	states[symID] = binanceSymbolState{updateID: ticker.UpdateID, tradeTime: ticker.TradeTime, eventTime: ticker.EventTime}
 	return nil
 }

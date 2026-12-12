@@ -100,9 +100,8 @@ func segmentPath(basePath string, index int) string {
 	}
 }
 
-// rollingCaptureOutput writes each active segment to `<final>.partial` and
-// atomically renames it to `<final>` only after flushing, closing gzip, and
-// fsyncing. Aborted segments remain `.partial` and are never shipped to Bronze.
+// rollingCaptureOutput publishes the closed and synced contents of each
+// active .partial under a new final name.
 type rollingCaptureOutput struct {
 	basePath    string
 	compressed  bool
@@ -168,15 +167,33 @@ func (r *rollingCaptureOutput) sealCurrent() (string, error) {
 	if err := active.Close(); err != nil {
 		return "", err
 	}
-	if err := os.Rename(partial, final); err != nil {
+	dir, err := os.Open(filepath.Dir(final))
+	if err != nil {
 		return "", err
 	}
-	if dir, err := os.Open(filepath.Dir(final)); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
+	if err := errors.Join(publishSegment(partial, final, dir.Sync), dir.Close()); err != nil {
+		return "", err
 	}
 	r.sealedPaths = append(r.sealedPaths, final)
 	return final, nil
+}
+
+func publishSegment(partial, final string, syncDir func() error) error {
+	// Link makes the complete file visible atomically and fails if another
+	// writer created final while this segment was recording.
+	if err := os.Link(partial, final); err != nil {
+		return err
+	}
+	if err := syncDir(); err != nil {
+		return fmt.Errorf("sync published segment %s: %w", final, err)
+	}
+	if err := os.Remove(partial); err != nil {
+		return err
+	}
+	if err := syncDir(); err != nil {
+		return fmt.Errorf("sync removal of %s: %w", partial, err)
+	}
+	return nil
 }
 
 // Rotate seals the current `.partial` segment into its immutable `.segNNNN`

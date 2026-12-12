@@ -172,3 +172,53 @@ func TestCaptureSyncFailureCannotReportSuccess(t *testing.T) {
 		t.Fatal("close lost sync failure")
 	}
 }
+
+func TestRollingSegmentPreservesLateFinalOnCollision(t *testing.T) {
+	r, err := openRollingCaptureOutput(filepath.Join(t.TempDir(), "public.ndjson"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Write([]byte("new segment")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.finalPath, []byte("existing segment"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.sealCurrent(); !errors.Is(err, os.ErrExist) || len(r.sealedPaths) != 0 {
+		t.Fatalf("unexpected seal result: %v, paths %v", err, r.sealedPaths)
+	}
+	for path, want := range map[string]string{r.partialPath: "new segment", r.finalPath: "existing segment"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s: got %q, error %v", path, got, err)
+		}
+	}
+}
+
+func TestSegmentPublicationReportsDirectorySyncFailure(t *testing.T) {
+	for _, failureAt := range []int{1, 2} {
+		final := filepath.Join(t.TempDir(), "test.seg0000.ndjson")
+		partial := final + ".partial"
+		if err := os.WriteFile(partial, []byte("complete"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var calls int
+		failure := errors.New("directory sync failed")
+		err := publishSegment(partial, final, func() error {
+			calls++
+			if calls == failureAt {
+				return failure
+			}
+			return nil
+		})
+		if !errors.Is(err, failure) || calls != failureAt {
+			t.Fatalf("sync %d: calls %d, error %v", failureAt, calls, err)
+		}
+		if got, err := os.ReadFile(final); err != nil || string(got) != "complete" {
+			t.Fatalf("sync %d: final content %q, error %v", failureAt, got, err)
+		}
+		_, err = os.Stat(partial)
+		if (failureAt == 1 && err != nil) || (failureAt == 2 && !errors.Is(err, os.ErrNotExist)) {
+			t.Fatalf("sync %d: unexpected partial state, error %v", failureAt, err)
+		}
+	}
+}

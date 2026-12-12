@@ -2,6 +2,7 @@ package exchanges
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -64,12 +65,12 @@ func TestBinanceProcessMessageValidatesSequenceStatusAndSourceClock(t *testing.T
 		Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"},
 	}, matrix)
 
-	lastUpdateID := make(map[uint16]uint64)
+	states := make(map[uint16]binanceSymbolState)
 	nowMs := int64(1_794_712_726_900)
 
 	// 1. Valid combined-stream bookTicker publishes pure source time T * 1e6.
 	validFrame := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":100,"s":"ETHUSDT","b":"1825.44","B":"21.5","a":"1825.45","A":"18.0","T":1794712726856,"E":1794712726857,"st":1}}`)
-	if err := bn.processMessage(validFrame, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(validFrame, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	snap, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -87,7 +88,7 @@ func TestBinanceProcessMessageValidatesSequenceStatusAndSourceClock(t *testing.T
 		[]byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":104,"s":"ETHUSDT","b":"NaN","B":"1.0","a":"1830.10","A":"1.0","T":1794712726860,"E":1794712726860,"st":1}}`),
 		[]byte(`{"stream":"btcusdt@bookTicker","data":{"e":"bookTicker","u":105,"s":"ETHUSDT","b":"1830.00","B":"1.0","a":"1830.10","A":"1.0","T":1794712726860,"E":1794712726860,"st":1}}`),
 	} {
-		if err := bn.processMessage(ignored, nowMs, lastUpdateID); err != nil {
+		if err := bn.processMessage(ignored, nowMs, states); err != nil {
 			t.Fatalf("unexpected fatal error on malformed frame: %v", err)
 		}
 		after, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -98,17 +99,70 @@ func TestBinanceProcessMessageValidatesSequenceStatusAndSourceClock(t *testing.T
 
 	// 3. Future timestamp > 1s triggers reconnect error.
 	future := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":110,"s":"ETHUSDT","b":"1826.00","B":"1.0","a":"1826.10","A":"1.0","T":1794712729000,"E":1794712729000,"st":1}}`)
-	if err := bn.processMessage(future, nowMs, lastUpdateID); err == nil {
+	if err := bn.processMessage(future, nowMs, states); err == nil {
 		t.Fatal("future bookTicker timestamp did not return reconnect error")
 	}
 
 	// 4. Non-trading status st != 1 immediately invalidates SHM BBO.
 	halted := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":111,"s":"ETHUSDT","b":"1826.00","B":"1.0","a":"1826.10","A":"1.0","T":1794712726880,"E":1794712726880,"st":0}}`)
-	if err := bn.processMessage(halted, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(halted, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); ok {
 		t.Fatal("st != 1 failed to invalidate SHM BBO")
+	}
+}
+
+func TestBinanceHaltAndResumeWatermarks(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("binance-halt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	withTestSymbolRegistry(t, config.DefaultSymbols())
+	bn := NewBinance(config.ExchangeConfig{Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"}}, matrix)
+	states := make(map[uint16]binanceSymbolState)
+	send := func(symbol string, id int, clocks, status string) error {
+		frame := fmt.Sprintf(`{"e":"bookTicker","u":%d,"s":"%s","b":"10","B":"1","a":"11","A":"1",%s%s}`, id, symbol, clocks, status)
+		return bn.processMessage([]byte(frame), 1000, states)
+	}
+	const trading = `,"st":1`
+	const halt = `,"st":0`
+	for _, step := range []struct {
+		name, symbol string
+		id           int
+		clocks, st   string
+		wantTime     uint64 // zero means the slot must be invalid
+	}{
+		{"first quote", "ETHUSDT", 90, `"T":100,"E":101`, trading, 100},
+		{"old halt", "ETHUSDT", 95, `"T":95,"E":96`, halt, 100},
+		{"halt tied with latest quote", "ETHUSDT", 88, `"T":100,"E":101`, halt, 0},
+		{"delayed before halt", "ETHUSDT", 99, `"T":99,"E":100`, trading, 0},
+		{"trade-time tie", "ETHUSDT", 1, `"T":100,"E":102`, trading, 0},
+		{"event-time tie", "ETHUSDT", 1, `"T":101,"E":101`, trading, 0},
+		{"missing explicit resume", "ETHUSDT", 1, `"T":102,"E":103`, "", 0},
+		{"independent symbol", "BTCUSDT", 1, `"T":95,"E":96`, "", 95},
+		{"resume with reset sequence", "ETHUSDT", 1, `"T":102,"E":103`, trading, 102},
+		{"delayed halt after resume", "ETHUSDT", 91, `"T":100,"E":101`, halt, 102},
+		{"delayed quote with previous epoch ID", "ETHUSDT", 99, `"T":101,"E":103`, trading, 102},
+		{"advance resumed sequence", "ETHUSDT", 2, `"T":104,"E":104`, "", 104},
+	} {
+		if err := send(step.symbol, step.id, step.clocks, step.st); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		quote, ok := matrix.ReadBBO(ExchangeBinance, bn.symMap[step.symbol])
+		if ok != (step.wantTime > 0) || quote.TimestampNs != step.wantTime*1_000_000 {
+			t.Fatalf("%s: valid=%v, source ns=%d", step.name, ok, quote.TimestampNs)
+		}
+	}
+	for _, clocks := range []string{
+		`"T":105`, `"E":105`, `"T":106,"E":105`, `"T":3000,"E":3000`,
+		`"T":"bad","E":105`, `"T":{},"E":105`, `"T":105,"E":null`,
+	} {
+		if err := send("ETHUSDT", 3, clocks, halt); err == nil {
+			t.Fatalf("expected connection reset for halt with %s", clocks)
+		}
 	}
 }
 
@@ -146,7 +200,7 @@ func TestBinanceDisconnectInvalidatesSHMBBO(t *testing.T) {
 	bn := NewBinance(config.ExchangeConfig{
 		Enabled: true,
 		WSURL:   wsBase,
-		Symbols: map[string]string{"ETH": "ETHUSDT"},
+		Symbols: map[string]string{"ETH": " ethusdt "},
 	}, matrix)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -178,6 +232,57 @@ func TestBinanceDisconnectInvalidatesSHMBBO(t *testing.T) {
 	}
 }
 
+func TestBinanceUndatedHaltReconnectsWithFreshSequence(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("binance-halt-reconnect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	withTestSymbolRegistry(t, config.DefaultSymbols())
+	firstIDs := make(chan int, 2)
+	firstIDs <- 501
+	firstIDs <- 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		quote := fmt.Sprintf(`{"e":"bookTicker","u":%d,"s":"ETHUSDT","b":"10","B":"1","a":"11","A":"1","T":100,"E":101}`, <-firstIDs)
+		for _, message := range []string{quote, `{"e":"bookTicker","s":"ETHUSDT","st":0}`} {
+			if err := c.Write(r.Context(), websocket.MessageText, []byte(message)); err != nil {
+				return
+			}
+		}
+		_, _, _ = c.Read(r.Context())
+	}))
+	defer srv.Close()
+	bn := NewBinance(config.ExchangeConfig{
+		WSURL: "ws" + strings.TrimPrefix(srv.URL, "http"), Symbols: map[string]string{"ETH": "ETHUSDT"},
+	}, matrix)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for range 2 {
+		reads := 0
+		bn.onFrameRead = func(context.Context) {
+			reads++
+			if reads == 2 {
+				if _, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); !ok {
+					t.Error("first trading publication in this connection was rejected")
+				}
+			}
+		}
+		err := bn.connect(ctx)
+		if err == nil || !strings.Contains(err.Error(), "unsequenced non-trading status") || reads != 2 {
+			t.Fatalf("connection read %d frames and returned %v", reads, err)
+		}
+		if _, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); ok {
+			t.Fatal("unsequenced halt left a visible quote after disconnect")
+		}
+	}
+}
+
 func TestBinanceParserEdgeCasesAndArbitraryKeyOrder(t *testing.T) {
 	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
 	matrix, err := shm.NewMatrix("binance-edge")
@@ -193,12 +298,12 @@ func TestBinanceParserEdgeCasesAndArbitraryKeyOrder(t *testing.T) {
 		Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"},
 	}, matrix)
 
-	lastUpdateID := make(map[uint16]uint64)
+	states := make(map[uint16]binanceSymbolState)
 	nowMs := int64(1_794_712_726_900)
 
 	// 1. Reordered outer keys ("data" before "stream"), reordered inner keys, extra nested field, and "st": null.
 	reordered := []byte(`{"data":{"extra":{"nested":[1,{"k":"v"}]},"st":null,"A":"9.5","a":"1825.55","B":"7.5","b":"1825.50","E":1794712726860,"T":1794712726859,"s":"ETHUSDT","u":100,"e":"bookTicker"},"stream":"EthUsdt@bookTicker"}`)
-	if err := bn.processMessage(reordered, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(reordered, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	snap, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -208,7 +313,7 @@ func TestBinanceParserEdgeCasesAndArbitraryKeyOrder(t *testing.T) {
 
 	// 2. Direct flat bookTicker JSON (no combined envelope) and missing "st".
 	flat := []byte(`{"e":"bookTicker","u":101,"s":"ETHUSDT","b":"1825.60","B":"8.0","a":"1825.65","A":"6.0","T":1794712726861,"E":1794712726861}`)
-	if err := bn.processMessage(flat, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(flat, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	snap, ok = matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -218,7 +323,7 @@ func TestBinanceParserEdgeCasesAndArbitraryKeyOrder(t *testing.T) {
 
 	// 3. Escaped JSON string symbol and stream still match cleanly.
 	escaped := []byte(`{"stream":"ethusdt\u0040bookTicker","data":{"e":"bookTicker","u":102,"s":"ETH\u0055SDT","b":"1825.70","B":"5.0","a":"1825.75","A":"5.0","T":1794712726862,"E":1794712726862,"st":1}}`)
-	if err := bn.processMessage(escaped, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(escaped, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	snap, ok = matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -237,7 +342,7 @@ func TestBinanceParserEdgeCasesAndArbitraryKeyOrder(t *testing.T) {
 		[]byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":202,"s":"ETHUSDT","b":1830.00,"B":"1.0","a":"1830.10","A":"1.0","T":1794712726863,"E":1794712726863}}`),
 		[]byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":203,"s":"ETHUSDT","b":"1830.00","B":"1.0","a":"1830.10","A":"1.0","T":1794712726863,"E":1794712726863,"st":"1"}}`),
 	} {
-		if err := bn.processMessage(ignored, nowMs, lastUpdateID); err != nil {
+		if err := bn.processMessage(ignored, nowMs, states); err != nil {
 			t.Fatalf("unexpected error on ignored frame: %v", err)
 		}
 		after, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -246,20 +351,16 @@ func TestBinanceParserEdgeCasesAndArbitraryKeyOrder(t *testing.T) {
 		}
 	}
 
-	// 5. Non-trading status st != 1 invalidates SHM and clears lastUpdateID[symID].
+	// 5. A non-trading status invalidates SHM. A later resume can restart its update ID.
 	halted := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":103,"s":"ETHUSDT","b":"1825.80","B":"1.0","a":"1825.90","A":"1.0","T":1794712726864,"E":1794712726864,"st":0}}`)
-	if err := bn.processMessage(halted, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(halted, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); ok {
 		t.Fatal("st != 1 failed to invalidate SHM")
 	}
-	if _, exists := lastUpdateID[SymbolETHPERP]; exists {
-		t.Fatal("st != 1 did not clear lastUpdateID[symID]")
-	}
-	// After halt cleared lastUpdateID, a resumed stream with restarted updateId succeeds.
 	resumed := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":1,"s":"ETHUSDT","b":"1825.85","B":"2.0","a":"1825.95","A":"2.0","T":1794712726865,"E":1794712726865,"st":1}}`)
-	if err := bn.processMessage(resumed, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(resumed, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	if snap, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP); !ok || snap.BidPrice != 1825.85 {
@@ -282,16 +383,16 @@ func TestBinanceProcessMessageZeroAlloc(t *testing.T) {
 		Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"},
 	}, matrix)
 
-	lastUpdateID := map[uint16]uint64{SymbolETHPERP: 0}
+	states := map[uint16]binanceSymbolState{SymbolETHPERP: {}}
 	nowMs := int64(1_794_712_726_900)
 	frame := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":100,"s":"ETHUSDT","b":"1825.44","B":"21.5","a":"1825.45","A":"18.0","T":1794712726856,"E":1794712726857,"st":1}}`)
 
-	if err := bn.processMessage(frame, nowMs, lastUpdateID); err != nil {
+	if err := bn.processMessage(frame, nowMs, states); err != nil {
 		t.Fatal(err)
 	}
 	allocs := testing.AllocsPerRun(1000, func() {
-		lastUpdateID[SymbolETHPERP] = 0
-		if err := bn.processMessage(frame, nowMs, lastUpdateID); err != nil {
+		states[SymbolETHPERP] = binanceSymbolState{}
+		if err := bn.processMessage(frame, nowMs, states); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -319,15 +420,15 @@ func BenchmarkBinanceProcessMessage(b *testing.B) {
 		Symbols: map[string]string{"ETH": "ETHUSDT", "BTC": "BTCUSDT"},
 	}, matrix)
 
-	lastUpdateID := map[uint16]uint64{SymbolETHPERP: 0}
+	states := map[uint16]binanceSymbolState{SymbolETHPERP: {}}
 	nowMs := int64(1_794_712_726_900)
 	frame := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":100,"s":"ETHUSDT","b":"1825.44","B":"21.5","a":"1825.45","A":"18.0","T":1794712726856,"E":1794712726857,"st":1}}`)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		lastUpdateID[SymbolETHPERP] = 0
-		if err := bn.processMessage(frame, nowMs, lastUpdateID); err != nil {
+		states[SymbolETHPERP] = binanceSymbolState{}
+		if err := bn.processMessage(frame, nowMs, states); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -360,10 +461,10 @@ func TestBinanceStampsSocketReceiptNsBeforeDispatch(t *testing.T) {
 	}, matrix)
 
 	// 1. Direct unit check: processMessageAt preserves sub-ms receipt nanoseconds monotonically.
-	lastUpdateID := make(map[uint16]uint64)
+	states := make(map[uint16]binanceSymbolState)
 	recv1 := time.Unix(1_794_712_726, 123_456_789)
 	frame1 := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":100,"s":"ETHUSDT","b":"1825.44","B":"21.5","a":"1825.45","A":"18.0","T":1794712726700,"E":1794712726701,"st":1}}`)
-	if err := bn.processMessageAt(frame1, recv1, lastUpdateID); err != nil {
+	if err := bn.processMessageAt(frame1, recv1, states); err != nil {
 		t.Fatal(err)
 	}
 	snap1, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)
@@ -373,7 +474,7 @@ func TestBinanceStampsSocketReceiptNsBeforeDispatch(t *testing.T) {
 
 	recv2 := time.Unix(1_794_712_726, 987_654_321)
 	frame2 := []byte(`{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":101,"s":"ETHUSDT","b":"1825.54","B":"20.0","a":"1825.55","A":"19.0","T":1794712726900,"E":1794712726901,"st":1}}`)
-	if err := bn.processMessageAt(frame2, recv2, lastUpdateID); err != nil {
+	if err := bn.processMessageAt(frame2, recv2, states); err != nil {
 		t.Fatal(err)
 	}
 	snap2, ok := matrix.ReadBBO(ExchangeBinance, SymbolETHPERP)

@@ -173,7 +173,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lt := exchanges.NewLighter(ltCfg, matrix, eventBuffer, depthWriter)
+			lt := exchanges.NewLighter(ltCfg, matrix, nil, depthWriter)
 			log.Println("🔌 Lighter (public): starting...")
 			if err := lt.Run(ctx); err != nil && err != context.Canceled {
 				log.Printf("Lighter (public): %v", err)

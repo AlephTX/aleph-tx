@@ -67,6 +67,43 @@ func TestValidateMultiVenueDomainsAndHIP3Prefixes(t *testing.T) {
 	}
 }
 
+func TestValidateMarketBindings(t *testing.T) {
+	section := func(ticker, remote string) ExchangeSection {
+		return ExchangeSection{FeederEnabled: true, FeederWSURL: "wss://example.test", FeederSymbols: map[string]string{ticker: remote}}
+	}
+	lighter := section("ETH", "0")
+	lighter.FeederPublicSymbols = map[string]string{"BTC": "00"}
+	binance := section("ETH", "ETHUSDT")
+	binance.FeederSymbols["BTC"] = "ethusdt"
+	otherURL := section("ETH", "io:ETH")
+	otherURL.FeederWSURL = "wss://other.test"
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"numeric Lighter aliases", Config{Lighter: lighter}},
+		{"same Binance stream", Config{Binance: binance}},
+		{"one HIP-3 coin two tickers", Config{Hyperliquid: section("ETH", "io:ETH"), Entropy: section("BTC", "io:ETH")}},
+		{"two HIP-3 coins one slot", Config{Hyperliquid: section("ETH", "io:ETH"), Entropy: section("ETH", "io:BTC")}},
+		{"two connections write one slot", Config{Hyperliquid: section("ETH", "io:ETH"), Entropy: otherURL}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatal("accepted ambiguous subscription")
+			}
+		})
+	}
+	lighter.FeederPublicSymbols = map[string]string{"ETH": "00"}
+	valid := Config{
+		Lighter: lighter, LighterRobinhood: section("BTC", "0"),
+		Hyperliquid: section("ETH", "io:ETH"), Entropy: section("ETH", "io:ETH"),
+		TradeXYZ: section("ETH", "xyz:ETH"),
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid domain or shared-socket binding: %v", err)
+	}
+}
+
 func TestSymbolTableDefaultsAndValidation(t *testing.T) {
 	c := Config{}
 	if got := c.SymbolTable(); got["BTC"] != 1001 || got["ETH"] != 1002 || len(got) != 2 {

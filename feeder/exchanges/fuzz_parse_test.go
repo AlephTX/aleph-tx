@@ -163,7 +163,7 @@ func FuzzBinanceProcessMessage(f *testing.F) {
 	nowMs := int64(1_794_712_727_000)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		bn := newFuzzBinance()
-		lastID := make(map[uint16]uint64)
+		lastID := make(map[uint16]binanceSymbolState)
 		_ = bn.processMessage(data, nowMs, lastID)
 	})
 }
@@ -212,7 +212,7 @@ func TestSeededFuzzParsersNoPanics(t *testing.T) {
 	arcStates := make(map[uint16]arcusSymbolState)
 	hlBbo := make(map[hlTarget]int64)
 	hlDepth := make(map[hlTarget]int64)
-	bnLast := make(map[uint16]uint64)
+	bnLast := make(map[uint16]binanceSymbolState)
 	ltBooks := map[int]*lighterBook{0: {}, 1: {}}
 	ltScratch := newLighterFrameScratch()
 	lp, _ := privateForTest()

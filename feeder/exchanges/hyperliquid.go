@@ -52,16 +52,16 @@ func receiptNsFromTime(receivedAt time.Time) uint64 {
 }
 
 func classifyHyperliquidExchange(rawCoin string) (uint8, bool) {
-	if !strings.Contains(rawCoin, ":") {
-		return ExchangeHyperliquid, rawCoin != ""
-	}
-	if strings.HasPrefix(rawCoin, "io:") && len(rawCoin) > 3 {
+	switch config.HyperliquidMarketDomain(rawCoin) {
+	case "hyperliquid":
+		return ExchangeHyperliquid, true
+	case "entropy":
 		return ExchangeEntropy, true
-	}
-	if strings.HasPrefix(rawCoin, "xyz:") && len(rawCoin) > 4 {
+	case "tradexyz":
 		return ExchangeTradeXYZ, true
+	default:
+		return 0, false
 	}
-	return 0, false
 }
 
 func NewHyperliquid(cfg config.ExchangeConfig, matrix *shm.Matrix) *Hyperliquid {
