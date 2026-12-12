@@ -271,4 +271,82 @@ mod tests {
             assert!(!err.contains("xy_sec"), "err={err}");
         }
     }
+
+    #[test]
+    fn sliding_window_secret_leak_regression_across_all_error_paths() {
+        let secrets = [
+            "0x9f8e7d6c5b4a3210fedcba9876543210abcdef1234567890abcdef12345678",
+            "synth_tok_Q9zX4mP2vL8nK5wR7jT3yB6hD1cF0gA",
+            "passphrase_Z8yW6vU4tS2rQ0pN9mL7kJ5hG3fD1b",
+        ];
+
+        let assert_no_8byte_window_leak = |case_name: &str, err: &anyhow::Error| {
+            let rendered = [format!("{err}"), format!("{err:#}"), format!("{err:?}")];
+            for text in &rendered {
+                let lower = text.to_ascii_lowercase();
+                for secret in &secrets {
+                    let s_lower = secret.to_ascii_lowercase();
+                    assert!(s_lower.len() >= 8);
+                    for win in s_lower.as_bytes().windows(8) {
+                        let needle = std::str::from_utf8(win).expect("ascii secret window");
+                        assert!(
+                            !lower.contains(needle),
+                            "case={case_name}: 8-byte secret fragment {needle:?} leaked in error: {text}"
+                        );
+                    }
+                }
+            }
+        };
+
+        let s0 = secrets[0];
+        let s1 = secrets[1];
+        let s2 = secrets[2];
+        let failing_cases: Vec<(&str, String)> = vec![
+            ("missing_equals", format!("PRIVATE_KEY_{s0}")),
+            ("invalid_key_chars", format!("BAD-KEY-{s1}=value")),
+            ("unclosed_double_quote", format!("SECRET=\"{s0}")),
+            ("unclosed_single_quote", format!("SECRET='{s1}")),
+            (
+                "trailing_junk_double_quote",
+                format!("SECRET=\"{s0}\" junk_{s2}"),
+            ),
+            (
+                "trailing_junk_single_quote",
+                format!("SECRET='{s1}' junk_{s0}"),
+            ),
+            ("trailing_backslash_in_dq", format!("SECRET=\"{s2}\\")),
+            ("unclosed_brace_dq", format!("SECRET=\"${{{s0}\"")),
+            ("unclosed_brace_unquoted", format!("SECRET=${{{s1}")),
+            ("invalid_brace_name", format!("SECRET=\"${{bad-{s2}}}\"")),
+            ("undef_dollar_var_unquoted", format!("SECRET=$UNDEF_{s1}")),
+            ("undef_brace_var_dq", format!("SECRET=\"${{UNDEF_{s2}}}\"")),
+            (
+                "prior_secret_line_then_bad_line",
+                format!("API_KEY=\"{s0}\"\nSIGNER_SECRET='{s1}'\nBROKEN_LINE_{s2}"),
+            ),
+        ];
+
+        for (name, input) in &failing_cases {
+            let err = parse_env_str(input, "synthetic.env")
+                .expect_err(&format!("case={name} must fail closed"));
+            assert!(
+                err.to_string().contains("line "),
+                "case={name} should preserve line number diagnostic: {err}"
+            );
+            assert_no_8byte_window_leak(name, &err);
+        }
+
+        // Also verify file-backed `read_env_entries` keeps errors redacted.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aleph_env_leak_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let env_path = tmp_dir.join("redacted.env");
+        fs::write(&env_path, format!("KEY=\"{s0}\"\nBROKEN=\"{s1}\n")).expect("write temp env");
+        let file_err = read_env_entries(&env_path).expect_err("unclosed quote in file must fail");
+        assert_no_8byte_window_leak("read_env_entries", &file_err);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }
