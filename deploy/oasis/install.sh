@@ -48,7 +48,7 @@ activate_release() {
   run_priv ln -sfn "$dest" "$root/.current-$release"
   run_priv mv -Tf "$root/.current-$release" "$root/current"
   restore_unit_archive "$dest" "$prev_release" || rollback_on_failure "install systemd units"
-  if [[ "${ALEPH_RUN_PREFLIGHT_CHECK:-0}" == "1" ]]; then
+  if [[ "${ALEPH_RUN_PREFLIGHT_CHECK:-1}" == "1" ]]; then
     local preflight_out
     if ! preflight_out=$(run_priv "$python_bin" -E -S -B "$dest/preflight_node.py" --check \
         --etc-dir "$etc_dir" --systemd-dir "$systemd_dir" 2>&1); then

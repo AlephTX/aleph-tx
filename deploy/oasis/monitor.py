@@ -27,7 +27,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
-from alerts import Alerter, evaluate
+from alerts import Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
 from archive_health import archive_progress
 from telemetry_store import TelemetryStore
 
@@ -61,6 +61,8 @@ CAPTURE_DIR = os.environ.get("ALEPH_CAPTURE_DIR", "/var/lib/aleph-tx-captures")
 DB_PATH = os.environ.get("ALEPH_MONITOR_DB", "/var/lib/aleph-tx-monitor/telemetry.sqlite3")
 CONTROL_TOKEN = os.environ.get("ALEPH_MONITOR_CONTROL_TOKEN", "")
 ALERT_WEBHOOK = os.environ.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip()
+HEARTBEAT_URL = os.environ.get("ALEPH_MONITOR_HEARTBEAT_URL", "").strip()
+HEARTBEAT_INTERVAL = parse_heartbeat_interval(os.environ.get("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC"))
 ALERT_INTERVAL = 15
 _FLYWHEEL_STATE_LOCK = threading.Lock()
 _FLYWHEEL_STATE_CACHE: dict[str, dict[str, Any]] = {}
@@ -772,10 +774,12 @@ def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
     return alerter.update(evaluate(status, store.alert_summary(now_ms=ts_ms), ts_ms))
 
 
-def alert_loop(store, alerter, accounts=None):
+def alert_loop(store, alerter, accounts=None, heartbeat=None):
     while True:
         try:
             run_alert_pass(store, alerter, accounts)
+            if heartbeat is not None:
+                heartbeat.maybe_ping()
         except Exception as exc:  # keep serving; the next pass retries
             print(f"alert evaluation failed: {type(exc).__name__}: {exc}", flush=True)
         time.sleep(ALERT_INTERVAL)
@@ -786,6 +790,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
     accounts: Accounts
     store: TelemetryStore
     alerter: Alerter
+    heartbeat: DeadManHeartbeat | None = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -844,7 +849,8 @@ class Handler(BaseHTTPRequestHandler):
                     "control_enabled": bool(CONTROL_TOKEN),
                     "alerts": srv.alerter.snapshot()}
         if route == "/api/alerts":
-            return {"alerts": srv.alerter.snapshot(), "webhook": bool(ALERT_WEBHOOK)}
+            hb = srv.heartbeat.status() if srv.heartbeat is not None else DeadManHeartbeat("").status()
+            return {"alerts": srv.alerter.snapshot(), "webhook": bool(ALERT_WEBHOOK), "heartbeat": hb}
         if route == "/api/summary":
             return store.summary(session_id=q.get("session"))
         if route == "/api/fills":
@@ -1168,9 +1174,10 @@ if __name__ == "__main__":
         daemon=True,
     ).start()
     server.alerter = Alerter(ALERT_WEBHOOK)
+    server.heartbeat = DeadManHeartbeat(HEARTBEAT_URL, HEARTBEAT_INTERVAL)
     threading.Thread(
         target=alert_loop,
-        args=(server.store, server.alerter, server.accounts),
+        args=(server.store, server.alerter, server.accounts, server.heartbeat),
         daemon=True,
     ).start()
     print(f"AlephTX dashboard listening on http://127.0.0.1:{port}", flush=True)

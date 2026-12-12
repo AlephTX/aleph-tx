@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Cross-process Oasis node preflight auditor (ARCH-05).
 
-Verifies cross-file Lighter API key-slot uniqueness, `feeder.toml` alignment,
-POSIX directory writability for state/ledger paths, systemd `ReadWritePaths` /
-`ProtectSystem=strict` coverage, and `dry_run` / `live_enabled` coherence without
-ever printing private keys, wallet addresses, or raw `account_index` values.
+Verifies cross-file Lighter API key-slot uniqueness, cross-runner same-account
+STP overlap, `feeder.toml` alignment, POSIX directory writability for
+state/ledger paths, systemd `ReadWritePaths` / `ProtectSystem=strict` coverage,
+and `dry_run` / `live_enabled` coherence without ever printing private keys,
+wallet addresses, or raw `account_index` values.
 
 Stdlib-only (`python3 -E -S -B` safe).
 """
@@ -229,6 +230,7 @@ def _join_systemd_continuations(text: str) -> list[str]:
 
 _SYSTEMD_LIST_DIRECTIVES = frozenset({
     "ConditionPathExists",
+    "EnvironmentFile",
     "ExecStartPre",
     "ExecStart",
     "ReadWritePaths",
@@ -278,6 +280,10 @@ def parse_systemd_service(path: Path) -> dict[str, Any]:
     for cmd in exec_lines:
         toml_refs.extend(_TOML_ARG_RE.findall(cmd))
         env_refs.extend(_ENV_ARG_RE.findall(cmd))
+    for env_file in attrs.get("EnvironmentFile", []):
+        cleaned = env_file.lstrip("-").strip()
+        if cleaned.endswith(".env") and Path(cleaned).name != "monitor.env":
+            env_refs.append(cleaned)
 
     rw_paths: list[str] = []
     for entry in attrs.get("ReadWritePaths", []):
@@ -746,6 +752,204 @@ def check_writable_paths(
     return violations
 
 
+def _is_live_strategy_cfg(cfg: dict[str, Any]) -> bool:
+    """Return True when a strategy config is enabled for live order placement."""
+    if cfg.get("dry_run") is True:
+        return False
+    if cfg.get("live_enabled") is False:
+        return False
+    return True
+
+
+def _resolve_env_for_toml(
+    toml_path: Path,
+    service_info: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Load `.env` bindings referenced by a strategy's unit, falling back to `<stem>.env`."""
+    env_paths: list[Path] = []
+    if service_info:
+        for ref in service_info.get("env_refs", []):
+            candidate = Path(ref)
+            if candidate.is_file() and candidate.name != "monitor.env" and not _is_backup_or_ignored(candidate):
+                env_paths.append(candidate)
+    if not env_paths:
+        stem_env = toml_path.with_suffix(".env")
+        if stem_env.is_file() and stem_env.name != "monitor.env" and not _is_backup_or_ignored(stem_env):
+            env_paths.append(stem_env)
+    merged: dict[str, str] = {}
+    for env_path in env_paths:
+        merged.update(_parse_dotenv(env_path))
+    return merged
+
+
+def _extract_stp_legs(
+    cfg: dict[str, Any],
+    feeder_cfg: dict[str, Any] | None = None,
+) -> list[tuple[str, str]]:
+    """Extract canonical `(venue_domain, market_key)` trading legs from a strategy TOML."""
+    legs: list[tuple[str, str]] = []
+
+    arc_sym = cfg.get("arcus_symbol")
+    if isinstance(arc_sym, str) and arc_sym.strip():
+        legs.append(("arcus", arc_sym.strip().upper()))
+
+    hl_coin = cfg.get("hl_coin")
+    if isinstance(hl_coin, str) and hl_coin.strip():
+        hl_dex = str(cfg.get("hl_dex") or "").strip().lower()
+        if hl_dex == "arcus":
+            legs.append(("arcus", hl_coin.strip().upper()))
+        else:
+            venue_dom = "tradexyz" if hl_dex == "xyz" else ("entropy" if hl_dex == "io" else "hyperliquid")
+            legs.append((venue_dom, hl_coin.strip().upper()))
+
+    hedge_tbl = _as_dict(cfg, "inventory_hedge")
+    if hedge_tbl and hedge_tbl.get("enabled") is not False:
+        hedge_coin = hedge_tbl.get("coin") or hedge_tbl.get("symbol") or cfg.get("symbol")
+        if isinstance(hedge_coin, str) and hedge_coin.strip():
+            legs.append(("hyperliquid", hedge_coin.strip().upper()))
+
+    lig_rh_mkt = cfg.get("lighter_rh_market_id")
+    if lig_rh_mkt is not None and not isinstance(lig_rh_mkt, bool):
+        dom = str(cfg.get("lighter_domain") or "robinhood").strip().lower()
+        venue_dom = "lighter:core" if dom == "core" else "lighter:robinhood"
+        legs.append((venue_dom, f"market:{lig_rh_mkt}"))
+    elif cfg.get("lighter_market_id") is not None and not isinstance(cfg.get("lighter_market_id"), bool):
+        dom = str(cfg.get("lighter_domain") or "core").strip().lower()
+        venue_dom = "lighter:robinhood" if dom in ("rh", "robinhood") else "lighter:core"
+        legs.append((venue_dom, f"market:{cfg['lighter_market_id']}"))
+    else:
+        mm_tbl = _as_dict(cfg, "inventory_neutral_mm")
+        mm_mkt = mm_tbl.get("market_id")
+        if mm_mkt is not None and not isinstance(mm_mkt, bool):
+            exch_id = mm_tbl.get("exchange_id", 2)
+            venue_dom = "lighter:robinhood" if exch_id == 8 else "lighter:core"
+            legs.append((venue_dom, f"market:{mm_mkt}"))
+
+    raw_arms = cfg.get("arms")
+    if isinstance(raw_arms, list):
+        for arm in raw_arms:
+            if not isinstance(arm, dict):
+                continue
+            exch_id = arm.get("target_exchange_id")
+            if not isinstance(exch_id, int) or isinstance(exch_id, bool) or exch_id not in EXCH_ID_TO_FEEDER_SECTION:
+                continue
+            sec_name = EXCH_ID_TO_FEEDER_SECTION[exch_id]
+            raw_sym = arm.get("symbol")
+            sym_key = raw_sym.strip() if isinstance(raw_sym, str) else ""
+            if sec_name == "lighter":
+                venue_dom = "lighter:core"
+            elif sec_name == "lighter_robinhood":
+                venue_dom = "lighter:robinhood"
+            else:
+                venue_dom = sec_name
+            market_key: str | None = None
+            if sec_name in ("lighter", "lighter_robinhood"):
+                arm_mkt = arm.get("market_id")
+                if arm_mkt is not None and not isinstance(arm_mkt, bool):
+                    market_key = f"market:{arm_mkt}"
+                elif sym_key and isinstance(feeder_cfg, dict):
+                    sec_tbl = _as_dict(feeder_cfg, sec_name)
+                    merged_syms: dict[str, Any] = {}
+                    for key in ("feeder_public_symbols", "feeder_symbols"):
+                        sub = sec_tbl.get(key)
+                        if isinstance(sub, dict):
+                            merged_syms.update(sub)
+                    mapped = str(merged_syms.get(sym_key, "")).strip()
+                    if mapped:
+                        market_key = f"market:{mapped}"
+            elif sym_key and isinstance(feeder_cfg, dict):
+                sec_tbl = _as_dict(feeder_cfg, sec_name)
+                mapped = str(_as_dict(sec_tbl, "feeder_symbols").get(sym_key, "")).strip()
+                if mapped:
+                    market_key = mapped.upper()
+            if market_key is None and sym_key:
+                market_key = sym_key.upper()
+            if market_key:
+                legs.append((venue_dom, market_key))
+
+    return list(dict.fromkeys(legs))
+
+
+def _resolve_venue_account_identity(venue_domain: str, env_vars: dict[str, str]) -> str | None:
+    """Return a canonical raw account/wallet string for HMAC fingerprinting (never logged)."""
+    if venue_domain == "lighter:core":
+        acct = env_vars.get("LIGHTER_ACCOUNT_INDEX", "").strip()
+        if acct:
+            return f"lighter:core:idx:{acct}"
+        l1 = env_vars.get("LIGHTER_L1_ADDRESS", "").strip().lower()
+        return f"lighter:core:l1:{l1}" if l1 else None
+    if venue_domain == "lighter:robinhood":
+        acct = (
+            env_vars.get("LIGHTER_RH_ACCOUNT_INDEX", "").strip()
+            or env_vars.get("LIGHTER_ACCOUNT_INDEX", "").strip()
+        )
+        if acct:
+            return f"lighter:robinhood:idx:{acct}"
+        l1 = env_vars.get("LIGHTER_L1_ADDRESS", "").strip().lower()
+        return f"lighter:robinhood:l1:{l1}" if l1 else None
+    if venue_domain == "arcus":
+        addr = env_vars.get("ARCUS_ACCOUNT_ADDRESS", "").strip().lower()
+        if not addr:
+            return None
+        idx = (env_vars.get("ARCUS_ACCOUNT_INDEX", "").strip() or "0")
+        return f"arcus:{addr}:{idx}"
+    if venue_domain in ("hyperliquid", "tradexyz", "entropy"):
+        acct = (
+            env_vars.get("HYPERLIQUID_VAULT_ADDRESS", "").strip().lower()
+            or env_vars.get("HYPERLIQUID_ACCOUNT_ADDRESS", "").strip().lower()
+        )
+        if acct:
+            return f"{venue_domain}:acct:{acct}"
+        agent_raw = env_vars.get("HYPERLIQUID_AGENT_PRIVATE_KEY", "").strip().lower()
+        if agent_raw:
+            agent_norm = agent_raw[2:] if agent_raw.startswith("0x") else agent_raw
+            return f"{venue_domain}:agent:{agent_norm}"
+        return None
+    return None
+
+
+def check_cross_runner_stp(
+    target_tomls: list[Path],
+    cfgs: dict[Path, dict[str, Any]],
+    services_by_toml: dict[Path, dict[str, Any]],
+    feeder_cfg: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect enabled live runners targeting the same (venue/domain, market) on the same account."""
+    violations: list[dict[str, Any]] = []
+    run_salt = secrets.token_bytes(16)
+    seen: dict[tuple[str, str, str], str] = {}
+
+    for toml_path in target_tomls:
+        cfg = cfgs[toml_path]
+        if not _is_live_strategy_cfg(cfg):
+            continue
+        legs = _extract_stp_legs(cfg, feeder_cfg)
+        if not legs:
+            continue
+        svc_info = services_by_toml.get(toml_path.resolve(strict=False))
+        env_vars = _resolve_env_for_toml(toml_path, svc_info)
+        if not env_vars:
+            continue
+        for venue_domain, market_key in legs:
+            raw_identity = _resolve_venue_account_identity(venue_domain, env_vars)
+            if raw_identity is None:
+                continue
+            acct_digest = hmac.new(run_salt, raw_identity.encode("utf-8"), hashlib.sha256).hexdigest()
+            key = (venue_domain, market_key, acct_digest)
+            if key in seen:
+                violations.append({
+                    "check": "cross_runner_stp",
+                    "code": "cross_runner_stp_overlap",
+                    "files": [seen[key], toml_path.name],
+                    "venue": venue_domain,
+                    "market": market_key,
+                    "account_ref": f"hmac:{acct_digest[:8]}",
+                })
+            else:
+                seen[key] = toml_path.name
+    return violations
+
+
 def check_advisory_warnings(
     etc_dir: Path,
     target_tomls: list[Path],
@@ -867,6 +1071,7 @@ def run_preflight_node(
             )
         )
 
+    violations.extend(check_cross_runner_stp(target_tomls, parsed_cfgs, services_by_toml, feeder_cfg))
     warnings = check_advisory_warnings(etc_dir, target_tomls, parsed_cfgs)
 
     return {

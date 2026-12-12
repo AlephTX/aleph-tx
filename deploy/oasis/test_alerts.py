@@ -1,15 +1,29 @@
 """Unit tests for alert rules; run with `make test-python`."""
 
+import io
 import json
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from collections import namedtuple
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
 import monitor
-from alerts import CRITICAL, WARNING, Alerter, evaluate, notify_unit_failure
+from alerts import (
+    CRITICAL,
+    WARNING,
+    Alerter,
+    DeadManHeartbeat,
+    evaluate,
+    notify_unit_failure,
+    parse_heartbeat_interval,
+    redact_url_origin,
+)
 from alerts import main as alerts_main
 from telemetry_store import TelemetryStore
 
@@ -732,6 +746,185 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
             },
         }
         self.assertEqual(alerter.update(evaluate(recovered, summary(), NOW)), [])
+
+
+class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
+    def test_live_and_monitor_systemd_units_wire_onfailure_alert_hook(self):
+        oasis_dir = Path(__file__).resolve().parent
+        for unit in (
+            "aleph-tx-live.service",
+            "aleph-tx-monitor.service",
+            "aleph-tx-arcus-xyz.service",
+        ):
+            src = (oasis_dir / unit).read_text(encoding="utf-8")
+            self.assertIn("OnFailure=aleph-tx-alert@%n.service", src, msg=unit)
+
+    def test_heartbeat_interval_parsing_and_url_redaction(self):
+        self.assertEqual(parse_heartbeat_interval(None), 60.0)
+        self.assertEqual(parse_heartbeat_interval(""), 60.0)
+        self.assertEqual(parse_heartbeat_interval("not-a-number"), 60.0)
+        self.assertEqual(parse_heartbeat_interval("nan"), 60.0)
+        self.assertEqual(parse_heartbeat_interval("inf"), 60.0)
+        self.assertEqual(parse_heartbeat_interval(True), 60.0)
+        self.assertEqual(parse_heartbeat_interval("0"), 15.0)
+        self.assertEqual(parse_heartbeat_interval("-10"), 15.0)
+        self.assertEqual(parse_heartbeat_interval("5"), 15.0)
+        self.assertEqual(parse_heartbeat_interval("14.9"), 15.0)
+        self.assertEqual(parse_heartbeat_interval("15"), 15.0)
+        self.assertEqual(parse_heartbeat_interval("120"), 120.0)
+
+        self.assertIsNone(redact_url_origin(""))
+        self.assertEqual(
+            redact_url_origin("https://user:pass@hc-ping.com/SECRET-UUID?token=TOP_SECRET#frag"),
+            "https://hc-ping.com",
+        )
+        self.assertEqual(
+            redact_url_origin("http://127.0.0.1:9999/ping/SECRET?k=v"),
+            "http://127.0.0.1:9999",
+        )
+        self.assertEqual(redact_url_origin("not-a-url"), "<redacted>")
+
+    def test_heartbeat_disabled_when_url_unset_is_noop(self):
+        calls = []
+        hb = DeadManHeartbeat("", sender=lambda url, timeout: calls.append((url, timeout)))
+        self.assertFalse(hb.enabled)
+        self.assertFalse(hb.maybe_ping(async_send=False))
+        self.assertFalse(hb.ping_once())
+        self.assertEqual(calls, [])
+        st = hb.status()
+        self.assertEqual(st["state"], "disabled")
+        self.assertFalse(st["enabled"])
+        self.assertIsNone(st["target"])
+
+    def test_heartbeat_loopback_server_success_interval_error_and_redaction(self):
+        received = []
+        mode = {"status": 200, "delay": 0.0}
+        gate = threading.Event()
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append((self.command, self.path, self.headers.get("User-Agent")))
+                if mode["delay"] > 0:
+                    gate.wait(timeout=mode["delay"])
+                self.send_response(mode["status"])
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            secret_path = "/ping/SUPER_SECRET_HEARTBEAT_PATH"
+            secret_query = "token=ULTRA_SECRET_QUERY"
+            url = f"http://127.0.0.1:{port}{secret_path}?{secret_query}"
+            now_mono = [100.0]
+            now_wall = [1_796_525_000.0]
+            hb = DeadManHeartbeat(
+                url,
+                interval_sec=30.0,
+                timeout_sec=2.0,
+                clock=lambda: now_mono[0],
+                wall_clock=lambda: now_wall[0],
+            )
+            self.assertEqual(hb.target, f"http://127.0.0.1:{port}")
+            self.assertEqual(hb.status()["state"], "waiting")
+
+            # First ping succeeds against loopback server.
+            self.assertTrue(hb.maybe_ping(async_send=False))
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0][0], "GET")
+            self.assertEqual(received[0][1], f"{secret_path}?{secret_query}")
+            st_ok = hb.status()
+            self.assertEqual(st_ok["state"], "ok")
+            self.assertEqual(st_ok["ok_count"], 1)
+            self.assertEqual(st_ok["consecutive_failures"], 0)
+            self.assertEqual(st_ok["target"], f"http://127.0.0.1:{port}")
+            self.assertNotIn("SUPER_SECRET", json.dumps(st_ok))
+            self.assertNotIn("ULTRA_SECRET", json.dumps(st_ok))
+
+            # Before interval elapses, maybe_ping skips.
+            now_mono[0] = 129.9
+            self.assertFalse(hb.maybe_ping(async_send=False))
+            self.assertEqual(len(received), 1)
+
+            # After interval elapses, 500 error is caught, redacted in logs & status, and never raises.
+            mode["status"] = 500
+            now_mono[0] = 130.0
+            now_wall[0] = 1_796_525_030.0
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertTrue(hb.maybe_ping(async_send=False))
+            log_out = buf.getvalue()
+            self.assertIn(f"http://127.0.0.1:{port}", log_out)
+            self.assertIn("HTTP 500", log_out)
+            self.assertNotIn("SUPER_SECRET", log_out)
+            self.assertNotIn("ULTRA_SECRET", log_out)
+            st_err = hb.status()
+            self.assertEqual(st_err["state"], "error")
+            self.assertEqual(st_err["consecutive_failures"], 1)
+            self.assertEqual(st_err["last_error"], "HTTP 500")
+            self.assertNotIn("SUPER_SECRET", json.dumps(st_err))
+            self.assertNotIn("ULTRA_SECRET", json.dumps(st_err))
+
+            # Non-blocking async_send returns immediately even when server delays.
+            mode["status"] = 200
+            mode["delay"] = 0.5
+            now_mono[0] = 165.0
+            t0 = time.monotonic()
+            self.assertTrue(hb.maybe_ping(async_send=True))
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.15)
+            # While inflight, a second ping is skipped cleanly.
+            now_mono[0] = 250.0
+            self.assertFalse(hb.maybe_ping(async_send=True))
+            gate.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and hb.status()["state"] != "ok":
+                time.sleep(0.01)
+            self.assertEqual(hb.status()["state"], "ok")
+            self.assertEqual(hb.status()["ok_count"], 2)
+        finally:
+            gate.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_alert_loop_triggers_heartbeat_only_on_clean_pass(self):
+        pings = []
+        hb = mock.Mock()
+        hb.maybe_ping.side_effect = lambda: pings.append("ping")
+
+        class _StopLoop(BaseException):
+            pass
+
+        passes = [0]
+
+        def fake_pass(*_args, **_kwargs):
+            passes[0] += 1
+            if passes[0] == 1:
+                raise RuntimeError("transient error")
+            return []
+
+        sleeps = [0]
+
+        def fake_sleep(_sec):
+            sleeps[0] += 1
+            if sleeps[0] >= 2:
+                raise _StopLoop()
+
+        with (
+            mock.patch.object(monitor, "run_alert_pass", side_effect=fake_pass),
+            mock.patch.object(monitor.time, "sleep", side_effect=fake_sleep),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(_StopLoop):
+                monitor.alert_loop(mock.Mock(), Alerter(""), None, hb)
+        self.assertEqual(passes[0], 2)
+        self.assertEqual(pings, ["ping"])
 
 
 if __name__ == "__main__":

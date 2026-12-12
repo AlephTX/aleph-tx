@@ -2,6 +2,7 @@
 Description=AlephTX supervised Lighter live strategy (manual start)
 Wants=network-online.target
 After=network-online.target
+OnFailure=aleph-tx-alert@%n.service
 ConditionPathExists=/etc/aleph-tx/live.toml
 ConditionPathExists=/etc/aleph-tx/live.env
 

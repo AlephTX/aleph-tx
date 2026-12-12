@@ -238,9 +238,11 @@ route-specific admission. These behaviors apply to them and are not specific to
   fresh renewal. Recovery re-checks the synced daily-loss guard before it
   re-arms the lease, and consecutive recovery failures fail closed.
 - **Node preflight audit.** `deploy/oasis/preflight_node.py --check` verifies
-  cross-process Lighter API key-slot uniqueness, `feeder.toml` alignment, state
-  and ledger writability and systemd drop-in consistency. The installer runs it
-  before switching `current` and rolls back on failure.
+  cross-process Lighter API key-slot uniqueness, cross-runner same-account STP
+  overlap, `feeder.toml` alignment, state and ledger writability and systemd
+  drop-in consistency. `deploy/oasis/install.sh` runs it by default right after
+  switching `current` (auto-rolling back on failure) and can only be bypassed
+  explicitly with `ALEPH_RUN_PREFLIGHT_CHECK=0`.
 - **Restart budget.** The basis and turnover `--canary-preflight` commands
   compare current route equity with the persisted UTC daily-loss budget.
   Preflight leaves the checkpoint untouched. Live startup records a same-day

@@ -1,6 +1,7 @@
 [Unit]
 Description=AlephTX read-only loopback dashboard
 After=aleph-tx-feeder.service
+OnFailure=aleph-tx-alert@%n.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

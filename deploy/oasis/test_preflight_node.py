@@ -701,6 +701,291 @@ ExecStart=/opt/aleph-tx/current/bin/arcus_lighter_basis --canary {cfg_path} --en
             self.assertFalse(rep_bad["passed"])
             self.assertIn("missing_arcus_feeder_symbol", {v["code"] for v in rep_bad["violations"]})
 
+    def test_cross_runner_stp_overlap_detects_collision_and_redacts_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            quota_dir = var_lib / "shared_lighter_quota"
+            port_dir = var_lib / "shared_portfolio"
+            runner2_dir = var_lib / "arcus_lighter_mu"
+            runner2_dir.mkdir(parents=True, exist_ok=True)
+
+            shared_arcus_wallet = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01"
+            shared_lighter_acct = "999001"
+            (etc / "arcus_core_mu.env").write_text(
+                "\n".join([
+                    f"LIGHTER_ACCOUNT_INDEX={shared_lighter_acct}",
+                    "LIGHTER_API_KEY_INDEX=6",
+                    f"ARCUS_ACCOUNT_ADDRESS={shared_arcus_wallet}",
+                    "ARCUS_ACCOUNT_INDEX=0",
+                    "ARCUS_API_PRIVATE_KEY=0xSECRET_ARCUS_KEY_1",
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            # Second live runner targeting BOTH same Arcus MU-USD and Lighter Core market 164 on the same accounts
+            # (with distinct API key slot 7 so key-slot audit passes and STP overlap is isolated).
+            (etc / "arcus_lighter_mu.env").write_text(
+                "\n".join([
+                    f"LIGHTER_ACCOUNT_INDEX={shared_lighter_acct}",
+                    "LIGHTER_API_KEY_INDEX=7",
+                    f"ARCUS_ACCOUNT_ADDRESS={shared_arcus_wallet.lower()}",
+                    "ARCUS_ACCOUNT_INDEX=0",
+                    "ARCUS_API_PRIVATE_KEY=0xSECRET_ARCUS_KEY_2",
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            (etc / "arcus_lighter_mu_20.toml").write_text(
+                f"""
+hl_dex = "arcus"
+hl_coin = "MU-USD"
+lighter_market_id = 164
+lighter_symbol = "MU"
+dry_run = false
+live_enabled = true
+journal_path = "{runner2_dir}/journal.ndjson"
+daily_loss_state_path = "{runner2_dir}/daily_loss.json"
+is_telemetry_path = "{runner2_dir}/is.ndjson"
+
+[shm_book_feed]
+enabled = true
+symbol_id = 1006
+entropy_exchange_id = 7
+lighter_exchange_id = 2
+
+[lighter_budget]
+shared_quota_dir = "{quota_dir}"
+
+[portfolio_cap]
+ledger_path = "{port_dir}/shared.json"
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-arcus-lighter-mu.service").write_text(
+                f"""
+[Service]
+User=
+ProtectSystem=strict
+ReadWritePaths={runner2_dir} {quota_dir} {port_dir}
+ExecStartPre=/opt/aleph-tx/current/bin/arcus_lighter_basis --check {etc}/arcus_lighter_mu_20.toml
+ExecStart=/opt/aleph-tx/current/bin/arcus_lighter_basis --canary \\
+  {etc}/arcus_lighter_mu_20.toml --env {etc}/arcus_lighter_mu.env
+""".lstrip(),
+                encoding="utf-8",
+            )
+
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep["passed"])
+            stp_violations = [v for v in rep["violations"] if v["code"] == "cross_runner_stp_overlap"]
+            self.assertEqual(
+                {(v["venue"], v["market"]) for v in stp_violations},
+                {("arcus", "MU-USD"), ("lighter:core", "market:164")},
+            )
+            for v in stp_violations:
+                self.assertTrue(v["account_ref"].startswith("hmac:"))
+                self.assertEqual(v["files"], ["arcus_core_mu_20.toml", "arcus_lighter_mu_20.toml"])
+            serialized = json.dumps(rep).lower()
+            self.assertNotIn(shared_lighter_acct, serialized)
+            self.assertNotIn(shared_arcus_wallet.lower(), serialized)
+            self.assertNotIn("secret_arcus_key", serialized)
+
+            # Turning the second runner to dry_run=true / live_enabled=false clears the STP overlap.
+            (etc / "arcus_lighter_mu_20.toml").write_text(
+                (etc / "arcus_lighter_mu_20.toml")
+                .read_text(encoding="utf-8")
+                .replace("dry_run = false", "dry_run = true")
+                .replace("live_enabled = true", "live_enabled = false"),
+                encoding="utf-8",
+            )
+            rep_dry = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_dry["passed"], rep_dry["violations"])
+
+    def test_cross_runner_stp_allows_distinct_accounts_domains_or_markets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            quota_dir = var_lib / "shared_lighter_quota"
+            port_dir = var_lib / "shared_portfolio"
+            runner2_dir = var_lib / "arcus_lighter_mu"
+            runner2_dir.mkdir(parents=True, exist_ok=True)
+
+            # Distinct accounts targeting the exact same (arcus, MU-USD) and (lighter:core, market:164) pass.
+            (etc / "arcus_core_mu.env").write_text(
+                "\n".join([
+                    "LIGHTER_ACCOUNT_INDEX=999001",
+                    "LIGHTER_API_KEY_INDEX=6",
+                    "ARCUS_ACCOUNT_ADDRESS=0x1111111111111111111111111111111111111111",
+                    "ARCUS_ACCOUNT_INDEX=0",
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            (etc / "arcus_lighter_mu.env").write_text(
+                "\n".join([
+                    "LIGHTER_ACCOUNT_INDEX=999002",
+                    "LIGHTER_API_KEY_INDEX=6",
+                    "ARCUS_ACCOUNT_ADDRESS=0x1111111111111111111111111111111111111111",
+                    "ARCUS_ACCOUNT_INDEX=1",
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            (etc / "arcus_lighter_mu_20.toml").write_text(
+                f"""
+hl_dex = "arcus"
+hl_coin = "MU-USD"
+lighter_market_id = 164
+lighter_symbol = "MU"
+dry_run = false
+live_enabled = true
+journal_path = "{runner2_dir}/journal.ndjson"
+daily_loss_state_path = "{runner2_dir}/daily_loss.json"
+is_telemetry_path = "{runner2_dir}/is.ndjson"
+
+[shm_book_feed]
+enabled = true
+symbol_id = 1006
+entropy_exchange_id = 7
+lighter_exchange_id = 2
+
+[lighter_budget]
+shared_quota_dir = "{quota_dir}"
+
+[portfolio_cap]
+ledger_path = "{port_dir}/shared.json"
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-arcus-lighter-mu.service").write_text(
+                f"""
+[Service]
+User=
+ProtectSystem=strict
+ReadWritePaths={runner2_dir} {quota_dir} {port_dir}
+ExecStart=/opt/aleph-tx/current/bin/arcus_lighter_basis --canary \\
+  {etc}/arcus_lighter_mu_20.toml --env {etc}/arcus_lighter_mu.env
+""".lstrip(),
+                encoding="utf-8",
+            )
+
+            # Also enable xyz_lighter_nvda_20.toml live on the SAME Lighter account 999001 but DISTINCT market 110.
+            (etc / "xyz_lighter_nvda_20.toml").write_text(
+                (etc / "xyz_lighter_nvda_20.toml")
+                .read_text(encoding="utf-8")
+                .replace("dry_run = true", "dry_run = false")
+                .replace("live_enabled = false", "live_enabled = true"),
+                encoding="utf-8",
+            )
+
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep["passed"], rep["violations"])
+
+            # Distinct Lighter domain (robinhood vs core) on same market_id and account also passes.
+            (etc / "feeder.toml").write_text(
+                (etc / "feeder.toml").read_text(encoding="utf-8")
+                + '\n[lighter_robinhood]\nfeeder_enabled = true\nfeeder_symbols = { MU = "164" }\n',
+                encoding="utf-8",
+            )
+            (etc / "arcus_lighter_mu.env").write_text(
+                "\n".join([
+                    "LIGHTER_ACCOUNT_INDEX=999001",
+                    "LIGHTER_API_KEY_INDEX=7",
+                    "ARCUS_ACCOUNT_ADDRESS=0x2222222222222222222222222222222222222222",
+                    "ARCUS_ACCOUNT_INDEX=0",
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            (etc / "arcus_lighter_mu_20.toml").write_text(
+                'lighter_domain = "robinhood"\n'
+                + (etc / "arcus_lighter_mu_20.toml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rep_dom = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_dom["passed"], rep_dom["violations"])
+
+    def test_cross_runner_stp_detects_hyperliquid_wallet_overlap_with_distinct_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            quota_dir = var_lib / "shared_lighter_quota"
+            port_dir = var_lib / "shared_portfolio"
+            r2_dir = var_lib / "xyz_nvda_second"
+            r2_dir.mkdir(parents=True, exist_ok=True)
+
+            shared_hl_wallet = "0xDeAdBeEf00000000000000000000000000001234"
+            # Enable xyz_lighter_nvda_20.toml live and add a second live TradeXYZ NVDA runner
+            # with a DIFFERENT agent key and DIFFERENT Lighter account, but SAME HL master wallet.
+            (etc / "xyz_lighter_nvda_20.toml").write_text(
+                (etc / "xyz_lighter_nvda_20.toml")
+                .read_text(encoding="utf-8")
+                .replace("dry_run = true", "dry_run = false")
+                .replace("live_enabled = false", "live_enabled = true"),
+                encoding="utf-8",
+            )
+            (etc / "xyz_lighter_nvda.env").write_text(
+                (etc / "xyz_lighter_nvda.env").read_text(encoding="utf-8")
+                + f"HYPERLIQUID_ACCOUNT_ADDRESS={shared_hl_wallet}\n"
+                + "HYPERLIQUID_AGENT_PRIVATE_KEY=0x" + "11" * 32 + "\n",
+                encoding="utf-8",
+            )
+            (etc / "xyz_nvda_second.env").write_text(
+                "\n".join([
+                    "LIGHTER_ACCOUNT_INDEX=999099",
+                    "LIGHTER_API_KEY_INDEX=2",
+                    f"HYPERLIQUID_ACCOUNT_ADDRESS={shared_hl_wallet.lower()}",
+                    "HYPERLIQUID_AGENT_PRIVATE_KEY=0x" + "22" * 32,
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            (etc / "xyz_nvda_second.toml").write_text(
+                f"""
+hl_dex = "xyz"
+hl_coin = "xyz:NVDA"
+lighter_market_id = 110
+lighter_symbol = "NVDA"
+dry_run = false
+live_enabled = true
+journal_path = "{r2_dir}/journal.ndjson"
+daily_loss_state_path = "{r2_dir}/daily_loss.json"
+is_telemetry_path = "{r2_dir}/is.ndjson"
+
+[lighter_budget]
+shared_quota_dir = "{quota_dir}"
+
+[portfolio_cap]
+ledger_path = "{port_dir}/shared_portfolio_gross.json"
+
+[shm_book_feed]
+enabled = true
+symbol_id = 1003
+entropy_exchange_id = 10
+lighter_exchange_id = 2
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-xyz-nvda-second.service").write_text(
+                f"""
+[Service]
+User=
+ProtectSystem=strict
+ReadWritePaths={r2_dir} {quota_dir} {port_dir}
+ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
+  {etc}/xyz_nvda_second.toml --env {etc}/xyz_nvda_second.env
+""".lstrip(),
+                encoding="utf-8",
+            )
+            rep = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep["passed"])
+            stp_violations = [v for v in rep["violations"] if v["code"] == "cross_runner_stp_overlap"]
+            self.assertEqual(len(stp_violations), 1)
+            self.assertEqual(stp_violations[0]["venue"], "tradexyz")
+            self.assertEqual(stp_violations[0]["market"], "XYZ:NVDA")
+            self.assertTrue(stp_violations[0]["account_ref"].startswith("hmac:"))
+            serialized = json.dumps(rep).lower()
+            self.assertNotIn(shared_hl_wallet.lower(), serialized)
+            self.assertNotIn("11" * 16, serialized)
+            self.assertNotIn("22" * 16, serialized)
+
 
 if __name__ == "__main__":
     unittest.main()
