@@ -352,6 +352,9 @@ class TelemetryStore:
     def __init__(self, db_path, source_dir):
         self.lock = threading.RLock()
         self.source_dir = Path(source_dir)
+        self.corrupt_lines = 0
+        self.truncated_files = 0
+        self._truncated_marks: dict[str, tuple[int, int, int]] = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.create_aggregate("decimal_sum", 1, DecimalSum)
@@ -406,6 +409,14 @@ class TelemetryStore:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
+
+    @locked
+    def ingest_health(self):
+        """Return cumulative ingest anomaly counters observed by this store."""
+        return {
+            "corrupt_lines": self.corrupt_lines,
+            "truncated_files": self.truncated_files,
+        }
 
     # ── ingest ──────────────────────────────────────────────────────────
     @locked
@@ -489,10 +500,17 @@ class TelemetryStore:
         # created before per-record deduplication was introduced.
         offset = row["offset"] if row else 0
         try:
-            if path.stat().st_size <= offset:
-                return 0
             with path.open("rb") as handle:
                 stat = os.fstat(handle.fileno())
+                if stat.st_size < offset:
+                    mark = (stat.st_ino, stat.st_size, offset)
+                    if self._truncated_marks.get(path.name) != mark:
+                        self._truncated_marks[path.name] = mark
+                        self.truncated_files += 1
+                    return 0
+                self._truncated_marks.pop(path.name, None)
+                if stat.st_size == offset:
+                    return 0
                 handle.seek(offset)
                 records = _read_record_batch(handle, max_bytes, stat.st_size)
         except FileNotFoundError:
@@ -501,6 +519,7 @@ class TelemetryStore:
             return 0
         session_id = path.stem
         count = 0
+        corrupt = 0
         self.db.execute("BEGIN IMMEDIATE")
         try:
             position = offset
@@ -509,10 +528,13 @@ class TelemetryStore:
                 try:
                     record = json.loads(raw)
                 except ValueError:
+                    corrupt += 1
                     continue
                 if isinstance(record, dict):
                     self._apply(session_id, line_offset, record)
                     count += 1
+                else:
+                    corrupt += 1
             self.db.execute("INSERT INTO ingest_offsets VALUES (?,?,?) ON CONFLICT(file) DO UPDATE "
                             "SET inode=excluded.inode, offset=excluded.offset",
                             (path.name, stat.st_ino, position))
@@ -520,6 +542,7 @@ class TelemetryStore:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
+        self.corrupt_lines += corrupt
         return count
 
     def _apply(self, sid, offset, record):

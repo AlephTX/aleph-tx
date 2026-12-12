@@ -607,6 +607,7 @@ class LiveStopScopeTest(unittest.TestCase):
                 self.assertTrue(all(entry["label"] for entry in live_units))
                 self.assertIn("depth", payload)
                 self.assertIsInstance(payload["depth"], list)
+                self.assertEqual(payload["ingest_health"], {"corrupt_lines": 0, "truncated_files": 0})
             finally:
                 srv.shutdown()
                 srv.server_close()

@@ -155,6 +155,11 @@ export interface LiveUnit {
   label: string
 }
 
+export interface IngestHealth {
+  corrupt_lines: number
+  truncated_files: number
+}
+
 export interface StatusResp {
   host: string
   checked_at: string
@@ -167,6 +172,7 @@ export interface StatusResp {
   flywheel?: FlywheelStatus | null
   clock?: ClockStatus | null
   cpu_stat?: CpuStatStatus | null
+  ingest_health?: IngestHealth
   control_enabled: boolean
   alerts?: Alert[]
   /** Units the emergency stop covers; absent on servers older than the live_units contract. */

@@ -58,13 +58,14 @@ function cpuBadge(cpu: CpuStatStatus): { tone: BadgeTone; label: string; title: 
       title: `cgroup cpu.stat unavailable: ${cpu.error ?? 'unknown'}`,
     }
   }
-  const throttled = cpu.nr_throttled ?? 0
-  const ms = cpu.throttled_ms ?? 0
+  const throttled = cpu.nr_throttled != null && Number.isFinite(cpu.nr_throttled) ? cpu.nr_throttled : 0
+  const ms = cpu.throttled_ms != null && Number.isFinite(cpu.throttled_ms) ? cpu.throttled_ms : null
+  const msTitle = ms != null ? ms.toFixed(2) : '—'
   const tone: BadgeTone = throttled > 0 ? 'warn' : 'ok'
   return {
     tone,
     label: throttled > 0 ? `CPU 节流 ${num(throttled, 0)}次 (${num(ms, 1)}ms)` : 'CPU 节流 0',
-    title: `cgroup ${cpu.path ?? ''} nr_throttled=${throttled} throttled_ms=${ms.toFixed(2)}`,
+    title: `cgroup ${cpu.path ?? ''} nr_throttled=${throttled} throttled_ms=${msTitle}`,
   }
 }
 

@@ -541,7 +541,7 @@ def parse_heartbeat_interval(raw, default=HEARTBEAT_DEFAULT_INTERVAL_SEC):
 
 
 def redact_url_origin(url):
-    """Return scheme://host[:port] only, stripping credentials, path tokens, query and fragment."""
+    """Return scheme://host[:port] only for http/https URLs, stripping credentials, path tokens, query and fragment."""
     raw = str(url or "").strip()
     if not raw:
         return None
@@ -552,7 +552,7 @@ def redact_url_origin(url):
         port = parts.port
     except ValueError:
         return "<redacted>"
-    if not scheme or not host:
+    if scheme not in ("http", "https") or not host:
         return "<redacted>"
     host_display = f"[{host}]" if ":" in host else host
     return f"{scheme}://{host_display}:{port}" if port is not None else f"{scheme}://{host_display}"
@@ -590,38 +590,44 @@ class DeadManHeartbeat:
 
     @staticmethod
     def _send(url, timeout_sec):
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            raise ValueError("unsupported heartbeat scheme")
         request = Request(
             url,
             method="GET",
             headers={"User-Agent": "AlephTX-monitor/1.0"},
         )
-        host = (urlsplit(url).hostname or "").lower()
+        host = (parts.hostname or "").lower()
         opener = build_opener(ProxyHandler({})).open if host in ("127.0.0.1", "localhost", "::1") else urlopen
         with opener(request, timeout=timeout_sec) as response:
             response.read(256)
 
     def _run_ping(self):
         try:
-            self.sender(self.url, self.timeout_sec)
-        except Exception as exc:  # dead-man ping failure must never disrupt monitoring
-            err_label = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
-            now_ms = int(self.wall_clock() * 1000)
+            try:
+                self.sender(self.url, self.timeout_sec)
+            except Exception as exc:  # dead-man ping failure must never disrupt monitoring
+                err_label = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+                now_ms = int(self.wall_clock() * 1000)
+                with self._lock:
+                    self._consecutive_failures += 1
+                    self._last_error = err_label
+                    self._last_error_ms = now_ms
+                print(f"dead-man heartbeat failed ({self.target}): {err_label}", flush=True)
+                return False
+            else:
+                now_ms = int(self.wall_clock() * 1000)
+                with self._lock:
+                    self._ok_count += 1
+                    self._consecutive_failures = 0
+                    self._last_ok_ms = now_ms
+                    self._last_error = None
+                return True
+        finally:
             with self._lock:
-                self._consecutive_failures += 1
-                self._last_error = err_label
-                self._last_error_ms = now_ms
                 self._inflight = False
-            print(f"dead-man heartbeat failed ({self.target}): {err_label}", flush=True)
-            return False
-        else:
-            now_ms = int(self.wall_clock() * 1000)
-            with self._lock:
-                self._ok_count += 1
-                self._consecutive_failures = 0
-                self._last_ok_ms = now_ms
-                self._last_error = None
-                self._inflight = False
-            return True
 
     def ping_once(self):
         """Send one heartbeat synchronously; returns False when disabled or on failure."""
@@ -647,7 +653,12 @@ class DeadManHeartbeat:
             self._last_attempt_mono = now_mono
             self._inflight = True
         if async_send:
-            threading.Thread(target=self._run_ping, name="alephtx-heartbeat", daemon=True).start()
+            try:
+                threading.Thread(target=self._run_ping, name="alephtx-heartbeat", daemon=True).start()
+            except BaseException:
+                with self._lock:
+                    self._inflight = False
+                raise
             return True
         self._run_ping()
         return True

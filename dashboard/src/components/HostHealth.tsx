@@ -54,13 +54,17 @@ export function HostHealth({
 }) {
   const clockOk = clock?.state === 'ok'
   const clockSynced = clockOk && clock?.synchronized !== false
+  const worstBoundMs =
+    clock?.worst_case_utc_bound_ms != null && Number.isFinite(clock.worst_case_utc_bound_ms)
+      ? clock.worst_case_utc_bound_ms
+      : null
   const clockTone: BadgeTone = !clock
     ? 'idle'
     : !clockOk
       ? 'warn'
       : !clockSynced
         ? 'bad'
-        : (clock.worst_case_utc_bound_ms ?? 0) >= 50
+        : (worstBoundMs ?? 0) >= 50
           ? 'warn'
           : 'ok'
 
@@ -84,14 +88,16 @@ export function HostHealth({
   const fwProgress = flywheel?.progress
   const fwQueue = fwProgress?.queue
   const fwQuarantine = fwProgress?.quarantine
+  const fwQuarantineUnavailable = fwQuarantine?.unavailable === true
   const fwFailed = (flywheel?.upload_failure_count ?? 0) > 0 || (flywheel?.seal_failure_count ?? 0) > 0 || (fwQueue?.rejected_count ?? 0) > 0
   const fwTone: BadgeTone = !flywheel
     ? 'idle'
-    : fwFailed || flywheel.backoff_active
+    : fwFailed || flywheel.backoff_active || fwQuarantineUnavailable || flywheel.journal_state === 'unavailable'
       ? 'warn'
-      : flywheel.journal_state === 'unavailable'
-        ? 'warn'
-        : 'ok'
+      : 'ok'
+  const quarantineValue = fwQuarantineUnavailable
+    ? '不可用'
+    : `${num(fwQuarantine?.file_count, 0)} (${formatBytes(fwQuarantine?.total_bytes)})`
 
   return (
     <Card title="宿主机健康与采集归档飞轮 (Clock / CPU / Disk / Flywheel)">
@@ -109,8 +115,8 @@ export function HostHealth({
               <MetricRow label="System Offset" value={formatMs(clock.offset_s)} />
               <MetricRow
                 label="最坏 UTC 误差界"
-                value={clock.worst_case_utc_bound_ms != null ? `${clock.worst_case_utc_bound_ms.toFixed(2)} ms` : '—'}
-                valueClass={(clock.worst_case_utc_bound_ms ?? 0) >= 50 ? 'text-warn' : 'text-up'}
+                value={worstBoundMs != null ? `${worstBoundMs.toFixed(2)} ms` : '—'}
+                valueClass={(worstBoundMs ?? 0) >= 50 ? 'text-warn' : 'text-up'}
               />
               <MetricRow label="Root Delay" value={formatMs(clock.root_delay_s)} />
               <MetricRow label="Root Dispersion" value={formatMs(clock.root_dispersion_s)} />
@@ -201,18 +207,21 @@ export function HostHealth({
                   ? 'Drive 退避中'
                   : fwFailed
                     ? '存在异常'
-                    : '正常'}
+                    : fwQuarantineUnavailable || flywheel.journal_state === 'unavailable'
+                      ? '探针不可用'
+                      : '正常'}
             </Badge>
           </div>
           {flywheel ? (
             <div className="space-y-1">
               <MetricRow
                 label="待归档队列 / 隔离区"
-                value={`${num(fwQueue?.pending_count, 0)} 份 / ${num(fwQuarantine?.file_count, 0)} (${formatBytes(fwQuarantine?.total_bytes)})`}
+                value={`${num(fwQueue?.pending_count, 0)} 份 / ${quarantineValue}`}
+                valueClass={fwQuarantineUnavailable ? 'text-warn' : ''}
               />
               <MetricRow
-                label="上传失败 / 封存失败"
-                value={`${num(flywheel.upload_failure_count, 0)} / ${num(fwQueue?.rejected_count ?? flywheel.seal_failure_count, 0)}`}
+                label="上传失败 / 封存失败 / 队列拒收"
+                value={`${num(flywheel.upload_failure_count, 0)} / ${num(flywheel.seal_failure_count, 0)} / ${num(fwQueue?.rejected_count, 0)}`}
                 valueClass={fwFailed ? 'text-warn' : ''}
               />
               <MetricRow

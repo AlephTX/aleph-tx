@@ -958,6 +958,7 @@ class Handler(BaseHTTPRequestHandler):
                     "flywheel": flywheel_status(),
                     "clock": chrony_status(),
                     "cpu_stat": cgroup_cpu_status(),
+                    "ingest_health": store.ingest_health(),
                     "control_enabled": bool(CONTROL_TOKEN),
                     "alerts": srv.alerter.snapshot()}
         if route == "/api/alerts":

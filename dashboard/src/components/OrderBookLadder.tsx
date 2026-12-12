@@ -46,20 +46,22 @@ function restingOrdersForSide(
     if (o.side !== side) continue
     if (o.status !== 'open' && o.status !== 'partial') continue
     if (!priceMatches(o.price, matchPrice)) continue
-    const remaining = Math.max(0, o.size - o.filled)
-    total += remaining > 0 ? remaining : o.size
+    const filled = Number.isFinite(o.filled) ? Math.max(0, o.filled) : 0
+    const remaining = Number.isFinite(o.size) ? Math.max(0, o.size - filled) : 0
+    if (remaining <= 0) continue
+    total += remaining
     count += 1
   }
   return { size: total, count }
 }
 
 function buildRows(
-  levels: DepthLevel[],
+  levels: DepthLevel[] | undefined,
   side: 'buy' | 'sell',
   eligibleOrders: Order[] | undefined,
 ): LadderRow[] {
   let cumulative = 0
-  return levels.slice(0, 5).map((lvl, idx) => {
+  return (levels ?? []).slice(0, 5).map((lvl, idx) => {
     cumulative += lvl.size
     const own = restingOrdersForSide(eligibleOrders, side, lvl.price)
     return {
@@ -130,11 +132,13 @@ export function OrderBookLadder({
 
   const eligibleOrders = useMemo(() => {
     if (!activeBook || !orders || orders.length === 0) return []
-    const resting = orders.filter((o) => o.status === 'open' || o.status === 'partial')
-    if (!sessionVenue && !sessionSymbol) return resting
-    const venueMatch = !sessionVenue || normToken(activeBook.venue) === normToken(sessionVenue)
-    const symbolMatch = !sessionSymbol || normToken(activeBook.symbol) === normToken(sessionSymbol)
-    return venueMatch && symbolMatch ? resting : []
+    const normSessionVenue = normToken(sessionVenue)
+    const normSessionSymbol = normToken(sessionSymbol)
+    if (!normSessionVenue || !normSessionSymbol) return []
+    const venueMatch = normToken(activeBook.venue) === normSessionVenue
+    const symbolMatch = normToken(activeBook.symbol) === normSessionSymbol
+    if (!venueMatch || !symbolMatch) return []
+    return orders.filter((o) => o.status === 'open' || o.status === 'partial')
   }, [activeBook, orders, sessionVenue, sessionSymbol])
 
   const askRows = useMemo(

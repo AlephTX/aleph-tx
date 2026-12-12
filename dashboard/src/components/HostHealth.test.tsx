@@ -216,4 +216,121 @@ describe('HostHealth, StatusBar telemetry, and Risk defense/quota rendering', ()
     expect(screen.getByTestId('risk-defense-badges').textContent).toContain('halt')
     expect(screen.getByTestId('risk-defense-badges').textContent).toContain('25')
   })
+
+  it('does not mask seal_failure_count behind rejected_count=0, surfaces quarantine.unavailable, and guards non-finite numbers', () => {
+    render(
+      <HostHealth
+        clock={{
+          state: 'ok',
+          offset_s: Number.NaN,
+          worst_case_utc_bound_ms: Number.POSITIVE_INFINITY,
+          synchronized: true,
+        }}
+        cpuStat={SAMPLE_STATUS.cpu_stat}
+        disk={SAMPLE_STATUS.disk}
+        flywheel={{
+          backoff_active: false,
+          journal_state: 'ok',
+          upload_failure_count: 0,
+          seal_failure_count: 2,
+          drive_rate_limit_count: 0,
+          drive_deferred_count: 0,
+          progress: {
+            active: [],
+            unavailable: [],
+            queue: {
+              pending_count: 1,
+              oldest: null,
+              rejected_count: 0,
+              rejected_bytes: 0,
+              rejected: [],
+              unavailable: [],
+            },
+            quarantine: {
+              file_count: 0,
+              total_bytes: 0,
+              unavailable: true,
+            },
+          },
+        }}
+      />,
+    )
+
+    const clockBox = screen.getByTestId('host-health-clock')
+    expect(clockBox.textContent).not.toContain('Infinity')
+    expect(clockBox.textContent).not.toContain('NaN')
+
+    const fwBox = screen.getByTestId('host-health-flywheel')
+    expect(fwBox.textContent).toContain('存在异常')
+    expect(fwBox.textContent).toContain('0 / 2 / 0')
+    expect(fwBox.textContent).toContain('1 份 / 不可用')
+    expect(fwBox.textContent).not.toContain('0 (0 B)')
+
+    cleanup()
+
+    // Quarantine unavailable alone (with zero failures and no backoff) elevates flywheel badge to warn / 探针不可用.
+    render(
+      <HostHealth
+        clock={SAMPLE_STATUS.clock}
+        cpuStat={SAMPLE_STATUS.cpu_stat}
+        disk={SAMPLE_STATUS.disk}
+        flywheel={{
+          backoff_active: false,
+          journal_state: 'ok',
+          upload_failure_count: 0,
+          seal_failure_count: 0,
+          drive_rate_limit_count: 0,
+          drive_deferred_count: 0,
+          progress: {
+            active: [],
+            unavailable: [],
+            queue: {
+              pending_count: 0,
+              oldest: null,
+              rejected_count: 0,
+              rejected_bytes: 0,
+              rejected: [],
+              unavailable: [],
+            },
+            quarantine: {
+              file_count: 0,
+              total_bytes: 0,
+              unavailable: true,
+            },
+          },
+        }}
+      />,
+    )
+    const fwUnavailBox = screen.getByTestId('host-health-flywheel')
+    expect(fwUnavailBox.textContent).toContain('探针不可用')
+    expect(fwUnavailBox.textContent).toContain('0 份 / 不可用')
+    expect(fwUnavailBox.innerHTML).toContain('text-warn')
+
+    cleanup()
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <StatusBar
+          status={{
+            ...SAMPLE_STATUS,
+            cpu_stat: {
+              state: 'ok',
+              path: '/sys/fs/cgroup/cpu.stat',
+              nr_throttled: 2,
+              throttled_ms: Number.NaN,
+            },
+          }}
+          error={null}
+          updatedAt={Date.now()}
+          sessionStarted={null}
+          sessionStopped={null}
+        />
+      </QueryClientProvider>,
+    )
+    const strip = screen.getByTestId('statusbar-host-telemetry')
+    expect(strip.textContent).toContain('CPU 节流 2次 (—ms)')
+    expect(strip.textContent).not.toContain('NaN')
+    expect(strip.innerHTML).toContain('throttled_ms=—')
+  })
 })

@@ -56,6 +56,8 @@ feeder_symbols = { MU = "MU-USD" }
                 "LIGHTER_ACCOUNT_INDEX=999001",
                 "LIGHTER_API_KEY_INDEX=6",
                 "LIGHTER_PRIVATE_KEY=0xSECRET_MU_KEY_DO_NOT_LEAK",
+                "ARCUS_ACCOUNT_ADDRESS=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ARCUS_ACCOUNT_INDEX=0",
             ])
             + "\n",
             encoding="utf-8",
@@ -868,6 +870,11 @@ ExecStart=/opt/aleph-tx/current/bin/arcus_lighter_basis --canary \\
             )
 
             # Also enable xyz_lighter_nvda_20.toml live on the SAME Lighter account 999001 but DISTINCT market 110.
+            (etc / "xyz_lighter_nvda.env").write_text(
+                (etc / "xyz_lighter_nvda.env").read_text(encoding="utf-8")
+                + "HYPERLIQUID_ACCOUNT_ADDRESS=0x3333333333333333333333333333333333333333\n",
+                encoding="utf-8",
+            )
             (etc / "xyz_lighter_nvda_20.toml").write_text(
                 (etc / "xyz_lighter_nvda_20.toml")
                 .read_text(encoding="utf-8")
@@ -979,12 +986,286 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
             stp_violations = [v for v in rep["violations"] if v["code"] == "cross_runner_stp_overlap"]
             self.assertEqual(len(stp_violations), 1)
             self.assertEqual(stp_violations[0]["venue"], "tradexyz")
-            self.assertEqual(stp_violations[0]["market"], "XYZ:NVDA")
+            self.assertEqual(stp_violations[0]["market"], "NVDA")
             self.assertTrue(stp_violations[0]["account_ref"].startswith("hmac:"))
             serialized = json.dumps(rep).lower()
             self.assertNotIn(shared_hl_wallet.lower(), serialized)
             self.assertNotIn("11" * 16, serialized)
             self.assertNotIn("22" * 16, serialized)
+
+    def test_stp_leg_extraction_canonicalizes_hip3_arcus_public_symbols_lighter_and_skips_disabled(self) -> None:
+        feeder_cfg = {
+            "symbols": {"NVDA": 1003, "MU": 1006, "BTC": 1001},
+            "tradexyz": {"feeder_public_symbols": {"NVDA": "xyz:NVDA"}},
+            "entropy": {"feeder_public_symbols": {"TSLA": "io:TSLA"}},
+            "arcus": {"feeder_public_symbols": {"MU": "MU-USD"}},
+            "lighter": {"feeder_public_symbols": {"NVDA": "110"}},
+        }
+        # All TradeXYZ NVDA encodings collapse to ("tradexyz", "NVDA").
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"hl_dex": "xyz", "hl_coin": "xyz:NVDA"}, feeder_cfg),
+            [("tradexyz", "NVDA")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"hl_dex": "xyz", "hl_coin": "NVDA"}, feeder_cfg),
+            [("tradexyz", "NVDA")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"hl_coin": "xyz:NVDA"}, feeder_cfg),
+            [("tradexyz", "NVDA")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs(
+                {"arms": [{"symbol": "NVDA", "target_exchange_id": 10}]},
+                feeder_cfg,
+            ),
+            [("tradexyz", "NVDA")],
+        )
+
+        # Entropy io: inference works for top-level hl_coin and inventory_hedge.coin.
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"hl_coin": "io:TSLA"}, feeder_cfg),
+            [("entropy", "TSLA")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"inventory_hedge": {"coin": "io:TSLA"}}, feeder_cfg),
+            [("entropy", "TSLA")],
+        )
+
+        # Arcus canonicalization matches MU vs MU-USD across feeder_public_symbols and fallback.
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"arcus_symbol": "MU"}, feeder_cfg),
+            [("arcus", "MU-USD")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"arcus_symbol": "MU"}, None),
+            [("arcus", "MU-USD")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs(
+                {"arms": [{"symbol": "MU", "target_exchange_id": 7}]},
+                feeder_cfg,
+            ),
+            [("arcus", "MU-USD")],
+        )
+
+        # Independent lighter_rh_market_id and lighter_market_id are both extracted, plus fallbacks.
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"lighter_rh_market_id": 15, "lighter_market_id": 110}, feeder_cfg),
+            [("lighter:robinhood", "market:15"), ("lighter:core", "market:110")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"lighter": {"market_id": 77}}, feeder_cfg),
+            [("lighter:core", "market:77")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs({"market_id": 88}, feeder_cfg),
+            [("lighter:core", "market:88")],
+        )
+
+        # Disabled arms are skipped; active arms are kept.
+        self.assertEqual(
+            preflight_node._extract_stp_legs(
+                {
+                    "arms": [
+                        {"symbol": "NVDA", "target_exchange_id": 10, "enabled": False},
+                        {"symbol": "MU", "target_exchange_id": 7, "dry_run": True},
+                        {"symbol": "TSLA", "target_exchange_id": 9, "live_enabled": False},
+                        {"symbol": "NVDA", "target_exchange_id": 2},
+                    ]
+                },
+                feeder_cfg,
+            ),
+            [("lighter:core", "market:110")],
+        )
+
+        # Rust `Option<HedgeLimits>` has no `enabled` field: presence activates hedge unless quant/enabled=false.
+        self.assertEqual(
+            preflight_node._extract_stp_legs(
+                {
+                    "strategy_mode": "inventory_hedge",
+                    "symbols": {"BTC": 1001},
+                    "inventory_neutral_mm": {"exchange_id": 2, "symbol_id": 1001, "market_id": 1},
+                    "inventory_hedge": {"max_unhedged_base": "0.002"},
+                },
+                feeder_cfg,
+            ),
+            [("hyperliquid", "BTC"), ("lighter:core", "market:1")],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs(
+                {
+                    "symbol": "ETH",
+                    "inventory_hedge": {"enabled": False, "coin": "ETH"},
+                },
+                feeder_cfg,
+            ),
+            [],
+        )
+        self.assertEqual(
+            preflight_node._extract_stp_legs(
+                {
+                    "strategy_mode": "quant",
+                    "symbol": "ETH",
+                    "inventory_hedge": {"max_unhedged_base": "0.01"},
+                },
+                feeder_cfg,
+            ),
+            [],
+        )
+
+    def test_stp_asymmetric_identities_master_key_int_normalization_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. HL: acct+agent vs agent-only collides on shared agent; master private key fallback also collides.
+            a_toml = root / "hl_a.toml"
+            b_toml = root / "hl_b.toml"
+            c_toml = root / "hl_c.toml"
+            d_toml = root / "hl_d.toml"
+            shared_agent = "0x" + "aa" * 32
+            shared_master = "0x" + "bb" * 32
+            (root / "hl_a.env").write_text(
+                f"HYPERLIQUID_ACCOUNT_ADDRESS=0xDeAdBeEf00000000000000000000000000000001\n"
+                f"HYPERLIQUID_AGENT_PRIVATE_KEY={shared_agent}\n",
+                encoding="utf-8",
+            )
+            (root / "hl_b.env").write_text(
+                f"HYPERLIQUID_AGENT_PRIVATE_KEY={shared_agent[2:].upper()}\n",
+                encoding="utf-8",
+            )
+            (root / "hl_c.env").write_text(
+                f"HYPERLIQUID_PRIVATE_KEY={shared_master}\n",
+                encoding="utf-8",
+            )
+            (root / "hl_d.env").write_text(
+                f"HYPERLIQUID_PRIVATE_KEY={shared_master[2:]}\n",
+                encoding="utf-8",
+            )
+            cfgs = {
+                a_toml: {"hl_dex": "xyz", "hl_coin": "xyz:NVDA", "dry_run": False, "live_enabled": True},
+                b_toml: {"hl_coin": "xyz:NVDA", "dry_run": False, "live_enabled": True},
+                c_toml: {"hl_dex": "io", "hl_coin": "TSLA", "dry_run": False, "live_enabled": True},
+                d_toml: {"hl_coin": "io:TSLA", "dry_run": False, "live_enabled": True},
+            }
+            violations = preflight_node.check_cross_runner_stp([a_toml, b_toml, c_toml, d_toml], cfgs, {})
+            self.assertEqual(
+                {(v["venue"], v["market"], tuple(v["files"])) for v in violations},
+                {
+                    ("tradexyz", "NVDA", ("hl_a.toml", "hl_b.toml")),
+                    ("entropy", "TSLA", ("hl_c.toml", "hl_d.toml")),
+                },
+            )
+            serialized = json.dumps(violations).lower()
+            self.assertNotIn("aa" * 16, serialized)
+            self.assertNotIn("bb" * 16, serialized)
+            self.assertNotIn("deadbeef", serialized)
+
+            # 2. Lighter int normalization ("999001" vs "0999001"), idx vs l1, and Arcus index ("0" vs "00").
+            l1_toml = root / "lt_1.toml"
+            l2_toml = root / "lt_2.toml"
+            l3_toml = root / "lt_3.toml"
+            (root / "lt_1.env").write_text(
+                "LIGHTER_ACCOUNT_INDEX=999001\n"
+                "LIGHTER_L1_ADDRESS=0x1234567890abcdef1234567890abcdef12345678\n"
+                "ARCUS_ACCOUNT_ADDRESS=0x9999999999999999999999999999999999999999\n"
+                "ARCUS_ACCOUNT_INDEX=0\n",
+                encoding="utf-8",
+            )
+            (root / "lt_2.env").write_text(
+                "LIGHTER_ACCOUNT_INDEX=0999001\n"
+                "ARCUS_ACCOUNT_ADDRESS=0x9999999999999999999999999999999999999999\n"
+                "ARCUS_ACCOUNT_INDEX=00\n",
+                encoding="utf-8",
+            )
+            (root / "lt_3.env").write_text(
+                "LIGHTER_L1_ADDRESS=0x1234567890ABCDEF1234567890ABCDEF12345678\n",
+                encoding="utf-8",
+            )
+            lt_cfgs = {
+                l1_toml: {"lighter_market_id": 164, "arcus_symbol": "MU-USD", "dry_run": False, "live_enabled": True},
+                l2_toml: {"lighter_market_id": 164, "arcus_symbol": "MU", "dry_run": False, "live_enabled": True},
+                l3_toml: {"lighter_market_id": 164, "dry_run": False, "live_enabled": True},
+            }
+            lt_v = preflight_node.check_cross_runner_stp([l1_toml, l2_toml, l3_toml], lt_cfgs, {})
+            self.assertEqual(
+                {(v["venue"], v["market"], tuple(v["files"])) for v in lt_v},
+                {
+                    ("lighter:core", "market:164", ("lt_1.toml", "lt_2.toml")),
+                    ("arcus", "MU-USD", ("lt_1.toml", "lt_2.toml")),
+                    ("lighter:core", "market:164", ("lt_1.toml", "lt_3.toml")),
+                },
+            )
+
+    def test_stp_rebases_external_env_ref_into_staged_etc_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc, sysd, var_lib = self._build_clean_fixture(root)
+            host_etc = root / "fake_host_etc"
+            host_etc.mkdir()
+            # Stale host .env has a DIFFERENT account; staged etc/.env has the colliding account 999001.
+            (host_etc / "arcus_core_mu.env").write_text(
+                "LIGHTER_ACCOUNT_INDEX=111111\n"
+                "ARCUS_ACCOUNT_ADDRESS=0x7777777777777777777777777777777777777777\n",
+                encoding="utf-8",
+            )
+            mu_dir = var_lib / "arcus_core_mu"
+            quota_dir = var_lib / "shared_lighter_quota"
+            # Unit references external path outside `etc` (simulating `/etc/aleph-tx/*.env` in staged audits).
+            (sysd / "aleph-tx-arcus-core-mu.service").write_text(
+                f"[Service]\nUser=\nProtectSystem=strict\nReadWritePaths={mu_dir} {quota_dir}\n"
+                f"ExecStart=/opt/aleph-tx/current/bin/arcus_rh_turnover --canary {etc}/arcus_core_mu_20.toml "
+                f"--env {host_etc}/arcus_core_mu.env\n",
+                encoding="utf-8",
+            )
+            info = preflight_node.parse_systemd_service(sysd / "aleph-tx-arcus-core-mu.service")
+            resolved = preflight_node._resolve_env_for_toml(etc / "arcus_core_mu_20.toml", info)
+            self.assertEqual(resolved.get("LIGHTER_ACCOUNT_INDEX"), "999001")
+            self.assertEqual(resolved.get("ARCUS_ACCOUNT_ADDRESS"), "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+    def test_stp_flags_duplicate_units_for_live_toml_and_fails_closed_on_unresolved_env_or_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            mu_dir = var_lib / "arcus_core_mu"
+            quota_dir = var_lib / "shared_lighter_quota"
+
+            # 1. Duplicate enabled systemd units referencing the same live TOML must fail closed.
+            (sysd / "aleph-tx-arcus-core-mu-dup.service").write_text(
+                f"[Service]\nUser=\nProtectSystem=strict\nReadWritePaths={mu_dir} {quota_dir}\n"
+                f"ExecStart=/opt/aleph-tx/current/bin/arcus_rh_turnover --canary {etc}/arcus_core_mu_20.toml "
+                f"--env {etc}/arcus_core_mu.env\n",
+                encoding="utf-8",
+            )
+            rep_dup = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_dup["passed"])
+            dup_v = [v for v in rep_dup["violations"] if v["code"] == "duplicate_systemd_units_for_live_toml"]
+            self.assertEqual(len(dup_v), 1)
+            self.assertEqual(dup_v[0]["file"], "arcus_core_mu_20.toml")
+            self.assertEqual(
+                dup_v[0]["units"],
+                ["aleph-tx-arcus-core-mu-dup.service", "aleph-tx-arcus-core-mu.service"],
+            )
+            (sysd / "aleph-tx-arcus-core-mu-dup.service").unlink()
+
+            # 2. Missing Arcus venue identity in .env for an active live Arcus+Lighter unit fails closed.
+            (etc / "arcus_core_mu.env").write_text(
+                "LIGHTER_ACCOUNT_INDEX=999001\nLIGHTER_API_KEY_INDEX=6\n",
+                encoding="utf-8",
+            )
+            rep_no_id = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_no_id["passed"])
+            id_v = [v for v in rep_no_id["violations"] if v["code"] == "unresolved_stp_account_identity"]
+            self.assertEqual(len(id_v), 1)
+            self.assertEqual(id_v[0]["venue"], "arcus")
+            self.assertEqual(id_v[0]["market"], "MU-USD")
+
+            # 3. Missing .env file for an active live unit fails closed.
+            (etc / "arcus_core_mu.env").unlink()
+            rep_no_env = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_no_env["passed"])
+            env_v = [v for v in rep_no_env["violations"] if v["code"] == "unresolved_stp_env"]
+            self.assertEqual(len(env_v), 1)
+            self.assertEqual(env_v[0]["file"], "arcus_core_mu_20.toml")
+            self.assertEqual(env_v[0]["unit"], "aleph-tx-arcus-core-mu.service")
 
 
 if __name__ == "__main__":

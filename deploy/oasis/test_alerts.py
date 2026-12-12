@@ -783,6 +783,54 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
             "http://127.0.0.1:9999",
         )
         self.assertEqual(redact_url_origin("not-a-url"), "<redacted>")
+        self.assertEqual(redact_url_origin("javascript://secret-token"), "<redacted>")
+        self.assertEqual(redact_url_origin("file:///etc/passwd"), "<redacted>")
+        self.assertEqual(redact_url_origin("ftp://user:pass@ftp.example.com/secret"), "<redacted>")
+
+    def test_heartbeat_rejects_non_http_schemes_and_clears_inflight_in_finally(self):
+        for bad_url in ("file:///etc/hosts", "ftp://example.com/ping", "javascript://secret-token"):
+            with mock.patch("alerts.urlopen") as mock_urlopen:
+                with self.assertRaisesRegex(ValueError, "unsupported heartbeat scheme"):
+                    DeadManHeartbeat._send(bad_url, 1.0)
+                mock_urlopen.assert_not_called()
+
+            hb_bad = DeadManHeartbeat(bad_url)
+            self.assertEqual(hb_bad.target, "<redacted>")
+            with redirect_stdout(io.StringIO()):
+                self.assertFalse(hb_bad.ping_once())
+            self.assertEqual(hb_bad.status()["last_error"], "ValueError")
+            self.assertFalse(hb_bad._inflight)
+
+        # Even if wall_clock or sender raises BaseException, _inflight resets via finally.
+        calls = [0]
+
+        def flaky_wall_clock():
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("clock glitch")
+            return 1_796_525_100.0
+
+        hb = DeadManHeartbeat(
+            "https://hc-ping.com/secret-id",
+            sender=lambda _u, _t: None,
+            wall_clock=flaky_wall_clock,
+        )
+        with self.assertRaises(RuntimeError):
+            hb.ping_once()
+        self.assertFalse(hb._inflight)
+        self.assertTrue(hb.ping_once())
+        self.assertEqual(hb.status()["ok_count"], 1)
+
+        class _HardInterrupt(BaseException):
+            pass
+
+        hb_interrupt = DeadManHeartbeat(
+            "https://hc-ping.com/secret-id",
+            sender=lambda _u, _t: (_ for _ in ()).throw(_HardInterrupt()),
+        )
+        with self.assertRaises(_HardInterrupt):
+            hb_interrupt.ping_once()
+        self.assertFalse(hb_interrupt._inflight)
 
     def test_heartbeat_disabled_when_url_unset_is_noop(self):
         calls = []

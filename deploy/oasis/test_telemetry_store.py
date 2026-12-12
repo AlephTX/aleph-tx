@@ -1056,6 +1056,8 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             dst.write_text(
                 "\n".join([
                     "ALEPH_MONITOR_CONTROL_TOKEN=keep-me-123",
+                    "ALEPH_MONITOR_HEARTBEAT_URL=https://hc-ping.com/keep-hb-uuid-456",
+                    "ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=45",
                     "ALEPH_MONITOR_PORT=8765",
                     "ALEPH_MONITOR_HL_XYZ_ADDRESS=0x9999999999999999999999999999999999999999",
                     "ALEPH_MONITOR_HL_IO_ADDRESS=0x4444444444444444444444444444444444444444",
@@ -1066,6 +1068,8 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             mode = os.stat(dst).st_mode & 0o777
             self.assertEqual(mode, 0o600)
             self.assertIn("ALEPH_MONITOR_CONTROL_TOKEN=keep-me-123", rendered)
+            self.assertIn("ALEPH_MONITOR_HEARTBEAT_URL=https://hc-ping.com/keep-hb-uuid-456", rendered)
+            self.assertIn("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=45", rendered)
             self.assertIn("ALEPH_MONITOR_LIGHTER_INDEX=77", rendered)
             self.assertIn("ALEPH_MONITOR_LIGHTER_RH_INDEX=88", rendered)
             self.assertIn("ALEPH_MONITOR_HL_ADDRESS=0x1111111111111111111111111111111111111111", rendered)
@@ -1096,18 +1100,24 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             src.write_text("HYPERLIQUID_ACCOUNT_ADDRESS=0x1111111111111111111111111111111111111111\n", encoding="utf-8")
             tok = "tok_should_never_leak_to_stdout"
             hook = "https://hooks.example.com/services/SECRET_WEBHOOK"
+            hb_url = "https://hc-ping.com/SECRET_HEARTBEAT_UUID"
             dst.write_text(
                 f"ALEPH_MONITOR_CONTROL_TOKEN={tok}\n"
                 f"ALEPH_MONITOR_ALERT_WEBHOOK={hook}\n"
+                f"ALEPH_MONITOR_HEARTBEAT_URL={hb_url}\n"
+                "ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=60\n"
                 "ALEPH_MONITOR_PORT=8765\n",
                 encoding="utf-8",
             )
             preview = sync_monitor_env.sync_monitor_env_file(src, dst, dry_run=True)
             self.assertIn("ALEPH_MONITOR_CONTROL_TOKEN=<redacted>", preview)
             self.assertIn("ALEPH_MONITOR_ALERT_WEBHOOK=<redacted>", preview)
+            self.assertIn("ALEPH_MONITOR_HEARTBEAT_URL=<redacted>", preview)
+            self.assertIn("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=60", preview)
             self.assertIn("ALEPH_MONITOR_HL_ADDRESS=0x1111111111111111111111111111111111111111", preview)
             self.assertNotIn(tok, preview)
             self.assertNotIn(hook, preview)
+            self.assertNotIn(hb_url, preview)
 
             script = Path(__file__).resolve().parent / "sync_monitor_env.py"
             proc = subprocess.run(
@@ -1118,9 +1128,13 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             )
             self.assertNotIn(tok, proc.stdout)
             self.assertNotIn(hook, proc.stdout)
+            self.assertNotIn(hb_url, proc.stdout)
             self.assertIn("ALEPH_MONITOR_CONTROL_TOKEN=<redacted>", proc.stdout)
+            self.assertIn("ALEPH_MONITOR_HEARTBEAT_URL=<redacted>", proc.stdout)
+            self.assertIn("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=60", proc.stdout)
             # dry-run must leave dst untouched
             self.assertIn(tok, dst.read_text(encoding="utf-8"))
+            self.assertIn(hb_url, dst.read_text(encoding="utf-8"))
 
     def test_tmpfiles_leaves_telemetry_expiry_to_ingest_offsets(self):
         config = Path(__file__).with_name("aleph-tx-telemetry.conf").read_text().splitlines()
@@ -1482,6 +1496,52 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
         self.assertIn("CPUAffinity=1", live_unit)
         self.assertIn("CPUAffinity=2", arcus_unit)
         self.assertNotIn("CPUAffinity=1\n", arcus_unit)
+
+    def test_ingest_tracks_corrupt_lines_and_truncated_files_strictly_on_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Non-.jsonl files (e.g. *.ndjson) must remain untouched by TelemetryStore.ingest().
+            (root / "ignored_journal.ndjson").write_text("{corrupt\n", encoding="utf-8")
+            sess_path = root / "s_corrupt.jsonl"
+            lines = [
+                json.dumps({"type": "session", "ts_ms": 1_000, "exchange": "lighter", "symbol": "ETH", "account": 1}),
+                "{not-valid-json",
+                "[1, 2, 3]",
+                '"bare-string"',
+                "null",
+                json.dumps(fill(2_000, "buy", 2000.0, 0.1, 0.0, 101, fee_source="explicit_zero")),
+            ]
+            sess_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            store = TelemetryStore(":memory:", root)
+            try:
+                ingested = store.ingest()
+                self.assertEqual(ingested, 2)
+                self.assertEqual(store.corrupt_lines, 4)
+                self.assertEqual(store.truncated_files, 0)
+                self.assertEqual(store.ingest_health(), {"corrupt_lines": 4, "truncated_files": 0})
+
+                # Idle re-ingest (st_size == offset) must NOT count as file truncation.
+                self.assertEqual(store.ingest(), 0)
+                self.assertEqual(store.truncated_files, 0)
+                self.assertEqual(store.corrupt_lines, 4)
+
+                # Truncating the file (st_size < offset) increments truncated_files once per event.
+                sess_path.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(store.ingest(), 0)
+                self.assertEqual(store.truncated_files, 1)
+                self.assertEqual(store.ingest_health(), {"corrupt_lines": 4, "truncated_files": 1})
+
+                # Re-polling the same unchanged truncated file does not runaway-increment.
+                self.assertEqual(store.ingest(), 0)
+                self.assertEqual(store.truncated_files, 1)
+
+                # Truncating further to empty triggers a distinct truncation observation.
+                sess_path.write_text("", encoding="utf-8")
+                self.assertEqual(store.ingest(), 0)
+                self.assertEqual(store.truncated_files, 2)
+            finally:
+                store.db.close()
 
 
 if __name__ == "__main__":

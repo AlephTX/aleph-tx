@@ -153,4 +153,76 @@ describe('OrderBookLadder', () => {
     )
     expect(screen.getByText(/五档深度 SHM 不可用/)).toBeTruthy()
   })
+
+  it('fails closed when sessionVenue or sessionSymbol is absent and omits zero-remaining or invalid orders', () => {
+    const { rerender } = render(
+      <OrderBookLadder
+        depth={[LIGHTER_ETH_DEPTH]}
+        orders={SAMPLE_ORDERS}
+        sessionVenue={undefined}
+        sessionSymbol={undefined}
+      />,
+    )
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
+
+    rerender(
+      <OrderBookLadder
+        depth={[LIGHTER_ETH_DEPTH]}
+        orders={SAMPLE_ORDERS}
+        sessionVenue="Lighter"
+        sessionSymbol={null}
+      />,
+    )
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
+
+    const edgeOrders: Order[] = [
+      {
+        ...SAMPLE_ORDERS[0]!,
+        client_order_id: 201,
+        price: 3000.0,
+        size: 0.5,
+        filled: 0.5,
+        status: 'partial',
+      },
+      {
+        ...SAMPLE_ORDERS[0]!,
+        client_order_id: 202,
+        price: 2999.5,
+        size: 0.4,
+        filled: Number.NaN,
+        status: 'open',
+      },
+      {
+        ...SAMPLE_ORDERS[0]!,
+        client_order_id: 203,
+        price: 2999.0,
+        size: Number.NaN,
+        filled: 0,
+        status: 'open',
+      },
+    ]
+    rerender(
+      <OrderBookLadder
+        depth={[LIGHTER_ETH_DEPTH]}
+        orders={edgeOrders}
+        sessionVenue="Lighter"
+        sessionSymbol="ETH"
+      />,
+    )
+    // Order 201 has remaining === 0 (skipped), Order 203 has NaN size (skipped); only Order 202 (0.4) overlays Bid 2.
+    expect(screen.getByTestId('own-order-overlay-count').textContent).toContain('1')
+    expect(screen.queryByTestId('own-order-bid-1')).toBeNull()
+    expect(screen.getByTestId('own-order-bid-2').textContent).toContain('0.4')
+    expect(screen.queryByTestId('own-order-bid-3')).toBeNull()
+  })
+
+  it('handles partial/legacy DepthBook payloads omitting bids or asks without throwing', () => {
+    const legacyBook = {
+      venue: 'Lighter',
+      symbol: 'ETH',
+      state: 'waiting',
+    } as unknown as DepthBook
+    render(<OrderBookLadder depth={[legacyBook]} orders={SAMPLE_ORDERS} sessionVenue="Lighter" sessionSymbol="ETH" />)
+    expect(screen.getByText(/等待五档深度快照/)).toBeTruthy()
+  })
 })
