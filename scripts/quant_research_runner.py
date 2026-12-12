@@ -17,6 +17,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -34,13 +35,21 @@ from dead_hypothesis_gate import (  # noqa: E402
     DeadHypothesisError,
     assert_hypothesis_allowed,
 )
+from purged_cv import (  # noqa: E402
+    CombinatorialPurgedCV,
+    PurgedKFold,
+    PurgedSplit,
+    verify_split_isolation,
+)
 from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
-from quant_tearsheet import generate_tearsheet, resolve_track_badge, write_tearsheet  # noqa: E402
+from quant_tearsheet import generate_tearsheet, resolve_track_badge, unwrap_v5b_suite, write_tearsheet  # noqa: E402
 
 GATE_BLOCKED_EXIT = 2
 PORTFOLIO_REPLAY_SUBCOMMAND = "basis-portfolio-replay"
 DEFAULT_INVENTORY_PATH = REPO_ROOT / DEFAULT_INVENTORY_REL
 SPLIT_ROLES = ("selection_dev", "diagnostic", "sealed_holdout")
+CV_MODES = ("none", "purged_kfold", "cpcv")
+DEFAULT_SYNTHETIC_WINDOW_MS = 36_000_000
 
 
 def _parse_positive_int_env(
@@ -146,6 +155,332 @@ def _evidence_rejection(breaker_report: Mapping[str, Any]) -> tuple[str, list[st
     return status, missing_coverage
 
 
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _extract_window_return(row: Mapping[str, Any]) -> float | None:
+    funding = row.get("funding_attribution")
+    if isinstance(funding, Mapping):
+        with_funding = _finite_float(funding.get("net_cash_with_realized_funding_usd"))
+        if with_funding is not None:
+            return with_funding
+    for key in (
+        "net_cash_with_realized_funding_usd",
+        "net_cash_usd",
+        "portfolio_net_cash_usd",
+        "net_usd",
+        "mtm_net_usd",
+        "pnl_usd",
+        "pnl",
+        "return",
+        "value",
+        "net",
+    ):
+        val = _finite_float(row.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_interval_pair(row: Mapping[str, Any]) -> tuple[int, int] | None:
+    start_ms: int | None = None
+    for key in ("event_start_ms", "eval_start_ms", "first_frame_ms", "start_ms"):
+        start_ms = _strict_int(row.get(key))
+        if start_ms is not None:
+            break
+    end_ms: int | None = None
+    for key in ("label_end_ms", "eval_end_ms", "last_frame_ms", "end_ms"):
+        end_ms = _strict_int(row.get(key))
+        if end_ms is not None:
+            break
+    if start_ms is not None and end_ms is None:
+        dur = _strict_int(row.get("eval_duration_ms"))
+        if dur is not None and dur >= 0:
+            end_ms = start_ms + dur
+    if start_ms is None or end_ms is None:
+        return None
+    if end_ms < start_ms:
+        raise ValueError(f"invalid sample interval: end_ms ({end_ms}) < start_ms ({start_ms})")
+    return (start_ms, end_ms)
+
+
+def _extract_candidate_matrix(payload: Mapping[str, Any], expected_len: int) -> dict[str, list[float]] | None:
+    raw = payload.get("candidate_matrix")
+    if not isinstance(raw, Mapping):
+        raw = payload.get("trials")
+    if not isinstance(raw, Mapping):
+        return None
+    matrix: dict[str, list[float]] = {}
+    for name, series in raw.items():
+        if not isinstance(series, list) or len(series) != expected_len:
+            continue
+        parsed = [_finite_float(x) for x in series]
+        if all(x is not None for x in parsed):
+            matrix[str(name)] = [float(x) for x in parsed if x is not None]
+    return matrix if len(matrix) >= 2 else None
+
+
+def _extract_cv_inputs(
+    payload: Any,
+    *,
+    arm: str | None = None,
+    suite: str | None = None,
+) -> tuple[list[tuple[int, int]], list[float], dict[str, list[float]] | None, str]:
+    unwrapped, _, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
+    if not isinstance(unwrapped, Mapping):
+        raise ValueError("purged_cv requires a JSON object payload with cv_samples, intervals, or windows")
+
+    intervals: list[tuple[int, int]] = []
+    returns: list[float] = []
+    interval_source = "payload"
+
+    if isinstance(unwrapped.get("cv_samples"), list) and unwrapped["cv_samples"]:
+        for idx, item in enumerate(unwrapped["cv_samples"]):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"cv_samples[{idx}] must be an object")
+            pair = _extract_interval_pair(item)
+            if pair is None:
+                raise ValueError(f"cv_samples[{idx}] missing valid start/end timestamps")
+            ret = _extract_window_return(item)
+            if ret is None:
+                raise ValueError(f"cv_samples[{idx}] missing finite return/PnL value")
+            intervals.append(pair)
+            returns.append(ret)
+    elif isinstance(unwrapped.get("intervals"), list) and unwrapped["intervals"]:
+        raw_intervals = unwrapped["intervals"]
+        raw_returns = unwrapped.get("returns")
+        if not isinstance(raw_returns, list):
+            raw_returns = unwrapped.get("period_pnl")
+        if not isinstance(raw_returns, list) or len(raw_returns) != len(raw_intervals):
+            raise ValueError("payload `intervals` requires matching-length `returns` or `period_pnl` list")
+        for idx, (raw_iv, raw_ret) in enumerate(zip(raw_intervals, raw_returns, strict=True)):
+            if not isinstance(raw_iv, (list, tuple)) or len(raw_iv) != 2:
+                raise ValueError(f"intervals[{idx}] must be a 2-element [start_ms, end_ms] pair")
+            s_ms = _strict_int(raw_iv[0])
+            e_ms = _strict_int(raw_iv[1])
+            ret = _finite_float(raw_ret)
+            if s_ms is None or e_ms is None or e_ms < s_ms:
+                raise ValueError(f"intervals[{idx}] has invalid timestamps: {raw_iv!r}")
+            if ret is None:
+                raise ValueError(f"returns[{idx}] is not a finite number")
+            intervals.append((s_ms, e_ms))
+            returns.append(ret)
+    elif isinstance(unwrapped.get("windows"), list) and unwrapped["windows"]:
+        raw_windows = unwrapped["windows"]
+        parsed_pairs: list[tuple[int, int] | None] = []
+        for idx, win in enumerate(raw_windows):
+            if not isinstance(win, Mapping):
+                raise ValueError(f"windows[{idx}] must be an object")
+            ret = _extract_window_return(win)
+            if ret is None:
+                raise ValueError(f"windows[{idx}] missing finite return/PnL value")
+            returns.append(ret)
+            parsed_pairs.append(_extract_interval_pair(win))
+        if all(pair is not None for pair in parsed_pairs):
+            intervals = [pair for pair in parsed_pairs if pair is not None]
+        else:
+            interval_source = "synthetic_ordinal"
+            intervals = [
+                (idx * DEFAULT_SYNTHETIC_WINDOW_MS, (idx + 1) * DEFAULT_SYNTHETIC_WINDOW_MS - 1)
+                for idx in range(len(returns))
+            ]
+    else:
+        raise ValueError("purged_cv requires `cv_samples`, `intervals`+`returns`, or `windows` in payload")
+
+    candidate_matrix = _extract_candidate_matrix(unwrapped, len(intervals))
+    return intervals, returns, candidate_matrix, interval_source
+
+
+def _series_stats(values: Sequence[float]) -> tuple[float | None, float | None, float]:
+    if not values:
+        return None, None, 0.0
+    mean = math.fsum(values) / len(values)
+    sharpe: float | None = None
+    if len(values) >= 2:
+        var = math.fsum((x - mean) ** 2 for x in values) / (len(values) - 1)
+        std = math.sqrt(max(0.0, var))
+        if std > 1e-12:
+            sharpe = mean / std
+    score = sharpe if sharpe is not None else mean
+    return mean, sharpe, score
+
+
+def _compute_cpcv_pbo(
+    splits: Sequence[PurgedSplit],
+    candidate_matrix: Mapping[str, Sequence[float]],
+) -> dict[str, Any] | None:
+    names = sorted(candidate_matrix.keys())
+    m = len(names)
+    if m < 2:
+        return None
+
+    logits: list[tuple[float, float]] = []
+    oos_nonpos = 0.0
+    tied_splits = 0
+    evaluated_splits = 0
+    skipped_splits = 0
+
+    for sp in splits:
+        if not sp.train_indices or not sp.test_indices:
+            skipped_splits += 1
+            continue
+        is_scores: dict[str, float] = {}
+        oos_scores: dict[str, float] = {}
+        for name in names:
+            series = candidate_matrix[name]
+            _, _, is_scores[name] = _series_stats([series[i] for i in sp.train_indices])
+            _, _, oos_scores[name] = _series_stats([series[i] for i in sp.test_indices])
+
+        best_is = max(is_scores.values())
+        winners = [name for name in names if is_scores[name] == best_is]
+        if len(winners) > 1:
+            tied_splits += 1
+        weight = 1.0 / len(winners)
+        for winner in winners:
+            score = oos_scores[winner]
+            if score <= 0.0:
+                oos_nonpos += weight
+            lower = sum(other < score for other in oos_scores.values())
+            tied = sum(other == score for other in oos_scores.values())
+            rel_rank = (lower + (tied + 1.0) / 2.0) / (m + 1.0)
+            logits.append((math.log(rel_rank / (1.0 - rel_rank)), weight))
+        evaluated_splits += 1
+
+    if evaluated_splits == 0:
+        return None
+
+    pbo = math.fsum(w for value, w in logits if value <= 0.0) / evaluated_splits
+    cumulative = 0.0
+    median_logit = 0.0
+    for value, weight in sorted(logits):
+        median_logit = value
+        cumulative += weight
+        if cumulative >= evaluated_splits / 2.0:
+            break
+    return {
+        "strategies": m,
+        "evaluated_splits": evaluated_splits,
+        "skipped_splits": skipped_splits,
+        "pbo": round(pbo, 6),
+        "prob_is_winner_oos_nonpositive": round(oos_nonpos / evaluated_splits, 6),
+        "median_logit": round(median_logit, 6),
+        "in_sample_tied_splits": tied_splits,
+    }
+
+
+def evaluate_purged_cv(
+    payload: Any,
+    *,
+    cv_mode: str,
+    cv_splits: int = 5,
+    cv_groups: int = 6,
+    cv_test_groups: int = 2,
+    cv_embargo_ms: int = 0,
+    arm: str | None = None,
+    suite: str | None = None,
+) -> dict[str, Any]:
+    """Run PurgedKFold or CombinatorialPurgedCV with strict isolation checks and optional CPCV PBO."""
+    if cv_mode not in ("purged_kfold", "cpcv"):
+        raise ValueError(f"unsupported cv_mode {cv_mode!r}; expected 'purged_kfold' or 'cpcv'")
+    if cv_embargo_ms < 0:
+        raise ValueError(f"cv_embargo_ms must be >= 0, got {cv_embargo_ms}")
+
+    intervals, returns, candidate_matrix, interval_source = _extract_cv_inputs(payload, arm=arm, suite=suite)
+    params: dict[str, Any]
+    if cv_mode == "purged_kfold":
+        cv = PurgedKFold(n_splits=cv_splits, embargo_ms=cv_embargo_ms)
+        splits = list(cv.split_detailed(intervals))
+        params = {"n_splits": cv.n_splits, "embargo_ms": cv.embargo_ms}
+    else:
+        cpcv = CombinatorialPurgedCV(
+            n_groups=cv_groups,
+            n_test_groups=cv_test_groups,
+            embargo_ms=cv_embargo_ms,
+        )
+        splits = list(cpcv.split_detailed(intervals))
+        params = {
+            "n_groups": cpcv.n_groups,
+            "n_test_groups": cpcv.n_test_groups,
+            "n_paths": cpcv.n_paths,
+            "embargo_ms": cpcv.embargo_ms,
+        }
+
+    folds: list[dict[str, Any]] = []
+    oos_sums: list[float] = []
+    oos_means: list[float] = []
+    for sp in splits:
+        verify_split_isolation(intervals, sp.train_indices, sp.test_indices, embargo_ms=cv_embargo_ms)
+        train_vals = [returns[i] for i in sp.train_indices]
+        test_vals = [returns[i] for i in sp.test_indices]
+        train_sum = math.fsum(train_vals)
+        oos_sum = math.fsum(test_vals)
+        train_mean, _, _ = _series_stats(train_vals)
+        oos_mean, oos_sharpe, _ = _series_stats(test_vals)
+        oos_sums.append(oos_sum)
+        if oos_mean is not None:
+            oos_means.append(oos_mean)
+        folds.append(
+            {
+                "split_id": sp.split_id,
+                "test_groups": list(sp.test_groups),
+                "train_count": len(sp.train_indices),
+                "test_count": len(sp.test_indices),
+                "purged_count": sp.purged_count,
+                "embargoed_count": sp.embargoed_count,
+                "train_sum": round(train_sum, 6),
+                "train_mean": round(train_mean, 6) if train_mean is not None else None,
+                "oos_sum": round(oos_sum, 6),
+                "oos_mean": round(oos_mean, 6) if oos_mean is not None else None,
+                "oos_sharpe": round(oos_sharpe, 6) if oos_sharpe is not None else None,
+                "oos_positive": oos_sum > 0.0,
+            }
+        )
+
+    cpcv_pbo = (
+        _compute_cpcv_pbo(splits, candidate_matrix)
+        if (cv_mode == "cpcv" and candidate_matrix is not None)
+        else None
+    )
+    pos_count = sum(1 for val in oos_sums if val > 0.0)
+    return {
+        "schema": "alephtx_purged_cv_v1",
+        "mode": cv_mode,
+        "embargo_ms": int(cv_embargo_ms),
+        "interval_source": interval_source,
+        "n_samples": len(intervals),
+        "n_splits": len(splits),
+        "isolation_verified": True,
+        "params": params,
+        "summary": {
+            "total_purged": sum(sp.purged_count for sp in splits),
+            "total_embargoed": sum(sp.embargoed_count for sp in splits),
+            "min_train_count": min((len(sp.train_indices) for sp in splits), default=0),
+            "mean_oos_sum": round(math.fsum(oos_sums) / len(oos_sums), 6) if oos_sums else None,
+            "mean_oos_mean": round(math.fsum(oos_means) / len(oos_means), 6) if oos_means else None,
+            "positive_oos_fraction": round(pos_count / len(oos_sums), 6) if oos_sums else None,
+        },
+        "cpcv_pbo": cpcv_pbo,
+        "folds": folds,
+    }
+
+
 def run_research_pipeline(
     *,
     family: str,
@@ -166,6 +501,11 @@ def run_research_pipeline(
     bootstrap_block_len: float = 4.0,
     bootstrap_n: int = 2000,
     bootstrap_seed: int = 42,
+    cv_mode: str = "none",
+    cv_splits: int = 5,
+    cv_groups: int = 6,
+    cv_test_groups: int = 2,
+    cv_embargo_ms: int = 0,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute all 5 research runner stages and return the provenance manifest."""
@@ -205,7 +545,26 @@ def run_research_pipeline(
     param_payload = json.loads(pg_path.read_text(encoding="utf-8")) if pg_path is not None else None
     degraded_payload = json.loads(dg_path.read_text(encoding="utf-8")) if dg_path is not None else None
 
+    if cv_mode not in CV_MODES:
+        raise RunnerGateBlockedError(f"invalid cv_mode {cv_mode!r}; expected one of {CV_MODES}")
+
     cfg = thresholds or BreakerThresholds()
+
+    purged_cv_report: dict[str, Any] | None = None
+    if cv_mode != "none":
+        try:
+            purged_cv_report = evaluate_purged_cv(
+                payload,
+                cv_mode=cv_mode,
+                cv_splits=cv_splits,
+                cv_groups=cv_groups,
+                cv_test_groups=cv_test_groups,
+                cv_embargo_ms=cv_embargo_ms,
+                arm=arm,
+                suite=suite,
+            )
+        except (ValueError, AssertionError) as exc:
+            raise RunnerGateBlockedError(f"purged_cv failed: {exc}") from exc
 
     # Stage 3: Adversarial 5-attack Breaker
     try:
@@ -341,6 +700,24 @@ def run_research_pipeline(
             "tearsheet_html": {"path": str(tearsheet_html), "sha256": _sha256_file(tearsheet_html)},
         },
     }
+    if purged_cv_report is not None:
+        purged_cv_file = out_path / "purged_cv.json"
+        purged_cv_file.write_text(
+            json.dumps(purged_cv_report, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        manifest["purged_cv"] = purged_cv_report
+        manifest["summary"]["purged_cv_mode"] = purged_cv_report["mode"]
+        manifest["summary"]["purged_cv_isolation_verified"] = purged_cv_report["isolation_verified"]
+        manifest["summary"]["purged_cv_pbo"] = (
+            purged_cv_report["cpcv_pbo"]["pbo"]
+            if isinstance(purged_cv_report.get("cpcv_pbo"), Mapping)
+            else None
+        )
+        manifest["artifacts"]["purged_cv_json"] = {
+            "path": str(purged_cv_file),
+            "sha256": _sha256_file(purged_cv_file),
+        }
     manifest_file = out_path / "run_manifest.json"
     manifest_file.write_text(
         json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
@@ -438,6 +815,11 @@ def run_closed_loop_research_pipeline(
     bootstrap_block_len: float = 4.0,
     bootstrap_n: int = 2000,
     bootstrap_seed: int = 42,
+    cv_mode: str = "none",
+    cv_splits: int = 5,
+    cv_groups: int = 6,
+    cv_test_groups: int = 2,
+    cv_embargo_ms: int = 0,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Invoke compiled Rust replay binary from config/tape inputs and run full 5-stage evaluation."""
@@ -506,6 +888,11 @@ def run_closed_loop_research_pipeline(
         bootstrap_block_len=bootstrap_block_len,
         bootstrap_n=bootstrap_n,
         bootstrap_seed=bootstrap_seed,
+        cv_mode=cv_mode,
+        cv_splits=cv_splits,
+        cv_groups=cv_groups,
+        cv_test_groups=cv_test_groups,
+        cv_embargo_ms=cv_embargo_ms,
         env=env,
     )
     manifest["closed_loop"] = {
@@ -588,6 +975,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bootstrap-n", type=int, default=2000)
     parser.add_argument("--bootstrap-seed", type=int, default=42)
     parser.add_argument(
+        "--cv-mode",
+        choices=CV_MODES,
+        default="none",
+        help="Optional purged cross-validation mode (`none`, `purged_kfold`, or `cpcv`)",
+    )
+    parser.add_argument("--cv-splits", type=int, default=5, help="Fold count for `--cv-mode purged_kfold`")
+    parser.add_argument("--cv-groups", type=int, default=6, help="Time group count N for `--cv-mode cpcv`")
+    parser.add_argument("--cv-test-groups", type=int, default=2, help="Test group count k for `--cv-mode cpcv`")
+    parser.add_argument("--cv-embargo-ms", type=int, default=0, help="Post-test embargo window in milliseconds")
+    parser.add_argument(
         "--allow-killed-exit-zero",
         action="store_true",
         help="Return exit code 0 on BREAKER_KILLED (for batch diagnostics; gate blocks still exit 2)",
@@ -633,6 +1030,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bootstrap_block_len=args.bootstrap_block_len,
                 bootstrap_n=args.bootstrap_n,
                 bootstrap_seed=args.bootstrap_seed,
+                cv_mode=args.cv_mode,
+                cv_splits=args.cv_splits,
+                cv_groups=args.cv_groups,
+                cv_test_groups=args.cv_test_groups,
+                cv_embargo_ms=args.cv_embargo_ms,
             )
         else:
             manifest = run_research_pipeline(
@@ -654,6 +1056,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bootstrap_block_len=args.bootstrap_block_len,
                 bootstrap_n=args.bootstrap_n,
                 bootstrap_seed=args.bootstrap_seed,
+                cv_mode=args.cv_mode,
+                cv_splits=args.cv_splits,
+                cv_groups=args.cv_groups,
+                cv_test_groups=args.cv_test_groups,
+                cv_embargo_ms=args.cv_embargo_ms,
             )
     except RunnerGateBlockedError as exc:
         payload = {"blocked": True, "family": args.family, "error": str(exc)}

@@ -618,6 +618,131 @@ class QuantResearchRunnerTest(unittest.TestCase):
             self.assertIn("unverified_funding_settlement_slots", m_unverified["kill_reason"])
             self.assertNotIn("incomplete_10h_coverage", m_unverified["kill_reason"])
 
+    def test_purged_cv_none_purged_kfold_and_cpcv_with_embargo_and_pbo(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / "inv.ndjson"
+            payload = healthy_metrics(with_duration=True)
+            # Expand to 12 overlapping-horizon samples (e.g. 5s/30s markout events) + candidate matrix.
+            n_samples = 12
+            payload["cv_samples"] = [
+                {
+                    "event_start_ms": i * 10_000,
+                    "label_end_ms": i * 10_000 + 25_000,
+                    "net_cash_usd": 2.0 + (i % 3) * 0.5,
+                }
+                for i in range(n_samples)
+            ]
+            # Candidate A has genuine persistent edge across all samples; Candidate B is noisy.
+            payload["candidate_matrix"] = {
+                "alpha_stable": [3.0 + 0.1 * (i % 4) for i in range(n_samples)],
+                "noise_arm": [(-1.0 if i % 2 == 0 else 1.5) for i in range(n_samples)],
+            }
+            inp = root / "cv_fixture.json"
+            inp.write_text(json.dumps(payload), encoding="utf-8")
+
+            # 1. Backward compatibility: --cv-mode none omits purged_cv block and artifact.
+            m_none = run_research_pipeline(
+                family="cv_compat_none",
+                input_path=inp,
+                out_dir=root / "out_none",
+                inventory_path=inv,
+                bootstrap_n=16,
+                env={},
+            )
+            self.assertNotIn("purged_cv", m_none)
+            self.assertNotIn("purged_cv_json", m_none["artifacts"])
+            self.assertFalse((root / "out_none" / "purged_cv.json").exists())
+
+            # 2. PurgedKFold mode via CLI flags: verifies embargo isolation and fold summaries.
+            out_kf = root / "out_kf"
+            rc_kf = runner_main(
+                [
+                    "--family",
+                    "cv_purged_kfold",
+                    "--input",
+                    str(inp),
+                    "--out-dir",
+                    str(out_kf),
+                    "--inventory",
+                    str(inv),
+                    "--no-record-inventory",
+                    "--bootstrap-n",
+                    "16",
+                    "--cv-mode",
+                    "purged_kfold",
+                    "--cv-splits",
+                    "4",
+                    "--cv-embargo-ms",
+                    "5000",
+                ]
+            )
+            self.assertEqual(rc_kf, 0)
+            m_kf = json.loads((out_kf / "run_manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("purged_cv", m_kf)
+            pcv_kf = m_kf["purged_cv"]
+            self.assertEqual(pcv_kf["mode"], "purged_kfold")
+            self.assertEqual(pcv_kf["n_splits"], 4)
+            self.assertEqual(pcv_kf["embargo_ms"], 5000)
+            self.assertTrue(pcv_kf["isolation_verified"])
+            self.assertGreater(pcv_kf["summary"]["total_purged"], 0)
+            self.assertGreater(pcv_kf["summary"]["total_embargoed"], 0)
+            self.assertEqual(pcv_kf["summary"]["positive_oos_fraction"], 1.0)
+            self.assertIsNone(pcv_kf["cpcv_pbo"])
+            self.assertTrue((out_kf / "purged_cv.json").is_file())
+
+            # 3. CPCV mode via CLI flags: verifies C(6,2)=15 splits, 5 paths, isolation, and PBO.
+            out_cpcv = root / "out_cpcv"
+            rc_cpcv = runner_main(
+                [
+                    "--family",
+                    "cv_cpcv_pbo",
+                    "--input",
+                    str(inp),
+                    "--out-dir",
+                    str(out_cpcv),
+                    "--inventory",
+                    str(inv),
+                    "--no-record-inventory",
+                    "--bootstrap-n",
+                    "16",
+                    "--cv-mode",
+                    "cpcv",
+                    "--cv-groups",
+                    "6",
+                    "--cv-test-groups",
+                    "2",
+                    "--cv-embargo-ms",
+                    "5000",
+                ]
+            )
+            self.assertEqual(rc_cpcv, 0)
+            m_cpcv = json.loads((out_cpcv / "run_manifest.json").read_text(encoding="utf-8"))
+            pcv_c = m_cpcv["purged_cv"]
+            self.assertEqual(pcv_c["mode"], "cpcv")
+            self.assertEqual(pcv_c["n_splits"], 15)
+            self.assertEqual(pcv_c["params"]["n_paths"], 5)
+            self.assertTrue(pcv_c["isolation_verified"])
+            self.assertGreater(pcv_c["summary"]["total_purged"], 0)
+            self.assertIsNotNone(pcv_c["cpcv_pbo"])
+            self.assertEqual(pcv_c["cpcv_pbo"]["strategies"], 2)
+            self.assertGreater(pcv_c["cpcv_pbo"]["evaluated_splits"], 0)
+            self.assertEqual(pcv_c["cpcv_pbo"]["pbo"], 0.0)
+            self.assertEqual(m_cpcv["summary"]["purged_cv_pbo"], 0.0)
+
+            # 4. Invalid CV configuration fails closed with RunnerGateBlockedError.
+            with self.assertRaises(RunnerGateBlockedError):
+                run_research_pipeline(
+                    family="cv_bad_embargo",
+                    input_path=inp,
+                    out_dir=root / "out_bad",
+                    inventory_path=inv,
+                    bootstrap_n=16,
+                    cv_mode="purged_kfold",
+                    cv_embargo_ms=-1,
+                    env={},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
