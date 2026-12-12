@@ -1,6 +1,6 @@
 {
   "max_new_file_lines": 800,
-  "grandfathered_count": 85,
+  "grandfathered_count": 82,
   "grandfathered_ceilings": {
     "src/bin/cross_venue.rs": 962,
     "src/bin/lighter_inventory_mm/session.rs": 1126,
@@ -14,9 +14,6 @@
     "src/exchanges/arcus/rest.rs": 1259,
     "src/exchanges/arcus/ws_codec.rs": 1532,
     "src/exchanges/arcus.rs": 819,
-    "src/exchanges/backpack/private_ws.rs": 1665,
-    "src/exchanges/backpack/rest.rs": 1897,
-    "src/exchanges/bulk_ws.rs": 2501,
     "src/exchanges/hyperliquid/private_ws.rs": 1626,
     "src/exchanges/hyperliquid/ws_codec.rs": 1913,
     "src/exchanges/lighter/private_ws.rs": 2942,

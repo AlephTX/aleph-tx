@@ -3,7 +3,6 @@ pub mod capture;
 mod checkpoint;
 pub mod config;
 pub mod daily_loss;
-pub mod data_plane;
 pub mod env_file;
 pub mod error;
 pub mod exchange;

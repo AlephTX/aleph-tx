@@ -3,7 +3,6 @@ pub mod arcus_xyz_basis;
 pub mod basis_core;
 pub mod basis_maker_hedge;
 pub mod basis_replay;
-pub mod carry_caps;
 pub mod cross_sectional;
 pub mod cross_venue;
 pub mod cross_venue_router;
