@@ -101,6 +101,242 @@ class StoreTest(unittest.TestCase):
         self.assertAlmostEqual(orders[1]["price"], 2000.0)
         self.assertEqual(len(self.store.fills()), 2)
 
+    def test_queue_events_hold_their_checkpoint_without_claiming_inventory(self):
+        self.write({"type": "session", "ts_ms": 1000})
+        for event in ("fill", "markout", "session_summary"):
+            path = self.dir / f"queue_{event}.jsonl"
+            path.write_text(json.dumps({"event": event, "ts_ms": 2000}) + "\n")
+        with self.assertLogs("telemetry_store") as logs:
+            self.assertEqual(self.store.ingest(), 1)
+        self.assertEqual(len(logs.output), 3)
+        latest = self.store.latest_session()
+        assert latest is not None
+        self.assertEqual(latest["session_id"], "s1")
+        units = self.store.alert_summary(3000)["unit_sessions"]
+        self.assertEqual(units["aleph-tx-live"]["session"]["session_id"], "s1")
+        offsets = self.store.ingested_offsets()
+        for event in ("fill", "markout", "session_summary"):
+            self.assertEqual(offsets[f"queue_{event}.jsonl"][1], 0)
+        with patch.object(telemetry_store, "_read_record_batch", wraps=telemetry_store._read_record_batch) as read:
+            self.write({"type": "stopped", "ts_ms": 4000})
+            self.assertEqual(self.store.ingest(), 1)
+            self.assertEqual(read.call_count, 1)
+        inventory = self.store.session("s1")
+        assert inventory is not None
+        self.assertEqual(inventory["stopped_ms"], 4000)
+        restored = self.dir / "restored"
+        restored.write_text(json.dumps({"type": "session", "ts_ms": 5000}) + "\n")
+        restored.replace(self.dir / "queue_fill.jsonl")
+        self.assertEqual(self.store.ingest(), 1)
+        recovered = self.store.session("queue_fill")
+        assert recovered is not None
+        self.assertEqual(recovered["started_ms"], 5000)
+
+    def test_already_consumed_queue_files_do_not_claim_alerts_or_become_prunable(self):
+        db = self.dir / "previous.db"
+        legacy = TelemetryStore(db, self.dir)
+        paths = {}
+        try:
+            self.write({"type": "session", "ts_ms": 1})
+            legacy.ingest()
+            # Reproduce the old reader's committed rows, including a malformed
+            # prefix and mixed files with Queue events around a stop.
+            start = {"type": "session", "ts_ms": 2}
+            event = {"event": "fill", "ts_ms": 3}
+            stop = {"type": "stopped", "ts_ms": 4}
+            for sid, records in (("raw", (event,)), ("tail", (start, stop, event)), ("mixed", (start, event, stop))):
+                path = self.dir / f"{sid}.jsonl"
+                with path.open("wb") as handle:
+                    if sid == "raw":
+                        handle.write(b"bad\n")
+                    for record in records:
+                        legacy._apply(sid, handle.tell(), record)
+                        handle.write(json.dumps(record).encode() + b"\n")
+                size = path.stat().st_size
+                paths[path] = size
+                legacy.db.execute("INSERT INTO ingest_offsets VALUES (?,?,?)", (path.name, path.stat().st_ino, size))
+        finally:
+            legacy.db.close()
+        now = self.file.stat().st_mtime + 100_000
+        for cap in (-1, 0):
+            upgraded = TelemetryStore(db, self.dir)
+            try:
+                self.assertEqual(upgraded.ingest(), 0)
+                current = upgraded.alert_summary(1000)["unit_sessions"]["aleph-tx-live"]["session"]
+                self.assertEqual(current["session_id"], "s1")
+                stats = telemetry_store.prune_telemetry_dir(
+                    self.dir, max_age_days=1 if cap < 0 else 0, max_total_bytes=cap,
+                    now_secs=now, require_ingested=True,
+                    ingested_offsets=upgraded.ingested_offsets(),
+                )
+                self.assertEqual(set(stats["skipped_uningested"]), {path.name for path in paths})
+                self.assertEqual(upgraded.prune_expired(retention_days=1, now_ms=100_000_000)["sessions"], 0)
+                for path, offset in paths.items():
+                    self.assertTrue(path.exists())
+                    prior = upgraded.db.execute("SELECT offset FROM ingest_offsets WHERE file=?", (path.name,))
+                    self.assertEqual(prior.fetchone()[0], offset)
+                    with path.open("a") as out:
+                        out.write('{"event":"session_summary"}\n')
+            finally:
+                upgraded.db.close()
+
+    def test_prune_tolerates_consumed_corrupt_line_but_still_scans_to_eof(self):
+        regular = b'{"type":"session","ts_ms":1}\n{damaged\n{"type":"stopped","ts_ms":2}\n'
+        for days, cap in ((1, -1), (0, 0)):
+            path = self.dir / f"regular{days}.jsonl"
+            path.write_bytes(regular)
+            self.assertEqual(self.store.ingest(), 2)
+            offsets = self.store.ingested_offsets()
+            self.assertEqual(offsets[path.name], (path.stat().st_ino, len(regular)))
+            result = telemetry_store.prune_telemetry_dir(
+                self.dir, max_age_days=days, max_total_bytes=cap, now_secs=path.stat().st_mtime + 100_000,
+                ingested_offsets=offsets, require_ingested=True,
+            )
+            self.assertEqual(result["deleted"], [path.name])
+        self.assertEqual(self.store.corrupt_lines, 2)
+
+        # A legacy EOF checkpoint alone cannot identify an unreadable file
+        # or rule out a later Queue event, partial line, or oversized record.
+        for payload in (b"{damaged\n", b'{"event":"unknown"}\n{damaged\n', b'{"type":1}\n{damaged\n',
+                        regular + b'{"event":"fill"}\n', regular + b"partial", regular + b"x" * 64 + b"\n"):
+            self.file.write_bytes(payload)
+            st = self.file.stat()
+            with patch.object(telemetry_store, "MAX_RECORD_BYTES", 64):
+                result = telemetry_store.prune_telemetry_dir(
+                    self.dir, max_age_days=1, now_secs=st.st_mtime + 100_000,
+                    ingested_offsets={self.file.name: (st.st_ino, st.st_size)}, require_ingested=True,
+                )
+            self.assertEqual(result["skipped_uningested"], [self.file.name])
+            self.assertEqual(self.file.read_bytes(), payload)
+
+    def test_verified_prune_keeps_truncated_file_even_on_record_boundary(self):
+        first = b'{"type":"session","ts_ms":1}\n'
+        self.file.write_bytes(first + b'{"type":"stopped","ts_ms":2}\n')
+        self.assertEqual(self.store.ingest(), 2)
+        for prefix in (first, b""):
+            self.file.write_bytes(prefix)
+            self.assertEqual(self.store.ingest(), 0)
+            result = telemetry_store.prune_telemetry_dir(
+                self.dir, max_age_days=1, now_secs=self.file.stat().st_mtime + 100_000,
+                ingested_offsets=self.store.ingested_offsets(), require_ingested=True,
+            )
+            self.assertEqual(result["skipped_uningested"], [self.file.name])
+            self.assertEqual(self.file.read_bytes(), prefix)
+
+    def test_prune_rechecks_only_candidates_including_deep_queue_records(self):
+        normal = b'{"type":"snapshot","ts_ms":2}\n' * 200
+        self.file.write_bytes(normal + b'{"event":"fill"}\n' + normal)
+        stats = self.file.stat()
+        offsets = {self.file.name: (stats.st_ino, stats.st_size)}
+        now = stats.st_mtime + 100_000
+        with patch.object(telemetry_store, "_is_queue_event", side_effect=AssertionError("not a candidate")):
+            telemetry_store.prune_telemetry_dir(self.dir, now_secs=now, ingested_offsets=offsets)
+        for days, cap in ((1, -1), (0, 0)):
+            result = telemetry_store.prune_telemetry_dir(
+                self.dir, max_age_days=days, max_total_bytes=cap, now_secs=now, ingested_offsets=offsets,
+            )
+            self.assertEqual(result["skipped_uningested"], [self.file.name])
+            self.assertTrue(self.file.exists())
+
+    def test_verified_prune_detects_replacement_append_and_mtime_change_during_scan(self):
+        import os
+
+        for mutation in ("replace", "append", "touch"):
+            self.file.write_bytes(b'{"type":"session"}\n')
+            original = self.file.stat()
+
+            def change(record, mutation=mutation, original=original):
+                if mutation == "touch":
+                    os.utime(self.file, ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000))
+                else:
+                    if mutation == "replace":
+                        replacement = self.dir / "replacement"
+                        replacement.write_bytes(self.file.read_bytes())
+                        replacement.replace(self.file)
+                    else:
+                        self.write({"event": "fill"})
+                    os.utime(self.file, ns=(original.st_atime_ns, original.st_mtime_ns))
+                return False
+
+            with patch.object(telemetry_store, "_is_queue_event", side_effect=change):
+                result = telemetry_store.prune_telemetry_dir(
+                    self.dir, max_age_days=1, now_secs=original.st_mtime + 100_000,
+                    ingested_offsets={self.file.name: (original.st_ino, original.st_size)},
+                )
+            self.assertEqual(result["skipped_uningested"], [self.file.name], mutation)
+            self.assertTrue(self.file.exists())
+
+    def test_history_probe_failure_holds_eof_until_another_reader_can_verify(self):
+        db = self.dir / "previous.db"
+        self.write({"type": "session", "ts_ms": 1})
+        legacy = TelemetryStore(db, self.dir)
+        try:
+            legacy.ingest()
+        finally:
+            legacy.db.close()
+        with patch.object(Path, "open", side_effect=PermissionError):
+            unavailable = TelemetryStore(db, self.dir)
+        try:
+            self.assertIsNone(unavailable.latest_session_for_unit("aleph-tx-live"))
+            self.assertNotIn(self.file.name, unavailable.ingested_offsets())
+            (self.dir / "other.jsonl").write_text('{"type":"session","ts_ms":2}\n')
+            self.assertEqual(unavailable.ingest(), 1)
+        finally:
+            unavailable.db.close()
+        recovered = TelemetryStore(db, self.dir)
+        try:
+            self.assertIn(self.file.name, recovered.ingested_offsets())
+        finally:
+            recovered.db.close()
+
+    def test_mixed_file_keeps_the_consumed_prefix_and_cannot_be_pruned(self):
+        self.write({"type": "session", "ts_ms": 1000})
+        prefix = self.file.stat().st_size
+        self.write({"event": "fill", "ts_ms": 2000}, {"type": "stopped", "ts_ms": 3000})
+        with self.assertLogs("telemetry_store"):
+            self.assertEqual(self.store.ingest(), 1)
+        offsets = self.store.ingested_offsets()
+        self.assertEqual(offsets[self.file.name][1], prefix)
+        stats = telemetry_store.prune_telemetry_dir(
+            self.dir, max_age_days=1, now_secs=self.file.stat().st_mtime + 100_000,
+            require_ingested=True, ingested_offsets=offsets,
+        )
+        self.assertEqual(stats["skipped_uningested"], ["s1.jsonl"])
+        self.assertTrue(self.file.exists())
+
+    def test_lighter_alerts_accept_legacy_or_owned_sessions_only(self):
+        for ts, unit in enumerate((None, "aleph-tx-live", "aleph-tx-live.service"), start=1):
+            self.file = self.dir / f"live_{ts}.jsonl"
+            self.write({"type": "session", "ts_ms": ts, "exchange": "lighter_robinhood", "systemd_unit": unit})
+            self.store.ingest()
+            inventory = self.store.latest_session_for_unit("aleph-tx-live")
+            assert inventory is not None
+            self.assertEqual(inventory["session_id"], self.file.stem)
+        for index, exchange in enumerate((None, "lighter", "lighter_robinhood")):
+            self.file = self.dir / f"other_{index}.jsonl"
+            self.write({"type": "session", "ts_ms": 100 + index, "exchange": exchange, "systemd_unit": "another-unit"})
+            self.store.ingest()
+            inventory = self.store.latest_session_for_unit("aleph-tx-live")
+            latest = self.store.latest_session()
+            assert inventory is not None and latest is not None
+            self.assertEqual(inventory["session_id"], "live_3")
+            self.assertEqual(latest["session_id"], self.file.stem)
+
+    def test_stopped_requires_session_and_keeps_latest_observation_on_replay(self):
+        self.write({"type": "stopped", "ts_ms": 1})
+        self.assertEqual(self.store.ingest(), 1)
+        self.assertIsNone(self.store.session("s1"))
+        self.write({"type": "session", "ts_ms": 10},
+                   {"type": "snapshot", "ts_ms": 40},
+                   {"type": "stopped", "ts_ms": 30},
+                   {"type": "stopped", "ts_ms": 30})
+        self.assertEqual(self.store.ingest(), 4)
+        self.assertEqual(self.store.ingest(), 0)
+        row = self.store.session("s1")
+        assert row is not None
+        self.assertEqual((row["last_ms"], row["stopped_ms"]), (40, 30))
+        self.assertEqual(self.store.ingested_offsets()[self.file.name][1], self.file.stat().st_size)
+
     def test_partial_line_waits_for_newline(self):
         self.write({"type": "session", "ts_ms": 1, "symbol": "ETH"}, partial='{"type":"order","ts')
         self.assertEqual(self.store.ingest(), 1)

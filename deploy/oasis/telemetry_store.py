@@ -38,7 +38,10 @@ from typing import Any, overload
 EPS = 1e-12
 MAX_RECORD_BYTES = 16 * 1024 * 1024  # Includes the terminating newline.
 UNIT_EXCHANGE_FILTERS = {
-    "aleph-tx-live": "(exchange IS NULL OR exchange IN ('lighter', 'lighter_robinhood'))",
+    "aleph-tx-live": (
+        "(exchange IS NULL OR exchange IN ('lighter', 'lighter_robinhood'))"
+        " AND (systemd_unit IS NULL OR systemd_unit IN ('aleph-tx-live', 'aleph-tx-live.service'))"
+    ),
     "aleph-tx-arcus-xyz": "exchange = 'arcus_xyz_basis'",
     "aleph-tx-arcus-core-mu": "exchange = 'arcus_lighter_basis' AND systemd_unit = 'aleph-tx-arcus-core-mu'",
     "aleph-tx-xyz-lighter": "exchange = 'trade_xyz_lighter_basis' AND systemd_unit = 'aleph-tx-xyz-lighter'",
@@ -430,6 +433,11 @@ def _read_record_batch(handle, max_bytes, end_offset):
     return records
 
 
+def _is_queue_event(record):
+    return (isinstance(record, dict) and record.get("type") is None
+            and record.get("event") in ("fill", "markout", "session_summary"))
+
+
 class TelemetryStore:
     def __init__(self, db_path, source_dir):
         self.lock = threading.RLock()
@@ -437,6 +445,7 @@ class TelemetryStore:
         self.corrupt_lines = 0
         self.truncated_files = 0
         self._truncated_marks: dict[str, tuple[int, int, int]] = {}
+        self._queue_holds: dict[str, tuple[int, int] | None] = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.create_aggregate("decimal_sum", 1, DecimalSum)
@@ -456,6 +465,47 @@ class TelemetryStore:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
         self._migrate_basis_fill_integrity()
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self._check_queue_history()
+
+    def _check_queue_history(self):
+        # Older readers consumed Queue events through EOF. Check a bounded
+        # prefix and the last indexed record once per reader, preserving the
+        # original sessions and committed cursors for recovery.
+        self.db.execute("CREATE TEMP TABLE held_history(session_id TEXT PRIMARY KEY)")
+        for name, end in self.db.execute("SELECT file,offset FROM ingest_offsets WHERE offset>0"):
+            path = self.source_dir / name
+            if path.name != name or path.suffix != ".jsonl" or not path.is_file():
+                continue
+            try:
+                with path.open("rb") as handle:
+                    if not self._has_queue_history(handle, path.stem, end):
+                        continue
+                    self._queue_holds[name] = (os.fstat(handle.fileno()).st_ino, end)
+                    logging.getLogger(__name__).warning("Previously consumed Queue telemetry in %s held", name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                # A failed probe is not evidence that an EOF checkpoint is safe.
+                self._queue_holds[name] = None
+                logging.getLogger(__name__).warning("Cannot check %s history: %s", name, type(exc).__name__)
+            self.db.execute("INSERT INTO held_history VALUES (?)", (path.stem,))
+
+    def _has_queue_history(self, handle, sid, end):
+        first, last = self.db.execute(
+            "SELECT (SELECT min(offset) FROM ingest_records WHERE session_id=?),"
+            " (SELECT max(offset) FROM ingest_records WHERE session_id=?)", (sid, sid),
+        ).fetchone()
+        for pos, budget in ((first or 0, 4096), (last, 1)):
+            if pos is None or not 0 <= pos < end:
+                continue
+            handle.seek(pos)
+            for raw in _read_record_batch(handle, budget, end):
+                try:
+                    if _is_queue_event(json.loads(raw)):
+                        return True
+                except ValueError:
+                    continue
+        return False
 
     def _migrate_basis_fill_integrity(self):
         if any(row["name"] == "integrity_conflict" for row in self.db.execute("PRAGMA table_info(basis_fills)")):
@@ -508,7 +558,12 @@ class TelemetryStore:
         total = 0
         if not self.source_dir.is_dir():
             return 0
-        for path in sorted(self.source_dir.glob("*.jsonl")):
+        paths = sorted(self.source_dir.glob("*.jsonl"))
+        if self._queue_holds:
+            self._queue_holds = {p.name: self._queue_holds[p.name] for p in paths if p.name in self._queue_holds}
+        for path in paths:
+            if (path.name in self._queue_holds and self._queue_holds[path.name] is None) or not path.is_file():
+                continue
             self._recheck_basis_history(path, max_bytes)
             total += self._ingest_file(path, max_bytes)
         return total
@@ -592,6 +647,10 @@ class TelemetryStore:
                         self.truncated_files += 1
                     return 0
                 self._truncated_marks.pop(path.name, None)
+                # The source is append-only. Retry an unsupported Queue record only
+                # on restore, an explicit cursor change or a fresh reader.
+                if self._queue_holds.get(path.name) == (stat.st_ino, offset):
+                    return 0
                 if stat.st_size == offset:
                     return 0
                 handle.seek(offset)
@@ -614,6 +673,16 @@ class TelemetryStore:
                     corrupt += 1
                     continue
                 if isinstance(record, dict):
+                    # Queue events have no per-session header or inventory order
+                    # schema. Retain the checkpoint so prune cannot discard them.
+                    if _is_queue_event(record):
+                        position = line_offset
+                        self._queue_holds[path.name] = (stat.st_ino, position)
+                        logging.getLogger(__name__).warning(
+                            "Unsupported Queue telemetry in %s at byte %d; checkpoint retained",
+                            path.name, position,
+                        )
+                        break
                     self._apply(session_id, line_offset, record)
                     count += 1
                 else:
@@ -701,8 +770,6 @@ class TelemetryStore:
                       + BASIS_SNAPSHOT_FIELDS + ATTRIBUTION_MIGRATIONS))
             self.db.execute(f"INSERT OR REPLACE INTO snapshots (session_id, ts_ms, {', '.join(fields)})"
                             f" VALUES (?,?{',?' * len(fields)})", (sid, ts, *values))
-        elif kind == "stopped":
-            self.db.execute("UPDATE sessions SET stopped_ms=? WHERE session_id=?", (ts, sid))
         elif kind == "order":
             self._apply_order(sid, offset, ts, record)
         elif kind == "hedge_fill":
@@ -929,7 +996,8 @@ class TelemetryStore:
 
     @locked
     def latest_session(self):
-        row = self.db.execute("SELECT * FROM sessions ORDER BY started_ms DESC LIMIT 1").fetchone()
+        row = self.db.execute("SELECT * FROM sessions WHERE session_id NOT IN held_history"
+                              " ORDER BY started_ms DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
     @locked
@@ -938,7 +1006,8 @@ class TelemetryStore:
         if not clause:
             return None
         row = self.db.execute(
-            f"SELECT * FROM sessions WHERE {clause} ORDER BY started_ms DESC LIMIT 1"
+            f"SELECT * FROM sessions WHERE ({clause}) AND session_id NOT IN held_history"
+            " ORDER BY started_ms DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
 
@@ -965,7 +1034,8 @@ class TelemetryStore:
         # The prune CLI may only evict source bytes after both ingestion and any historical recheck.
         rows = self.db.execute("SELECT i.file,i.inode,min(i.offset,coalesce(h.cursor,i.offset)) AS offset"
                                " FROM ingest_offsets i LEFT JOIN basis_fill_history h"
-                               " ON h.session_id=substr(i.file,1,length(i.file)-6)").fetchall()
+                               " ON h.session_id=substr(i.file,1,length(i.file)-6)"
+                               " WHERE substr(i.file,1,length(i.file)-6) NOT IN held_history").fetchall()
         return {row["file"]: (int(row["inode"]), int(row["offset"])) for row in rows}
 
     @locked
@@ -1402,8 +1472,9 @@ class TelemetryStore:
         expired_ids = [
             row["session_id"]
             for row in self.db.execute(
-                "SELECT session_id FROM sessions AS s WHERE (stopped_ms IS NOT NULL AND stopped_ms < ?)"
-                f" OR (stopped_ms IS NULL AND EXISTS ({BASIS_SUCCESSOR_BEFORE}))", (cutoff_ms, cutoff_ms),
+                "SELECT session_id FROM sessions AS s WHERE session_id NOT IN held_history"
+                " AND ((stopped_ms IS NOT NULL AND stopped_ms < ?)"
+                f" OR (stopped_ms IS NULL AND EXISTS ({BASIS_SUCCESSOR_BEFORE})))", (cutoff_ms, cutoff_ms),
             ).fetchall()
         ]
         counts = {"sessions": 0, "snapshots": 0, "fills": 0, "hedge_fills": 0, "basis_fills": 0, "orders": 0}
@@ -1421,7 +1492,7 @@ class TelemetryStore:
                 cur = self.db.execute("DELETE FROM sessions WHERE session_id=?", (sid,))
                 counts["sessions"] += cur.rowcount
             cur = self.db.execute(
-                "DELETE FROM snapshots WHERE ts_ms < ? AND ts_ms < COALESCE("
+                "DELETE FROM snapshots WHERE session_id NOT IN held_history AND ts_ms < ? AND ts_ms < COALESCE("
                 "(SELECT MAX(s2.ts_ms) FROM snapshots s2 WHERE s2.session_id = snapshots.session_id), 0)",
                 (cutoff_ms,),
             )
@@ -1433,6 +1504,46 @@ class TelemetryStore:
         if any(counts.values()):
             self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return counts
+
+
+def _verified_for_prune(path, original, offsets):
+    # Older readers could advance through Queue events anywhere in a file.
+    # Only actual deletion candidates pay for a full, record-bounded check.
+    if original.st_size or path.name in offsets:
+        inode, end = offsets.get(path.name, (None, 0))
+        if inode != original.st_ino or end != original.st_size:
+            return False
+    try:
+        with path.open("rb") as handle:
+            if not os.path.samestat(original, os.fstat(handle.fileno())):
+                return False
+            remaining = original.st_size
+            saw_corrupt = saw_typed = False
+            while remaining:
+                raw = handle.readline(min(remaining, MAX_RECORD_BYTES))
+                if not raw.endswith(b"\n"):
+                    return False
+                remaining -= len(raw)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    # Ingest counts complete corrupt lines and advances past them.
+                    # Keep scanning: a later Queue event still vetoes deletion.
+                    saw_corrupt = True
+                    continue
+                if _is_queue_event(record):
+                    return False
+                if not saw_typed and isinstance(record, dict):
+                    kind = record.get("type")
+                    saw_typed = isinstance(kind, str) and bool(kind.strip())
+            # An EOF cursor cannot identify a wholly damaged or untyped source.
+            if saw_corrupt and not saw_typed:
+                return False
+            current = path.stat()
+            return (os.path.samestat(original, current) and current.st_size == original.st_size
+                    and current.st_mtime_ns == original.st_mtime_ns)
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def prune_telemetry_dir(
@@ -1448,7 +1559,7 @@ def prune_telemetry_dir(
 
     When `ingested_offsets` (mapping filename -> (inode, offset)) is supplied or
     `require_ingested=True`, non-empty JSONL files are deleted only after their
-    committed SQLite ingest offset covers the full on-disk size for the matching inode.
+    committed SQLite ingest offset matches the exact on-disk size for the matching inode.
     """
     root = Path(telemetry_dir)
     if not root.is_dir():
@@ -1470,51 +1581,28 @@ def prune_telemetry_dir(
             st = path.stat()
         except FileNotFoundError:
             continue
-        files.append((st.st_mtime, st.st_size, st.st_ino, path))
-    files.sort(key=lambda item: (item[0], item[3].name))
+        files.append((path, st))
+    files.sort(key=lambda item: (item[1].st_mtime, item[0].name))
 
-    total_bytes = sum(item[1] for item in files)
+    total_bytes = sum(st.st_size for _, st in files)
     deleted = []
     deleted_bytes = 0
     skipped_uningested = []
-    survivors = []
 
-    def _is_ingested(filename, size, inode):
-        if not verify_ingest or size == 0:
-            return True
-        rec = offsets.get(filename)
-        if rec is None:
-            return False
-        rec_ino, rec_off = rec
-        return rec_ino == inode and rec_off >= size
-
-    for mtime, size, inode, path in files:
-        age = max(0.0, now - mtime)
-        past_grace = age >= active_grace_secs
-        ingested = _is_ingested(path.name, size, inode)
-        if past_grace and not ingested and age_cutoff is not None and age > age_cutoff:
+    # Oldest first, so all expired files precede any additional cap removals.
+    for path, st in files:
+        age = max(0.0, now - st.st_mtime)
+        expired = age_cutoff is not None and age > age_cutoff
+        over_cap = byte_cap is not None and total_bytes > byte_cap
+        if age < active_grace_secs or not (expired or over_cap):
+            continue
+        if verify_ingest and not _verified_for_prune(path, st, offsets):
             skipped_uningested.append(path.name)
-        eligible = past_grace and ingested
-        if eligible and age_cutoff is not None and age > age_cutoff:
-            os.unlink(path)
-            deleted.append(path.name)
-            deleted_bytes += size
-            total_bytes -= size
-        else:
-            survivors.append((mtime, size, inode, path, eligible, past_grace, ingested))
-
-    if byte_cap is not None and total_bytes > byte_cap:
-        for _mtime, size, _inode, path, eligible, past_grace, ingested in survivors:
-            if total_bytes <= byte_cap:
-                break
-            if not eligible:
-                if past_grace and not ingested and path.name not in skipped_uningested:
-                    skipped_uningested.append(path.name)
-                continue
-            os.unlink(path)
-            deleted.append(path.name)
-            deleted_bytes += size
-            total_bytes -= size
+            continue
+        os.unlink(path)
+        deleted.append(path.name)
+        deleted_bytes += st.st_size
+        total_bytes -= st.st_size
 
     return {
         "deleted": deleted,
