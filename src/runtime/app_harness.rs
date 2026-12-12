@@ -523,13 +523,26 @@ mod tests {
 
         let guard1 = ProcessLockGuard::acquire(&lock_path).expect("first lock succeeds");
         assert_eq!(guard1.path(), lock_path.as_path());
-        assert!(
-            ProcessLockGuard::acquire(&lock_path).is_err(),
-            "second lock while held must fail"
-        );
+        let would_block = |err: &anyhow::Error| {
+            matches!(
+                err.downcast_ref::<fs::TryLockError>(),
+                Some(fs::TryLockError::WouldBlock)
+            )
+        };
+        let held = ProcessLockGuard::acquire(&lock_path).expect_err("second lock while held");
+        assert!(would_block(&held), "{held:#}");
         drop(guard1);
 
-        let _guard2 = ProcessLockGuard::acquire(&lock_path).expect("lock succeeds after drop");
+        // A concurrent fork can keep the descriptor open until the child execs.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let _guard2 = loop {
+            match ProcessLockGuard::acquire(&lock_path) {
+                Err(err) if would_block(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => break result.expect("lock succeeds after drop"),
+            }
+        };
         let _ = fs::remove_dir_all(&dir);
     }
 
