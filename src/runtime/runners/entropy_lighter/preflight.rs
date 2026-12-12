@@ -12,6 +12,7 @@ use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::execution::journal::ExecutionJournal;
 use crate::order_tracker::OrderTracker;
 use crate::runtime::app_harness::PreflightReport;
+use crate::runtime::runners::common_preflight::ensure_lighter_standard_account;
 use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::sequential_basis::{
@@ -214,6 +215,13 @@ pub(crate) fn ensure_flat_start_venues(
         inv_lighter,
         Decimal::ZERO,
     )?;
+    Ok(())
+}
+
+fn validate_lighter_fee_tier(cfg: &EntropyLighterConfig, account_type: Option<i64>) -> Result<()> {
+    if cfg.lighter_entry_fee_bps == 0.0 && cfg.lighter_exit_fee_bps == 0.0 {
+        ensure_lighter_standard_account(account_type)?;
+    }
     Ok(())
 }
 
@@ -445,13 +453,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
     let lighter_equity_usd = parse_lighter_equity(&lt_acct)?;
     let lighter_margin_used_usd =
         super::venues::parse_lighter_margin_used(&lt_acct, lighter_equity_usd);
-    if cfg.lighter_entry_fee_bps == 0.0 && cfg.lighter_exit_fee_bps == 0.0 {
-        ensure!(
-            lt_acct.account_type == Some(0),
-            "Lighter Core account_type={:?} is not Standard (0); 0/0 bps fees and 40/40/60 limits require Standard",
-            lt_acct.account_type
-        );
-    }
+    validate_lighter_fee_tier(cfg, lt_acct.account_type)?;
     let lighter_account_type = lt_acct.account_type;
     let lighter_transaction_time = lt_acct.transaction_time;
 
@@ -578,6 +580,21 @@ pub async fn run_canary_preflight<C: Clock>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zero_fee_routes_require_reported_standard_tier() {
+        for dex in ["io", "xyz"] {
+            let mut cfg = super::EntropyLighterConfig {
+                hl_dex: dex.into(),
+                ..Default::default()
+            };
+            assert!(super::validate_lighter_fee_tier(&cfg, None).is_err());
+            assert!(super::validate_lighter_fee_tier(&cfg, Some(1)).is_err());
+            assert!(super::validate_lighter_fee_tier(&cfg, Some(0)).is_ok());
+            cfg.lighter_entry_fee_bps = 1.0;
+            assert!(super::validate_lighter_fee_tier(&cfg, Some(1)).is_ok());
+            assert!(super::validate_lighter_fee_tier(&cfg, None).is_ok());
+        }
+    }
     use super::*;
     use crate::exchanges::hyperliquid::OpenOrder;
     use aleph_domain::VirtualClock;

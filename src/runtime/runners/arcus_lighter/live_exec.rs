@@ -16,6 +16,7 @@ use crate::runtime::live_dispatch::{
     decimal_to_size_lots, price_ticks_to_decimal, sanitize_slippage_bps, size_lots_to_decimal,
 };
 use crate::runtime::live_gateway::LiveVenueGateway;
+use crate::runtime::runners::entropy_lighter::live_exec::journal_reserved_leg;
 use crate::runtime::runners::entropy_lighter::live_exec::{
     estimate_leg_fee_usd, flat_tol_for_step,
 };
@@ -272,7 +273,7 @@ pub(crate) async fn execute_live_leg_monitored(
     let reserved = build_and_reserve_intent(
         TypestateDraftParams {
             client_id: order_req.client_id.to_owned(),
-            venue_id: order_req.leg.venue_id(),
+            venue_id: ctx.engine.venue_id_for(order_req.leg),
             market_id: aleph_domain::VenueMarketId(market_id),
             side: if order_req.is_buy {
                 OmsSide::Buy
@@ -300,21 +301,12 @@ pub(crate) async fn execute_live_leg_monitored(
     .map_err(|(c, reason)| anyhow::anyhow!("pre-trade risk blocked {}: {reason:?}", c.client_id))?;
 
     trace.set_risk_admitted(ctx.clock.now_monotonic_ns());
-    let kind_label = if order_req.time_in_force.is_post_only() {
-        "sequential_alo"
-    } else if order_req.reduce_only {
-        "reduce_only_ioc"
-    } else {
-        "sequential_ioc"
-    };
-    let journaled = reserved
-        .journal_with_kind(
-            ctx.journal,
-            order_req.leg.as_str(),
-            JournalNs(ctx.clock.now_unix_ns()),
-            Some(kind_label),
-        )
-        .map_err(|(_c, err)| err)?;
+    let journaled = journal_reserved_leg(
+        ctx.engine,
+        reserved,
+        ctx.journal,
+        JournalNs(ctx.clock.now_unix_ns()),
+    )?;
 
     let mut transport = "rest";
     let outcome = match order_req.leg {

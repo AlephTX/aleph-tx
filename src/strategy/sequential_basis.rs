@@ -72,12 +72,14 @@ use std::path::PathBuf;
 mod orphan;
 #[path = "sequential_basis_portfolio.rs"]
 mod portfolio_ext;
+#[path = "sequential_basis_venues.rs"]
+mod route_venues;
 use orphan::OrphanAttribution;
 pub(crate) use portfolio_ext::SequentialEntryGate;
 
 /// Venue IDs inside [`UnifiedOms`] matching `src/shm_reader.rs` slot conventions.
-pub const VENUE_ID_LIGHTER: VenueId = VenueId(2);
-pub const VENUE_ID_ENTROPY: VenueId = VenueId(9);
+pub const VENUE_ID_LIGHTER: VenueId = VenueId::LIGHTER_CORE;
+pub const VENUE_ID_ENTROPY: VenueId = VenueId::ENTROPY;
 
 pub const DEFAULT_MAX_WORST_CASE_RESIDUAL_NOTIONAL_USD: f64 = 500.0;
 pub const DEFAULT_ORPHAN_UNWIND_MS: u64 = 100;
@@ -193,14 +195,6 @@ impl SequentialLeg {
         match self {
             Self::Entropy => "entropy",
             Self::Lighter => "lighter",
-        }
-    }
-
-    #[inline]
-    pub const fn venue_id(self) -> VenueId {
-        match self {
-            Self::Entropy => VENUE_ID_ENTROPY,
-            Self::Lighter => VENUE_ID_LIGHTER,
         }
     }
 
@@ -867,11 +861,11 @@ impl EntropyLighterConfig {
     }
 
     pub fn to_basis_core_config(&self) -> BasisCoreConfig {
-        let primary_venue_id = match self.hl_dex.as_str() {
-            "xyz" => "trade_xyz".to_owned(),
-            "arcus" => "arcus".to_owned(),
-            _ => "entropy".to_owned(),
-        };
+        let primary_venue_id = self
+            .primary_venue()
+            .map(|(_, name)| name)
+            .unwrap_or("entropy")
+            .to_owned();
         BasisCoreConfig {
             primary_venue_id,
             hedge_venue_id: "lighter".to_owned(),
@@ -940,14 +934,9 @@ impl EntropyLighterConfig {
             matches!(self.network.as_str(), "mainnet" | "testnet"),
             "network must be mainnet or testnet"
         );
-        let exp = match self.hl_dex.as_str() {
-            "arcus" => 7_u8,
-            "io" => 9,
-            "xyz" => 10,
-            o => bail!("bad hl_dex '{o}'"),
-        };
+        let (primary, _) = self.primary_venue()?;
         let valid = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
-        let coin_ok = if exp == 7 {
+        let coin_ok = if primary == VenueId::ARCUS {
             !self.hl_coin.trim().is_empty() && self.hl_coin.bytes().all(valid)
         } else {
             self.hl_coin
@@ -956,7 +945,10 @@ impl EntropyLighterConfig {
         };
         let s = &self.shm_book_feed;
         ensure!(
-            coin_ok && (!s.enabled || (s.entropy_exchange_id, s.lighter_exchange_id) == (exp, 2)),
+            coin_ok
+                && (!s.enabled
+                    || (s.entropy_exchange_id, s.lighter_exchange_id)
+                        == (primary.0, VenueId::LIGHTER_CORE.0)),
             "invalid coin/shm"
         );
         ensure!(
@@ -1976,6 +1968,7 @@ pub struct SequentialBasisCounters {
 /// reserve gate, `100 ms` bounded orphan unwind, and Perold/Kissell IS attribution.
 #[derive(Debug)]
 pub struct SequentialBasisEngine {
+    primary_venue_id: VenueId,
     config: EntropyLighterConfig,
     constraints: SequentialLegConstraints,
     core: BasisCoreEngine,
@@ -2120,6 +2113,7 @@ impl SequentialBasisEngine {
             .context("lighter_market_id does not fit VenueMarketId(u32)")?;
 
         Ok(Self {
+            primary_venue_id: config.primary_venue()?.0,
             config,
             constraints,
             core,
@@ -2436,7 +2430,7 @@ impl SequentialBasisEngine {
                 trade_id,
                 order_id: venue_order_id.map(str::to_owned),
                 client_id: Some(client_id.to_owned()),
-                venue_id: leg.venue_id(),
+                venue_id: self.venue_id_for(leg),
                 market_id: self.market_id_for(leg),
                 side: if is_buy { OmsSide::Buy } else { OmsSide::Sell },
                 fill_qty: filled_qty,
@@ -2972,7 +2966,7 @@ impl SequentialBasisEngine {
         trace2.set_strategy_decision(MonotonicNs(self.last_monotonic_ns));
         self.oms.submit_create(OmsCreateRequest {
             client_id: leg2_client_id.clone(),
-            venue_id: leg2.venue_id(),
+            venue_id: self.venue_id_for(leg2),
             market_id: self.market_id_for(leg2),
             side: oms_side2,
             time_in_force: OmsTimeInForce::Ioc,
@@ -3441,7 +3435,7 @@ impl SequentialBasisEngine {
             .oms
             .submit_create(OmsCreateRequest {
                 client_id: client_id.clone(),
-                venue_id: target_leg.venue_id(),
+                venue_id: self.venue_id_for(target_leg),
                 market_id: self.market_id_for(target_leg),
                 side: oms_side,
                 time_in_force,
@@ -3500,7 +3494,6 @@ impl SequentialBasisEngine {
         }
     }
 
-    /// Construct a Wave 2 [`ExecutionJournalRecord::SessionStart`] record for this engine.
     pub fn session_start_journal_record(
         &self,
         session_epoch: u16,
@@ -3508,7 +3501,11 @@ impl SequentialBasisEngine {
     ) -> ExecutionJournalRecord {
         ExecutionJournalRecord::SessionStart {
             session_epoch,
-            venue: "entropy_x_lighter".to_owned(),
+            venue: format!(
+                "{}_x_{}",
+                self.venue_name_for(SequentialLeg::Entropy),
+                self.venue_name_for(SequentialLeg::Lighter)
+            ),
             track: "sequential_basis".to_owned(),
             symbol: format!("{}/{}", self.config.hl_coin, self.config.lighter_symbol),
             journal_ns: JournalNs(journal_ns),
@@ -3533,6 +3530,10 @@ impl SequentialBasisEngine {
 }
 
 #[cfg(test)]
+#[path = "sequential_basis_route_tests.rs"]
+mod route_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daily_loss::DailyLossGuard;
@@ -3543,7 +3544,7 @@ mod tests {
         s.parse().unwrap()
     }
 
-    fn base_cfg() -> EntropyLighterConfig {
+    pub(super) fn base_cfg() -> EntropyLighterConfig {
         EntropyLighterConfig {
             persist_ms: 0,
             require_reference_oracle_for_entry: false,
@@ -3555,7 +3556,7 @@ mod tests {
         }
     }
 
-    fn healthy_guard() -> DailyLossGuard {
+    pub(super) fn healthy_guard() -> DailyLossGuard {
         DailyLossGuard::open(None, 0.05, 1_000.0, 100).unwrap()
     }
 
@@ -3580,7 +3581,7 @@ mod tests {
         )
     }
 
-    fn book(
+    pub(super) fn book(
         source_ms: u64,
         receipt_ms: u64,
         bid: &str,

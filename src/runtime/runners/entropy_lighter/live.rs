@@ -29,7 +29,7 @@ use crate::strategy::sequential_basis::{
     SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialLeg,
     SequentialLegTerminalInput,
 };
-use aleph_domain::{Clock, SystemClock, VenueId};
+use aleph_domain::{Clock, SystemClock};
 use aleph_exec::ExecutionIntentKind;
 use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
@@ -101,8 +101,11 @@ pub async fn run_canary_live(
     let portfolio_ledger =
         open_verified_portfolio_ledger(&cfg, handles.flat_start_verified, clock.now_unix_ms())?;
 
-    let gateway =
-        LiveVenueGateway::http_only(VenueId::ENTROPY, *clock, Arc::new(DirectLegGatewayBackend))?;
+    let gateway = LiveVenueGateway::http_only(
+        engine.venue_id_for(SequentialLeg::Entropy),
+        *clock,
+        Arc::new(DirectLegGatewayBackend),
+    )?;
 
     let mut shm_feed = ShmBookFeed::open_required(&cfg)?;
     let started_mono_ns = clock.now_monotonic_ns().0;

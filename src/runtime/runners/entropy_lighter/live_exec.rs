@@ -100,10 +100,8 @@ pub(in crate::runtime::runners) fn estimate_leg_fee_usd(
     notional * (bps / 10_000.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn settle_oms_order_reconciled(
+pub(in crate::runtime::runners) fn settle_oms_order_reconciled(
     oms: &mut aleph_exec::UnifiedOms,
-    leg: SequentialLeg,
     client_id: &str,
     venue_order_id: Option<&str>,
     is_buy: bool,
@@ -114,14 +112,14 @@ pub(super) fn settle_oms_order_reconciled(
     let _ = oms.on_gateway_accepted_202(client_id, venue_order_id);
     let id_ref = aleph_exec::OmsOrderIdRef::ClientId(client_id);
     if filled_qty > Decimal::ZERO
-        && let Some(market_id) = oms.get_by_client_id(client_id).map(|o| o.market_id)
+        && let Some(order) = oms.get_by_client_id(client_id)
     {
         let _ = oms.on_fill(aleph_exec::OmsFill {
             trade_id: format!("shutdown-{client_id}"),
             order_id: venue_order_id.map(str::to_owned),
             client_id: Some(client_id.to_owned()),
-            venue_id: leg.venue_id(),
-            market_id,
+            venue_id: order.venue_id,
+            market_id: order.market_id,
             side: if is_buy {
                 aleph_exec::OmsSide::Buy
             } else {
@@ -135,6 +133,29 @@ pub(super) fn settle_oms_order_reconciled(
     }
     let _ = oms.on_reconciled_absent(id_ref, filled_qty);
     let _ = oms.confirm_fill_coverage(id_ref, filled_qty);
+}
+
+pub(in crate::runtime::runners) fn journal_reserved_leg(
+    engine: &SequentialBasisEngine,
+    reserved: aleph_exec::RiskReservedIntent,
+    journal: &mut ExecutionJournal,
+    journal_ns: JournalNs,
+) -> Result<aleph_exec::JournaledIntent> {
+    let draft = reserved.draft();
+    let leg = [SequentialLeg::Entropy, SequentialLeg::Lighter]
+        .into_iter()
+        .find(|&leg| engine.venue_id_for(leg) == draft.venue_id)
+        .with_context(|| format!("reserved venue {:?} is outside this route", draft.venue_id))?;
+    let kind = if draft.time_in_force.is_post_only() {
+        "sequential_alo"
+    } else if draft.reduce_only {
+        "reduce_only_ioc"
+    } else {
+        "sequential_ioc"
+    };
+    reserved
+        .journal_with_kind(journal, engine.venue_name_for(leg), journal_ns, Some(kind))
+        .map_err(|(_, err)| err)
 }
 
 pub(in crate::runtime::runners) fn flat_tol_for_step(step_size: Decimal) -> Decimal {
@@ -376,7 +397,7 @@ pub(crate) async fn execute_live_leg_with_telemetry(
     let reserved = build_and_reserve_intent(
         TypestateDraftParams {
             client_id: order_req.client_id.to_owned(),
-            venue_id: order_req.leg.venue_id(),
+            venue_id: ctx.engine.venue_id_for(order_req.leg),
             market_id: aleph_domain::VenueMarketId(quantized.market_id),
             side,
             time_in_force: order_req.time_in_force,
@@ -407,21 +428,12 @@ pub(crate) async fn execute_live_leg_with_telemetry(
     })?;
 
     trace.set_risk_admitted(ctx.clock.now_monotonic_ns());
-    let kind_label = if order_req.time_in_force.is_post_only() {
-        "sequential_alo"
-    } else if order_req.reduce_only {
-        "reduce_only_ioc"
-    } else {
-        "sequential_ioc"
-    };
-    let journaled = reserved
-        .journal_with_kind(
-            ctx.journal,
-            order_req.leg.as_str(),
-            JournalNs(ctx.clock.now_unix_ns()),
-            Some(kind_label),
-        )
-        .map_err(|(_cancelled, err)| err)?;
+    let journaled = journal_reserved_leg(
+        ctx.engine,
+        reserved,
+        ctx.journal,
+        JournalNs(ctx.clock.now_unix_ns()),
+    )?;
 
     let gateway = ctx.gateway;
     let clock = ctx.clock;
@@ -760,3 +772,7 @@ async fn execute_lighter_leg(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shutdown_oms_tests.rs"]
+mod shutdown_oms_tests;

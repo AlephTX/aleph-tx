@@ -3,6 +3,15 @@
 use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
 
+/// Lighter reports Standard as account_type 0. A missing field cannot prove a fee tier.
+pub(crate) fn ensure_lighter_standard_account(account_type: Option<i64>) -> Result<()> {
+    ensure!(
+        account_type == Some(0),
+        "Lighter Core Standard account_type 0 required, reported {account_type:?}"
+    );
+    Ok(())
+}
+
 /// Compute `(min, p50, p95)` latency in milliseconds for non-empty finite sample slices.
 #[must_use]
 pub fn latency_stats_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {

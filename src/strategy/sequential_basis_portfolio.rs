@@ -341,7 +341,7 @@ impl SequentialBasisEngine {
             .oms
             .submit_create(OmsCreateRequest {
                 client_id: client_id.clone(),
-                venue_id: first_leg.venue_id(),
+                venue_id: self.venue_id_for(first_leg),
                 market_id: self.market_id_for(first_leg),
                 side: oms_side,
                 time_in_force,

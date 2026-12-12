@@ -12,7 +12,9 @@ use crate::runtime::reconcile_lag::poll_with_ctx_until_settled;
 use crate::runtime::runners::entropy_lighter::hl_fill_telemetry::{
     push_settled_lighter_fill, record_shutdown_lighter_fills,
 };
-use crate::runtime::runners::entropy_lighter::live_exec::flat_tol_for_step;
+use crate::runtime::runners::entropy_lighter::live_exec::{
+    flat_tol_for_step, settle_oms_order_reconciled,
+};
 use crate::runtime::runners::entropy_lighter::portfolio_slot::sync_portfolio_ledger;
 use crate::runtime::runners::entropy_lighter::reconcile_watermark::{
     RefreshDecision, verify_lighter_order_terminal_detail,
@@ -41,40 +43,6 @@ fn collect_owned_cois(
         .filter(|&c| c > 0)
         .chain(ctx.handles.lighter_tracker.locally_tracked_recovery_cois())
         .collect()
-}
-
-fn settle_reconciled_oms(
-    oms: &mut aleph_exec::UnifiedOms,
-    meta: &super::live_exec::TrackedOrderMeta,
-    oid: Option<&str>,
-    filled: Decimal,
-    fill_px: Decimal,
-    mono_ns: aleph_domain::MonotonicNs,
-) {
-    let _ = oms.on_gateway_accepted_202(&meta.client_id, oid);
-    let id_ref = aleph_exec::OmsOrderIdRef::ClientId(&meta.client_id);
-    if filled > Decimal::ZERO
-        && let Some(market_id) = oms.get_by_client_id(&meta.client_id).map(|o| o.market_id)
-    {
-        let _ = oms.on_fill(aleph_exec::OmsFill {
-            trade_id: format!("shutdown-{}", meta.client_id),
-            order_id: oid.map(str::to_owned),
-            client_id: Some(meta.client_id.clone()),
-            venue_id: meta.leg.venue_id(),
-            market_id,
-            side: if meta.is_buy {
-                aleph_exec::OmsSide::Buy
-            } else {
-                aleph_exec::OmsSide::Sell
-            },
-            fill_qty: filled,
-            fill_price: fill_px.max(Decimal::ZERO),
-            fee: Decimal::ZERO,
-            timestamp_ns: mono_ns.0,
-        });
-    }
-    let _ = oms.on_reconciled_absent(id_ref, filled);
-    let _ = oms.confirm_fill_coverage(id_ref, filled);
 }
 
 pub(super) fn arcus_shutdown_lookback_us(
@@ -314,10 +282,11 @@ async fn reconcile_pending_reservations(
                     filled,
                 );
             }
-            settle_reconciled_oms(
+            settle_oms_order_reconciled(
                 ctx.engine.oms_mut(),
-                &tr.meta,
+                &tr.meta.client_id,
                 oid.as_deref(),
+                tr.meta.is_buy,
                 filled,
                 avg_px.unwrap_or(tr.meta.limit_price),
                 ctx.clock.now_monotonic_ns(),

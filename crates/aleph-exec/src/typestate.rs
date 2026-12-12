@@ -206,6 +206,11 @@ pub struct RiskReservedIntent {
 }
 
 impl RiskReservedIntent {
+    /// The exact intent admitted by the risk pipeline and backed by the reservation.
+    pub fn draft(&self) -> &DraftIntent {
+        &self.intent
+    }
+
     pub fn reserved_at(&self) -> MonotonicNs {
         self.reserved_at
     }

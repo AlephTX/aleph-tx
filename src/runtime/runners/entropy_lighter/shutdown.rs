@@ -355,7 +355,6 @@ pub(crate) async fn verify_and_settle_shutdown_venues_with_telemetry(
                 owned.record(meta.leg, meta.is_buy, filled);
                 settle_oms_order_reconciled(
                     engine.oms_mut(),
-                    meta.leg,
                     &meta.client_id,
                     order_id.as_deref(),
                     meta.is_buy,

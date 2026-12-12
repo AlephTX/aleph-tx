@@ -10,7 +10,7 @@ use crate::exchanges::lighter::rest_guard::{RestWafCircuitBreaker, get_json_waf_
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterTrading};
 use crate::order_tracker::OrderTracker;
 use crate::runtime::runners::common_preflight::{
-    ensure_venue_flat_start, validate_arcus_market_preflight,
+    ensure_lighter_standard_account, ensure_venue_flat_start, validate_arcus_market_preflight,
 };
 use crate::runtime::runners::entropy_lighter::venues::{
     LighterAccountsResp, parse_lighter_equity, parse_lighter_margin_used,
@@ -157,6 +157,16 @@ pub(crate) enum PreflightMode {
     FlattenOnce,
 }
 
+impl PreflightMode {
+    fn validate_lighter_tier(self, account_type: Option<i64>) -> Result<()> {
+        if self == Self::FlattenOnce && account_type.is_none() {
+            // An omitted tier must not strand a protective close.
+            return Ok(());
+        }
+        ensure_lighter_standard_account(account_type)
+    }
+}
+
 pub(crate) async fn run_preflight_checks<C: Clock>(
     cfg: &EntropyLighterConfig,
     env_path: &Path,
@@ -248,12 +258,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
 
     let lt_entry = lt_acct_resp.account(lighter_creds.account_index())?;
     let lighter_account_type = lt_entry.account_type;
-    ensure!(
-        matches!(lighter_account_type, None | Some(0)),
-        "Lighter Core account {} has non-Standard account_type {:?}; Standard (0) 0/0 fee tier required",
-        lighter_creds.account_index(),
-        lighter_account_type
-    );
+    mode.validate_lighter_tier(lighter_account_type)?;
     let lighter_equity_usd = parse_lighter_equity(&lt_entry)?;
     let lighter_margin_used_usd = parse_lighter_margin_used(&lt_entry, lighter_equity_usd);
     let arc_equity_usd = arc_acct.equity.to_string().parse::<f64>().unwrap_or(0.0);
@@ -404,4 +409,42 @@ pub async fn run_canary_preflight<C: Clock>(
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod account_tier_tests {
+    use super::{LighterAccountsResp, PreflightMode};
+
+    fn reported_tier(value: Option<i64>) -> Option<i64> {
+        let mut account = serde_json::json!({"index":7,"positions":[]});
+        if let Some(tier) = value {
+            account["account_type"] = tier.into();
+        }
+        let rows: LighterAccountsResp = serde_json::from_value(serde_json::json!({
+            "code":200,"accounts":[{"index":8,"positions":[],"account_type":0},account]
+        }))
+        .unwrap();
+        rows.account(7).unwrap().account_type
+    }
+
+    #[test]
+    fn canaries_require_reported_standard_tier_and_flatten_tolerates_omission() {
+        for mode in [PreflightMode::CanaryPreflight, PreflightMode::CanaryLive] {
+            assert!(mode.validate_lighter_tier(reported_tier(Some(0))).is_ok());
+            assert!(mode.validate_lighter_tier(reported_tier(Some(1))).is_err());
+            assert!(mode.validate_lighter_tier(reported_tier(None)).is_err());
+        }
+        let flatten = PreflightMode::FlattenOnce;
+        assert!(flatten.validate_lighter_tier(reported_tier(None)).is_ok());
+        assert!(
+            flatten
+                .validate_lighter_tier(reported_tier(Some(0)))
+                .is_ok()
+        );
+        assert!(
+            flatten
+                .validate_lighter_tier(reported_tier(Some(1)))
+                .is_err()
+        );
+    }
 }
