@@ -344,7 +344,8 @@ fn config_contract_symbol_margin_and_sub_min_reduce_only_invariants() {
     tight_alloc.allocated_capital_usd = 30.0;
     assert!(verify_margin_fit(&tight_alloc, 500.0, imf).is_err()); // allocated_capital caps IM!
 
-    // P1-5: sub-min_base_amount partial residual (0.0100 < 0.02 min_base) MUST be allowed to unwind via reduce_only ALO!
+    // P1-5 updated from live META telemetry: Lighter rejects sub-min_base/min_quote reduce_only ALO
+    // with "invalid order base or quote amount"; sub-min residuals must NOT emit PlaceAlo.
     let mut oms = LighterQueueOms::new(
         cfg.arm.clone(),
         cfg.max_price_band_bps,
@@ -368,6 +369,30 @@ fn config_contract_symbol_margin_and_sub_min_reduce_only_invariants() {
         false,
     );
     let _ = oms.on_fill(900, None, QuoteSide::Bid, 690.01, 0.0100, 0.0, t0 + 10);
+    let cmds_sub_min = oms.evaluate_tick(
+        TargetBookPoll::Valid(VenueBookUpdate {
+            received_at_ms: t0 + 15,
+            source_ms: Some(t0 + 15),
+            ..book.clone()
+        }),
+        t0 + 15,
+        false,
+        0.0,
+        false,
+        false,
+    );
+    assert!(
+        !cmds_sub_min.iter().any(|c| matches!(
+            c,
+            OmsCommand::PlaceAlo {
+                reduce_only: true,
+                ..
+            }
+        )),
+        "must not emit sub-min_base reduce_only ALO for 0.0100 META residual: {cmds_sub_min:?}"
+    );
+    // Once cumulative long reaches >= min_base (0.0400) & >= min_quote ($10), reduce_only Ask ALO IS emitted.
+    let _ = oms.on_fill(901, None, QuoteSide::Bid, 690.01, 0.0300, 0.0, t0 + 18);
     let cmds = oms.evaluate_tick(
         TargetBookPoll::Valid(VenueBookUpdate {
             received_at_ms: t0 + 20,
@@ -388,9 +413,9 @@ fn config_contract_symbol_margin_and_sub_min_reduce_only_invariants() {
                 qty,
                 reduce_only: true,
                 ..
-            } if (*qty - 0.0100).abs() < 1e-9
+            } if (*qty - 0.0400).abs() < 1e-9
         )),
-        "expected sub-min_base_amount reduce_only Ask ALO for 0.0100 META residual, got: {cmds:?}"
+        "expected reduce_only Ask ALO for 0.0400 META position, got: {cmds:?}"
     );
 
     // PreSubmit (coi=None) reduce_only reject backs off 250ms, not 5000ms; post-sign (coi=Some) backs off 5000ms.
@@ -601,6 +626,116 @@ fn pre_session_snapshot_fills_are_ignored_and_defense_markout_decays_out_of_redu
         oms.defense_state(),
         DefenseState::Normal,
         "decayed markout must recover DefenseFsm back to Normal instead of permanently deadlocking"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reduce_only_alo_sweeps_sub_min_tail_to_flat() {
+    let dir = temp_dir("sub_min_tail_sweep");
+    let cfg = sample_config(&dir);
+    let mut oms = LighterQueueOms::new(
+        cfg.arm.clone(),
+        cfg.max_price_band_bps,
+        cfg.max_venue_clock_skew_ms,
+        None,
+    )
+    .expect("init oms");
+    let t0 = 1_800_000_000_000_u64;
+    let mk = |ts: u64| {
+        TargetBookPoll::Valid(VenueBookUpdate {
+            bids: vec![(690.00, 2.0)],
+            asks: vec![(690.20, 2.0)],
+            received_at_ms: ts,
+            source_ms: Some(ts),
+        })
+    };
+    let _ = oms.evaluate_tick(mk(t0), t0, false, 0.0, false, false);
+    assert!(
+        oms.on_fill(500_001, None, QuoteSide::Bid, 690.01, 0.0556, 0.0, t0 + 10)
+            .applied
+    );
+    let cmds_sweep = oms.evaluate_tick(mk(t0 + 20), t0 + 20, false, 0.0, false, false);
+    assert!(
+        cmds_sweep.iter().any(|c| matches!(
+            c,
+            OmsCommand::PlaceAlo {
+                side: QuoteSide::Ask,
+                qty,
+                reduce_only: true,
+                ..
+            } if (*qty - 0.0556).abs() < 1e-9
+        )),
+        "expected 0.0556 full sweep reduce_only ALO instead of leaving 0.0122 tail: {cmds_sweep:?}"
+    );
+
+    // When remainder (0.0434) satisfies min_base & min_quote, keep standard single clip 0.0434.
+    assert!(
+        oms.on_fill(500_002, None, QuoteSide::Bid, 690.01, 0.0312, 0.0, t0 + 30)
+            .applied
+    );
+    let cmds_std = oms.evaluate_tick(mk(t0 + 40), t0 + 40, false, 0.0, false, false);
+    assert!(
+        cmds_std.iter().any(|c| matches!(
+            c,
+            OmsCommand::PlaceAlo {
+                side: QuoteSide::Ask,
+                qty,
+                reduce_only: true,
+                ..
+            } if (*qty - 0.0434).abs() < 1e-9
+        )),
+        "expected standard clip 0.0434 when remainder >= min_base & min_quote: {cmds_std:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sub_min_residual_escalates_to_reduce_only_ioc_after_hold_timeout() {
+    let dir = temp_dir("sub_min_ioc_timeout");
+    let mut cfg = sample_config(&dir);
+    cfg.arm.strategy.max_inventory_hold_ms = 5_000;
+    let mut oms = LighterQueueOms::new(
+        cfg.arm.clone(),
+        cfg.max_price_band_bps,
+        cfg.max_venue_clock_skew_ms,
+        None,
+    )
+    .expect("init oms");
+    let t0 = 1_800_000_000_000_u64;
+    let mk = |ts: u64| {
+        TargetBookPoll::Valid(VenueBookUpdate {
+            bids: vec![(690.00, 2.0)],
+            asks: vec![(690.20, 2.0)],
+            received_at_ms: ts,
+            source_ms: Some(ts),
+        })
+    };
+    let _ = oms.evaluate_tick(mk(t0), t0, false, 0.0, false, false);
+    assert!(
+        oms.on_fill(500_010, None, QuoteSide::Bid, 690.01, 0.0122, 0.0, t0 + 10)
+            .applied
+    );
+    let before_timeout = oms.evaluate_tick(mk(t0 + 1_000), t0 + 1_000, false, 0.0, false, false);
+    assert!(!before_timeout.iter().any(|c| matches!(
+        c,
+        OmsCommand::PlaceAlo {
+            reduce_only: true,
+            ..
+        } | OmsCommand::PlaceReduceOnlyIoc { .. }
+    )));
+    let after_timeout = oms.evaluate_tick(mk(t0 + 5_020), t0 + 5_020, false, 0.0, false, false);
+    assert!(
+        after_timeout.iter().any(|c| matches!(
+            c,
+            OmsCommand::PlaceReduceOnlyIoc {
+                side: QuoteSide::Ask,
+                qty,
+                reason: "sub_min_residual_timeout",
+                ..
+            } if (*qty - 0.0122).abs() < 1e-9
+        )),
+        "expected sub_min_residual_timeout ReduceOnlyIoc after hold timeout: {after_timeout:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

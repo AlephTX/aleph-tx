@@ -253,7 +253,14 @@ pub(super) async fn dispatch_command(
                 }
                 PlaceOutcome::Rejected { coi, message, .. } => {
                     tracing::warn!(?side, qty, limit_price, reason, ?coi, %message, "PlaceReduceOnlyIoc rejected");
-                    oms.defer_ioc_retry(now_ms.saturating_add(500));
+                    let backoff_ms = if reason == "sub_min_residual_timeout"
+                        || message.contains("invalid order base or quote amount")
+                    {
+                        30_000
+                    } else {
+                        500
+                    };
+                    oms.defer_ioc_retry(now_ms.saturating_add(backoff_ms));
                     if let Some(c) = coi.or(signed_coi) {
                         journal.outcome(&ExecutionJournalRecord::IntentCancelledLocally {
                             client_id: c.to_string(),
@@ -633,13 +640,17 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
     let before_snap = api.position_and_equity(true, clock.now_unix_ms()).await?;
     let before_pos = before_snap.position_qty;
     let mut ioc_attempts = 0_u32;
+    let mut after_ioc = false;
+    let mut filled_ioc = false;
     let mut last_ioc_error: Option<String> = None;
 
     for attempt in 0..3 {
         let t = clock.now_unix_ms();
-        let snap = api.position_and_equity(true, t).await?;
-        ensure!(snap.position_qty.is_finite(), "non-finite flatten position");
-        if snap.position_qty.abs() <= dust {
+        let drain = api.drain_private(t).await;
+        cold_start &= !drain.ws_ready && no_private_updates(&drain);
+        let expect_flat = filled_ioc || drain.position.is_some_and(|p| p.abs() <= dust);
+        let pos = shutdown_position(api, clock, after_ioc, expect_flat, dust).await?;
+        if pos.abs() <= dust {
             break;
         }
         if attempt == 0 {
@@ -652,18 +663,17 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         let fresh_mid = 0.5 * (bbo.0 + bbo.1);
         let flatten_band_bps = cfg.max_price_band_bps.max(cfg.arm.ioc_slippage_bps * 2.0);
         api.set_reference_price_band(Some(fresh_mid), flatten_band_bps);
-        let max_base = ((cfg.arm.strategy.max_position_notional_usd / fresh_mid)
-            .max(snap.position_qty.abs() * 1.1))
-            * 1.05;
+        let max_base =
+            ((cfg.arm.strategy.max_position_notional_usd / fresh_mid).max(pos.abs() * 1.1)) * 1.05;
         api.set_max_worst_case_position(max_base);
 
-        let side = if snap.position_qty > 0.0 {
+        let side = if pos > 0.0 {
             QuoteSide::Ask
         } else {
             QuoteSide::Bid
         };
         let limit_px = compute_flatten_limit_price(cfg, side, bbo);
-        let qty = quantize_down(snap.position_qty.abs(), cfg.arm.lot_size());
+        let qty = quantize_down(pos.abs(), cfg.arm.lot_size());
         if qty < cfg.arm.lot_size() {
             break;
         }
@@ -678,15 +688,18 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
             .await
         {
             PlaceOutcome::Accepted { coi } => {
+                after_ioc = true;
                 last_ioc_error = None;
-                Some(coi)
+                Some((coi, false))
             }
             PlaceOutcome::Uncertain { coi, message } => {
                 tracing::warn!(attempt, %message, "--flatten-once IOC outcome uncertain");
-                Some(
+                after_ioc = true;
+                Some((
                     coi.or(signed)
                         .context("uncertain flatten IOC without order id")?,
-                )
+                    true,
+                ))
             }
             PlaceOutcome::Rejected { message, .. } | PlaceOutcome::RateLimited { message, .. } => {
                 tracing::warn!(attempt, %message, "--flatten-once IOC attempt did not confirm");
@@ -697,21 +710,45 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         if sleep_step {
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
-        if let Some(coi) = pending {
-            ensure!(
-                matches!(
-                    api.lookup_order_status(coi, clock.now_unix_ms()).await?,
-                    OrderLookupStatus::Terminal { .. }
-                ),
-                "--flatten-once cannot verify IOC terminal status"
-            );
+        let post_drain = api.drain_private(clock.now_unix_ms()).await;
+        cold_start &= !post_drain.ws_ready && no_private_updates(&post_drain);
+        if let Some((coi, is_uncertain)) = pending {
+            let ws_filled: f64 = post_drain
+                .new_fills
+                .iter()
+                .filter(|f| f.coi == Some(coi))
+                .map(|f| f.size)
+                .sum();
+            if post_drain.position.is_some_and(|p| p.abs() <= dust) || ws_filled + dust >= qty {
+                filled_ioc = true;
+            }
+            match api.lookup_order_status(coi, clock.now_unix_ms()).await? {
+                OrderLookupStatus::Terminal { filled_qty, .. } => {
+                    if filled_qty.is_some_and(|q| q.is_finite() && q + dust >= qty) {
+                        filled_ioc = true;
+                    }
+                }
+                OrderLookupStatus::NotFoundOnVenue if !is_uncertain => {
+                    break;
+                }
+                _ => {
+                    bail!("--flatten-once cannot verify IOC terminal status");
+                }
+            }
         }
     }
 
     // Consume expected IOC fills before taking the final two authoritative reads.
     let before = api.drain_private(clock.now_unix_ms()).await;
     let open_orders = api.final_active_orders_count(clock.now_unix_ms()).await?;
-    let after = api.position_and_equity(true, clock.now_unix_ms()).await?;
+    let after_pos = shutdown_position(
+        api,
+        clock,
+        after_ioc,
+        filled_ioc || before.position.is_some_and(|p| p.abs() <= dust),
+        dust,
+    )
+    .await?;
     let last = api.drain_private(clock.now_unix_ms()).await;
     // This one-shot session can finish before the first private snapshot. Never
     // downgrade a previously ready or interrupted stream to the cold-start path.
@@ -721,11 +758,11 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
             && before.stream_lost_events == 0
             && no_private_updates(&last)
             && api.confirms_flat_position(&last, dust));
-    let flat_ok = open_orders == 0 && after.position_qty.abs() <= dust && private_ok;
+    let flat_ok = open_orders == 0 && after_pos.abs() <= dust && private_ok;
     ensure!(
         flat_ok,
         "--flatten-once did not verify flat: open_orders={open_orders}, pos={}, attempts={ioc_attempts}, last_err={:?}",
-        after.position_qty,
+        after_pos,
         last_ioc_error
     );
     Ok(json!({
@@ -734,7 +771,7 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         "symbol": cfg.arm.symbol,
         "market_id": cfg.arm.market_id,
         "before_pos": before_pos,
-        "after_pos": after.position_qty,
+        "after_pos": after_pos,
         "open_orders": open_orders,
         "ioc_attempts": ioc_attempts,
     }))

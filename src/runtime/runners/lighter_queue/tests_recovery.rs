@@ -587,3 +587,49 @@ async fn shutdown_final_position_must_also_cover_the_fill() {
     let (reads, elapsed) = shutdown_replica(vec![Ok(0.0), lag, Ok(0.0)], true).await;
     assert_eq!((reads, elapsed), (5, Duration::from_millis(250)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn flatten_once_converges_without_duplicate_ioc_on_lagging_rest_replica() {
+    let dir = temp_dir("once_lagging_rest");
+    let cfg = sample_config(&dir);
+    let clock = ManualClock::new(START);
+    let api = MockVenueApi::new(50.0, (690.0, 690.2));
+    {
+        let mut st = api.state.lock();
+        st.position = 0.04;
+        st.ioc_fill = true;
+        st.positions = VecDeque::from([
+            Ok(0.04),
+            Ok(0.04),
+            Err(crate::exchanges::lighter::position::PositionBehindWatermark.into()),
+            Ok(0.04),
+            Ok(0.0),
+        ]);
+    }
+    let report = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false)
+        .await
+        .expect("flatten_once must converge when REST position lags behind IOC fill");
+    assert_eq!(report["status"], "flat_verified");
+    assert_eq!(api.state.lock().iocs, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn flatten_once_tolerates_evicted_accepted_ioc_when_verified_flat() {
+    let dir = temp_dir("once_evicted_ioc");
+    let cfg = sample_config(&dir);
+    let clock = ManualClock::new(START);
+    let api = MockVenueApi::new(50.0, (690.0, 690.2));
+    {
+        let mut st = api.state.lock();
+        st.position = 0.04;
+        st.ioc_fill = true;
+        st.lose_ioc_receipt = Some(clock.clone());
+    }
+    let report = super::super::live::flatten_once_with_api(&cfg, &api, &clock, false)
+        .await
+        .expect("flatten_once must tolerate NotFoundOnVenue for accepted IOC when flat");
+    assert_eq!(report["status"], "flat_verified");
+    assert_eq!(api.state.lock().iocs, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -505,7 +505,28 @@ impl LighterQueueOms {
                             quantize_down(qty, self.arm.lot_size())
                         }
                     } else {
-                        quantize_down(qty, self.arm.lot_size())
+                        let base_q = quantize_down(qty, self.arm.lot_size());
+                        let max_reduce_pos = match side {
+                            QuoteSide::Bid if self.pos_qty < -self.arm.dust_tolerance() => {
+                                quantize_down(self.pos_qty.abs(), self.arm.lot_size())
+                            }
+                            QuoteSide::Ask if self.pos_qty > self.arm.dust_tolerance() => {
+                                quantize_down(self.pos_qty, self.arm.lot_size())
+                            }
+                            _ => 0.0,
+                        };
+                        if max_reduce_pos > base_q + self.arm.dust_tolerance() {
+                            let rem = max_reduce_pos - base_q;
+                            if rem + 1e-12 < self.arm.min_base_amount
+                                || rem * price + 1e-9 < self.arm.min_quote_amount
+                            {
+                                max_reduce_pos
+                            } else {
+                                base_q
+                            }
+                        } else {
+                            base_q
+                        }
                     };
                     if !self.validate_place_alo(
                         side,
@@ -522,6 +543,65 @@ impl LighterQueueOms {
                         qty: scaled_qty,
                         reduce_only,
                     });
+                }
+            }
+        }
+
+        // Escalate held sub-minimum residuals to ReduceOnlyIoc once max_inventory_hold_ms elapses,
+        // because Lighter rejects post-only reduce_only ALO below min_base/min_quote while allowing IOC.
+        if iocs.is_empty()
+            && self.inflight_ioc.is_none()
+            && now_ms >= self.next_ioc_allowed_ms
+            && self.arm.strategy.max_inventory_hold_ms > 0
+            && self.pos_qty.abs() > self.arm.dust_tolerance()
+            && self.inventory_since_ms.is_some_and(|s| {
+                now_ms.saturating_sub(s) >= self.arm.strategy.max_inventory_hold_ms
+            })
+            && let Some(book) = active_target.as_ref()
+            && let (Some((best_bid, _)), Some((best_ask, _)), Some(mid)) =
+                (book.best_bid(), book.best_ask(), book.mid())
+        {
+            let abs_pos = quantize_down(self.pos_qty.abs(), self.arm.lot_size());
+            if abs_pos >= self.arm.lot_size()
+                && (abs_pos + 1e-12 < self.arm.min_base_amount
+                    || abs_pos * mid + 1e-9 < self.arm.min_quote_amount)
+            {
+                let close_side = if self.pos_qty > 0.0 {
+                    QuoteSide::Ask
+                } else {
+                    QuoteSide::Bid
+                };
+                if !self.slot_ref(close_side).is_empty() {
+                    if matches!(self.slot_ref(close_side), SideSlot::PlacePending { .. })
+                        && let Some((coi, order_index, _)) =
+                            self.slot_ref(close_side).active_order_for_cancel(now_ms)
+                        && !cancels.iter().any(
+                            |c| matches!(c, OmsCommand::CancelOrder { coi: cc, .. } if *cc == coi),
+                        )
+                    {
+                        cancels.push(OmsCommand::CancelOrder {
+                            coi,
+                            order_index,
+                            side: close_side,
+                            reason: "sub_min_residual_timeout",
+                        });
+                    }
+                } else {
+                    let slip = self.arm.ioc_slippage_bps / 1e4;
+                    let tick = self.arm.tick_size();
+                    let limit_price = match close_side {
+                        QuoteSide::Ask => ((best_bid * (1.0 - slip)) / tick).floor() * tick,
+                        QuoteSide::Bid => ((best_ask * (1.0 + slip)) / tick).ceil() * tick,
+                    };
+                    if limit_price.is_finite() && limit_price > 0.0 {
+                        self.counters.ioc_flattens += 1;
+                        iocs.push(OmsCommand::PlaceReduceOnlyIoc {
+                            side: close_side,
+                            limit_price,
+                            qty: abs_pos,
+                            reason: "sub_min_residual_timeout",
+                        });
+                    }
                 }
             }
         }
@@ -598,6 +678,9 @@ impl LighterQueueOms {
             return false;
         }
         let notional = price * qty;
+        if qty + 1e-12 < self.arm.min_base_amount || notional + 1e-9 < self.arm.min_quote_amount {
+            return false;
+        }
         if reduce_only {
             if qty + 1e-12 < self.arm.lot_size() {
                 return false;
@@ -612,9 +695,6 @@ impl LighterQueueOms {
                 return false;
             }
             return true;
-        }
-        if qty + 1e-12 < self.arm.min_base_amount || notional + 1e-9 < self.arm.min_quote_amount {
-            return false;
         }
         let max_base = self.arm.strategy.max_position_notional_usd / mid;
         let worst_pos = match side {
