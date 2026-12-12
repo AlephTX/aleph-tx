@@ -207,6 +207,196 @@ class MakerHedgeTests(unittest.TestCase):
         self.assertLess(base["mean_hedge_slip_bps"], -5.0)
         self.assertEqual(lead["fills"], 0)
 
+    def test_same_bucket_partial_prints_hedge_at_individual_arrival_times(self):
+        z = np.zeros(4, int)
+        books = (
+            np.array([100.0, 100.0, 100.0, 101.0]),
+            np.array([102.0, 102.0, 102.0, 103.0]),
+            z,
+            np.array([100.0, 100.0, 96.0, 98.0]),
+            np.array([102.0, 102.0, 98.0, 100.0]),
+            z,
+        )
+        kw = dict(
+            t0_ms=0,
+            e0_bps=0.0,
+            alpha=0.5,
+            improve=False,
+            tick=1.0,
+            maker_delay_ms=40,
+            hedge_delay_ms=20,
+            maker_fee_bps=0.0,
+            maker_taker_fee_bps=0.0,
+            hedge_fee_bps=0.0,
+            warmup_steps=1,
+            decision_steps=2,
+            max_age_steps=1,
+            clip_usd=1_000.0,
+        )
+        # Unsorted second print in same bucket k=1 (240..340 ms) still fills after 241 ms
+        # and hedges causally at 339+20=359 ms (k=2 bid=96) instead of inheriting 261 ms (bid=100).
+        px = np.array([99.0, 99.0])
+        sz = np.array([5.0, 5.0])
+        sgn = np.array([-1, -1])
+        early = mh.simulate_maker_hedge(
+            *books,
+            {"ts": np.array([241, 279]), "px": px, "sz": sz, "sgn": sgn},
+            **kw,
+        )
+        late_unsorted = mh.simulate_maker_hedge(
+            *books,
+            {"ts": np.array([339, 241]), "px": px, "sz": sz, "sgn": sgn},
+            **kw,
+        )
+        self.assertEqual(early["fills"], 1)
+        self.assertEqual(late_unsorted["fills"], 1)
+        self.assertAlmostEqual(early["pnl_usd"], 9.9, places=4)
+        self.assertAlmostEqual(late_unsorted["pnl_usd"], -9.9, places=4)
+        # Clip cap consumes earlier timestamp (241 ms -> bid=100) before 339 ms.
+        capped = mh.simulate_maker_hedge(
+            *books,
+            {"ts": np.array([339, 241]), "px": px, "sz": sz, "sgn": sgn},
+            **{**kw, "clip_usd": 495.0},
+        )
+        self.assertAlmostEqual(capped["pnl_usd"], 4.95, places=4)
+
+    def test_stale_hedge_timeout_and_eof_keep_maker_fill_and_flag_unhedged(self) -> None:
+        def _run(steps: int, refresh: int | None) -> dict:
+            mk_bid = np.full(steps, 99.0)
+            mk_ask = np.full(steps, 103.0)
+            mk_age = np.zeros(steps, dtype=np.int32)
+            hd_bid = np.full(steps, 100.0)
+            hd_ask = np.full(steps, 102.0)
+            hd_age = np.zeros(steps, dtype=np.int32)
+            hd_age[52:] = 2
+            hd_bid[52:] = 98.0
+            hd_ask[52:] = 102.0
+            if refresh is not None:
+                hd_age[refresh:] = 0
+                hd_bid[refresh:] = 96.0
+                hd_ask[refresh:] = 102.0
+            trades = {
+                "ts": np.array([5140, 5240], dtype=np.int64),
+                "px": np.array([98.0, 98.0]),
+                "sz": np.array([10.0, 10.0]),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+            }
+            return mh.simulate_maker_hedge(
+                mk_bid,
+                mk_ask,
+                mk_age,
+                hd_bid,
+                hd_ask,
+                hd_age,
+                trades,
+                t0_ms=0,
+                e0_bps=100.5,
+                alpha=0.1,
+                improve=False,
+                tick=0.01,
+                lead_beta=0.0,
+                maker_delay_ms=40,
+                hedge_delay_ms=100,
+                maker_fee_bps=0.0,
+                maker_taker_fee_bps=0.0,
+                hedge_fee_bps=0.0,
+                warmup_steps=50,
+                decision_steps=2,
+                max_age_steps=1,
+                clip_usd=495.0,
+                q_max=10,
+                skew_bps=0.0,
+            )
+
+        inside = _run(700, 652)
+        outside = _run(700, 653)
+        eof = _run(56, None)
+
+        self.assertEqual(inside["fills"], 2)
+        self.assertEqual(inside["maker_notional_usd"], 990.0)
+        self.assertEqual(inside["total_notional_usd"], 1970.0)
+        self.assertAlmostEqual(inside["pnl_usd"], -40.0, places=4)
+        self.assertEqual(inside["unhedged_fills"], 0)
+        self.assertEqual(inside["unhedged_notional_usd"], 0.0)
+        self.assertTrue(inside["hedge_complete"])
+        self.assertEqual(inside["hedge_stale_book_events"], 1)
+
+        for unhedged in (outside, eof):
+            self.assertEqual(unhedged["fills"], 2)
+            self.assertEqual(unhedged["maker_notional_usd"], 990.0)
+            self.assertEqual(unhedged["total_notional_usd"], 1490.0)
+            self.assertAlmostEqual(unhedged["pnl_usd"], -10.0, places=4)
+            self.assertEqual(unhedged["unhedged_fills"], 1)
+            self.assertEqual(unhedged["unhedged_notional_usd"], 495.0)
+            self.assertFalse(unhedged["hedge_complete"])
+            self.assertEqual(unhedged["hedge_stale_book_events"], 1)
+
+        bad_best = {"fills": mh.MIN_FILLS, "pnl_usd": 50.0, "hedge_complete": False}
+        good_best = {"fills": mh.MIN_FILLS, "pnl_usd": 10.0, "hedge_complete": True}
+        self.assertEqual(mh.select_params([bad_best, good_best]), good_best)
+        self.assertIsNone(mh.select_params([bad_best]))
+
+    def test_hedge_arrival_after_recording_cutoff_stays_unhedged_even_when_last_bucket_fresh(self) -> None:
+        maker_bid = np.array([100, 100, 100, 100, 100, 103, 103, 103], dtype=float)
+        hedge_bid = np.array([102, 102, 102, 102, 102, 102, 98, 102], dtype=float)
+        ages = np.zeros(8, dtype=int)
+        books = (maker_bid, maker_bid + 2, ages, hedge_bid, hedge_bid + 2, ages)
+
+        def _run(steps: int, second_fill_ms: int) -> dict:
+            trades = {
+                "ts": np.array([341, second_fill_ms], dtype=np.int64),
+                "px": np.array([99.0, 99.0]),
+                "sz": np.array([5.0, 5.0]),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+            }
+            return mh.simulate_maker_hedge(
+                *(item[:steps] for item in books),
+                trades,
+                t0_ms=0,
+                e0_bps=1.0,
+                alpha=0.1,
+                improve=False,
+                tick=0.01,
+                maker_delay_ms=40,
+                hedge_delay_ms=230,
+                maker_fee_bps=0.0,
+                maker_taker_fee_bps=0.0,
+                hedge_fee_bps=0.0,
+                warmup_steps=1,
+                decision_steps=5,
+                max_age_steps=mh.MAX_AGE_MS // mh.STEP_MS,
+            )
+
+        # Short cutoff is 600 ms (6 * 100 ms); 370 -> 600 ms is last causal endpoint.
+        for second_ts in (369, 370):
+            in_window = _run(6, second_ts)
+            self.assertEqual(in_window["fills"], 1)
+            self.assertEqual(in_window["maker_notional_usd"], 990.0)
+            self.assertEqual(in_window["total_notional_usd"], 1999.8)
+            self.assertEqual(in_window["unhedged_fills"], 0)
+            self.assertTrue(in_window["hedge_complete"])
+            self.assertEqual(in_window["hedge_stale_book_events"], 0)
+
+        # 601 ms and 699 ms still map to unclamped bucket index 5 (= n - 1), while
+        # 700 ms and 769 ms exceed index n - 1; all arrive after the 600 ms capture cutoff.
+        for second_ts, expected_fills in ((371, 1), (469, 2), (470, 2), (539, 2)):
+            past_eof = _run(6, second_ts)
+            self.assertEqual(past_eof["fills"], expected_fills)
+            self.assertEqual(past_eof["maker_notional_usd"], 990.0)
+            self.assertEqual(past_eof["total_notional_usd"], 1494.9)
+            self.assertEqual(past_eof["unhedged_fills"], 1)
+            self.assertEqual(past_eof["unhedged_notional_usd"], 495.0)
+            self.assertFalse(past_eof["hedge_complete"])
+            self.assertEqual(past_eof["hedge_stale_book_events"], 0)
+
+        extended = _run(8, 539)
+        self.assertEqual(extended["fills"], 2)
+        self.assertEqual(extended["maker_notional_usd"], 990.0)
+        self.assertEqual(extended["total_notional_usd"], 1980.0)
+        self.assertAlmostEqual(extended["pnl_usd"], -9.9, places=4)
+        self.assertEqual(extended["unhedged_fills"], 0)
+        self.assertTrue(extended["hedge_complete"])
+
 
 class FundingCarryTests(unittest.TestCase):
     H = fc.HOUR

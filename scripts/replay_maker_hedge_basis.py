@@ -127,7 +127,7 @@ def simulate_maker_hedge(
     # Quote computed at decision step k (time t0+(k+1)*step) is live in
     # [t0+(k+1)*step + delay, t0+(k+2)*step + delay)  ->  k = floor((ts-delay-t0)/step) - 1.
     ks = (trades["ts"] - maker_delay_ms - t0_ms) // STEP_MS - 1
-    order = np.argsort(ks, kind="stable")
+    order = np.lexsort((trades["ts"], ks))
     ks, px, sz, sg = ks[order], trades["px"][order], trades["sz"][order], trades["sgn"][order]
     ts_sorted = trades["ts"][order]
     uniq, starts = np.unique(ks, return_index=True)
@@ -144,9 +144,12 @@ def simulate_maker_hedge(
     max_q = 0.0
     print_delta = 0.0
     hedge_stale = 0
+    unhedged_fills = 0
+    unhedged_notional = 0.0
     print_checked = 0
     hp = hedge_prints if hedge_prints is not None and len(hedge_prints["ts"]) else None
     last_k = warmup_steps + decision_steps
+    t_end_ms = t0_ms + n * STEP_MS
     for k, s, e in zip(uniq, starts, ends):
         if k < warmup_steps or k >= last_k or k >= n:
             continue
@@ -181,53 +184,67 @@ def simulate_maker_hedge(
             through = (tsg == -1) & (tpx < qp) if side == 1 else (tsg == 1) & (tpx > qp)
             if not through.any():
                 continue
-            notional = min(clip_usd, float((tpx[through] * tsz[through]).sum()))
-            if notional <= 0:
-                continue
-            qty = notional / qp
-            tf = int(tts[through][0])
-            j = (tf + hedge_delay_ms - t0_ms) // STEP_MS - 1
-            j = min(max(j, 0), n - 1)
-            if hd_age[j] > max_age_steps:
-                # Hedge book stale at the delayed hedge time: execute at the first FRESH
-                # hedge book afterwards (bounded), never at a stale price; count it.
-                j_fresh = j
-                while j_fresh < n - 1 and hd_age[j_fresh] > max_age_steps and j_fresh - j < 600:
-                    j_fresh += 1
-                hedge_stale += 1
-                j = j_fresh
-            h_px = hd_bid[j] if side == 1 else hd_ask[j]
-            h_ref = hd_bid[k] if side == 1 else hd_ask[k]
-            if not (h_px > 0):
-                continue
-            # maker leg
-            cash -= side * qty * qp
-            fees += qty * qp * maker_fee_bps * 1e-4
-            pos_mk += side * qty
-            # hedge leg (opposite side, taker)
-            cash += side * qty * h_px
-            fees += qty * h_px * hedge_fee_bps * 1e-4
-            pos_hd -= side * qty
-            if hp is not None:
+            remaining = clip_usd
+            quote_filled = False
+            for f_px, f_sz, tf_raw in zip(tpx[through], tsz[through], tts[through], strict=True):
+                if remaining <= 0.0:
+                    break
+                take_notional = min(remaining, float(f_px * f_sz))
+                if take_notional <= 0.0:
+                    continue
+                remaining -= take_notional
+                qty = take_notional / qp
+                # maker leg
+                cash -= side * qty * qp
+                fees += qty * qp * maker_fee_bps * 1e-4
+                pos_mk += side * qty
+                mk_notional += qty * qp
+                quote_filled = True
+                tf = int(tf_raw)
                 t_h = tf + hedge_delay_ms
-                lo = np.searchsorted(hp["ts"], t_h, side="left")
-                hi = np.searchsorted(hp["ts"], t_h + print_window_ms, side="left")
-                if hi > lo:
-                    m = hp["sgn"][lo:hi] == -side
-                    if m.any():
-                        p_print = float(hp["px"][lo:hi][m].mean())
-                        print_delta += side * qty * (p_print - h_px)
-                        print_checked += 1
-            mk_notional += qty * qp
-            hd_notional += qty * h_px
-            entered = math.log(qp) - math.log(h_px)
-            edges.append(side * (fb - entered) * 1e4)
-            hedge_slip.append(side * (h_px / h_ref - 1.0) * 1e4)
-            if side == 1:
-                fills_bid += 1
-            else:
-                fills_ask += 1
-            max_q = max(max_q, abs(pos_mk * mk_mid[k] / clip_usd))
+                j_raw = (t_h - t0_ms) // STEP_MS - 1
+                if t_h > t_end_ms or j_raw >= n:
+                    unhedged_fills += 1
+                    unhedged_notional += qty * qp
+                    continue
+                j = max(j_raw, 0)
+                if hd_age[j] > max_age_steps:
+                    # Hedge book stale at delayed hedge time: seek first FRESH book (bounded),
+                    # and refuse to execute a fabricated hedge if search times out or hits EOF.
+                    j_fresh = j
+                    while j_fresh < n - 1 and hd_age[j_fresh] > max_age_steps and j_fresh - j < 600:
+                        j_fresh += 1
+                    hedge_stale += 1
+                    j = j_fresh
+                h_px = hd_bid[j] if side == 1 else hd_ask[j]
+                if hd_age[j] > max_age_steps or not (h_px > 0):
+                    unhedged_fills += 1
+                    unhedged_notional += qty * qp
+                    continue
+                h_ref = hd_bid[k] if side == 1 else hd_ask[k]
+                # hedge leg (opposite side, taker)
+                cash += side * qty * h_px
+                fees += qty * h_px * hedge_fee_bps * 1e-4
+                pos_hd -= side * qty
+                if hp is not None:
+                    lo = np.searchsorted(hp["ts"], t_h, side="left")
+                    hi = np.searchsorted(hp["ts"], t_h + print_window_ms, side="left")
+                    if hi > lo:
+                        m = hp["sgn"][lo:hi] == -side
+                        if m.any():
+                            p_print = float(hp["px"][lo:hi][m].mean())
+                            print_delta += side * qty * (p_print - h_px)
+                            print_checked += 1
+                hd_notional += qty * h_px
+                entered = math.log(qp) - math.log(h_px)
+                edges.append(side * (fb - entered) * 1e4)
+                hedge_slip.append(side * (h_px / h_ref - 1.0) * 1e4)
+            if quote_filled:
+                if side == 1:
+                    fills_bid += 1
+                else:
+                    fills_ask += 1
+                max_q = max(max_q, abs(pos_mk * mk_mid[k] / clip_usd))
     # Terminal drain at end of data with takers on both legs.
     idx_end = n - 1
     mtm_pre = cash - fees + pos_mk * mk_mid[idx_end] + pos_hd * hd_mid[idx_end]
@@ -262,6 +279,9 @@ def simulate_maker_hedge(
             "terminal_clips": round(pos_mk * mk_mid[idx_end] / clip_usd, 2),
             "hedge_print_checked": print_checked,
             "hedge_stale_book_events": hedge_stale,
+            "unhedged_fills": unhedged_fills,
+            "unhedged_notional_usd": round(unhedged_notional, 2),
+            "hedge_complete": unhedged_fills == 0,
             "pnl_print_hedge_usd": round(pnl + print_delta, 4) if hp is not None else None,
         }
     )
@@ -329,7 +349,11 @@ def run_variant(data, pair, e0, tau_s, improve, lead_beta=0.0, arcus_taker_overr
 
 
 def select_params(grid: list[dict[str, Any]]) -> dict[str, Any] | None:
-    ok = [r for r in grid if r["fills"] >= MIN_FILLS and r.get("pnl_usd", 0) > 0]
+    ok = [
+        r
+        for r in grid
+        if r["fills"] >= MIN_FILLS and r.get("pnl_usd", 0) > 0 and r.get("hedge_complete", True)
+    ]
     return max(ok, key=lambda r: r["pnl_usd"]) if ok else None
 
 
@@ -377,10 +401,23 @@ def main() -> int:
                         r = run_variant(sel, pair, e0, tau, imp, beta)
                         r.update({"e0_bps": e0, "tau_s": tau, "improve": imp, "lead_beta": beta})
                         grid.append(r)
-        rec["w19_positive_variants"] = sum(1 for r in grid if r["fills"] >= MIN_FILLS and r.get("pnl_usd", 0) > 0)
+        rec["w19_positive_variants"] = sum(
+            1 for r in grid if r["fills"] >= MIN_FILLS and r.get("pnl_usd", 0) > 0 and r.get("hedge_complete", True)
+        )
         chosen = select_params(grid)
         rec["w19_best"] = chosen
-        rec["w19_grid"] = [{k: r.get(k) for k in ("e0_bps", "tau_s", "improve", "lead_beta", "fills", "pnl_usd", "maker_notional_usd", "mean_hedge_slip_bps")} for r in grid]
+        grid_keys = (
+            "e0_bps",
+            "tau_s",
+            "improve",
+            "lead_beta",
+            "fills",
+            "pnl_usd",
+            "maker_notional_usd",
+            "unhedged_fills",
+            "mean_hedge_slip_bps",
+        )
+        rec["w19_grid"] = [{k: r.get(k) for k in grid_keys} for r in grid]
         del sel
         if chosen is None:
             rec["status"] = "no_go_selection"
