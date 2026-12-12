@@ -203,3 +203,43 @@ async fn live_ws_frame_handler_rejects_raw_duplicate_positions_key() {
         "handle_private_frame must fail closed on raw duplicate keys, got: {err:#}"
     );
 }
+
+#[tokio::test]
+async fn live_ws_frame_handler_rejects_mismatched_market_id_key_fail_closed() {
+    let payload = json!({
+        "type": "channel_data",
+        "channel": "positions",
+        "id": "0x1111111111111111111111111111111111111111",
+        "accountIndex": 0,
+        "contents": {
+            "isSnapshot": true,
+            "lastSequenceId": 101,
+            "positions": {
+                "15": {
+                    "marketId": 99,
+                    "marketDisplayName": "NVDA-USD",
+                    "side": "LONG",
+                    "size": "1.0"
+                }
+            }
+        }
+    });
+    let cfg = ArcusPrivateWsConfig::new(
+        "wss://api.test/ws",
+        "0x1111111111111111111111111111111111111111",
+        0,
+    )
+    .unwrap();
+    let mut seq = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, _rx) = mpsc::channel(8);
+    let err = match handle_private_frame(&payload.to_string(), &cfg, &mut seq, &mut conn, &tx).await
+    {
+        Ok(_) => panic!("mismatched outer key in WS positions frame must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("mismatch"),
+        "expected marketId mismatch error, got: {err:#}"
+    );
+}
