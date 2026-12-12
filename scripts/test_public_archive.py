@@ -266,19 +266,19 @@ class PublicArchiveTests(unittest.TestCase):
 
         # Destination appearing mid-staging fails closed at publish and removes ONLY staging.
         raced = self.root / 'raced-archive'
-        orig_fsync_dir = archive_public_capture._fsync_dir
+        orig_fsync_tree = archive_public_capture._fsync_tree_dirs
 
         def inject_race(path):
-            orig_fsync_dir(path)
+            orig_fsync_tree(path)
             raced.mkdir(mode=0o700)
             (raced / 'winner.txt').write_text('winner')
 
-        archive_public_capture._fsync_dir = inject_race
+        archive_public_capture._fsync_tree_dirs = inject_race
         try:
             with self.assertRaises(FileExistsError):
                 ingest(good, raced)
         finally:
-            archive_public_capture._fsync_dir = orig_fsync_dir
+            archive_public_capture._fsync_tree_dirs = orig_fsync_tree
         self.assertEqual((raced / 'winner.txt').read_text(), 'winner')
         self.assertEqual([p.name for p in self.root.glob('.raced-archive.staging.*')], [])
 

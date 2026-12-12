@@ -29,6 +29,35 @@ static ACCOUNT_GUARD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default TTL (ms) for shared account equity snapshots before utilization checks fail closed.
 pub const DEFAULT_ACCOUNT_EQUITY_TTL_MS: u64 = 30_000;
+/// Maximum accepted shared account state JSON file size (1 MiB).
+const MAX_ACCOUNT_STATE_BYTES: u64 = 1_048_576;
+
+#[cfg(unix)]
+const fn safe_regular_open_flags() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+        0x0100 | 0x0004
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x0800)
+        0x20000 | 0x0800
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // O_NOFOLLOW (0x10000) | O_NONBLOCK (0x0800)
+        0x10000 | 0x0800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        0
+    }
+}
 
 /// Risk-reducing exits, emergency hedges, cancels, and DMS lease renewals are never blocked
 /// by account-level margin caps or ADL halts so open exposure can never be trapped.
@@ -156,6 +185,13 @@ pub enum AccountGuardDecision {
     },
     /// Blocked fail-closed because utilization gating is active and equity is absent or stale.
     BlockedStaleEquity { reason: String },
+    /// Blocked fail-closed because another PID owns a non-zero reservation on `slot_id`
+    /// that must be explicitly reconciled via `sync_slot_margin` before opening new risk.
+    BlockedUnreconciledSlot {
+        slot_id: String,
+        owner_pid: u32,
+        retained_margin_usd: f64,
+    },
 }
 
 impl AccountGuardDecision {
@@ -203,11 +239,11 @@ impl SharedAccountCoordinator {
         PathBuf::from(os)
     }
 
-    fn reject_if_symlink(path: &Path) -> Result<()> {
+    fn reject_non_regular_file(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if !meta.file_type().is_file() => {
                 bail!(
-                    "refusing symlinked account coordinator path {}",
+                    "refusing non-regular account coordinator path {}",
                     path.display()
                 );
             }
@@ -215,6 +251,18 @@ impl SharedAccountCoordinator {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err).with_context(|| format!("statting {}", path.display())),
         }
+    }
+
+    fn verify_open_regular_file(file: &File, path: &Path) -> Result<()> {
+        ensure!(
+            file.metadata()
+                .with_context(|| format!("fstatting {}", path.display()))?
+                .file_type()
+                .is_file(),
+            "account coordinator path is not a regular file: {}",
+            path.display()
+        );
+        Ok(())
     }
 
     /// Open or initialize a shared account coordinator file bound to `account_id`.
@@ -238,23 +286,27 @@ impl SharedAccountCoordinator {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating account guard dir {}", parent.display()))?;
         }
-        Self::reject_if_symlink(path_ref)?;
+        Self::reject_non_regular_file(path_ref)?;
         let lock_path = Self::lock_path_for(path_ref);
-        Self::reject_if_symlink(&lock_path)?;
+        Self::reject_non_regular_file(&lock_path)?;
 
         let mut lock_opts = OpenOptions::new();
         lock_opts.read(true).write(true).create(true);
         #[cfg(unix)]
-        lock_opts.mode(0o600);
+        {
+            lock_opts.mode(0o600);
+            lock_opts.custom_flags(safe_regular_open_flags());
+        }
         let lock_file = lock_opts
             .open(&lock_path)
             .with_context(|| format!("opening account guard lock {}", lock_path.display()))?;
+        Self::verify_open_regular_file(&lock_file, &lock_path)?;
 
         let in_proc_lock = Arc::new(Mutex::new(()));
         {
             let _guard = AccountFileLock::acquire(&in_proc_lock, &lock_file)?;
             Self::cleanup_orphan_tmp_locked(path_ref);
-            Self::reject_if_symlink(path_ref)?;
+            Self::reject_non_regular_file(path_ref)?;
             match std::fs::symlink_metadata(path_ref) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     let initial = SharedAccountState {
@@ -365,11 +417,26 @@ impl SharedAccountCoordinator {
     }
 
     fn read_state_locked(path: &Path, expected_account_id: &str) -> Result<SharedAccountState> {
-        Self::reject_if_symlink(path)?;
-        let mut raw = String::new();
-        File::open(path)
-            .with_context(|| format!("reading shared account state {}", path.display()))?
-            .read_to_string(&mut raw)?;
+        Self::reject_non_regular_file(path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(safe_regular_open_flags());
+        let file = opts
+            .open(path)
+            .with_context(|| format!("reading shared account state {}", path.display()))?;
+        Self::verify_open_regular_file(&file, path)?;
+        let mut raw_bytes = Vec::new();
+        file.take(MAX_ACCOUNT_STATE_BYTES + 1)
+            .read_to_end(&mut raw_bytes)?;
+        ensure!(
+            (raw_bytes.len() as u64) <= MAX_ACCOUNT_STATE_BYTES,
+            "shared account state exceeds {} byte safety cap: {}",
+            MAX_ACCOUNT_STATE_BYTES,
+            path.display()
+        );
+        let raw =
+            String::from_utf8(raw_bytes).context("shared account state is not valid UTF-8")?;
         ensure!(
             !raw.trim().is_empty(),
             "corrupted empty shared account state {}",
@@ -446,6 +513,17 @@ impl SharedAccountCoordinator {
                     cooldown_until_ms: halt.cooldown_until_ms,
                 });
             }
+        }
+
+        if let Some(existing) = state.slots.get(slot_id)
+            && existing.pid != std::process::id()
+            && existing.margin_used_usd > 0.0
+        {
+            return Ok(AccountGuardDecision::BlockedUnreconciledSlot {
+                slot_id: slot_id.to_owned(),
+                owner_pid: existing.pid,
+                retained_margin_usd: existing.margin_used_usd,
+            });
         }
 
         let other_margin_usd: f64 = state

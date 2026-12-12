@@ -293,3 +293,94 @@ fn rejects_account_mismatch_corrupt_state_and_serializes_concurrent_reservations
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn foreign_pid_nonzero_slot_fails_closed_until_sync_and_rejects_symlinks_nonregular_oversize() {
+    let (dir, path) = temp_state_path("pid_and_fs");
+    let cfg = AccountGuardConfig {
+        max_account_margin_usd: Some(500.0),
+        max_margin_utilization_pct: None,
+        equity_ttl_ms: 30_000,
+    };
+    let coord = SharedAccountCoordinator::open(&path, "lighter_core:99", cfg).unwrap();
+
+    // Simulate a crashed prior runner PID (distinct from std::process::id()) holding 400 USD.
+    let foreign_pid = std::process::id().wrapping_add(1).max(1);
+    let mut state = coord.snapshot().unwrap();
+    state.slots.insert(
+        "io:NVDA:110".to_owned(),
+        AccountMarginSlot {
+            pid: foreign_pid,
+            margin_used_usd: 400.0,
+            updated_at_ms: 1_000,
+        },
+    );
+    std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    // Unreconciled restart MUST NOT clobber foreign PID's 400 USD reservation.
+    let blocked = coord
+        .try_reserve_margin_entry("io:NVDA:110", 0.0, 400.0, 2_000)
+        .unwrap();
+    assert_eq!(
+        blocked,
+        AccountGuardDecision::BlockedUnreconciledSlot {
+            slot_id: "io:NVDA:110".to_owned(),
+            owner_pid: foreign_pid,
+            retained_margin_usd: 400.0,
+        }
+    );
+    // Foreign reservation must remain intact on disk.
+    let after = coord.snapshot().unwrap();
+    assert_eq!(after.slots["io:NVDA:110"].pid, foreign_pid);
+    assert!((after.slots["io:NVDA:110"].margin_used_usd - 400.0).abs() < 1e-9);
+    // Defensive intents remain exempt even on an unreconciled slot.
+    assert_eq!(
+        coord
+            .check_intent(
+                "io:NVDA:110",
+                ExecutionIntentKind::ReduceOnlyExit,
+                0.0,
+                400.0,
+                2_000
+            )
+            .unwrap(),
+        AccountGuardDecision::AllowedExempt
+    );
+
+    // Explicit reconciliation via sync_slot_margin claims PID ownership and restores entry gating.
+    coord.sync_slot_margin("io:NVDA:110", 150.0, 2_500).unwrap();
+    assert!(
+        coord
+            .try_reserve_margin_entry("io:NVDA:110", 150.0, 200.0, 2_600)
+            .unwrap()
+            .is_allowed()
+    );
+
+    // Oversized state file (> 1 MiB) fails closed.
+    std::fs::write(&path, vec![b' '; (MAX_ACCOUNT_STATE_BYTES as usize) + 64]).unwrap();
+    assert!(coord.snapshot().is_err());
+
+    // Symlinked state path and symlinked lock path fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_target = dir.join("real_target.json");
+        std::fs::write(&real_target, b"{}").unwrap();
+
+        let sym_state = dir.join("sym_state.json");
+        symlink(&real_target, &sym_state).unwrap();
+        assert!(SharedAccountCoordinator::open(&sym_state, "lighter_core:99", cfg).is_err());
+
+        let sym_lock_base = dir.join("sym_lock_base.json");
+        let sym_lock = dir.join("sym_lock_base.json.lock");
+        symlink(&real_target, &sym_lock).unwrap();
+        assert!(SharedAccountCoordinator::open(&sym_lock_base, "lighter_core:99", cfg).is_err());
+    }
+
+    // Non-regular directory in place of state file fails closed.
+    let dir_state = dir.join("not_a_file.json");
+    std::fs::create_dir(&dir_state).unwrap();
+    assert!(SharedAccountCoordinator::open(&dir_state, "lighter_core:99", cfg).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

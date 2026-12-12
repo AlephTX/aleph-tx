@@ -48,6 +48,7 @@ from archive_public_capture import (
     MAX_ROW,
     PUBLIC_EVENTS,
     SOURCES,
+    _fsync_dir,
     capture_times_ms,
     open_capture,
     records as archive_records,
@@ -136,6 +137,7 @@ def write_immutable_json(path: Path, payload: dict) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.link(tmp_path, path)
+        _fsync_dir(path.parent)
     finally:
         if os.path.lexists(tmp_path):
             tmp_path.unlink()

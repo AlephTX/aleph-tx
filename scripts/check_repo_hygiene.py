@@ -58,7 +58,7 @@ def _git_paths(repo_root: Path, *args: str) -> set[str]:
 
 def _is_local_agent_path(rel: str) -> bool:
     parts = rel.casefold().split("/")
-    return parts[-1] == "agent_handoff.md" or ".agent-state" in parts
+    return parts[-1] == "agent_handoff.md" or ".agent-state" in parts or ".trae" in parts
 
 
 def run_hygiene_checks(

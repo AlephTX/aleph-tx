@@ -122,6 +122,11 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+def _fsync_tree_dirs(root):
+    for dirpath, _, _ in os.walk(root, topdown=False):
+        _fsync_dir(Path(dirpath))
+
+
 @contextmanager
 def staged_output_dir(target, *, create_parents=False):
     """Stage directory outputs privately (0o700) and publish atomically without overwriting."""
@@ -137,7 +142,7 @@ def staged_output_dir(target, *, create_parents=False):
     published = False
     try:
         yield staging
-        _fsync_dir(staging)
+        _fsync_tree_dirs(staging)
         with _PUBLISH_LOCK:
             parent_fd = os.open(parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
             try:

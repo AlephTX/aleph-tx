@@ -11,6 +11,9 @@ use anyhow::{Context, Result, bail};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VENUE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const LIGHTER_USER_AGENT: &str = "AlephTX/5.0";
+/// Maximum tolerated wall-vs-monotonic clock step (ms) during a single startup probe RTT.
+const MAX_PROBE_WALL_STEP_MS: u64 = 500;
 
 fn unix_now_ms() -> Result<u64> {
     let dur = SystemTime::now()
@@ -25,6 +28,7 @@ pub(crate) fn evaluate_startup_clocks<P: HostClockProbe>(
     host_probe: P,
     venue_date_header: Option<&str>,
     local_t0_unix_ms: u64,
+    local_t1_unix_ms: u64,
     rtt_ms: u64,
 ) -> Result<()> {
     let policy = match network {
@@ -43,6 +47,17 @@ pub(crate) fn evaluate_startup_clocks<P: HostClockProbe>(
         .allows_intent(ExecutionIntentKind::RiskIncreasingEntry, mono_ns)
         .map_err(|block| anyhow::anyhow!("startup host clock preflight blocked: {block}"))?;
 
+    let Some(wall_elapsed_ms) = local_t1_unix_ms.checked_sub(local_t0_unix_ms) else {
+        bail!(
+            "system wall clock stepped backwards during Lighter clock probe (t0={local_t0_unix_ms}ms > t1={local_t1_unix_ms}ms)"
+        );
+    };
+    if wall_elapsed_ms.abs_diff(rtt_ms) > MAX_PROBE_WALL_STEP_MS {
+        bail!(
+            "system wall clock jumped during Lighter clock probe (wall_elapsed={wall_elapsed_ms}ms vs mono_rtt={rtt_ms}ms > max step {MAX_PROBE_WALL_STEP_MS}ms)"
+        );
+    }
+
     let Some(raw_date) = venue_date_header else {
         if network == Network::Mainnet {
             bail!("Lighter REST startup clock probe missing HTTP Date header on Mainnet");
@@ -55,7 +70,7 @@ pub(crate) fn evaluate_startup_clocks<P: HostClockProbe>(
 
     let venue_unix_ms = parse_http_date_unix_ms(raw_date)
         .map_err(|err| anyhow::anyhow!("Lighter startup clock probe invalid Date header: {err}"))?;
-    let local_midpoint_unix_ms = local_t0_unix_ms.saturating_add(rtt_ms / 2);
+    let local_midpoint_unix_ms = local_t0_unix_ms.saturating_add(wall_elapsed_ms / 2);
     let mut venue_guard = VenueClockSkewGuard::new(VenueClockSkewConfig::default())
         .map_err(|err| anyhow::anyhow!("invalid venue clock guard config: {err}"))?;
     venue_guard.record_sample(VenueClockSample {
@@ -75,12 +90,11 @@ pub(crate) fn evaluate_startup_clocks<P: HostClockProbe>(
 /// Probe host NTP sync (`chronyc`) and Lighter REST server time before opening a supervised session.
 pub(crate) async fn verify_startup_clocks(domain: LighterDomain, market_id: i64) -> Result<()> {
     let network = domain.network();
-    let url = format!(
-        "{}/api/v1/orderBooks?market_id={market_id}",
-        domain.rest_url()
-    );
+    let base = domain.rest_url().trim_end_matches('/');
+    let url = format!("{base}/api/v1/orderBooks?market_id={market_id}");
     let http = reqwest::Client::builder()
         .timeout(VENUE_PROBE_TIMEOUT)
+        .user_agent(LIGHTER_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build Lighter clock preflight HTTP client")?;
@@ -92,6 +106,7 @@ pub(crate) async fn verify_startup_clocks(domain: LighterDomain, market_id: i64)
         .await
         .with_context(|| format!("Lighter startup clock probe GET {url}"))?;
     let rtt_ms = u64::try_from(t0_mono.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let t1_unix_ms = unix_now_ms()?;
     if !resp.status().is_success() {
         bail!(
             "Lighter startup clock probe returned HTTP {}",
@@ -110,6 +125,7 @@ pub(crate) async fn verify_startup_clocks(domain: LighterDomain, market_id: i64)
             ChronyHostClockProbe::default(),
             date_header.as_deref(),
             t0_unix_ms,
+            t1_unix_ms,
             rtt_ms,
         )
     })
@@ -147,6 +163,7 @@ mod tests {
                 healthy_host(1.5),
                 Some(venue_date),
                 venue_ms + 400,
+                venue_ms + 520,
                 120,
             )
             .is_ok()
@@ -159,6 +176,7 @@ mod tests {
                 healthy_host(120.0),
                 Some(venue_date),
                 venue_ms,
+                venue_ms + 50,
                 50,
             )
             .is_err()
@@ -176,6 +194,7 @@ mod tests {
                 missing_chrony(),
                 Some(venue_date),
                 venue_ms,
+                venue_ms + 50,
                 50,
             )
             .is_err()
@@ -186,6 +205,7 @@ mod tests {
                 missing_chrony(),
                 Some(venue_date),
                 venue_ms,
+                venue_ms + 50,
                 50,
             )
             .is_ok()
@@ -199,6 +219,7 @@ mod tests {
                     healthy_host(0.5),
                     Some(venue_date),
                     venue_ms + 12_000,
+                    venue_ms + 12_050,
                     50,
                 )
                 .is_err(),
@@ -206,14 +227,56 @@ mod tests {
             );
         }
 
+        // Mid-probe wall-clock forward step (+15s) or backward rollback (-15s) fails closed on both networks.
+        for net in [Network::Mainnet, Network::Testnet] {
+            assert!(
+                evaluate_startup_clocks(
+                    net,
+                    healthy_host(0.5),
+                    Some(venue_date),
+                    venue_ms,
+                    venue_ms + 15_400,
+                    400,
+                )
+                .is_err(),
+                "mid-probe forward wall step must fail closed on {net:?}"
+            );
+            assert!(
+                evaluate_startup_clocks(
+                    net,
+                    healthy_host(0.5),
+                    Some(venue_date),
+                    venue_ms,
+                    venue_ms.saturating_sub(15_000),
+                    400,
+                )
+                .is_err(),
+                "mid-probe backward wall step must fail closed on {net:?}"
+            );
+        }
+
         // Missing Date header fails closed on Mainnet, warns on Testnet.
         assert!(
-            evaluate_startup_clocks(Network::Mainnet, healthy_host(0.5), None, venue_ms, 50)
-                .is_err()
+            evaluate_startup_clocks(
+                Network::Mainnet,
+                healthy_host(0.5),
+                None,
+                venue_ms,
+                venue_ms + 50,
+                50,
+            )
+            .is_err()
         );
         assert!(
-            evaluate_startup_clocks(Network::Testnet, healthy_host(0.5), None, venue_ms, 50)
-                .is_ok()
+            evaluate_startup_clocks(
+                Network::Testnet,
+                healthy_host(0.5),
+                None,
+                venue_ms,
+                venue_ms + 50,
+                50,
+            )
+            .is_ok()
         );
 
         // Stalled HTTP probe RTT (4_000ms > 3_000ms) fails closed.
@@ -223,6 +286,7 @@ mod tests {
                 healthy_host(0.5),
                 Some(venue_date),
                 venue_ms,
+                venue_ms + 4_000,
                 4_000,
             )
             .is_err()
