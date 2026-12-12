@@ -626,11 +626,10 @@ async fn file_view_hashes_inputs_and_leaves_them_unchanged() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// examples/hedge_fee_view/: one reconciled IOC from the real journal and
-/// telemetry writers plus raw-format venue evidence, for the CLI. A fixed
-/// `ts_ms` keeps the telemetry stable. ALEPH_WRITE_FIXTURES=1 rewrites it.
+/// Checks `examples/hedge_fee_view/` against writers (`ALEPH_WRITE_FIXTURES=1` rewrites).
 #[tokio::test]
 async fn cli_example_matches_the_writers() {
+    use crate::telemetry_sink::{build_git_commit, build_profile};
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hedge_fee_view");
     let telemetry = written(info(), vec![record(1999.0, "fill")]).await;
     let stable: String = String::from_utf8(telemetry)
@@ -640,6 +639,11 @@ async fn cli_example_matches_the_writers() {
         .map(|(i, line)| {
             let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
             value["ts_ms"] = (1_000 * (i as u64 + 1)).into();
+            if value["type"] == "session" {
+                let obj = value.as_object_mut().unwrap();
+                assert_eq!(obj.remove("git_commit"), Some(build_git_commit().into()));
+                assert_eq!(obj.remove("build_profile"), Some(build_profile().into()));
+            }
             serde_json::to_string(&value).unwrap() + "\n"
         })
         .collect();
@@ -662,23 +666,18 @@ async fn cli_example_matches_the_writers() {
         }
     }
     for (name, bytes) in &files {
-        let path = dir.join(name);
-        let committed = std::fs::read(&path).expect("example missing (ALEPH_WRITE_FIXTURES=1)");
+        let committed = std::fs::read(dir.join(name)).expect("example missing");
         assert_eq!(&committed, bytes, "{name} differs from the writers");
     }
-    let view = view_files(
-        &dir.join("journal.jsonl"),
-        &dir.join("evidence.json"),
-        &dir.join("telemetry.jsonl"),
-        CLOID,
-    )
-    .unwrap();
+    let j = dir.join("journal.jsonl");
+    let e = dir.join("evidence.json");
+    let t = dir.join("telemetry.jsonl");
+    let view = view_files(&j, &e, &t, CLOID).unwrap();
     assert_eq!(view.status, ViewStatus::Bound, "{:?}", view.reasons);
 }
 
 /// A torn journal tail may hide a later record for the selected IOC, so a
-/// complete prefix never binds. Contradictions still win, and an unrelated
-/// open IOC with complete records stays its own matter.
+/// complete prefix never binds; contradictions win and other IOCs stay apart.
 #[tokio::test]
 async fn a_truncated_journal_never_binds_and_contradictions_still_win() {
     let telemetry = written(info(), vec![record(1999.0, "fill")]).await;
@@ -689,7 +688,7 @@ async fn a_truncated_journal_never_binds_and_contradictions_still_win() {
         .to_line()
         .unwrap();
     assert_eq!(whole.pop(), Some(b'\n'));
-    let cases: [(&str, Vec<u8>, usize); 3] = [
+    let cases = [
         (
             "half a terminal for this cloid",
             torn(terminal_prefix.as_bytes()),
