@@ -411,7 +411,7 @@ pub(crate) async fn dispatch_step_actions<C: Clock + 'static>(
     now_ms: u64,
     daily_loss_breached: bool,
 ) -> Result<()> {
-    dispatch_step_actions_with_ref_px(rt, tctx, step, now_ms, daily_loss_breached, 0.0).await
+    dispatch_step_actions_with_ref_px(rt, tctx, step, now_ms, daily_loss_breached, 1.0).await
 }
 
 pub(crate) async fn dispatch_step_actions_with_ref_px<C: Clock + 'static>(

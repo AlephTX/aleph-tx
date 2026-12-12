@@ -74,7 +74,8 @@ pub(super) async fn settle_markout_post_fill(
 
 /// Conservative reference price for a leg from live BBOs (touch maxed with mid).
 ///
-/// Fails closed to [`Decimal::MAX`] if `bid_px + ask_px` overflows `Decimal`.
+/// Fails closed to [`Decimal::MAX`] on empty, one-sided, inverted/crossed books, or `Decimal`
+/// overflow so [`conservative_projected_exposure_usd`] rejects exposure undervaluation.
 #[must_use]
 pub(in crate::runtime::runners) fn leg_book_ref_px(
     leg: SequentialLeg,
@@ -86,6 +87,9 @@ pub(in crate::runtime::runners) fn leg_book_ref_px(
         SequentialLeg::Entropy => primary_book,
         SequentialLeg::Lighter => lighter_book,
     };
+    if book.bid_px <= Decimal::ZERO || book.ask_px <= Decimal::ZERO || book.bid_px > book.ask_px {
+        return Decimal::MAX;
+    }
     let touch = if is_buy { book.ask_px } else { book.bid_px };
     let mid = book
         .bid_px
@@ -217,5 +221,57 @@ pub(super) fn resolve_orphan_tail(action: SequentialAction) -> Result<()> {
             anyhow::bail!("HaltAndFlatten triggered ({reason})");
         }
         other => anyhow::bail!("unexpected action after orphan unwind chain: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod leg_book_ref_px_tests {
+    use super::*;
+    use crate::runtime::live_dispatch::conservative_projected_exposure_usd;
+
+    fn mk_book(bid: i64, ask: i64) -> NormalizedLegBook {
+        NormalizedLegBook {
+            source_ms: 1_000,
+            receipt_ms: 1_000,
+            bid_px: Decimal::from(bid),
+            bid_sz: Decimal::ONE,
+            ask_px: Decimal::from(ask),
+            ask_sz: Decimal::ONE,
+            bids: Vec::new(),
+            asks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn leg_book_ref_px_fails_closed_on_empty_one_sided_or_crossed_books() {
+        let healthy = mk_book(100, 102);
+        assert_eq!(
+            leg_book_ref_px(SequentialLeg::Entropy, true, &healthy, &healthy),
+            Decimal::from(102)
+        );
+        assert_eq!(
+            leg_book_ref_px(SequentialLeg::Lighter, false, &healthy, &healthy),
+            Decimal::from(101)
+        );
+        for bad in [
+            mk_book(0, 0),
+            mk_book(200, 0),
+            mk_book(0, 200),
+            mk_book(205, 200),
+        ] {
+            for is_buy in [true, false] {
+                let ref_px = leg_book_ref_px(SequentialLeg::Entropy, is_buy, &bad, &healthy);
+                assert_eq!(ref_px, Decimal::MAX);
+                assert!(
+                    conservative_projected_exposure_usd(
+                        Decimal::ZERO,
+                        Decimal::from(10),
+                        Decimal::ONE,
+                        ref_px,
+                    )
+                    .is_infinite()
+                );
+            }
+        }
     }
 }

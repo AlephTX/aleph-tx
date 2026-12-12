@@ -764,6 +764,11 @@ pub async fn run_canary_live(
         }
     })
     .await;
+    let loop_res = crate::runtime::panic_guard::override_ok_with_background_panic(
+        loop_res,
+        &panic_guard,
+        exec_ctx.handles.ws.background_panic(),
+    );
     markout_tracker.flush_all(markout_path.as_ref());
 
     let exit_reason = match loop_res {

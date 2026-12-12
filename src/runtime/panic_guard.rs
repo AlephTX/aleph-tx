@@ -54,30 +54,9 @@ pub fn sanitize_panic_payload(raw: &str) -> String {
             redact_next = false;
             continue;
         }
-        let lower = token.to_ascii_lowercase();
-        if let Some(pos) = token.find(['=', ':']) {
-            let key = &lower[..pos];
-            if is_sensitive_key(key) {
-                let prefix = &token[..=pos];
-                if pos + 1 >= token.len() {
-                    out.push(prefix.to_owned());
-                    redact_next = true;
-                } else {
-                    out.push(format!("{prefix}[REDACTED]"));
-                }
-                continue;
-            }
-        }
-        if is_sensitive_key(lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')) {
-            out.push(token.to_owned());
-            redact_next = true;
-            continue;
-        }
-        if looks_like_hex_secret(token) {
-            out.push("[REDACTED_HEX]".to_owned());
-            continue;
-        }
-        out.push(token.to_owned());
+        let (sanitized, next_redacted) = sanitize_panic_token(token);
+        out.push(sanitized);
+        redact_next = next_redacted;
     }
     let joined = out.join(" ");
     let mut chars = joined.chars();
@@ -87,6 +66,64 @@ pub fn sanitize_panic_payload(raw: &str) -> String {
     } else {
         truncated
     }
+}
+
+fn sanitize_panic_token(token: &str) -> (String, bool) {
+    let lower = token.to_ascii_lowercase();
+    let has_compound_delim =
+        token.contains(['=', ':', '?', '&', '@', '"', '\'', '{', '}', ',', ';']);
+    if !has_compound_delim {
+        let stripped = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if is_sensitive_key(stripped) {
+            return (token.to_owned(), true);
+        }
+        if looks_like_hex_secret(token) {
+            return ("[REDACTED_HEX]".to_owned(), false);
+        }
+        return (token.to_owned(), false);
+    }
+    if let Some(pos) = token.find(['=', ':']) {
+        let key = &lower[..pos];
+        if !key.contains(['?', '&', '@', '"', '\'', '{', '}', ',', ';']) && is_sensitive_key(key) {
+            let prefix = &token[..=pos];
+            return if pos + 1 >= token.len() {
+                (prefix.to_owned(), true)
+            } else {
+                (format!("{prefix}[REDACTED]"), false)
+            };
+        }
+    }
+    if is_sensitive_key(&lower) {
+        return (
+            "[REDACTED]".to_owned(),
+            token.ends_with(':') || token.ends_with('='),
+        );
+    }
+    let scrubbed = redact_url_userinfo(token);
+    if has_embedded_hex_secret(&scrubbed) {
+        return ("[REDACTED_HEX]".to_owned(), false);
+    }
+    (scrubbed, false)
+}
+
+fn redact_url_userinfo(token: &str) -> String {
+    let Some(scheme_pos) = token.find("://") else {
+        return token.to_owned();
+    };
+    let after = &token[scheme_pos + 3..];
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let Some(at_pos) = after[..authority_end].rfind('@') else {
+        return token.to_owned();
+    };
+    format!("{}[REDACTED]{}", &token[..scheme_pos + 3], &after[at_pos..])
+}
+
+fn has_embedded_hex_secret(token: &str) -> bool {
+    token
+        .split([
+            '=', ':', '"', '\'', ',', ';', '&', '?', '{', '}', '[', ']', '(', ')', '/',
+        ])
+        .any(looks_like_hex_secret)
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -261,17 +298,32 @@ impl LivePanicHookGuard {
         }
     }
 
-    /// Also wake `notify` whenever a panic trips this guard.
+    /// Also wake `notify` whenever a panic trips this guard (or immediately if already tripped).
     #[must_use]
     pub fn with_notify(self, notify: Arc<Notify>) -> Self {
-        *self.notify.lock() = Some(notify);
+        let wake = {
+            let mut slot = self.notify.lock();
+            *slot = Some(Arc::clone(&notify));
+            self.is_tripped()
+        };
+        if wake {
+            notify.notify_waiters();
+            notify.notify_one();
+        }
         self
     }
 
-    /// Also send `true` on `stop` whenever a panic trips this guard.
+    /// Also send `true` on `stop` whenever a panic trips this guard (or immediately if already tripped).
     #[must_use]
     pub fn with_watch(self, stop: watch::Sender<bool>) -> Self {
-        *self.watch_stop.lock() = Some(stop);
+        let wake = {
+            let mut slot = self.watch_stop.lock();
+            *slot = Some(stop.clone());
+            self.is_tripped()
+        };
+        if wake {
+            let _ = stop.send(true);
+        }
         self
     }
 
@@ -345,6 +397,23 @@ where
             }))
         }
     }
+}
+
+/// Override an `Ok(_)` loop result with `Err` if a background panic raced with shutdown.
+pub fn override_ok_with_background_panic<T>(
+    res: Result<T>,
+    panic_guard: &LivePanicHookGuard,
+    task_panic: Option<String>,
+) -> Result<T> {
+    if res.is_ok() {
+        if let Some(err) = panic_guard.check_error() {
+            return Err(err);
+        }
+        if let Some(reason) = task_panic {
+            return Err(anyhow::anyhow!("{reason}"));
+        }
+    }
+    res
 }
 
 /// Execute `fut` under [`catch_unwind_result`] and invoke `on_panic_or_err(&err, is_panic)` on
@@ -495,215 +564,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn panic_hook_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    #[test]
-    fn sanitize_panic_payload_redacts_secrets_and_truncates() {
-        let raw = "auth failed private_key=0xdeadbeefcafebabe0123456789abcdef api_key: supersecret token abc123 0123456789abcdef0123456789abcdef\nnext";
-        let clean = sanitize_panic_payload(raw);
-        assert!(!clean.contains("deadbeef"));
-        assert!(!clean.contains("supersecret"));
-        assert!(!clean.contains("abc123"));
-        assert!(!clean.contains("0123456789abcdef0123456789abcdef"));
-        assert!(!clean.contains('\n'));
-        assert!(clean.contains("[REDACTED]"));
-        assert!(clean.contains("[REDACTED_HEX]"));
-
-        let hex_long = "a".repeat(64);
-        assert_eq!(sanitize_panic_payload(&hex_long), "[REDACTED_HEX]");
-
-        let long = "z".repeat(MAX_PANIC_PAYLOAD_CHARS + 50);
-        let truncated = sanitize_panic_payload(&long);
-        assert!(truncated.ends_with("..."));
-        assert_eq!(truncated.len(), MAX_PANIC_PAYLOAD_CHARS + 3);
-    }
-
-    #[tokio::test]
-    async fn dropping_panic_hook_guard_during_unwind_never_deadlocks() {
-        let _serial = panic_hook_test_lock().lock().await;
-        let latch = ShutdownLatch::new();
-        let latch_inner = latch.clone();
-        let caught = std::panic::catch_unwind(AssertUnwindSafe(move || {
-            let _guard = LivePanicHookGuard::install("unwind_drop_test", latch_inner);
-            panic!("panic while guard is dropped during unwind");
-        }));
-        assert!(caught.is_err());
-        assert!(latch.is_triggered());
-
-        // Subsequent panic after the unwinding drop must not touch any stale subscriber.
-        let latch2 = ShutdownLatch::new();
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            panic!("post-unwind-drop panic");
-        }));
-        assert!(!latch2.is_triggered());
-    }
-
-    #[tokio::test]
-    async fn live_panic_hook_guard_trips_latch_and_restores_prior_hook() {
-        let _serial = panic_hook_test_lock().lock().await;
-        let latch = ShutdownLatch::new();
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let notify = Arc::new(Notify::new());
-        let notified = Arc::clone(&notify);
-        let waiter = tokio::spawn(async move {
-            notified.notified().await;
-        });
-
-        let guard = LivePanicHookGuard::install("test_runner", latch.clone())
-            .with_notify(notify)
-            .with_watch(stop_tx);
-
-        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            panic!("simulated invariant violation secret=topsecretvalue");
-        }));
-        assert!(caught.is_err());
-        assert!(latch.is_triggered());
-        assert!(guard.is_tripped());
-        assert!(*stop_rx.borrow());
-        let reason = guard.panic_reason().expect("panic reason recorded");
-        assert!(
-            reason.starts_with("panic at "),
-            "unexpected reason: {reason}"
-        );
-        assert!(!reason.contains("topsecretvalue"));
-        let formatted =
-            format_panic_payload(&"simulated invariant violation secret=topsecretvalue");
-        assert!(formatted.contains("simulated invariant violation"));
-        assert!(!formatted.contains("topsecretvalue"));
-        tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .expect("notify woke waiter")
-            .expect("waiter completed");
-
-        drop(guard);
-
-        // After drop, subscriber is unregistered and prior hook is restored.
-        let latch2 = ShutdownLatch::new();
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            panic!("post-drop panic");
-        }));
-        assert!(!latch2.is_triggered());
-    }
-
-    #[tokio::test]
-    async fn run_with_panic_cleanup_runs_cancel_callback_and_trips_latch_on_panic() {
-        let _serial = panic_hook_test_lock().lock().await;
-        let latch = ShutdownLatch::new();
-        let cleanup_ran = Arc::new(AtomicBool::new(false));
-        let saw_panic = Arc::new(AtomicBool::new(false));
-
-        let c_ran = Arc::clone(&cleanup_ran);
-        let c_panic = Arc::clone(&saw_panic);
-        let res: Result<()> = run_with_panic_cleanup(
-            "test_live_loop",
-            &latch,
-            async {
-                panic!("boom inside live loop");
-            },
-            move |_err, is_panic| async move {
-                c_ran.store(true, Ordering::SeqCst);
-                c_panic.store(is_panic, Ordering::SeqCst);
-            },
-        )
-        .await;
-
-        let err = res.expect_err("panic must return Err");
-        assert!(err.downcast_ref::<LiveLoopPanic>().is_some());
-        assert!(latch.is_triggered(), "panic must trip ShutdownLatch");
-        assert!(
-            cleanup_ran.load(Ordering::SeqCst),
-            "panic must run cleanup/cancel callback"
-        );
-        assert!(
-            saw_panic.load(Ordering::SeqCst),
-            "callback must know failure was a panic"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_with_panic_cleanup_runs_callback_on_early_error_with_is_panic_false() {
-        let latch = ShutdownLatch::new();
-        let cleanup_ran = Arc::new(AtomicBool::new(false));
-        let saw_panic = Arc::new(AtomicBool::new(true));
-
-        let c_ran = Arc::clone(&cleanup_ran);
-        let c_panic = Arc::clone(&saw_panic);
-        let res: Result<()> = run_with_panic_cleanup(
-            "test_live_loop",
-            &latch,
-            async { anyhow::bail!("early loop error") },
-            move |_err, is_panic| async move {
-                c_ran.store(true, Ordering::SeqCst);
-                c_panic.store(is_panic, Ordering::SeqCst);
-            },
-        )
-        .await;
-
-        assert!(res.is_err());
-        assert!(cleanup_ran.load(Ordering::SeqCst));
-        assert!(!saw_panic.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn spawn_supervised_trips_latch_on_task_panic_via_join_error() {
-        let _serial = panic_hook_test_lock().lock().await;
-        let latch = ShutdownLatch::new();
-        let attached = ShutdownLatch::new();
-        let cb_fired = Arc::new(AtomicBool::new(false));
-        let cb_flag = Arc::clone(&cb_fired);
-
-        let task = spawn_supervised_with_callback(
-            "mock_ws_task",
-            latch.clone(),
-            async {
-                tokio::task::yield_now().await;
-                panic!("ws parser exploded");
-            },
-            move |_| {
-                cb_flag.store(true, Ordering::SeqCst);
-            },
-        );
-        task.attach_latch(attached.clone());
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !latch.is_triggered() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(latch.is_triggered(), "task panic must trip primary latch");
-        assert!(
-            attached.is_triggered(),
-            "task panic must trip attached latch"
-        );
-        assert!(task.is_panicked());
-        assert!(cb_fired.load(Ordering::SeqCst));
-        let reason = task.panic_reason().expect("panic reason recorded");
-        assert!(reason.contains("mock_ws_task"));
-        assert!(reason.contains("ws parser exploded"));
-
-        // Attaching a latch after a panic already happened triggers it immediately.
-        let late_latch = ShutdownLatch::new();
-        task.attach_latch(late_latch.clone());
-        assert!(late_latch.is_triggered());
-    }
-
-    #[tokio::test]
-    async fn spawn_supervised_drop_abort_does_not_trip_latch() {
-        let latch = ShutdownLatch::new();
-        let task = spawn_supervised("idle_bg_task", latch.clone(), async {
-            std::future::pending::<()>().await;
-        });
-        drop(task);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !latch.is_triggered(),
-            "normal task abort on drop must not trip latch"
-        );
-    }
-}
+#[path = "panic_guard_tests.rs"]
+mod tests;

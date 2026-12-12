@@ -178,6 +178,9 @@ pub fn conservative_projected_exposure_usd(
     let Some(total_base) = existing_abs_base.checked_add(add_abs_base) else {
         return f64::INFINITY;
     };
+    if total_base > Decimal::ZERO && ref_px <= Decimal::ZERO {
+        return f64::INFINITY;
+    }
     let val_px = order_px.max(ref_px);
     if total_base > Decimal::ZERO && val_px <= Decimal::ZERO {
         return f64::INFINITY;
@@ -203,6 +206,9 @@ pub fn conservative_projected_exposure_f64(total_abs_base: f64, order_px: f64, r
         || !ref_px.is_finite()
         || ref_px < 0.0
     {
+        return f64::INFINITY;
+    }
+    if total_abs_base > 0.0 && ref_px <= 0.0 {
         return f64::INFINITY;
     }
     let val_px = order_px.max(ref_px);
@@ -734,6 +740,15 @@ mod tests {
         assert!(
             conservative_projected_exposure_usd(
                 Decimal::ZERO,
+                Decimal::from(10),
+                Decimal::ONE,
+                Decimal::ZERO,
+            )
+            .is_infinite()
+        );
+        assert!(
+            conservative_projected_exposure_usd(
+                Decimal::ZERO,
                 Decimal::ONE,
                 Decimal::from(10),
                 Decimal::from(-1),
@@ -741,12 +756,13 @@ mod tests {
             .is_infinite()
         );
 
-        // f64 counterpart: values at max(order_px, ref_px) and fails closed on NaN/inf/negative.
+        // f64 counterpart: values at max(order_px, ref_px) and fails closed on NaN/inf/negative/zero ref_px.
         assert!((conservative_projected_exposure_f64(2.0, 1.0, 100.0) - 200.0).abs() < 1e-9);
         assert!(conservative_projected_exposure_f64(1.0, 100.0, f64::NAN).is_infinite());
         assert!(conservative_projected_exposure_f64(1.0, 100.0, f64::INFINITY).is_infinite());
         assert!(conservative_projected_exposure_f64(1.0, 100.0, -5.0).is_infinite());
         assert!(conservative_projected_exposure_f64(1.0, 0.0, 0.0).is_infinite());
+        assert!(conservative_projected_exposure_f64(10.0, 1.0, 0.0).is_infinite());
         assert!(conservative_projected_exposure_f64(f64::MAX, 2.0, 2.0).is_infinite());
     }
 }

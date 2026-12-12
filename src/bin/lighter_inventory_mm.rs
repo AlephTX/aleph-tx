@@ -13,7 +13,8 @@ use aleph_tx::lighter_trading::{LighterDomain, LighterTrading};
 use aleph_tx::order_tracker::OrderTracker;
 use aleph_tx::runtime::app_harness::ShutdownLatch;
 use aleph_tx::runtime::panic_guard::{
-    LivePanicHookGuard, SupervisedTask, run_with_panic_cleanup, spawn_supervised_with_callback,
+    LiveLoopPanic, LivePanicHookGuard, SupervisedTask, catch_unwind_result,
+    spawn_supervised_with_callback,
 };
 use aleph_tx::shm_depth_reader::ShmDepthReader;
 use aleph_tx::shm_event_reader::ShmEventReaderV2;
@@ -66,6 +67,42 @@ pub(crate) struct LiveEventSupervision {
     event_task: SupervisedTask,
 }
 
+async fn run_guarded_with_cancel<F, C, CFut>(
+    latch: &ShutdownLatch,
+    panic_guard: &LivePanicHookGuard,
+    event_task: &SupervisedTask,
+    body: F,
+    cancel_all: C,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+    C: FnOnce() -> CFut,
+    CFut: std::future::Future<Output = Result<()>>,
+{
+    let run_res = catch_unwind_result("lighter_inventory_mm", latch, body).await;
+    let is_panic = run_res
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.downcast_ref::<LiveLoopPanic>().is_some());
+    let bg_panic_err = event_task
+        .panic_reason()
+        .map(|reason| anyhow::anyhow!("{reason}"))
+        .or_else(|| panic_guard.check_error());
+    if (is_panic || bg_panic_err.is_some())
+        && let Err(cancel_err) = cancel_all().await
+    {
+        tracing::error!(
+            error = %cancel_err,
+            "emergency Lighter cancel_all failed after strategy or background panic"
+        );
+    }
+    run_res?;
+    if let Some(err) = bg_panic_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn run_strategy_guarded(
     strategy: &mut InventoryNeutralMM,
     shutdown: watch::Receiver<bool>,
@@ -73,27 +110,14 @@ async fn run_strategy_guarded(
     sup: &LiveEventSupervision,
 ) -> Result<()> {
     let cancel_trading = Arc::clone(trading);
-    run_with_panic_cleanup(
-        "lighter_inventory_mm",
+    run_guarded_with_cancel(
         &sup.latch,
+        &sup.panic_guard,
+        &sup.event_task,
         strategy.run(Some(shutdown)),
-        move |_err, is_panic| async move {
-            if is_panic && let Err(cancel_err) = cancel_trading.cancel_all().await {
-                tracing::error!(
-                    error = %cancel_err,
-                    "emergency Lighter cancel_all failed after strategy panic"
-                );
-            }
-        },
+        move || async move { cancel_trading.cancel_all().await.map(|_| ()) },
     )
-    .await?;
-    if let Some(reason) = sup.event_task.panic_reason() {
-        bail!("{reason}");
-    }
-    if let Some(err) = sup.panic_guard.check_error() {
-        return Err(err);
-    }
-    Ok(())
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,5 +552,47 @@ mod tests {
         assert!(*stop_rx.borrow());
         assert!(task.is_panicked());
         assert!(tracker.reconciliation_epoch() > before_epoch);
+    }
+
+    #[tokio::test]
+    async fn run_guarded_with_cancel_runs_cancel_all_on_bg_panic_for_both_ok_and_err_exits() {
+        use aleph_tx::runtime::panic_guard::spawn_supervised;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for body_is_ok in [true, false] {
+            let latch = ShutdownLatch::new();
+            let panic_guard = LivePanicHookGuard::install("lighter_mm_test", latch.clone());
+            let event_task = spawn_supervised("lighter_private_events", latch.clone(), async {
+                panic!("bg private event task panic");
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !event_task.is_panicked() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let c = Arc::clone(&cancels);
+            let res = run_guarded_with_cancel(
+                &latch,
+                &panic_guard,
+                &event_task,
+                async move {
+                    if body_is_ok {
+                        Ok(())
+                    } else {
+                        bail!("reconcile failed after bg panic")
+                    }
+                },
+                move || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(res.is_err(), "body_is_ok={body_is_ok} must return Err");
+            assert_eq!(
+                cancels.load(Ordering::SeqCst),
+                1,
+                "body_is_ok={body_is_ok} must invoke emergency cancel_all"
+            );
+        }
     }
 }
