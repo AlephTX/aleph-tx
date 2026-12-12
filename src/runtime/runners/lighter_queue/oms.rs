@@ -71,6 +71,11 @@ pub struct LighterQueueOms {
 
     seen_trade_ids: HashSet<i64>,
     seen_trade_order: VecDeque<i64>,
+    session_cois: HashSet<i64>,
+    session_coi_order: VecDeque<i64>,
+    session_start_ms: u64,
+    last_bid_fill_ms: u64,
+    last_ask_fill_ms: u64,
     pending_markouts: VecDeque<PendingMarkoutSample>,
     pub counters: OmsCounters,
 }
@@ -124,6 +129,11 @@ impl LighterQueueOms {
             halted_reason: None,
             seen_trade_ids: HashSet::new(),
             seen_trade_order: VecDeque::new(),
+            session_cois: HashSet::new(),
+            session_coi_order: VecDeque::new(),
+            session_start_ms: 0,
+            last_bid_fill_ms: 0,
+            last_ask_fill_ms: 0,
             pending_markouts: VecDeque::new(),
             counters: OmsCounters::default(),
         })
@@ -271,6 +281,7 @@ impl LighterQueueOms {
             placed_at_ms: now_ms,
             next_cancel_retry_ms: 0,
         };
+        self.record_session_coi(coi);
         self.counters.places_submitted += 1;
         Ok(())
     }
@@ -294,6 +305,7 @@ impl LighterQueueOms {
             sent_at_ms: now_ms,
             uncertain,
         });
+        self.record_session_coi(coi);
         self.next_ioc_allowed_ms = now_ms.saturating_add(IOC_COOLDOWN_MS);
     }
 
@@ -495,15 +507,18 @@ impl LighterQueueOms {
                 completed_order: None,
             };
         }
-        if trade_id > 0 {
-            self.seen_trade_ids.insert(trade_id);
-            self.seen_trade_order.push_back(trade_id);
-            while self.seen_trade_order.len() > MAX_SEEN_TRADE_IDS {
-                if let Some(old) = self.seen_trade_order.pop_front() {
-                    self.seen_trade_ids.remove(&old);
-                }
-            }
+        let is_session_coi = coi.is_some_and(|c| self.session_cois.contains(&c));
+        if self.session_start_ms > 0
+            && !is_session_coi
+            && fill_ts_ms.saturating_add(self.max_venue_clock_skew_ms) < self.session_start_ms
+        {
+            self.record_seen_trade_id(trade_id);
+            return FillApplyResult {
+                applied: false,
+                completed_order: None,
+            };
         }
+        self.record_seen_trade_id(trade_id);
 
         let signed_delta = match side {
             QuoteSide::Bid => fill_qty,
@@ -546,6 +561,10 @@ impl LighterQueueOms {
         }
         self.counters.fills += 1;
         self.counters.total_maker_notional_usd += fill_price * fill_qty;
+        match side {
+            QuoteSide::Bid => self.last_bid_fill_ms = self.last_bid_fill_ms.max(fill_ts_ms),
+            QuoteSide::Ask => self.last_ask_fill_ms = self.last_ask_fill_ms.max(fill_ts_ms),
+        }
         self.engine.on_fill(side, fill_price, fill_qty, fill_ts_ms);
 
         for horizon_ms in [1_000_u64, 5_000_u64] {

@@ -329,6 +329,9 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         cfg.max_venue_clock_skew_ms,
         cfg.defense,
     )?;
+    oms.set_session_start_ms(startup_ms);
+    let baseline = api.drain_private(startup_ms).await;
+    oms.seed_historical_trade_ids(baseline.new_fills.iter().map(|f| f.trade_id));
     let session_epoch = journal.session_epoch();
     journal.append(&ExecutionJournalRecord::SessionStart {
         session_epoch,

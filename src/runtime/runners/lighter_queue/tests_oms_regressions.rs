@@ -339,3 +339,95 @@ async fn ws_session_drain_events_buffered_preserves_fills_and_stream_loss() {
     assert_eq!(summary.new_fills.len(), 1);
     assert_eq!(summary.new_fills[0].trade_id, 555_001);
 }
+
+#[test]
+fn pre_session_snapshot_fills_are_ignored_and_defense_markout_decays_out_of_reduce_only() {
+    let dir = temp_dir("snapshot_and_markout_decay");
+    let mut cfg = sample_config(&dir);
+    cfg.defense = Some(DefenseFsmConfig {
+        side_defense_adverse_markout_bps: 0.8,
+        reduce_only_adverse_markout_bps: 1.8,
+        caution_feed_staleness_ms: 5_000,
+        reduce_only_feed_staleness_ms: 10_000,
+        halt_feed_staleness_ms: 600_000,
+        min_dwell_ms: 5_000,
+        ..DefenseFsmConfig::default()
+    });
+    let mut oms = LighterQueueOms::new(
+        cfg.arm.clone(),
+        cfg.max_price_band_bps,
+        cfg.max_venue_clock_skew_ms,
+        cfg.defense,
+    )
+    .expect("init oms");
+    let t0 = 1_800_000_000_000_u64;
+    oms.set_session_start_ms(t0);
+    oms.seed_historical_trade_ids([400_001]);
+
+    // 1. Seeded startup snapshot fill AND delayed older pre-session fill (foreign COI, ts < t0 - skew) ignored!
+    assert!(
+        !oms.on_fill(
+            400_001,
+            Some(9999),
+            QuoteSide::Ask,
+            690.00,
+            0.0433,
+            0.0,
+            t0 - 500
+        )
+        .applied
+    );
+    assert!(
+        !oms.on_fill(
+            400_002,
+            Some(9998),
+            QuoteSide::Ask,
+            680.00,
+            0.0433,
+            0.0,
+            t0 - 10_000
+        )
+        .applied
+    );
+    assert_eq!(oms.counters.fills, 0);
+    assert_eq!(oms.position_qty(), 0.0);
+    assert_eq!(oms.realized_pnl_usd(), 0.0);
+
+    // 2. Live toxic fill triggers DefenseFsm escalation, then decays back to Normal after quiet cooldown!
+    let make_book = |ts: u64, bid: f64, ask: f64| {
+        TargetBookPoll::Valid(VenueBookUpdate {
+            bids: vec![(bid, 2.0)],
+            asks: vec![(ask, 2.0)],
+            received_at_ms: ts,
+            source_ms: Some(ts),
+        })
+    };
+    let _ = oms.evaluate_tick(make_book(t0, 690.00, 690.20), t0, false, 0.0, false, false);
+    assert!(
+        oms.on_fill(400_010, None, QuoteSide::Ask, 690.10, 0.0433, 0.0, t0 + 10)
+            .applied
+    );
+    // Advance in 250ms ticks (keeping feed_gap_ms < 500ms) while price spikes +$2 (+29 bps adverse
+    // against short!) so 5s markout matures deeply negative and escalates DefenseFsm to ReduceOnly.
+    for step in 1..=26_u64 {
+        let ts = t0 + step * 250;
+        let _ = oms.evaluate_tick(make_book(ts, 692.00, 692.20), ts, false, 0.0, false, false);
+    }
+    assert_eq!(
+        oms.defense_state(),
+        DefenseState::ReduceOnly,
+        "severe adverse live markout must escalate DefenseFsm to ReduceOnly"
+    );
+
+    // Advance steadily with 250ms fresh ticks over 200s -> decayed markout recovers smoothly back to Normal!
+    for step in 27..=850_u64 {
+        let ts = t0 + step * 250;
+        let _ = oms.evaluate_tick(make_book(ts, 692.00, 692.20), ts, false, 0.0, false, false);
+    }
+    assert_eq!(
+        oms.defense_state(),
+        DefenseState::Normal,
+        "decayed markout must recover DefenseFsm back to Normal instead of permanently deadlocking"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

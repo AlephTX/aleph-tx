@@ -1,6 +1,50 @@
 use super::*;
 
+const DEFENSE_MARKOUT_DECAY_TAU_MS: f64 = 60_000.0;
+
+fn decayed_markout_bps(raw_ewma: f64, last_fill_ms: u64, now_ms: u64) -> f64 {
+    if last_fill_ms == 0 || !raw_ewma.is_finite() {
+        return 0.0;
+    }
+    let dt_ms = now_ms.saturating_sub(last_fill_ms) as f64;
+    raw_ewma * (-dt_ms / DEFENSE_MARKOUT_DECAY_TAU_MS).exp()
+}
+
 impl LighterQueueOms {
+    pub fn set_session_start_ms(&mut self, start_ms: u64) {
+        self.session_start_ms = start_ms;
+    }
+
+    pub(super) fn record_seen_trade_id(&mut self, trade_id: i64) {
+        if trade_id > 0 && self.seen_trade_ids.insert(trade_id) {
+            self.seen_trade_order.push_back(trade_id);
+            while self.seen_trade_order.len() > MAX_SEEN_TRADE_IDS {
+                if let Some(old) = self.seen_trade_order.pop_front() {
+                    self.seen_trade_ids.remove(&old);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_session_coi(&mut self, coi: i64) {
+        if coi > 0 && self.session_cois.insert(coi) {
+            self.session_coi_order.push_back(coi);
+            while self.session_coi_order.len() > MAX_SEEN_TRADE_IDS {
+                if let Some(old) = self.session_coi_order.pop_front() {
+                    self.session_cois.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Seed historical `trade_id`s from the initial WS `subscribed/*` trade history snapshot
+    /// on a verified flat start so prior-session fills are never replayed as live PnL/markout.
+    pub fn seed_historical_trade_ids(&mut self, trade_ids: impl IntoIterator<Item = i64>) {
+        for tid in trade_ids {
+            self.record_seen_trade_id(tid);
+        }
+    }
+
     /// Update a reference venue BBO and immediately evaluate `LeadVenueCancelShield`.
     /// Shields both `Resting` and `PlacePending` opening orders on the cancel lane.
     #[allow(clippy::too_many_arguments)]
@@ -258,8 +302,16 @@ impl LighterQueueOms {
             feed_staleness_ms: target_age_ms.min(600_000),
             feed_gap_ms: feed_gap_ms.min(60_000),
             vol_shock_ratio,
-            trailing_bid_markout_bps: telem.bid_markout_ewma_bps,
-            trailing_ask_markout_bps: telem.ask_markout_ewma_bps,
+            trailing_bid_markout_bps: decayed_markout_bps(
+                telem.bid_markout_ewma_bps,
+                self.last_bid_fill_ms,
+                now_ms,
+            ),
+            trailing_ask_markout_bps: decayed_markout_bps(
+                telem.ask_markout_ewma_bps,
+                self.last_ask_fill_ms,
+                now_ms,
+            ),
             oracle_divergence_bps: telem.lead_gap_bps.abs(),
             daily_loss_utilization,
             budget_cooldown_active,
