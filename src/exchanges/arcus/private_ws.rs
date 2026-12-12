@@ -511,15 +511,11 @@ impl ArcusPrivateWsConfig {
     }
 
     pub fn new(endpoint_url: impl Into<String>, address: &str, account_index: u8) -> Result<Self> {
-        super::super::hyperliquid::validate_hex(address, 20)?;
-        ensure!(
-            account_index < 10,
-            "Arcus account index must be 0 through 9"
-        );
+        let account = super::Account::new(address, account_index)?;
         Ok(Self {
             endpoint_url: endpoint_url.into(),
-            address: address.to_ascii_lowercase(),
-            account_index,
+            address: account.address,
+            account_index: account.index,
             market: None,
             n_fills: None,
             fills_snapshot: true,

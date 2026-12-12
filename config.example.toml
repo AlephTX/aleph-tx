@@ -22,25 +22,13 @@ feeder_symbols = { ETH = "0" }
 exchange_id = 2
 
 # ============================================================================
-# Hyperliquid - Feeder + Strategy
+# Hyperliquid reference feeder
 # ============================================================================
 [hyperliquid]
 feeder_enabled = true
 feeder_ws_url = "wss://api.hyperliquid.xyz/ws"
 feeder_symbols = { ETH = "ETH", BTC = "BTC" }
-
 exchange_id = 1
-symbol_id = 1002
-
-risk_fraction = 0.20
-min_spread_bps = 5.0
-vol_multiplier = 2.5
-stop_loss_pct = 0.005
-requote_interval_ms = 2000
-momentum_threshold_bps = 8.0
-momentum_spread_mult = 2.0
-vol_window = 120
-balance_refresh_secs = 60
 
 # ============================================================================
 # Binance USD-M Futures - Public Reference BBO Feeder (Optional)

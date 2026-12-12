@@ -25,12 +25,6 @@ feeder_enabled = true
 feeder_ws_url = "wss://api.hyperliquid.xyz/ws"
 feeder_symbols = { BTC = "BTC", ETH = "ETH" }
 exchange_id = 1
-symbol_id = 1001
-risk_fraction = 0.20
-min_spread_bps = 5.0
-vol_multiplier = 2.5
-stop_loss_pct = 0.005
-requote_interval_ms = 2000
 
 [binance]
 feeder_enabled = true

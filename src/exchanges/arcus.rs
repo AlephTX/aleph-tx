@@ -353,17 +353,23 @@ impl ArcusSigner {
         timestamp_ns: u64,
     ) -> Result<SignedRequest> {
         ensure!(
+            order
+                .good_til_time_us
+                .is_none_or(|echoed| echoed == good_til_time_us),
+            "Arcus modify explicit expiry conflicts with the resting order's goodTilTime"
+        );
+        ensure!(
             market.status == "ONLINE" && market.contract_type == "PERPETUAL",
             "Arcus market is not an online perpetual"
         );
-        let (order_id, client_id) = match order.target {
+        let (order_id, client_id, target_field) = match order.target {
             ModifyTarget::OrderId(oid) => {
                 validate_id(oid)?;
-                (Some(oid), None)
+                (Some(oid), None, "orderId")
             }
             ModifyTarget::ClientId(cid) => {
                 validate_client_id(cid)?;
-                (None, Some(cid))
+                (None, Some(cid), "clientId")
             }
         };
         let p = validate_price_tick(order.price, market.tick_size, &market.tick_tiers)?;
@@ -424,10 +430,11 @@ impl ArcusSigner {
         };
         // Exact modifyOrder body schema (additionalProperties: false):
         // uses `side` (NOT `orderSide`), omits `orderType`, uses `clientTime` ns string.
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "address": self.account.address,
             "accountIndex": self.account.index,
             "marketId": market.market_id,
+            (target_field): order_id.or(client_id),
             "quantity": order.quantity.normalize().to_string(),
             "price": order.price.normalize().to_string(),
             "side": order.side,
@@ -436,11 +443,6 @@ impl ArcusSigner {
             "goodTilTime": good_til_time_us.to_string(),
             "clientTime": timestamp_ns.to_string(),
         });
-        match (order_id, client_id) {
-            (Some(id), None) => body["orderId"] = id.into(),
-            (None, Some(cid)) => body["clientId"] = cid.into(),
-            _ => unreachable!(),
-        }
         self.sign("/v1/modifyOrder", timestamp_ns, &payload, body)
     }
 

@@ -8,11 +8,11 @@
 //!   `ORDER_NOT_FOUND`, synchronous rejections, and `Uncertain`.
 
 pub use super::private_ws::encode_ws_get_orders;
-use super::{Market, Side, SignedRequest, TimeInForce, validate_price_tick};
+use super::{ArcusSigner, Market, ModifyOrder, ModifyTarget, Side, SignedRequest, TimeInForce};
 use crate::transport::{PriorityLane, RejectEffect, http_rest::RateLimitReason};
-use anyhow::{Context, Result, bail, ensure};
-use ed25519_dalek::{Signer, SigningKey};
-use rust_decimal::{Decimal, prelude::ToPrimitive};
+use anyhow::{Result, bail, ensure};
+use ed25519_dalek::SigningKey;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 /// Engine `rejectionReason`s that, on a `modifyOrder`, remove the original order as well
@@ -204,177 +204,40 @@ impl ArcusWsSignedPost {
     }
 }
 
-/// Standalone WS signer helper for `modifyOrder` (`op = 3`) matching §2.2A.
-pub struct ArcusWsModifySigner {
-    key: SigningKey,
-    address: String,
-    account_index: u8,
-}
+/// WebSocket envelope adapter for the shared Arcus op=3 signer.
+pub struct ArcusWsModifySigner(ArcusSigner);
 
 impl ArcusWsModifySigner {
     pub fn new(key: SigningKey, address: &str, account_index: u8) -> Result<Self> {
-        super::super::hyperliquid::validate_hex(address, 20)?;
-        ensure!(
-            account_index < 10,
-            "Arcus account index must be 0 through 9"
-        );
-        Ok(Self {
-            key,
-            address: address.to_ascii_lowercase(),
-            account_index,
-        })
+        Ok(Self(ArcusSigner::new(key, address, account_index)?))
     }
 
-    /// Sign and build an exact Arcus WS `modifyOrder` payload per §2.2A.
+    /// Sign the replacement using the resting expiry and wrap it for a WS post.
     pub fn prepare_modify(
         &self,
         market: &Market,
         order: ArcusModifyOrder<'_>,
         timestamp_ns: u64,
     ) -> Result<ArcusWsSignedPost> {
-        ensure!(timestamp_ns > 0, "Arcus timestamp must be positive");
-        ensure!(
-            market.status == "ONLINE" && market.contract_type == "PERPETUAL",
-            "Arcus market is not an online perpetual"
-        );
-        let p = validate_price_tick(order.price, market.tick_size, &market.tick_tiers)?;
-        let q = positive_units(order.quantity, market.step_size)?;
-        ensure!(
-            order.quantity >= market.min_order_size
-                && order.quantity <= market.max_order_size
-                && (order.reduce_only
-                    || order
-                        .quantity
-                        .checked_mul(order.price)
-                        .context("Arcus notional overflow")?
-                        >= market.min_order_notional),
-            "Arcus modify size/notional outside market limits"
-        );
-
-        // Echo of the placement expiry (see `ArcusModifyOrder::good_til_time_us`). An expiry
-        // at or before `clientTime` can only fail or expire the replacement immediately.
-        let expiry_us = order
-            .good_til_time_us
-            .context("Arcus modify requires the resting order's goodTilTime from placement")?;
-        ensure!(
-            expiry_us > timestamp_ns / 1_000,
-            "Arcus modify goodTilTime must be after clientTime"
-        );
-        let expiry_ns = expiry_us
-            .checked_mul(1_000)
-            .context("Arcus expiry ns overflow")?;
-
-        let (c, id, client_id, order_id) = match order.target {
-            ArcusModifyTarget::ClientId(cid) => {
-                super::validate_client_id(cid)?;
-                (Some(cid), None, Some(cid.to_owned()), None)
-            }
-            ArcusModifyTarget::OrderId(oid) => {
-                super::validate_id(oid)?;
-                (None, Some(oid), None, Some(oid.to_owned()))
-            }
+        let target = match order.target {
+            ArcusModifyTarget::OrderId(id) => ModifyTarget::OrderId(id),
+            ArcusModifyTarget::ClientId(id) => ModifyTarget::ClientId(id),
         };
-
-        // Canonical lexical payload for op = 3:
-        // {"ad":"0x…","ai":N,[,"c":"…"],"ct":N,"g":N,[,"id":"…"],"m":N,"op":3,"p":N,"q":N,"r":0|1,"s":N,"t":N,"v":1}
-        #[derive(Serialize)]
-        struct CanonicalModify<'a> {
-            ad: &'a str,
-            ai: u8,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            c: Option<&'a str>,
-            ct: u64,
-            g: u64,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            id: Option<&'a str>,
-            m: u16,
-            op: u8,
-            p: u64,
-            q: u64,
-            r: u8,
-            s: u8,
-            t: u8,
-            v: u8,
-        }
-        let canonical = CanonicalModify {
-            ad: &self.address,
-            ai: self.account_index,
-            c,
-            ct: timestamp_ns,
-            g: expiry_ns,
-            id,
-            m: market.market_id,
-            op: 3,
-            p,
-            q,
-            r: u8::from(order.reduce_only),
-            s: order.side as u8,
-            t: order.time_in_force as u8,
-            v: 1,
-        };
-        let canonical_bytes = serde_json::to_vec(&canonical)?;
-        let api_key = hex::encode(self.key.verifying_key().to_bytes());
-        let signature = hex::encode(self.key.sign(&canonical_bytes).to_bytes());
-
-        // Exact §2.2A JSON body: `side` (NOT `orderSide`), NO `orderType`,
-        // `goodTilTime`, `clientTime`, `reduceOnly`, and `orderId` XOR `clientId`.
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ModifyPayload<'a> {
-            address: &'a str,
-            account_index: u8,
-            market_id: u16,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            order_id: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            client_id: Option<&'a str>,
-            quantity: String,
-            price: String,
-            side: Side,
-            time_in_force: TimeInForce,
-            reduce_only: bool,
-            good_til_time: String,
-            client_time: String,
-        }
-        let payload = serde_json::to_value(ModifyPayload {
-            address: &self.address,
-            account_index: self.account_index,
-            market_id: market.market_id,
-            order_id: id,
-            client_id: c,
-            quantity: order.quantity.normalize().to_string(),
-            price: order.price.normalize().to_string(),
-            side: order.side,
-            time_in_force: order.time_in_force,
-            reduce_only: order.reduce_only,
-            good_til_time: expiry_us.to_string(),
-            client_time: timestamp_ns.to_string(),
-        })?;
-
-        Ok(ArcusWsSignedPost {
-            request_type: ArcusWsPostType::ModifyOrder,
-            client_id,
-            order_id,
-            reduce_only: order.reduce_only,
-            api_key,
+        let request = self.0.modify_limit(
+            market,
+            ModifyOrder {
+                target,
+                side: order.side,
+                quantity: order.quantity,
+                price: order.price,
+                time_in_force: order.time_in_force,
+                reduce_only: order.reduce_only,
+                good_til_time_us: order.good_til_time_us,
+            },
             timestamp_ns,
-            signature,
-            payload,
-        })
+        )?;
+        ArcusWsSignedPost::from_signed_request(request)
     }
-}
-
-fn positive_units(value: Decimal, step: Decimal) -> Result<u64> {
-    ensure!(
-        value > Decimal::ZERO
-            && step > Decimal::ZERO
-            && value.checked_rem(step) == Some(Decimal::ZERO),
-        "Arcus price/size must align exactly to its market increment"
-    );
-    value
-        .checked_div(step)
-        .and_then(|q| q.to_u64())
-        .context("Arcus tick or quantity overflow")
 }
 
 /// Classification of an inbound Arcus WS RPC response frame.
@@ -931,7 +794,7 @@ impl crate::transport::ws_exec::WsPostCodec<ArcusWsSignedPost> for ArcusWsCodec 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exchanges::arcus::{ArcusSigner, LimitOrder};
+    use crate::exchanges::arcus::LimitOrder;
     use ed25519_dalek::{Signature, Verifier};
 
     const ADDRESS: &str = "0x11111111111111111111111111111111111111Ab";
@@ -1001,6 +864,78 @@ mod tests {
         let canonical = br#"{"ad":"0x11111111111111111111111111111111111111ab","ai":3,"c":"a-0001-000000000007","ct":1800000000000000000,"g":1803456000000000000,"m":15,"op":3,"p":12550,"q":150,"r":1,"s":0,"t":3,"v":1}"#;
         let sig = Signature::from_slice(&hex::decode(&post.signature).unwrap()).unwrap();
         verifying.verify(canonical, &sig).unwrap();
+    }
+
+    #[test]
+    fn modify_public_entry_points_preserve_same_body_signature_and_expiry() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let rest = ArcusSigner::new(key.clone(), ADDRESS, 3).unwrap();
+        let ws = ArcusWsModifySigner::new(key, ADDRESS, 3).unwrap();
+        let market = test_market();
+        let expiry = TS / 1_000 + 10_000;
+        for (side, target, ws_target, reduce_only) in [
+            (
+                Side::Buy,
+                ModifyTarget::ClientId("test-1"),
+                ArcusModifyTarget::ClientId("test-1"),
+                false,
+            ),
+            (
+                Side::Sell,
+                ModifyTarget::OrderId("id-0a"),
+                ArcusModifyTarget::OrderId("id-0a"),
+                true,
+            ),
+        ] {
+            let order = ModifyOrder {
+                target,
+                side,
+                quantity: Decimal::new(15, 1),
+                price: Decimal::new(1255, 1),
+                time_in_force: TimeInForce::Alo,
+                reduce_only,
+                good_til_time_us: Some(expiry),
+            };
+            let request = rest.modify_limit(&market, order.clone(), TS).unwrap();
+            let post = ws
+                .prepare_modify(
+                    &market,
+                    ArcusModifyOrder {
+                        target: ws_target,
+                        side,
+                        quantity: order.quantity,
+                        price: order.price,
+                        time_in_force: order.time_in_force,
+                        reduce_only,
+                        good_til_time_us: Some(expiry),
+                    },
+                    TS,
+                )
+                .unwrap();
+            assert_eq!(post.payload, request.body);
+            assert_eq!(post.signature, request.signature);
+            assert_eq!(post.api_key, request.api_key);
+            assert_eq!(post.timestamp_ns, request.timestamp_ns);
+            // The explicit-expiry entry point also accepts a single, separately supplied expiry.
+            let separate = rest
+                .modify_limit_with_expiry(
+                    &market,
+                    ModifyOrder {
+                        good_til_time_us: None,
+                        ..order.clone()
+                    },
+                    expiry,
+                    TS,
+                )
+                .unwrap();
+            assert_eq!(separate.signature, request.signature);
+            assert_eq!(separate.body, request.body);
+            let conflict = rest.modify_limit_with_expiry(&market, order, expiry + 1, TS);
+            assert!(
+                conflict.is_err(),
+                "a conflicting explicit expiry must not silently re-date the resting order"
+            );
+        }
     }
 
     #[test]
