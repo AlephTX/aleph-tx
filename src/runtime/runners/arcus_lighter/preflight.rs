@@ -158,12 +158,24 @@ pub(crate) enum PreflightMode {
 }
 
 impl PreflightMode {
-    fn validate_lighter_tier(self, account_type: Option<i64>) -> Result<()> {
-        if self == Self::FlattenOnce && account_type.is_none() {
-            // An omitted tier must not strand a protective close.
+    fn validate_lighter_tier(
+        self,
+        cfg: &EntropyLighterConfig,
+        account_type: Option<i64>,
+    ) -> Result<()> {
+        if self == Self::FlattenOnce {
+            if account_type != Some(0) {
+                tracing::warn!(
+                    account_type = ?account_type,
+                    "Lighter account tier is not Standard (0) during --flatten-once; allowing protective close"
+                );
+            }
             return Ok(());
         }
-        ensure_lighter_standard_account(account_type)
+        if cfg.lighter_entry_fee_bps == 0.0 && cfg.lighter_exit_fee_bps == 0.0 {
+            ensure_lighter_standard_account(account_type)?;
+        }
+        Ok(())
     }
 }
 
@@ -258,7 +270,7 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
 
     let lt_entry = lt_acct_resp.account(lighter_creds.account_index())?;
     let lighter_account_type = lt_entry.account_type;
-    mode.validate_lighter_tier(lighter_account_type)?;
+    mode.validate_lighter_tier(cfg, lighter_account_type)?;
     let lighter_equity_usd = parse_lighter_equity(&lt_entry)?;
     let lighter_margin_used_usd = parse_lighter_margin_used(&lt_entry, lighter_equity_usd);
     let arc_equity_usd = arc_acct.equity.to_string().parse::<f64>().unwrap_or(0.0);
@@ -413,7 +425,7 @@ pub async fn run_canary_preflight<C: Clock>(
 
 #[cfg(test)]
 mod account_tier_tests {
-    use super::{LighterAccountsResp, PreflightMode};
+    use super::{EntropyLighterConfig, LighterAccountsResp, PreflightMode};
 
     fn reported_tier(value: Option<i64>) -> Option<i64> {
         let mut account = serde_json::json!({"index":7,"positions":[]});
@@ -428,23 +440,43 @@ mod account_tier_tests {
     }
 
     #[test]
-    fn canaries_require_reported_standard_tier_and_flatten_tolerates_omission() {
+    fn zero_fee_canaries_require_standard_tier_and_flatten_allows_any_tier() {
+        let zero_fee_cfg = EntropyLighterConfig::default();
         for mode in [PreflightMode::CanaryPreflight, PreflightMode::CanaryLive] {
-            assert!(mode.validate_lighter_tier(reported_tier(Some(0))).is_ok());
-            assert!(mode.validate_lighter_tier(reported_tier(Some(1))).is_err());
-            assert!(mode.validate_lighter_tier(reported_tier(None)).is_err());
+            assert!(
+                mode.validate_lighter_tier(&zero_fee_cfg, reported_tier(Some(0)))
+                    .is_ok()
+            );
+            assert!(
+                mode.validate_lighter_tier(&zero_fee_cfg, reported_tier(Some(1)))
+                    .is_err()
+            );
+            assert!(
+                mode.validate_lighter_tier(&zero_fee_cfg, reported_tier(None))
+                    .is_err()
+            );
+        }
+        let paid_fee_cfg = EntropyLighterConfig {
+            lighter_entry_fee_bps: 1.0,
+            ..Default::default()
+        };
+        for mode in [PreflightMode::CanaryPreflight, PreflightMode::CanaryLive] {
+            assert!(
+                mode.validate_lighter_tier(&paid_fee_cfg, reported_tier(Some(1)))
+                    .is_ok()
+            );
+            assert!(
+                mode.validate_lighter_tier(&paid_fee_cfg, reported_tier(None))
+                    .is_ok()
+            );
         }
         let flatten = PreflightMode::FlattenOnce;
-        assert!(flatten.validate_lighter_tier(reported_tier(None)).is_ok());
-        assert!(
-            flatten
-                .validate_lighter_tier(reported_tier(Some(0)))
-                .is_ok()
-        );
-        assert!(
-            flatten
-                .validate_lighter_tier(reported_tier(Some(1)))
-                .is_err()
-        );
+        for tier in [None, Some(0), Some(1)] {
+            assert!(
+                flatten
+                    .validate_lighter_tier(&zero_fee_cfg, reported_tier(tier))
+                    .is_ok()
+            );
+        }
     }
 }
