@@ -1267,6 +1267,37 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
             self.assertEqual(env_v[0]["file"], "arcus_core_mu_20.toml")
             self.assertEqual(env_v[0]["unit"], "aleph-tx-arcus-core-mu.service")
 
+    def test_stp_exempts_readonly_shadow_units_while_keeping_feeder_checks_and_live_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            (etc / "track03_shadow.toml").write_text(
+                'capital_usd = 400.0\n'
+                '[[arms]]\n'
+                'symbol = "MU"\n'
+                'symbol_id = 1006\n'
+                'target_exchange_id = 2\n',
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-track03-shadow.service").write_text(
+                "[Service]\nType=oneshot\nUser=\nProtectSystem=strict\n"
+                f"ExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow --track 3 "
+                f"--config {etc}/track03_shadow.toml --duration-secs 300\n",
+                encoding="utf-8",
+            )
+            rep_shadow = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_shadow["passed"], rep_shadow["violations"])
+
+            # Mixing a live flag onto a shadow unit still fails closed on missing STP env.
+            (sysd / "aleph-tx-track03-shadow.service").write_text(
+                "[Service]\nType=oneshot\nUser=\nProtectSystem=strict\n"
+                f"ExecStart=/opt/aleph-tx/current/bin/arcus_rh_turnover --shadow --canary "
+                f"{etc}/track03_shadow.toml\n",
+                encoding="utf-8",
+            )
+            rep_mixed = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertFalse(rep_mixed["passed"])
+            self.assertIn("unresolved_stp_env", {v["code"] for v in rep_mixed["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

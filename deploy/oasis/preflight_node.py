@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import tomllib
 from pathlib import Path
@@ -305,6 +306,7 @@ def parse_systemd_service(path: Path) -> dict[str, Any]:
         "protect_system": attrs.get("ProtectSystem", [""])[-1].lower(),
         "state_directories": [x for e in attrs.get("StateDirectory", []) for x in e.split()],
         "read_write_paths": rw_paths,
+        "exec_starts": attrs.get("ExecStart", []),
         "toml_refs": list(dict.fromkeys(toml_refs)),
         "env_refs": list(dict.fromkeys(env_refs)),
     }
@@ -752,6 +754,40 @@ def check_writable_paths(
     return violations
 
 
+_READONLY_SHADOW_BINS = frozenset({"track01_track02_shadow"})
+_READONLY_EXEC_FLAGS = frozenset({"--shadow", "--check", "--canary-preflight"})
+_LIVE_EXEC_FLAGS = frozenset({"--live", "--canary", "--testnet", "--flatten-once"})
+
+
+def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
+    """Return True only when every ExecStart in a unit is provably read-only/shadow."""
+    if not svc_info:
+        return False
+    exec_starts = svc_info.get("exec_starts")
+    if not isinstance(exec_starts, list) or not exec_starts:
+        return False
+    for raw_cmd in exec_starts:
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            return False
+        try:
+            tokens = shlex.split(raw_cmd)
+        except ValueError:
+            return False
+        if not tokens:
+            return False
+        exe_token = tokens[0].lstrip("-@:+!")
+        exe_name = Path(exe_token).name if exe_token else ""
+        arg_set = set(tokens[1:])
+        if arg_set & _LIVE_EXEC_FLAGS:
+            return False
+        if exe_name in _READONLY_SHADOW_BINS:
+            continue
+        if arg_set & _READONLY_EXEC_FLAGS:
+            continue
+        return False
+    return True
+
+
 def _is_live_strategy_cfg(cfg: dict[str, Any]) -> bool:
     """Return True when a strategy config is enabled for live order placement."""
     if cfg.get("dry_run") is True:
@@ -1075,7 +1111,10 @@ def check_cross_runner_stp(
         else:
             single = services_by_toml.get(norm_toml)
             unit_infos = [single] if single is not None else []
-        unique_units = sorted({u["unit"] for u in unit_infos})
+        live_unit_infos = [u for u in unit_infos if not _is_non_live_shadow_service(u)]
+        if unit_infos and not live_unit_infos:
+            continue
+        unique_units = sorted({u["unit"] for u in live_unit_infos})
         if len(unique_units) > 1:
             violations.append({
                 "check": "cross_runner_stp",
@@ -1088,7 +1127,7 @@ def check_cross_runner_stp(
         if not legs:
             continue
 
-        svc_candidates: list[dict[str, Any] | None] = list(unit_infos) if unit_infos else [None]
+        svc_candidates: list[dict[str, Any] | None] = list(live_unit_infos) if live_unit_infos else [None]
         for svc_info in svc_candidates:
             env_vars = _resolve_env_for_toml(toml_path, svc_info)
             if not env_vars:
