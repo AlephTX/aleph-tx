@@ -22,6 +22,7 @@ pub(super) struct FakeVenueState {
     pub(super) arcus_fills: Vec<serde_json::Value>,
     pub(super) next_place_responses: VecDeque<(u16, serde_json::Value)>,
     pub(super) next_cancel_responses: VecDeque<(u16, serde_json::Value)>,
+    pub(super) next_cancel_all_responses: VecDeque<(u16, serde_json::Value)>,
     pub(super) next_fills_status: Option<(u16, serde_json::Value)>,
     pub(super) next_schedule_responses: VecDeque<(u16, serde_json::Value)>,
     pub(super) next_rh_send_tx: VecDeque<(u16, serde_json::Value)>,
@@ -30,6 +31,7 @@ pub(super) struct FakeVenueState {
     pub(super) arm_calls: usize,
     pub(super) cancel_all_calls: usize,
     pub(super) publish_maker_cancel_proofs: bool,
+    pub(super) cancel_proof_updated_at_us: Option<u64>,
     pub(super) rh_bbo_calls: usize,
     pub(super) seen_paths: Vec<String>,
     pub(super) seen_arcus_places: Vec<serde_json::Value>,
@@ -261,10 +263,12 @@ async fn handle_fake_request(
                 for req in s.seen_arcus_places.clone() {
                     let cid = req["clientId"].as_str().unwrap();
                     let oid = format!("oid-{cid}");
-                    let now_us = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_micros() as u64;
+                    let now_us = s.cancel_proof_updated_at_us.unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_micros() as u64
+                    });
                     let row = json!({"orderId":oid,"clientId":cid,"marketId":1,"side":req["side"],
                         "status":"CANCELED","price":req["price"],"originalSize":req["quantity"],
                         "remainingSize":req["quantity"],"updatedAt":now_us});
@@ -272,7 +276,11 @@ async fn handle_fake_request(
                     s.arcus_order_history.push(row);
                 }
             }
-            (200, json!({ "status": "canceled" }))
+            if let Some(pair) = s.next_cancel_all_responses.pop_front() {
+                pair
+            } else {
+                (200, json!({ "status": "canceled" }))
+            }
         }
         ("POST", "/v1/scheduleCancel") => {
             if let Some(pair) = s.next_schedule_responses.pop_front() {

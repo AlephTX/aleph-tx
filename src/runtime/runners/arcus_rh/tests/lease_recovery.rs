@@ -7,7 +7,7 @@ use super::super::venues::ensure_rh_standard_account;
 use super::fake_api::HttpFakeVenueApi;
 use super::fake_server::{FakeVenueState, spawn_fake_venue};
 use super::{base_live_test_cfg, test_dir, write_test_shm_file};
-use crate::daily_loss::{DailyLossGuard, utc_day_now};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::execution::ExecutionJournal;
 use crate::order_budget::{
     ARCUS_IP_WEIGHT_OPEN_ORDERS_BASE, ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, IpReadBucketGuard,
@@ -17,14 +17,14 @@ use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine,
 };
-use aleph_domain::{Clock, SystemClock};
+use aleph_domain::{Clock, VirtualClock};
 use serde_json::json;
 use std::fs;
 use std::time::Duration;
 
 #[tokio::test]
 async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     let dir = test_dir("cl_fills_wait");
     let shm_path = dir.join("bbo.shm");
     let now_ns = clock.now_unix_ns();
@@ -44,13 +44,18 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
         ..Default::default()
     })
     .await;
-    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(srv.base_url.clone(), clock.clone());
     let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
     let mut rh_budget = LighterStandardBudget::default();
     let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
     let mut oms = ArcusMakerOms::new();
-    let mut daily_loss =
-        DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 500.0, utc_day_now()).unwrap();
+    let mut daily_loss = DailyLossGuard::open(
+        None,
+        cfg.daily_loss_limit_pct,
+        500.0,
+        utc_day_from_ms(clock.now_unix_ms()),
+    )
+    .unwrap();
     let mut cursor = FillsCursorState::default();
     let mut prev_tx = Some(100);
     let mut obs_eq = 500.0;
@@ -63,6 +68,20 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
         + 25;
     assert!(ip_bucket.try_acquire(start_ms, drain).is_allowed());
     let started_ns = clock.now_monotonic_ns().0;
+    let srv_state = srv.state.clone();
+    let adv_clock = clock.clone();
+    let clock_driver = tokio::spawn(async move {
+        loop {
+            if srv_state.lock().await.open_orders_reads >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Wait briefly so `mandatory_fills_backfill` has computed its 1_000 ms wait and entered
+        // its budget sleep, then advance the VirtualClock by 1_000 ms for post-sleep refill.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        adv_clock.advance_ms(1_000);
+    });
     let lease = {
         let mut lctx = LeaseRecoveryCtx {
             api: &api,
@@ -82,6 +101,7 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
             .await
             .expect("recovery completes once the bucket can fund a full backfill")
     };
+    let _ = clock_driver.await;
     assert!(lease.allows_new_exposure(clock_to_monotonic_instant(&clock)));
     let elapsed = Duration::from_nanos(clock.now_monotonic_ns().0.saturating_sub(started_ns));
     assert!(
@@ -135,14 +155,19 @@ async fn cancel_lease_recovery_waits_for_ip_budget_then_backfills_completely() {
 
 #[tokio::test]
 async fn cancel_lease_recovery_polls_async_cancels_and_halts_on_unhedged_net() {
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     let dir = test_dir("cl_async_net");
     let shm_path = dir.join("bbo.shm");
     let cfg = base_live_test_cfg(&dir, &shm_path);
     let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
     let mut rh_budget = LighterStandardBudget::default();
-    let mut daily_loss =
-        DailyLossGuard::open(None, cfg.daily_loss_limit_pct, 500.0, utc_day_now()).unwrap();
+    let mut daily_loss = DailyLossGuard::open(
+        None,
+        cfg.daily_loss_limit_pct,
+        500.0,
+        utc_day_from_ms(clock.now_unix_ms()),
+    )
+    .unwrap();
     let mut cursor = FillsCursorState::default();
     let mut prev_tx = Some(100);
     let (mut obs_eq, mut pnl_ref) = (500.0, 0.0);
@@ -161,7 +186,7 @@ async fn cancel_lease_recovery_polls_async_cancels_and_halts_on_unhedged_net() {
         ..Default::default()
     })
     .await;
-    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(srv.base_url.clone(), clock.clone());
     let mut engine = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
     let mut oms = ArcusMakerOms::new();
     let mut ip_bucket = IpReadBucketGuard::default();
@@ -196,7 +221,7 @@ async fn cancel_lease_recovery_polls_async_cancels_and_halts_on_unhedged_net() {
         ..Default::default()
     })
     .await;
-    let api_b = HttpFakeVenueApi::new(srv_b.base_url.clone());
+    let api_b = HttpFakeVenueApi::with_clock(srv_b.base_url.clone(), clock.clone());
     let mut engine_b = ArcusRhTurnoverEngine::new(cfg.clone()).unwrap();
     let mut ip_bucket_b = IpReadBucketGuard::default();
     let mut lctx_b = LeaseRecoveryCtx {
@@ -223,7 +248,7 @@ async fn cancel_lease_recovery_polls_async_cancels_and_halts_on_unhedged_net() {
 
 #[tokio::test]
 async fn live_startup_refuses_non_standard_or_unknown_rh_account_type() {
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     for (label, account_type) in [("premium", json!(1)), ("missing", serde_json::Value::Null)] {
         let dir = test_dir(&format!("rh_account_type_{label}"));
         let shm_path = dir.join("bbo.shm");
@@ -245,7 +270,7 @@ async fn live_startup_refuses_non_standard_or_unknown_rh_account_type() {
             ..Default::default()
         })
         .await;
-        let api = HttpFakeVenueApi::new(server.base_url.clone());
+        let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock.clone());
         let err = run_canary_live_with_api(
             &cfg,
             true,
@@ -279,7 +304,7 @@ async fn verify_canceled_makers_retries_transient_lag_and_fails_closed_when_stil
     use super::super::fills::FillsSyncCtx;
     use crate::strategy::arcus_rh_turnover::{MakerPlaceSubmit, OrderSide};
 
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     for (tag, lag_until_canceled, expect_ok) in
         [("lag_recovers", true, true), ("stays_open", false, false)]
     {
@@ -317,7 +342,7 @@ async fn verify_canceled_makers_retries_transient_lag_and_fails_closed_when_stil
             },
         );
         let srv = spawn_fake_venue(init).await;
-        let api = HttpFakeVenueApi::new(srv.base_url.clone());
+        let api = HttpFakeVenueApi::with_clock(srv.base_url.clone(), clock.clone());
 
         let mut journal = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
         let rec = crate::strategy::arcus_rh_turnover::turnover_intent_open_record(

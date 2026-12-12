@@ -17,7 +17,7 @@ use crate::strategy::arcus_rh_turnover::{
     CancelRpcOutcome, MakerPlaceSubmit, OrderSide, QuoteActionKind, TurnoverIntentOpenInput,
     VenueBook, format_arcus_client_id, turnover_intent_open_record,
 };
-use aleph_domain::{Clock, SystemClock};
+use aleph_domain::{Clock, VirtualClock};
 use futures::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -30,7 +30,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 #[tokio::test]
 async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_rest() {
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     let dir = test_dir("ws_private_fills");
     let shm_path = dir.join("bbo.shm");
     let now_ns = clock.now_unix_ns();
@@ -62,6 +62,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
     let ws_addr = listener.local_addr().unwrap();
     let ws_url = format!("ws://{ws_addr}");
 
+    let ws_clock = clock.clone();
     let ws_task = tokio::spawn(async move {
         let Ok((stream, _)) = listener.accept().await else {
             return;
@@ -118,6 +119,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
         }
 
         tokio::time::sleep(Duration::from_millis(60)).await;
+        ws_clock.advance_ms(60);
         let snap_baseline = {
             let s = st_for_ws.lock().await;
             s.seen_paths
@@ -177,6 +179,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
             ))
             .await;
         tokio::time::sleep(Duration::from_millis(80)).await;
+        ws_clock.advance_ms(80);
         {
             let mut s = st_for_ws.lock().await;
             s.arcus_pos = 0.0;
@@ -206,6 +209,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
             ))
             .await;
         tokio::time::sleep(Duration::from_millis(120)).await;
+        ws_clock.advance_ms(120);
 
         let fills_now = {
             let s = st_for_ws.lock().await;
@@ -218,7 +222,7 @@ async fn ws_private_fills_skip_steady_state_rest_and_stream_lost_falls_back_to_r
         let _ = ws.close(None).await;
     });
 
-    let api = HttpFakeVenueApi::new(server.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock.clone());
 
     let missing_terminal = run_canary_live_with_api(
         &cfg,
@@ -339,7 +343,7 @@ fn rate_limited_variant_and_transmission_failed_classified_safely() {
         CancelBudgetRef::ThreePool(&mut budget),
         &mut engine,
         &mut oms,
-        SystemClock.now_unix_ms(),
+        VirtualClock::new(1_704_067_200_000).now_unix_ms(),
         "test cancel",
     )
     .unwrap_err();
@@ -361,7 +365,7 @@ fn rate_limited_variant_and_transmission_failed_classified_safely() {
 
 #[tokio::test]
 async fn apply_arcus_fills_and_ws_terminal_refuse_cross_order_identity_conflict() {
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     let dir = test_dir("oms_p1_conflict");
     let jpath = dir.join("j.ndjson");
     let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
@@ -375,7 +379,7 @@ async fn apply_arcus_fills_and_ws_terminal_refuse_cross_order_identity_conflict(
     let mut budget =
         ArcusThreePoolBudget::new(0, 0.0, ArcusColdStartPacerConfig::default()).unwrap();
     let srv = spawn_fake_venue(FakeVenueState::default()).await;
-    let api = HttpFakeVenueApi::new(srv.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(srv.base_url.clone(), clock.clone());
 
     let step = engine
         .on_book(
@@ -569,7 +573,7 @@ async fn apply_arcus_fills_and_ws_terminal_refuse_cross_order_identity_conflict(
 
 #[tokio::test]
 async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes() {
-    let clock = SystemClock;
+    let clock = VirtualClock::new(1_704_067_200_000);
     let dir = test_dir("ws_startup_gate");
     let shm_path = dir.join("bbo.shm");
     let now_ns = clock.now_unix_ns();
@@ -596,6 +600,7 @@ async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes
     let st_ws = server.state.clone();
     let places_before_snap = Arc::new(AtomicUsize::new(0));
     let places_before_snap_ws = places_before_snap.clone();
+    let ws_clock = clock.clone();
     let ws_task = tokio::spawn(async move {
         let Ok((stream, _)) = listener.accept().await else {
             return;
@@ -606,6 +611,7 @@ async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes
         }
         // Hold off sending OrdersSnapshot/FillsSnapshot for ~90ms while ticks run.
         tokio::time::sleep(Duration::from_millis(90)).await;
+        ws_clock.advance_ms(90);
         places_before_snap_ws.store(st_ws.lock().await.seen_arcus_places.len(), Ordering::SeqCst);
         for msg in [
             json!({
@@ -620,10 +626,11 @@ async fn configured_ws_blocks_entries_until_initial_snapshots_then_places_quotes
             let _ = ws.send(Message::Text(msg.to_string().into())).await;
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
+        ws_clock.advance_ms(120);
         let _ = ws.close(None).await;
     });
 
-    let api = HttpFakeVenueApi::new(server.base_url.clone());
+    let api = HttpFakeVenueApi::with_clock(server.base_url.clone(), clock.clone());
     let _ = run_canary_live_with_api(
         &cfg,
         true,

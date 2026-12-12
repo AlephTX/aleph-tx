@@ -292,6 +292,14 @@ impl<C: Clock + 'static> CanaryVenueApi for HttpFakeVenueApi<C> {
         if !status.is_success() {
             bail!("HTTP {}: {}", status.as_u16(), v);
         }
+        let receipt = arcus::OrderReceipt {
+            http_status: status.as_u16(),
+            status: v["status"].as_str().unwrap_or("").to_owned(),
+            order_id: v["orderId"].as_str().map(str::to_owned),
+            client_id: v["clientId"].as_str().map(str::to_owned),
+            rejection_reason: v["rejectionReason"].as_str().map(str::to_owned),
+        };
+        receipt.confirm_cancel_ack()?;
         Ok(())
     }
 

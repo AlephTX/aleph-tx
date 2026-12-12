@@ -10,6 +10,7 @@ mod live_lifecycle;
 mod reconcile_identity;
 mod reconcile_orders;
 mod rh_hedge_and_lease;
+mod virtual_clock_fault_replay;
 mod wire_journal_parity;
 mod ws_reconnect;
 mod ws_recovery;
