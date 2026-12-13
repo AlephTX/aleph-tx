@@ -603,3 +603,198 @@ async fn multi_fill_maker_journals_cumulative_qty_and_uncertain_shutdown_ioc_fai
     let _ = std::fs::remove_dir_all(&dir2);
     let _ = std::fs::remove_dir_all(&dir3);
 }
+
+const RESIDUAL_T0: u64 = 1_800_000_000_000;
+
+fn residual_oms(cfg: &LighterQueueMmConfig) -> LighterQueueOms {
+    LighterQueueOms::new(
+        cfg.arm.clone(),
+        cfg.max_price_band_bps,
+        cfg.max_venue_clock_skew_ms,
+        None,
+    )
+    .unwrap()
+}
+
+fn residual_tick(oms: &mut LighterQueueOms, dt: u64, mid: f64, half: f64) -> Vec<OmsCommand> {
+    let now = RESIDUAL_T0 + dt;
+    let poll = TargetBookPoll::Valid(VenueBookUpdate {
+        bids: vec![(mid - half, 2.0)],
+        asks: vec![(mid + half, 2.0)],
+        received_at_ms: now,
+        source_ms: Some(now),
+    });
+    oms.evaluate_tick(poll, now, false, 0.0, false, false)
+}
+
+fn assert_residual_ioc(cmds: &[OmsCommand], expected: QuoteSide, size: f64) {
+    assert!(
+        matches!(cmds, [OmsCommand::PlaceReduceOnlyIoc {
+        side, qty, reason: "sub_min_residual_timeout", ..
+    }] if *side == expected && (*qty-size).abs() < 1e-9),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn sub_min_residual_timeout_cancels_resting_close_side_then_emits_ioc() {
+    let dir = temp_dir("sub_min_resting_cancel");
+    let mut cfg = sample_config(&dir);
+    cfg.arm.strategy.max_inventory_hold_ms = 5_000;
+    let mut oms = residual_oms(&cfg);
+    let t = RESIDUAL_T0;
+    let ask_px = residual_tick(&mut oms, 0, 690.10, 0.10)
+        .iter()
+        .find_map(|cmd| match cmd {
+            OmsCommand::PlaceAlo {
+                side: QuoteSide::Ask,
+                price,
+                ..
+            } => Some(*price),
+            _ => None,
+        })
+        .expect("initial Ask ALO");
+    oms.record_place_pending(QuoteSide::Ask, 600_001, ask_px, 0.04, false, false, t)
+        .unwrap();
+    oms.on_order_resting(600_001, Some(9_001));
+    let fill = oms.on_fill(600_002, None, QuoteSide::Bid, 690.00, 0.0122, 0.0, t + 10);
+    assert!(fill.applied);
+    let cmds = residual_tick(&mut oms, 5_020, 690.10, 0.10);
+    assert!(
+        matches!(
+            cmds.as_slice(),
+            [OmsCommand::CancelOrder {
+                coi: 600_001,
+                order_index: Some(9_001),
+                side: QuoteSide::Ask,
+                reason: "sub_min_residual_timeout",
+            }]
+        ),
+        "{cmds:?}"
+    );
+    oms.record_cancel_pending(600_001, t + 5_025);
+    assert!(residual_tick(&mut oms, 5_030, 690.10, 0.10).is_empty());
+    assert!(
+        oms.on_order_terminal(600_001, "canceled", t + 5_040)
+            .is_some()
+    );
+    assert_residual_ioc(
+        &residual_tick(&mut oms, 5_050, 690.10, 0.10),
+        QuoteSide::Ask,
+        0.0122,
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn check_straddling_min_quote(entry: QuoteSide, mid: f64, half: f64) {
+    let dir = temp_dir("sub_min_straddle");
+    let mut cfg = sample_config(&dir);
+    cfg.arm.strategy.max_inventory_hold_ms = 5_000;
+    cfg.arm.min_base_amount = 0.02;
+    cfg.arm.min_quote_amount = 10.0;
+    let mut oms = residual_oms(&cfg);
+    residual_tick(&mut oms, 0, mid, half);
+    let fill = oms.on_fill(600_101, None, entry, mid, 0.02, 0.0, RESIDUAL_T0 + 10);
+    assert!(fill.applied);
+    let before = residual_tick(&mut oms, 1_000, mid, half);
+    assert!(
+        !before
+            .iter()
+            .any(|c| matches!(c, OmsCommand::PlaceReduceOnlyIoc { .. }))
+    );
+    assert_residual_ioc(
+        &residual_tick(&mut oms, 5_020, mid, half),
+        entry.opposite(),
+        0.02,
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sub_min_residual_timeout_suppresses_same_side_place_alo_straddling_min_quote() {
+    check_straddling_min_quote(QuoteSide::Bid, 499.90, 0.20);
+}
+
+#[test]
+fn sub_min_residual_timeout_escalates_short_residual_below_best_bid_min_quote() {
+    check_straddling_min_quote(QuoteSide::Ask, 500.10, 0.40);
+}
+
+#[test]
+fn sub_min_residual_timeout_does_not_emit_ioc_on_engine_halt() {
+    let dir = temp_dir("sub_min_halt");
+    let mut cfg = sample_config(&dir);
+    cfg.arm.strategy.max_inventory_hold_ms = 5_000;
+    cfg.arm.strategy.max_session_loss_usd = 0.05;
+    let mut oms = residual_oms(&cfg);
+    residual_tick(&mut oms, 0, 690.10, 0.10);
+    let fill = oms.on_fill(
+        600_201,
+        None,
+        QuoteSide::Bid,
+        695.00,
+        0.0122,
+        0.0,
+        RESIDUAL_T0 + 10,
+    );
+    assert!(fill.applied);
+    let cmds = residual_tick(&mut oms, 5_020, 690.10, 0.10);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        OmsCommand::Halt {
+            reason: "session_loss_breaker"
+        }
+    )));
+    assert!(!cmds.iter().any(|c| matches!(
+        c,
+        OmsCommand::PlaceReduceOnlyIoc {
+            reason: "sub_min_residual_timeout",
+            ..
+        } | OmsCommand::CancelOrder {
+            reason: "sub_min_residual_timeout",
+            ..
+        }
+    )));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sub_min_exit_waits_for_entry_terminal_and_never_reopens_while_pending() {
+    let dir = temp_dir("sub_min_entry_barrier");
+    let mut cfg = sample_config(&dir);
+    cfg.arm.strategy.max_inventory_hold_ms = 100;
+    let t = RESIDUAL_T0;
+    let tick = |oms: &mut LighterQueueOms, dt| residual_tick(oms, dt, 690.1, 0.1);
+    for entry in [QuoteSide::Bid, QuoteSide::Ask] {
+        let mut oms = residual_oms(&cfg);
+        tick(&mut oms, 0);
+        let fill = oms.on_fill(900, None, entry, 690.10, 0.0122, 0.0, t + 10);
+        assert!(fill.applied);
+        let px = tick(&mut oms, 90)
+            .iter()
+            .find_map(|cmd| match cmd {
+                OmsCommand::PlaceAlo { side, price, .. } if *side == entry => Some(*price),
+                _ => None,
+            })
+            .expect("fresh opening quote before deadline");
+        oms.record_place_pending(entry, 20, px, 0.04, false, false, t + 91)
+            .unwrap();
+        for dt in [110, 120] {
+            let cmds = tick(&mut oms, dt);
+            assert!(
+                matches!(cmds.as_slice(), [OmsCommand::CancelOrder { coi: 20, .. }]),
+                "{cmds:?}"
+            );
+            oms.on_order_resting(20, Some(30));
+        }
+        oms.record_cancel_pending(20, t + 121);
+        assert!(tick(&mut oms, 122).is_empty());
+        oms.on_order_terminal(20, "canceled", t + 123);
+        oms.defer_ioc_retry(t + 130);
+        assert!(tick(&mut oms, 129).is_empty());
+        assert_residual_ioc(&tick(&mut oms, 130), entry.opposite(), 0.0122);
+        oms.record_inflight_ioc(31, entry.opposite(), 0.0122, true, t + 130);
+        assert!(tick(&mut oms, 140).is_empty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

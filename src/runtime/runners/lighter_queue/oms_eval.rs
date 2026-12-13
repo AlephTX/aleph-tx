@@ -379,7 +379,7 @@ impl LighterQueueOms {
                 .evaluate(active_target.as_ref(), &refs, &resting_quotes, inv, now_ms);
 
         let mut cancels = Vec::new();
-        let mut iocs = Vec::new();
+        let mut requested_ioc = None;
         let mut places = Vec::new();
         let mut halt_cmd = None;
 
@@ -414,43 +414,7 @@ impl LighterQueueOms {
                     qty,
                     reason,
                 } => {
-                    if self.inflight_ioc.is_some() || now_ms < self.next_ioc_allowed_ms {
-                        continue;
-                    }
-                    // Sending a cancel does not release the maker's reservation. The
-                    // engine only sees resting quotes, so also pull a pending maker.
-                    let slot = self.slot_ref(side);
-                    if !slot.is_empty() {
-                        if matches!(slot, SideSlot::PlacePending { .. })
-                            && let Some((coi, order_index, _)) =
-                                slot.active_order_for_cancel(now_ms)
-                        {
-                            cancels.push(OmsCommand::CancelOrder {
-                                coi,
-                                order_index,
-                                side,
-                                reason,
-                            });
-                        }
-                        continue;
-                    }
-                    let max_reduce = match side {
-                        QuoteSide::Bid if self.pos_qty < -self.arm.dust_tolerance() => {
-                            self.pos_qty.abs()
-                        }
-                        QuoteSide::Ask if self.pos_qty > self.arm.dust_tolerance() => self.pos_qty,
-                        _ => 0.0,
-                    };
-                    let q = quantize_down(qty.min(max_reduce), self.arm.lot_size());
-                    if q >= self.arm.lot_size() && limit_price.is_finite() && limit_price > 0.0 {
-                        self.counters.ioc_flattens += 1;
-                        iocs.push(OmsCommand::PlaceReduceOnlyIoc {
-                            side,
-                            limit_price,
-                            qty: q,
-                            reason,
-                        });
-                    }
+                    requested_ioc = Some((side, limit_price, qty, reason));
                 }
                 MmAction::PlaceAlo {
                     side,
@@ -459,12 +423,7 @@ impl LighterQueueOms {
                     reduce_only,
                     ..
                 } => {
-                    if !self.slot_ref(side).is_empty()
-                        || self
-                            .inflight_ioc
-                            .as_ref()
-                            .is_some_and(|ioc| ioc.side == side)
-                    {
+                    if !self.slot_ref(side).is_empty() {
                         continue;
                     }
                     let is_opening = !reduce_only;
@@ -549,14 +508,15 @@ impl LighterQueueOms {
 
         // Escalate held sub-minimum residuals to ReduceOnlyIoc once max_inventory_hold_ms elapses,
         // because Lighter rejects post-only reduce_only ALO below min_base/min_quote while allowing IOC.
-        if iocs.is_empty()
-            && self.inflight_ioc.is_none()
-            && now_ms >= self.next_ioc_allowed_ms
-            && self.arm.strategy.max_inventory_hold_ms > 0
+        let expired = self.arm.strategy.max_inventory_hold_ms > 0
             && self.pos_qty.abs() > self.arm.dust_tolerance()
             && self.inventory_since_ms.is_some_and(|s| {
                 now_ms.saturating_sub(s) >= self.arm.strategy.max_inventory_hold_ms
-            })
+            });
+        if halt_cmd.is_none()
+            && self.halted_reason.is_none()
+            && requested_ioc.is_none()
+            && expired
             && let Some(book) = active_target.as_ref()
             && let (Some((best_bid, _)), Some((best_ask, _)), Some(mid)) =
                 (book.best_bid(), book.best_ask(), book.mid())
@@ -564,44 +524,59 @@ impl LighterQueueOms {
             let abs_pos = quantize_down(self.pos_qty.abs(), self.arm.lot_size());
             if abs_pos >= self.arm.lot_size()
                 && (abs_pos + 1e-12 < self.arm.min_base_amount
-                    || abs_pos * mid + 1e-9 < self.arm.min_quote_amount)
+                    || abs_pos * mid + 1e-9 < self.arm.min_quote_amount
+                    || (self.pos_qty < 0.0
+                        && abs_pos * best_bid + 1e-9 < self.arm.min_quote_amount))
             {
-                let close_side = if self.pos_qty > 0.0 {
-                    QuoteSide::Ask
+                let slip = self.arm.ioc_slippage_bps / 1e4;
+                let tick = self.arm.tick_size();
+                let (side, limit) = if self.pos_qty > 0.0 {
+                    (
+                        QuoteSide::Ask,
+                        ((best_bid * (1.0 - slip)) / tick).floor() * tick,
+                    )
                 } else {
-                    QuoteSide::Bid
+                    (
+                        QuoteSide::Bid,
+                        ((best_ask * (1.0 + slip)) / tick).ceil() * tick,
+                    )
                 };
-                if !self.slot_ref(close_side).is_empty() {
-                    if matches!(self.slot_ref(close_side), SideSlot::PlacePending { .. })
-                        && let Some((coi, order_index, _)) =
-                            self.slot_ref(close_side).active_order_for_cancel(now_ms)
-                        && !cancels.iter().any(
-                            |c| matches!(c, OmsCommand::CancelOrder { coi: cc, .. } if *cc == coi),
-                        )
-                    {
-                        cancels.push(OmsCommand::CancelOrder {
-                            coi,
-                            order_index,
-                            side: close_side,
-                            reason: "sub_min_residual_timeout",
-                        });
+                requested_ioc = Some((side, limit, abs_pos, "sub_min_residual_timeout"));
+            }
+        }
+
+        // A price move across min_quote can switch the source of the exit.
+        // Both sources must wait for both maker slots, including pending cancels.
+        let mut ioc = None;
+        if requested_ioc.is_some()
+            || self.inflight_ioc.is_some()
+            || (expired && now_ms < self.next_ioc_allowed_ms)
+        {
+            places.clear();
+            let reason = requested_ioc.map_or("await_reduce_only_ioc", |(_, _, _, reason)| reason);
+            cancels = self.cancel_all_active_cmds(reason, now_ms);
+            if let Some((side, limit_price, qty, _)) = requested_ioc
+                && !self.has_any_order()
+                && now_ms >= self.next_ioc_allowed_ms
+                && limit_price.is_finite()
+                && limit_price > 0.0
+            {
+                let max_reduce = match side {
+                    QuoteSide::Bid if self.pos_qty < -self.arm.dust_tolerance() => {
+                        self.pos_qty.abs()
                     }
-                } else {
-                    let slip = self.arm.ioc_slippage_bps / 1e4;
-                    let tick = self.arm.tick_size();
-                    let limit_price = match close_side {
-                        QuoteSide::Ask => ((best_bid * (1.0 - slip)) / tick).floor() * tick,
-                        QuoteSide::Bid => ((best_ask * (1.0 + slip)) / tick).ceil() * tick,
-                    };
-                    if limit_price.is_finite() && limit_price > 0.0 {
-                        self.counters.ioc_flattens += 1;
-                        iocs.push(OmsCommand::PlaceReduceOnlyIoc {
-                            side: close_side,
-                            limit_price,
-                            qty: abs_pos,
-                            reason: "sub_min_residual_timeout",
-                        });
-                    }
+                    QuoteSide::Ask if self.pos_qty > self.arm.dust_tolerance() => self.pos_qty,
+                    _ => 0.0,
+                };
+                let qty = quantize_down(qty.min(max_reduce), self.arm.lot_size());
+                if qty >= self.arm.lot_size() {
+                    self.counters.ioc_flattens += 1;
+                    ioc = Some(OmsCommand::PlaceReduceOnlyIoc {
+                        side,
+                        limit_price,
+                        qty,
+                        reason,
+                    });
                 }
             }
         }
@@ -636,9 +611,9 @@ impl LighterQueueOms {
             }
         }
 
-        let mut ordered = Vec::with_capacity(cancels.len() + iocs.len() + places.len() + 1);
+        let mut ordered = Vec::with_capacity(cancels.len() + places.len() + 2);
         ordered.extend(cancels);
-        ordered.extend(iocs);
+        ordered.extend(ioc);
         ordered.extend(places);
         if let Some(h) = halt_cmd {
             ordered.push(h);

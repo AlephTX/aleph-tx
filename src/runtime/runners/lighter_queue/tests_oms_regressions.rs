@@ -739,3 +739,62 @@ fn sub_min_residual_escalates_to_reduce_only_ioc_after_hold_timeout() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn crossing_min_quote_preserves_two_sided_ioc_exclusion() {
+    let dir = temp_dir("sub_min_cross");
+    let t = 1_800_000_000_000;
+    let tick = |oms: &mut LighterQueueOms, dt, mid: f64| {
+        let poll = TargetBookPoll::Valid(VenueBookUpdate {
+            bids: vec![(mid - 0.20, 2.0)],
+            asks: vec![(mid + 0.20, 2.0)],
+            received_at_ms: t + dt,
+            source_ms: Some(t + dt),
+        });
+        oms.evaluate_tick(poll, t + dt, false, 0.0, false, false)
+    };
+    for entry in [QuoteSide::Bid, QuoteSide::Ask] {
+        let mut cfg = sample_config(&dir);
+        cfg.arm.strategy.max_inventory_hold_ms = 100;
+        cfg.arm.strategy.passive_timeout_unwind.escalate_after_ms = 20;
+        let mut start = |min| {
+            cfg.arm.strategy.min_notional_usd = min;
+            let mut oms = LighterQueueOms::new(cfg.arm.clone(), 100.0, 1_500, None).unwrap();
+            tick(&mut oms, 0, 499.99);
+            let fill = oms.on_fill(900, None, entry, 499.99, 0.02, 0.0, t + 10);
+            assert!(fill.applied);
+            oms
+        };
+        let mut oms = start(10.0);
+        oms.record_place_pending(entry, 20, 499.99, 0.04, false, false, t + 90)
+            .unwrap();
+        assert!(matches!(
+            tick(&mut oms, 110, 499.99).as_slice(),
+            [OmsCommand::CancelOrder { .. }]
+        ));
+        oms.record_cancel_pending(20, t + 111);
+        assert!(tick(&mut oms, 130, 500.01).is_empty());
+        oms.revert_cancel_pending_to_active(20, Some(30), t + 200);
+        assert!(tick(&mut oms, 199, 500.01).is_empty());
+        assert!(matches!(
+            tick(&mut oms, 200, 500.01).as_slice(),
+            [OmsCommand::CancelOrder { .. }]
+        ));
+        oms.on_order_terminal(20, "canceled", t + 201);
+        assert!(matches!(
+            tick(&mut oms, 202, 500.01).as_slice(),
+            [OmsCommand::PlaceReduceOnlyIoc { .. }]
+        ));
+
+        let mut oms = start(11.0);
+        assert!(matches!(
+            tick(&mut oms, 110, 499.99).as_slice(),
+            [OmsCommand::PlaceReduceOnlyIoc { .. }]
+        ));
+        oms.record_inflight_ioc(31, entry.opposite(), 0.02, true, t + 111);
+        assert!(tick(&mut oms, 130, 500.01).is_empty());
+        oms.on_order_terminal(31, "canceled", t + 140);
+        assert!(tick(&mut oms, 150, 500.01).is_empty());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
