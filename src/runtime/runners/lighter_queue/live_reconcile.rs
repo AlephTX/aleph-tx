@@ -421,6 +421,68 @@ impl ShutdownFills {
     }
 }
 
+// One-shot flatten has no OMS. A cumulative receipt sets the only signed
+// residual that can authorize a retry. WS fills corroborate it, never add to it.
+pub(super) struct FlattenReceipt {
+    coi: i64,
+    side: QuoteSide,
+    unseen: f64,
+    pub(super) target: f64,
+}
+
+impl FlattenReceipt {
+    pub(super) fn new(
+        coi: i64,
+        side: QuoteSide,
+        pos: f64,
+        qty: f64,
+        filled: f64,
+        dust: f64,
+    ) -> Result<Self> {
+        ensure!(
+            filled.is_finite() && filled >= 0.0 && filled <= qty + dust,
+            "invalid flatten IOC fill quantity"
+        );
+        let remaining = pos - filled.copysign(pos);
+        Ok(Self {
+            coi,
+            side,
+            unseen: filled,
+            target: if remaining.abs() <= dust {
+                0.0
+            } else {
+                remaining
+            },
+        })
+    }
+
+    pub(super) fn observe(&mut self, snap: &PrivateDrainSnapshot, dust: f64) -> Result<()> {
+        if self.target == 0.0 {
+            return Ok(());
+        }
+        ensure!(
+            snap.stream_lost_events == 0
+                && snap.active_orders.is_empty()
+                && snap
+                    .position
+                    .is_none_or(|p| (p - self.target).abs() <= dust),
+            "cannot confirm flatten IOC residual from private stream"
+        );
+        for fill in &snap.new_fills {
+            ensure!(
+                fill.coi == Some(self.coi)
+                    && fill.side == self.side
+                    && fill.size.is_finite()
+                    && fill.size > 0.0
+                    && fill.size <= self.unseen + dust,
+                "private fill conflicts with flatten IOC receipt"
+            );
+            self.unseen -= fill.size;
+        }
+        Ok(())
+    }
+}
+
 // A maker or IOC fill can reach the private stream before the REST replica.
 // Only the typed lag or a post-IOC mismatch may wait for convergence.
 pub(super) async fn shutdown_position(

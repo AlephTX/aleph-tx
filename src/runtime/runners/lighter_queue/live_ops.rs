@@ -1,6 +1,6 @@
 use super::reconcile::{
-    ShutdownFills, no_private_updates, quiet_snapshot, resolve_missing, resolve_terminal,
-    resolve_tracked_cois_at_shutdown, shutdown_position,
+    FlattenReceipt, ShutdownFills, no_private_updates, quiet_snapshot, resolve_missing,
+    resolve_terminal, resolve_tracked_cois_at_shutdown, shutdown_position,
 };
 use super::*;
 
@@ -640,16 +640,18 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
     let before_pos = before_snap.position_qty;
     let mut ioc_attempts = 0_u32;
     let mut after_ioc = false;
-    let mut filled_ioc = false;
+    let mut receipt: Option<FlattenReceipt> = None;
     let mut last_ioc_error: Option<String> = None;
 
     for attempt in 0..3 {
         let t = clock.now_unix_ms();
         let drain = api.drain_private(t).await;
         cold_start &= !drain.ws_ready && no_private_updates(&drain);
-        let expect_flat = filled_ioc || drain.position.is_some_and(|p| p.abs() <= dust);
-        let pos =
-            shutdown_position(api, clock, after_ioc, expect_flat.then_some(0.0), dust).await?;
+        if let Some(previous) = &mut receipt {
+            previous.observe(&drain, dust)?;
+        }
+        let target = receipt.as_ref().map(|r| r.target);
+        let pos = shutdown_position(api, clock, after_ioc, target, dust).await?;
         if pos.abs() <= dust {
             break;
         }
@@ -659,7 +661,17 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
                 "--flatten-once open orders before IOC"
             );
         }
-        let bbo = api.latest_bbo_rest(t).await?;
+        let bbo = api.latest_bbo_rest(clock.now_unix_ms()).await?;
+        if let Some(previous) = &mut receipt {
+            // Both convergence and the BBO read can have buffered more evidence.
+            let fresh = api.drain_private(clock.now_unix_ms()).await;
+            cold_start &= !fresh.ws_ready && no_private_updates(&fresh);
+            ensure!(
+                !cfg.use_lighter_ws || cold_start || fresh.ws_ready,
+                "private stream unavailable before flatten retry"
+            );
+            previous.observe(&fresh, dust)?;
+        }
         let fresh_mid = 0.5 * (bbo.0 + bbo.1);
         let flatten_band_bps = cfg.max_price_band_bps.max(cfg.arm.ioc_slippage_bps * 2.0);
         api.set_reference_price_band(Some(fresh_mid), flatten_band_bps);
@@ -713,22 +725,16 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         let post_drain = api.drain_private(clock.now_unix_ms()).await;
         cold_start &= !post_drain.ws_ready && no_private_updates(&post_drain);
         if let Some((coi, is_uncertain)) = pending {
-            let ws_filled: f64 = post_drain
-                .new_fills
-                .iter()
-                .filter(|f| f.coi == Some(coi))
-                .map(|f| f.size)
-                .sum();
-            if post_drain.position.is_some_and(|p| p.abs() <= dust) || ws_filled + dust >= qty {
-                filled_ioc = true;
-            }
             match api.lookup_order_status(coi, clock.now_unix_ms()).await? {
-                OrderLookupStatus::Terminal { filled_qty, .. } => {
-                    if filled_qty.is_some_and(|q| q.is_finite() && q + dust >= qty) {
-                        filled_ioc = true;
-                    }
+                OrderLookupStatus::Terminal {
+                    filled_qty: Some(filled),
+                    ..
+                } => {
+                    receipt = Some(FlattenReceipt::new(coi, side, pos, qty, filled, dust)?);
                 }
                 OrderLookupStatus::NotFoundOnVenue if !is_uncertain => {
+                    // No quantity proof. Only independent flat verification remains.
+                    receipt = None;
                     break;
                 }
                 _ => {
@@ -736,19 +742,19 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
                 }
             }
         }
+        if let Some(previous) = &mut receipt {
+            previous.observe(&post_drain, dust)?;
+        }
     }
 
     // Consume expected IOC fills before taking the final two authoritative reads.
     let before = api.drain_private(clock.now_unix_ms()).await;
     let open_orders = api.final_active_orders_count(clock.now_unix_ms()).await?;
-    let after_pos = shutdown_position(
-        api,
-        clock,
-        after_ioc,
-        (filled_ioc || before.position.is_some_and(|p| p.abs() <= dust)).then_some(0.0),
-        dust,
-    )
-    .await?;
+    if let Some(previous) = &mut receipt {
+        previous.observe(&before, dust)?;
+    }
+    let target = receipt.as_ref().map_or(0.0, |r| r.target);
+    let after_pos = shutdown_position(api, clock, after_ioc, Some(target), dust).await?;
     let last = api.drain_private(clock.now_unix_ms()).await;
     // This one-shot session can finish before the first private snapshot. Never
     // downgrade a previously ready or interrupted stream to the cold-start path.
@@ -758,7 +764,7 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
             && before.stream_lost_events == 0
             && no_private_updates(&last)
             && api.confirms_flat_position(&last, dust));
-    let flat_ok = open_orders == 0 && after_pos.abs() <= dust && private_ok;
+    let flat_ok = target == 0.0 && open_orders == 0 && after_pos.abs() <= dust && private_ok;
     ensure!(
         flat_ok,
         "--flatten-once did not verify flat: open_orders={open_orders}, pos={}, attempts={ioc_attempts}, last_err={:?}",
