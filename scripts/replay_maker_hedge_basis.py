@@ -10,6 +10,9 @@ Replaces "share of time the basis exceeds a hurdle" with an executable ledger:
   never cross. Quotes go live only after the maker-venue order delay.
 * Fills require a public print STRICTLY through our price (no at-touch queue credit), with
   filled notional capped by the through-printed notional and the clip.
+* Peak maker inventory (max_abs_clips) uses the quote's decision mid after each receipt.
+  If same-millisecond fills lack reliable order, max_abs_clips_order_ambiguous flags a
+  conservative peak computed before rounding. In-flight quotes can exceed Q_MAX.
 * Every maker fill is hedged with a taker order on the hedge venue at the touch observed
   AFTER the hedge delay (speed bump + RTT); fees are charged on both legs.
 * After the 10 h decision interval quoting stops and the residual pair is unwound with
@@ -137,6 +140,7 @@ def simulate_maker_hedge(
             "mean_entry_edge_vs_fair_bps": 0.0,
             "mean_hedge_slip_bps": 0.0,
             "max_abs_clips": 0.0,
+            "max_abs_clips_order_ambiguous": False,
             "terminal_clips": None,
             "terminal_maker_qty": 0.0,
             "terminal_hedge_qty": 0.0,
@@ -185,6 +189,7 @@ def simulate_maker_hedge(
             "mean_entry_edge_vs_fair_bps": 0.0,
             "mean_hedge_slip_bps": 0.0,
             "max_abs_clips": 0.0,
+            "max_abs_clips_order_ambiguous": False,
             "terminal_clips": 0.0,
             "terminal_maker_qty": 0.0,
             "terminal_hedge_qty": 0.0,
@@ -233,6 +238,7 @@ def simulate_maker_hedge(
     hedge_slip: list[float] = []
     fills_bid = fills_ask = 0
     max_q = 0.0
+    peak_order_ambiguous = False
     print_delta = 0.0
     hedge_stale = 0
     unhedged_fills = 0
@@ -273,10 +279,14 @@ def simulate_maker_hedge(
             ask_q = max(ask_q, math.ceil(floor_ / tick) * tick)
             if ask_q > mb:
                 quotes.append((-1, ask_q))
+        starting_qty = inventory.total
+        executed = []
         for side, qp in quotes:
             quote_filled = False
-            for tf, take_notional, ordered in lg.maker_quote_fills(maker, s, e, side, qp, clip_usd):
+            for row, take_notional, ordered, keyed, first in lg.maker_quote_rows(maker, s, e, side, qp, clip_usd):
+                tf = int(maker["ts"][row])
                 qty = take_notional / qp
+                executed.append((row, side * qty, keyed, None if first is None else side * first / qp))
                 # maker leg
                 cash -= side * qty * qp
                 fees += qty * qp * maker_fee_bps * 1e-4
@@ -331,7 +341,11 @@ def simulate_maker_hedge(
                     fills_bid += 1
                 else:
                     fills_ask += 1
-                max_q = max(max_q, abs(inventory.total * mk_mid[k] / clip_usd))
+        if executed:
+            # Keep the original quote-decision mark, including the final bucket.
+            peak, ambiguous = lg.maker_bucket_peak(maker, starting_qty, executed)
+            max_q = max(max_q, peak * mk_mid[k] / clip_usd)
+            peak_order_ambiguous |= ambiguous
     # Terminal drain at end of data with takers on both legs.
     pos_mk = inventory.total
     eps = 1e-12
@@ -455,6 +469,7 @@ def simulate_maker_hedge(
             "mean_entry_edge_vs_fair_bps": round(float(np.mean(edges)), 3) if edges else 0.0,
             "mean_hedge_slip_bps": round(float(np.mean(hedge_slip)), 3) if hedge_slip else 0.0,
             "max_abs_clips": round(max_q, 2),
+            "max_abs_clips_order_ambiguous": peak_order_ambiguous,
             "terminal_clips": terminal_clips,
             "terminal_maker_qty": round(pos_mk, 8),
             "terminal_hedge_qty": round(pos_hd, 8),

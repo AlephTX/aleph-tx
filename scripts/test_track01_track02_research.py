@@ -1897,6 +1897,74 @@ class PrintCausalityTests(unittest.TestCase):
             *books, bid, age, mt, ht, speedbump_ms=300, rtt_ms=delay, shield_bps=1.5, **kw,
         )
 
+    def test_peak_inventory_follows_executions_not_the_bid_then_ask_loop(self):
+        # A long or short from the preceding quote, then sell before buy on
+        # the final quote. There is no later decision to drain its pending fills.
+        for first, peak in ((-1, 1.03), (1, 1.98)):
+            sides = np.array([first, 1, -1])
+            tape = dict(ts=np.array([250, 345, 370]), sgn=sides, sz=np.full(3, 6.0),
+                        px=np.where(sides > 0, 103., 98.))
+            for data in (tape, {k: v[::-1] for k, v in tape.items()}):
+                row = self.replay(mh, data, None)
+                self.assertEqual(row["max_abs_clips"], peak)
+                self.assertFalse(row["max_abs_clips_order_ambiguous"])
+                self.assertEqual(row["hedge_executions"], 3)
+
+    def test_peak_inventory_ties_use_exact_keys_or_an_explicit_upper_bound(self):
+        tape = dict(ts=np.array([250, 345, 345]), sgn=np.array([1, 1, -1]), px=np.array([103., 103., 98.]),
+                    sz=np.full(3, 6.), trade_index=np.zeros(3, dtype=int))
+        big = 2**54
+        for seq, expected, ambiguous in (
+            (np.array([0, big, big + 1]), 1.98, False),
+            (np.array([0, big + 1, big]), 0.99, False),
+            (np.array([0, big, big]), 1.98, True),
+            (np.ma.array([0, 2, 1], mask=[False, True, False]), 1.98, True),
+            (None, 1.98, True),
+        ):
+            raw = tape if seq is None else dict(tape, sequence=seq)
+            for data in (raw, {k: v[::-1] for k, v in raw.items()}):
+                row = self.replay(mh, data, None)
+                self.assertEqual(row["max_abs_clips"], expected)
+                self.assertEqual(row["max_abs_clips_order_ambiguous"], ambiguous)
+                self.assertEqual(row["terminal_maker_qty"], round(5.0 - 1000.0 / 102.0, 8))
+
+    def test_peak_bounds_same_side_reductions_with_a_changed_mark(self):
+        # The first reduction can leave more marked exposure than the previous
+        # quote's peak. Keep the aggregate hedge unchanged when order is unknown.
+        mid = np.array([101., 101., 115., 115., 115.])
+        age = np.zeros(len(mid), dtype=int)
+        for seq, peak in (([0, 1, 2], 1.13), ([0, 2, 1], 1.01), (None, 1.13)):
+            tape = dict(ts=np.array([250, 345, 345]), sgn=np.array([-1, 1, 1]),
+                        px=np.array([98., 117., 117.]), sz=np.array([6., 0.1, 3.]))
+            if seq is not None:
+                tape.update(sequence=np.array(seq), trade_index=np.zeros(3, dtype=int))
+            row = mh.simulate_maker_hedge(
+                mid - 1, mid + 1, age, mid - 0.01, mid + 0.01, age, tape,
+                t0_ms=0, e0_bps=1., alpha=0.1, improve=False, tick=0.01, maker_delay_ms=40,
+                hedge_delay_ms=40, maker_fee_bps=0., maker_taker_fee_bps=0., hedge_fee_bps=0.,
+                warmup_steps=1, decision_steps=4, max_age_steps=1, clip_usd=500., skew_bps=0.,
+            )
+            self.assertEqual(row["max_abs_clips"], peak)
+            self.assertEqual(row["max_abs_clips_order_ambiguous"], seq is None)
+            self.assertEqual(row["terminal_maker_qty"], round(5. - 117. * 3.1 / 116., 8))
+            self.assertEqual(row["hedge_executions"], 2 if seq is None else 3)
+
+    def test_peak_checks_identical_print_order_before_clipping(self):
+        # Only one of the two identical bid fills fits. The missing key could
+        # put that fill before or after the ask, even if its row gets clipped.
+        tape = dict(ts=np.array([250, 345, 345, 345]), sgn=np.array([-1, 1, -1, -1]),
+                    px=np.array([98., 103., 98., 98.]), sz=np.full(4, 6.), trade_index=np.zeros(4, dtype=int))
+        for key, peak, ambiguous in (
+            (np.ma.array([0, 1, 2, 3], mask=[False, False, False, True]), 2.02, True),
+            (np.array([0, 1, 2, 2]), 2.02, True),
+            (np.array([0, 1, 2, 3]), 1.03, False),
+            (np.array([0, 1, 2, 0]), 2.02, False),
+        ):
+            row = self.replay(mh, dict(tape, sequence=key), None)
+            self.assertEqual(row["max_abs_clips"], peak)
+            self.assertEqual(row["max_abs_clips_order_ambiguous"], ambiguous)
+            self.assertEqual(row["hedge_executions"], 3)
+
     def test_quote_uses_only_fills_received_before_the_decision(self):
         # Both engines decide at 300 ms. The new quote goes live at 340 ms.
         for engine in (mh, sm):
@@ -2109,7 +2177,7 @@ class PrintCausalityTests(unittest.TestCase):
     def test_masked_sequence_nulls_sort_last_and_fail_closed_in_partial_buckets(self) -> None:
         # Masked NULL backing integer (0) is lower than real sequence (1), so mask-unaware lexsort
         # would place the NULL row first; mask-aware lexsort must place canonical row first and
-        # _has_trade_order must still reject partial consumption of the mixed-NULL bucket.
+        # Missing source keys must still block partial consumption of a mixed-NULL bucket.
         hp = {
             "ts": np.array([650, 650], dtype=np.int64),
             "sgn": np.array([-1, -1], dtype=np.int8),

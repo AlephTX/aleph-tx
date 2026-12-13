@@ -20,6 +20,7 @@ import re
 from bisect import bisect_left
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
@@ -684,12 +685,13 @@ def _trade_keys(tape: dict[str, Any], rows: list[int]) -> dict[int, tuple[int, i
     return keys
 
 
-def _has_trade_order(tape: dict[str, Any], rows: list[int]) -> bool:
-    """Identical eligible prints are interchangeable only without an identity barrier."""
-    if len({(tape["px"][i], tape["sz"][i]) for i in rows}) == 1:
-        return True
+def _distinct_keys(tape: dict[str, Any], rows: list[int]) -> bool:
     keys = _trade_keys(tape, rows)
     return keys is not None and len(set(keys.values())) == len(rows)
+
+
+def _interchangeable(tape: dict[str, Any], rows: list[int]) -> bool:
+    return len({(tape["px"][i], tape["sz"][i]) for i in rows}) == 1
 
 
 class MakerInventory:
@@ -731,7 +733,15 @@ def maker_buckets(
 def maker_quote_fills(
     tape: dict[str, Any], start: int, stop: int, side: int, quote: float, clip_usd: float,
 ) -> Iterator[tuple[int, float, bool]]:
-    """Yield each fill at its own receipt time, sharing one clip across the quote."""
+    """Yield receipt time, notional and hedge eligibility for each maker fill."""
+    for row, value, ordered, _, _ in maker_quote_rows(tape, start, stop, side, quote, clip_usd):
+        yield int(tape["ts"][row]), value, ordered
+
+
+def maker_quote_rows(
+    tape: dict[str, Any], start: int, stop: int, side: int, quote: float, clip_usd: float,
+) -> Iterator[tuple[int, float, bool, bool, float | None]]:
+    """Yield row, notional, hedge eligibility, key validity and minimum first fill for aggregates."""
     import numpy as np
 
     prices = tape["px"][start:stop]
@@ -749,11 +759,17 @@ def maker_quote_fills(
             end += 1
         group = rows[pos:end].tolist()
         has_excluded = any(_identity_excluded(tape, i, ts) for i in group)
-        ordered = (not has_excluded) and (len(group) == 1 or _has_trade_order(tape, group))
+        # Check the entire group before clipping. Economically identical prints
+        # are interchangeable for hedging but not on either side of an opposite fill.
+        keyed = not has_excluded and (len(group) == 1 or _distinct_keys(tape, group))
+        ordered = keyed or (not has_excluded and _interchangeable(tape, group))
         amounts = [float(tape["px"][i] * tape["sz"][i]) for i in group]
         # Without a causal order only the combined maker notional is known.
         # Retain its exposure for BBO diagnostics but never certify its hedge.
-        for value in amounts if ordered else [math.fsum(amounts)]:
+        first = min(amounts) if not ordered and len(amounts) > 1 else None
+        if not ordered:
+            group, amounts = group[:1], [math.fsum(amounts)]
+        for row, value in zip(group, amounts, strict=True):
             remaining = clip_usd - spent
             if remaining <= tol:
                 return
@@ -763,8 +779,40 @@ def maker_quote_fills(
                 updated = spent + adjusted
                 correction = (updated - spent) - adjusted
                 spent = updated
-                yield ts, filled, ordered
+                yield row, filled, ordered, keyed, None if first is None else min(first, filled)
         pos = end
+
+
+def maker_bucket_peak(
+    tape: dict[str, Any], position: float, fills: list[tuple[int, float, bool, float | None]],
+) -> tuple[float, bool]:
+    """Peak absolute base quantity after executions, starting from the prior quote's inventory.
+
+    Source row order is chronological on the normalized tape. For an unorderable
+    two-sided receipt either side can execute first, so report a labeled upper bound.
+    """
+    if len(fills) == 1 and fills[0][3] is None:
+        return abs(position + fills[0][1]), False
+    peak, ambiguous = 0.0, False
+    for _, events in groupby(sorted(fills), key=lambda f: tape["ts"][f[0]]):
+        group = list(events)
+        if len(group) > 1 and len({q > 0 for _, q, _, _ in group}) > 1:
+            if not all(ok for _, _, ok, _ in group) or not _distinct_keys(tape, [f[0] for f in group]):
+                ambiguous = True
+                buys = math.fsum(q for _, q, _, _ in group if q > 0)
+                sells = math.fsum(q for _, q, _, _ in group if q < 0)
+                peak = max(peak, abs(position + buys), abs(position + sells))
+                position += buys + sells
+                continue
+        for _, qty, _, first in group:
+            if first is not None:
+                # A same-side aggregate moves monotonically. After a change of
+                # mark the first partial reduction may be the new peak.
+                ambiguous = True
+                peak = max(peak, abs(position + first))
+            position += qty
+            peak = max(peak, abs(position))
+    return peak, ambiguous
 
 
 def hedge_print_coverage(hp: dict[str, Any] | None, executions: int, checked: int, missed: int) -> str:
@@ -857,8 +905,10 @@ def match_exclusive_hedge_prints(
         need = qty - math.fsum(sz for _, sz, _ in allocated)
         if need <= tol:
             break
-        if len(grp) > 1 and not _has_trade_order(hp, [i for i, _, _ in grp]):
-            return None
+        if len(grp) > 1:
+            rows = [i for i, _, _ in grp]
+            if not _interchangeable(hp, rows) and not _distinct_keys(hp, rows):
+                return None
         for idx, sz, px in grp:
             take = min(need, sz)
             allocated.append((idx, take, px))
