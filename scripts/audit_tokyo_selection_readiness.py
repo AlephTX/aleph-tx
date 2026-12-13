@@ -17,20 +17,20 @@ Outputs aggregate diagnostics only (no private account or order data):
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal, InvalidOperation
 import gzip
 import json
 import math
 import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from archive_public_capture import digest, records
-
+from archive_public_capture import digest, records, validate_clock_probe
 
 LIGHTER_RATE_TO_BPS = Decimal("100")       # 1% / hour = 100 bps / hour
 HYPERLIQUID_RATE_TO_BPS = Decimal("10000") # 1.0 / hour = 10000 bps / hour
 TEN_HOUR_MS = 10 * 3_600_000
+MIN_SOURCE_SPAN_MS = TEN_HOUR_MS - 180_000  # 9.95 hours
 TEN_MIN_BUCKET_MS = 10 * 60_000
 REQUIRED_10M_BUCKETS = 60
 BOOK_SOURCES = frozenset(
@@ -122,7 +122,7 @@ def _is_usable_market_data(source: str, event: str, payload: dict | None) -> boo
             and _extract_source_ms(source, payload) is not None
         )
     if source == "binance":
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        data = payload["data"] if isinstance(payload.get("data"), dict) else payload
         return data.get("e") == "bookTicker" or ("b" in data and "a" in data)
     if source == "extended":
         return payload.get("type") in ("SNAPSHOT", "DELTA")
@@ -190,7 +190,7 @@ def _extract_source_ms(source: str, payload: dict) -> float | None:
             if exec_times:
                 return max(exec_times)
     elif source == "binance":
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        data = payload["data"] if isinstance(payload.get("data"), dict) else payload
         for key in ("E", "T"):
             ts = data.get(key)
             if type(ts) is int and ts > 0:
@@ -260,11 +260,13 @@ def audit_readiness(
             expected_bytes = meta.get("capture_bytes")
             if isinstance(expected_bytes, int) and target.stat().st_size != expected_bytes:
                 raise ValueError(
-                    f"capture size {target.stat().st_size} does not match bronze manifest capture_bytes {expected_bytes}"
+                    f"capture size {target.stat().st_size} does not match bronze manifest "
+                    f"capture_bytes {expected_bytes}"
                 )
         manifest_sha256 = digest(resolved_manifest)
 
     latencies: dict[str, list[float]] = {}
+    clock_probes: dict[str, dict[str, int]] = {}
     source_counts: dict[str, dict[str, int]] = {}
     source_first_ms: dict[str, int] = {}
     source_last_ms: dict[str, int] = {}
@@ -298,6 +300,19 @@ def audit_readiness(
         event = row.get("event")
         receipt = row.get("received_at_ms")
         if not isinstance(source, str) or type(receipt) is not int or receipt <= 0:
+            continue
+        if event == "clock_probe":
+            # Auxiliary records neither establish a market feed nor bridge an outage.
+            validate_clock_probe(row)
+            stats = clock_probes.setdefault(
+                source, {"rows": 0, "with_request": 0, "with_request_and_timestamp": 0}
+            )
+            stats["rows"] += 1
+            if row.get("request_sent_at_ms") is not None:
+                stats["with_request"] += 1
+                stamp = row["payload"].get("timestamp")
+                # Match the collector's positive int64 field. This is not a clock calibration.
+                stats["with_request_and_timestamp"] += int(type(stamp) is int and 0 < stamp < 2**63)
             continue
         if source == "collector":
             continue
@@ -455,11 +470,7 @@ def audit_readiness(
         p99 = _quantile(vals, 0.99)
         s_first = source_first_ms.get(source)
         s_last = source_last_ms.get(source)
-        s_span_hours = (
-            round((s_last - s_first) / 3_600_000.0, 4)
-            if s_first is not None and s_last is not None
-            else 0.0
-        )
+        span_ms = s_last - s_first if s_first is not None and s_last is not None else 0
         lead_gap = (
             max(0, s_first - first_receipt_ms)
             if s_first is not None and first_receipt_ms is not None
@@ -500,7 +511,8 @@ def audit_readiness(
             "clock_refresh_usable_max_ms": round(cr_use[-1], 3) if cr_use else None,
             "first_receipt_ms": s_first,
             "last_receipt_ms": s_last,
-            "span_hours": s_span_hours,
+            "span_ms": span_ms,
+            "span_hours": round(span_ms / 3_600_000.0, 4),
             "max_gap_ms": s_max_gap,
             "covered_10m_buckets": s_buckets,
             "p50_ms": p50,
@@ -558,18 +570,19 @@ def audit_readiness(
         reverse=True,
     )
 
-    duration_hours = (
-        round((last_receipt_ms - first_receipt_ms) / 3_600_000.0, 4)
+    duration_ms = (
+        last_receipt_ms - first_receipt_ms
         if first_receipt_ms is not None and last_receipt_ms is not None
-        else 0.0
+        else 0
     )
+    duration_hours = round(duration_ms / 3_600_000.0, 4)
 
     continuity_blockers: list[str] = []
     if not source_summaries or first_receipt_ms is None or last_receipt_ms is None:
         continuity_blockers.append("empty_capture")
     else:
-        if duration_hours < 10.0:
-            continuity_blockers.append(f"duration_hours_below_10h:{duration_hours}")
+        if duration_ms < TEN_HOUR_MS:
+            continuity_blockers.append(f"duration_hours_below_10h:{duration_ms / 3_600_000.0}")
         if len(overall_buckets) < REQUIRED_10M_BUCKETS:
             continuity_blockers.append(
                 f"covered_10m_buckets_incomplete:{len(overall_buckets)}/{REQUIRED_10M_BUCKETS}"
@@ -586,9 +599,9 @@ def audit_readiness(
                 continuity_blockers.append(f"source_disconnects:{src}:{summary['disconnects']}")
             if src in BOOK_SOURCES:
                 active_book_sources += 1
-                if summary["span_hours"] < 9.95:
+                if summary["span_ms"] < MIN_SOURCE_SPAN_MS:
                     continuity_blockers.append(
-                        f"source_span_below_9.95h:{src}:{summary['span_hours']}"
+                        f"source_span_below_9.95h:{src}:{summary['span_ms'] / 3_600_000.0}"
                     )
                 if summary["covered_10m_buckets"] < REQUIRED_10M_BUCKETS:
                     continuity_blockers.append(
@@ -616,8 +629,8 @@ def audit_readiness(
             continue
         prof_blockers: list[str] = []
         reconnect_sources: dict[str, dict[str, float | int | None]] = {}
-        if duration_hours < 10.0:
-            prof_blockers.append(f"duration_hours_below_10h:{duration_hours}")
+        if duration_ms < TEN_HOUR_MS:
+            prof_blockers.append(f"duration_hours_below_10h:{duration_ms / 3_600_000.0}")
         if len(overall_buckets) < REQUIRED_10M_BUCKETS:
             prof_blockers.append(
                 f"covered_10m_buckets_incomplete:{len(overall_buckets)}/{REQUIRED_10M_BUCKETS}"
@@ -640,8 +653,8 @@ def audit_readiness(
                         f"reconnect_usable_exceeded:{src}:{st['reconnect_usable_max_ms']}"
                     )
             if src in BOOK_SOURCES and src not in session_gated_set:
-                if st["span_hours"] < 9.95:
-                    prof_blockers.append(f"source_span_below_9.95h:{src}:{st['span_hours']}")
+                if st["span_ms"] < MIN_SOURCE_SPAN_MS:
+                    prof_blockers.append(f"source_span_below_9.95h:{src}:{st['span_ms'] / 3_600_000.0}")
                 if st["covered_10m_buckets"] < REQUIRED_10M_BUCKETS:
                     prof_blockers.append(
                         f"source_10m_buckets_incomplete:{src}:{st['covered_10m_buckets']}/{REQUIRED_10M_BUCKETS}"
@@ -677,6 +690,7 @@ def audit_readiness(
             "first_receipt_ms": first_receipt_ms,
             "last_receipt_ms": last_receipt_ms,
             "duration_hours": duration_hours,
+            "duration_ms": duration_ms,
             "covered_10m_buckets": len(overall_buckets),
             "required_10m_buckets": REQUIRED_10M_BUCKETS,
             "max_overall_gap_ms": max_overall_gap_observed,
@@ -693,6 +707,7 @@ def audit_readiness(
             "robinhood_minus_core_p50_ms": domain_latency_delta_ms,
         },
         "sources": source_summaries,
+        "clock_probes": clock_probes,
         "zero_price_transfers": zero_price_tape,
         "small_clamp_carry_candidates": carry_candidates,
     }

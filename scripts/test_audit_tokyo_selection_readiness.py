@@ -1,7 +1,7 @@
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from archive_public_capture import ingest
 from audit_tokyo_selection_readiness import audit_readiness
@@ -148,6 +148,87 @@ class TokyoSelectionReadinessTests(unittest.TestCase):
             self.assertEqual(cand["gross_carry_bps_per_margin_hr"], "3.7500")
             self.assertFalse(report["window"]["continuous_ten_hour_unit_satisfied"])
 
+    def test_auxiliary_probes_are_not_market_evidence(self):
+        payload = {"type": "subscribed/market_stats", "timestamp": self.t0, "channel": "market_stats:0"}
+        core = self._row("lighter", self.t0 + 20, payload, "clock_probe")
+        rh = self._row("lighter_robinhood", self.t0 + 30, payload, "clock_probe")
+        core["request_sent_at_ms"] = self.t0 + 10
+        rows = [
+            self._row("lighter", self.t0, {"type": "update/order_book", "timestamp": self.t0 - 2}),
+            self._row("lighter", self.t0 + 5, {}, "disconnect"),
+            core,
+            rh,
+            dict(core, received_at_ms=self.t0 + 40, available_at_ms=self.t0 + 41, payload={}),
+        ]
+        for offset, stamp in enumerate((True, 0, -1, "1", 1.5, 2**63, 2**63 - 1), start=41):
+            row = self._row("lighter", self.t0 + offset, dict(payload, timestamp=stamp), "clock_probe")
+            rows.append(dict(row, request_sent_at_ms=self.t0 + offset - 5))
+        raw = self.root / "probe.ndjson"
+        raw.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        report = audit_readiness(raw)
+        self.assertNotIn("lighter_robinhood", report["sources"])
+        self.assertEqual(report["sources"]["lighter"]["messages"], 1)
+        self.assertEqual(report["sources"]["lighter"]["unrecovered_disconnects"], 1)
+        self.assertEqual(report["window"]["last_receipt_ms"], self.t0 + 5)
+        self.assertEqual(
+            report["clock_probes"]["lighter"], {"rows": 9, "with_request": 9, "with_request_and_timestamp": 2}
+        )
+        self.assertEqual(
+            report["clock_probes"]["lighter_robinhood"],
+            {"rows": 1, "with_request": 0, "with_request_and_timestamp": 0},
+        )
+        raw.write_text(json.dumps(dict(core, source="lighter_trades")) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unexpected clock probe source"):
+            audit_readiness(raw)
+
+    def test_probe_alone_cannot_satisfy_a_session_gated_source(self):
+        rows = [
+            self._row("lighter_trades", self.t0, {"type": "subscribed/trade"}),
+            self._row("lighter", self.t0, {"timestamp": self.t0}, "clock_probe"),
+        ]
+        rows.extend(self._row("binance", self.t0 + ms, {}) for ms in range(0, 36_000_001, 15_000))
+        raw = self.root / "auxiliary_only.ndjson"
+        raw.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        report = audit_readiness(raw, session_gated_sources=("lighter",))
+        self.assertTrue(report["window"]["continuous_ten_hour_unit_satisfied"])
+        profile = report["strategy_readiness"]["lighter_core_single_venue"]
+        self.assertEqual(profile["status"], "not_in_capture")
+        self.assertEqual(profile["missing_sources"], ["lighter"])
+
+    def test_ten_hour_gate_uses_exact_elapsed_milliseconds(self):
+        rows = [self._row("lighter_trades", self.t0, {"type": "subscribed/trade"})]
+        rows.extend(
+            self._row("lighter", self.t0 + ms, {"type": "update/order_book", "timestamp": self.t0 + ms - 2})
+            for ms in range(0, 36_000_000, 15_000)
+        )
+        raw = self.root / "duration.ndjson"
+        prefix = "".join(json.dumps(row) + "\n" for row in rows)
+        for shortfall in (0, 1, 180, 181):
+            with self.subTest(shortfall=shortfall):
+                last = self.t0 + 36_000_000 - shortfall
+                final = self._row("lighter", last, {"type": "update/order_book", "timestamp": last - 2})
+                raw.write_text(prefix + json.dumps(final) + "\n", encoding="utf-8")
+                report = audit_readiness(raw)
+                self.assertEqual(report["window"]["continuous_ten_hour_unit_satisfied"], shortfall == 0)
+                expected = "blocked" if shortfall else "ready_strict_zero_disconnect"
+                self.assertEqual(report["strategy_readiness"]["lighter_core_single_venue"]["status"], expected)
+                self.assertEqual(report["window"]["duration_ms"], 36_000_000 - shortfall)
+
+    def test_source_span_gate_uses_exact_milliseconds(self):
+        rows = [self._row("lighter_trades", self.t0, {"type": "subscribed/trade"})]
+        rows.extend(self._row("binance", self.t0 + ms, {}) for ms in range(0, 36_000_001, 15_000))
+        rows.extend(self._row("lighter", self.t0 + ms, {}) for ms in range(0, 35_820_000, 15_000))
+        raw = self.root / "source.ndjson"
+        for shortfall in (0, 1):
+            with self.subTest(shortfall=shortfall):
+                last = self._row("lighter", self.t0 + 35_820_000 - shortfall, {})
+                data = sorted([*rows, last], key=lambda r: r["received_at_ms"])
+                raw.write_text("".join(json.dumps(row) + "\n" for row in data), encoding="utf-8")
+                report = audit_readiness(raw, max_source_gap_ms=181_000)
+                self.assertEqual(report["window"]["continuous_ten_hour_unit_satisfied"], shortfall == 0)
+                expected = "blocked" if shortfall else "ready_strict_zero_disconnect"
+                self.assertEqual(report["strategy_readiness"]["lighter_core_single_venue"]["status"], expected)
+
     def test_continuous_ten_hour_qualification_rejects_sparse_endpoints_blackouts_and_disconnects(self):
         # 1) Endpoint-only exploit: two messages 10.1h apart with zero interior coverage MUST fail.
         sparse_rows = [
@@ -204,7 +285,7 @@ class TokyoSelectionReadinessTests(unittest.TestCase):
             )
         )
 
-        # 4) Scheduled Lighter clock_refresh probes preserve continuity, whereas a real disconnect fails.
+        # 4) Planned reconnects count as clock_refresh, separately from unplanned disconnects.
         clock_refresh_rows = list(dense_rows)
         clock_refresh_rows.insert(
             1800,
@@ -332,7 +413,7 @@ class TokyoSelectionReadinessTests(unittest.TestCase):
     def test_lighter_nonpositive_sequence_does_not_end_usable_data_recovery(self):
         for source in ("lighter", "lighter_robinhood"):
             with self.subTest(source=source):
-                def frame(offset, message_type, nonce):
+                def frame(offset, message_type, nonce, source=source):
                     return self._row(
                         source,
                         self.t0 + offset,
