@@ -156,25 +156,33 @@ func probeLighterClockOnce(ctx context.Context, source subscription, epoch uint6
 		if err != nil {
 			return fmt.Errorf("read: %w", err)
 		}
-		var header struct {
-			Type    string `json:"type"`
-			Channel string `json:"channel"`
-		}
-		if err := json.Unmarshal(raw, &header); err != nil {
+		// Match the compiler's exact keys. Go struct decoding also accepts case variants.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
 			return fmt.Errorf("decode: %w", err)
 		}
-		if header.Type == "ping" {
+		var kind, channel string
+		if v := fields["type"]; v != nil && json.Unmarshal(v, &kind) != nil {
+			return errors.New("invalid Lighter clock probe type")
+		}
+		if v := fields["channel"]; v != nil && json.Unmarshal(v, &channel) != nil {
+			return errors.New("invalid Lighter clock probe channel")
+		}
+		if kind == "ping" {
 			if err := writeJSONWithTimeout(probeCtx, conn, map[string]string{"type": "pong"}); err != nil {
 				return fmt.Errorf("pong: %w", err)
 			}
 			continue
 		}
-		if header.Type == "error" || header.Channel == "error" {
+		if kind == "error" || channel == "error" {
 			return errors.New("clock probe subscription rejected")
 		}
-		if header.Type != "subscribed/market_stats" ||
-			strings.Replace(header.Channel, ":", "/", 1) != sub.Channel {
+		if kind != "subscribed/market_stats" || strings.Replace(channel, ":", "/", 1) != sub.Channel {
 			continue
+		}
+		var published int64
+		if json.Unmarshal(fields["timestamp"], &published) != nil || published <= 0 {
+			return errors.New("invalid Lighter clock probe timestamp")
 		}
 		row := record{
 			epoch:      epoch,
