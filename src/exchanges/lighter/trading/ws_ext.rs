@@ -3,9 +3,8 @@
 
 use super::pre_send::{PlaceOrderPreSendError, SignedOrderIdentity};
 use super::{
-    LighterCredentials, LighterTrading, MarketDetail, NonceReuseWatchdog, RejectedLaneNonce,
-    SigningLane, SubmissionGuard, cancel_order_intent_digest, is_invalid_nonce_rejection,
-    is_uncertain,
+    LighterCredentials, LighterTrading, MarketDetail, NonceReuseWatchdog, SigningLane,
+    SubmissionGuard, cancel_order_intent_digest, is_invalid_nonce_rejection, is_uncertain,
 };
 use crate::exchanges::lighter::private_ws::LighterAuthProvider;
 use crate::exchanges::lighter::ws_session::{
@@ -143,29 +142,6 @@ async fn fetch_market_details_waf_aware(
         return Ok(market);
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("orderBookDetails failed")))
-}
-
-impl NonceReuseWatchdog {
-    pub(super) fn note_invalid_nonce(&mut self, nonce: i64, ws_candidate_floor: Option<i64>) {
-        self.rejected_nonce = Some(RejectedLaneNonce {
-            nonce,
-            ws_candidate_floor,
-        });
-    }
-
-    fn validate_ws_nonce(&self, nonce: i64) -> Result<()> {
-        if let Some(rejected) = &self.rejected_nonce {
-            anyhow::ensure!(
-                rejected
-                    .ws_candidate_floor
-                    .is_some_and(|floor| nonce > floor)
-                    && nonce > rejected.nonce,
-                "WS next nonce {nonce} lacks new evidence after rejection on key {}",
-                self.api_key_index
-            );
-        }
-        self.validate_server_nonce(nonce)
-    }
 }
 
 impl SigningLane {
@@ -345,9 +321,39 @@ impl LighterTrading {
     pub async fn sync_lane_nonce_from_ws_or_rest(
         &self,
         lane_kind: LighterLaneKind,
-        mut ws: Option<&mut LighterWsSession>,
+        ws: Option<&mut LighterWsSession>,
         now_ms: u64,
     ) -> Result<i64> {
+        self.sync_lane_nonce_inner(lane_kind, ws, None, now_ms)
+            .await
+            .map(|(n, _)| n)
+    }
+
+    async fn fetch_rest_nonce(
+        &self,
+        lane: &SigningLane,
+        ws: Option<&LighterWsSession>,
+        now_ms: u64,
+    ) -> Result<i64> {
+        if let Some(ws_session) = ws {
+            ws_session.waf_breaker().ensure_rest_allowed()?;
+        }
+        lane.fetch_nonce(&self.client, &self.base_url, self.account_index)
+            .await
+            .inspect_err(|err| {
+                if let Some(ws_session) = ws {
+                    ws_session.waf_breaker().observe_error(err, now_ms);
+                }
+            })
+    }
+
+    async fn sync_lane_nonce_inner(
+        &self,
+        lane_kind: LighterLaneKind,
+        mut ws: Option<&mut LighterWsSession>,
+        idempotent_digest: Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<(i64, bool)> {
         let lane = self.resolve_lane(lane_kind);
         let api_key = lane.api_key_index;
 
@@ -365,76 +371,65 @@ impl LighterTrading {
                 lane.nonce.store(next_nonce, Ordering::Release);
                 *lane.nonce_init.lock().await = true;
                 ws_session.try_clear_reconciling(api_key, next_nonce)?;
-                return Ok(next_nonce);
+                return Ok((next_nonce, false));
             }
 
-            ws_session.waf_breaker().ensure_rest_allowed()?;
-            let server_nonce = match lane
-                .fetch_nonce(&self.client, &self.base_url, self.account_index)
-                .await
+            let server_nonce = self
+                .fetch_rest_nonce(lane, Some(ws_session), now_ms)
+                .await?;
+            if server_nonce > ambiguous_nonce {
+                lane.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
+                lane.nonce.store(server_nonce, Ordering::Release);
+                *lane.nonce_init.lock().await = true;
+                ws_session.try_clear_reconciling(api_key, server_nonce)?;
+                return Ok((server_nonce, false));
+            }
+            if server_nonce == ambiguous_nonce
+                && idempotent_digest.is_some_and(|d| {
+                    lane.matches_pending_digest(server_nonce, d)
+                        .unwrap_or(false)
+                })
             {
-                Ok(n) => n,
-                Err(err) => {
-                    ws_session.waf_breaker().observe_error(&err, now_ms);
-                    return Err(err);
-                }
-            };
-            ensure!(
-                server_nonce > ambiguous_nonce,
+                lane.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
+                return Ok((server_nonce, true));
+            }
+            bail!(
                 "server nonce {server_nonce} did not advance past ambiguous_nonce {ambiguous_nonce}; keeping lane {api_key} Reconciling"
             );
-            lane.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
-            lane.nonce.store(server_nonce, Ordering::Release);
-            *lane.nonce_init.lock().await = true;
-            ws_session.try_clear_reconciling(api_key, server_nonce)?;
-            return Ok(server_nonce);
         }
 
         let mut init_guard = lane.nonce_init.lock().await;
         if *init_guard {
-            return Ok(lane.nonce.load(Ordering::SeqCst));
+            return Ok((lane.nonce.load(Ordering::SeqCst), false));
         }
 
-        if let Some(ws_session) = ws.as_deref() {
-            if let Some(candidate) = ws_session
+        if let Some(ws_session) = ws.as_deref()
+            && let Some(candidate) = ws_session
                 .high_water_nonce(api_key)
                 .and_then(|hw| hw.checked_add(1))
-            {
-                match lane.lock_watchdog()?.validate_ws_nonce(candidate) {
-                    Ok(()) => {
-                        lane.nonce.store(candidate, Ordering::Release);
-                        *init_guard = true;
-                        return Ok(candidate);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            api_key,
-                            candidate_nonce = candidate,
-                            error = %err,
-                            "WS high-water nonce rejected by watchdog; falling back to REST nextNonce"
-                        );
-                    }
+        {
+            match lane.lock_watchdog()?.validate_ws_nonce(candidate) {
+                Ok(()) => {
+                    lane.nonce.store(candidate, Ordering::Release);
+                    *init_guard = true;
+                    return Ok((candidate, false));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        api_key,
+                        candidate_nonce = candidate,
+                        error = %err,
+                        "WS high-water nonce rejected by watchdog; falling back to REST nextNonce"
+                    );
                 }
             }
-            ws_session.waf_breaker().ensure_rest_allowed()?;
         }
 
-        let server_nonce = match lane
-            .fetch_nonce(&self.client, &self.base_url, self.account_index)
-            .await
-        {
-            Ok(n) => n,
-            Err(err) => {
-                if let Some(ws_session) = ws.as_deref() {
-                    ws_session.waf_breaker().observe_error(&err, now_ms);
-                }
-                return Err(err);
-            }
-        };
+        let server_nonce = self.fetch_rest_nonce(lane, ws.as_deref(), now_ms).await?;
         lane.lock_watchdog()?.accept_rest_nonce(server_nonce)?;
         lane.nonce.store(server_nonce, Ordering::Release);
         *init_guard = true;
-        Ok(server_nonce)
+        Ok((server_nonce, false))
     }
 
     fn observe_rest_fallback_error(
@@ -686,27 +681,30 @@ impl LighterTrading {
     ) -> Result<()> {
         let lane = self.cancel_lane();
         let _submission = lane.submission_lock.lock().await;
-        let nonce = self
-            .sync_lane_nonce_from_ws_or_rest(LighterLaneKind::Cancel, ws.as_deref_mut(), now_ms)
+        let digest = cancel_order_intent_digest(lane.api_key_index, self.market_id, order_index);
+        let (nonce, reconciling_rest_retry) = self
+            .sync_lane_nonce_inner(
+                LighterLaneKind::Cancel,
+                ws.as_deref_mut(),
+                Some(digest),
+                now_ms,
+            )
             .await?;
-        let will_use_ws = ws
-            .as_deref()
-            .is_some_and(LighterWsSession::can_submit_via_ws);
+        let will_use_ws = !reconciling_rest_retry
+            && ws
+                .as_deref()
+                .is_some_and(LighterWsSession::can_submit_via_ws);
         if !will_use_ws && let Some(ws_ref) = ws.as_deref() {
             ws_ref.waf_breaker().ensure_rest_allowed()?;
         }
-        let digest = cancel_order_intent_digest(lane.api_key_index, self.market_id, order_index);
         lane.guard_before_sign(nonce, digest)?;
-        let signed = match lane
+        let signed = lane
             .signer
             .sign_cancel_order(self.market_id, order_index, nonce)
-        {
-            Ok(s) => s,
-            Err(e) => {
+            .map_err(|e| {
                 lane.release_unconsumed_nonce(nonce);
-                return Err(anyhow::anyhow!("Sign cancel failed: {e}"));
-            }
-        };
+                anyhow::anyhow!("Sign cancel failed: {e}")
+            })?;
 
         if will_use_ws && let Some(ws_session) = ws.as_deref_mut() {
             *lane.nonce_init.lock().await = false;
@@ -748,12 +746,6 @@ impl LighterTrading {
             }
         }
 
-        if let Some(ws_ref) = ws.as_deref()
-            && let Err(err) = ws_ref.waf_breaker().ensure_rest_allowed()
-        {
-            lane.release_unconsumed_nonce(nonce);
-            return Err(err);
-        }
         match lane
             .send_tx_with_nonce(
                 &self.client,
@@ -764,7 +756,15 @@ impl LighterTrading {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if reconciling_rest_retry
+                    && let Some(ws_session) = ws.as_deref_mut()
+                    && let Some(next_nonce) = nonce.checked_add(1)
+                {
+                    let _ = ws_session.try_clear_reconciling(lane.api_key_index, next_nonce);
+                }
+                Ok(())
+            }
             Err(err) => {
                 self.observe_rest_fallback_error(lane, nonce, &err, ws, now_ms);
                 if is_invalid_nonce_rejection(&err) {

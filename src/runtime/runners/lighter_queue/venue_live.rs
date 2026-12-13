@@ -735,13 +735,30 @@ impl QueueVenueApi for LiveLighterQueueApi {
             }
         }
         let mut last_err: Option<String> = None;
+        let mut succeeded = 0_usize;
+        let mut failed: Vec<(i64, i64, String)> = Vec::new();
         for (oi, coi) in order_indices {
             match self.cancel_order(coi, Some(oi), now_ms).await {
-                CancelOutcome::Submitted | CancelOutcome::AlreadyTerminal { .. } => {}
+                CancelOutcome::Submitted | CancelOutcome::AlreadyTerminal { .. } => {
+                    succeeded += 1;
+                }
                 CancelOutcome::RateLimited { message, .. } | CancelOutcome::Failed { message } => {
-                    last_err = Some(message);
+                    failed.push((oi, coi, message));
                 }
             }
+        }
+        if succeeded > 0 && !failed.is_empty() {
+            for (oi, coi, _) in failed {
+                match self.cancel_order(coi, Some(oi), now_ms).await {
+                    CancelOutcome::Submitted | CancelOutcome::AlreadyTerminal { .. } => {}
+                    CancelOutcome::RateLimited { message, .. }
+                    | CancelOutcome::Failed { message } => {
+                        last_err = Some(message);
+                    }
+                }
+            }
+        } else {
+            last_err = failed.into_iter().next_back().map(|(_, _, msg)| msg);
         }
         if let Some(msg) = last_err {
             bail!(
