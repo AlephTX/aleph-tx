@@ -192,6 +192,7 @@ struct MockState {
     lookup_delay_ms: u64,
     ioc_fill: bool,
     first_ioc_receipt: Option<f64>,
+    ioc_drains: VecDeque<PrivateDrainSnapshot>,
     lose_ioc_receipt: Option<ManualClock>,
     ws_cold: bool,
     missing_account_time: bool,
@@ -235,6 +236,7 @@ impl MockVenueApi {
                 lookup_delay_ms: 4000,
                 ioc_fill: false,
                 first_ioc_receipt: None,
+                ioc_drains: VecDeque::new(),
                 lose_ioc_receipt: None,
                 ws_cold: false,
                 missing_account_time: false,
@@ -337,6 +339,15 @@ impl QueueVenueApi for MockVenueApi {
     }
     async fn drain_private(&self, _now_ms: u64) -> PrivateDrainSnapshot {
         let mut st = self.state.lock();
+        if st.iocs == 1
+            && let Some(mut snap) = st.ioc_drains.pop_front()
+        {
+            for fill in &mut snap.new_fills {
+                fill.coi
+                    .get_or_insert(self.next_coi.load(Ordering::SeqCst) - 1);
+            }
+            return snap;
+        }
         let reads = (st.order_reads, st.position_reads);
         if let Some((_, snap)) = st.drain_after_reads.take_if(|(at, _)| *at == reads) {
             return snap;

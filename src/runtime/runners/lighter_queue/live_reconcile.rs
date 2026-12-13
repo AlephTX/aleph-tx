@@ -1,6 +1,8 @@
 //! Apply private fills and reconcile order receipts before releasing tracked intents.
 
+use super::super::{oms::InflightIoc, venue::QueueFillEvent};
 use super::*;
+use crate::exchanges::lighter::position::{PositionBehindWatermark, transaction_time_ms};
 
 pub(super) fn apply_drained_fills(
     priv_snap: &PrivateDrainSnapshot,
@@ -8,6 +10,17 @@ pub(super) fn apply_drained_fills(
     oms: &mut LighterQueueOms,
     journal: &mut SessionJournal<'_>,
     now_ms: u64,
+) -> Result<()> {
+    apply_fills(priv_snap, cfg, oms, journal, now_ms, |_| {})
+}
+
+fn apply_fills(
+    priv_snap: &PrivateDrainSnapshot,
+    cfg: &LighterQueueMmConfig,
+    oms: &mut LighterQueueOms,
+    journal: &mut SessionJournal<'_>,
+    now_ms: u64,
+    mut applied: impl FnMut(&QueueFillEvent),
 ) -> Result<()> {
     for fill in &priv_snap.new_fills {
         let res = oms.on_fill(
@@ -20,6 +33,7 @@ pub(super) fn apply_drained_fills(
             fill.timestamp_ms,
         );
         if res.applied {
+            applied(fill);
             append_telemetry_line(
                 cfg.telemetry_path.as_deref(),
                 &json!({
@@ -247,13 +261,121 @@ pub(super) async fn reconcile_inflight_orders(
     Ok(())
 }
 
-// A filled IOC can reach the private stream before the REST replica. Only
-// retry that inconsistency. Never use elapsed time as proof of a flat account.
+// A terminal receipt vetoes another IOC even before the private fill is visible.
+// Only independently applied fills and a covering position can prove a new residual.
+pub(super) struct ShutdownFills {
+    makers: [Option<i64>; 2],
+    ioc: Option<InflightIoc>,
+    full_receipt: bool,
+    maker_delta: Option<f64>,
+}
+
+impl ShutdownFills {
+    pub(super) fn new(oms: &LighterQueueOms) -> Self {
+        Self {
+            makers: [oms.bid_slot().coi(), oms.ask_slot().coi()],
+            ioc: oms.inflight_ioc().cloned(),
+            full_receipt: false,
+            maker_delta: Some(0.0),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        snap: &PrivateDrainSnapshot,
+        cfg: &LighterQueueMmConfig,
+        oms: &mut LighterQueueOms,
+        journal: &mut SessionJournal<'_>,
+        now_ms: u64,
+    ) -> Result<()> {
+        if self.ioc.is_some() && (!snap.ws_ready || snap.stream_lost_events != 0) {
+            self.maker_delta = None;
+        }
+        apply_fills(snap, cfg, oms, journal, now_ms, |fill| {
+            let Some(ioc) = &mut self.ioc else { return };
+            let (maker, delta) = match fill.side {
+                QuoteSide::Bid => (self.makers[0], fill.size),
+                QuoteSide::Ask => (self.makers[1], -fill.size),
+            };
+            if fill.trade_id <= 0 || fill.coi.is_none() {
+                self.maker_delta = None;
+            } else if fill.coi == Some(ioc.coi) && fill.side == ioc.side {
+                ioc.filled_qty += fill.size;
+            } else if fill.coi == maker {
+                if let Some(q) = &mut self.maker_delta {
+                    *q += delta;
+                }
+            } else {
+                self.maker_delta = None;
+            }
+        })
+    }
+
+    pub(super) fn track_submission(&mut self, oms: &LighterQueueOms) {
+        // Start before the first drain. A maker can arrive before the IOC lookup.
+        // A rejected submission must not erase a previously proven residual.
+        if let Some(ioc) = oms.inflight_ioc() {
+            self.ioc = Some(ioc.clone());
+            self.full_receipt = false;
+            self.maker_delta = Some(0.0);
+        }
+    }
+
+    pub(super) fn after_ioc(&self) -> bool {
+        self.ioc.is_some()
+    }
+
+    pub(super) fn has_new_exposure(&self, dust: f64) -> bool {
+        self.maker_delta.is_none_or(|q| q.abs() > dust)
+    }
+
+    pub(super) fn full(&self, dust: f64) -> bool {
+        self.full_receipt
+            || self
+                .ioc
+                .as_ref()
+                .is_some_and(|ioc| ioc.filled_qty + dust >= ioc.qty)
+    }
+
+    pub(super) fn expected(
+        &self,
+        snap: &PrivateDrainSnapshot,
+        position: f64,
+        dust: f64,
+    ) -> Result<Option<f64>> {
+        if !self.has_new_exposure(dust) {
+            let flat = self.full(dust)
+                || position.abs() <= dust
+                || snap.position.is_some_and(|p| p.abs() <= dust);
+            return Ok(flat.then_some(0.0));
+        }
+        // Only the current ready WS proof counts. The adapter rejects snapshots
+        // older than either fill. REST must independently agree before resizing.
+        if let (Some(ioc), Some(q), Some(pos)) = (&self.ioc, self.maker_delta, snap.position)
+            && !snap.entry_blocked
+            && snap.active_orders.is_empty()
+            && snap
+                .position_tx_time
+                .and_then(transaction_time_ms)
+                .is_some()
+            && (ioc.filled_qty - ioc.qty).abs() <= dust
+            && q.abs() > dust
+            && (pos - q).abs() <= dust
+            && (position - q).abs() <= dust
+        {
+            return Ok(Some(pos));
+        }
+        bail!("shutdown residual lacks independent fill and position evidence")
+    }
+}
+
+// A maker or IOC fill can reach the private stream before the REST replica.
+// Only the typed lag or a post-IOC mismatch may wait for convergence.
 pub(super) async fn shutdown_position(
     api: &dyn QueueVenueApi,
     clock: &impl Clock,
     after_ioc: bool,
-    expect_flat: bool,
+    expected: Option<f64>,
     dust: f64,
 ) -> Result<f64> {
     let read = || async {
@@ -264,17 +386,12 @@ pub(super) async fn shutdown_position(
         ensure!(pos.is_finite(), "non-finite shutdown position");
         Ok(pos)
     };
-    if !after_ioc {
-        return read().await;
-    }
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let result: Result<f64> = read().await;
             let behind = match &result {
-                Err(err) => {
-                    err.is::<crate::exchanges::lighter::position::PositionBehindWatermark>()
-                }
-                Ok(pos) => expect_flat && pos.abs() > dust,
+                Err(err) => err.is::<PositionBehindWatermark>(),
+                Ok(pos) => after_ioc && expected.is_some_and(|qty| (pos - qty).abs() > dust),
             };
             if !behind {
                 return result;
@@ -294,7 +411,6 @@ pub(super) struct ShutdownLookups {
     pub quiet: bool,
     pub missing: Vec<i64>,
     pub wait_until_ms: u64,
-    pub filled_ioc: bool,
 }
 
 pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
@@ -302,6 +418,7 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
     api: &dyn QueueVenueApi,
     oms: &mut LighterQueueOms,
     journal: &mut SessionJournal<'_>,
+    fills: &mut ShutdownFills,
     verify_missing: bool,
     clock: &C,
 ) -> Result<ShutdownLookups> {
@@ -309,7 +426,6 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
         quiet: true,
         missing: Vec::new(),
         wait_until_ms: 0,
-        filled_ioc: false,
     };
     let remaining_cois: Vec<(i64, u64)> = journal.tracked.iter().map(|(&c, &ts)| (c, ts)).collect();
     for (coi, created_at_ms) in remaining_cois {
@@ -324,15 +440,16 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
                 checks.quiet &= quiet_snapshot(&post_drain);
                 // A terminal receipt can precede both the WS fill and the REST
                 // position update. It can veto a duplicate, never prove flat.
-                checks.filled_ioc |= oms.inflight_ioc().is_some_and(|ioc| {
-                    ioc.coi == coi
-                        && filled_qty.is_some_and(|q| {
-                            q.is_finite()
-                                && q + cfg.arm.dust_tolerance()
-                                    >= ioc.qty.max(oms.position_qty().abs())
-                        })
-                });
-                apply_drained_fills(&post_drain, cfg, oms, journal, t)?;
+                if let Some(ioc) = oms.inflight_ioc()
+                    && ioc.coi == coi
+                    && filled_qty.is_some_and(|q| {
+                        q.is_finite()
+                            && q + cfg.arm.dust_tolerance() >= ioc.qty.max(oms.position_qty().abs())
+                    })
+                {
+                    fills.full_receipt = true;
+                }
+                fills.apply(&post_drain, cfg, oms, journal, t)?;
                 resolve_terminal(oms, journal, coi, None, t, status, (filled_qty, avg_price))?;
             }
             Ok(OrderLookupStatus::NotFoundOnVenue) if verify_missing => {

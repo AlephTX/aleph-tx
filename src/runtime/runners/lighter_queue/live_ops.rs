@@ -1,5 +1,5 @@
 use super::reconcile::{
-    no_private_updates, quiet_snapshot, resolve_missing, resolve_terminal,
+    ShutdownFills, no_private_updates, quiet_snapshot, resolve_missing, resolve_terminal,
     resolve_tracked_cois_at_shutdown, shutdown_position,
 };
 use super::*;
@@ -325,7 +325,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     clock: &C,
     sleep_step: bool,
 ) -> Result<f64> {
-    let mut after_ioc = oms.inflight_ioc().is_some();
+    let mut fills = ShutdownFills::new(oms);
     let now_ms = clock.now_unix_ms();
     if let Err(err) = api.cancel_all(now_ms).await {
         tracing::error!(error = %err, "cancel_all error during shutdown");
@@ -336,7 +336,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     for _ in 0..10 {
         let t = clock.now_unix_ms();
         let drain = api.drain_private(t).await;
-        apply_drained_fills(&drain, cfg, oms, journal, t)?;
+        fills.apply(&drain, cfg, oms, journal, t)?;
         if matches!(api.active_orders_count(t).await, Ok(0)) {
             drained = true;
             break;
@@ -346,9 +346,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         }
     }
 
-    let mut filled_ioc = resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock)
-        .await?
-        .filled_ioc;
+    resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, &mut fills, false, clock).await?;
 
     // Check authoritative REST position and flatten any residual with up to 3 bounded reduce-only IOCs.
     let dust = cfg.arm.dust_tolerance();
@@ -358,11 +356,9 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     for attempt in 0..3 {
         let t = clock.now_unix_ms();
         let drain = api.drain_private(t).await;
-        apply_drained_fills(&drain, cfg, oms, journal, t)?;
-        let expect_flat = filled_ioc
-            || oms.position_qty().abs() <= dust
-            || drain.position.is_some_and(|p| p.abs() <= dust);
-        let position = shutdown_position(api, clock, after_ioc, expect_flat, dust)
+        fills.apply(&drain, cfg, oms, journal, t)?;
+        let expected = fills.expected(&drain, oms.position_qty(), dust)?;
+        let position = shutdown_position(api, clock, fills.after_ioc(), expected, dust)
             .await
             .context("shutdown position read failed")?;
         let t = clock.now_unix_ms();
@@ -379,9 +375,8 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
             }
             let t = clock.now_unix_ms();
             drained = matches!(api.active_orders_count(t).await, Ok(0));
-            filled_ioc |= resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock)
-                .await?
-                .filled_ioc;
+            resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, &mut fills, false, clock)
+                .await?;
             continue;
         }
         // Confirm once via REST before the first IOC, even if WS reported zero.
@@ -450,10 +445,6 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
             .place_reduce_only_ioc(side, limit_px, qty, t, &mut on_signed)
             .await;
         let t = clock.now_unix_ms();
-        after_ioc = matches!(
-            res,
-            PlaceOutcome::Accepted { .. } | PlaceOutcome::Uncertain { .. }
-        );
         match res {
             PlaceOutcome::Accepted { coi } => {
                 oms.record_inflight_ioc(coi, side, qty, false, t);
@@ -491,12 +482,11 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
         if sleep_step {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        fills.track_submission(oms);
         let t_post = clock.now_unix_ms();
         let drain_post = api.drain_private(t_post).await;
-        apply_drained_fills(&drain_post, cfg, oms, journal, t_post)?;
-        filled_ioc |= resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, false, clock)
-            .await?
-            .filled_ioc;
+        fills.apply(&drain_post, cfg, oms, journal, t_post)?;
+        resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, &mut fills, false, clock).await?;
     }
 
     // Discard the entire count/lookup pass if an intent is too young.
@@ -505,14 +495,20 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     let (open_orders, missing, orders_quiet) = loop {
         let t = clock.now_unix_ms();
         let first = api.drain_private(t).await;
-        apply_drained_fills(&first, cfg, oms, journal, t)?;
+        fills.apply(&first, cfg, oms, journal, t)?;
         let count = api.final_active_orders_count(t).await;
         let after = api.drain_private(clock.now_unix_ms()).await;
-        apply_drained_fills(&after, cfg, oms, journal, clock.now_unix_ms())?;
-        let lookups =
-            resolve_tracked_cois_at_shutdown(cfg, api, oms, journal, matches!(count, Ok(0)), clock)
-                .await?;
-        filled_ioc |= lookups.filled_ioc;
+        fills.apply(&after, cfg, oms, journal, clock.now_unix_ms())?;
+        let lookups = resolve_tracked_cois_at_shutdown(
+            cfg,
+            api,
+            oms,
+            journal,
+            &mut fills,
+            matches!(count, Ok(0)),
+            clock,
+        )
+        .await?;
         let quiet = lookups.quiet
             && first.ws_ready
             && first.stream_lost_events == 0
@@ -532,8 +528,8 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     let final_pos = shutdown_position(
         api,
         clock,
-        after_ioc,
-        filled_ioc || saw_flat || oms.position_qty().abs() <= dust,
+        fills.after_ioc(),
+        (fills.full(dust) || saw_flat || oms.position_qty().abs() <= dust).then_some(0.0),
         dust,
     )
     .await;
@@ -548,8 +544,9 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
 
     let last = api.drain_private(clock.now_unix_ms()).await;
     let end_ms = clock.now_unix_ms();
-    apply_drained_fills(&last, cfg, oms, journal, end_ms)?;
+    fills.apply(&last, cfg, oms, journal, end_ms)?;
     let quiet = !unidentified_ioc
+        && !fills.has_new_exposure(dust)
         && orders_quiet
         && quiet_snapshot(&last)
         && last.position.is_none_or(|p| p.abs() <= dust);
@@ -649,7 +646,8 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         let drain = api.drain_private(t).await;
         cold_start &= !drain.ws_ready && no_private_updates(&drain);
         let expect_flat = filled_ioc || drain.position.is_some_and(|p| p.abs() <= dust);
-        let pos = shutdown_position(api, clock, after_ioc, expect_flat, dust).await?;
+        let pos =
+            shutdown_position(api, clock, after_ioc, expect_flat.then_some(0.0), dust).await?;
         if pos.abs() <= dust {
             break;
         }
@@ -745,7 +743,7 @@ pub(in crate::runtime::runners::lighter_queue) async fn flatten_once_with_api(
         api,
         clock,
         after_ioc,
-        filled_ioc || before.position.is_some_and(|p| p.abs() <= dust),
+        (filled_ioc || before.position.is_some_and(|p| p.abs() <= dust)).then_some(0.0),
         dust,
     )
     .await?;

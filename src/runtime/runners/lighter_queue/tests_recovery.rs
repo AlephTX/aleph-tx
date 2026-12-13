@@ -28,20 +28,21 @@ async fn run_session(
 
 const START: u64 = 1_800_000_000_000;
 
+async fn one_tick_shutdown(
+    cfg: &LighterQueueMmConfig,
+    api: &MockVenueApi,
+) -> Result<serde_json::Value> {
+    let steps = VecDeque::from([(1100, 690.0, 690.2, None)]);
+    run_session(cfg, api, START, steps, 1).await
+}
+
 async fn disturbed_shutdown(reads: (usize, usize), snap: PrivateDrainSnapshot) {
     let dir = temp_dir("shutdown_disturbed");
     let cfg = sample_config(&dir);
     let api = MockVenueApi::new(50.0, (690.00, 690.20));
     let fills = snap.new_fills.len();
     api.state.lock().drain_after_reads = Some((reads, snap));
-    let result = run_session(
-        &cfg,
-        &api,
-        START,
-        VecDeque::from([(1_100, 690.00, 690.20, None)]),
-        1,
-    )
-    .await;
+    let result = one_tick_shutdown(&cfg, &api).await;
     assert!(result.is_err(), "shutdown ignored new evidence");
     assert!(api.state.lock().drain_after_reads.is_none());
     let log = std::fs::read_to_string(&cfg.journal_path).expect("read journal");
@@ -434,14 +435,7 @@ async fn shutdown_replica(reads: Vec<Result<f64>>, ok: bool) -> (usize, Duration
         st.ioc_fill = true;
     }
     let start = tokio::time::Instant::now();
-    let result = run_session(
-        &cfg,
-        &api,
-        START,
-        VecDeque::from([(1100, 690.0, 690.2, None)]),
-        1,
-    )
-    .await;
+    let result = one_tick_shutdown(&cfg, &api).await;
     let st = api.state.lock();
     assert_eq!(st.iocs, 1, "never duplicate the filled IOC");
     assert_eq!(result.is_ok(), ok);
@@ -563,14 +557,7 @@ async fn shutdown_terminal_without_ws_distinguishes_rounding_from_one_lot_remain
             }
         }
         let start = tokio::time::Instant::now();
-        let result = run_session(
-            &cfg,
-            &api,
-            START,
-            VecDeque::from([(1100, 690.0, 690.2, None)]),
-            1,
-        )
-        .await;
+        let result = one_tick_shutdown(&cfg, &api).await;
         assert_eq!(api.state.lock().iocs, expected_iocs);
         assert_eq!(result.unwrap()["final_pos_qty"], 0.0);
         assert_eq!(
@@ -631,5 +618,179 @@ async fn flatten_once_tolerates_evicted_accepted_ioc_when_verified_flat() {
         .expect("flatten_once must tolerate NotFoundOnVenue for accepted IOC when flat");
     assert_eq!(report["status"], "flat_verified");
     assert_eq!(api.state.lock().iocs, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flatten_once_full_receipt_waits_for_rest_without_fresh_ws_position() {
+    use crate::exchanges::lighter::position::PositionBehindWatermark;
+
+    let dir = temp_dir("once_receipt_only");
+    let cfg = sample_config(&dir);
+    for cold in [false, true] {
+        // Use the production 600 ms delay. The read budget after that is 2 s.
+        for (behind, repeats, converge_ms) in [
+            (false, 0, Some(0)),
+            (false, 2, Some(500)),
+            (true, 1, Some(250)),
+            (false, 12, None),
+            (true, 12, None),
+        ] {
+            let api = MockVenueApi::new(50.0, (690.0, 690.2));
+            {
+                let mut st = api.state.lock();
+                st.ws_cold = cold;
+                st.position = 0.04;
+                // Full terminal receipt, no WS fill or independent WS position.
+                st.first_ioc_receipt = Some(0.04);
+                st.positions = VecDeque::from([Ok(0.04), Ok(0.04)]);
+                st.positions.extend((0..repeats).map(|_| {
+                    if behind {
+                        Err(PositionBehindWatermark.into())
+                    } else {
+                        Ok(0.04)
+                    }
+                }));
+            }
+            let start = tokio::time::Instant::now();
+            let clock = ManualClock::new(START);
+            let result = super::super::live::flatten_once_with_api(&cfg, &api, &clock, true).await;
+            let st = api.state.lock();
+            assert_eq!(st.iocs, 1, "cold={cold} behind={behind} repeats={repeats}");
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(600 + converge_ms.unwrap_or(2000))
+            );
+            if converge_ms.is_some() {
+                let report = result.unwrap();
+                assert_eq!(
+                    report["verification"],
+                    if cold { "rest" } else { "rest_and_ws" }
+                );
+                assert_eq!(report["after_pos"], 0.0);
+                assert_eq!(st.position_reads, 4 + repeats);
+            } else {
+                assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_before_first_ioc_retries_only_proven_replica_lag() {
+    use crate::exchanges::lighter::position::PositionBehindWatermark;
+    for (lag, expected_ms) in [(2, 500), (20, 2_000), (0, 0)] {
+        let dir = temp_dir("before_ioc");
+        let cfg = sample_config(&dir);
+        let api = MockVenueApi::new(50.0, (690.0, 690.2));
+        {
+            let mut st = api.state.lock();
+            st.position = 0.02;
+            st.positions.push_back(Ok(0.0));
+            st.drain_after_reads = Some(((2, 1), late_fill()));
+            if lag == 0 {
+                st.positions.push_back(Err(anyhow::anyhow!("unavailable")));
+            } else {
+                st.positions
+                    .extend((0..lag).map(|_| Err(PositionBehindWatermark.into())));
+            }
+        }
+        let start = tokio::time::Instant::now();
+        let result = one_tick_shutdown(&cfg, &api).await;
+        assert!(api.state.lock().drain_after_reads.is_none());
+        assert_eq!(result.is_ok(), lag == 2, "{result:?}");
+        assert_eq!(api.state.lock().iocs, usize::from(lag == 2));
+        assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
+        assert_eq!(
+            ExecutionJournal::check_clean_restart(&cfg.journal_path).is_ok(),
+            lag == 2
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_full_receipt_then_maker_requires_independent_residual_evidence() {
+    for mode in [
+        "complete",
+        "before",
+        "receipt_only",
+        "gap",
+        "missing_time",
+        "old_rest",
+        "wrong_ws",
+        "foreign_maker",
+        "expired_ws",
+        "final",
+    ] {
+        for stale_zero in [true, false] {
+            verify_late_fill(mode, stale_zero).await;
+        }
+    }
+}
+
+async fn verify_late_fill(mode: &str, stale_zero: bool) {
+    let clean = matches!(mode, "complete" | "before") && !stale_zero;
+    let dir = temp_dir("maker_after_receipt");
+    let cfg = sample_config(&dir);
+    let api = MockVenueApi::new(50.0, (690.0, 690.2));
+    {
+        let mut st = api.state.lock();
+        // The mock's fallback cache must also return the old zero in stale cases.
+        st.position = if stale_zero { 0.04 } else { 0.06 };
+        st.positions = VecDeque::from([Ok(0.0), Ok(0.04)]);
+        if clean {
+            st.positions.extend([Ok(0.0), Ok(0.04)]);
+        } else if mode == "old_rest" && !stale_zero {
+            st.positions.extend((0..20).map(|_| Ok(0.04)));
+        }
+        st.first_ioc_receipt = Some(0.04);
+        let mut snap = late_fill();
+        let maker = &mut snap.new_fills[0];
+        let first = api.next_coi.load(Ordering::SeqCst);
+        maker.coi = Some(if mode == "foreign_maker" { 9 } else { first });
+        if mode != "receipt_only" {
+            let ioc = QueueFillEvent {
+                trade_id: 43,
+                coi: None,
+                side: QuoteSide::Ask,
+                size: 0.04,
+                ..maker.clone()
+            };
+            snap.new_fills.push(ioc);
+        }
+        snap.position = Some(if mode == "wrong_ws" { 0.04 } else { 0.02 });
+        snap.position_tx_time = (mode != "missing_time").then_some(START + 1100);
+        snap.stream_lost_events = usize::from(mode == "gap");
+        let mut proof = snap.clone();
+        proof.new_fills.clear();
+        proof.stream_lost_events = 0;
+        if mode == "expired_ws" || mode == "final" {
+            proof.position = None;
+        }
+        let mut before = PrivateDrainSnapshot {
+            ws_ready: true,
+            ..Default::default()
+        };
+        let mut final_drain = before.clone();
+        if mode == "before" {
+            before.new_fills.push(snap.new_fills.remove(0));
+        } else if mode == "final" {
+            final_drain.new_fills.push(snap.new_fills.remove(0));
+        }
+        st.ioc_drains = VecDeque::from([before, snap, proof, final_drain]);
+    }
+    let result = one_tick_shutdown(&cfg, &api).await;
+    assert_eq!(
+        result.is_ok(),
+        clean,
+        "{mode} stale={stale_zero} {result:?}"
+    );
+    assert_eq!(api.state.lock().iocs, 1 + usize::from(clean));
+    assert_eq!(
+        ExecutionJournal::check_clean_restart(&cfg.journal_path).is_ok(),
+        clean
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
