@@ -14,6 +14,7 @@ parquet partitions with an in-memory DuckDB capped at 2 GB / 2 threads.
 from __future__ import annotations
 
 import glob
+import heapq
 import math
 import re
 from bisect import bisect_left
@@ -689,6 +690,30 @@ def _has_trade_order(tape: dict[str, Any], rows: list[int]) -> bool:
         return True
     keys = _trade_keys(tape, rows)
     return keys is not None and len(set(keys.values())) == len(rows)
+
+
+class MakerInventory:
+    """Separate executed maker exposure from inventory visible when pricing a quote.
+
+    Receipt buckets are replayed one side at a time, so the two sides can
+    enqueue out of time order. Decisions advance monotonically. A receipt
+    exactly on a grid edge becomes visible only at the following decision.
+    """
+
+    def __init__(self) -> None:
+        self.total = 0.0
+        self._visible = 0.0
+        self._pending: list[tuple[int, float]] = []
+
+    def fill(self, receipt_ms: int, signed_qty: float) -> None:
+        self.total += signed_qty
+        heapq.heappush(self._pending, (receipt_ms, signed_qty))
+
+    def before(self, decision_ms: int) -> float:
+        while self._pending and self._pending[0][0] < decision_ms:
+            _, delta = heapq.heappop(self._pending)
+            self._visible += delta
+        return self._visible
 
 
 def maker_buckets(

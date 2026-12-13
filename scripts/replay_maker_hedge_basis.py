@@ -223,7 +223,7 @@ def simulate_maker_hedge(
     maker = lg.normalize_sorted_prints(trades)
     assert maker is not None
     t_end_ms = t0_ms + n * STEP_MS
-    pos_mk = 0.0  # base units on maker venue
+    inventory = lg.MakerInventory()
     pos_hd = 0.0
     cash = 0.0
     fees = 0.0
@@ -250,7 +250,9 @@ def simulate_maker_hedge(
         mb, ma, hb, ha, fb = mk_bid[k], mk_ask[k], hd_bid[k], hd_ask[k], bbar[k]
         if not (mb > 0 and ma > mb and hb > 0 and ha > hb and fb == fb):
             continue
-        q = pos_mk * mk_mid[k] / clip_usd
+        # q_max gates quotes at decision time. In-flight quotes can still fill.
+        decision_ms = t0_ms + (int(k) + 1) * STEP_MS
+        q = inventory.before(decision_ms) * mk_mid[k] / clip_usd
         # Lead-adjusted hedge touch: if the maker venue already moved away from fair, the
         # (slower) hedge venue is expected to follow by lead_beta of the gap during the delay.
         if lead_beta:
@@ -278,7 +280,7 @@ def simulate_maker_hedge(
                 # maker leg
                 cash -= side * qty * qp
                 fees += qty * qp * maker_fee_bps * 1e-4
-                pos_mk += side * qty
+                inventory.fill(tf, side * qty)
                 mk_notional += qty * qp
                 quote_filled = True
                 t_h = tf + hedge_delay_ms
@@ -329,8 +331,9 @@ def simulate_maker_hedge(
                     fills_bid += 1
                 else:
                     fills_ask += 1
-                max_q = max(max_q, abs(pos_mk * mk_mid[k] / clip_usd))
+                max_q = max(max_q, abs(inventory.total * mk_mid[k] / clip_usd))
     # Terminal drain at end of data with takers on both legs.
+    pos_mk = inventory.total
     eps = 1e-12
     idx_end = n - 1
     has_mk = abs(pos_mk) > eps

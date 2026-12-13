@@ -260,7 +260,7 @@ def simulate_shielded_maker_hedge(
     maker = lg.normalize_sorted_prints(mk_trades)
     assert maker is not None
     t_end_ms = t0_ms + n * STEP_MS
-    pos_mk = 0.0
+    inventory = lg.MakerInventory()
     pos_hd = 0.0
     cash = 0.0
     fees = 0.0
@@ -288,7 +288,9 @@ def simulate_shielded_maker_hedge(
         mb, ma, hb, ha, fb = mk_bid[k], mk_ask[k], hd_bid[k], hd_ask[k], bbar[k]
         if not (mb > 0 and ma > mb and hb > 0 and ha > hb and fb == fb):
             continue
-        q = pos_mk * mk_mid[k] / clip_usd
+        # q_max gates quotes at decision time. In-flight quotes can still fill.
+        decision_ms = t0_ms + (int(k) + 1) * STEP_MS
+        q = inventory.before(decision_ms) * mk_mid[k] / clip_usd
         quotes = []
         if q < q_max:
             cap = hb * math.exp(fb - (e0_bps + skew_bps * q) * 1e-4)
@@ -323,7 +325,7 @@ def simulate_shielded_maker_hedge(
                 quote_filled = True
                 qty = notional / qp
                 cash -= side * notional
-                pos_mk += side * qty
+                inventory.fill(tf, side * qty)
                 mk_notional += notional
                 if cross_stablecoin_bps:
                     fees += notional * cross_stablecoin_bps * 1e-4
@@ -367,6 +369,7 @@ def simulate_shielded_maker_hedge(
                 else:
                     fills_ask += 1
 
+    pos_mk = inventory.total
     eps = 1e-12
     idx_end = n - 1
     has_mk = abs(pos_mk) > eps

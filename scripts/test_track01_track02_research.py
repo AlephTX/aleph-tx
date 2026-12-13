@@ -1867,7 +1867,8 @@ class PrintCausalityTests(unittest.TestCase):
     """The two engines must honor the same receipt clock on a synthetic 1200 ms tape."""
 
     @staticmethod
-    def replay(engine, maker, hedge, *, fee=0.0, end_age=0, sizes=True, maker_keys=None, hedge_keys=None):
+    def replay(engine, maker, hedge, *, fee=0.0, end_age=0, sizes=True, maker_keys=None, hedge_keys=None,
+               delay=40, cap=4, skew=0.0):
         def tape(rows, keys):
             ts, px, sz = zip(*rows, strict=True)
             data = dict(ts=np.array(ts), px=np.array(px), sz=np.array(sz), sgn=np.full(len(ts), -1))
@@ -1875,8 +1876,8 @@ class PrintCausalityTests(unittest.TestCase):
                 data.update(sequence=np.array(keys[0]), trade_index=np.array(keys[1]))
             return data
 
-        mt = tape([(t, 98.0, sz) for t, sz in maker], maker_keys)
-        ht = hedge if isinstance(hedge, dict) else tape(hedge, hedge_keys)
+        mt = maker if isinstance(maker, dict) else tape([(t, 98.0, sz) for t, sz in maker], maker_keys)
+        ht = hedge if hedge is None or isinstance(hedge, dict) else tape(hedge, hedge_keys)
         if not sizes:
             del ht["sz"]
         n = 1200 // engine.STEP_MS
@@ -1887,14 +1888,49 @@ class PrintCausalityTests(unittest.TestCase):
         books = (bid, ask, age, hb, ha, ha_age)
         kw: dict[str, Any] = dict(t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01, hedge_delay_ms=40,
                   maker_taker_fee_bps=0.0, hedge_fee_bps=fee, warmup_steps=1,
-                  decision_steps=n - 1, max_age_steps=1, clip_usd=500.0, skew_bps=0.0)
+                  decision_steps=n - 1, max_age_steps=1, clip_usd=500.0, q_max=cap, skew_bps=skew)
         if engine is mh:
             return mh.simulate_maker_hedge(
-                *books, mt, hedge_prints=ht, improve=False, maker_delay_ms=40, maker_fee_bps=0.0, **kw,
+                *books, mt, hedge_prints=ht, improve=False, maker_delay_ms=delay, maker_fee_bps=0.0, **kw,
             )
         return sm.simulate_shielded_maker_hedge(
-            *books, bid, age, mt, ht, speedbump_ms=300, rtt_ms=40, shield_bps=1.5, **kw,
+            *books, bid, age, mt, ht, speedbump_ms=300, rtt_ms=delay, shield_bps=1.5, **kw,
         )
+
+    def test_quote_uses_only_fills_received_before_the_decision(self):
+        # Both engines decide at 300 ms. The new quote goes live at 340 ms.
+        for engine in (mh, sm):
+            for first, expected in ((299, 1), (300, 2), (301, 2), (339, 2)):
+                with self.subTest(engine=engine.__name__, first=first):
+                    row = self.replay(engine, [(first, 6.), (341, 6.)],
+                                      [(first + 41, 98., 6.), (382, 98., 6.)], cap=1)
+                    self.assertEqual(row["fills"], expected)
+                    self.assertEqual(row["terminal_maker_qty"], 5.0 * expected)
+                    self.assertEqual(row["terminal_hedge_qty"], -5.0 * expected)
+                    self.assertEqual(row["hedge_print_checked"], expected)
+
+    def test_quote_delay_spans_steps_and_terminal_keeps_all_executions(self):
+        for engine in (mh, sm):
+            # Decisions at 200..500 see no fills yet. At 600 the first fill is visible.
+            row = self.replay(engine, [(t, 6.) for t in (501, 601, 701, 801, 901)], None, delay=300, cap=1)
+            self.assertEqual(row["fills"], 4)
+            self.assertEqual(row["terminal_maker_qty"], 20.0)
+            self.assertEqual(row["terminal_hedge_qty"], -20.0)
+            immediate = self.replay(engine, [(299, 6.), (300, 6.)], None, delay=0, cap=1)
+            self.assertEqual(immediate["fills"], 1)
+
+    def test_skew_respects_receipt_order_across_sides_and_partial_fills(self):
+        # The ask fill arrives first, even when the bid side is replayed first.
+        for engine in (mh, sm):
+            mt = dict(ts=np.array([295, 315, 341]), sgn=np.array([1, -1, 1]),
+                      px=np.array([102.5, 99.5, 102.5]), sz=np.array([5., 5., 6.]))
+            row = self.replay(engine, mt, None, skew=200.)
+            self.assertEqual(row["fills"], 2)
+            self.assertEqual(row["maker_notional_usd"], 997.5)
+            # Only the first part of the bid is visible to the next decision.
+            partial = self.replay(engine, [(295, 1.), (322, 5.), (341, 6.)], None, cap=1)
+            self.assertEqual(partial["hedge_executions"], 3)
+            self.assertEqual(partial["maker_notional_usd"], 1000.0)
 
     def test_strict_coverage(self):
         maker = [(340, 6.0)]
