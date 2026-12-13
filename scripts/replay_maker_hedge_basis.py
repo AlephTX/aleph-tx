@@ -80,17 +80,6 @@ TAKER_FEE_BPS = {
 SETTLEMENT = {"arcus": "USDG", "lighter": "USDC", "lighter_robinhood": "USDG"}
 
 
-def _tick_from(prices) -> float:
-    import numpy as np
-
-    p = np.asarray(prices[np.isfinite(prices)][:20_000])
-    if len(p) < 2:
-        return 0.01
-    d = np.diff(np.unique(np.round(p, 8)))
-    d = d[d > 1e-9]
-    return float(d.min()) if len(d) else 0.01
-
-
 def simulate_maker_hedge(
     mk_bid, mk_ask, mk_age, hd_bid, hd_ask, hd_age,
     trades: dict[str, Any] | None,
@@ -524,7 +513,7 @@ def load_pair(con, lakehouse: Path, window: str, pair):
         "hedge_prints": hedge_prints,
         "cadence": {"maker": mg.cadence, "hedge": hg.cadence},
         "t0": t0,
-        "tick": _tick_from(mg.bid),
+        "tick": lg.warmup_tick(mg, WARMUP_MS),
         "continuous_10h": (t1 - t0) >= WARMUP_MS + DECISION_MS
         and max(mst["max_gap_ms"], hst["max_gap_ms"]) <= 60_000,
         "maker_prints": 0 if trades is None else int(len(trades["ts"])),

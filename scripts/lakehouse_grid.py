@@ -255,6 +255,17 @@ def build_grid(cols, stats, t0_ms: int, t1_ms: int, step_ms: int) -> Grid | None
     )
 
 
+def warmup_tick(grid: Grid, warmup_ms: int) -> float:
+    """Estimate the bid increment before the first quote, assuming 0.01 if no gap is observed."""
+    import numpy as np
+
+    # Slice by elapsed time first. Missing warmup bids never extend the window.
+    bids = grid.bid[:max(0, warmup_ms // grid.step_ms)]
+    gaps = np.diff(np.unique(np.round(bids[np.isfinite(bids)], 8)))
+    gaps = gaps[gaps > 1e-9]
+    return float(gaps.min()) if len(gaps) else 0.01
+
+
 def campaign_span(con, files: Sequence[str], market: str) -> tuple[int, int] | None:
     if not files:
         return None

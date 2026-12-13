@@ -130,17 +130,6 @@ def resolve_pairs(rwa_external_ref: bool = False) -> list[tuple[str, str, str, s
     return resolved
 
 
-def _tick_from(prices) -> float:
-    import numpy as np
-
-    p = np.asarray(prices[np.isfinite(prices)][:20_000])
-    if len(p) < 2:
-        return 0.01
-    d = np.diff(np.unique(np.round(p, 8)))
-    d = d[d > 1e-9]
-    return float(d.min()) if len(d) else 0.01
-
-
 def simulate_shielded_maker_hedge(
     mk_bid,
     mk_ask,
@@ -538,7 +527,8 @@ def load_pair_data(con, lakehouse: Path, cid: str, pair, raw_cache: dict | None 
         return None
     mt = get_tr(mv, mm)
     ht = get_tr(hv, hm)
-    return {"mk": mg, "hd": hg, "ref": rg, "mt": mt, "ht": ht, "t0": t0, "tick": _tick_from(mg.bid)}
+    return {"mk": mg, "hd": hg, "ref": rg, "mt": mt, "ht": ht,
+            "t0": t0, "tick": lg.warmup_tick(mg, WARMUP_MS)}
 
 
 def eval_pair_variant(

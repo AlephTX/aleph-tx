@@ -1966,6 +1966,29 @@ class PrintCausalityTests(unittest.TestCase):
             self.assertEqual(row["max_abs_clips_order_ambiguous"], ambiguous)
             self.assertEqual(row["hedge_executions"], 3)
 
+    def test_maker_tick_is_frozen_before_quotes_in_both_loaders(self):
+        # One leading gap. Filtering before slicing would pull the first decision
+        # into warmup. Neither it nor a later tighter level may change the tick.
+        for engine in (mh, sm):
+            warm = engine.WARMUP_MS // engine.STEP_MS
+            for last, future, expected in ((100., 100.1, 0.01), (100.25, 100.01, 0.25)):
+                bid = np.array([100., last, future, 100.001])
+                cols = dict(b=np.array([1, warm - 1, warm, warm + 1]), bid=bid, ask=bid + 0.04,
+                            bsz=np.ones(4), asz=np.ones(4))
+                with (
+                    self.subTest(engine=engine.__name__, last=last),
+                    patch.object(lg, "campaign_files", return_value=[]),
+                    patch.object(lg, "campaign_span", return_value=(0, 2 * engine.WARMUP_MS)),
+                    patch.object(lg, "load_bucket_rows", return_value=(cols, {"raw_events": 4, "max_gap_ms": 0})),
+                    patch.object(lg, "load_trades", return_value=None),
+                ):
+                    if engine is mh:
+                        data = mh.load_pair(None, Path(), "w19", mh.PAIRS[0])
+                    else:
+                        data = sm.load_pair_data(None, Path(), "synthetic", sm.COHORT_B_PAIRS[0])
+                    assert data is not None
+                    self.assertAlmostEqual(data["tick"], expected)
+
     def test_quote_uses_only_fills_received_before_the_decision(self):
         # Both engines decide at 300 ms. The new quote goes live at 340 ms.
         for engine in (mh, sm):
