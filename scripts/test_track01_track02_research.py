@@ -8,6 +8,7 @@ import math
 import sys
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -1868,7 +1869,7 @@ class PrintCausalityTests(unittest.TestCase):
 
     @staticmethod
     def replay(engine, maker, hedge, *, fee=0.0, end_age=0, sizes=True, maker_keys=None, hedge_keys=None,
-               delay=40, cap=4, skew=0.0):
+               delay=40, cap=4, skew=0.0, clip_usd=500.0, maker_fee=0.0):
         def tape(rows, keys):
             ts, px, sz = zip(*rows, strict=True)
             data = dict(ts=np.array(ts), px=np.array(px), sz=np.array(sz), sgn=np.full(len(ts), -1))
@@ -1888,10 +1889,10 @@ class PrintCausalityTests(unittest.TestCase):
         books = (bid, ask, age, hb, ha, ha_age)
         kw: dict[str, Any] = dict(t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01, hedge_delay_ms=40,
                   maker_taker_fee_bps=0.0, hedge_fee_bps=fee, warmup_steps=1,
-                  decision_steps=n - 1, max_age_steps=1, clip_usd=500.0, q_max=cap, skew_bps=skew)
+                  decision_steps=n - 1, max_age_steps=1, clip_usd=clip_usd, q_max=cap, skew_bps=skew)
         if engine is mh:
             return mh.simulate_maker_hedge(
-                *books, mt, hedge_prints=ht, improve=False, maker_delay_ms=delay, maker_fee_bps=0.0, **kw,
+                *books, mt, hedge_prints=ht, improve=False, maker_delay_ms=delay, maker_fee_bps=maker_fee, **kw,
             )
         return sm.simulate_shielded_maker_hedge(
             *books, bid, age, mt, ht, speedbump_ms=300, rtt_ms=delay, shield_bps=1.5, **kw,
@@ -2605,6 +2606,51 @@ class PrintCausalityTests(unittest.TestCase):
                 ),
                 99.0,
             )
+
+    def test_maker_quote_rows_filters_unconflicted_same_receipt_copy_and_preserves_conflicts(self):
+        canonical = dict(ts=250, sgn=-1, px=98., sz=6., sequence=1, trade_index=0, _trade_id="mk-1",
+                         _transaction_time_us=240000, _raw_source="arcus_trades", _filename="canon.parquet")
+        copy = dict(canonical, _raw_source=None, _filename="legacy.parquet")
+
+        def resolve(*events):
+            data = {k: np.array([row[k] for row in events]) for k in canonical}
+            return lg.resolve_trade_identities(data, market="QQQ-USD")
+
+        def fills(tape):
+            stop = int(np.searchsorted(tape["ts"], 251))
+            return [row[1:] for row in lg.maker_quote_rows(tape, 0, stop, 1, 100., 1000.)]
+
+        def replay(engine, tape):
+            return self.replay(engine, tape, [(300, 101., 10.)], fee=4., maker_fee=2., clip_usd=1000.)
+
+        # Keep the copy for audit, but consume only one 588 USD fill in either engine.
+        single = [(588., True, True, None)]
+        baseline = resolve(canonical)
+        for events in ((canonical, copy), (copy, canonical)):
+            out = resolve(*events)
+            self.assertEqual(int(out["same_receipt_copy"].sum()), 1)
+            self.assertEqual(fills(out), single)
+            for engine in (mh, sm):
+                result = replay(engine, out)
+                self.assertEqual(result, replay(engine, baseline))
+                self.assertEqual(result["maker_notional_usd"], 588.)
+                self.assertEqual(result["hedge_print_checked"], 1)
+                if engine is mh:
+                    self.assertFalse(result["max_abs_clips_order_ambiguous"])
+
+        # The canonical or legacy scope can contradict itself. At equal source
+        # keys the first payload seen must not select a different fill amount.
+        for conflict in (dict(copy, px=99.), dict(canonical, _transaction_time_us=240001)):
+            for events in permutations((canonical, copy, conflict)):
+                out = resolve(*events)
+                self.assertTrue(out["identity_conflict"].any())
+                self.assertEqual(fills(out), [(1000., False, False, 588.)])
+            late = resolve(canonical, copy, dict(conflict, ts=260))
+            self.assertTrue(late["identity_conflict"].any())
+            self.assertEqual(fills(late), single)
+
+        distinct = resolve(canonical, dict(canonical, sequence=2, _trade_id="mk-2"))
+        self.assertEqual(fills(distinct), [*single, (412., True, True, None)])
 
 
 if __name__ == "__main__":

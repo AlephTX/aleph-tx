@@ -541,6 +541,8 @@ def resolve_trade_identities(
                     elif (
                         ts_arr[i] == ts_arr[j] and (not venue or v == venue) and (not source or src == source)
                         and rank[1] != (-1, -1) and rank[1] == other_rank[1]
+                        # A conflicting canonical row cannot prove equivalence at this receipt.
+                        and conflict_at[j] > ts_arr[i]
                         and _payloads_match(payload, other_payload)
                     ):
                         # Same identity, receipt, exact source key and payload:
@@ -675,6 +677,14 @@ def _identity_excluded(tape: dict[str, Any], row: int, through_ms: int) -> bool:
     )
 
 
+def _is_audit_copy(tape: dict[str, Any], row: int, through_ms: int) -> bool:
+    """A matching copy adds no volume until a contradiction is visible."""
+    copies = tape.get("same_receipt_copy")
+    conflicts = tape.get("identity_conflict_at_ms")
+    return (copies is not None and bool(copies[row]) and conflicts is not None
+            and int(conflicts[row]) > through_ms)
+
+
 def _trade_keys(tape: dict[str, Any], rows: list[int]) -> dict[int, tuple[int, int]] | None:
     keys = {}
     for i in rows:
@@ -757,8 +767,17 @@ def maker_quote_rows(
         end = pos + 1
         while end < len(rows) and tape["ts"][rows[end]] == ts:
             end += 1
-        group = rows[pos:end].tolist()
-        has_excluded = any(_identity_excluded(tape, i, ts) for i in group)
+        group = []
+        has_excluded = False
+        for i in rows[pos:end].tolist():
+            if _identity_excluded(tape, i, ts):
+                if _is_audit_copy(tape, i, ts):
+                    continue
+                has_excluded = True
+            group.append(i)
+        pos = end
+        if not group:
+            continue
         # Check the entire group before clipping. Economically identical prints
         # are interchangeable for hedging but not on either side of an opposite fill.
         keyed = not has_excluded and (len(group) == 1 or _distinct_keys(tape, group))
@@ -780,7 +799,6 @@ def maker_quote_rows(
                 correction = (updated - spent) - adjusted
                 spent = updated
                 yield row, filled, ordered, keyed, None if first is None else min(first, filled)
-        pos = end
 
 
 def maker_bucket_peak(
@@ -872,8 +890,7 @@ def match_exclusive_hedge_prints(
                 if sides is None or int(sides[i]) > evidence_through_ms:
                     continue
             if _identity_excluded(hp, i, evidence_through_ms):
-                copies = hp.get("same_receipt_copy")
-                if copies is None or not copies[i] or int(hp["identity_conflict_at_ms"][i]) <= evidence_through_ms:
+                if not _is_audit_copy(hp, i, evidence_through_ms):
                     blocked.append(i)
                 continue
             sz = float(hp["sz"][i])
