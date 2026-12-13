@@ -324,8 +324,9 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     journal: &mut SessionJournal<'_>,
     clock: &C,
     sleep_step: bool,
+    carried: Option<ShutdownFills>,
 ) -> Result<f64> {
-    let mut fills = ShutdownFills::new(oms);
+    let mut fills = carried.unwrap_or_else(|| ShutdownFills::new(oms));
     let now_ms = clock.now_unix_ms();
     if let Err(err) = api.cancel_all(now_ms).await {
         tracing::error!(error = %err, "cancel_all error during shutdown");
@@ -547,6 +548,7 @@ pub(super) async fn perform_clean_shutdown<C: Clock>(
     fills.apply(&last, cfg, oms, journal, end_ms)?;
     let quiet = !unidentified_ioc
         && !fills.has_new_exposure(dust)
+        && !fills.pending_residual()
         && orders_quiet
         && quiet_snapshot(&last)
         && last.position.is_none_or(|p| p.abs() <= dust);

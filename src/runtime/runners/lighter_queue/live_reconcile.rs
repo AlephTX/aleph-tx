@@ -138,7 +138,7 @@ pub(super) async fn reconcile_inflight_orders(
     journal: &mut SessionJournal<'_>,
     priv_snap: &PrivateDrainSnapshot,
     now_ms: u64,
-) -> Result<()> {
+) -> Result<Option<ShutdownFills>> {
     for side in [QuoteSide::Bid, QuoteSide::Ask] {
         let slot_copy = match side {
             QuoteSide::Bid => oms.bid_slot().clone(),
@@ -231,7 +231,10 @@ pub(super) async fn reconcile_inflight_orders(
                 avg_price,
             }) => {
                 let post_drain = api.drain_private(now_ms).await;
-                apply_drained_fills(&post_drain, cfg, oms, journal, now_ms)?;
+                let mut fills = ShutdownFills::new(oms);
+                let dust = cfg.arm.dust_tolerance();
+                fills.observe_receipt(oms, ioc.coi, filled_qty, dust);
+                fills.apply(&post_drain, cfg, oms, journal, now_ms)?;
                 resolve_terminal(
                     oms,
                     journal,
@@ -241,6 +244,16 @@ pub(super) async fn reconcile_inflight_orders(
                     status,
                     (filled_qty, avg_price),
                 )?;
+                // Persist the terminal outcome once, but never release stale OMS
+                // inventory to the next strategy tick before its fill is accounted.
+                if let (Some(q), Some(tracked)) = (filled_qty, &fills.ioc)
+                    && (!q.is_finite() || (q - tracked.filled_qty).abs() > dust)
+                {
+                    if !q.is_finite() || q < tracked.filled_qty {
+                        fills.maker_delta = None;
+                    }
+                    return Ok(Some(fills));
+                }
             }
             Ok(OrderLookupStatus::NotFoundOnVenue)
                 if now_ms.saturating_sub(ioc.sent_at_ms) >= INFLIGHT_STALE_RECONCILE_MS =>
@@ -258,7 +271,7 @@ pub(super) async fn reconcile_inflight_orders(
             _ => {}
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // A terminal receipt vetoes another IOC even before the private fill is visible.
@@ -266,7 +279,7 @@ pub(super) async fn reconcile_inflight_orders(
 pub(super) struct ShutdownFills {
     makers: [Option<i64>; 2],
     ioc: Option<InflightIoc>,
-    full_receipt: bool,
+    receipt_target: Option<f64>,
     maker_delta: Option<f64>,
 }
 
@@ -275,7 +288,7 @@ impl ShutdownFills {
         Self {
             makers: [oms.bid_slot().coi(), oms.ask_slot().coi()],
             ioc: oms.inflight_ioc().cloned(),
-            full_receipt: false,
+            receipt_target: None,
             maker_delta: Some(0.0),
         }
     }
@@ -301,6 +314,13 @@ impl ShutdownFills {
                 self.maker_delta = None;
             } else if fill.coi == Some(ioc.coi) && fill.side == ioc.side {
                 ioc.filled_qty += fill.size;
+                // A later private trade can contradict a partial terminal receipt.
+                // A REST replica echoing its old remainder must not authorize another IOC.
+                if self.receipt_target.is_some_and(|remaining| {
+                    ioc.filled_qty + remaining.abs() > ioc.qty + cfg.arm.dust_tolerance()
+                }) {
+                    self.maker_delta = None;
+                }
             } else if fill.coi == maker {
                 if let Some(q) = &mut self.maker_delta {
                     *q += delta;
@@ -316,9 +336,41 @@ impl ShutdownFills {
         // A rejected submission must not erase a previously proven residual.
         if let Some(ioc) = oms.inflight_ioc() {
             self.ioc = Some(ioc.clone());
-            self.full_receipt = false;
+            self.receipt_target = None;
             self.maker_delta = Some(0.0);
         }
+    }
+
+    fn observe_receipt(&mut self, oms: &LighterQueueOms, coi: i64, filled: Option<f64>, dust: f64) {
+        let (Some(ioc), Some(q)) = (&self.ioc, filled) else {
+            return;
+        };
+        if ioc.coi != coi || q <= ioc.filled_qty + dust {
+            return;
+        }
+        // The venue reports a cumulative quantity. Never subtract it again from
+        // a position that can already include some or all of the fills.
+        let sign = if ioc.side == QuoteSide::Ask {
+            1.0
+        } else {
+            -1.0
+        };
+        let pending = sign * (ioc.qty - ioc.filled_qty);
+        if !q.is_finite()
+            || q > ioc.qty + dust
+            || (!self.has_new_exposure(dust) && (oms.position_qty() - pending).abs() > dust)
+        {
+            self.maker_delta = None;
+        }
+        self.receipt_target = Some(if ioc.qty - q <= dust {
+            0.0
+        } else {
+            sign * (ioc.qty - q)
+        });
+    }
+
+    pub(super) fn pending_residual(&self) -> bool {
+        self.receipt_target.is_some_and(|q| q != 0.0)
     }
 
     pub(super) fn after_ioc(&self) -> bool {
@@ -330,7 +382,7 @@ impl ShutdownFills {
     }
 
     pub(super) fn full(&self, dust: f64) -> bool {
-        self.full_receipt
+        self.receipt_target == Some(0.0)
             || self
                 .ioc
                 .as_ref()
@@ -347,7 +399,7 @@ impl ShutdownFills {
             let flat = self.full(dust)
                 || position.abs() <= dust
                 || snap.position.is_some_and(|p| p.abs() <= dust);
-            return Ok(flat.then_some(0.0));
+            return Ok(self.receipt_target.or(flat.then_some(0.0)));
         }
         // Only the current ready WS proof counts. The adapter rejects snapshots
         // older than either fill. REST must independently agree before resizing.
@@ -440,15 +492,7 @@ pub(super) async fn resolve_tracked_cois_at_shutdown<C: Clock>(
                 checks.quiet &= quiet_snapshot(&post_drain);
                 // A terminal receipt can precede both the WS fill and the REST
                 // position update. It can veto a duplicate, never prove flat.
-                if let Some(ioc) = oms.inflight_ioc()
-                    && ioc.coi == coi
-                    && filled_qty.is_some_and(|q| {
-                        q.is_finite()
-                            && q + cfg.arm.dust_tolerance() >= ioc.qty.max(oms.position_qty().abs())
-                    })
-                {
-                    fills.full_receipt = true;
-                }
+                fills.observe_receipt(oms, coi, filled_qty, cfg.arm.dust_tolerance());
                 fills.apply(&post_drain, cfg, oms, journal, t)?;
                 resolve_terminal(oms, journal, coi, None, t, status, (filled_qty, avg_price))?;
             }

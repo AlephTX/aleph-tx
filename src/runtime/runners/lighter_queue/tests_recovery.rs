@@ -794,3 +794,6 @@ async fn verify_late_fill(mode: &str, stale_zero: bool) {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[path = "tests_receipt.rs"]
+mod receipt;

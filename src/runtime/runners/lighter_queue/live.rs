@@ -396,6 +396,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         meta_pre_close(cfg, ms)
     };
     let mut exit_reason = "shutdown_signal";
+    let mut pending_receipt = None;
 
     let loop_result: Result<()> = async {
         'session: while !latch.is_triggered() {
@@ -421,7 +422,12 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
             }
 
             // Reconcile any tracked maker slot or inflight IOC whose WS state needs venue lookup.
-            reconcile_inflight_orders(cfg, api, &mut oms, journal, &priv_snap, now_ms).await?;
+            pending_receipt =
+                reconcile_inflight_orders(cfg, api, &mut oms, journal, &priv_snap, now_ms).await?;
+            if pending_receipt.is_some() {
+                exit_reason = "ioc_receipt_pending_fill";
+                break;
+            }
 
             journal.check()?;
 
@@ -540,7 +546,17 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
     }
 
     // 6. Mandatory fail-closed clean shutdown (cancel all, reconcile, flatten residual, verify flat).
-    let shutdown_res = perform_clean_shutdown(cfg, api, &mut oms, journal, clock, sleep_step).await;
+    let private_fill_gap = pending_receipt.is_some();
+    let shutdown_res = perform_clean_shutdown(
+        cfg,
+        api,
+        &mut oms,
+        journal,
+        clock,
+        sleep_step,
+        pending_receipt,
+    )
+    .await;
 
     let shutdown_res = shutdown_res.map_err(|err| {
         let stamp = journal_ns_from_ms(clock.now_unix_ms());
@@ -567,7 +583,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         "last_observed_equity_usd": last_observed_equity,
         "reconcile_failures": reconcile_failures,
         "consecutive_reconcile_failures": consecutive_reconcile_failures,
-        "realized_pnl_usd": oms.realized_pnl_usd(),
+        "realized_pnl_usd": (!private_fill_gap).then(|| oms.realized_pnl_usd()),
         "final_pos_qty": shutdown_res.as_ref().copied().unwrap_or_else(|_| oms.position_qty()),
         "counters": oms.counters,
         "defense_state": oms.defense_state().as_str(),
