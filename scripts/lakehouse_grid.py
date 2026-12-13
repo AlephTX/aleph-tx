@@ -14,10 +14,16 @@ parquet partitions with an in-memory DuckDB capped at 2 GB / 2 threads.
 from __future__ import annotations
 
 import glob
+import math
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
+
+if TYPE_CHECKING:
+    import numpy as np
 
 TEN_HOURS_MS = 36_000_000
 
@@ -259,26 +265,587 @@ def campaign_span(con, files: Sequence[str], market: str) -> tuple[int, int] | N
     return int(r[0]), int(r[1])
 
 
-def load_trades(con, files: Sequence[str], market: str, t0_ms: int, t1_ms: int):
-    """Return numpy columns (ts, side_sign, px, sz) for public prints; side_sign=+1 buy aggressor."""
+def _opt_int(arr: Any, idx: int, *, np_mod: Any) -> int | None:
+    if arr is None:
+        return None
+    val = arr[idx]
+    if val is np_mod.ma.masked:
+        return None
+    if val is None or (isinstance(val, (float, np_mod.floating)) and not math.isfinite(float(val))):
+        return None
+    return int(val)
+
+
+def _opt_decimal(arr: Any, idx: int, *, np_mod: Any) -> Decimal | None:
+    if arr is None:
+        return None
+    val = arr[idx]
+    if val is np_mod.ma.masked:
+        return None
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return None
+    text = val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else str(val)
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return Decimal(text).normalize()
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _opt_str_np(arr: Any, idx: int, *, np_mod: Any) -> str | None:
+    if arr is None:
+        return None
+    val = arr[idx]
+    if val is np_mod.ma.masked:
+        return None
+    if val is None or (isinstance(val, (float, np_mod.floating)) and not math.isfinite(float(val))):
+        return None
+    text = val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else str(val)
+    text = text.strip()
+    return text if text else None
+
+
+def _decimal_or_float_match(d1: Decimal | None, f1: float, d2: Decimal | None, f2: float) -> bool:
+    if f1 != f2:
+        return False
+    if d1 is not None and d2 is not None:
+        return d1 == d2
+    if d1 is not None:
+        try:
+            return d1 == Decimal(str(f2)).normalize()
+        except (InvalidOperation, ValueError):
+            return False
+    if d2 is not None:
+        try:
+            return d2 == Decimal(str(f1)).normalize()
+        except (InvalidOperation, ValueError):
+            return False
+    return True
+
+
+def _payloads_match(p1: tuple[Any, ...], p2: tuple[Any, ...]) -> bool:
+    tx1, src1, sgn1, px1, sz1, px_d1, sz_d1 = p1
+    tx2, src2, sgn2, px2, sz2, px_d2, sz_d2 = p2
+    return (
+        tx1 == tx2
+        and src1 == src2
+        and sgn1 == sgn2
+        and _decimal_or_float_match(px_d1, px1, px_d2, px2)
+        and _decimal_or_float_match(sz_d1, sz1, sz_d2, sz2)
+    )
+
+
+def _trade_key(tape: dict[str, Any], i: int) -> tuple[int, int] | None:
+    """A masked, fractional or negative value cannot establish source order."""
+    import numpy as np
+
+    seq, idx = tape.get("sequence"), tape.get("trade_index")
+    if seq is None or idx is None:
+        return None
+    if np.asanyarray(seq).dtype.kind not in "iu" or np.asanyarray(idx).dtype.kind not in "iu":
+        return None
+    a, b = seq[i], idx[i]
+    if a is np.ma.masked or b is np.ma.masked or a < 0 or b < 0:
+        return None
+    return int(a), int(b)
+
+
+def _overlap_times(files: list[str | None], ts: Any) -> dict[str | None, int]:
+    """First receipt proving each shard overlaps another, in receipt order."""
+    times: dict[str | None, list[int]] = {}
+    for fn, t in zip(files, ts, strict=True):
+        times.setdefault(fn, []).append(int(t))
+    overlap: dict[str | None, int] = {}
+    names = list(times)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            # A has the earlier start. The overlap becomes observable only when
+            # A actually prints at or beyond B's first receipt.
+            j = bisect_left(times[a], times[b][0])
+            if a is None or b is None:
+                at = times[b][0]  # Unknown shard cannot prove disjointness.
+            elif j == len(times[a]):
+                continue
+            else:
+                at = times[a][j]
+            for fn in (a, b):
+                overlap[fn] = min(at, overlap.get(fn, at))
+    return overlap
+
+
+def resolve_trade_identities(
+    raw: dict[str, Any],
+    *,
+    market: str = "",
+    duplicate_file_inputs: bool = False,
+) -> dict[str, Any]:
+    """Deduplicate identical multi-shard print copies and flag conflicted or unproven identities.
+
+    Enforces the Track 02 source-identity contract across merged shards before time slicing:
+      1. Identity scope: ``(venue, raw_source, market, trade_id)`` (plus ``source_time_ms`` when
+         ``raw_source == 'hyperliquid_trades'`` and non-null).
+      2. Identical duplicates: matching raw exchange timestamp, side, price, and size collapse to
+         the earliest receipt record; later copies cannot become new volume.
+      3. Conflicting payloads on the same identity scope record a conflict and mark the kept row
+         ``identity_conflict`` / ``strict_excluded`` in the full archive. Live-time replay uses
+         the first conflicting receipt time to determine when that evidence was available.
+      4. Null IDs in overlapping shards and incomplete scopes colliding with canonical
+         sources stay visible for audit. Exclusion starts when the ambiguity becomes known.
+    """
+    import numpy as np
+
+    public_keys = [k for k in raw if not k.startswith("_") and raw[k] is not None]
+    ts = np.asarray(raw["ts"])
+    n = len(ts)
+    # Sort canonically by receipt time and exact source keys before evaluating identities.
+    seq_raw, idx_raw = raw.get("sequence"), raw.get("trade_index")
+    if (
+        seq_raw is not None
+        and idx_raw is not None
+        and all(np.asanyarray(k).dtype.kind in "iu" for k in (seq_raw, idx_raw))
+    ):
+        seq_mask = np.ma.getmaskarray(seq_raw)
+        idx_mask = np.ma.getmaskarray(idx_raw)
+        seq_data = np.ma.getdata(seq_raw)
+        idx_data = np.ma.getdata(idx_raw)
+        order = np.lexsort((idx_data, idx_mask, seq_data, seq_mask, ts))
+    else:
+        order = np.argsort(ts, kind="stable")
+    if not np.all(order[:-1] < order[1:]):
+        work = {k: (np.asanyarray(v)[order] if v is not None else None) for k, v in raw.items()}
+    else:
+        work = {k: (np.asanyarray(v) if v is not None else None) for k, v in raw.items()}
+
+    ts_arr = work["ts"]
+    sgn_arr = work["sgn"]
+    px_arr = work["px"]
+    sz_arr = work["sz"]
+    fn_arr = work.get("_filename")
+    tid_arr = work.get("_trade_id")
+    venue_arr = work.get("_venue")
+    raw_src_arr = work.get("_raw_source")
+    mkt_arr = work.get("_market")
+    recv_arr = work.get("_received_at_ms")
+    src_ms_arr = work.get("_source_time_ms")
+    tx_us_arr = work.get("_transaction_time_us")
+    px_dec_arr = work.get("_price_dec")
+    sz_dec_arr = work.get("_size_dec")
+
+    assert ts_arr is not None and sgn_arr is not None and px_arr is not None and sz_arr is not None
+
+    keep = np.ones(n, dtype=bool)
+    no_conflict = np.iinfo(np.int64).max
+    conflict_at = np.full(n, no_conflict, dtype=np.int64)
+    side_conflict_at = conflict_at.copy()
+    unproven_at = conflict_at.copy()
+    same_receipt_copy = np.zeros(n, dtype=bool)
+    overlap_at = conflict_at.copy()
+    if duplicate_file_inputs:
+        overlap_at[:] = ts_arr
+    elif fn_arr is not None:
+        files = [_opt_str_np(fn_arr, i, np_mod=np) for i in range(n)]
+        overlaps = _overlap_times(files, ts_arr)
+        overlap_at[:] = [overlaps.get(fn, no_conflict) for fn in files]
+
+    if tid_arr is None:
+        unproven_at = overlap_at
+    else:
+        seen: dict[tuple[Any, ...], tuple[int, tuple[Any, ...], tuple[Any, ...]]] = {}
+        for i in range(n):
+            tid = _opt_str_np(tid_arr, i, np_mod=np)
+            if tid is None:
+                unproven_at[i] = overlap_at[i]
+                continue
+            venue = _opt_str_np(venue_arr, i, np_mod=np) or ""
+            raw_src = _opt_str_np(raw_src_arr, i, np_mod=np) or ""
+            mkt = _opt_str_np(mkt_arr, i, np_mod=np) or market or ""
+            src_ms = _opt_int(src_ms_arr, i, np_mod=np)
+            tx_us = _opt_int(tx_us_arr, i, np_mod=np)
+            scope_key: tuple[Any, ...] = (
+                (venue, raw_src, mkt, tid, src_ms)
+                if (raw_src == "hyperliquid_trades" and src_ms is not None)
+                else (venue, raw_src, mkt, tid)
+            )
+            sgn_i = int(sgn_arr[i])
+            px_i = float(px_arr[i])
+            sz_i = float(sz_arr[i])
+            payload = (
+                tx_us,
+                src_ms,
+                sgn_i,
+                px_i,
+                sz_i,
+                _opt_decimal(px_dec_arr, i, np_mod=np),
+                _opt_decimal(sz_dec_arr, i, np_mod=np),
+            )
+            recv_val = _opt_int(recv_arr, i, np_mod=np)
+            # On an equal available_at, do not let received_at select a later
+            # source key and hide an earlier conflict. Retain unknown order as
+            # unknown even when a second copy carries a usable key.
+            source_key = _trade_key(work, i)
+            rank = (int(ts_arr[i]), source_key or (-1, -1), recv_val is None, recv_val or 0, sgn_i, px_i, sz_i)
+            prev = seen.get(scope_key)
+            if prev is None:
+                seen[scope_key] = (i, payload, rank)
+                continue
+            prev_idx, prev_payload, prev_rank = prev
+            first_conflict = int(conflict_at[prev_idx])
+            if not _payloads_match(prev_payload, payload):
+                first_conflict = min(first_conflict, int(ts_arr[i]))
+            side_at = int(side_conflict_at[prev_idx])
+            if prev_payload[2] != sgn_i:
+                side_at = min(side_at, int(ts_arr[i]))
+            side_conflict_at[i if rank < prev_rank else prev_idx] = side_at
+            if rank < prev_rank:
+                keep[prev_idx] = False
+                conflict_at[i] = first_conflict
+                seen[scope_key] = (i, payload, rank)
+            else:
+                keep[i] = False
+                conflict_at[prev_idx] = first_conflict
+
+        # Compare only retained scopes. A missing discriminator can neither
+        # create extra volume nor invalidate a match before the collision arrives.
+        scopes: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+        explicit_at = no_conflict
+        for key, (i, _, _) in seen.items():
+            _, source, mkt, tid = key[:4]
+            scopes.setdefault((mkt, tid), []).append(key)
+            if source:
+                explicit_at = min(explicit_at, max(int(ts_arr[i]), int(overlap_at[i])))
+        for keys in scopes.values():
+            for key in keys:
+                venue, source = key[:2]
+                i, payload, rank = seen[key]
+                if not source:
+                    unproven_at[i] = min(unproven_at[i], max(explicit_at, int(overlap_at[i])))
+                for other in keys:
+                    v, src = other[:2]
+                    if (venue and v and venue != v) or (source and src and source != src):
+                        continue
+                    missing = (not venue and bool(v)) or (not source and bool(src)) or (
+                        source == "hyperliquid_trades" and len(key) == 4 and len(other) == 5
+                    )
+                    if not missing:
+                        continue
+                    j, other_payload, other_rank = seen[other]
+                    at = max(int(ts_arr[i]), int(ts_arr[j]))
+                    unproven_at[i] = min(unproven_at[i], at)
+                    if ts_arr[j] > ts_arr[i]:
+                        # A more complete, later copy is not a new trade.
+                        unproven_at[j] = min(unproven_at[j], at)
+                    elif (
+                        ts_arr[i] == ts_arr[j] and (not venue or v == venue) and (not source or src == source)
+                        and rank[1] != (-1, -1) and rank[1] == other_rank[1]
+                        and _payloads_match(payload, other_payload)
+                    ):
+                        # Same identity, receipt, exact source key and payload:
+                        # retain the audit row but count the canonical copy only.
+                        same_receipt_copy[i] = True
+
+    out = {k: np.asanyarray(work[k])[keep] for k in public_keys}
+    kept_conflict_at = conflict_at[keep]
+    conf_kept = kept_conflict_at != no_conflict
+    out["unproven_at_ms"] = unproven_at[keep]
+    unpr_kept = out["unproven_at_ms"] != no_conflict
+    out["side_conflict_at_ms"] = side_conflict_at[keep]
+    out["same_receipt_copy"] = same_receipt_copy[keep]
+    out["identity_conflict_at_ms"] = kept_conflict_at
+    out["identity_conflict"] = conf_kept
+    out["unproven_identity"] = unpr_kept
+    out["strict_excluded"] = conf_kept | unpr_kept
+    return out
+
+
+def load_trades(con, files: Sequence[str], market: str, t0_ms: int, t1_ms: int) -> dict[str, np.ndarray] | None:
+    """Return numpy columns for public prints ordered canonically; side_sign=+1 buy aggressor."""
     import numpy as np
 
     if not files:
         return None
+    src = _sql_list(files)
+    col_names = {
+        str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({src}, union_by_name=true)").fetchall()
+    }
+    duplicate_file_inputs = len(files) != len(set(files))
+    use_filename = len(files) > 1 and "filename" not in col_names
+    read_opts = "union_by_name=true, filename=true" if use_filename else "union_by_name=true"
+    select_parts = [
+        "available_at_ms AS ts",
+        "CASE WHEN lower(aggressor_side) IN ('buy','b','bid') THEN 1 "
+        "WHEN lower(aggressor_side) IN ('sell','s','ask') THEN -1 ELSE 0 END AS sgn",
+        "price_f64 AS px",
+        "size_f64 AS sz",
+    ]
+    order_parts = ["available_at_ms"]
+    if "sequence" in col_names:
+        select_parts.append("sequence")
+        order_parts.append("sequence NULLS LAST")
+    if "trade_index" in col_names:
+        select_parts.append("trade_index")
+        order_parts.append("trade_index NULLS LAST")
+    if "received_at_ms" in col_names:
+        select_parts.append("CAST(received_at_ms AS BIGINT) AS _received_at_ms")
+        order_parts.append("received_at_ms NULLS LAST")
+    if "trade_id" in col_names:
+        select_parts.append("CAST(trade_id AS VARCHAR) AS _trade_id")
+        order_parts.append("trade_id NULLS LAST")
+    if "venue" in col_names:
+        select_parts.append("CAST(venue AS VARCHAR) AS _venue")
+        order_parts.append("venue NULLS LAST")
+    if "raw_source" in col_names:
+        select_parts.append("CAST(raw_source AS VARCHAR) AS _raw_source")
+        order_parts.append("raw_source NULLS LAST")
+    if "market" in col_names:
+        select_parts.append("CAST(market AS VARCHAR) AS _market")
+    if "source_time_ms" in col_names:
+        select_parts.append("CAST(source_time_ms AS BIGINT) AS _source_time_ms")
+    if "transaction_time_us" in col_names:
+        select_parts.append("CAST(transaction_time_us AS BIGINT) AS _transaction_time_us")
+    if "price" in col_names:
+        select_parts.append("CAST(price AS VARCHAR) AS _price_dec")
+    if "size" in col_names:
+        select_parts.append("CAST(size AS VARCHAR) AS _size_dec")
+    if use_filename:
+        select_parts.append("CAST(filename AS VARCHAR) AS _filename")
+    order_parts.extend(["aggressor_side", "price_f64", "size_f64"])
+    # Merge shards and deduplicate identities BEFORE slicing [t0_ms, t1_ms) so a re-emitted
+    # late shard copy cannot re-introduce an event whose earliest receipt predates t0_ms.
     cols = con.execute(
         f"""
-        SELECT available_at_ms AS ts,
-               CASE WHEN lower(aggressor_side) IN ('buy','b','bid') THEN 1
-                    WHEN lower(aggressor_side) IN ('sell','s','ask') THEN -1 ELSE 0 END AS sgn,
-               price_f64 AS px, size_f64 AS sz
-        FROM read_parquet({_sql_list(files)})
+        SELECT {", ".join(select_parts)}
+        FROM read_parquet({src}, {read_opts})
         WHERE market = ? AND NOT is_zero_price_transfer AND price_f64 > 0 AND size_f64 > 0
-          AND available_at_ms >= ? AND available_at_ms < ?
-        ORDER BY available_at_ms
+        ORDER BY {", ".join(order_parts)}
         """,
-        [market, int(t0_ms), int(t1_ms)],
+        [market],
     ).fetchnumpy()
-    return {k: np.asarray(v) for k, v in cols.items()}
+    resolved = resolve_trade_identities(
+        {k: np.asanyarray(v) for k, v in cols.items()},
+        market=market,
+        duplicate_file_inputs=duplicate_file_inputs,
+    )
+    ts = resolved["ts"]
+    mask = (ts >= int(t0_ms)) & (ts < int(t1_ms))
+    # Keep nullable sequence masks. The backing integer of a NULL is not evidence.
+    return {k: v[mask] for k, v in resolved.items()}
+
+
+def normalize_sorted_prints(hp: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Use receipt time and exact integer source keys, never price as a tie-breaker."""
+    import numpy as np
+
+    if hp is None or len(hp["ts"]) == 0:
+        return None
+    ts = np.asarray(hp["ts"])
+    if len(ts) == 1:
+        return hp
+    seq, idx = hp.get("sequence"), hp.get("trade_index")
+    if seq is not None and idx is not None and all(np.asanyarray(k).dtype.kind in "iu" for k in (seq, idx)):
+        seq_mask = np.ma.getmaskarray(seq)
+        idx_mask = np.ma.getmaskarray(idx)
+        seq_data = np.ma.getdata(seq)
+        idx_data = np.ma.getdata(idx)
+        order = np.lexsort((idx_data, idx_mask, seq_data, seq_mask, ts))
+        if np.all(order[:-1] < order[1:]):
+            return hp
+    else:
+        if np.all(ts[:-1] <= ts[1:]):
+            return hp
+        order = np.argsort(ts, kind="stable")
+    return {k: (np.asanyarray(v)[order] if v is not None else None) for k, v in hp.items()}
+
+
+def _identity_excluded(tape: dict[str, Any], row: int, through_ms: int) -> bool:
+    """Apply a known conflict once its contradictory receipt is available."""
+    excluded = tape.get("strict_excluded")
+    if excluded is None or not bool(excluded[row]):
+        return False
+    conflict_at = tape.get("identity_conflict_at_ms")
+    unproven = tape.get("unproven_identity")
+    if conflict_at is None or unproven is None:
+        return True
+    unproven_at = tape.get("unproven_at_ms")
+    return int(conflict_at[row]) <= through_ms or (
+        bool(unproven[row]) if unproven_at is None else int(unproven_at[row]) <= through_ms
+    )
+
+
+def _trade_keys(tape: dict[str, Any], rows: list[int]) -> dict[int, tuple[int, int]] | None:
+    keys = {}
+    for i in rows:
+        key = _trade_key(tape, i)
+        if key is None:
+            return None
+        keys[i] = key
+    return keys
+
+
+def _has_trade_order(tape: dict[str, Any], rows: list[int]) -> bool:
+    """Identical eligible prints are interchangeable only without an identity barrier."""
+    if len({(tape["px"][i], tape["sz"][i]) for i in rows}) == 1:
+        return True
+    keys = _trade_keys(tape, rows)
+    return keys is not None and len(set(keys.values())) == len(rows)
+
+
+def maker_buckets(
+    tape: dict[str, Any], t0_ms: int, t_end_ms: int, delay_ms: int, step_ms: int,
+) -> Iterator[tuple[int, int, int]]:
+    """Index a receipt-sorted tape, cutting off actual arrivals before undoing maker delay."""
+    import numpy as np
+
+    stop = int(np.searchsorted(tape["ts"], t_end_ms, side="left"))
+    ks = (tape["ts"][:stop] - delay_ms - t0_ms) // step_ms - 1
+    buckets, starts, counts = np.unique(ks, return_index=True, return_counts=True)
+    return zip(buckets, starts, starts + counts, strict=True)
+
+
+def maker_quote_fills(
+    tape: dict[str, Any], start: int, stop: int, side: int, quote: float, clip_usd: float,
+) -> Iterator[tuple[int, float, bool]]:
+    """Yield each fill at its own receipt time, sharing one clip across the quote."""
+    import numpy as np
+
+    prices = tape["px"][start:stop]
+    through = (tape["sgn"][start:stop] == -side) & (prices < quote if side == 1 else prices > quote)
+    rows = np.flatnonzero(through) + start
+    # Compensate the running sum so splitting the clip into many small prints
+    # cannot leave a rounding residual that creates a phantom hedge.
+    spent = correction = 0.0
+    tol = 8 * math.ulp(clip_usd)
+    pos = 0
+    while pos < len(rows) and clip_usd - spent > tol:
+        ts = int(tape["ts"][rows[pos]])
+        end = pos + 1
+        while end < len(rows) and tape["ts"][rows[end]] == ts:
+            end += 1
+        group = rows[pos:end].tolist()
+        has_excluded = any(_identity_excluded(tape, i, ts) for i in group)
+        ordered = (not has_excluded) and (len(group) == 1 or _has_trade_order(tape, group))
+        amounts = [float(tape["px"][i] * tape["sz"][i]) for i in group]
+        # Without a causal order only the combined maker notional is known.
+        # Retain its exposure for BBO diagnostics but never certify its hedge.
+        for value in amounts if ordered else [math.fsum(amounts)]:
+            remaining = clip_usd - spent
+            if remaining <= tol:
+                return
+            if math.isfinite(value) and value > 0:
+                filled = min(remaining, value)
+                adjusted = filled - correction
+                updated = spent + adjusted
+                correction = (updated - spent) - adjusted
+                spent = updated
+                yield ts, filled, ordered
+        pos = end
+
+
+def hedge_print_coverage(hp: dict[str, Any] | None, executions: int, checked: int, missed: int) -> str:
+    if hp is None:
+        return "absent"
+    if executions == 0 and missed == 0:
+        return "no_fills"
+    if checked == 0:
+        return "unmatched"
+    return "full" if not missed and checked == executions else "partial_bbo_fallback"
+
+
+def match_exclusive_hedge_prints(
+    hp: dict[str, Any],
+    used: Any,
+    *,
+    t_start_ms: int,
+    t_end_ms: int,
+    aggressor_sgn: int,
+    qty: float,
+) -> float | None:
+    """Match unconsumed same-side public prints covering ``qty`` within ``[t_start_ms, t_end_ms)``.
+
+    Enforces print-row exclusivity (one public print row cannot verify multiple simulated
+    hedge orders), volume conservation across finite positive ``hp['sz']`` rows, and
+    permutation invariance across same-timestamp ties: partial consumption within a
+    multi-row timestamp bucket is permitted only when rows are identical in ``(px, sz)`` or
+    carry distinct canonical ``(sequence, trade_index)`` keys. A same-side identity
+    conflict blocks every later print, unless the proven prefix already covers the order.
+    """
+    import numpy as np
+
+    if t_end_ms <= t_start_ms or not (math.isfinite(qty) and qty > 0.0):
+        return None
+    lo = int(np.searchsorted(hp["ts"], t_start_ms, side="left"))
+    hi = int(np.searchsorted(hp["ts"], t_end_ms, side="left"))
+    if hi <= lo:
+        return None
+    if hp.get("sz") is None:
+        return None
+    allocated: list[tuple[int, float, float]] = []
+    need = float(qty)
+    tol = 8 * math.ulp(qty)  # Only absorb arithmetic rounding, never a fixed minimum size.
+    evidence_through_ms = t_end_ms - 1
+    pos = lo
+    while pos < hi and need > tol:
+        cur_ts = int(hp["ts"][pos])
+        grp: list[tuple[int, float, float]] = []
+        blocked: list[int] = []
+        while pos < hi and int(hp["ts"][pos]) == cur_ts:
+            i = pos
+            pos += 1
+            if used[i]:
+                continue
+            if int(hp["sgn"][i]) != aggressor_sgn:
+                sides = hp.get("side_conflict_at_ms")
+                if sides is None or int(sides[i]) > evidence_through_ms:
+                    continue
+            if _identity_excluded(hp, i, evidence_through_ms):
+                copies = hp.get("same_receipt_copy")
+                if copies is None or not copies[i] or int(hp["identity_conflict_at_ms"][i]) <= evidence_through_ms:
+                    blocked.append(i)
+                continue
+            sz = float(hp["sz"][i])
+            px = float(hp["px"][i])
+            if math.isfinite(sz) and sz > 0.0 and math.isfinite(px) and px > 0.0:
+                grp.append((i, sz, px))
+        if blocked:
+            # Never step over uncertain volume to pick a later price. Only an
+            # exactly ordered clean prefix can complete this hedge.
+            keys = _trade_keys(hp, blocked + [i for i, _, _ in grp])
+            if keys is None:
+                return None
+            barrier = min(keys[i] for i in blocked)
+            # Ignore ties behind the barrier, never a tie at the boundary.
+            prefix = [(keys[row[0]], row) for row in grp if keys[row[0]] < barrier]
+            grp = [row for _, row in sorted(prefix)]
+            need = qty - math.fsum(sz for _, sz, _ in allocated)
+            if math.fsum(sz for _, sz, _ in grp) + tol < need:
+                return None
+        if not grp:
+            continue
+        # A whole receipt bucket has a known VWAP even without sequence keys.
+        # Sum it once: per-row subtraction can turn a complete bucket into a miss.
+        volume = math.fsum(sz for _, sz, _ in grp)
+        if volume <= need + tol:
+            allocated.extend(grp)
+            need -= volume
+            continue
+        need = qty - math.fsum(sz for _, sz, _ in allocated)
+        if need <= tol:
+            break
+        if len(grp) > 1 and not _has_trade_order(hp, [i for i, _, _ in grp]):
+            return None
+        for idx, sz, px in grp:
+            take = min(need, sz)
+            allocated.append((idx, take, px))
+            need -= take
+            if need <= tol:
+                break
+    total = math.fsum(sz for _, sz, _ in allocated)
+    if total <= 0 or abs(total - qty) > tol:
+        return None
+    for idx, _, _ in allocated:
+        used[idx] = True
+    return math.fsum(sz * px for _, sz, px in allocated) / total
 
 
 def ema_causal(x, alpha: float):

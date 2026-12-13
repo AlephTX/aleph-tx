@@ -9,16 +9,20 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-try:
-    import numpy as np  # noqa: E402
-except ImportError:  # pragma: no cover - stdlib-only offline CI
-    np = None  # type: ignore[assignment]
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - stdlib-only offline CI
+        np = None
 
 import lakehouse_grid as lg  # noqa: E402
 import replay_maker_hedge_basis as mh  # noqa: E402
@@ -44,6 +48,7 @@ class GridTests(unittest.TestCase):
             "asz": np.ones(3),
         }
         g = lg.build_grid(cols, {"raw_events": 3, "max_gap_ms": 0}, 1000, 1500, 100)
+        assert g is not None
         self.assertEqual(list(g.bid), [2.0, 2.0, 3.0, 3.0, 3.0])
         self.assertEqual(list(g.age_steps), [0, 1, 0, 1, 2])
 
@@ -81,7 +86,9 @@ class LeadLagTests(unittest.TestCase):
                 {"trades": 40, "net_bps_mean": -1.0, "net_bps_total": -40.0}]
         self.assertIsNone(ll.select_params(grid))
         grid.append({"trades": 40, "net_bps_mean": 0.5, "net_bps_total": 20.0})
-        self.assertEqual(ll.select_params(grid)["net_bps_total"], 20.0)
+        selected = ll.select_params(grid)
+        assert selected is not None
+        self.assertEqual(selected["net_bps_total"], 20.0)
 
     def test_stale_entry_is_skipped_and_counted(self):
         n = 80
@@ -167,12 +174,12 @@ class MakerHedgeTests(unittest.TestCase):
         return mk_mid - half, mk_mid + half, z, hd_mid - half, hd_mid + half, z
 
     def _sim(self, books, trades, **kw):
-        params = dict(t0_ms=0, e0_bps=2.0, alpha=0.01, improve=False, tick=0.01,
+        params: dict[str, Any] = dict(t0_ms=0, e0_bps=2.0, alpha=0.01, improve=False, tick=0.01,
                       maker_delay_ms=0, hedge_delay_ms=0, maker_fee_bps=0.0,
                       maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, warmup_steps=10,
                       decision_steps=10_000, max_age_steps=50)
         params.update(kw)
-        return mh.simulate_maker_hedge(*books, trades, **params)
+        return mh.simulate_maker_hedge(*books, trades=trades, **params)
 
     def test_strict_trade_through_fill_is_hedged_and_round_trip_profits(self):
         n = 200
@@ -220,7 +227,7 @@ class MakerHedgeTests(unittest.TestCase):
             np.array([102.0, 102.0, 98.0, 100.0]),
             z,
         )
-        kw = dict(
+        kw: dict[str, Any] = dict(
             t0_ms=0,
             e0_bps=0.0,
             alpha=0.5,
@@ -375,7 +382,7 @@ class MakerHedgeTests(unittest.TestCase):
             }
             return mh.simulate_maker_hedge(
                 *(item[:steps] for item in books),
-                trades,
+                trades=trades,
                 t0_ms=0,
                 e0_bps=1.0,
                 alpha=0.1,
@@ -442,6 +449,7 @@ class MakerHedgeTests(unittest.TestCase):
         # while print at 820 ms (post-seek t_exec_ms=800) has price 101.0.
         hedge_prints = {
             "ts": np.array([450, 820], dtype=np.int64),
+            "sz": np.full(2, 6.0),
             "px": np.array([50.0, 101.0]),
             "sgn": np.array([-1, -1], dtype=np.int8),
         }
@@ -460,6 +468,112 @@ class MakerHedgeTests(unittest.TestCase):
         self.assertEqual(res["hedge_print_checked"], 1)
         # Must use 820 ms print (101.0 vs h_px 100.0 -> +1.0/unit = +4.95), NOT 450 ms (50.0).
         self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], 4.95, places=4)
+        self.assertEqual(res["hedge_executions"], 1)
+        self.assertEqual(res["hedge_print_coverage_status"], "full")
+        self.assertEqual(res["pnl_print_hybrid_bbo_usd"], res["pnl_print_hedge_usd"])
+
+    def test_print_hedge_requires_matched_prints_and_distinguishes_partial_coverage(self) -> None:
+        steps = 40
+        mk_bid = np.full(steps, 100.0)
+        mk_ask = np.full(steps, 102.0)
+        age = np.zeros(steps, dtype=int)
+        hd_bid = np.full(steps, 100.0)
+        hd_ask = np.full(steps, 102.0)
+        trades = {
+            "ts": np.array([250, 2_050], dtype=np.int64),
+            "px": np.array([99.0, 99.0]),
+            "sz": np.array([5.0, 5.0]),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+        }
+        kw = {
+            "t0_ms": 0,
+            "e0_bps": 0.0,
+            "alpha": 0.5,
+            "improve": False,
+            "tick": 1.0,
+            "maker_delay_ms": 40,
+            "hedge_delay_ms": 200,
+            "maker_fee_bps": 0.0,
+            "maker_taker_fee_bps": 0.0,
+            "hedge_fee_bps": 0.0,
+            "warmup_steps": 1,
+            "decision_steps": 30,
+            "max_age_steps": 1,
+            "clip_usd": 500.0,
+            "skew_bps": 0.0,
+            "print_window_ms": 100,
+        }
+        absent = mh.simulate_maker_hedge(mk_bid, mk_ask, age, hd_bid, hd_ask, age, trades, hedge_prints=None, **kw)
+        self.assertEqual(absent["hedge_executions"], 2)
+        self.assertEqual(absent["hedge_print_checked"], 0)
+        self.assertEqual(absent["hedge_print_coverage_status"], "absent")
+        self.assertIsNone(absent["pnl_print_hedge_usd"])
+        self.assertIsNone(absent["pnl_print_hybrid_bbo_usd"])
+
+        unrelated = mh.simulate_maker_hedge(
+            mk_bid,
+            mk_ask,
+            age,
+            hd_bid,
+            hd_ask,
+            age,
+            trades,
+            hedge_prints={
+                "ts": np.array([10_000], dtype=np.int64),
+                "px": np.array([101.0]),
+                "sgn": np.array([-1], dtype=np.int8),
+            },
+            **kw,
+        )
+        self.assertEqual(unrelated["hedge_executions"], 2)
+        self.assertEqual(unrelated["hedge_print_checked"], 0)
+        self.assertEqual(unrelated["hedge_print_coverage_status"], "unmatched")
+        self.assertIsNone(unrelated["pnl_print_hedge_usd"])
+        self.assertIsNone(unrelated["pnl_print_hybrid_bbo_usd"])
+
+        partial = mh.simulate_maker_hedge(
+            mk_bid,
+            mk_ask,
+            age,
+            hd_bid,
+            hd_ask,
+            age,
+            trades,
+            hedge_prints={
+                "ts": np.array([460], dtype=np.int64),
+                "sz": np.full(1, 6.0),
+                "px": np.array([101.0]),
+                "sgn": np.array([-1], dtype=np.int8),
+            },
+            **kw,
+        )
+        self.assertEqual(partial["hedge_executions"], 2)
+        self.assertEqual(partial["hedge_print_checked"], 1)
+        self.assertEqual(partial["hedge_print_coverage_status"], "partial_bbo_fallback")
+        self.assertIsNone(partial["pnl_print_hedge_usd"])
+        self.assertAlmostEqual(partial["pnl_print_hybrid_bbo_usd"] - partial["pnl_usd"], 4.95, places=4)
+
+        full = mh.simulate_maker_hedge(
+            mk_bid,
+            mk_ask,
+            age,
+            hd_bid,
+            hd_ask,
+            age,
+            trades,
+            hedge_prints={
+                "ts": np.array([460, 2_260], dtype=np.int64),
+                "sz": np.full(2, 6.0),
+                "px": np.array([101.0, 101.0]),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+            },
+            **kw,
+        )
+        self.assertEqual(full["hedge_executions"], 2)
+        self.assertEqual(full["hedge_print_checked"], 2)
+        self.assertEqual(full["hedge_print_coverage_status"], "full")
+        self.assertAlmostEqual(full["pnl_print_hedge_usd"] - full["pnl_usd"], 9.9, places=4)
+        self.assertEqual(full["pnl_print_hybrid_bbo_usd"], full["pnl_print_hedge_usd"])
 
     def test_stale_and_invalid_terminal_quotes_fail_closed_while_flat_stays_verified(self) -> None:
         steps = 10
@@ -477,6 +591,7 @@ class MakerHedgeTests(unittest.TestCase):
         }
         hedge_prints = {
             "ts": np.array([380], dtype=np.int64),
+            "sz": np.full(1, 6.0),
             "px": np.array([101.5]),
             "sgn": np.array([-1], dtype=np.int8),
         }
@@ -856,7 +971,7 @@ class HybridAndShieldedTests(unittest.TestCase):
         # Fill at t=2_050ms -> k=40 (<= 1_500); hedge time j ~ (2050+330)//50 - 1 = 46
         mt = {"ts": np.array([2_050]), "sgn": np.array([-1]), "px": np.array([99.95]), "sz": np.array([10.0])}
 
-        # 1. Hedge stays stale past the 1_200-step scan -> skipped cleanly with zero ledger mutation
+        # 1. A stale hedge cannot undo an already observed maker fill.
         hd_age_stale = np.zeros(n, int)
         hd_age_stale[45:] = 999
         r_skip = sm.simulate_shielded_maker_hedge(
@@ -865,10 +980,13 @@ class HybridAndShieldedTests(unittest.TestCase):
             hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, shield_bps=None,
             warmup_steps=20, decision_steps=n, max_age_steps=50,
         )
-        self.assertEqual(r_skip["fills"], 0)
+        self.assertEqual(r_skip["fills"], 1)
         self.assertEqual(r_skip["unhedged_stale_skips"], 1)
-        self.assertEqual(r_skip["maker_notional_usd"], 0.0)
-        self.assertEqual(r_skip["pnl_usd"], 0.0)
+        self.assertEqual(r_skip["maker_notional_usd"], min(sm.CLIP_USD, 999.5))
+        self.assertFalse(r_skip["hedge_complete"])
+        self.assertGreater(r_skip["terminal_maker_qty"], 0)
+        self.assertEqual(r_skip["terminal_hedge_qty"], 0)
+        self.assertIsNone(r_skip["pnl_usd"])
 
         # 2. Cross-stablecoin drag (1 bp and 2 bp) reduces PnL proportionally to maker_notional_usd
         r0 = sm.simulate_shielded_maker_hedge(
@@ -932,9 +1050,12 @@ class HybridAndShieldedTests(unittest.TestCase):
             hedge_delay_ms=330, maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, shield_bps=None,
             warmup_steps=1, decision_steps=n, max_age_steps=5,
         )
-        self.assertEqual(r_cut["fills"], 0)
+        self.assertEqual(r_cut["fills"], 1)
+        self.assertFalse(r_cut["hedge_complete"])
+        self.assertIsNone(r_cut["pnl_usd"])
+        self.assertIsNotNone(r_cut["verified_terminal_pnl_usd"])
         self.assertEqual(r_cut["unhedged_stale_skips"], 1)
-        self.assertEqual(r_cut["terminal_drain_status"], "flat")
+        self.assertEqual(r_cut["terminal_drain_status"], "verified")
         self.assertTrue(r_cut["terminal_drain_verified"])
 
         # Hedged entry at ts=200ms (k=2, j=8) followed by stale terminal hedge quote.
@@ -1113,6 +1234,7 @@ class HybridAndShieldedTests(unittest.TestCase):
         for case_name, stale_w21, stale_w25 in (
             ("stale_w21", True, False),
             ("stale_w25", False, True),
+            ("late_hedge", False, False),
             ("clean", False, False),
         ):
             windows = {
@@ -1127,6 +1249,8 @@ class HybridAndShieldedTests(unittest.TestCase):
                 "tokyo-rwa-w21": _make_data(stale_terminal_hedge=stale_w21),
                 "tokyo-rwa-w25": _make_data(stale_terminal_hedge=stale_w25),
             }
+            if case_name == "late_hedge":
+                data_by_cid["tokyo-rwa-w21"]["mt"]["ts"][-1] = steps * sm.STEP_MS - 1
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "shielded.json"
                 with (
@@ -1151,7 +1275,14 @@ class HybridAndShieldedTests(unittest.TestCase):
                 hold = record["holdout_w20_w24"]
                 w25 = record["holdout_w25_untouched"]
                 cohort_hold = report["summary"]["cohort_b_full"]["holdout_w20_w24"]
-                if stale_w21:
+                if case_name == "late_hedge":
+                    self.assertEqual(record["status"], "evaluated_unhedged_oos")
+                    self.assertTrue(hold["terminal_drain_verified"])
+                    self.assertFalse(hold["hedge_complete"])
+                    self.assertIsNone(hold["pnl_usd"])
+                    self.assertIsNone(hold["arcus_level0_2p25_pnl_usd"])
+                    self.assertEqual(cohort_hold["pairs"], 0)
+                elif stale_w21:
                     self.assertEqual(record["status"], "evaluated_unverified_terminal_drain")
                     self.assertFalse(record["terminal_drain_verified"])
                     self.assertFalse(hold["terminal_drain_verified"])
@@ -1176,6 +1307,146 @@ class HybridAndShieldedTests(unittest.TestCase):
                     self.assertGreater(hold["pnl_usd"], 0.0)
                     self.assertGreater(hold["arcus_level0_2p25_pnl_usd"], 0.0)
                     self.assertEqual(cohort_hold["pairs"], 1)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_shielded_print_coverage_absent_unrelated_partial_and_full_in_cli(self):
+        from types import SimpleNamespace
+
+        pair = next(p for p in sm.ALL_PAIRS if p[8] == "lighter>arcus QQQ")
+        steps = 19_000
+        times = np.arange(17, dtype=np.int64) * 2_000 + 900_250
+        bid_fills = np.arange(17) % 2 == 0
+        trade_sgns = np.where(bid_fills, -1, 1).astype(np.int8)
+
+        def _make_data(ht: dict | None) -> dict:
+            mk_bid = np.full(steps, 100.0)
+            mk_ask = np.full(steps, 102.0)
+            hd_bid = np.full(steps, 101.0)
+            hd_ask = np.full(steps, 101.1)
+            ref_mid = np.full(steps, 100.0)
+            z = np.zeros(steps, dtype=int)
+            return {
+                "mk": SimpleNamespace(bid=mk_bid, ask=mk_ask, age_steps=z),
+                "hd": SimpleNamespace(bid=hd_bid, ask=hd_ask, age_steps=z),
+                "ref": SimpleNamespace(mid=lambda: ref_mid, age_steps=z),
+                "mt": {
+                    "ts": times,
+                    "px": np.where(bid_fills, 99.0, 103.0),
+                    "sz": np.full(17, 12.0),
+                    "sgn": trade_sgns,
+                },
+                "ht": ht,
+                "t0": 0,
+                "tick": 0.01,
+            }
+
+        unrelated_ht = {
+            "ts": np.array([1_000], dtype=np.int64),
+            "px": np.array([101.0]),
+            "sz": np.array([12.0]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+        single_ht = {
+            "ts": np.array([int(times[0]) + 40], dtype=np.int64),
+            "px": np.array([99.0]),
+            "sz": np.array([12.0]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+        full_ht = {
+            "ts": times + 40,
+            "px": np.where(bid_fills, 99.0, 103.1),
+            "sz": np.full(17, 12.0),
+            "sgn": trade_sgns,
+        }
+
+        cases = (
+            ("absent", None, None),
+            ("unrelated", unrelated_ht, None),
+            ("partial_one_of_two_windows", single_ht, None),
+            ("full_both_windows", full_ht, full_ht),
+        )
+        for mode, ht20, ht21 in cases:
+            windows = {19: "tokyo-rwa-w19", 20: "tokyo-rwa-w20", 21: "tokyo-rwa-w21"}
+            data_by_cid = {
+                "tokyo-rwa-w19": _make_data(None),
+                "tokyo-rwa-w20": _make_data(ht20),
+                "tokyo-rwa-w21": _make_data(ht21),
+            }
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "shielded.json"
+                with (
+                    patch.object(sys, "argv", ["shielded", "--output", str(output)]),
+                    patch.object(sm, "ALL_PAIRS", [pair]),
+                    patch.object(sm.lg, "connect", return_value=None),
+                    patch.object(
+                        sm,
+                        "discover_windows",
+                        side_effect=lambda _lh, dom, max_window=24, w=windows: w if dom == "rwa" else {},
+                    ),
+                    patch.object(
+                        sm,
+                        "load_pair_data",
+                        side_effect=lambda _con, _lh, cid, _p, _cache=None, d=data_by_cid: d[cid],
+                    ),
+                    patch("builtins.print"),
+                ):
+                    self.assertEqual(sm.main(), 0)
+                report = json.loads(output.read_text())
+                record = report["pairs"][0]
+                hold = record["holdout_w20_w24"]
+                cohort = report["summary"]["cohort_b_full"]["holdout_w20_w24"]
+                w20 = record["per_window_holdout"][0]["shielded"]
+                w21 = record["per_window_holdout"][1]["shielded"]
+                self.assertEqual(record["status"], "evaluated")
+                self.assertEqual(hold["fills"], 34)
+                self.assertEqual(hold["print_hedge_total_hedges"], 34)
+                self.assertEqual(cohort["print_hedge_total_hedges"], 34)
+                if mode != "full_both_windows":
+                    self.assertIsNone(w21["pnl_print_hedge_usd"])
+
+                if mode in ("absent", "unrelated"):
+                    expected_cov = "absent" if mode == "absent" else "unmatched"
+                    self.assertEqual(w20["hedge_print_checked"], 0)
+                    self.assertEqual(w20["hedge_print_coverage_status"], expected_cov)
+                    self.assertIsNone(w20["pnl_print_hedge_usd"])
+                    self.assertIsNone(w20["pnl_print_hybrid_bbo_usd"])
+                    self.assertIsNone(hold["print_hedge_pnl_usd"])
+                    self.assertIsNone(cohort["print_hedge_pnl_usd"])
+                    self.assertIsNone(hold["print_hedge_hybrid_matched_windows_pnl_usd"])
+                    self.assertEqual(hold["print_hedge_checked_fills"], 0)
+                    self.assertEqual(hold["print_hedge_windows_missing"], 2)
+                elif mode == "partial_one_of_two_windows":
+                    self.assertEqual(w20["hedge_print_checked"], 1)
+                    self.assertEqual(w20["hedge_print_coverage_status"], "partial_bbo_fallback")
+                    self.assertIsNone(w20["pnl_print_hedge_usd"])
+                    self.assertIsNotNone(w20["pnl_print_hybrid_bbo_usd"])
+                    self.assertIsNone(hold["print_hedge_pnl_usd"])
+                    self.assertIsNone(cohort["print_hedge_pnl_usd"])
+                    self.assertEqual(hold["print_hedge_checked_fills"], 1)
+                    self.assertEqual(hold["print_hedge_windows_full"], 0)
+                    self.assertEqual(hold["print_hedge_windows_partial"], 1)
+                    self.assertEqual(hold["print_hedge_windows_missing"], 2)
+                    self.assertEqual(hold["print_hedge_hybrid_matched_windows_fills"], 17)
+                    self.assertEqual(hold["print_hedge_hybrid_matched_windows_checked_fills"], 1)
+                    self.assertAlmostEqual(
+                        hold["print_hedge_hybrid_matched_windows_pnl_usd"],
+                        round(w20["pnl_print_hybrid_bbo_usd"], 2),
+                        places=2,
+                    )
+                else:
+                    self.assertEqual(w20["hedge_print_checked"], 17)
+                    self.assertEqual(w21["hedge_print_checked"], 17)
+                    self.assertEqual(w20["hedge_print_coverage_status"], "full")
+                    self.assertEqual(w21["hedge_print_coverage_status"], "full")
+                    self.assertIsNotNone(w20["pnl_print_hedge_usd"])
+                    self.assertIsNotNone(w21["pnl_print_hedge_usd"])
+                    expected_total = round(w20["pnl_print_hedge_usd"] + w21["pnl_print_hedge_usd"], 2)
+                    self.assertEqual(hold["print_hedge_checked_fills"], 34)
+                    self.assertEqual(hold["print_hedge_windows_full"], 2)
+                    self.assertEqual(hold["print_hedge_windows_partial"], 0)
+                    self.assertEqual(hold["print_hedge_windows_missing"], 0)
+                    self.assertAlmostEqual(hold["print_hedge_pnl_usd"], expected_total, places=2)
+                    self.assertAlmostEqual(cohort["print_hedge_pnl_usd"], expected_total, places=2)
 
     @unittest.skipIf(np is None, "numpy not installed")
     def test_hybrid_taker_only_print_verified_matches_quant_mean(self):
@@ -1279,6 +1550,957 @@ class HybridAndShieldedTests(unittest.TestCase):
         self.assertEqual(r2["passive_fills"], 1)
         self.assertEqual(r2["print_verified_trades"], 1)
         self.assertAlmostEqual(r2["print_verified_net_bps_mean"], (100.01 / 100.00 - 1.0) * 1e4, places=3)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_hedge_print_matching_enforces_exclusivity_volume_and_vwap(self) -> None:
+        steps = 24
+        mk_bid = np.full(steps, 100.0)
+        mk_ask = np.full(steps, 102.0)
+        hd_bid = np.full(steps, 101.0)
+        hd_ask = np.full(steps, 101.1)
+        age = np.zeros(steps, dtype=int)
+        trades = {
+            "ts": np.array([340, 540], dtype=np.int64),
+            "px": np.full(2, 98.0),
+            "sz": np.full(2, 12.0),
+            "sgn": np.full(2, -1, dtype=np.int8),
+        }
+
+        def run_both(hedge_prints: dict[str, Any]):
+            paired = mh.simulate_maker_hedge(
+                mk_bid, mk_ask, age, hd_bid, hd_ask, age, trades,
+                t0_ms=0, e0_bps=1.0, alpha=0.1, improve=False, tick=0.01,
+                maker_delay_ms=0, hedge_delay_ms=40, maker_fee_bps=0.0,
+                maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, warmup_steps=1,
+                decision_steps=20, max_age_steps=1, clip_usd=500.0,
+                hedge_prints=hedge_prints,
+            )
+            shielded = sm.simulate_shielded_maker_hedge(
+                mk_bid, mk_ask, age, hd_bid, hd_ask, age, mk_bid, age, trades, hedge_prints,
+                t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01, speedbump_ms=0, rtt_ms=0,
+                hedge_delay_ms=40, maker_taker_fee_bps=0.0, hedge_fee_bps=0.0,
+                shield_bps=None, warmup_steps=1, decision_steps=20, max_age_steps=1,
+                clip_usd=500.0,
+            )
+            return paired, shielded
+
+        # 1. Undersized single print (0.01 < 5.0 per hedge) in one or both windows cannot verify either.
+        for ts in (450, 650):
+            hp = {"ts": np.array([ts], dtype=np.int64), "px": np.array([98.0]),
+                  "sz": np.array([0.01]), "sgn": np.array([-1], dtype=np.int8)}
+            for name, res in zip(("paired", "shielded"), run_both(hp), strict=True):
+                with self.subTest(case="undersized", name=name, ts=ts):
+                    self.assertEqual(res["hedge_executions"], 2)
+                    self.assertEqual(res["hedge_print_checked"], 0)
+                    self.assertEqual(res["hedge_print_coverage_status"], "unmatched")
+                    self.assertIsNone(res["pnl_print_hedge_usd"])
+                    self.assertIsNone(res["pnl_print_hybrid_bbo_usd"])
+
+        # 2. Single oversized print (100.0 at 650ms) overlapping two hedge windows can verify at most one.
+        hp_one_large = {
+            "ts": np.array([650], dtype=np.int64),
+            "px": np.array([98.0]),
+            "sz": np.array([100.0]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+        for name, res in zip(("paired", "shielded"), run_both(hp_one_large), strict=True):
+            with self.subTest(case="single_oversized_exclusive", name=name):
+                self.assertEqual(res["hedge_executions"], 2)
+                self.assertEqual(res["hedge_print_checked"], 1)
+                self.assertEqual(res["hedge_print_coverage_status"], "partial_bbo_fallback")
+                self.assertIsNone(res["pnl_print_hedge_usd"])
+                # One 5-unit leg moves from BBO 101 to print 98 (-$15), plus -$1 base BBO PnL = -$16.
+                self.assertAlmostEqual(res["pnl_print_hybrid_bbo_usd"], -16.0, places=4)
+
+        # 3. Two distinct prints [650, 660] of 5.0 each cover both hedges -> full.
+        hp_two = {
+            "ts": np.array([650, 660], dtype=np.int64),
+            "px": np.array([98.0, 98.0]),
+            "sz": np.array([5.0, 5.0]),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+        }
+        for name, res in zip(("paired", "shielded"), run_both(hp_two), strict=True):
+            with self.subTest(case="two_distinct", name=name):
+                self.assertEqual(res["hedge_executions"], 2)
+                self.assertEqual(res["hedge_print_checked"], 2)
+                self.assertEqual(res["hedge_print_coverage_status"], "full")
+                self.assertAlmostEqual(res["pnl_print_hedge_usd"], -31.0, places=4)
+                self.assertEqual(res["pnl_print_hybrid_bbo_usd"], res["pnl_print_hedge_usd"])
+
+        # 4. Multi-print VWAP allocation [3.0 @ 98.0, 4.0 @ 100.0] for qty=5.0 -> 98.8, and NaN/neg skipped.
+        hp_vwap = {
+            "ts": np.array([640, 650, 660, 670], dtype=np.int64),
+            "px": np.array([float("nan"), 98.0, 100.0, 95.0]),
+            "sz": np.array([5.0, 3.0, 4.0, -2.0]),
+            "sgn": np.array([-1, -1, -1, -1], dtype=np.int8),
+        }
+        for name, res in zip(("paired", "shielded"), run_both(hp_vwap), strict=True):
+            with self.subTest(case="vwap_and_invalid_filter", name=name):
+                self.assertEqual(res["hedge_print_checked"], 1)
+                self.assertEqual(res["hedge_print_coverage_status"], "partial_bbo_fallback")
+                self.assertIsNone(res["pnl_print_hedge_usd"])
+                # Allocated 3.0@98 + 2.0@100 => 98.8 vs h_px=101 -> 5*(98.8-101) = -11.0; base -1 -> -12.0.
+                self.assertAlmostEqual(res["pnl_print_hybrid_bbo_usd"], -12.0, places=4)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_hedge_print_same_ms_ties_endpoint_clamp_and_fee_delta(self) -> None:
+        steps = 24
+        mk_bid = np.full(steps, 100.0)
+        mk_ask = np.full(steps, 102.0)
+        hd_bid = np.full(steps, 101.0)
+        hd_ask = np.full(steps, 101.1)
+        age = np.zeros(steps, dtype=int)
+        # Single bid fill at t=340 -> t_h=380 -> j=2 (300ms grid), qty=5.0 at qp=100.
+        trades_one = {
+            "ts": np.array([340], dtype=np.int64),
+            "px": np.array([98.0]),
+            "sz": np.array([12.0]),
+            "sgn": np.array([-1], dtype=np.int8),
+        }
+
+        def run_one(hedge_prints: dict[str, Any], *, hedge_fee_bps: float = 0.0, t_set=trades_one):
+            paired = mh.simulate_maker_hedge(
+                mk_bid, mk_ask, age, hd_bid, hd_ask, age, t_set,
+                t0_ms=0, e0_bps=1.0, alpha=0.1, improve=False, tick=0.01,
+                maker_delay_ms=0, hedge_delay_ms=40, maker_fee_bps=0.0,
+                maker_taker_fee_bps=0.0, hedge_fee_bps=hedge_fee_bps,
+                warmup_steps=1, decision_steps=20, max_age_steps=1,
+                clip_usd=500.0, hedge_prints=hedge_prints,
+            )
+            shielded = sm.simulate_shielded_maker_hedge(
+                mk_bid, mk_ask, age, hd_bid, hd_ask, age, mk_bid, age,
+                t_set, hedge_prints,
+                t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01, speedbump_ms=0,
+                rtt_ms=0, hedge_delay_ms=40, maker_taker_fee_bps=0.0,
+                hedge_fee_bps=hedge_fee_bps, shield_bps=None,
+                warmup_steps=1, decision_steps=20, max_age_steps=1, clip_usd=500.0,
+            )
+            return paired, shielded
+
+        # 1. Ambiguous same-ms tie without canonical (sequence, trade_index) fails closed identically.
+        for order_rows in (((99.0, 4.0), (103.0, 4.0)), ((103.0, 4.0), (99.0, 4.0))):
+            hp_ambig = {
+                "ts": np.array([650, 650], dtype=np.int64),
+                "px": np.array([r[0] for r in order_rows]),
+                "sz": np.array([r[1] for r in order_rows]),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+            }
+            for name, res in zip(("paired", "shielded"), run_one(hp_ambig), strict=True):
+                with self.subTest(case="ambiguous_tie", name=name, order=order_rows):
+                    self.assertEqual(res["hedge_print_checked"], 0)
+                    self.assertEqual(res["hedge_print_coverage_status"], "unmatched")
+                    self.assertIsNone(res["pnl_print_hedge_usd"])
+
+        # 2. Canonical (sequence, trade_index) disambiguates regardless of physical input order.
+        canon_expected: dict[str, float] = {}
+        for rev in (False, True):
+            rows = [(98.0, 5.0, 10, 0), (102.0, 5.0, 20, 1)]
+            if rev:
+                rows.reverse()
+            hp_canon = {
+                "ts": np.array([650, 650], dtype=np.int64),
+                "px": np.array([r[0] for r in rows]),
+                "sz": np.array([r[1] for r in rows]),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+                "sequence": np.array([r[2] for r in rows], dtype=np.int64),
+                "trade_index": np.array([r[3] for r in rows], dtype=np.int64),
+            }
+            for name, res in zip(("paired", "shielded"), run_one(hp_canon), strict=True):
+                with self.subTest(case="canonical_tie", name=name, rev=rev):
+                    self.assertEqual(res["hedge_print_checked"], 1)
+                    self.assertEqual(res["hedge_print_coverage_status"], "full")
+                    if name not in canon_expected:
+                        canon_expected[name] = res["pnl_print_hedge_usd"]
+                    self.assertEqual(res["pnl_print_hedge_usd"], canon_expected[name])
+                    # 5*(98 - 101) = -15 delta vs +5 BBO pnl = -10.
+                    self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], -15.0, places=4)
+
+        # 3. Full same-ms group consumption without sequence keys is order-invariant -> VWAP 99.8.
+        for rev in (False, True):
+            rows = [(99.0, 3.0), (101.0, 2.0)]
+            if rev:
+                rows.reverse()
+            hp_grp = {
+                "ts": np.array([650, 650], dtype=np.int64),
+                "px": np.array([r[0] for r in rows]),
+                "sz": np.array([r[1] for r in rows]),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+            }
+            for name, res in zip(("paired", "shielded"), run_one(hp_grp), strict=True):
+                with self.subTest(case="full_group_tie", name=name, rev=rev):
+                    self.assertEqual(res["hedge_print_checked"], 1)
+                    self.assertEqual(res["hedge_print_coverage_status"], "full")
+                    self.assertAlmostEqual(
+                        res["pnl_print_hedge_usd"] - res["pnl_usd"],
+                        5.0 * (99.8 - 101.0),
+                        places=4,
+                    )
+
+        # 4. Endpoint clamp: prints at/after t_end_ms must never be matched,
+        # including when stale-seek advances hedge index j to n - 1 (t_exec_ms == t_end_ms).
+        eof_age_p = np.zeros(steps, dtype=int)
+        eof_age_p[3:-1] = 10  # k=2 fresh, j=3 -> seeks to n-1=23 (t_exec_ms = 2400 = t_end_ms)
+        hp_post_eof_p = {
+            "ts": np.array([2_400, 2_450], dtype=np.int64),
+            "px": np.array([98.0, 98.0]),
+            "sz": np.array([10.0, 10.0]),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+        }
+        p_eof = mh.simulate_maker_hedge(
+            mk_bid, mk_ask, age, hd_bid, hd_ask, eof_age_p, trades_one,
+            t0_ms=0, e0_bps=1.0, alpha=0.1, improve=False, tick=0.01,
+            maker_delay_ms=0, hedge_delay_ms=60, maker_fee_bps=0.0,
+            maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, warmup_steps=1,
+            decision_steps=20, max_age_steps=1, clip_usd=500.0,
+            hedge_prints=hp_post_eof_p,
+        )
+        self.assertEqual(p_eof["hedge_stale_book_events"], 1)
+        eof_age_s = np.zeros(steps, dtype=int)
+        eof_age_s[6:-1] = 10  # k=5 fresh (STEP_MS=50), j=6 -> seeks to n-1=23 (t_exec_ms = 1200 = t_end_ms)
+        hp_post_eof_s = {
+            "ts": np.array([1_200, 1_250], dtype=np.int64),
+            "px": np.array([98.0, 98.0]),
+            "sz": np.array([10.0, 10.0]),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+        }
+        s_eof = sm.simulate_shielded_maker_hedge(
+            mk_bid, mk_ask, age, hd_bid, hd_ask, eof_age_s, mk_bid, age,
+            trades_one, hp_post_eof_s,
+            t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01, speedbump_ms=0,
+            rtt_ms=0, hedge_delay_ms=40, maker_taker_fee_bps=0.0,
+            hedge_fee_bps=0.0, shield_bps=None, warmup_steps=1,
+            decision_steps=20, max_age_steps=1, clip_usd=500.0,
+        )
+        for name, res in (("paired_eof", p_eof), ("shielded_eof", s_eof)):
+            with self.subTest(case=name):
+                self.assertEqual(res["hedge_executions"], 1)
+                self.assertEqual(res["hedge_print_checked"], 0)
+                self.assertEqual(res["hedge_print_coverage_status"], "unmatched")
+                self.assertIsNone(res["pnl_print_hedge_usd"])
+
+        # 5. Print hedge taker fee delta scales with p_print (both side=+1 and side=-1).
+        hp_buy = {"ts": np.array([650], dtype=np.int64), "px": np.array([98.0]),
+                  "sz": np.array([5.0]), "sgn": np.array([-1], dtype=np.int8)}
+        for name, res in zip(("paired", "shielded"), run_one(hp_buy, hedge_fee_bps=100.0), strict=True):
+            with self.subTest(case="fee_delta_side_pos", name=name):
+                # 5*(98-101) - 5*(98-101)*0.01 = -15.0 + 0.15 = -14.85.
+                self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], -14.85, places=4)
+
+        trades_ask = {
+            "ts": np.array([340], dtype=np.int64),
+            "px": np.array([103.0]),
+            "sz": np.array([12.0]),
+            "sgn": np.array([1], dtype=np.int8),
+        }
+        hp_sell = {"ts": np.array([650], dtype=np.int64), "px": np.array([104.0]),
+                   "sz": np.array([5.0]), "sgn": np.array([1], dtype=np.int8)}
+        qty_ask = 500.0 / 102.0
+        sell = run_one(hp_sell, hedge_fee_bps=100.0, t_set=trades_ask)
+        for name, res in zip(("paired", "shielded"), sell, strict=True):
+            with self.subTest(case="fee_delta_side_neg", name=name):
+                # -qty*(104-101.1) - qty*(104-101.1)*0.01 = qty*(104-101.1)*(-1.01)
+                expected = qty_ask * (104.0 - 101.1) * (-1.0 - 0.01)
+                self.assertAlmostEqual(res["pnl_print_hedge_usd"] - res["pnl_usd"], expected, places=4)
+
+    def test_load_trades_duckdb_canonical_tie_order(self) -> None:
+        try:
+            import duckdb
+        except ImportError:
+            raise unittest.SkipTest("duckdb not installed") from None
+        if np is None:
+            self.skipTest("numpy not installed")
+        con = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                matched_px: list[float] = []
+                for direction in ("ASC", "DESC"):
+                    pq = Path(tmp) / f"{direction}.parquet"
+                    con.execute(
+                        f"""
+                        COPY (
+                            SELECT * FROM (VALUES
+                                ('SYNTH', 800, 'sell', 98.0, 5.0, false, 10, 0),
+                                ('SYNTH', 800, 'sell', 102.0, 5.0, false, 20, 1)
+                            ) AS t(market, available_at_ms, aggressor_side, price_f64,
+                                   size_f64, is_zero_price_transfer, sequence, trade_index)
+                            ORDER BY sequence {direction}
+                        ) TO '{pq}' (FORMAT PARQUET)
+                        """
+                    )
+                    hp = mh.lg.load_trades(con, [str(pq)], "SYNTH", 0, 1_000)
+                    assert hp is not None
+                    self.assertEqual([float(x) for x in hp["px"]], [98.0, 102.0])
+                    p = mh.lg.match_exclusive_hedge_prints(
+                        hp,
+                        np.zeros(len(hp["ts"]), dtype=bool),
+                        t_start_ms=700,
+                        t_end_ms=900,
+                        aggressor_sgn=-1,
+                        qty=5.0,
+                    )
+                    assert p is not None
+                    matched_px.append(p)
+                self.assertEqual(matched_px, [98.0, 98.0])
+                # A nullable integer column must not leak its masked backing value as a real index.
+                pq = Path(tmp) / "ASC.parquet"
+                incomplete = Path(tmp) / "incomplete.parquet"
+                con.execute(
+                    f"""
+                    COPY (SELECT * REPLACE (8 AS sequence,
+                          CASE WHEN trade_index = 0 THEN 0 ELSE NULL END AS trade_index)
+                          FROM read_parquet('{pq}')) TO '{incomplete}' (FORMAT PARQUET)
+                    """
+                )
+                tape = lg.normalize_sorted_prints(lg.load_trades(con, [str(incomplete)], "SYNTH", 0, 1000))
+                assert tape is not None
+                used = np.zeros(2, dtype=bool)
+                self.assertIsNone(lg.match_exclusive_hedge_prints(
+                    tape, used, t_start_ms=700, t_end_ms=900, aggressor_sgn=-1, qty=5.0,
+                ))
+                self.assertFalse(used.any())
+        finally:
+            con.close()
+
+
+@unittest.skipIf(np is None, "numpy not installed")
+class PrintCausalityTests(unittest.TestCase):
+    """The two engines must honor the same receipt clock on a synthetic 1200 ms tape."""
+
+    @staticmethod
+    def replay(engine, maker, hedge, *, fee=0.0, end_age=0, sizes=True, maker_keys=None, hedge_keys=None):
+        def tape(rows, keys):
+            ts, px, sz = zip(*rows, strict=True)
+            data = dict(ts=np.array(ts), px=np.array(px), sz=np.array(sz), sgn=np.full(len(ts), -1))
+            if keys is not None:
+                data.update(sequence=np.array(keys[0]), trade_index=np.array(keys[1]))
+            return data
+
+        mt = tape([(t, 98.0, sz) for t, sz in maker], maker_keys)
+        ht = hedge if isinstance(hedge, dict) else tape(hedge, hedge_keys)
+        if not sizes:
+            del ht["sz"]
+        n = 1200 // engine.STEP_MS
+        bid, ask, hb, ha = (np.full(n, p) for p in (100.0, 102.0, 101.0, 101.1))
+        age = np.zeros(n, dtype=int)
+        ha_age = age.copy()
+        ha_age[-1] = end_age
+        books = (bid, ask, age, hb, ha, ha_age)
+        kw: dict[str, Any] = dict(t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01, hedge_delay_ms=40,
+                  maker_taker_fee_bps=0.0, hedge_fee_bps=fee, warmup_steps=1,
+                  decision_steps=n - 1, max_age_steps=1, clip_usd=500.0, skew_bps=0.0)
+        if engine is mh:
+            return mh.simulate_maker_hedge(
+                *books, mt, hedge_prints=ht, improve=False, maker_delay_ms=40, maker_fee_bps=0.0, **kw,
+            )
+        return sm.simulate_shielded_maker_hedge(
+            *books, bid, age, mt, ht, speedbump_ms=300, rtt_ms=40, shield_bps=1.5, **kw,
+        )
+
+    def test_strict_coverage(self):
+        maker = [(340, 6.0)]
+        hedge = [(381, 98.0, 6.0)]
+        for engine in (mh, sm):
+            for name, mt, ht, opts, checked, expected in (
+                ("full", maker, hedge, {}, 1, -15.5),
+                ("stale_terminal", maker, hedge, {"end_age": 2}, 1, None),
+                ("exclusive", maker + [(540, 6.0)], [(650, 98.0, 100.0)], {}, 1, None),
+                ("undersized", maker, [(381, 98.0, 0.01)], {}, 0, None),
+                ("same_bucket", [(340, 1.0), (389, 5.0)], hedge, {}, 1, None),
+                ("hedge_past_terminal", maker + [(1190, 6.0)], hedge, {}, 1, None),
+                ("print_past_terminal", [(1140, 6.0)], [(1220, 98.0, 6.0)], {}, 0, None),
+                ("fee_at_print_price", maker, hedge, {"fee": 2.3}, 1, -15.729),
+                ("no_size", maker, hedge, {"sizes": False}, 0, None),
+            ):
+                with self.subTest(engine=engine.__name__, case=name):
+                    row = self.replay(engine, mt, ht, **opts)
+                    self.assertEqual(row["hedge_print_checked"], checked)
+                    self.assertEqual(row["pnl_print_hedge_usd"], expected)
+                    if name == "stale_terminal":
+                        self.assertFalse(row["terminal_drain_verified"])
+                        self.assertIsNone(row["pnl_print_hybrid_bbo_usd"])
+                    elif expected is None:
+                        self.assertNotEqual(row["hedge_print_coverage_status"], "full")
+                    else:
+                        self.assertEqual(row["hedge_print_coverage_status"], "full")
+                    if name == "same_bucket":
+                        self.assertEqual(row["maker_notional_usd"], 500.0)
+                        self.assertEqual(row["hedge_executions"], 2)
+                        self.assertEqual(row, self.replay(engine, mt[::-1], ht))
+                    if name == "hedge_past_terminal":
+                        self.assertFalse(row["hedge_complete"])
+                        self.assertEqual(row["maker_notional_usd"], 1000.0)
+
+    def test_ambiguous_hedge_order_does_not_choose_a_profitable_print(self):
+        hp = [(381, 98.0, 6.0), (381, 103.0, 6.0)]
+        for engine in (mh, sm):
+            for keys in (None, ([8, 8], [0, None]), ([8, None], [0, 1]), ([7, 7], [0, 0])):
+                with self.subTest(engine=engine.__name__, keys=keys):
+                    for rows in (hp, hp[::-1]):
+                        row = self.replay(engine, [(340, 6.0)], rows, hedge_keys=keys)
+                        self.assertIsNone(row["pnl_print_hedge_usd"])
+                        self.assertEqual(row["hedge_print_checked"], 0)
+
+    def test_excluded_print_cannot_be_skipped_to_certify_a_later_price(self):
+        for first, expected in ((1, None), (3, 9.5)):
+            raw = dict(ts=np.array([381, 381, 390]), sgn=np.full(3, -1), sz=np.full(3, 6.0),
+                       px=np.array([98.0, 103.0, 97.0]), _trade_id=np.array(["a", "b", "a"]),
+                       sequence=np.array([first, 2, 4]), trade_index=np.zeros(3, dtype=int))
+            for data in (raw, {k: v[::-1] for k, v in raw.items()}):
+                hp = lg.resolve_trade_identities(data)
+                for engine in (mh, sm):
+                    row = self.replay(engine, [(340, 6.0)], hp)
+                    self.assertEqual(row["pnl_print_hedge_usd"], expected)
+                    self.assertEqual(row["hedge_print_coverage_status"], "unmatched" if first == 1 else "full")
+                    self.assertEqual(row["pnl_usd"], -0.5)
+
+    def test_conflict_order_survives_dedup_and_partial_scopes_cannot_certify_each_other(self):
+        common = dict(ts=np.full(3, 381), sgn=np.full(3, -1), sz=np.full(3, 6.0), trade_index=np.zeros(3, dtype=int))
+        for raw in (
+            dict(_trade_id=["a", "b", "a"], px=[98., 103., 97.], sequence=[1, 2, 3], _received_at_ms=[381, 381, 380]),
+            dict(_trade_id=["a", "a", "b"], px=[98., 98., 103.], sequence=[1, 1, 2],
+                 _venue=["demo", None, "demo"], _raw_source=[None, "demo_trades", "demo_trades"]),
+        ):
+            tape = lg.resolve_trade_identities({**common, **{k: np.array(v) for k, v in raw.items()}})
+            self.assertIsNone(lg.match_exclusive_hedge_prints(
+                tape, np.zeros(len(tape["ts"]), dtype=bool), t_start_ms=380, t_end_ms=400, aggressor_sgn=-1, qty=5.0,
+            ))
+
+    def test_conflicting_sides_block_both_directions_from_the_conflicting_receipt(self):
+        raw = dict(ts=np.array([381, 381, 381]), sgn=np.array([1, -1, 1]), sz=np.full(3, 6.0),
+                   px=np.array([98.0, 98.0, 103.0]), _trade_id=np.array(["a", "a", "b"]),
+                   sequence=np.array([1, 1, 2]), trade_index=np.zeros(3, dtype=int))
+        for sign in (-1, 1):
+            raw["sgn"][2] = sign
+            tape = lg.resolve_trade_identities(raw)
+            self.assertIsNone(lg.match_exclusive_hedge_prints(
+                tape, np.zeros(2, dtype=bool), t_start_ms=380, t_end_ms=400, aggressor_sgn=sign, qty=5.0,
+            ))
+
+    def test_conflict_barrier_requires_enough_proven_volume_and_atomic_allocation(self):
+        hp = dict(ts=np.array([380, 381, 381, 382]), sgn=np.full(4, -1),
+                  px=np.full(4, 98.0), sz=np.array([1.0, 2.0, 2.0, 6.0]),
+                  strict_excluded=np.array([False, False, True, False]),
+                  trade_index=np.zeros(4, dtype=int))
+
+        def check(qty, expected):
+            used = np.zeros(4, dtype=bool)
+            px = lg.match_exclusive_hedge_prints(
+                hp, used, t_start_ms=380, t_end_ms=390, aggressor_sgn=-1, qty=qty,
+            )
+            self.assertEqual(px, expected)
+            self.assertEqual(np.flatnonzero(used).tolist(), [] if expected is None else [0, 1])
+
+        check(3.0, None)  # No sequence, even though prices and sizes tie.
+        hp["sequence"] = np.array([0, 1, 1, 3])
+        check(3.0, None)
+        hp["sequence"] = np.ma.array([0, 1, 2, 3], mask=[False, False, True, False])
+        check(3.0, None)
+        hp["sequence"] = np.arange(4)
+        check(4.0, None)  # No jumping over the conflict to the next receipt.
+        check(3.0, 98.0)
+        del hp["sequence"]
+        hp["sgn"][2] = 1
+        check(3.0, 98.0)
+
+    def test_scope_evidence_cannot_travel_back_or_supply_new_hedge_volume(self):
+        def match(times, *, start=380, end=1200, qty=5.0, size=6.0, **columns):
+            n = len(times)
+            raw = dict(ts=np.array(times), sgn=np.full(n, -1), px=np.full(n, 98.0), sz=np.full(n, size))
+            tape = lg.resolve_trade_identities({**raw, **{k: np.array(v) for k, v in columns.items()}})
+            return lg.match_exclusive_hedge_prints(
+                tape, np.zeros(len(tape["ts"]), dtype=bool),
+                t_start_ms=start, t_end_ms=end, aggressor_sgn=-1, qty=qty,
+            )
+
+        partial = dict(_trade_id=["x", "x"], _raw_source=[None, "demo_trades"])
+        self.assertEqual(match([381, 1200], **partial), 98.0)
+        self.assertIsNone(match([381, 1200], end=1201, **partial))
+        self.assertIsNone(match([270, 381], **partial))
+        for end, expected in ((1200, 98.0), (1201, None)):
+            self.assertEqual(match([381, 900, 1200], end=end, _filename=["a", "b", "a"]), expected)
+        for stamps in ([350, None], [None, 350]):
+            self.assertIsNone(match([381, 381], size=3.0, _raw_source=["hyperliquid_trades"] * 2,
+                                    _trade_id=["x", "x"], _source_time_ms=stamps))
+
+    def test_complete_same_ms_group_uses_the_whole_volume_without_rounding_drift(self):
+        ht = [(381, 98.0, 4.996)] + [(381, 103.0, 0.0001)] * 40
+        for engine in (mh, sm):
+            with self.subTest(engine=engine.__name__):
+                for rows in (ht, ht[::-1]):
+                    row = self.replay(engine, [(340, 6.0)], rows)
+                    self.assertEqual(row["pnl_print_hedge_usd"], -15.48)
+                short = self.replay(engine, [(340, 6.0)], [(381, 98.0, 5.0 - 1e-9)])
+                self.assertIsNone(short["pnl_print_hedge_usd"])
+
+    def test_filled_clip_has_no_phantom_tail_after_fractional_prints(self):
+        for parts, step in [(2, 80.636), (40, 0.001)]:
+            amounts = [step] * (parts - 1) + [500.0 - (parts - 1) * step]
+            prices = np.array([95.0, 99.0]) if parts == 2 else np.full(parts, 98.0)
+            sizes = np.array([0.8488, 4.236]) if parts == 2 else np.array(amounts) / prices
+            tape = dict(ts=np.arange(parts + 1) + 340, sgn=np.full(parts + 1, -1),
+                        px=np.append(prices, 98.0), sz=np.append(sizes, 1.0))
+            fills = list(lg.maker_quote_fills(tape, 0, parts + 1, 1, 100.0, 500.0))
+            self.assertEqual(len(fills), parts)
+            self.assertAlmostEqual(math.fsum(q for _, q, _ in fills), 500.0)
+
+    def test_maker_ties_require_real_order_and_preserve_large_integer_sequences(self):
+        hedge = [(381, 98.0, 6.0), (382, 103.0, 6.0)]
+        for engine in (mh, sm):
+            for order in ([0, 1], [1, 0]):
+                with self.subTest(engine=engine.__name__, order=order):
+                    mt = [(340, [1.0, 5.0][i]) for i in order]
+                    self.assertIsNone(self.replay(engine, mt, hedge)["pnl_print_hedge_usd"])
+                    keys = ([2**53 + i for i in order], [0, 0])
+                    proven = self.replay(engine, mt, hedge, maker_keys=keys)
+                    self.assertEqual(proven["pnl_print_hedge_usd"], 4.60)
+                    self.assertEqual(proven["hedge_executions"], 2)
+
+    def test_maker_cutoff_is_half_open_even_when_rtt_maps_back_into_the_grid(self):
+        for engine in (mh, sm):
+            with self.subTest(engine=engine.__name__):
+                row = self.replay(engine, [(1200, 6.0), (1210, 6.0)], [(1199, 98.0, 6.0)])
+                self.assertEqual(row["maker_notional_usd"], 0.0)
+                self.assertEqual(row["fills"], 0)
+                late = self.replay(engine, [(1190, 6.0)], [(1199, 98.0, 6.0)])
+                self.assertEqual(late["maker_notional_usd"], 500.0)
+                self.assertEqual(late["terminal_maker_qty"], 5.0)
+                self.assertEqual(late["terminal_hedge_qty"], 0.0)
+                self.assertEqual(late["hedge_print_coverage_status"], "unmatched")
+                self.assertTrue(late["terminal_drain_verified"])
+                self.assertFalse(late["hedge_complete"])
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_masked_sequence_nulls_sort_last_and_fail_closed_in_partial_buckets(self) -> None:
+        # Masked NULL backing integer (0) is lower than real sequence (1), so mask-unaware lexsort
+        # would place the NULL row first; mask-aware lexsort must place canonical row first and
+        # _has_trade_order must still reject partial consumption of the mixed-NULL bucket.
+        hp = {
+            "ts": np.array([650, 650], dtype=np.int64),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+            "px": np.array([101.0, 99.0], dtype=np.float64),
+            "sz": np.array([8.0, 6.0], dtype=np.float64),
+            "sequence": np.ma.masked_array(np.array([0, 1], dtype=np.int64), mask=[True, False]),
+            "trade_index": np.ma.masked_array(np.array([0, 0], dtype=np.int64), mask=[True, False]),
+        }
+        norm = lg.normalize_sorted_prints(hp)
+        assert norm is not None
+        self.assertEqual([float(v) for v in norm["px"]], [99.0, 101.0])
+        self.assertEqual(list(np.ma.getmaskarray(norm["sequence"])), [False, True])
+        used = np.zeros(2, dtype=bool)
+        matched = lg.match_exclusive_hedge_prints(
+            norm,
+            used,
+            t_start_ms=600,
+            t_end_ms=1_000,
+            aggressor_sgn=-1,
+            qty=10.0,
+        )
+        self.assertIsNone(matched)
+        self.assertFalse(used.any())
+
+    def test_load_trades_mixed_canonical_and_legacy_parquet_union_by_name(self) -> None:
+        try:
+            import duckdb
+        except ImportError:
+            raise unittest.SkipTest("duckdb not installed") from None
+        if np is None:
+            self.skipTest("numpy not installed")
+        con = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                canon = Path(tmp) / "canon.parquet"
+                legacy = Path(tmp) / "legacy.parquet"
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'SYNTH' AS market, 650::BIGINT AS available_at_ms, 'sell' AS aggressor_side,
+                               99.0::DOUBLE AS price_f64, 6.0::DOUBLE AS size_f64,
+                               false AS is_zero_price_transfer, 1::BIGINT AS sequence, 0::BIGINT AS trade_index
+                    ) TO '{canon}' (FORMAT PARQUET)
+                    """
+                )
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'SYNTH' AS market, 650::BIGINT AS available_at_ms, 'sell' AS aggressor_side,
+                               101.0::DOUBLE AS price_f64, 8.0::DOUBLE AS size_f64,
+                               false AS is_zero_price_transfer
+                    ) TO '{legacy}' (FORMAT PARQUET)
+                    """
+                )
+                results = []
+                for pair in ([str(canon), str(legacy)], [str(legacy), str(canon)]):
+                    hp = lg.load_trades(con, pair, "SYNTH", 0, 1_000)
+                    assert hp is not None
+                    norm = lg.normalize_sorted_prints(hp)
+                    assert norm is not None
+                    self.assertEqual(len(norm["ts"]), 2)
+                    self.assertEqual(int(np.ma.getmaskarray(norm["sequence"]).sum()), 1)
+                    self.assertEqual(int(np.ma.getmaskarray(norm["trade_index"]).sum()), 1)
+                    used = np.zeros(len(norm["ts"]), dtype=bool)
+                    price = lg.match_exclusive_hedge_prints(
+                        norm, used, t_start_ms=600, t_end_ms=1_000, aggressor_sgn=-1, qty=10.0,
+                    )
+                    self.assertIsNone(price)
+                    self.assertFalse(used.any())
+                    results.append(([float(x) for x in norm["px"]], price, int(used.sum())))
+                self.assertEqual(results[0], results[1])
+        finally:
+            con.close()
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_cross_shard_identical_duplicate_and_early_receipt_dedup(self) -> None:
+        # Clause 1 & 2: Identical copies of the same (venue, raw_source, market, trade_id)
+        # across shards collapse to the earliest available_at_ms BEFORE time slicing,
+        # so a copied sz=6 print never inflates strict coverage to 10, while distinct IDs do.
+        raw_copied = {
+            "ts": np.array([900_290, 900_310], dtype=np.int64),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+            "px": np.array([99.0, 99.0]),
+            "sz": np.array([6.0, 6.0]),
+            "sequence": np.array([1, 1], dtype=np.int64),
+            "trade_index": np.array([0, 0], dtype=np.int64),
+            "_venue": np.array(["arcus", "arcus"], dtype=object),
+            "_raw_source": np.array(["arcus_trades", "arcus_trades"], dtype=object),
+            "_market": np.array(["QQQ", "QQQ"], dtype=object),
+            "_trade_id": np.array(["tid-0", "tid-0"], dtype=object),
+            "_source_time_ms": np.array([900_200, 900_200], dtype=np.int64),
+            "_received_at_ms": np.array([900_290, 900_310], dtype=np.int64),
+            "_filename": np.array(["shard1.parquet", "shard2.parquet"], dtype=object),
+        }
+        deduped = lg.resolve_trade_identities(raw_copied, market="QQQ")
+        self.assertEqual(len(deduped["ts"]), 1)
+        self.assertEqual(int(deduped["ts"][0]), 900_290)
+        self.assertFalse(bool(deduped["identity_conflict"][0]))
+        self.assertFalse(bool(deduped["strict_excluded"][0]))
+        used = np.zeros(1, dtype=bool)
+        self.assertIsNone(
+            lg.match_exclusive_hedge_prints(
+                deduped, used, t_start_ms=900_250, t_end_ms=901_000, aggressor_sgn=-1, qty=10.0,
+            )
+        )
+        # Simulate slice AFTER dedup: if earliest copy was before t0_ms=900_300, slice removes it.
+        after_t0 = (deduped["ts"] >= 900_300) & (deduped["ts"] < 901_000)
+        self.assertEqual(int(after_t0.sum()), 0)
+
+        # Distinct trade_ids with identical (ts, px, sz) stay separate and cover qty=10.
+        raw_distinct = dict(raw_copied)
+        raw_distinct["ts"] = np.array([900_290, 900_290], dtype=np.int64)
+        raw_distinct["trade_index"] = np.array([0, 1], dtype=np.int64)
+        raw_distinct["_trade_id"] = np.array(["tid-0", "tid-1"], dtype=object)
+        distinct = lg.resolve_trade_identities(raw_distinct, market="QQQ")
+        self.assertEqual(len(distinct["ts"]), 2)
+        self.assertEqual(
+            lg.match_exclusive_hedge_prints(
+                distinct, np.zeros(2, dtype=bool),
+                t_start_ms=900_250, t_end_ms=901_000, aggressor_sgn=-1, qty=10.0,
+            ),
+            99.0,
+        )
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_identity_scope_isolation_and_hyperliquid_source_time(self) -> None:
+        # Cross-venue, cross-raw_source, and cross-market records with identical trade_id
+        # are distinct scopes, and hyperliquid_trades scopes on (..., trade_id, source_time_ms).
+        raw = {
+            "ts": np.array([100, 100, 100, 100, 100], dtype=np.int64),
+            "sgn": np.array([-1, -1, -1, -1, -1], dtype=np.int8),
+            "px": np.array([10.0, 10.0, 10.0, 10.0, 10.0]),
+            "sz": np.array([2.0, 2.0, 2.0, 2.0, 2.0]),
+            "_venue": np.array(["arcus", "arcus", "lighter", "hyperliquid", "hyperliquid"], dtype=object),
+            "_raw_source": np.array(
+                ["arcus_trades", "arcus_alt", "lighter_trades", "hyperliquid_trades", "hyperliquid_trades"],
+                dtype=object,
+            ),
+            "_market": np.array(["QQQ", "QQQ", "QQQ", "QQQ", "QQQ"], dtype=object),
+            "_trade_id": np.array(["shared-1", "shared-1", "shared-1", "hl-1", "hl-1"], dtype=object),
+            "_source_time_ms": np.array([100, 100, 100, 100, 101], dtype=np.int64),
+        }
+        out = lg.resolve_trade_identities(raw, market="QQQ")
+        self.assertEqual(len(out["ts"]), 5)
+        self.assertFalse(bool(out["strict_excluded"].any()))
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_conflicting_identity_payload_excludes_strict_volume_and_preserves_bbo(self) -> None:
+        # Clause 3: Same identity with conflicting price/size/side/exchange time records a conflict
+        # and excludes that identity from strict hedge coverage while preserving BBO simulation.
+        base = {
+            "ts": np.array([381, 381], dtype=np.int64),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+            "px": np.array([98.0, 99.0]),
+            "sz": np.array([6.0, 6.0]),
+            "sequence": np.array([1, 1], dtype=np.int64),
+            "trade_index": np.array([0, 0], dtype=np.int64),
+            "_venue": np.array(["arcus", "arcus"], dtype=object),
+            "_raw_source": np.array(["arcus_trades", "arcus_trades"], dtype=object),
+            "_market": np.array(["QQQ", "QQQ"], dtype=object),
+            "_trade_id": np.array(["conflict-1", "conflict-1"], dtype=object),
+            "_source_time_ms": np.array([380, 380], dtype=np.int64),
+            "_price_dec": np.array(["98.0", "99.0"], dtype=object),
+            "_size_dec": np.array(["6.0", "6.0"], dtype=object),
+        }
+        rev = {k: v[::-1].copy() for k, v in base.items()}
+        r1 = lg.resolve_trade_identities(base, market="QQQ")
+        r2 = lg.resolve_trade_identities(rev, market="QQQ")
+        for r in (r1, r2):
+            self.assertEqual(len(r["ts"]), 1)
+            self.assertTrue(bool(r["identity_conflict"][0]))
+            self.assertTrue(bool(r["strict_excluded"][0]))
+        mt = {"ts": np.array([340], dtype=np.int64), "sgn": np.array([-1], dtype=np.int8),
+              "px": np.array([98.0]), "sz": np.array([6.0])}
+        n = 1200 // sm.STEP_MS
+        bid, ask, hb, ha = (np.full(n, p) for p in (100.0, 102.0, 101.0, 101.1))
+        age = np.zeros(n, dtype=int)
+        for eng_res in (
+            mh.simulate_maker_hedge(
+                bid, ask, age, hb, ha, age, mt, hedge_prints=r1, improve=False,
+                maker_delay_ms=40, t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01,
+                hedge_delay_ms=40, maker_fee_bps=0.0, maker_taker_fee_bps=0.0,
+                hedge_fee_bps=0.0, warmup_steps=1, decision_steps=n - 1,
+                max_age_steps=1, clip_usd=500.0, skew_bps=0.0,
+            ),
+            sm.simulate_shielded_maker_hedge(
+                bid, ask, age, hb, ha, age, bid, age, mt, r1, t0_ms=0, e0_bps=1.0,
+                alpha=0.1, tick=0.01, speedbump_ms=300, rtt_ms=40, hedge_delay_ms=40,
+                maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, shield_bps=1.5, warmup_steps=1,
+                decision_steps=n - 1, max_age_steps=1, clip_usd=500.0, skew_bps=0.0,
+            ),
+        ):
+            self.assertEqual(eng_res["pnl_usd"], -0.5)
+            self.assertIsNone(eng_res["pnl_print_hedge_usd"])
+            self.assertEqual(eng_res["hedge_print_checked"], 0)
+            self.assertEqual(eng_res["hedge_print_identity_conflicts"], 1)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_null_trade_id_never_merges_and_blocks_overlapping_shards(self) -> None:
+        # Clause 4: NULL/empty trade_id rows never collapse; overlapping shards mark them
+        # unproven/strict_excluded, while strictly disjoint shards remain eligible.
+        overlap_raw = {
+            "ts": np.array([381, 382], dtype=np.int64),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+            "px": np.array([99.0, 99.0]),
+            "sz": np.array([6.0, 6.0]),
+            "_trade_id": np.array([None, ""], dtype=object),
+            "_filename": np.array(["a.parquet", "b.parquet"], dtype=object),
+        }
+        ov = lg.resolve_trade_identities(overlap_raw, market="SYNTH")
+        self.assertEqual(len(ov["ts"]), 2)
+        self.assertEqual(int(ov["unproven_identity"].sum()), 0)  # disjoint [381] vs [382]
+        # With actual overlapping intervals [380..382] and [381..383]: both shards overlap!
+        both_overlap = {
+            "ts": np.array([380, 381, 382, 383], dtype=np.int64),
+            "sgn": np.array([-1, -1, -1, -1], dtype=np.int8),
+            "px": np.array([99.0, 99.0, 99.0, 99.0]),
+            "sz": np.array([3.0, 3.0, 3.0, 3.0]),
+            "_trade_id": np.array([None, "", None, None], dtype=object),
+            "_filename": np.array(["a.parquet", "b.parquet", "a.parquet", "b.parquet"], dtype=object),
+        }
+        ov2 = lg.resolve_trade_identities(both_overlap, market="SYNTH")
+        self.assertEqual(len(ov2["ts"]), 4)
+        self.assertEqual(int(ov2["unproven_identity"].sum()), 4)
+        self.assertIsNone(
+            lg.match_exclusive_hedge_prints(
+                ov2, np.zeros(4, dtype=bool), t_start_ms=379, t_end_ms=400, aggressor_sgn=-1, qty=6.0,
+            )
+        )
+        # Disjoint file intervals [380..381] vs [390..391] allow unmerged null-ID rows.
+        disjoint = dict(both_overlap)
+        disjoint["ts"] = np.array([380, 390, 381, 391], dtype=np.int64)
+        dis = lg.resolve_trade_identities(disjoint, market="SYNTH")
+        self.assertEqual(int(dis["unproven_identity"].sum()), 0)
+        self.assertEqual(
+            lg.match_exclusive_hedge_prints(
+                dis, np.zeros(4, dtype=bool), t_start_ms=379, t_end_ms=400, aggressor_sgn=-1, qty=6.0,
+            ),
+            99.0,
+        )
+
+    def test_load_trades_cross_shard_identity_dedup_conflict_and_null_id(self) -> None:
+        try:
+            import duckdb
+        except ImportError:
+            raise unittest.SkipTest("duckdb not installed") from None
+        if np is None:
+            self.skipTest("numpy not installed")
+        con = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                s1 = Path(tmp) / "shard1.parquet"
+                s2 = Path(tmp) / "shard2.parquet"
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'arcus' AS venue, 'arcus_trades' AS raw_source, 'QQQ' AS market,
+                               500::BIGINT AS available_at_ms, 500::BIGINT AS received_at_ms,
+                               450::BIGINT AS source_time_ms, 'dup-early' AS trade_id,
+                               'sell' AS aggressor_side, 99.0::DOUBLE AS price_f64, 6.0::DOUBLE AS size_f64,
+                               false AS is_zero_price_transfer, 1::BIGINT AS sequence, 0::BIGINT AS trade_index
+                        UNION ALL
+                        SELECT 'arcus', 'arcus_trades', 'QQQ', 650::BIGINT, 650::BIGINT,
+                               600::BIGINT, 'conf-1', 'sell', 98.0::DOUBLE, 6.0::DOUBLE,
+                               false, 2::BIGINT, 0::BIGINT
+                    ) TO '{s1}' (FORMAT PARQUET)
+                    """
+                )
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'arcus' AS venue, 'arcus_trades' AS raw_source, 'QQQ' AS market,
+                               650::BIGINT AS available_at_ms, 660::BIGINT AS received_at_ms,
+                               450::BIGINT AS source_time_ms, 'dup-early' AS trade_id,
+                               'sell' AS aggressor_side, 99.0::DOUBLE AS price_f64, 6.0::DOUBLE AS size_f64,
+                               false AS is_zero_price_transfer, 1::BIGINT AS sequence, 0::BIGINT AS trade_index
+                        UNION ALL
+                        SELECT 'arcus', 'arcus_trades', 'QQQ', 660::BIGINT, 660::BIGINT,
+                               600::BIGINT, 'conf-1', 'sell', 99.0::DOUBLE, 6.0::DOUBLE,
+                               false, 3::BIGINT, 0::BIGINT
+                    ) TO '{s2}' (FORMAT PARQUET)
+                    """
+                )
+                # [600, 660) precedes the 660ms conflicting copy; [600, 1000) observes it and excludes conf-1.
+                hp = lg.load_trades(con, [str(s1), str(s2)], "QQQ", 600, 1_000)
+                hp_rev = lg.load_trades(con, [str(s2), str(s1)], "QQQ", 600, 1_000)
+                assert hp is not None and hp_rev is not None
+                for key in (
+                    "ts", "sequence", "trade_index", "identity_conflict", "identity_conflict_at_ms",
+                    "strict_excluded", "unproven_at_ms", "side_conflict_at_ms", "same_receipt_copy",
+                ):
+                    np.testing.assert_array_equal(hp[key], hp_rev[key])
+                self.assertEqual(len(hp["ts"]), 1)
+                self.assertTrue(bool(hp["identity_conflict"][0]))
+                self.assertEqual(int(hp["identity_conflict_at_ms"][0]), 660)
+                self.assertEqual(
+                    lg.match_exclusive_hedge_prints(
+                        hp, np.zeros(1, dtype=bool), t_start_ms=600, t_end_ms=660, aggressor_sgn=-1, qty=6.0,
+                    ),
+                    98.0,
+                )
+                self.assertIsNone(
+                    lg.match_exclusive_hedge_prints(
+                        hp, np.zeros(1, dtype=bool), t_start_ms=600, t_end_ms=1_000, aggressor_sgn=-1, qty=6.0,
+                    )
+                )
+                # Mixed canonical vs legacy shard missing raw_source must not double-count QQQ dup-legacy.
+                s_leg = Path(tmp) / "legacy_nosrc.parquet"
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'QQQ' AS market, 650::BIGINT AS available_at_ms, 'sell' AS aggressor_side,
+                               98.0::DOUBLE AS price_f64, 6.0::DOUBLE AS size_f64,
+                               false AS is_zero_price_transfer, 1::BIGINT AS sequence, 0::BIGINT AS trade_index,
+                               'dup-early' AS trade_id
+                    ) TO '{s_leg}' (FORMAT PARQUET)
+                    """
+                )
+                hp_mix1 = lg.load_trades(con, [str(s1), str(s_leg)], "QQQ", 0, 1_000)
+                hp_mix2 = lg.load_trades(con, [str(s_leg), str(s1)], "QQQ", 0, 1_000)
+                assert hp_mix1 is not None and hp_mix2 is not None
+                np.testing.assert_array_equal(hp_mix1["unproven_identity"], hp_mix2["unproven_identity"])
+                self.assertEqual(int(hp_mix1["unproven_identity"].sum()), 1)
+        finally:
+            con.close()
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_conflict_clock_availability_boundaries_and_prefix_causality(self) -> None:
+        def resolve(times: list[int]) -> dict[str, Any]:
+            return lg.resolve_trade_identities({
+                "ts": np.array(times, dtype=np.int64),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+                "px": np.array([99.0, 100.0]),
+                "sz": np.array([12.0, 12.0]),
+                "_trade_id": np.array(["synthetic", "synthetic"], dtype=object),
+            })
+
+        tape = resolve([1100, 1150])
+        self.assertEqual(tape["identity_conflict"].tolist(), [True])
+        self.assertEqual(tape["identity_conflict_at_ms"].tolist(), [1150])
+        for end_ms, expected_px, expected_used in ((1149, 99.0, 1), (1150, 99.0, 1), (1151, None, 0)):
+            used = np.zeros(1, dtype=bool)
+            got = lg.match_exclusive_hedge_prints(
+                tape, used, t_start_ms=1100, t_end_ms=end_ms, aggressor_sgn=-1, qty=10.0,
+            )
+            self.assertEqual(got, expected_px)
+            self.assertEqual(int(used.sum()), expected_used)
+        self.assertEqual(list(lg.maker_quote_fills(tape, 0, 1, 1, 101.0, 1000.0)), [(1100, 1000.0, True)])
+        same_ms = resolve([1100, 1100])
+        self.assertEqual(list(lg.maker_quote_fills(same_ms, 0, 1, 1, 101.0, 1000.0)), [(1100, 1000.0, False)])
+
+        # Post-horizon conflict preserves prefix strict PnL while recording archive conflict count.
+        late_conflict = lg.resolve_trade_identities(
+            {
+                "ts": np.array([381, 2_500_000], dtype=np.int64),
+                "sgn": np.array([-1, -1], dtype=np.int8),
+                "px": np.array([98.0, 99.5]),
+                "sz": np.array([6.0, 6.0]),
+                "sequence": np.array([1, 2], dtype=np.int64),
+                "trade_index": np.array([0, 0], dtype=np.int64),
+                "_venue": np.array(["arcus", "arcus"], dtype=object),
+                "_raw_source": np.array(["arcus_trades", "arcus_trades"], dtype=object),
+                "_market": np.array(["QQQ", "QQQ"], dtype=object),
+                "_trade_id": np.array(["late-1", "late-1"], dtype=object),
+            },
+            market="QQQ",
+        )
+        mt = {"ts": np.array([340], dtype=np.int64), "sgn": np.array([-1], dtype=np.int8),
+              "px": np.array([98.0]), "sz": np.array([6.0])}
+        n = 1200 // sm.STEP_MS
+        bid, ask, hb, ha = (np.full(n, p) for p in (100.0, 102.0, 101.0, 101.1))
+        age = np.zeros(n, dtype=int)
+        for eng_res in (
+            mh.simulate_maker_hedge(
+                bid, ask, age, hb, ha, age, mt, hedge_prints=late_conflict, improve=False,
+                maker_delay_ms=40, t0_ms=0, e0_bps=1.0, alpha=0.1, tick=0.01,
+                hedge_delay_ms=40, maker_fee_bps=0.0, maker_taker_fee_bps=0.0,
+                hedge_fee_bps=0.0, warmup_steps=1, decision_steps=n - 1,
+                max_age_steps=1, clip_usd=500.0, skew_bps=0.0,
+            ),
+            sm.simulate_shielded_maker_hedge(
+                bid, ask, age, hb, ha, age, bid, age, mt, late_conflict, t0_ms=0, e0_bps=1.0,
+                alpha=0.1, tick=0.01, speedbump_ms=300, rtt_ms=40, hedge_delay_ms=40,
+                maker_taker_fee_bps=0.0, hedge_fee_bps=0.0, shield_bps=1.5, warmup_steps=1,
+                decision_steps=n - 1, max_age_steps=1, clip_usd=500.0, skew_bps=0.0,
+            ),
+        ):
+            self.assertEqual(eng_res["pnl_print_hedge_usd"], -15.5)
+            self.assertEqual(eng_res["hedge_print_checked"], 1)
+            self.assertEqual(eng_res["hedge_print_identity_conflicts"], 1)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_missing_raw_source_shard_cannot_double_count_same_market_trade_id(self) -> None:
+        raw = {
+            "ts": np.array([900_290, 900_290], dtype=np.int64),
+            "sgn": np.array([-1, -1], dtype=np.int8),
+            "px": np.array([99.0, 99.0]),
+            "sz": np.array([6.0, 6.0]),
+            "sequence": np.array([1, 1], dtype=np.int64),
+            "trade_index": np.array([0, 0], dtype=np.int64),
+            "_raw_source": np.array(["arcus_trades", None], dtype=object),
+            "_market": np.array(["QQQ-USD", "QQQ-USD"], dtype=object),
+            "_trade_id": np.array(["synth-primary", "synth-primary"], dtype=object),
+            "_filename": np.array(["part.parquet", "extra.parquet"], dtype=object),
+        }
+        for invalid in ([1.1, 1.9], [-1, -1], np.array([1, 1], dtype=object)):
+            tape = lg.resolve_trade_identities({**raw, "sequence": np.array(invalid)})
+            self.assertIsNone(lg.match_exclusive_hedge_prints(
+                tape, np.zeros(2, dtype=bool), t_start_ms=900_290, t_end_ms=901_290, aggressor_sgn=-1, qty=6.0,
+            ))
+        for inp in (raw, {k: v[::-1].copy() for k, v in raw.items()}):
+            out = lg.resolve_trade_identities(inp, market="QQQ-USD")
+            self.assertEqual(len(out["ts"]), 2)
+            self.assertEqual(int(out["unproven_identity"].sum()), 1)
+            self.assertEqual(int(out["strict_excluded"].sum()), 1)
+            used = np.zeros(2, dtype=bool)
+            self.assertIsNone(
+                lg.match_exclusive_hedge_prints(
+                    out, used, t_start_ms=900_290, t_end_ms=901_290, aggressor_sgn=-1, qty=10.0,
+                )
+            )
+            self.assertEqual(
+                lg.match_exclusive_hedge_prints(
+                    out, used, t_start_ms=900_290, t_end_ms=901_290, aggressor_sgn=-1, qty=6.0,
+                ),
+                99.0,
+            )
 
 
 if __name__ == "__main__":

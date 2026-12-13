@@ -145,11 +145,24 @@ def simulate_maker_hedge(
             "terminal_drain_status": "unverified_invalid_quote",
             "terminal_drain_verified": False,
             "hedge_print_checked": 0,
+            "hedge_executions": 0,
+            "hedge_print_coverage_status": "absent" if hp is None else "no_fills",
+            "hedge_print_identity_conflicts": (
+                int(np.sum(hp["identity_conflict"]))
+                if (hp is not None and hp.get("identity_conflict") is not None)
+                else 0
+            ),
+            "hedge_print_identity_unproven": (
+                int(np.sum(hp["unproven_identity"]))
+                if (hp is not None and hp.get("unproven_identity") is not None)
+                else 0
+            ),
             "hedge_stale_book_events": 0,
             "unhedged_fills": 0,
             "unhedged_notional_usd": 0.0,
             "hedge_complete": True,
             "pnl_print_hedge_usd": None,
+            "pnl_print_hybrid_bbo_usd": None,
         }
     if trades is None or len(trades["ts"]) == 0:
         idx_end = n - 1
@@ -180,11 +193,24 @@ def simulate_maker_hedge(
             "terminal_drain_status": "flat",
             "terminal_drain_verified": True,
             "hedge_print_checked": 0,
+            "hedge_executions": 0,
+            "hedge_print_coverage_status": "absent" if hp is None else "no_fills",
+            "hedge_print_identity_conflicts": (
+                int(np.sum(hp["identity_conflict"]))
+                if (hp is not None and hp.get("identity_conflict") is not None)
+                else 0
+            ),
+            "hedge_print_identity_unproven": (
+                int(np.sum(hp["unproven_identity"]))
+                if (hp is not None and hp.get("unproven_identity") is not None)
+                else 0
+            ),
             "hedge_stale_book_events": 0,
             "unhedged_fills": 0,
             "unhedged_notional_usd": 0.0,
             "hedge_complete": True,
-            "pnl_print_hedge_usd": 0.0 if hp is not None else None,
+            "pnl_print_hedge_usd": None,
+            "pnl_print_hybrid_bbo_usd": None,
         }
     res: dict[str, Any] = {"fills": 0}
     mk_mid = 0.5 * (mk_bid + mk_ask)
@@ -194,12 +220,9 @@ def simulate_maker_hedge(
     bbar = lg.ema_causal(b, alpha)
     # Quote computed at decision step k (time t0+(k+1)*step) is live in
     # [t0+(k+1)*step + delay, t0+(k+2)*step + delay)  ->  k = floor((ts-delay-t0)/step) - 1.
-    ks = (trades["ts"] - maker_delay_ms - t0_ms) // STEP_MS - 1
-    order = np.lexsort((trades["ts"], ks))
-    ks, px, sz, sg = ks[order], trades["px"][order], trades["sz"][order], trades["sgn"][order]
-    ts_sorted = trades["ts"][order]
-    uniq, starts = np.unique(ks, return_index=True)
-    ends = np.append(starts[1:], len(ks))
+    maker = lg.normalize_sorted_prints(trades)
+    assert maker is not None
+    t_end_ms = t0_ms + n * STEP_MS
     pos_mk = 0.0  # base units on maker venue
     pos_hd = 0.0
     cash = 0.0
@@ -214,10 +237,12 @@ def simulate_maker_hedge(
     hedge_stale = 0
     unhedged_fills = 0
     unhedged_notional = 0.0
+    hedge_executions = 0
     print_checked = 0
+    hp = lg.normalize_sorted_prints(hp)
+    hp_used = np.zeros(len(hp["ts"]), dtype=bool) if hp is not None else None
     last_k = warmup_steps + decision_steps
-    t_end_ms = t0_ms + n * STEP_MS
-    for k, s, e in zip(uniq, starts, ends, strict=True):
+    for k, s, e in lg.maker_buckets(maker, t0_ms, t_end_ms, maker_delay_ms, STEP_MS):
         if k < warmup_steps or k >= last_k or k >= n:
             continue
         if mk_age[k] > max_age_steps or hd_age[k] > max_age_steps:
@@ -246,20 +271,9 @@ def simulate_maker_hedge(
             ask_q = max(ask_q, math.ceil(floor_ / tick) * tick)
             if ask_q > mb:
                 quotes.append((-1, ask_q))
-        tpx, tsz, tsg, tts = px[s:e], sz[s:e], sg[s:e], ts_sorted[s:e]
         for side, qp in quotes:
-            through = (tsg == -1) & (tpx < qp) if side == 1 else (tsg == 1) & (tpx > qp)
-            if not through.any():
-                continue
-            remaining = clip_usd
             quote_filled = False
-            for f_px, f_sz, tf_raw in zip(tpx[through], tsz[through], tts[through], strict=True):
-                if remaining <= 0.0:
-                    break
-                take_notional = min(remaining, float(f_px * f_sz))
-                if take_notional <= 0.0:
-                    continue
-                remaining -= take_notional
+            for tf, take_notional, ordered in lg.maker_quote_fills(maker, s, e, side, qp, clip_usd):
                 qty = take_notional / qp
                 # maker leg
                 cash -= side * qty * qp
@@ -267,7 +281,6 @@ def simulate_maker_hedge(
                 pos_mk += side * qty
                 mk_notional += qty * qp
                 quote_filled = True
-                tf = int(tf_raw)
                 t_h = tf + hedge_delay_ms
                 j_raw = (t_h - t0_ms) // STEP_MS - 1
                 if t_h > t_end_ms or j_raw >= n:
@@ -293,16 +306,20 @@ def simulate_maker_hedge(
                 cash += side * qty * h_px
                 fees += qty * h_px * hedge_fee_bps * 1e-4
                 pos_hd -= side * qty
-                if hp is not None:
+                hedge_executions += 1
+                if ordered and hp is not None and hp_used is not None:
                     t_exec_ms = max(t_h, t0_ms + (j + 1) * STEP_MS)
-                    lo = np.searchsorted(hp["ts"], t_exec_ms, side="left")
-                    hi = np.searchsorted(hp["ts"], t_exec_ms + print_window_ms, side="left")
-                    if hi > lo:
-                        m = hp["sgn"][lo:hi] == -side
-                        if m.any():
-                            p_print = float(hp["px"][lo:hi][m].mean())
-                            print_delta += side * qty * (p_print - h_px)
-                            print_checked += 1
+                    p_print = lg.match_exclusive_hedge_prints(
+                        hp,
+                        hp_used,
+                        t_start_ms=t_exec_ms,
+                        t_end_ms=min(t_exec_ms + print_window_ms, t_end_ms),
+                        aggressor_sgn=-side,
+                        qty=qty,
+                    )
+                    if p_print is not None:
+                        print_delta += qty * (p_print - h_px) * (side - hedge_fee_bps * 1e-4)
+                        print_checked += 1
                 hd_notional += qty * h_px
                 entered = math.log(qp) - math.log(h_px)
                 edges.append(side * (fb - entered) * 1e4)
@@ -384,6 +401,8 @@ def simulate_maker_hedge(
     else:
         terminal_clips = None
 
+    print_coverage_status = lg.hedge_print_coverage(hp, hedge_executions, print_checked, unhedged_fills)
+
     if (
         terminal_drain_verified
         and valuation_pnl is not None
@@ -394,12 +413,20 @@ def simulate_maker_hedge(
         pnl_usd_out: float | None = round(valuation_pnl, 4)
         total_fees_out = round(fees + drain_fees, 4)
         pnl_bps_out: float | None = round(valuation_pnl / mk_notional * 1e4, 3) if mk_notional else 0.0
-        pnl_print_out: float | None = round(valuation_pnl + print_delta, 4) if hp is not None else None
+        if hp is not None and hedge_executions > 0 and print_checked > 0:
+            pnl_print_hybrid_out: float | None = round(valuation_pnl + print_delta, 4)
+            pnl_print_out: float | None = (
+                pnl_print_hybrid_out if print_coverage_status == "full" else None
+            )
+        else:
+            pnl_print_hybrid_out = None
+            pnl_print_out = None
         verified_pnl_out: float | None = round(valuation_pnl, 4)
     else:
         pnl_usd_out = None
         total_fees_out = round(fees, 4)
         pnl_bps_out = None
+        pnl_print_hybrid_out = None
         pnl_print_out = None
         verified_pnl_out = None
 
@@ -433,11 +460,24 @@ def simulate_maker_hedge(
             "terminal_drain_status": terminal_drain_status,
             "terminal_drain_verified": terminal_drain_verified,
             "hedge_print_checked": print_checked,
+            "hedge_executions": hedge_executions,
+            "hedge_print_coverage_status": print_coverage_status,
+            "hedge_print_identity_conflicts": (
+                int(np.sum(hp["identity_conflict"]))
+                if (hp is not None and hp.get("identity_conflict") is not None)
+                else 0
+            ),
+            "hedge_print_identity_unproven": (
+                int(np.sum(hp["unproven_identity"]))
+                if (hp is not None and hp.get("unproven_identity") is not None)
+                else 0
+            ),
             "hedge_stale_book_events": hedge_stale,
             "unhedged_fills": unhedged_fills,
             "unhedged_notional_usd": round(unhedged_notional, 2),
             "hedge_complete": unhedged_fills == 0,
             "pnl_print_hedge_usd": pnl_print_out,
+            "pnl_print_hybrid_bbo_usd": pnl_print_hybrid_out,
         }
     )
     return res
