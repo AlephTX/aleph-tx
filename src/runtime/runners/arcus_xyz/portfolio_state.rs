@@ -9,7 +9,9 @@ use super::preflight::LiveHandles;
 use super::risk::{MtmStopStore, PersistentHaltGate};
 use super::venues::{BudgetVenue, ShmBookFeed, VenueSnapshot, tag_venue_err};
 use crate::daily_loss::DailyLossGuard;
-use crate::exchanges::arcus::{self, Market as ArcusMarket, Position as ArcusPosition};
+use crate::exchanges::arcus::{
+    self, Market as ArcusMarket, Position as ArcusPosition, Side as ArcusSide,
+};
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, PerpMarket, aggregate_multi_dex_equity,
     aggregate_multi_dex_margin_used,
@@ -18,7 +20,7 @@ use crate::execution::{CancelLeaseSupervisor, PreTradeRiskPipeline};
 use crate::order_budget::MultiBucketOrderBudget;
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusLegPnlTracker, ArcusXyzBasisConfig, ArcusXyzBasisEngine, BasisAction,
-    parse_hl_market_liquidation_px, parse_hl_market_position,
+    VerifiedLegTerminal, parse_hl_market_liquidation_px, parse_hl_market_position,
 };
 use crate::telemetry_sink::{StrategySnapshot, TelemetrySink};
 use aleph_domain::Clock;
@@ -72,6 +74,20 @@ pub(super) struct SharedPortfolioState {
     pub(super) process_started_mono_ns: u64,
 }
 
+/// Exchange-verified Arcus close fill produced by `--portfolio-flatten-once`.
+pub(crate) struct VerifiedArcusCloseFill {
+    pub(crate) side: ArcusSide,
+    pub(crate) proof: VerifiedLegTerminal,
+    pub(crate) quote_asset: String,
+}
+
+/// Separation between verified execution-fill reconciliation and out-of-band flat resyncs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlatRecoveryOutcome {
+    pub(crate) verified_fill_markets: Vec<u16>,
+    pub(crate) resynced_flat_markets: Vec<u16>,
+}
+
 /// Portfolio-wide equity checkpoint combining one Hyperliquid multi-DEX equity baseline with
 /// per-market Arcus PnL trackers across all active symbol slots.
 #[derive(Serialize, Deserialize)]
@@ -99,34 +115,21 @@ impl PortfolioEquityBasis {
         )
     }
 
-    /// Return market IDs whose persisted Arcus PnL tracker currently holds a non-zero position.
-    pub(crate) fn non_zero_tracker_markets(cfg: &ArcusXyzPortfolioConfig) -> Result<Vec<u16>> {
-        match fs::read(Self::path(cfg)) {
-            Ok(bytes) => {
-                let state: Self = serde_json::from_slice(&bytes)?;
-                Ok(state
-                    .arc_trackers
-                    .iter()
-                    .filter(|(_, t)| !t.position().is_zero())
-                    .map(|(&mid, _)| mid)
-                    .collect())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     /// Reconcile stale non-zero Arcus trackers after an authoritative flat verification
-    /// (`--portfolio-flatten-once --reconcile-journal`), preserving realized daily PnL and fees
-    /// while fail-closing on scope/allocation mismatches.
+    /// (`--portfolio-flatten-once --reconcile-journal`), applying ONLY exchange-verified close
+    /// fills via [`ArcusLegPnlTracker::record_verified_fill`] and strictly calling
+    /// `sync_position(0, None)` (without fabricating synthetic realized PnL or fees from live BBO)
+    /// for markets already flat on venue.
     pub(crate) fn reconcile_flat_on_recovery(
         cfg: &ArcusXyzPortfolioConfig,
         scopes: &[String; 2],
-        mark_prices: &BTreeMap<u16, (Decimal, f64)>,
-    ) -> Result<Vec<u16>> {
+        verified_fills: &BTreeMap<u16, VerifiedArcusCloseFill>,
+    ) -> Result<FlatRecoveryOutcome> {
         let bytes = match fs::read(Self::path(cfg)) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FlatRecoveryOutcome::default());
+            }
             Err(e) => return Err(e.into()),
         };
         let mut state: Self = serde_json::from_slice(&bytes)?;
@@ -137,27 +140,27 @@ impl PortfolioEquityBasis {
                 && state.limit_pct == cfg.base.daily_loss_limit_pct,
             "portfolio equity checkpoint scope/allocation mismatch during flat recovery"
         );
-        let mut reconciled = Vec::new();
+        let mut outcome = FlatRecoveryOutcome::default();
         for (&mid, tracker) in &mut state.arc_trackers {
             if tracker.position().is_zero() {
                 continue;
             }
-            if let Some(&(px, fee_rate)) = mark_prices.get(&mid)
-                && px > Decimal::ZERO
+            if let Some(fill) = verified_fills.get(&mid)
+                && fill.proof.filled_qty > Decimal::ZERO
             {
-                let is_buy = tracker.position().is_sign_negative();
-                let qty = tracker.position().abs();
-                tracker.record_fill(is_buy, qty, px, fee_rate);
+                tracker.record_verified_fill(fill.side, &fill.proof, &fill.quote_asset)?;
+                if tracker.position().is_zero() {
+                    outcome.verified_fill_markets.push(mid);
+                    continue;
+                }
             }
-            if !tracker.position().is_zero() {
-                tracker.sync_position(Decimal::ZERO, None);
-            }
-            reconciled.push(mid);
+            tracker.sync_position(Decimal::ZERO, None);
+            outcome.resynced_flat_markets.push(mid);
         }
-        if !reconciled.is_empty() {
+        if !outcome.verified_fill_markets.is_empty() || !outcome.resynced_flat_markets.is_empty() {
             state.persist(cfg)?;
         }
-        Ok(reconciled)
+        Ok(outcome)
     }
 
     pub(crate) fn read(
