@@ -62,6 +62,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     dust_qty: Decimal,
     seq_counter: u64,
     halted: bool,
+    last_mid_px: f64,
     metrics: PairBasisMetrics,
 }
 
@@ -99,6 +100,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             dust_qty,
             seq_counter: 0,
             halted: false,
+            last_mid_px: 0.0,
             metrics: PairBasisMetrics::default(),
         })
     }
@@ -135,6 +137,22 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     pub fn core(&self) -> &BasisCoreEngine {
         &self.core
+    }
+
+    /// Current gross open notional (USD) on this pair estimated at the latest observed hedge mid.
+    pub fn open_notional_usd(&self) -> f64 {
+        let max_qty = self
+            .core
+            .inv_primary()
+            .abs()
+            .max(self.core.inv_hedge().abs())
+            .to_f64()
+            .unwrap_or(0.0);
+        if max_qty > 0.0 && self.last_mid_px.is_finite() && self.last_mid_px > 0.0 {
+            max_qty * self.last_mid_px
+        } else {
+            0.0
+        }
     }
 
     pub async fn reconcile_from_venues(
@@ -264,6 +282,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         fx_quote: Option<FxQuote>,
         regime: SessionRegime,
     ) -> Result<PairStepOutcome> {
+        self.step_with_entry_gate(now_ms, fx_quote, regime, true)
+            .await
+    }
+
+    /// Execute one decision tick while optionally blocking new entries (e.g. shared portfolio
+    /// notional cap) without leaking `in_flight` or impeding exits/emergency reduces.
+    pub async fn step_with_entry_gate(
+        &mut self,
+        now_ms: u64,
+        fx_quote: Option<FxQuote>,
+        regime: SessionRegime,
+        allow_new_entry: bool,
+    ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
         if self.halted {
             return Ok(PairStepOutcome::HaltedRisk {
@@ -339,12 +370,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         ) && p_ask > 0.0
             && h_ask > 0.0
         {
+            let first_valid_book = self.last_mid_px <= 0.0;
+            self.last_mid_px = 0.5 * (h_bid + h_ask);
             let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
             let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
-            if long_p_short_h > self.metrics.best_long_primary_edge_bp || self.metrics.ticks == 1 {
+            if first_valid_book || long_p_short_h > self.metrics.best_long_primary_edge_bp {
                 self.metrics.best_long_primary_edge_bp = long_p_short_h;
             }
-            if short_p_long_h > self.metrics.best_short_primary_edge_bp || self.metrics.ticks == 1 {
+            if first_valid_book || short_p_long_h > self.metrics.best_short_primary_edge_bp {
                 self.metrics.best_short_primary_edge_bp = short_p_long_h;
             }
         }
@@ -410,6 +443,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 req_edge_bp,
                 ..
             } => {
+                if !allow_new_entry {
+                    self.clear_in_flight_no_fill(now_ms);
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "portfolio_notional_cap".to_owned(),
+                    });
+                }
                 if let Some(block) = fx_entry_blocked_reason {
                     self.clear_in_flight_no_fill(now_ms);
                     self.metrics.fx_blocks += 1;

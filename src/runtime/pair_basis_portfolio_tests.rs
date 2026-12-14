@@ -1,0 +1,256 @@
+use super::*;
+use crate::runtime::venue_port::{
+    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
+    VenueOrderStatus,
+};
+use crate::strategy::basis_core::NormalizedLegBook;
+use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct MockPort {
+    spec: VenueMarketSpec,
+    state: Arc<Mutex<(Decimal, Decimal, Decimal, f64)>>, // (bid, ask, pos, eq)
+}
+
+impl MockPort {
+    fn new(venue: VenueKind, market: &str, bid: Decimal, ask: Decimal) -> Self {
+        Self {
+            spec: VenueMarketSpec {
+                venue,
+                market: market.to_owned(),
+                asset_class: "equity".to_owned(),
+                tier: "default".to_owned(),
+                settlement_currency: None,
+                maker_fee_bps: 0.30,
+                taker_fee_bps: 0.90,
+                maker_delay_ms: 0,
+                taker_delay_ms: 0,
+                step_size: Decimal::new(1, 2),
+                min_order_size: Decimal::new(1, 2),
+                min_order_notional_usd: 10.0,
+                shm_exchange_id: None,
+                shm_symbol_id: None,
+            },
+            state: Arc::new(Mutex::new((bid, ask, Decimal::ZERO, 100.0))),
+        }
+    }
+}
+
+#[async_trait]
+impl VenuePort for MockPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        &self.spec
+    }
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        let (bid, ask, _, _) = *self.state.lock().unwrap();
+        NormalizedLegBook::from_l1(now_ms, now_ms, bid, Decimal::TEN, ask, Decimal::TEN)
+    }
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        let (_, _, pos, eq) = *self.state.lock().unwrap();
+        Ok(VenueAccountState {
+            equity_usd: eq,
+            available_margin_usd: eq,
+            position_qty: pos,
+            open_orders_count: 0,
+            observed_at_ms: now_ms,
+            is_authoritative: true,
+        })
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        let mut g = self.state.lock().unwrap();
+        let px = if req.is_buy { g.1 } else { g.0 };
+        g.2 += if req.is_buy { req.qty } else { -req.qty };
+        Ok(VenueOrderResult {
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: Some("mock-oid".to_owned()),
+            status: VenueOrderStatus::Filled,
+            filled_qty: req.qty,
+            avg_fill_price: Some(px),
+            reason: None,
+        })
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+fn base_cfg() -> PairBasisConfig {
+    let p = MockPort::new(
+        VenueKind::TradeXyz,
+        "xyz:NVDA",
+        Decimal::new(10000, 2),
+        Decimal::new(10001, 2),
+    );
+    let h = MockPort::new(
+        VenueKind::Entropy,
+        "io:NVDA",
+        Decimal::new(10000, 2),
+        Decimal::new(10001, 2),
+    );
+    PairBasisConfig {
+        pair_id: "base".to_owned(),
+        primary: p.spec,
+        hedge: h.spec,
+        entry_bp: 5.0,
+        exit_bp: 0.0,
+        max_entry_bp: 80.0,
+        persist_ms: 0,
+        post_trade_refresh_lock: false,
+        clip_usd: 20.0,
+        max_notional_usd: 20.0,
+        max_order_usd: 20.0,
+        max_total_notional_usd: 20.0,
+        max_hold_ms: 60_000,
+        max_book_age_ms: 5_000,
+        max_venue_clock_skew_ms: 5_000,
+        slippage_bps: 10.0,
+        orphan_unwind_slippage_bps: 20.0,
+        daily_loss_limit_pct: 0.05,
+        first_leg_override: None,
+        dual_taker_required: true,
+        cross_stablecoin_max_depeg_bps: 30.0,
+        cross_stablecoin_max_fx_age_ms: 60_000,
+        dry_run: false,
+        shm_bbo_path: None,
+        shm_depth_path: None,
+    }
+}
+
+#[test]
+fn portfolio_config_expands_and_rejects_duplicates() {
+    let cfg = PairPortfolioConfig {
+        portfolio_id: "xyz_io_test".to_owned(),
+        portfolio_max_notional_usd: 40.0,
+        base: base_cfg(),
+        pairs: vec![
+            PairPortfolioSlotOverride {
+                pair_id: "xyz_io_nvda".to_owned(),
+                primary_market: "xyz:NVDA".to_owned(),
+                hedge_market: "io:NVDA".to_owned(),
+                shm_symbol_id: Some(1003),
+                entry_bp: None,
+                exit_bp: None,
+                clip_usd: None,
+                max_notional_usd: None,
+                primary_step_size: None,
+                hedge_step_size: None,
+                primary_min_order_size: None,
+                hedge_min_order_size: None,
+                primary_min_order_notional_usd: None,
+                hedge_min_order_notional_usd: None,
+            },
+            PairPortfolioSlotOverride {
+                pair_id: "xyz_io_nbis".to_owned(),
+                primary_market: "xyz:NBIS".to_owned(),
+                hedge_market: "io:NBIS".to_owned(),
+                shm_symbol_id: Some(1019),
+                entry_bp: Some(6.0),
+                exit_bp: None,
+                clip_usd: None,
+                max_notional_usd: None,
+                primary_step_size: None,
+                hedge_step_size: None,
+                primary_min_order_size: None,
+                hedge_min_order_size: None,
+                primary_min_order_notional_usd: None,
+                hedge_min_order_notional_usd: None,
+            },
+        ],
+    };
+    let expanded = cfg.expand_and_validate().unwrap();
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[1].0.entry_bp, 6.0);
+    assert_eq!(expanded[1].0.primary.shm_symbol_id, Some(1019));
+
+    let mut dup = cfg.clone();
+    dup.pairs[1].pair_id = "xyz_io_nvda".to_owned();
+    assert!(dup.expand_and_validate().is_err());
+}
+
+#[tokio::test]
+async fn portfolio_loop_enforces_shared_notional_cap_without_in_flight_deadlock() {
+    let mut c0 = base_cfg();
+    c0.pair_id = "slot_nvda".to_owned();
+    let mut c1 = base_cfg();
+    c1.pair_id = "slot_nbis".to_owned();
+    c1.primary.market = "xyz:NBIS".to_owned();
+    c1.hedge.market = "io:NBIS".to_owned();
+
+    // Both slots show +20 bp edge (primary ask 100.00, hedge bid 100.20),
+    // but shared portfolio_max_notional_usd = 25.0 only allows ONE $20 clip!
+    let p0 = MockPort::new(
+        VenueKind::TradeXyz,
+        "xyz:NVDA",
+        Decimal::new(9999, 2),
+        Decimal::new(10000, 2),
+    );
+    let h0 = MockPort::new(
+        VenueKind::Entropy,
+        "io:NVDA",
+        Decimal::new(10020, 2),
+        Decimal::new(10021, 2),
+    );
+    let p1 = MockPort::new(
+        VenueKind::TradeXyz,
+        "xyz:NBIS",
+        Decimal::new(9999, 2),
+        Decimal::new(10000, 2),
+    );
+    let h1 = MockPort::new(
+        VenueKind::Entropy,
+        "io:NBIS",
+        Decimal::new(10020, 2),
+        Decimal::new(10021, 2),
+    );
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "alephtx_pb_portfolio_test_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let opts = PairBasisRunOptions {
+        state_dir: state_dir.clone(),
+        confirm_live_canary: true,
+        poll_ms: 5,
+        reconcile_interval_ms: 500,
+        max_duration_secs: Some(1),
+        ..PairBasisRunOptions::default()
+    };
+    let shutdown = ShutdownLatch::new();
+    let p0_ctl = p0.clone();
+    let h0_ctl = h0.clone();
+    let p1_ctl = p1.clone();
+    let h1_ctl = h1.clone();
+    // Flip slot 0 back to convergence after 40ms so slot 0 exits, freeing cap for slot 1!
+    let flipper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        p0_ctl.state.lock().unwrap().0 = Decimal::new(10005, 2);
+        p0_ctl.state.lock().unwrap().1 = Decimal::new(10006, 2);
+        h0_ctl.state.lock().unwrap().0 = Decimal::new(10000, 2);
+        h0_ctl.state.lock().unwrap().1 = Decimal::new(10001, 2);
+        // Once slot 1 enters after cap frees, converge slot 1 too so shutdown is flat!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        p1_ctl.state.lock().unwrap().0 = Decimal::new(10005, 2);
+        p1_ctl.state.lock().unwrap().1 = Decimal::new(10006, 2);
+        h1_ctl.state.lock().unwrap().0 = Decimal::new(10000, 2);
+        h1_ctl.state.lock().unwrap().1 = Decimal::new(10001, 2);
+    });
+    let report = run_guarded_portfolio_loop(
+        "test_cap_portfolio",
+        25.0,
+        vec![(c0, p0, h0), (c1, p1, h1)],
+        &opts,
+        shutdown,
+        |_, _, _| None,
+    )
+    .await
+    .unwrap();
+    flipper.await.unwrap();
+    assert!(report.all_clean_shutdown_verified);
+    assert!(report.pairs[0].metrics.executed_entries >= 1);
+    assert!(report.pairs[0].metrics.executed_exits >= 1);
+    // Proves slot 1 was NOT deadlocked in_flight while capped by portfolio_max_notional_usd!
+    assert!(report.pairs[1].metrics.executed_entries >= 1);
+    assert!(report.pairs[1].metrics.executed_exits >= 1);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

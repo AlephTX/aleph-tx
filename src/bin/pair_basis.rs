@@ -4,6 +4,9 @@
 //! without exchange-specific branching.
 
 use aleph_tx::daily_loss::utc_day_from_ms;
+use aleph_tx::runtime::pair_basis_portfolio::{
+    PairPortfolioConfig, run_portfolio_live_canary, run_portfolio_preflight, run_portfolio_shadow,
+};
 use aleph_tx::runtime::pair_basis_runner::{PairBasisRunOptions, run_live_canary};
 use aleph_tx::runtime::venue_port::adapters::{
     HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
@@ -32,6 +35,14 @@ fn load_config(path: &str) -> Result<PairBasisConfig> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let cfg: PairBasisConfig = toml::from_str(&raw).with_context(|| format!("parsing {path}"))?;
     cfg.validate()?;
+    Ok(cfg)
+}
+
+fn load_portfolio_config(path: &str) -> Result<PairPortfolioConfig> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let cfg: PairPortfolioConfig =
+        toml::from_str(&raw).with_context(|| format!("parsing {path}"))?;
+    cfg.expand_and_validate()?;
     Ok(cfg)
 }
 
@@ -372,7 +383,7 @@ async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Res
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --matrix [--samples N]";
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-check <portfolio.toml>\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
         bail!("{usage}");
     };
@@ -465,6 +476,103 @@ async fn main() -> Result<()> {
                 max_duration_secs,
             };
             let report = run_live_canary(cfg, opts).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "--portfolio-check" => {
+            let path = args.get(2).context("missing portfolio config path")?;
+            let cfg = load_portfolio_config(path)?;
+            let expanded = cfg.expand_and_validate()?;
+            let pairs: Vec<_> = expanded
+                .into_iter()
+                .map(|(c, a)| {
+                    serde_json::json!({
+                        "pair_id": c.pair_id,
+                        "primary": format!("{}:{}", c.primary.venue, c.primary.market),
+                        "hedge": format!("{}:{}", c.hedge.venue, c.hedge.market),
+                        "rt_taker_fee_bps": a.roundtrip_taker_fee_bps,
+                        "topology": format!("{:?}", a.recommended_topology),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "ok",
+                    "portfolio_id": cfg.portfolio_id,
+                    "portfolio_max_notional_usd": cfg.portfolio_max_notional_usd,
+                    "pair_count": pairs.len(),
+                    "pairs": pairs,
+                }))?
+            );
+            Ok(())
+        }
+        "--portfolio-shadow" => {
+            let path = args.get(2).context("missing portfolio config path")?;
+            let duration_secs = args
+                .windows(2)
+                .find(|w| w[0] == "--duration-secs")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(20);
+            let poll_ms = args
+                .windows(2)
+                .find(|w| w[0] == "--poll-ms")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(50);
+            let cfg = load_portfolio_config(path)?;
+            let report = run_portfolio_shadow(&cfg, duration_secs, poll_ms).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "--portfolio-preflight" => {
+            let path = args.get(2).context("missing portfolio config path")?;
+            let env_files: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--env")
+                .map(|w| w[1].clone())
+                .collect();
+            let cfg = load_portfolio_config(path)?;
+            let report = run_portfolio_preflight(&cfg, &env_files).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "--portfolio-canary" => {
+            let path = args.get(2).context("missing portfolio config path")?;
+            let env_files: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--env")
+                .map(|w| w[1].clone())
+                .collect();
+            let state_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--state-dir")
+                .map(|w| std::path::PathBuf::from(&w[1]))
+                .unwrap_or_else(|| std::path::PathBuf::from(".agent-state/pair_basis_portfolio"));
+            let poll_ms = args
+                .windows(2)
+                .find(|w| w[0] == "--poll-ms")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(100);
+            let reconcile_interval_ms = args
+                .windows(2)
+                .find(|w| w[0] == "--reconcile-ms")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(30_000);
+            let max_duration_secs = args
+                .windows(2)
+                .find(|w| w[0] == "--duration-secs")
+                .and_then(|w| w[1].parse::<u64>().ok());
+            let confirm_live_canary = args.iter().any(|a| a == "--confirm-live-canary");
+            let cfg = load_portfolio_config(path)?;
+            let opts = PairBasisRunOptions {
+                env_files,
+                state_dir,
+                confirm_live_canary,
+                poll_ms,
+                reconcile_interval_ms,
+                max_duration_secs,
+            };
+            let report = run_portfolio_live_canary(&cfg, opts).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
