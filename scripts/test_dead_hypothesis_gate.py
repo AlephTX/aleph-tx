@@ -57,11 +57,12 @@ class DeadHypothesisGateTests(unittest.TestCase):
             "paired_breakeven_exit",
             "four_coin_cross_sectional",
             "track01_lead_lag_defense_exp_c",
+            "track01_lead_lag_eth_sol_ioc330_w45_w48_zero_incentive",
             "track02_arcus_x_lighter",
             "track03_g4_high_freq_250rpm",
             "unconditional_vvv_static_hedge",
         }
-        self.assertEqual(len(CANONICAL_KILLED_FAMILIES), 8)
+        self.assertEqual(len(CANONICAL_KILLED_FAMILIES), 9)
         missing = Path("/tmp/definitely_missing_methodology_inventory_99999.ndjson")
         for fam in expected:
             with self.subTest(family=fam):

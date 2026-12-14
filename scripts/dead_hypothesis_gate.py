@@ -72,6 +72,16 @@ CANONICAL_KILLED_FAMILIES: dict[str, dict[str, Any]] = {
         "kill_reason": "Track 01 lead-lag defense Experiment C falsified in continuous 10h validation.",
         "source": "builtin",
     },
+    "track01_lead_lag_eth_sol_ioc330_w45_w48_zero_incentive": {
+        "family": "track01_lead_lag_eth_sol_ioc330_w45_w48_zero_incentive",
+        "status": "FALSIFIED",
+        "kill_reason": (
+            "Frozen ETH/SOL IOC entry at 330 ms with zero incentive failed after latency and L1 "
+            "spread in both development pairs of windows and both registered exits. No exit search."
+        ),
+        "evidence_sha256": "3250a9d6929be709d20b128fbb809e8720079915be078673ea34da64b8e0b3cb",
+        "source": "builtin",
+    },
     "track02_arcus_x_lighter": {
         "family": "track02_arcus_x_lighter",
         "status": "DEAD",
