@@ -2,8 +2,8 @@
 
 use super::{env_val, quantize_price_for_tick, quantize_qty_for_step};
 use crate::exchanges::bulk::{
-    BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderStatus, BulkSigner, BulkTimeInForce,
-    BulkTrading,
+    BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus, BulkSigner,
+    BulkTimeInForce, BulkTrading,
 };
 use crate::runtime::venue_port::adapters::ShmBookPort;
 use crate::runtime::venue_port::{
@@ -15,6 +15,71 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
+
+/// Classify a BULK order receipt fail-closed: Resting and contradictory fills halt for reconcile.
+pub(crate) fn classify_bulk_order_receipt(
+    client_order_id: &str,
+    expected_qty: Decimal,
+    receipt: BulkOrderReceipt,
+) -> VenueOrderResult {
+    match receipt.status {
+        BulkOrderStatus::Filled => {
+            if expected_qty <= Decimal::ZERO
+                || receipt.filled_qty <= Decimal::ZERO
+                || receipt.filled_qty > expected_qty
+                || receipt.avg_price.is_some_and(|p| p <= Decimal::ZERO)
+            {
+                return VenueOrderResult {
+                    client_order_id: client_order_id.to_owned(),
+                    exchange_order_id: Some(receipt.order_id),
+                    status: VenueOrderStatus::UncertainTimeout,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: None,
+                    reason: Some("bulk_contradictory_filled_receipt".to_owned()),
+                };
+            }
+            let status = if receipt.filled_qty == expected_qty {
+                VenueOrderStatus::Filled
+            } else {
+                VenueOrderStatus::PartialFill
+            };
+            VenueOrderResult {
+                client_order_id: client_order_id.to_owned(),
+                exchange_order_id: Some(receipt.order_id),
+                status,
+                filled_qty: receipt.filled_qty,
+                avg_fill_price: receipt.avg_price,
+                reason: receipt.reason,
+            }
+        }
+        BulkOrderStatus::Rejected => VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: Some(receipt.order_id),
+            status: VenueOrderStatus::Rejected,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            reason: receipt.reason,
+        },
+        BulkOrderStatus::Resting => VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: Some(receipt.order_id),
+            status: VenueOrderStatus::UncertainTimeout,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            reason: receipt
+                .reason
+                .or_else(|| Some("bulk_resting_order_requires_reconcile".to_owned())),
+        },
+        BulkOrderStatus::Uncertain => VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: Some(receipt.order_id),
+            status: VenueOrderStatus::UncertainTimeout,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            reason: receipt.reason,
+        },
+    }
+}
 
 /// Live [`VenuePort`] backed by BULK Exchange (`BulkInfo` + optional signed `BulkTrading`).
 pub struct BulkLivePort {
@@ -137,6 +202,16 @@ impl VenuePort for BulkLivePort {
             .context("BulkLivePort is read-only (no BULK_PRIVATE_KEY configured)")?;
         let px = quantize_price_for_tick(req.limit_price, self.tick_size, req.is_buy);
         let qty = quantize_qty_for_step(req.qty, self.step_size);
+        if qty <= Decimal::ZERO {
+            return Ok(VenueOrderResult {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: None,
+                status: VenueOrderStatus::Rejected,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: None,
+                reason: Some("quantized_qty_zero".to_owned()),
+            });
+        }
         let tif = match req.tif {
             OrderTimeInForce::Ioc => BulkTimeInForce::Ioc,
             OrderTimeInForce::PostOnly => BulkTimeInForce::Alo,
@@ -151,21 +226,21 @@ impl VenuePort for BulkLivePort {
             reduce_only: req.reduce_only,
             iso: false,
         };
-        let receipt = trading.place_limit_order(&order).await?;
-        let status = match receipt.status {
-            BulkOrderStatus::Filled if receipt.filled_qty >= qty => VenueOrderStatus::Filled,
-            BulkOrderStatus::Filled => VenueOrderStatus::PartialFill,
-            BulkOrderStatus::Rejected | BulkOrderStatus::Resting => VenueOrderStatus::Rejected,
-            BulkOrderStatus::Uncertain => VenueOrderStatus::UncertainTimeout,
-        };
-        Ok(VenueOrderResult {
-            client_order_id: req.client_order_id.clone(),
-            exchange_order_id: Some(receipt.order_id),
-            status,
-            filled_qty: receipt.filled_qty,
-            avg_fill_price: receipt.avg_price,
-            reason: receipt.reason,
-        })
+        match trading.place_limit_order(&order).await {
+            Ok(receipt) => Ok(classify_bulk_order_receipt(
+                &req.client_order_id,
+                qty,
+                receipt,
+            )),
+            Err(err) => Ok(VenueOrderResult {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: None,
+                status: VenueOrderStatus::UncertainTimeout,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: None,
+                reason: Some(err.to_string()),
+            }),
+        }
     }
 
     async fn cancel_all(&self) -> Result<usize> {

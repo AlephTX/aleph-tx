@@ -151,6 +151,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             p_acct.is_authoritative && h_acct.is_authoritative,
             "cannot reconcile from non-authoritative account state"
         );
+        if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
+            self.halted = true;
+            bail!(
+                "unexpected open orders during IOC reconciliation: primary={}, hedge={}",
+                p_acct.open_orders_count,
+                h_acct.open_orders_count
+            );
+        }
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, now_ms);
         let total_eq = p_acct.equity_usd + h_acct.equity_usd;

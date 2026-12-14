@@ -534,3 +534,51 @@ async fn cross_stablecoin_unscales_primary_limit_prices_to_native_currency_and_r
     let q_sell = quantize_price_for_tick(native_sell_limit, tick, false);
     assert!(q_sell >= native_sell_limit);
 }
+
+#[tokio::test]
+async fn periodic_authoritative_open_order_latches_halt_before_inventory_update() {
+    for primary_open in [true, false] {
+        let p_spec = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.3, 0.9, 0);
+        let h_spec = mk_spec(VenueKind::Entropy, "io:NVDA", 0.3, 0.9, 0);
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), false);
+        let p = SimVenuePort::new(p_spec, 500.0).expect("sim primary");
+        let h = SimVenuePort::new(h_spec, 500.0).expect("sim hedge");
+        let mut coord = PairBasisCoordinator::new(
+            cfg,
+            p.clone(),
+            h.clone(),
+            1_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .expect("coordinator");
+        coord.reconcile_from_venues(T0).await.expect("flat control");
+        assert!(!coord.is_halted());
+
+        p.set_position(Decimal::new(2, 1));
+        h.set_position(Decimal::new(-2, 1));
+        if primary_open {
+            p.set_open_orders(1);
+        } else {
+            h.set_open_orders(1);
+        }
+        let err = coord
+            .reconcile_from_venues(T0 + 1)
+            .await
+            .expect_err("open order blocks reconciliation");
+        assert!(
+            err.to_string()
+                .contains("unexpected open orders during IOC reconciliation")
+        );
+        assert!(coord.is_halted());
+        assert_eq!(coord.core().inv_primary(), Decimal::ZERO);
+        assert_eq!(coord.core().inv_hedge(), Decimal::ZERO);
+        let outcome = coord
+            .step(T0 + 2, None, SessionRegime::UsRth)
+            .await
+            .expect("halted tick");
+        assert!(matches!(outcome, PairStepOutcome::HaltedRisk { .. }));
+        assert!(p.submitted_orders().is_empty());
+        assert!(h.submitted_orders().is_empty());
+    }
+}

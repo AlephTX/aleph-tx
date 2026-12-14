@@ -242,3 +242,197 @@ fn live_port_quantization_cloid_and_env_loader_work_deterministically() {
     assert_eq!(merged.get("BAR").map(String::as_str), Some("override"));
     assert_eq!(merged.get("BAZ").map(String::as_str), Some("three"));
 }
+
+#[test]
+fn arcus_direct_lookup_requires_matching_terminal_evidence() {
+    use super::live::terminal_arcus_order_fill;
+    use crate::exchanges::arcus::{Order, Side};
+
+    let req = VenueOrderReq {
+        client_order_id: "synthetic-intent".to_owned(),
+        is_buy: true,
+        qty: Decimal::ONE,
+        limit_price: Decimal::from(100),
+        tif: OrderTimeInForce::Ioc,
+        reduce_only: false,
+    };
+    let snapshot = |status, remaining| Order {
+        order_id: "synthetic-order".to_owned(),
+        client_id: Some(req.client_order_id.clone()),
+        market_id: 7,
+        side: Side::Buy,
+        status: String::from(status),
+        price: req.limit_price,
+        original_size: req.qty,
+        remaining_size: remaining,
+        created_at: Some(1_750_000_000_000),
+        updated_at: 1_750_000_000_100,
+    };
+    let classify = |order: &Order| {
+        terminal_arcus_order_fill(order, &req, "synthetic-order", 7, req.qty, req.limit_price)
+    };
+    let half = Decimal::new(5, 1);
+    assert_eq!(classify(&snapshot("OPEN", Decimal::ONE)), None);
+    assert_eq!(classify(&snapshot("PENDING", half)), None);
+    assert_eq!(classify(&snapshot("UNKNOWN", Decimal::ZERO)), None);
+    assert_eq!(classify(&snapshot("FILLED", half)), None);
+    assert_eq!(classify(&snapshot("REJECTED", half)), None);
+    assert_eq!(
+        classify(&snapshot("FILLED", Decimal::ZERO)),
+        Some((VenueOrderStatus::Filled, Decimal::ONE))
+    );
+    assert_eq!(
+        classify(&snapshot("CANCELED", half)),
+        Some((VenueOrderStatus::PartialFill, half))
+    );
+    assert_eq!(
+        classify(&snapshot("TPSL_CANCELED", Decimal::ONE)),
+        Some((VenueOrderStatus::Rejected, Decimal::ZERO))
+    );
+    assert_eq!(
+        classify(&snapshot("MARGIN_CANCELED", half)),
+        Some((VenueOrderStatus::PartialFill, half))
+    );
+    assert_eq!(
+        classify(&snapshot("REJECTED", Decimal::ONE)),
+        Some((VenueOrderStatus::Rejected, Decimal::ZERO))
+    );
+    let mut wrong_client = snapshot("FILLED", Decimal::ZERO);
+    wrong_client.client_id = Some("other-intent".to_owned());
+    assert_eq!(classify(&wrong_client), None);
+    let mut wrong_oid = snapshot("FILLED", Decimal::ZERO);
+    wrong_oid.order_id = "other-order".to_owned();
+    assert_eq!(classify(&wrong_oid), None);
+    let mut wrong_mkt = snapshot("FILLED", Decimal::ZERO);
+    wrong_mkt.market_id = 8;
+    assert_eq!(classify(&wrong_mkt), None);
+    let mut wrong_side = snapshot("FILLED", Decimal::ZERO);
+    wrong_side.side = Side::Sell;
+    assert_eq!(classify(&wrong_side), None);
+    let mut wrong_qty = snapshot("FILLED", Decimal::ZERO);
+    wrong_qty.original_size = Decimal::from(2);
+    assert_eq!(classify(&wrong_qty), None);
+    let mut wrong_px = snapshot("FILLED", Decimal::ZERO);
+    wrong_px.price = Decimal::from(101);
+    assert_eq!(classify(&wrong_px), None);
+}
+
+#[test]
+fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
+    use super::live::{
+        classify_bulk_order_receipt, classify_hl_exec_status, parse_hl_market_position,
+    };
+    use crate::exchanges::bulk::{BulkOrderReceipt, BulkOrderStatus};
+    use crate::exchanges::hyperliquid::{AssetPosition, ExecutionStatus as HlExecStatus, Position};
+
+    let expected = Decimal::new(2, 0);
+    let half = Decimal::new(1, 0);
+    assert_eq!(
+        classify_hl_exec_status("c1", expected, Some(HlExecStatus::Resting { order_id: 9 })).status,
+        VenueOrderStatus::UncertainTimeout
+    );
+    assert_eq!(
+        classify_hl_exec_status(
+            "c1",
+            expected,
+            Some(HlExecStatus::Filled {
+                order_id: 9,
+                total_size: Decimal::ZERO,
+                average_price: Decimal::new(100, 0),
+            })
+        )
+        .status,
+        VenueOrderStatus::UncertainTimeout
+    );
+    assert_eq!(
+        classify_hl_exec_status(
+            "c1",
+            expected,
+            Some(HlExecStatus::Filled {
+                order_id: 9,
+                total_size: Decimal::new(3, 0),
+                average_price: Decimal::new(100, 0),
+            })
+        )
+        .status,
+        VenueOrderStatus::UncertainTimeout
+    );
+    let hl_partial = classify_hl_exec_status(
+        "c1",
+        expected,
+        Some(HlExecStatus::Filled {
+            order_id: 9,
+            total_size: half,
+            average_price: Decimal::new(100, 0),
+        }),
+    );
+    assert_eq!(hl_partial.status, VenueOrderStatus::PartialFill);
+    assert_eq!(hl_partial.filled_qty, half);
+
+    assert_eq!(
+        classify_bulk_order_receipt(
+            "c2",
+            expected,
+            BulkOrderReceipt {
+                order_id: "b1".into(),
+                status: BulkOrderStatus::Resting,
+                filled_qty: Decimal::ZERO,
+                avg_price: None,
+                reason: None,
+            }
+        )
+        .status,
+        VenueOrderStatus::UncertainTimeout
+    );
+    assert_eq!(
+        classify_bulk_order_receipt(
+            "c2",
+            expected,
+            BulkOrderReceipt {
+                order_id: "b2".into(),
+                status: BulkOrderStatus::Filled,
+                filled_qty: Decimal::ZERO,
+                avg_price: None,
+                reason: None,
+            }
+        )
+        .status,
+        VenueOrderStatus::UncertainTimeout
+    );
+    let bulk_partial = classify_bulk_order_receipt(
+        "c2",
+        expected,
+        BulkOrderReceipt {
+            order_id: "b3".into(),
+            status: BulkOrderStatus::Filled,
+            filled_qty: half,
+            avg_price: Some(Decimal::new(101, 0)),
+            reason: None,
+        },
+    );
+    assert_eq!(bulk_partial.status, VenueOrderStatus::PartialFill);
+    assert_eq!(bulk_partial.filled_qty, half);
+
+    let mk_pos = |coin: &str, szi: &str| AssetPosition {
+        position: Position {
+            coin: coin.into(),
+            szi: szi.into(),
+            entry_px: None,
+            unrealized_pnl: "0".into(),
+            liquidation_px: None,
+        },
+    };
+    assert_eq!(
+        parse_hl_market_position(&[mk_pos("xyz:NVDA", "0.25")], "xyz:MU").expect("missing flat"),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        parse_hl_market_position(&[mk_pos("xyz:MU", "-1.5")], "xyz:MU").expect("valid short"),
+        Decimal::new(-15, 1)
+    );
+    assert!(parse_hl_market_position(&[mk_pos("xyz:MU", "not_a_num")], "xyz:MU").is_err());
+    assert!(
+        parse_hl_market_position(&[mk_pos("xyz:MU", "1"), mk_pos("xyz:MU", "2")], "xyz:MU")
+            .is_err()
+    );
+}
