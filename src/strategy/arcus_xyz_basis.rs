@@ -670,7 +670,7 @@ impl ArcusXyzBasisConfig {
                 && self.max_arcus_book_age_ms > 0
                 && self.max_hl_book_age_ms > 0
                 && self.max_venue_clock_skew_ms <= 30_000
-                && self.poll_interval_ms >= 50
+                && self.poll_interval_ms >= if self.shm_book_feed.enabled { 10 } else { 50 }
                 && self.account_refresh_interval_ms >= self.poll_interval_ms
                 && self.account_refresh_interval_ms <= self.max_hl_book_age_ms,
             "invalid hold, freshness, clock-skew, or polling timing bounds"

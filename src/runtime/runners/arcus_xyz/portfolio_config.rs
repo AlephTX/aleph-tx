@@ -190,6 +190,18 @@ mod tests {
         let mut dup = cfg.clone();
         dup.symbols[1].shm_symbol_id = 1006;
         assert!(dup.validate().is_err());
+
+        // Lock-free SHM mode permits 10 ms (100 Hz) scanning while REST-only keeps >= 50 ms floor.
+        let mut fast_shm = cfg.clone();
+        fast_shm.base.shm_book_feed.enabled = true;
+        fast_shm.base.poll_interval_ms = 10;
+        fast_shm.validate().unwrap();
+        fast_shm.base.poll_interval_ms = 5;
+        assert!(fast_shm.validate().is_err());
+        let mut fast_rest = cfg;
+        fast_rest.base.shm_book_feed.enabled = false;
+        fast_rest.base.poll_interval_ms = 10;
+        assert!(fast_rest.validate().is_err());
     }
 
     #[test]
