@@ -1,0 +1,479 @@
+//! Explicit operator emergency flatten + optional auditable journal reconciliation
+//! for single-process multi-symbol `Arcus <-> TradeXYZ` portfolio mode.
+
+use super::portfolio_config::ArcusXyzPortfolioConfig;
+use super::risk::{account_locks, account_scopes};
+use super::{parse_networks, read_env, resolve_hl_trading_account};
+use crate::exchanges::arcus::{
+    Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, LimitOrder,
+    Market as ArcusMarket, Side as ArcusSide, TimeInForce as ArcusTif,
+};
+use crate::exchanges::hyperliquid::{
+    CancelAction, CancelWire, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, OrderAction,
+    OrderWire, PerpMarket, PerpOrder, SharedNoncePool, TimeInForce as HlTif,
+};
+use crate::strategy::arcus_xyz_basis::{
+    BasisJournal, parse_hl_market_position, quantize_arcus_limit_price,
+};
+use aleph_domain::{Clock, JournalNs};
+use aleph_exec::{ExecutionJournalRecord, ReconciledRecovery};
+use anyhow::{Context, Result, bail, ensure};
+use ed25519_dalek::SigningKey;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
+const VERIFY_POLL_ROUNDS: usize = 8;
+const VERIFY_POLL_DELAY_MS: u64 = 400;
+
+struct FlattenSlot {
+    arcus_symbol: String,
+    hl_coin: String,
+    arc_market: ArcusMarket,
+    hl_market: PerpMarket,
+    slippage_bps: f64,
+}
+
+fn scan_dirty_journal_state(path: &Path) -> Result<(u16, Vec<String>)> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read dirty journal {}", path.display()))?;
+    let mut max_epoch = 0_u16;
+    let mut open_epoch: Option<u16> = None;
+    let mut blocking_unverified: Option<u16> = None;
+    let mut unresolved: BTreeSet<String> = BTreeSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: ExecutionJournalRecord = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse journal record in {}", path.display()))?;
+        match rec {
+            ExecutionJournalRecord::SessionStart { session_epoch, .. } => {
+                max_epoch = max_epoch.max(session_epoch);
+                open_epoch = Some(session_epoch);
+            }
+            ExecutionJournalRecord::IntentPendingCreate { client_id, .. } => {
+                unresolved.insert(client_id);
+            }
+            ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
+            | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {
+                unresolved.remove(&client_id);
+            }
+            ExecutionJournalRecord::CleanShutdown { session_epoch, .. } => {
+                if open_epoch == Some(session_epoch) {
+                    open_epoch = None;
+                }
+            }
+            ExecutionJournalRecord::ShutdownUnverified { session_epoch, .. } => {
+                if open_epoch == Some(session_epoch) {
+                    open_epoch = None;
+                }
+                blocking_unverified = Some(session_epoch);
+            }
+            ExecutionJournalRecord::RecoveryReconciled {
+                recovered_epoch,
+                resolved_client_ids,
+                ..
+            } => {
+                for cid in resolved_client_ids {
+                    unresolved.remove(&cid);
+                }
+                if blocking_unverified == Some(recovered_epoch) {
+                    blocking_unverified = None;
+                }
+                if open_epoch == Some(recovered_epoch) {
+                    open_epoch = None;
+                }
+            }
+            ExecutionJournalRecord::IntentAccepted202 { .. } => {}
+        }
+    }
+    let dirty_epoch = blocking_unverified
+        .or(open_epoch)
+        .or((!unresolved.is_empty()).then_some(max_epoch))
+        .context("journal has no dirty epoch to reconcile")?;
+    Ok((dirty_epoch, unresolved.into_iter().collect()))
+}
+
+fn slippage_factor(is_buy: bool, slippage_bps: f64) -> Decimal {
+    let bps = Decimal::try_from(slippage_bps.max(MIN_FLATTEN_SLIPPAGE_BPS) / 10_000.0)
+        .unwrap_or(Decimal::new(3, 3));
+    if is_buy {
+        Decimal::ONE + bps
+    } else {
+        (Decimal::ONE - bps).max(Decimal::new(1, 4))
+    }
+}
+
+/// Cancels open orders across all configured portfolio markets, submits reduce-only IOC orders to
+/// flatten every residual Hyperliquid and Arcus position, verifies 0/0 flat across both venues,
+/// and optionally appends an auditable `RecoveryReconciled` entry to a dirty journal.
+pub async fn run_portfolio_flatten_once<C: Clock>(
+    config_path: &Path,
+    env_path: &Path,
+    reconcile_journal: bool,
+    clock: &C,
+) -> Result<()> {
+    let p_cfg = ArcusXyzPortfolioConfig::load(config_path)?;
+    let base = &p_cfg.base;
+    let env_map = read_env(env_path)?;
+
+    let arc_addr = env_map
+        .get("ARCUS_ACCOUNT_ADDRESS")
+        .context("missing ARCUS_ACCOUNT_ADDRESS")?;
+    let arc_idx: u8 = env_map
+        .get("ARCUS_ACCOUNT_INDEX")
+        .map(String::as_str)
+        .unwrap_or("0")
+        .parse()
+        .context("invalid ARCUS_ACCOUNT_INDEX")?;
+    let arc_key_hex = env_map
+        .get("ARCUS_API_PRIVATE_KEY")
+        .context("missing ARCUS_API_PRIVATE_KEY")?;
+    let mut arc_key_bytes = [0_u8; 32];
+    hex::decode_to_slice(
+        arc_key_hex.strip_prefix("0x").unwrap_or(arc_key_hex),
+        &mut arc_key_bytes,
+    )
+    .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be a 32-byte hex signing key"))?;
+
+    let hl_master = env_map
+        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
+        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
+        .clone();
+    let (hl_vault, hl_account) = resolve_hl_trading_account(
+        &hl_master,
+        env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
+    );
+    let hl_key_hex = env_map
+        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
+        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
+    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
+        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+
+    let (arc_net, hl_net) = parse_networks(&base.network)?;
+    let arc_account = ArcusAccount::new(arc_addr, arc_idx)?;
+    let scopes = account_scopes(&base.network, arc_addr, arc_idx, &hl_account);
+    let _locks = account_locks(&scopes)?;
+
+    let arc_info = ArcusInfo::new(arc_net)?;
+    let arc_trading = ArcusTrading::new(
+        arc_net,
+        ArcusSigner::new(SigningKey::from_bytes(&arc_key_bytes), arc_addr, arc_idx)?,
+    )?;
+    let hl_info = HyperliquidInfo::new(hl_net)?;
+    hl_info.validate_agent(&hl_signer, &hl_master).await?;
+    let hl_trading = HyperliquidTrading::with_shared_nonce(
+        hl_info.clone(),
+        hl_signer,
+        hl_vault,
+        SharedNoncePool::default(),
+    )?;
+
+    let (arc_markets, hl_markets) = tokio::try_join!(
+        arc_info.markets(),
+        hl_info.perpetual_markets((!base.hl_dex.is_empty()).then_some(base.hl_dex.as_str())),
+    )?;
+    let mut slots = Vec::with_capacity(p_cfg.symbols.len());
+    for spec in &p_cfg.symbols {
+        let sc = p_cfg.symbol_config(spec);
+        let arc_market = arc_markets
+            .iter()
+            .find(|m| m.market_display_name.eq_ignore_ascii_case(&sc.arcus_symbol))
+            .cloned()
+            .with_context(|| format!("unknown Arcus market {}", sc.arcus_symbol))?;
+        let hl_market = hl_markets
+            .iter()
+            .find(|m| m.asset.name == sc.hl_coin)
+            .cloned()
+            .with_context(|| format!("unknown HL market {}", sc.hl_coin))?;
+        slots.push(FlattenSlot {
+            arcus_symbol: sc.arcus_symbol,
+            hl_coin: sc.hl_coin,
+            arc_market,
+            hl_market,
+            slippage_bps: sc
+                .oneleg_recovery
+                .flatten_slippage_bps
+                .max(MIN_FLATTEN_SLIPPAGE_BPS),
+        });
+    }
+
+    // 1. Cancel open orders across Arcus and configured Hyperliquid coins.
+    arc_trading.cancel_all_acknowledged(None).await?;
+    let hl_asset_by_coin: BTreeMap<&str, u32> = slots
+        .iter()
+        .map(|s| (s.hl_coin.as_str(), s.hl_market.asset_id))
+        .collect();
+    let hl_open = hl_info
+        .open_orders_for_dex(&hl_account, &base.hl_dex)
+        .await?;
+    let cancel_wires: Vec<CancelWire> = hl_open
+        .iter()
+        .filter_map(|o| {
+            hl_asset_by_coin
+                .get(o.coin.as_str())
+                .map(|&a| CancelWire { a, o: o.oid })
+        })
+        .collect();
+    let hl_canceled = cancel_wires.len();
+    if !cancel_wires.is_empty() {
+        let action = CancelAction::new(cancel_wires)?.with_fast(true);
+        hl_trading.cancel_orders(&action).await?;
+    }
+
+    // 2. Fetch live positions and submit reduce-only IOC flatten orders for any non-zero slot.
+    let (arc_positions, dex_state) = tokio::try_join!(
+        arc_info.positions(&arc_account),
+        hl_info.account_state_for_dex(&hl_account, &base.hl_dex),
+    )?;
+    let mut actions: Vec<Value> = Vec::new();
+    for slot in &slots {
+        let inv_xyz = parse_hl_market_position(&dex_state, &slot.hl_coin)?;
+        if !inv_xyz.is_zero() {
+            let is_buy = inv_xyz.is_sign_negative();
+            let qty = inv_xyz.abs();
+            let book = hl_info.l2_book(&slot.hl_coin).await?;
+            let touch = if is_buy { book.bbo.ask } else { book.bbo.bid };
+            ensure!(
+                touch > Decimal::ZERO,
+                "invalid HL touch for {}",
+                slot.hl_coin
+            );
+            let raw_px = touch * slippage_factor(is_buy, slot.slippage_bps);
+            let cloid = format!("0x{}", uuid::Uuid::new_v4().simple());
+            let order = slot.hl_market.asset.normalize_order(PerpOrder {
+                is_buy,
+                limit_price: raw_px,
+                size: qty,
+                reduce_only: true,
+                time_in_force: HlTif::Ioc,
+                client_order_id: Some(cloid.clone()),
+            })?;
+            let wire = OrderWire::new(slot.hl_market.asset_id, &slot.hl_market.asset, &order)?;
+            let status = hl_trading
+                .submit_orders(&OrderAction::new(vec![wire])?)
+                .await?;
+            actions.push(json!({
+                "venue": "hyperliquid",
+                "coin": slot.hl_coin,
+                "is_buy": is_buy,
+                "qty": order.size.to_string(),
+                "limit_px": order.limit_price.to_string(),
+                "cloid": cloid,
+                "status": format!("{status:?}"),
+            }));
+        }
+
+        let inv_arc = arc_positions
+            .get(&slot.arc_market.market_id)
+            .map(|p| p.size)
+            .unwrap_or(Decimal::ZERO);
+        if !inv_arc.is_zero() {
+            let is_buy = inv_arc.is_sign_negative();
+            let qty = inv_arc.abs();
+            let bbo = arc_info.bbo(&slot.arcus_symbol).await?;
+            let touch = if is_buy {
+                bbo.best_ask
+                    .as_ref()
+                    .map(|l| l.price)
+                    .context("missing Arcus best_ask")?
+            } else {
+                bbo.best_bid
+                    .as_ref()
+                    .map(|l| l.price)
+                    .context("missing Arcus best_bid")?
+            };
+            ensure!(
+                touch > Decimal::ZERO,
+                "invalid Arcus touch for {}",
+                slot.arcus_symbol
+            );
+            let limit_px = quantize_arcus_limit_price(
+                touch * slippage_factor(is_buy, slot.slippage_bps),
+                &slot.arc_market,
+                is_buy,
+            )?;
+            let cid = format!("fl-{}", clock.now_unix_ms());
+            let prepared = arc_trading.prepare_limit(
+                &slot.arc_market,
+                LimitOrder {
+                    side: if is_buy {
+                        ArcusSide::Buy
+                    } else {
+                        ArcusSide::Sell
+                    },
+                    quantity: qty,
+                    price: limit_px,
+                    time_in_force: ArcusTif::Ioc,
+                    reduce_only: true,
+                    client_id: &cid,
+                },
+            )?;
+            let receipt = arc_trading.submit_limit(prepared).await?;
+            actions.push(json!({
+                "venue": "arcus",
+                "symbol": slot.arcus_symbol,
+                "is_buy": is_buy,
+                "qty": qty.to_string(),
+                "limit_px": limit_px.to_string(),
+                "client_id": cid,
+                "status": receipt.status,
+                "order_id": receipt.order_id,
+            }));
+        }
+    }
+
+    // 3. Authoritatively verify 0/0 flat positions and 0 open orders across all slots.
+    let hl_coins: HashSet<&str> = slots.iter().map(|s| s.hl_coin.as_str()).collect();
+    let mut verified_flat = false;
+    let mut final_residuals: Vec<Value> = Vec::new();
+    let mut final_arc_eq = String::new();
+    let mut final_hl_eq = String::new();
+    for round in 0..VERIFY_POLL_ROUNDS {
+        let (arc_pos, arc_acct, dex_st, hl_oo) = tokio::try_join!(
+            arc_info.positions(&arc_account),
+            arc_info.account(&arc_account),
+            hl_info.account_state_for_dex(&hl_account, &base.hl_dex),
+            hl_info.open_orders_for_dex(&hl_account, &base.hl_dex),
+        )?;
+        final_arc_eq = arc_acct.equity.to_string();
+        final_hl_eq = dex_st.margin_summary.account_value.clone();
+        let hl_open_n = hl_oo
+            .iter()
+            .filter(|o| hl_coins.contains(o.coin.as_str()))
+            .count();
+        let mut arc_open_n = 0_usize;
+        final_residuals.clear();
+        for slot in &slots {
+            let open = arc_info
+                .complete_market_open_orders(&arc_account, slot.arc_market.market_id, 1000)
+                .await?;
+            arc_open_n += open.len();
+            let inv_arc = arc_pos
+                .get(&slot.arc_market.market_id)
+                .map(|p| p.size)
+                .unwrap_or(Decimal::ZERO);
+            let inv_xyz = parse_hl_market_position(&dex_st, &slot.hl_coin)?;
+            if !inv_arc.is_zero() || !inv_xyz.is_zero() {
+                final_residuals.push(json!({
+                    "symbol": slot.arcus_symbol,
+                    "hl_coin": slot.hl_coin,
+                    "inv_arc": inv_arc.to_string(),
+                    "inv_xyz": inv_xyz.to_string(),
+                }));
+            }
+        }
+        if final_residuals.is_empty() && hl_open_n == 0 && arc_open_n == 0 {
+            verified_flat = true;
+            break;
+        }
+        if round + 1 < VERIFY_POLL_ROUNDS {
+            tokio::time::sleep(Duration::from_millis(VERIFY_POLL_DELAY_MS)).await;
+        }
+    }
+    if !verified_flat {
+        bail!(
+            "portfolio flatten verification failed: remaining residuals={}",
+            serde_json::to_string(&final_residuals)?
+        );
+    }
+
+    let mut journal_reconciled = false;
+    if reconcile_journal && BasisJournal::check_clean_restart(&base.journal_path).is_err() {
+        let (dirty_epoch, resolved_client_ids) = scan_dirty_journal_state(&base.journal_path)?;
+        let proof = ReconciledRecovery {
+            recovered_epoch: dirty_epoch,
+            resolved_client_ids,
+            venues: vec!["arcus".into(), "hyperliquid".into()],
+            evidence: format!(
+                "portfolio_flatten_once verified all {} slots flat (0/0) with 0 open orders (arc_eq={}, hl_dex_eq={})",
+                slots.len(),
+                final_arc_eq,
+                final_hl_eq
+            ),
+        };
+        BasisJournal::record_reconciled_recovery(
+            &base.journal_path,
+            &proof,
+            JournalNs(clock.now_unix_ns()),
+        )?;
+        journal_reconciled = true;
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "mode": "portfolio_flatten_once",
+            "status": "VERIFIED_FLAT",
+            "slots": slots.len(),
+            "hl_canceled_orders": hl_canceled,
+            "flatten_actions": actions,
+            "arc_equity": final_arc_eq,
+            "hl_dex_equity": final_hl_eq,
+            "journal_reconciled": journal_reconciled,
+        }))?
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy::arcus_xyz_basis::BasisJournalEvent;
+
+    #[test]
+    fn scan_dirty_journal_state_recovers_unverified_epoch_and_unresolved_intent() {
+        let dir = std::env::temp_dir().join(format!("pf_recover_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.ndjson");
+        {
+            let j = BasisJournal::open_and_check_restart(path.clone()).unwrap();
+            j.append(&BasisJournalEvent::SessionStart {
+                network: "mainnet".into(),
+                arcus_symbol: "NBIS-USD".into(),
+                hl_coin: "xyz:portfolio(18)".into(),
+                dry_run: false,
+                journal_ms: 1_000,
+            })
+            .unwrap();
+            j.append(&BasisJournalEvent::IntentOpen {
+                intent_id: "pair-1797268801484".into(),
+                kind: "entry_pair".into(),
+                arcus_client_id: None,
+                hl_cloid: Some("0x3e3b".into()),
+                qty: Decimal::new(23, 2),
+                journal_ms: 2_000,
+            })
+            .unwrap();
+            j.append(&BasisJournalEvent::ShutdownUnverified {
+                reason: "ResidualPosition { inv_arc: 0, inv_xyz: 0.23 }".into(),
+                cancel_ok: true,
+                open_orders_arcus: Some(0),
+                open_orders_hl: Some(0),
+                inv_arc: Some(Decimal::ZERO),
+                inv_xyz: Some(Decimal::new(23, 2)),
+                journal_ms: 3_000,
+            })
+            .unwrap();
+        }
+        assert!(BasisJournal::check_clean_restart(&path).is_err());
+        let (epoch, unresolved) = scan_dirty_journal_state(&path).unwrap();
+        assert_eq!(epoch, 1);
+        assert_eq!(unresolved, vec!["pair-1797268801484".to_owned()]);
+        let proof = ReconciledRecovery {
+            recovered_epoch: epoch,
+            resolved_client_ids: unresolved,
+            venues: vec!["arcus".into(), "hyperliquid".into()],
+            evidence: "verified flat".into(),
+        };
+        BasisJournal::record_reconciled_recovery(&path, &proof, JournalNs(4_000_000_000)).unwrap();
+        assert!(BasisJournal::check_clean_restart(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

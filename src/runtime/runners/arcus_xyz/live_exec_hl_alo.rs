@@ -8,8 +8,8 @@ use super::budget::{SubmitBudgetUpdate, update_multi_bucket_submit_budget};
 use super::live_exec::ShutdownSignalProbe;
 use super::live_reconcile::{LiveMutableState, LiveStaticCtx};
 use super::venues::{
-    BudgetVenue, RECONCILE_BASE_BACKOFF_MS, RECONCILE_MAX_ATTEMPTS, ShmBookFeed, Valuation,
-    VenueSnapshot, reconcile_both_venues_positions,
+    BudgetVenue, RECONCILE_MAX_ATTEMPTS, ShmBookFeed, Valuation, VenueSnapshot,
+    reconcile_backoff_ms, reconcile_both_venues_positions,
 };
 use crate::exchanges::hyperliquid::{
     CancelByCloidAction, CancelByCloidWire, OpenOrder as HlOpenOrder, OrderLookup as HlOrderLookup,
@@ -544,11 +544,7 @@ pub(super) async fn settle_resting_hl_alo(
             }
         }
         if attempt + 1 < RECONCILE_MAX_ATTEMPTS {
-            let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-            let mut delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
-            if is_rate_limit {
-                delay_ms = delay_ms.max(2_000);
-            }
+            let delay_ms = reconcile_backoff_ms(attempt, is_rate_limit);
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }

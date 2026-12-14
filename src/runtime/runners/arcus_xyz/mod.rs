@@ -14,6 +14,7 @@ mod live_reconcile;
 mod live_shutdown;
 pub(crate) mod pegs;
 mod portfolio_config;
+mod portfolio_flatten;
 mod portfolio_live;
 mod portfolio_preflight;
 mod portfolio_state;
@@ -97,10 +98,15 @@ pub enum Command {
         config: PathBuf,
         env_path: PathBuf,
     },
+    PortfolioFlattenOnce {
+        config: PathBuf,
+        env_path: PathBuf,
+        reconcile_journal: bool,
+    },
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text> | --portfolio-check <portfolio.toml> | --portfolio-preflight <portfolio.toml> --env <file> | --portfolio-canary <portfolio.toml> --env <file> --confirm-live-canary";
+    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text> | --portfolio-check <portfolio.toml> | --portfolio-preflight <portfolio.toml> --env <file> | --portfolio-canary <portfolio.toml> --env <file> --confirm-live-canary | --portfolio-flatten-once <portfolio.toml> --env <file> --confirm-live-canary [--reconcile-journal]";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -139,6 +145,7 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
                 _ => bail!("{usage}"),
             }
         }
+        "--portfolio-flatten-once" => parse_portfolio_flatten(&args[1..], usage),
         _ => bail!("{usage}"),
     }
 }
@@ -235,6 +242,36 @@ fn parse_canary(is_live: bool, args: &[String], usage: &str) -> Result<Command> 
     } else {
         Ok(Command::CanaryPreflight { config, env_path })
     }
+}
+
+fn parse_portfolio_flatten(args: &[String], usage: &str) -> Result<Command> {
+    let config = PathBuf::from(args.first().context(usage.to_owned())?);
+    let mut env_path: Option<PathBuf> = None;
+    let mut confirm_live = false;
+    let mut reconcile_journal = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" => {
+                i += 1;
+                env_path = Some(PathBuf::from(args.get(i).context("missing --env path")?));
+            }
+            "--confirm-live-canary" => confirm_live = true,
+            "--reconcile-journal" => reconcile_journal = true,
+            other => bail!("unknown flag {other}\n{usage}"),
+        }
+        i += 1;
+    }
+    let env_path = env_path.context("--env <file> is required")?;
+    ensure!(
+        confirm_live,
+        "--portfolio-flatten-once requires explicit --confirm-live-canary authorization flag"
+    );
+    Ok(Command::PortfolioFlattenOnce {
+        config,
+        env_path,
+        reconcile_journal,
+    })
 }
 
 fn parse_manual_unlock(args: &[String], usage: &str) -> Result<Command> {
@@ -439,6 +476,19 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
         }
         Command::PortfolioCanary { config, env_path } => {
             portfolio_live::run_portfolio_canary(&config, &env_path, &clock).await
+        }
+        Command::PortfolioFlattenOnce {
+            config,
+            env_path,
+            reconcile_journal,
+        } => {
+            portfolio_flatten::run_portfolio_flatten_once(
+                &config,
+                &env_path,
+                reconcile_journal,
+                &clock,
+            )
+            .await
         }
     }
 }

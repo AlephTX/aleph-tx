@@ -142,6 +142,10 @@ struct MockVenueState {
     stale_public_hedge: bool,
     hl_order_arrived: Option<Arc<tokio::sync::Notify>>,
     hl_orders: HashMap<String, Value>,
+    hl_orders_by_oid: HashMap<u64, Value>,
+    hl_hide_cloid_lookup: bool,
+    hl_require_arcus_before_oid_found: bool,
+    hl_oid_lookup_hits: u32,
     hl_reject_ioc: bool,
     hl_info_counts: HashMap<String, u32>,
 }
@@ -511,11 +515,32 @@ async fn spawn_test_servers(
                     }).to_string())},
                     "openOrders" => (200, "OK", "[]".to_owned()),
                     "orderStatus" => {
-                        let cloid = v["oid"].as_str().unwrap_or("");
-                        let g = m_hl.lock().unwrap();
-                        match g.hl_orders.get(cloid) {
-                            Some(ord) => (200, "OK", json!({"status": "order", "order": ord}).to_string()),
-                            None => (200, "OK", json!({"status": "unknownOid"}).to_string()),
+                        let mut g = m_hl.lock().unwrap();
+                        if let Some(cloid) = v["oid"].as_str() {
+                            if g.hl_hide_cloid_lookup {
+                                (200, "OK", json!({"status": "unknownOid"}).to_string())
+                            } else {
+                                match g.hl_orders.get(cloid) {
+                                    Some(ord) => {
+                                        (200, "OK", json!({"status": "order", "order": ord}).to_string())
+                                    }
+                                    None => (200, "OK", json!({"status": "unknownOid"}).to_string()),
+                                }
+                            }
+                        } else if let Some(oid) = v["oid"].as_u64() {
+                            g.hl_oid_lookup_hits += 1;
+                            if g.hl_require_arcus_before_oid_found && g.arc_placed.is_empty() {
+                                (200, "OK", json!({"status": "unknownOid"}).to_string())
+                            } else {
+                                match g.hl_orders_by_oid.get(&oid) {
+                                    Some(ord) => {
+                                        (200, "OK", json!({"status": "order", "order": ord}).to_string())
+                                    }
+                                    None => (200, "OK", json!({"status": "unknownOid"}).to_string()),
+                                }
+                            }
+                        } else {
+                            (200, "OK", json!({"status": "unknownOid"}).to_string())
                         }
                     }
                     other => panic!("unexpected HL /info query: {other}"),
@@ -566,19 +591,18 @@ async fn spawn_test_servers(
                 } else {
                     g.hl_pos - qty
                 };
-                g.hl_orders.insert(
-                    cloid.clone(),
-                    json!({
-                        "order": {
-                            "coin": hl_coin, "side": if is_buy { "B" } else { "A" },
-                            "limitPx": ord["p"], "sz": "0",
-                            "oid": oid, "timestamp": now_ms, "cloid": cloid,
-                            "origSz": qty.normalize().to_string(),
-                        },
-                        "status": "filled",
-                        "statusTimestamp": now_ms,
-                    }),
-                );
+                let filled_ord = json!({
+                    "order": {
+                        "coin": hl_coin, "side": if is_buy { "B" } else { "A" },
+                        "limitPx": ord["p"], "sz": "0",
+                        "oid": oid, "timestamp": now_ms, "cloid": cloid,
+                        "origSz": qty.normalize().to_string(),
+                    },
+                    "status": "filled",
+                    "statusTimestamp": now_ms,
+                });
+                g.hl_orders.insert(cloid.clone(), filled_ord.clone());
+                g.hl_orders_by_oid.insert(oid, filled_ord);
                 (200, "OK", json!({
                     "status": "ok",
                     "response": {"type": "order", "data": {"statuses": [{
@@ -593,6 +617,7 @@ async fn spawn_test_servers(
     (au, at, hu, ht)
 }
 
+mod fast_hedge;
 mod hl_alo;
 mod recovery;
 mod zero_fill;

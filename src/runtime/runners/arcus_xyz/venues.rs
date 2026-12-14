@@ -8,8 +8,8 @@ use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::shm_book::{GenericShmBookFeed, NormalizedBookSnapshot, ShmPairFeedConfig};
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusXyzBasisConfig, ArcusXyzBasisEngine, BasisAction, BasisJournal,
-    BasisJournalEvent, evaluate_oracle_divergence_bps, parse_hl_market_liquidation_px,
-    parse_hl_market_position, validate_hl_market_preflight,
+    BasisJournalEvent, HlLegIntent, HlSubmitOutcome, evaluate_oracle_divergence_bps,
+    parse_hl_market_liquidation_px, parse_hl_market_position, validate_hl_market_preflight,
 };
 use crate::strategy::tail_risk::{AdlDeltaAction, TailRiskAction};
 use aleph_domain::Clock;
@@ -17,9 +17,52 @@ use anyhow::{Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-pub(crate) const RECONCILE_MAX_ATTEMPTS: usize = 5;
+pub(crate) const RECONCILE_MAX_ATTEMPTS: usize = 8;
 pub(crate) const RECONCILE_BASE_BACKOFF_MS: u64 = 200;
+pub(crate) const RECONCILE_MAX_BACKOFF_MS: u64 = 1_500;
 pub(crate) const ARCUS_DMS_TRACK_ID: &str = "arcus_xyz_basis";
+
+pub(crate) fn reconcile_backoff_ms(attempt: usize, is_rate_limit: bool) -> u64 {
+    let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
+    let mut delay_ms = RECONCILE_BASE_BACKOFF_MS
+        .saturating_mul(1_u64 << shift)
+        .min(RECONCILE_MAX_BACKOFF_MS);
+    if is_rate_limit {
+        delay_ms = delay_ms.max(2_000);
+    }
+    delay_ms
+}
+
+/// Queries Hyperliquid `orderStatus` (falling back to numeric `oid` when `cloid` is unindexed)
+/// alongside DEX-scoped `openOrders`.
+pub(crate) async fn query_hl_order_evidence(
+    handles: &LiveHandles,
+    cfg: &ArcusXyzBasisConfig,
+    hl_intent: &HlLegIntent,
+    hl_submit: &HlSubmitOutcome,
+) -> Result<(hyperliquid::OrderLookup, Vec<hyperliquid::OpenOrder>)> {
+    let (mut lookup, hl_open) = tokio::try_join!(
+        handles
+            .hl_info
+            .order_by_client_id(&handles.hl_account, &hl_intent.cloid),
+        handles
+            .hl_info
+            .open_orders_for_dex(&handles.hl_account, &cfg.hl_dex),
+    )?;
+    if matches!(lookup, hyperliquid::OrderLookup::Unknown)
+        && let Some(oid) = match hl_submit {
+            HlSubmitOutcome::FilledAck { order_id, .. }
+            | HlSubmitOutcome::UnexpectedResting { order_id } => Some(*order_id),
+            _ => None,
+        }
+    {
+        lookup = handles
+            .hl_info
+            .order_by_oid(&handles.hl_account, oid)
+            .await?;
+    }
+    Ok((lookup, hl_open))
+}
 
 pub(crate) fn adl_delta_blocks_action(action: &BasisAction, adl: &AdlDeltaAction) -> bool {
     if !matches!(adl, AdlDeltaAction::EmergencyReduceLeg { .. }) {

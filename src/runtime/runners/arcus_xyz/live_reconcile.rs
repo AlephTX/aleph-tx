@@ -5,7 +5,8 @@ use super::preflight::LiveHandles;
 use super::risk::{EquityBasis, MtmStopStore, PersistentHaltGate};
 use super::venues::{
     ARCUS_DMS_TRACK_ID, RECONCILE_BASE_BACKOFF_MS, RECONCILE_MAX_ATTEMPTS, Valuation,
-    VenueSnapshot, fetch_arcus_book, reconcile_both_venues_positions, valuation,
+    VenueSnapshot, fetch_arcus_book, query_hl_order_evidence, reconcile_backoff_ms,
+    reconcile_both_venues_positions, valuation,
 };
 use super::{build_xyz_hedge_fill_record, retry_with_backoff, utc_day_from_clock};
 use crate::daily_loss::DailyLossGuard;
@@ -311,14 +312,9 @@ pub(crate) async fn verify_intent_round(
     )>,
 > {
     let hl_evidence = match hl_ctx {
-        Some((hl_intent, _)) => Some(tokio::try_join!(
-            handles
-                .hl_info
-                .order_by_client_id(&handles.hl_account, &hl_intent.cloid),
-            handles
-                .hl_info
-                .open_orders_for_dex(&handles.hl_account, &cfg.hl_dex),
-        )?),
+        Some((hl_intent, hl_submit)) => {
+            Some(query_hl_order_evidence(handles, cfg, hl_intent, hl_submit).await?)
+        }
         None => None,
     };
 
@@ -392,7 +388,21 @@ pub(crate) async fn verify_intent_round(
     };
     match (arc_proof, hl_proof) {
         (Some(arc_p), Some(hl_p)) => Ok(Some((arc_p, hl_p, snap))),
-        _ => Ok(None),
+        (arc_p, hl_p) => {
+            tracing::warn!(
+                arc_verified = arc_p.is_some(),
+                hl_verified = hl_p.is_some(),
+                hl_lookup_found = hl_evidence.as_ref().is_some_and(|(l, _)| matches!(
+                    l,
+                    crate::exchanges::hyperliquid::OrderLookup::Found(_)
+                )),
+                hl_account_time_ms = snap.hl_account_time_ms,
+                inv_arc = %snap.inv_arc,
+                inv_xyz = %snap.inv_xyz,
+                "reconcile_intent_round_non_terminal"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -429,11 +439,7 @@ pub(crate) async fn verify_single_leg_terminal(
                 }
             }
         }
-        let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-        let mut delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
-        if is_rate_limit {
-            delay_ms = delay_ms.max(2_000);
-        }
+        let delay_ms = reconcile_backoff_ms(attempt, is_rate_limit);
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
@@ -519,11 +525,7 @@ pub(crate) async fn finalize_reconciled_intent(
                     }
                 }
             }
-            let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-            let mut delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
-            if is_rate_limit {
-                delay_ms = delay_ms.max(2_000);
-            }
+            let delay_ms = reconcile_backoff_ms(attempt, is_rate_limit);
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }

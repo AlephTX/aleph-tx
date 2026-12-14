@@ -201,6 +201,31 @@ fn cli_rejects_live_canary_without_explicit_confirmation() {
             hl_coin: "xyz:ANT".into(),
         }
     );
+
+    let missing_flatten_confirm = vec![
+        "--portfolio-flatten-once".into(),
+        "p.toml".into(),
+        "--env".into(),
+        ".env".into(),
+    ];
+    assert!(parse_command(&missing_flatten_confirm).is_err());
+
+    let flatten_ok = vec![
+        "--portfolio-flatten-once".into(),
+        "p.toml".into(),
+        "--env".into(),
+        ".env".into(),
+        "--confirm-live-canary".into(),
+        "--reconcile-journal".into(),
+    ];
+    assert_eq!(
+        parse_command(&flatten_ok).unwrap(),
+        Command::PortfolioFlattenOnce {
+            config: PathBuf::from("p.toml"),
+            env_path: PathBuf::from(".env"),
+            reconcile_journal: true,
+        }
+    );
 }
 
 #[test]
