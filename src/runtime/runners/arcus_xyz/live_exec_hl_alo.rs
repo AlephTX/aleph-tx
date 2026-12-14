@@ -57,8 +57,9 @@ pub(super) fn should_use_hl_alo(
     v: &Valuation,
     hl_is_buy: bool,
     reduce_only: bool,
+    timed_out: bool,
 ) -> bool {
-    if !ctx.cfg.oneleg_recovery.use_hl_leg1_passive(reduce_only) {
+    if (reduce_only && timed_out) || !ctx.cfg.oneleg_recovery.use_hl_leg1_passive(reduce_only) {
         return false;
     }
     if !reduce_only {

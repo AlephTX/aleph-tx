@@ -10,7 +10,8 @@ use super::portfolio_state::{
     PortfolioAccountBatch, PortfolioSlot, SharedPortfolioState, fetch_portfolio_account_batch,
 };
 use super::preflight::{
-    LiveHandles, ensure_account_time, ensure_preflight_tail_risk, validate_flat_start,
+    LiveHandles, ensure_account_time, ensure_preflight_tail_risk, maybe_spawn_hl_private_ws,
+    validate_flat_start,
 };
 use super::risk::{account_locks, account_scopes};
 use super::venues::{ARCUS_DMS_TRACK_ID, BudgetVenue, tag_venue_err, venue_from_error};
@@ -325,6 +326,7 @@ pub(super) async fn load_portfolio_and_preflight<C: Clock>(
     let hl_equity = aggregate_multi_dex_equity(&core_state, &[(&base.hl_dex, &dex_state)])?;
     let arc_used = (arc_summary.equity - arc_summary.free_collateral).max(Decimal::ZERO);
     let hl_used = aggregate_multi_dex_margin_used(&core_state, &[(&base.hl_dex, &dex_state)])?;
+    let hl_private_ws = maybe_spawn_hl_private_ws(live, hl_net, &hl_account, base, "*").await;
     let first = resolved.first().context("portfolio requires >= 1 slot")?;
     let handles = LiveHandles {
         preflight_margins: [
@@ -351,7 +353,7 @@ pub(super) async fn load_portfolio_and_preflight<C: Clock>(
         hl_info,
         hl_trading,
         hl_ws_exec,
-        hl_private_ws: None,
+        hl_private_ws,
         hl_market: first.hl_market.clone(),
         inv_arc: Decimal::ZERO,
         inv_xyz: Decimal::ZERO,

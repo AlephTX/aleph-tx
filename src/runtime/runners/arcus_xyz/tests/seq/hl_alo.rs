@@ -679,9 +679,29 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
         shutdown_done: AtomicBool::new(false),
     };
     // Buy HL at 100.1 vs Sell Arcus at 99.9 = -20 bp < exit_bp(4) -> IOC fallback.
-    assert!(!should_use_hl_alo(&ctx, &val, true, true));
+    assert!(!should_use_hl_alo(&ctx, &val, true, true, false));
     // Sell HL at 100.2 vs Buy Arcus at 100.0 = +20 bp >= exit_bp(4) -> ALO enabled.
-    assert!(should_use_hl_alo(&ctx, &val, false, true));
+    assert!(should_use_hl_alo(&ctx, &val, false, true, false));
+    // Timed-out exit ALWAYS forces IOC even when passive edge >= exit_bp(4).
+    assert!(!should_use_hl_alo(&ctx, &val, false, true, true));
+
+    // Exit-only mode: entries stay IOC, non-timed-out exits stay ALO.
+    let mut exit_only_cfg = cfg.clone();
+    exit_only_cfg.oneleg_recovery.hl_leg1_passive_entry_enabled = false;
+    let exit_only_ctx = LiveStaticCtx {
+        handles: ctx.handles,
+        cfg: &exit_only_cfg,
+        journal: ctx.journal,
+        exposure_ledger: Arc::clone(&ctx.exposure_ledger),
+        telemetry: ctx.telemetry,
+        session_start_equity: ctx.session_start_equity,
+        gateway: ctx.gateway,
+        pegs: ctx.pegs.clone(),
+        clock: ctx.clock,
+        shutdown_done: AtomicBool::new(false),
+    };
+    assert!(!should_use_hl_alo(&exit_only_ctx, &val, true, false, false));
+    assert!(should_use_hl_alo(&exit_only_ctx, &val, false, true, false));
 
     let latch = ShutdownLatch::new();
     let latch_bg = latch.clone();
@@ -732,4 +752,47 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
     arc_task.abort();
     hl_task.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn shared_hl_private_ws_wildcard_caches_multiple_portfolio_coins() {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let ws = SharedHlPrivateWs::from_rx_for_test(rx, "*");
+    let mk = |coin: &str, oid: u64, cloid: &str| LocatedOrder {
+        order: OpenOrder {
+            coin: coin.into(),
+            side: "B".into(),
+            limit_px: "100".into(),
+            sz: "0".into(),
+            oid,
+            timestamp: 1_700_000_000_000,
+            original_size: Some("1".into()),
+            cloid: Some(cloid.into()),
+        },
+        status: "filled".into(),
+        status_timestamp: 1_700_000_000_010,
+    };
+    let _ = tx
+        .send(HyperliquidPrivateWsEvent::Ready {
+            connection_epoch: 1,
+        })
+        .await;
+    let _ = tx
+        .send(HyperliquidPrivateWsEvent::OrderUpdate {
+            connection_epoch: 1,
+            is_snapshot: false,
+            orders: vec![mk("xyz:MU", 11, "c-mu"), mk("xyz:NVDA", 22, "c-nvda")],
+        })
+        .await;
+    for _ in 0..50 {
+        if ws.lookup_order("c-nvda", 22).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(ws.lookup_order("c-mu", 11).unwrap().order.coin, "xyz:MU");
+    assert_eq!(
+        ws.lookup_order("c-nvda", 22).unwrap().order.coin,
+        "xyz:NVDA"
+    );
 }

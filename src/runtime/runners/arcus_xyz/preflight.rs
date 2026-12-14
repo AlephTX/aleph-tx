@@ -359,33 +359,8 @@ pub async fn load_and_preflight<C: Clock>(
         None
     };
 
-    let hl_private_ws = if live && cfg.oneleg_recovery.hl_leg1_passive_wait_ms > 0 {
-        match SharedHlPrivateWs::spawn(hl_net, &hl_account, &cfg.hl_dex, &cfg.hl_coin) {
-            Ok(ws) => {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                while !ws.is_ready() && tokio::time::Instant::now() < deadline {
-                    let notified = ws.notified();
-                    let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
-                }
-                tracing::info!(
-                    ready = ws.is_ready(),
-                    hl_dex = %cfg.hl_dex,
-                    hl_coin = %cfg.hl_coin,
-                    "arcus_xyz HL private WS initialized for passive ALO Leg-1"
-                );
-                Some(ws)
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "arcus_xyz HL private WS spawn failed; passive ALO will fall back to REST poll"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let hl_private_ws =
+        maybe_spawn_hl_private_ws(live, hl_net, &hl_account, cfg, &cfg.hl_coin).await;
 
     let arc_markets = arc_info.markets().await?;
     let arc_market = arc_markets
@@ -588,4 +563,39 @@ pub(crate) fn ensure_account_time(
             .context("stale or invalid HL account valuation")?;
     }
     Ok(())
+}
+
+pub(super) async fn maybe_spawn_hl_private_ws(
+    live: bool,
+    hl_net: HlNetwork,
+    hl_account: &str,
+    cfg: &ArcusXyzBasisConfig,
+    target_coin: &str,
+) -> Option<SharedHlPrivateWs> {
+    if !live || cfg.oneleg_recovery.hl_leg1_passive_wait_ms == 0 {
+        return None;
+    }
+    match SharedHlPrivateWs::spawn(hl_net, hl_account, &cfg.hl_dex, target_coin) {
+        Ok(ws) => {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !ws.is_ready() && tokio::time::Instant::now() < deadline {
+                let notified = ws.notified();
+                let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+            }
+            tracing::info!(
+                ready = ws.is_ready(),
+                hl_dex = %cfg.hl_dex,
+                hl_coin = %target_coin,
+                "arcus_xyz HL private WS initialized for passive ALO Leg-1"
+            );
+            Some(ws)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "arcus_xyz HL private WS spawn failed; passive ALO will fall back to REST poll"
+            );
+            None
+        }
+    }
 }

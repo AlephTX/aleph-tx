@@ -328,7 +328,7 @@ pub(crate) async fn execute_sequential_hl_first(
 ) -> Result<DispatchLoopStep> {
     let decision_mono = ctx.clock.now_monotonic_ns();
     let hl_is_buy = !m.direction_arcus_buy;
-    let use_hl_alo = should_use_hl_alo(ctx, v, hl_is_buy, m.reduce_only);
+    let use_hl_alo = should_use_hl_alo(ctx, v, hl_is_buy, m.reduce_only, m.timed_out);
     let hl_tif = if use_hl_alo { HlTif::Alo } else { HlTif::Ioc };
     let hl_raw_limit_px = if use_hl_alo {
         hl_alo_passive_price(hl_is_buy, v)

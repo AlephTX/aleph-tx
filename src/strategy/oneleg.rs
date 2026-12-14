@@ -121,6 +121,11 @@ pub struct OneLegRecoveryConfig {
     /// Optional resting wait budget (ms) for Hyperliquid ALO (Post-Only) Leg-1 orders in
     /// `SequentialBounded` mode (`0` keeps legacy HL IOC Leg-1 behavior).
     pub hl_leg1_passive_wait_ms: u64,
+    /// When `true` (default) and `hl_leg1_passive_wait_ms > 0`, use HL ALO (Post-Only) for
+    /// entries (`reduce_only = false`). Set `false` with `hl_leg1_passive_exit_enabled = true`
+    /// to enable Exit-Only HL ALO (keeping instant IOC on entries while earning spread + maker
+    /// fees on normal convergence exits).
+    pub hl_leg1_passive_entry_enabled: bool,
     /// When `true` and `hl_leg1_passive_wait_ms > 0`, also use HL ALO (Post-Only) for normal
     /// convergence `reduce_only` exits (`exit_pair`). Urgent/time-stop and emergency flattens stay IOC.
     pub hl_leg1_passive_exit_enabled: bool,
@@ -145,7 +150,12 @@ impl OneLegRecoveryConfig {
     /// quote before falling back/hedging on Arcus.
     #[must_use]
     pub fn use_hl_leg1_passive(&self, reduce_only: bool) -> bool {
-        self.hl_leg1_passive_wait_ms > 0 && (!reduce_only || self.hl_leg1_passive_exit_enabled)
+        self.hl_leg1_passive_wait_ms > 0
+            && if reduce_only {
+                self.hl_leg1_passive_exit_enabled
+            } else {
+                self.hl_leg1_passive_entry_enabled
+            }
     }
 
     /// Compute the economic edge-bounded Leg-1 IOC limit price when `leg1_edge_bounded_min_net_bps`
@@ -249,6 +259,7 @@ impl Default for OneLegRecoveryConfig {
             prefer_avoid_arcus_taker_on_hedge: true,
             first_leg_override: None,
             hl_leg1_passive_wait_ms: 0,
+            hl_leg1_passive_entry_enabled: true,
             hl_leg1_passive_exit_enabled: false,
             hl_leg1_passive_cancel_edge_floor_bps: 0.5,
             leg1_edge_bounded_min_net_bps: None,
@@ -717,5 +728,35 @@ mod tests {
             ),
             d("86.473")
         );
+    }
+
+    #[test]
+    fn hl_leg1_passive_supports_exit_only_and_backward_compatible_defaults() {
+        // Legacy JSON omitting `hl_leg1_passive_entry_enabled` keeps entries enabled when wait_ms > 0.
+        let legacy: OneLegRecoveryConfig =
+            serde_json::from_str(r#"{"hl_leg1_passive_wait_ms": 1200}"#).unwrap();
+        assert!(legacy.hl_leg1_passive_entry_enabled);
+        assert!(legacy.use_hl_leg1_passive(false));
+        assert!(!legacy.use_hl_leg1_passive(true));
+
+        // Exit-only mode: IOC entries, ALO normal exits.
+        let exit_only = OneLegRecoveryConfig {
+            hl_leg1_passive_wait_ms: 1200,
+            hl_leg1_passive_entry_enabled: false,
+            hl_leg1_passive_exit_enabled: true,
+            ..Default::default()
+        };
+        assert!(!exit_only.use_hl_leg1_passive(false));
+        assert!(exit_only.use_hl_leg1_passive(true));
+
+        // Disabled when wait_ms == 0 regardless of booleans.
+        let off = OneLegRecoveryConfig {
+            hl_leg1_passive_wait_ms: 0,
+            hl_leg1_passive_entry_enabled: true,
+            hl_leg1_passive_exit_enabled: true,
+            ..Default::default()
+        };
+        assert!(!off.use_hl_leg1_passive(false));
+        assert!(!off.use_hl_leg1_passive(true));
     }
 }

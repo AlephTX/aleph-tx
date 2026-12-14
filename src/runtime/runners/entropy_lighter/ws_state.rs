@@ -166,8 +166,9 @@ impl SharedHlPrivateWs {
                         );
                     }
                     HyperliquidPrivateWsEvent::OrderUpdate { orders, .. } => {
+                        let all_coins = coin.is_empty() || coin == "*";
                         for loc in orders {
-                            if !loc.order.coin.eq_ignore_ascii_case(&coin) {
+                            if !all_coins && !loc.order.coin.eq_ignore_ascii_case(&coin) {
                                 continue;
                             }
                             if let Some(ref cloid) = loc.order.cloid {
@@ -185,8 +186,9 @@ impl SharedHlPrivateWs {
                         g.invalidate_fill_orders(&order_ids)
                     }
                     HyperliquidPrivateWsEvent::UserFills { fills, .. } => {
+                        let all_coins = coin.is_empty() || coin == "*";
                         for f in fills {
-                            if f.coin.eq_ignore_ascii_case(&coin) {
+                            if all_coins || f.coin.eq_ignore_ascii_case(&coin) {
                                 g.cache_fill(f);
                             }
                         }
