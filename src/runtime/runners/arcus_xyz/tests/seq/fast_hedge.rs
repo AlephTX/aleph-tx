@@ -371,7 +371,173 @@ async fn portfolio_cancel_lease_recovers_after_transient_schedule_failure() {
     );
     assert_eq!(halt_snap.defense_regime, Some("halt"));
 
+    // Unchosen portfolio slots that evaluated an entry/exit must release `in_flight`
+    // immediately so tie-breaks or portfolio notional caps never permanently deadlock them.
+    let mut slots = slots;
+    let mut cfg_b = cfg.clone();
+    cfg_b.persist_ms = 0;
+    cfg_b.entry_bp = 5.0;
+    cfg_b.max_entry_bp = 100.0;
+    cfg_b.arcus_entry_fee_bps = 0.0;
+    cfg_b.arcus_exit_fee_bps = 0.0;
+    cfg_b.hl_entry_fee_bps = 0.0;
+    cfg_b.hl_exit_fee_bps = 0.0;
+    cfg_b.fee_rebate_bps = 0.0;
+    let mut eng_a =
+        crate::strategy::arcus_xyz_basis::ArcusXyzBasisEngine::new(cfg_b.clone()).unwrap();
+    let mut eng_b =
+        crate::strategy::arcus_xyz_basis::ArcusXyzBasisEngine::new(cfg_b.clone()).unwrap();
+    let now_ms = clock.now_unix_ms();
+    eng_a.reconcile_positions(
+        Decimal::ZERO,
+        Decimal::ZERO,
+        now_ms - 10,
+        now_ms - 10,
+        now_ms - 10,
+    );
+    eng_b.reconcile_positions(
+        Decimal::ZERO,
+        Decimal::ZERO,
+        now_ms - 10,
+        now_ms - 10,
+        now_ms - 10,
+    );
+    let arc_snap = crate::strategy::arcus_xyz_basis::ArcusBookSnapshot {
+        source_ms: now_ms,
+        receipt_ms: now_ms,
+        bid_px: d("99.90"),
+        bid_sz: d("10"),
+        ask_px: d("99.95"),
+        ask_sz: d("10"),
+    };
+    let hl_book = crate::exchanges::hyperliquid::ValidatedBook::from_bbo(
+        crate::exchanges::hyperliquid::BestBidAsk {
+            coin: cfg_b.hl_coin.clone(),
+            bid: d("100.10"),
+            bid_size: d("10"),
+            ask: d("100.15"),
+            ask_size: d("10"),
+            timestamp_ms: now_ms,
+        },
+    );
+    let dl = crate::daily_loss::DailyLossGuard::open(None, 0.05, 1000.0, today).unwrap();
+    let input = crate::strategy::arcus_xyz_basis::ArcusXyzBooksInput {
+        now_ms,
+        arc: &arc_snap,
+        xyz: &hl_book,
+        xyz_rx_ms: now_ms,
+        daily_loss: &dl,
+        cancel_lease_ok: true,
+        reference_oracle_px: None,
+        regime: crate::strategy::kalman_basis::SessionRegime::UsRth,
+    };
+    let act_a = eng_a.on_books_with_context(input, Default::default());
+    let act_b = eng_b.on_books_with_context(input, Default::default());
+    assert!(
+        matches!(
+            act_a,
+            crate::strategy::arcus_xyz_basis::BasisAction::EnterPairIoc { .. }
+        ),
+        "expected EnterPairIoc for slot A, got {act_a:?}"
+    );
+    assert!(
+        matches!(
+            act_b,
+            crate::strategy::arcus_xyz_basis::BasisAction::EnterPairIoc { .. }
+        ),
+        "expected EnterPairIoc for slot B, got {act_b:?}"
+    );
+    assert!(eng_a.in_flight() && eng_b.in_flight());
+    slots[0].engine = eng_a;
+    slots.push(PortfolioSlot {
+        cfg: cfg_b.clone(),
+        arc_market: handles.arc_market.clone(),
+        hl_market: handles.hl_market.clone(),
+        shm_feed: None,
+        engine: eng_b,
+        corp_tracker:
+            crate::runtime::runners::arcus_xyz::corporate_actions::CorporateActionTracker::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:1",
+                &cfg_b,
+            ),
+        last_arc_snap: None,
+        pending_markouts: VecDeque::new(),
+    });
+    crate::runtime::runners::arcus_xyz::portfolio_state::release_unchosen_in_flight(
+        &mut slots,
+        Some(1),
+    );
+    assert!(
+        !slots[0].engine.in_flight(),
+        "unchosen slot must clear in_flight"
+    );
+    assert!(
+        slots[1].engine.in_flight(),
+        "chosen slot stays in_flight for dispatch"
+    );
+    crate::runtime::runners::arcus_xyz::portfolio_state::release_unchosen_in_flight(
+        &mut slots, None,
+    );
+    assert!(
+        !slots[1].engine.in_flight(),
+        "cap-blocked slot must clear in_flight"
+    );
+
     arc_srv.abort();
     hl_srv.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn portfolio_heartbeat_tracker_records_peak_edge_holds_and_resets() {
+    use crate::runtime::runners::arcus_xyz::portfolio_state::PortfolioHeartbeatTracker;
+    use crate::strategy::arcus_xyz_basis::BasisAction;
+
+    let mut tr = PortfolioHeartbeatTracker::default();
+    tr.record_tick();
+    tr.record_slot_eval(
+        "MU-USD",
+        Decimal::new(10005, 2),
+        Decimal::new(10007, 2),
+        Decimal::new(10000, 2),
+        Decimal::new(10002, 2),
+        &BasisAction::Hold {
+            reason: "below_entry",
+        },
+    );
+    tr.record_slot_eval(
+        "SNDK-USD",
+        Decimal::new(10015, 2),
+        Decimal::new(10017, 2),
+        Decimal::new(10000, 2),
+        Decimal::new(10002, 2),
+        &BasisAction::Hold {
+            reason: "persist_waiting",
+        },
+    );
+    tr.record_shm_miss();
+    tr.record_dispatch();
+    tr.record_open_slot(
+        "NBIS-USD",
+        Decimal::new(23, 2),
+        Decimal::new(8640, 2),
+        Decimal::new(8642, 2),
+        Decimal::new(8636, 2),
+        Decimal::new(8638, 2),
+    );
+    let s = tr.drain_summary();
+    assert_eq!(s.ticks, 1);
+    assert_eq!(s.dispatches, 1);
+    assert_eq!(s.best_edge_sym, "SNDK");
+    assert!(s.best_edge_bps > 12.0 && s.best_edge_bps < 14.0);
+    assert!((s.shm_ok_pct - 66.7).abs() < 0.2);
+    assert!(s.edges.contains("MU:") && s.edges.contains("SNDK:"));
+    assert!(s.open_pos.contains("NBIS:+0.23(+2.3bp)"));
+    assert!(s.holds.contains("below_entry:1") && s.holds.contains("persist_waiting:1"));
+    let empty = tr.drain_summary();
+    assert_eq!(empty.ticks, 0);
+    assert_eq!(empty.best_edge_sym, "none");
+    assert_eq!(empty.open_pos, "none");
+    assert!(empty.holds.is_empty());
 }

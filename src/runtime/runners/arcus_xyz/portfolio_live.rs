@@ -23,8 +23,8 @@ use super::portfolio_preflight::{
 };
 use super::portfolio_state::{
     PortfolioAccountBatch, PortfolioEquityBasis, PortfolioHeartbeatTracker, PortfolioSlot,
-    PortfolioSlotEval, SharedPortfolioState, fetch_portfolio_account_batch,
-    maybe_emit_portfolio_snapshot, select_best_portfolio_action, slot_shutdown_ids,
+    SharedPortfolioState, choose_and_release_portfolio_slot, fetch_portfolio_account_batch,
+    maybe_emit_portfolio_snapshot, slot_shutdown_ids,
 };
 use super::preflight::LiveHandles;
 use super::risk::{
@@ -532,26 +532,18 @@ async fn run_portfolio_loop(
             }
         }
 
-        let evals: Vec<PortfolioSlotEval<'_>> = slot_actions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, act)| {
-                act.as_ref().map(|a| PortfolioSlotEval {
-                    slot_idx: i,
-                    action: a,
-                    clip_usd: slots[i].cfg.clip_usd,
-                })
-            })
-            .collect();
-
-        if let Some(chosen_idx) = select_best_portfolio_action(
-            &evals,
+        let chosen = choose_and_release_portfolio_slot(
+            slots,
+            &slot_actions,
             total_notional_usd,
             p_cfg.portfolio_max_notional_usd,
-        ) && let (Some(val), Some(action)) = (
-            slot_valuations[chosen_idx].take(),
-            slot_actions[chosen_idx].take(),
-        ) {
+        );
+        if let Some(chosen_idx) = chosen
+            && let (Some(val), Some(action)) = (
+                slot_valuations[chosen_idx].take(),
+                slot_actions[chosen_idx].take(),
+            )
+        {
             let slot_sym = slots[chosen_idx].cfg.arcus_symbol.clone();
             let slot_mid_id = slots[chosen_idx].arc_market.market_id;
             let pre_inv_arc = slots[chosen_idx].engine.inv_arc();
@@ -721,6 +713,9 @@ async fn run_portfolio_loop(
 
             // Always restore slot & shared state before propagating any error!
             slots[chosen_idx].engine = tmp_state.engine;
+            if dispatch_res.is_none() {
+                slots[chosen_idx].engine.clear_undispatched_in_flight();
+            }
             slots[chosen_idx].shm_feed = tmp_state.shm_feed;
             slots[chosen_idx].pending_markouts = tmp_state.pending_markouts;
             slots[chosen_idx].last_arc_snap = tmp_state.last_arc_snap;

@@ -306,6 +306,43 @@ pub(crate) struct PortfolioSlotEval<'a> {
     pub(crate) clip_usd: f64,
 }
 
+/// Release `in_flight` on every slot whose action was not selected for dispatch.
+pub(crate) fn release_unchosen_in_flight(slots: &mut [PortfolioSlot], chosen_idx: Option<usize>) {
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        if chosen_idx != Some(idx) && slot.engine.in_flight() {
+            slot.engine.clear_undispatched_in_flight();
+        }
+    }
+}
+
+/// Select at most one slot for dispatch and release `in_flight` on all other slots.
+pub(crate) fn choose_and_release_portfolio_slot(
+    slots: &mut [PortfolioSlot],
+    slot_actions: &[Option<BasisAction>],
+    current_portfolio_notional_usd: f64,
+    portfolio_max_notional_usd: f64,
+) -> Option<usize> {
+    let evals: Vec<PortfolioSlotEval<'_>> = slot_actions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, act)| {
+            act.as_ref().map(|a| PortfolioSlotEval {
+                slot_idx: i,
+                action: a,
+                clip_usd: slots[i].cfg.clip_usd,
+            })
+        })
+        .collect();
+    let chosen = select_best_portfolio_action(
+        &evals,
+        current_portfolio_notional_usd,
+        portfolio_max_notional_usd,
+    );
+    drop(evals);
+    release_unchosen_in_flight(slots, chosen);
+    chosen
+}
+
 /// Deterministic cross-symbol action scheduler:
 /// 1. `HaltAndFlatten` (immediate safety halt)
 /// 2. `EmergencyReduceArcus` / `HedgeResidualXyz` (immediate single-leg residual repair)
@@ -730,57 +767,5 @@ mod tests {
         assert!((hl_delta + 1.5).abs() < 1e-6);
         assert!((arc_total - 3.955).abs() < 1e-6);
         assert!((total - 152.455).abs() < 1e-6);
-    }
-
-    #[test]
-    fn portfolio_heartbeat_tracker_records_peak_edge_holds_and_resets() {
-        let mut tr = PortfolioHeartbeatTracker::default();
-        tr.record_tick();
-        tr.record_slot_eval(
-            "MU-USD",
-            Decimal::new(10005, 2),
-            Decimal::new(10007, 2),
-            Decimal::new(10000, 2),
-            Decimal::new(10002, 2),
-            &BasisAction::Hold {
-                reason: "below_entry",
-            },
-        );
-        tr.record_slot_eval(
-            "SNDK-USD",
-            Decimal::new(10015, 2),
-            Decimal::new(10017, 2),
-            Decimal::new(10000, 2),
-            Decimal::new(10002, 2),
-            &BasisAction::Hold {
-                reason: "persist_waiting",
-            },
-        );
-        tr.record_shm_miss();
-        tr.record_dispatch();
-        tr.record_open_slot(
-            "NBIS-USD",
-            Decimal::new(23, 2),
-            Decimal::new(8640, 2),
-            Decimal::new(8642, 2),
-            Decimal::new(8636, 2),
-            Decimal::new(8638, 2),
-        );
-
-        let s = tr.drain_summary();
-        assert_eq!(s.ticks, 1);
-        assert_eq!(s.dispatches, 1);
-        assert_eq!(s.best_edge_sym, "SNDK");
-        assert!(s.best_edge_bps > 12.0 && s.best_edge_bps < 14.0);
-        assert!((s.shm_ok_pct - 66.7).abs() < 0.2);
-        assert!(s.edges.contains("MU:") && s.edges.contains("SNDK:"));
-        assert!(s.open_pos.contains("NBIS:+0.23(+2.3bp)"));
-        assert!(s.holds.contains("below_entry:1") && s.holds.contains("persist_waiting:1"));
-
-        let empty = tr.drain_summary();
-        assert_eq!(empty.ticks, 0);
-        assert_eq!(empty.best_edge_sym, "none");
-        assert_eq!(empty.open_pos, "none");
-        assert!(empty.holds.is_empty());
     }
 }

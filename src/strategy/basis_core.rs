@@ -1269,33 +1269,29 @@ impl BasisCoreEngine {
 
     /// Evaluate unplanned paired-leg delta for sub-100ms ADL recovery / 200ms halt escalation.
     pub fn evaluate_adl_delta(&self, now_ms: u64) -> Result<AdlDeltaAction> {
+        let gross = self.inv_primary.abs().max(self.inv_hedge.abs());
         let snap = NetDeltaSnapshot {
             now_ms,
             unplanned_since_ms: self.unplanned_residual_since_ms,
             target_leg_base: self.inv_primary.to_f64().unwrap_or(f64::NAN),
             hedge_leg_base: self.inv_hedge.to_f64().unwrap_or(f64::NAN),
-            reference_gross_base: self
-                .inv_primary
-                .abs()
-                .max(self.inv_hedge.abs())
-                .to_f64()
-                .unwrap_or(f64::NAN),
+            reference_gross_base: gross.to_f64().unwrap_or(f64::NAN),
         };
         evaluate_adl_delta_breaker(&self.config.adl_delta_breaker, &snap)
     }
-
     pub fn inv_primary(&self) -> Decimal {
         self.inv_primary
     }
-
     pub fn inv_hedge(&self) -> Decimal {
         self.inv_hedge
     }
-
     pub fn in_flight(&self) -> bool {
         self.in_flight
     }
-
+    /// Release an un-dispatched `in_flight` flag without advancing `last_trade_*_rx_ms`.
+    pub fn clear_undispatched_in_flight(&mut self) {
+        self.in_flight = false;
+    }
     pub fn last_kalman_snapshot(&self) -> Option<KalmanBasisSnapshot> {
         self.last_kalman_snapshot
     }

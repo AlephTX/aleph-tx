@@ -1461,15 +1461,15 @@ impl ArcusXyzBasisEngine {
     pub fn inv_xyz(&self) -> Decimal {
         self.core.inv_hedge()
     }
-
     pub fn in_flight(&self) -> bool {
         self.core.in_flight()
     }
-
+    pub fn clear_undispatched_in_flight(&mut self) {
+        self.core.clear_undispatched_in_flight();
+    }
     pub fn last_kalman_snapshot(&self) -> Option<KalmanBasisSnapshot> {
         self.core.last_kalman_snapshot()
     }
-
     pub fn unplanned_residual_since_ms(&self) -> Option<u64> {
         self.core.unplanned_residual_since_ms()
     }
