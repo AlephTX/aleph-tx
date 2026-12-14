@@ -42,7 +42,7 @@ use ed25519_dalek::SigningKey;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -400,6 +400,43 @@ pub async fn run_portfolio_preflight<C: Clock>(
     Ok(())
 }
 
+/// Fail-closed Arcus open-order cancellation for multi-symbol portfolio operations.
+///
+/// Queries `/v1/openOrders` first and cancels strictly per market that actually holds open orders,
+/// avoiding Arcus's account-wide (`marketId = None`) fan-out `429 reason=account_partial` while
+/// remaining strictly fail-closed on query errors or page truncation.
+pub(super) async fn cancel_arcus_portfolio_open_orders(
+    arc_info: &ArcusInfo,
+    arc_trading: &ArcusTrading,
+    arc_account: &ArcusAccount,
+) -> Result<()> {
+    let open = arc_info
+        .open_orders(
+            arc_account,
+            &HistoryWindow {
+                limit: Some(1_000),
+                ..HistoryWindow::default()
+            },
+        )
+        .await
+        .context("query Arcus open orders before cancel")?;
+    ensure!(
+        open.len() < 1_000,
+        "Arcus open orders page reached limit (1000); cannot safely enumerate markets to cancel"
+    );
+    if open.is_empty() {
+        return Ok(());
+    }
+    let markets: BTreeSet<u16> = open.iter().map(|o| o.market_id).collect();
+    for market_id in markets {
+        arc_trading
+            .cancel_all_acknowledged(Some(market_id))
+            .await
+            .with_context(|| format!("cancel Arcus open orders for market {market_id}"))?;
+    }
+    Ok(())
+}
+
 /// Fail-closed multi-symbol shutdown: cancels all Arcus markets and configured HL coins,
 /// verifies all portfolio slots have 0 open orders and 0 positions, then disarms account-wide DMS.
 #[allow(clippy::too_many_arguments)]
@@ -415,7 +452,12 @@ pub(super) async fn handle_portfolio_shutdown(
     clock: &SystemClock,
 ) -> Result<()> {
     shutdown_done.store(true, Ordering::Release);
-    let cancel_res = handles.arc_trading.cancel_all_acknowledged(None).await;
+    let cancel_res = cancel_arcus_portfolio_open_orders(
+        &handles.arc_info,
+        &handles.arc_trading,
+        &handles.arc_account,
+    )
+    .await;
     let hl_coins: HashSet<&str> = slot_ids.iter().map(|(_, c, _)| c.as_str()).collect();
     let hl_asset_by_coin: BTreeMap<&str, u32> =
         slot_ids.iter().map(|(_, c, a)| (c.as_str(), *a)).collect();
@@ -651,12 +693,14 @@ async fn recover_portfolio_cancel_lease<C: Clock>(
     mids: &mut BTreeMap<u16, Decimal>,
     clock: &C,
 ) -> Result<PortfolioAccountBatch> {
-    handles
-        .arc_trading
-        .cancel_all_acknowledged(None)
-        .await
-        .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))
-        .context("cancel all Arcus orders during portfolio lease recovery")?;
+    cancel_arcus_portfolio_open_orders(
+        &handles.arc_info,
+        &handles.arc_trading,
+        &handles.arc_account,
+    )
+    .await
+    .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))
+    .context("cancel Arcus open orders during portfolio lease recovery")?;
     let arc_open = handles
         .arc_info
         .open_orders(

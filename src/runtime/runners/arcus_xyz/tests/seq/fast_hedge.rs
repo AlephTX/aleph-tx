@@ -351,7 +351,8 @@ async fn portfolio_cancel_lease_recovers_after_transient_schedule_failure() {
         "DMS lease must allow new exposure immediately after recovery"
     );
     assert_eq!(shared.consecutive_lease_errors, 0);
-    assert_eq!(mock.lock().unwrap().arc_cancel_all_hits, 1);
+    // Empty Arcus openOrders must skip global cancelAllOrders (avoiding 429 account_partial).
+    assert_eq!(mock.lock().unwrap().arc_cancel_all_hits, 0);
 
     arc_srv.abort();
     hl_srv.abort();

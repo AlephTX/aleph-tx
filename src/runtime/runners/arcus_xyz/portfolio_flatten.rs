@@ -2,6 +2,7 @@
 //! for single-process multi-symbol `Arcus <-> TradeXYZ` portfolio mode.
 
 use super::portfolio_config::ArcusXyzPortfolioConfig;
+use super::portfolio_preflight::cancel_arcus_portfolio_open_orders;
 use super::risk::{account_locks, account_scopes};
 use super::{parse_networks, read_env, resolve_hl_trading_account};
 use crate::exchanges::arcus::{
@@ -204,8 +205,8 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
         });
     }
 
-    // 1. Cancel open orders across Arcus and configured Hyperliquid coins.
-    arc_trading.cancel_all_acknowledged(None).await?;
+    // 1. Cancel open orders across Arcus (per active market) and configured Hyperliquid coins.
+    cancel_arcus_portfolio_open_orders(&arc_info, &arc_trading, &arc_account).await?;
     let hl_asset_by_coin: BTreeMap<&str, u32> = slots
         .iter()
         .map(|s| (s.hl_coin.as_str(), s.hl_market.asset_id))
