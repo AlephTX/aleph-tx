@@ -398,7 +398,7 @@ impl SequentialOrphanUnwindConfig {
             first_leg_adverse_abort_bps: self.first_leg_adverse_abort_bps,
             flatten_slippage_bps: self.flatten_slippage_bps,
             max_recovery_window_ms: self.max_recovery_window_ms,
-            prefer_avoid_arcus_taker_on_hedge: true,
+            ..Default::default()
         }
     }
 }

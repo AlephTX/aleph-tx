@@ -66,6 +66,42 @@ pub fn select_first_and_hedge_legs(
     }
 }
 
+/// Choose first-leg vs hedge-leg ordering, honoring an explicit slow-leg-first override
+/// when configured (e.g. TradeXYZ `~375 ms` first -> Arcus `~15 ms` hedge for zero orphans).
+pub fn select_leg_plan_for_config(
+    direction_arcus_buy: bool,
+    arcus_taker_fee_bps: f64,
+    hl_taker_fee_bps: f64,
+    cfg: &OneLegRecoveryConfig,
+) -> LegOrderPlan {
+    match cfg.first_leg_override {
+        Some(BasisVenue::Hyperliquid) => LegOrderPlan {
+            first_leg: BasisVenue::Hyperliquid,
+            hedge_leg: BasisVenue::Arcus,
+            first_leg_is_buy: !direction_arcus_buy,
+            hedge_leg_is_buy: direction_arcus_buy,
+            hedge_fee_bps: arcus_taker_fee_bps,
+            avoided_arcus_taker_on_hedge: false,
+            rationale: "explicit_first_leg_override(hyperliquid_first_arcus_hedge)".to_owned(),
+        },
+        Some(BasisVenue::Arcus) => LegOrderPlan {
+            first_leg: BasisVenue::Arcus,
+            hedge_leg: BasisVenue::Hyperliquid,
+            first_leg_is_buy: direction_arcus_buy,
+            hedge_leg_is_buy: !direction_arcus_buy,
+            hedge_fee_bps: hl_taker_fee_bps,
+            avoided_arcus_taker_on_hedge: true,
+            rationale: "explicit_first_leg_override(arcus_first_hyperliquid_hedge)".to_owned(),
+        },
+        None => select_first_and_hedge_legs(
+            direction_arcus_buy,
+            arcus_taker_fee_bps,
+            hl_taker_fee_bps,
+            cfg.prefer_avoid_arcus_taker_on_hedge,
+        ),
+    }
+}
+
 /// Configuration for WP3 P&L-bounded single-leg recovery and early adverse-move abort.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,6 +116,8 @@ pub struct OneLegRecoveryConfig {
     pub max_recovery_window_ms: i64,
     /// Prefer avoiding Arcus 2.25 bp taker on the hedge leg when choosing sequential leg order.
     pub prefer_avoid_arcus_taker_on_hedge: bool,
+    /// Optional explicit first-leg override (`"hyperliquid"` or `"arcus"`) for slow-leg-first sequencing.
+    pub first_leg_override: Option<BasisVenue>,
 }
 
 impl Default for OneLegRecoveryConfig {
@@ -90,6 +128,7 @@ impl Default for OneLegRecoveryConfig {
             flatten_slippage_bps: 15.0,
             max_recovery_window_ms: 1_500,
             prefer_avoid_arcus_taker_on_hedge: true,
+            first_leg_override: None,
         }
     }
 }
@@ -371,6 +410,7 @@ mod tests {
             flatten_slippage_bps: 15.0,
             max_recovery_window_ms: 1_500,
             prefer_avoid_arcus_taker_on_hedge: true,
+            first_leg_override: None,
         };
         // Arcus bought at 100.00; HL bid is 100.04 (+4 bp gross vs 3.15 bp fees -> +0.85 bp net)
         let bounded = evaluate_oneleg_recovery(
@@ -452,5 +492,21 @@ mod tests {
         assert!(report.total_shortfall_bps > 20.0);
         assert!(report.shortfall_usd > 0.4);
         assert!(report.to_log_json().contains("aborted_and_flattened"));
+    }
+
+    #[test]
+    fn explicit_first_leg_override_routes_slow_hyperliquid_leg_first() {
+        let mut cfg = OneLegRecoveryConfig::default();
+        let default_plan = select_leg_plan_for_config(true, 2.25, 0.90, &cfg);
+        assert_eq!(default_plan.first_leg, BasisVenue::Arcus);
+        assert_eq!(default_plan.hedge_leg, BasisVenue::Hyperliquid);
+
+        cfg.first_leg_override = Some(BasisVenue::Hyperliquid);
+        let hl_first = select_leg_plan_for_config(true, 2.25, 0.90, &cfg);
+        assert_eq!(hl_first.first_leg, BasisVenue::Hyperliquid);
+        assert_eq!(hl_first.hedge_leg, BasisVenue::Arcus);
+        assert!(!hl_first.first_leg_is_buy);
+        assert!(hl_first.hedge_leg_is_buy);
+        assert!((hl_first.hedge_fee_bps - 2.25).abs() < 1e-12);
     }
 }

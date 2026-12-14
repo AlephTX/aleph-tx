@@ -1411,7 +1411,7 @@ impl ArcusXyzBasisEngine {
         &self,
         direction_arcus_buy: bool,
     ) -> crate::strategy::oneleg::LegOrderPlan {
-        crate::strategy::oneleg::select_first_and_hedge_legs(
+        crate::strategy::oneleg::select_leg_plan_for_config(
             direction_arcus_buy,
             self.config
                 .arcus_entry_fee_bps
@@ -1419,9 +1419,7 @@ impl ArcusXyzBasisEngine {
             self.config
                 .hl_entry_fee_bps
                 .max(self.config.hl_exit_fee_bps),
-            self.config
-                .oneleg_recovery
-                .prefer_avoid_arcus_taker_on_hedge,
+            &self.config.oneleg_recovery,
         )
     }
 
