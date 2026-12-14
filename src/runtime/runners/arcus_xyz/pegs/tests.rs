@@ -404,3 +404,22 @@ fn fx_quote_for_enforces_two_source_quorum_and_selects_conservative_price() {
             .is_none()
     );
 }
+
+#[test]
+fn two_of_three_fresh_quorum_tolerates_healthy_quiet_third_exchange_but_retains_depegs() {
+    let mut snapshot = PegSnapshot::default();
+    // Both USDG (slots 1, 4) and USDC (slots 3, 5) have 2 fresh independent exchanges.
+    record(&mut snapshot, 1, NOW, 0.99999, 1);
+    record(&mut snapshot, 4, NOW, 1.00005, 1);
+    record(&mut snapshot, 3, NOW, 0.99985, 1);
+    record(&mut snapshot, 5, NOW, 1.00002, 1);
+    // 3rd redundant exchange (Kraken USDG slot 0 & Kraken USDC slot 2) went quiet > 60s ago with healthy print.
+    let stale_at = NOW - TailRiskConfig::default().max_peg_age_ms - 5_000;
+    record(&mut snapshot, 0, stale_at, 0.9999, 1);
+    record(&mut snapshot, 2, stale_at, 0.9998, 1);
+    assert_eq!(assess(&snapshot, NOW).action, TailRiskAction::Normal);
+
+    // If that stale 3rd source had observed a real >=30 bps depeg, it MUST NOT be ignored!
+    record(&mut snapshot, 0, stale_at, 0.9950, 2);
+    assert_eq!(assess(&snapshot, NOW).action, TailRiskAction::ReduceOnly);
+}

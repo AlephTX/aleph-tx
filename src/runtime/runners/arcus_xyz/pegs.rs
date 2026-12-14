@@ -43,7 +43,7 @@ struct Market<'a> {
     ticker_url: Option<&'a str>,
 }
 
-const MARKETS: [Market<'static>; 5] = [
+const MARKETS: [Market<'static>; 6] = [
     Market {
         exchange: Exchange::Kraken,
         asset: "USDG",
@@ -70,12 +70,19 @@ const MARKETS: [Market<'static>; 5] = [
         asset: "USDC",
         url: "https://www.bitstamp.net/api/v2/transactions/usdcusd/?time=minute",
         fallback_url: Some("https://www.bitstamp.net/api/v2/transactions/usdcusd/?time=hour"),
-        ticker_url: None,
+        ticker_url: Some("https://www.bitstamp.net/api/v2/ticker/usdcusd/"),
     },
     Market {
         exchange: Exchange::OkxCross,
         asset: "USDG",
         url: "https://www.okx.com/api/v5/market/ticker?instId=USDG-USDT",
+        fallback_url: Some("https://www.okx.com/api/v5/market/ticker?instId=USDT-USD"),
+        ticker_url: None,
+    },
+    Market {
+        exchange: Exchange::OkxCross,
+        asset: "USDC",
+        url: "https://www.okx.com/api/v5/market/ticker?instId=USDC-USDT",
         fallback_url: Some("https://www.okx.com/api/v5/market/ticker?instId=USDT-USD"),
         ticker_url: None,
     },
@@ -324,11 +331,25 @@ impl PegSnapshot {
     ) -> Result<TailRiskAssessment> {
         // Keep the last accepted trade for severity checks even if a later poll failed.
         // A failed/invalid poll immediately removes that exchange's quorum vote.
+        // When >= MIN_CROSS_STABLECOIN_PEG_SOURCES independent fresh exchanges already form
+        // a valid quorum for an asset, ignore a redundant 3rd exchange's healthy stale print
+        // (while ALWAYS retaining any stale/failed sample whose depeg breached reduce-only).
         let samples: Vec<_> = MARKETS
             .iter()
             .zip(&self.slots)
             .filter_map(|(market, slot)| {
                 let trade = slot.trade?;
+                let is_fresh = slot.fresh(now_ms, cfg);
+                let depeg_bps = (trade.price - 1.0).abs() * 10_000.0;
+                let has_quorum =
+                    self.fresh_count(market.asset, now_ms, cfg) >= MIN_CROSS_STABLECOIN_PEG_SOURCES;
+                if !is_fresh
+                    && has_quorum
+                    && depeg_bps.is_finite()
+                    && depeg_bps < cfg.depeg_reduce_only_bps
+                {
+                    return None;
+                }
                 Some(StablecoinPegSample {
                     asset: market.asset.into(),
                     price_usd: trade.price,
