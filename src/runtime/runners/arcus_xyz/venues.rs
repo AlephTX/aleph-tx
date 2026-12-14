@@ -17,7 +17,7 @@ use anyhow::{Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-pub(crate) const RECONCILE_MAX_ATTEMPTS: usize = 12;
+pub(crate) const RECONCILE_MAX_ATTEMPTS: usize = 16;
 pub(crate) const RECONCILE_BASE_BACKOFF_MS: u64 = 200;
 pub(crate) const RECONCILE_MAX_BACKOFF_MS: u64 = 1_500;
 pub(crate) const ARCUS_DMS_TRACK_ID: &str = "arcus_xyz_basis";

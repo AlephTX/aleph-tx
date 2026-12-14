@@ -205,6 +205,8 @@ pub(crate) async fn execute_sequential_arcus_first(
                 flatten_is_buy,
                 qty: flat_qty,
                 flatten_limit_px,
+                adverse_move_bps,
+                projected_hedge_net_bps,
                 reason,
                 ..
             } => {
@@ -235,7 +237,14 @@ pub(crate) async fn execute_sequential_arcus_first(
                 )
                 .await?;
                 arc_halted |= halted;
-                log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
+                log_seq_abort_flatten(
+                    &m.intent_id,
+                    &reason,
+                    adverse_move_bps,
+                    projected_hedge_net_bps,
+                    flat_qty,
+                    &flat_submit,
+                );
                 if l1_filled > Decimal::ZERO {
                     state.basis.arc.record_verified_fill(
                         arc_intent.side,
@@ -586,6 +595,8 @@ pub(crate) async fn execute_sequential_hl_first(
                     flatten_is_buy,
                     qty: flat_qty,
                     flatten_limit_px,
+                    adverse_move_bps,
+                    projected_hedge_net_bps,
                     reason,
                     ..
                 } => {
@@ -612,7 +623,14 @@ pub(crate) async fn execute_sequential_hl_first(
                         )
                         .await?;
                         hl_halted_post |= halted;
-                        log_seq_abort_flatten(&m.intent_id, &reason, flat_qty, &flat_submit);
+                        log_seq_abort_flatten(
+                            &m.intent_id,
+                            &reason,
+                            adverse_move_bps,
+                            projected_hedge_net_bps,
+                            flat_qty,
+                            &flat_submit,
+                        );
                         if let Some(sink) = ctx.telemetry
                             && l1_filled > Decimal::ZERO
                             && let Some(rec) = build_xyz_hedge_fill_record(

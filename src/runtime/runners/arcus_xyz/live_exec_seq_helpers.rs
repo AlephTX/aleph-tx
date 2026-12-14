@@ -51,6 +51,8 @@ pub(super) fn resolve_unwind_from_proof(
 pub(super) fn log_seq_abort_flatten(
     intent_id: &str,
     reason: &str,
+    adverse_move_bps: f64,
+    projected_hedge_net_bps: f64,
     flat_qty: Decimal,
     flat_submit: &impl std::fmt::Debug,
 ) {
@@ -61,6 +63,8 @@ pub(super) fn log_seq_abort_flatten(
             "event": "sequential_leg1_abort_flatten",
             "intent_id": intent_id,
             "reason": reason,
+            "adverse_move_bps": (adverse_move_bps * 100.0).round() / 100.0,
+            "projected_hedge_net_bps": (projected_hedge_net_bps * 100.0).round() / 100.0,
             "flat_qty": flat_qty.to_string(),
             "flat_submit": format!("{flat_submit:?}"),
         })
