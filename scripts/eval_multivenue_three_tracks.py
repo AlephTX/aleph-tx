@@ -23,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import sim_queue_priority_mm as sim
+from track03_sim_kernel import tick_warmup  # noqa: E402
 from track_fee_evidence import (
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
@@ -464,15 +465,6 @@ def compute_track2_basis_pair_metrics(
     }
 
 
-def _infer_tick_from_prices(prices: list[float]) -> float:
-    best = 1.0
-    for px in prices[:200]:
-        s = f"{px:.8f}".rstrip("0").rstrip(".")
-        if "." in s:
-            best = min(best, 10.0 ** (-len(s.split(".")[1])))
-    return max(best, 1e-6)
-
-
 def _campaign_parquet_files(
     lakehouse_dir: Path, dataset: str, venue: str, utc_date: str, campaign_id: str
 ) -> list[str]:
@@ -556,6 +548,8 @@ def run_duckdb_lakehouse_eval(
             """,
             [market],
         ).fetchone()
+        if raw_stats is None:
+            raise ValueError("missing book continuity statistics")
         cnt, t0, t1, mgap = raw_stats
         if not cnt or cnt < 2:
             return [], {"events": int(cnt or 0), "duration_ms": 0, "max_gap_ms": 0, "is_continuous_10h": False}
@@ -792,9 +786,14 @@ def run_duckdb_lakehouse_eval(
     track3_rows: list[dict[str, Any]] = []
     for venue, canon, domain, ref_venue, ref_canon in track3_targets:
         b_rows, raw_cont = get_books(venue, canon, domain)
-        if len(b_rows) < 200:
-            track3_rows.append({"venue": venue, "symbol": canon, "skipped": f"too_few_books:{len(b_rows)}"})
+        frozen = tick_warmup(b_rows)
+        if len(b_rows) < 200 or frozen is None:
+            reason = f"too_few_books:{len(b_rows)}" if len(b_rows) < 200 else "no_post_warmup_book"
+            track3_rows.append({"venue": venue, "symbol": canon, "skipped": reason})
             continue
+        tick, replay_start = frozen
+        replay_span = b_rows[-1][0] - replay_start
+        continuous = bool(raw_cont["is_continuous_10h"] and replay_span >= TEN_HOURS_MS)
         vp = resolved_profiles[venue]
         raw_mkt = VENUE_SYMBOL_MAP[venue][canon]
         fee, taker_fee, fee_status, fee_src = resolve_market_fees(
@@ -808,21 +807,24 @@ def run_duckdb_lakehouse_eval(
         )
         events: list[dict[str, Any]] = [
             {"ts": r[0], "kind": "book", "bids": [(r[1], max(r[2], 1e-6))], "asks": [(r[3], max(r[4], 1e-6))]}
-            for r in b_rows
+            for r in b_rows if r[0] >= replay_start
         ]
         if ref_venue in VENUE_SYMBOL_MAP and ref_canon in VENUE_SYMBOL_MAP[ref_venue]:
             r_rows, _ = get_books(ref_venue, ref_canon, domain)
             for rr in r_rows:
+                if rr[0] < replay_start:
+                    continue
                 events.append({"ts": rr[0], "kind": "ref", "venue": ref_venue, "bid": rr[1], "ask": rr[3]})
 
         if vp["has_trades"]:
             for ts_ms, agg_side, px, sz in fetch_trades(venue, raw_mkt, domain):
+                if ts_ms < replay_start:
+                    continue
                 s_up = str(agg_side).upper()
                 side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
                 events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
 
         events.sort(key=lambda e: e["ts"])
-        tick = _infer_tick_from_prices([r[1] for r in b_rows])
         infer_bd = not vp["has_trades"]
         arms_cfg = sim.default_arms_for_profile(vp["profile"], maker_fee_bps=fee, infer_book_diff_sweeps=infer_bd)
         arm_subset = [
@@ -842,6 +844,8 @@ def run_duckdb_lakehouse_eval(
                 res["fill_evidence_mode"] = "book_diff_diagnostic"
             elif vp["bbo_cadence"] != "ws_event":
                 res["fill_evidence_mode"] = "polled_bbo_diagnostic"
+            elif not continuous:
+                res["fill_evidence_mode"] = "short_or_gapped_after_warmup"
             else:
                 res["fill_evidence_mode"] = "continuous_10h_ws_trades"
         row_out: dict[str, Any] = {
@@ -854,6 +858,9 @@ def run_duckdb_lakehouse_eval(
             "maker_fee_bps": fee,
             "taker_fee_bps": taker_fee,
             "tick_inferred": tick,
+            "replay_start_ms": replay_start,
+            "replay_span_ms": replay_span,
+            "replay_continuous_10h": continuous,
             "continuity": raw_cont,
             "fee_audit_status": fee_status,
             "fee_source": fee_src,

@@ -59,7 +59,6 @@ from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     _RefLeadState,
     _RestingOrder,
     _campaign_parquet_files,
-    _infer_tick_from_prices,
     _round_tick,
     _window_sort_key,
     prepare_replay_stream,
@@ -73,6 +72,7 @@ from research_track03_patient_profit_frontier import (  # noqa: E402
 from track03_sim_kernel import (  # noqa: E402
     activate_resting_arrivals,
     process_maker_trade,
+    tick_warmup,
     weighted_markout_bps,
 )
 from track_fee_evidence import (  # noqa: E402
@@ -2139,7 +2139,8 @@ def _eval_core4_window(
                 "is_continuous_10h": False,
             },
         )
-        if len(b_rows) < 200:
+        frozen = tick_warmup(b_rows)
+        if len(b_rows) < 200 or frozen is None:
             rows_out.append(
                 {
                     "win": win_id,
@@ -2152,14 +2153,15 @@ def _eval_core4_window(
                     "account_fee_status": account_fee_status,
                     "cont": False,
                     "continuity": cont,
-                    "skipped": f"too_few_books:{cont.get('raw_events', 0)}",
+                    "skipped": f"too_few_books:{len(b_rows)}" if len(b_rows) < 200 else "no_post_warmup_book",
                 }
             )
             continue
 
+        tick, replay_start = frozen
         events: list[dict[str, Any]] = [
             {"ts": r[0], "kind": "book", "bb": r[1], "bsz": max(r[2], 1e-9), "ba": r[3], "asz": max(r[4], 1e-9)}
-            for r in b_rows
+            for r in b_rows if r[0] >= replay_start
         ]
         refs_used: list[str] = []
         for rv in ref_venues:
@@ -2171,15 +2173,18 @@ def _eval_core4_window(
             if len(r_rows) >= 200:
                 refs_used.append(rv)
                 for rr in r_rows:
+                    if rr[0] < replay_start:
+                        continue
                     events.append({"ts": rr[0], "kind": "ref", "venue": rv, "bid": rr[1], "ask": rr[3]})
 
         for ts_ms, agg_side, px, sz in tr_map.get(raw_mkt, []):
+            if ts_ms < replay_start:
+                continue
             s_up = agg_side.upper()
             side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
             events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
 
         stream = prepare_replay_stream(events)
-        tick = _infer_tick_from_prices([r[1] for r in b_rows])
         declared_end = int(b_rows[-1][0])
         del events
 
@@ -2218,7 +2223,8 @@ def _eval_core4_window(
                     "rebate_bps": rebate_bps,
                     "tick_inferred": tick,
                     "declared_end_ms": declared_end,
-                    "cont": bool(cont["is_continuous_10h"]),
+                    "replay_start_ms": replay_start,
+                    "cont": bool(cont["is_continuous_10h"] and declared_end - replay_start >= TEN_HOURS_MS),
                     "continuity": cont,
                     "refs_used": refs_used,
                     **sim_res,
@@ -2652,23 +2658,28 @@ def _eval_qualitative_toxic_window(
     for sym in CORE_4_SYMBOLS:
         raw_mkt = rh_map[sym]
         b_rows = bbo_tgt.get(raw_mkt, [])
-        if len(b_rows) < 200:
+        frozen = tick_warmup(b_rows)
+        if len(b_rows) < 200 or frozen is None:
             continue
+        tick, replay_start = frozen
         events: list[dict[str, Any]] = [
             {"ts": r[0], "kind": "book", "bb": r[1], "bsz": max(r[2], 1e-9), "ba": r[3], "asz": max(r[4], 1e-9)}
-            for r in b_rows
+            for r in b_rows if r[0] >= replay_start
         ]
         for rv in ref_venues:
             if sym in VENUE_SYMBOL_MAP[rv]:
                 for rr in bbo_refs[rv].get(VENUE_SYMBOL_MAP[rv][sym], []):
+                    if rr[0] < replay_start:
+                        continue
                     events.append({"ts": rr[0], "kind": "ref", "venue": rv, "bid": rr[1], "ask": rr[3]})
         for ts_ms, agg_side, px, sz in tr_map.get(raw_mkt, []):
+            if ts_ms < replay_start:
+                continue
             s_up = agg_side.upper()
             side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
             events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
 
         stream = prepare_replay_stream(events)
-        tick = _infer_tick_from_prices([r[1] for r in b_rows])
         declared_end = int(b_rows[-1][0])
         del events
 
@@ -2683,6 +2694,8 @@ def _eval_qualitative_toxic_window(
                 out_rows.append(
                     {
                         "scenario_id": sc_id,
+                        "replay_start_ms": replay_start,
+                        "tick_inferred": tick,
                         "book_cross_mode": mode,
                         "book_cross_toxic_fill_frac": frac,
                         "win": win_id,

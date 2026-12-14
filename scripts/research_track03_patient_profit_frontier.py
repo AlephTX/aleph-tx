@@ -50,12 +50,11 @@ from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     VENUE_SYMBOL_MAP,
     SpeedbumpArmConfig,
     _campaign_parquet_files,
-    _infer_tick_from_prices,
     _window_sort_key,
     prepare_replay_stream,
     simulate_prepared_arm,
 )
-from track03_sim_kernel import weighted_markout_bps  # noqa: E402
+from track03_sim_kernel import tick_warmup, weighted_markout_bps  # noqa: E402
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
@@ -919,7 +918,8 @@ def _eval_frontier_window(
                 "is_continuous_10h": False,
             },
         )
-        if len(b_rows) < 200:
+        frozen = tick_warmup(b_rows)
+        if len(b_rows) < 200 or frozen is None:
             for target in t_group:
                 rows_out.append(
                     {
@@ -935,11 +935,12 @@ def _eval_frontier_window(
                         "cont": False,
                         "continuity": cont,
                         "ref_continuity": {},
-                        "skipped": f"too_few_books:{cont.get('raw_events', 0)}",
+                        "skipped": f"too_few_books:{len(b_rows)}" if len(b_rows) < 200 else "no_post_warmup_book",
                     }
                 )
             continue
 
+        tick, replay_start = frozen
         events: list[dict[str, Any]] = [
             {
                 "ts": r[0],
@@ -949,7 +950,7 @@ def _eval_frontier_window(
                 "ba": r[3],
                 "asz": max(r[4], 1e-9),
             }
-            for r in b_rows
+            for r in b_rows if r[0] >= replay_start
         ]
         refs_used: list[str] = []
         ref_cont: dict[str, Any] = {}
@@ -964,16 +965,19 @@ def _eval_frontier_window(
             if len(r_rows) >= 200:
                 refs_used.append(ref_v)
                 for rr in r_rows:
+                    if rr[0] < replay_start:
+                        continue
                     events.append({"ts": rr[0], "kind": "ref", "venue": ref_v, "bid": rr[1], "ask": rr[3]})
 
         tr_map = load_venue_trades_batch(data_venue, c_info, [rep.raw_market])
         for ts_ms, agg_side, px, sz in tr_map.get(rep.raw_market, []):
+            if ts_ms < replay_start:
+                continue
             s_up = agg_side.upper()
             side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
             events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
 
         stream = prepare_replay_stream(events)
-        tick = _infer_tick_from_prices([r[1] for r in b_rows])
         declared_end = int(b_rows[-1][0])
         del events
 
@@ -1016,7 +1020,8 @@ def _eval_frontier_window(
                         "rebate_bps": rebate_bps,
                         "tick_inferred": tick,
                         "declared_end_ms": declared_end,
-                        "cont": bool(cont["is_continuous_10h"]),
+                        "replay_start_ms": replay_start,
+                        "cont": bool(cont["is_continuous_10h"] and declared_end - replay_start >= TEN_HOURS_MS),
                         "continuity": cont,
                         "ref_continuity": ref_cont,
                         "refs_used": refs_used,

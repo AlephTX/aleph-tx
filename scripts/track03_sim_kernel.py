@@ -10,7 +10,29 @@ fill-recording ledger callback) owned by the caller.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Sequence
+
+
+def tick_warmup(books: Sequence[tuple[int, float, float, float, float]]) -> tuple[float, int] | None:
+    """Freeze a bid precision proxy before replay. Rows are ordered by availability.
+
+    A sparse first minute never extends calibration. The first subsequent book
+    starts replay, including references and trades. No post-warmup book means
+    the market cannot be evaluated.
+    """
+    if not books:
+        return None
+    end = books[0][0] + 60_000
+    tick = 1.0
+    for at, bid, *_ in books:
+        if at >= end:
+            return tick, at
+        if not math.isfinite(bid) or bid <= 0:
+            raise ValueError("invalid tick warmup bid")
+        decimals = len(f"{bid:.8f}".rstrip("0").partition(".")[2])
+        tick = min(tick, 10.0 ** -min(decimals, 6))
+    return None
 
 
 def weighted_markout_bps(rows: Sequence[dict[str, Any]], bps_key: str, den_key: str) -> float | None:
