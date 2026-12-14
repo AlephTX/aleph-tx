@@ -1,0 +1,376 @@
+//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--matrix`).
+//!
+//! Operates on ANY `(Primary, Hedge)` venue pair via [`VenuePort`] and [`PairBasisCoordinator`]
+//! without exchange-specific branching.
+
+use aleph_tx::daily_loss::utc_day_from_ms;
+use aleph_tx::runtime::venue_port::adapters::{
+    HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
+};
+use aleph_tx::runtime::venue_port::{
+    VenueKind, VenueMarketSpec, VenuePort, audit_pair_capabilities,
+};
+use aleph_tx::shm_book::ShmPairFeedConfig;
+use aleph_tx::strategy::basis_core::session_regime_at;
+use aleph_tx::strategy::pair_basis::{FxQuote, PairBasisConfig, PairBasisCoordinator};
+use anyhow::{Context, Result, bail};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::Serialize;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn load_config(path: &str) -> Result<PairBasisConfig> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let cfg: PairBasisConfig = toml::from_str(&raw).with_context(|| format!("parsing {path}"))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn build_book_ports(cfg: &PairBasisConfig) -> Result<(HybridBookPort, HybridBookPort)> {
+    let mut p_shm = None;
+    let mut h_shm = None;
+    if let (Some(bbo), Some(depth), Some(sym)) = (
+        cfg.shm_bbo_path.as_deref(),
+        cfg.shm_depth_path.as_deref(),
+        cfg.primary.shm_symbol_id.or(cfg.hedge.shm_symbol_id),
+    ) {
+        let p_ex = cfg
+            .primary
+            .shm_exchange_id
+            .unwrap_or_else(|| cfg.primary.venue.default_shm_exchange_id());
+        let h_ex = cfg
+            .hedge
+            .shm_exchange_id
+            .unwrap_or_else(|| cfg.hedge.venue.default_shm_exchange_id());
+        let shm_cfg = ShmPairFeedConfig {
+            enabled: true,
+            bbo_shm_path: bbo.to_owned(),
+            depth_shm_path: depth.to_owned(),
+            symbol_id: sym,
+            primary_exchange_id: p_ex,
+            hedge_exchange_id: h_ex,
+        };
+        if let Ok(Some(feed)) = SharedShmFeedHandle::open(&shm_cfg) {
+            p_shm = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone()).ok();
+            h_shm = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed).ok();
+        }
+    }
+    let p_port = HybridBookPort::new(cfg.primary.clone(), p_shm, cfg.max_book_age_ms)?;
+    let h_port = HybridBookPort::new(cfg.hedge.clone(), h_shm, cfg.max_book_age_ms)?;
+    Ok((p_port, h_port))
+}
+
+#[derive(Debug, Serialize)]
+struct MatrixRow {
+    pair_id: String,
+    primary: String,
+    hedge: String,
+    settlement: String,
+    topology: String,
+    rt_taker_fee_bps: f64,
+    rt_maker_p_fee_bps: f64,
+    ok_samples: usize,
+    total_samples: usize,
+    primary_spread_bps: Option<f64>,
+    hedge_spread_bps: Option<f64>,
+    best_long_primary_bp: Option<f64>,
+    best_short_primary_bp: Option<f64>,
+    best_net_taker_bp: Option<f64>,
+    best_net_maker_p_bp: Option<f64>,
+    p50_rtt_ms: Option<f64>,
+    last_error: Option<String>,
+}
+
+fn spec(
+    venue: VenueKind,
+    market: &str,
+    asset_class: &str,
+    maker_fee_bps: f64,
+    taker_fee_bps: f64,
+    taker_delay_ms: u64,
+) -> VenueMarketSpec {
+    VenueMarketSpec {
+        venue,
+        market: market.to_owned(),
+        asset_class: asset_class.to_owned(),
+        tier: "default".to_owned(),
+        settlement_currency: None,
+        maker_fee_bps,
+        taker_fee_bps,
+        maker_delay_ms: 0,
+        taker_delay_ms,
+        step_size: Decimal::new(1, 3),
+        min_order_size: Decimal::new(1, 3),
+        min_order_notional_usd: 10.0,
+        shm_exchange_id: None,
+        shm_symbol_id: None,
+    }
+}
+
+fn default_matrix_catalog() -> Vec<(String, VenueMarketSpec, VenueMarketSpec)> {
+    vec![
+        (
+            "arcus_xyz_nvda".into(),
+            spec(VenueKind::Arcus, "NVDA-USD", "equity", 0.0, 2.25, 0),
+            spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "arcus_xyz_mu".into(),
+            spec(VenueKind::Arcus, "MU-USD", "equity", 0.0, 2.25, 0),
+            spec(VenueKind::TradeXyz, "xyz:MU", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "arcus_xyz_meta".into(),
+            spec(VenueKind::Arcus, "META-USD", "equity", 0.0, 2.25, 0),
+            spec(VenueKind::TradeXyz, "xyz:META", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "xyz_entropy_nvda".into(),
+            spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
+            spec(VenueKind::Entropy, "io:NVDA", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "xyz_entropy_aapl".into(),
+            spec(VenueKind::TradeXyz, "xyz:AAPL", "equity", 0.30, 0.90, 0),
+            spec(VenueKind::Entropy, "io:AAPL", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "bulk_hl_btc".into(),
+            spec(VenueKind::Bulk, "BTC-USD", "crypto", 0.0, 2.50, 0),
+            spec(VenueKind::Hyperliquid, "BTC", "crypto", 1.50, 4.50, 0),
+        ),
+        (
+            "bulk_hl_eth".into(),
+            spec(VenueKind::Bulk, "ETH-USD", "crypto", 0.0, 2.50, 0),
+            spec(VenueKind::Hyperliquid, "ETH", "crypto", 1.50, 4.50, 0),
+        ),
+        (
+            "bulk_hl_sol".into(),
+            spec(VenueKind::Bulk, "SOL-USD", "crypto", 0.0, 2.50, 0),
+            spec(VenueKind::Hyperliquid, "SOL", "crypto", 1.50, 4.50, 0),
+        ),
+        (
+            "bulk_xyz_nvda".into(),
+            spec(VenueKind::Bulk, "NVDA-USD", "equity", 0.0, 2.50, 0),
+            spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "bulk_xyz_mu".into(),
+            spec(VenueKind::Bulk, "MU-USD", "equity", 0.0, 2.50, 0),
+            spec(VenueKind::TradeXyz, "xyz:MU", "equity", 0.30, 0.90, 0),
+        ),
+        (
+            "arcus_hl_btc".into(),
+            spec(VenueKind::Arcus, "BTC-USD", "crypto", 1.50, 4.50, 0),
+            spec(VenueKind::Hyperliquid, "BTC", "crypto", 1.50, 4.50, 0),
+        ),
+        (
+            "xyz_lighter_nvda".into(),
+            spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
+            spec(VenueKind::Lighter, "110", "equity", 0.0, 0.0, 300),
+        ),
+    ]
+}
+
+async fn probe_pair_row(
+    pair_id: String,
+    primary_spec: VenueMarketSpec,
+    hedge_spec: VenueMarketSpec,
+    samples: usize,
+) -> Result<MatrixRow> {
+    let audit = audit_pair_capabilities(&primary_spec, &hedge_spec, false)?;
+    let p_port = PublicRestBookPort::new(primary_spec.clone())?;
+    let h_port = PublicRestBookPort::new(hedge_spec.clone())?;
+
+    let mut rtts_ms: Vec<f64> = Vec::new();
+    let mut p_spreads: Vec<f64> = Vec::new();
+    let mut h_spreads: Vec<f64> = Vec::new();
+    let mut best_lp: Option<f64> = None;
+    let mut best_sp: Option<f64> = None;
+    let mut last_error: Option<String> = None;
+    let mut ok = 0usize;
+
+    for idx in 0..samples {
+        let t0 = Instant::now();
+        let now_ms = now_unix_ms();
+        let (pr, hr) = tokio::join!(p_port.fetch_book(now_ms), h_port.fetch_book(now_ms));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        match (pr, hr) {
+            (Ok(pb), Ok(hb)) => {
+                ok += 1;
+                rtts_ms.push(elapsed_ms);
+                if let (Some(pb_bid), Some(pb_ask), Some(hb_bid), Some(hb_ask)) = (
+                    pb.bid_px.to_f64(),
+                    pb.ask_px.to_f64(),
+                    hb.bid_px.to_f64(),
+                    hb.ask_px.to_f64(),
+                ) && pb_bid > 0.0
+                    && hb_bid > 0.0
+                {
+                    let p_mid = 0.5 * (pb_bid + pb_ask);
+                    let h_mid = 0.5 * (hb_bid + hb_ask);
+                    p_spreads.push(((pb_ask - pb_bid) / p_mid) * 10_000.0);
+                    h_spreads.push(((hb_ask - hb_bid) / h_mid) * 10_000.0);
+                    let lp = ((hb_bid - pb_ask) / pb_ask) * 10_000.0;
+                    let sp = ((pb_bid - hb_ask) / hb_ask) * 10_000.0;
+                    best_lp = Some(best_lp.map_or(lp, |cur| cur.max(lp)));
+                    best_sp = Some(best_sp.map_or(sp, |cur| cur.max(sp)));
+                }
+            }
+            (Err(e), _) => last_error = Some(format!("primary:{e}")),
+            (_, Err(e)) => last_error = Some(format!("hedge:{e}")),
+        }
+        if idx + 1 < samples {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    rtts_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50_rtt = (!rtts_ms.is_empty()).then(|| rtts_ms[rtts_ms.len() / 2]);
+    let mean = |xs: &[f64]| (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64);
+    let best_raw = match (best_lp, best_sp) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let one_side_taker = primary_spec.taker_fee_bps + hedge_spec.taker_fee_bps;
+    let one_side_maker_p = primary_spec.maker_fee_bps + hedge_spec.taker_fee_bps;
+
+    Ok(MatrixRow {
+        pair_id,
+        primary: format!("{}:{}", primary_spec.venue, primary_spec.market),
+        hedge: format!("{}:{}", hedge_spec.venue, hedge_spec.market),
+        settlement: format!("{}/{}", audit.primary_settlement, audit.hedge_settlement),
+        topology: format!("{:?}", audit.recommended_topology),
+        rt_taker_fee_bps: audit.roundtrip_taker_fee_bps,
+        rt_maker_p_fee_bps: audit.roundtrip_maker_primary_fee_bps,
+        ok_samples: ok,
+        total_samples: samples,
+        primary_spread_bps: mean(&p_spreads),
+        hedge_spread_bps: mean(&h_spreads),
+        best_long_primary_bp: best_lp,
+        best_short_primary_bp: best_sp,
+        best_net_taker_bp: best_raw.map(|r| r - one_side_taker),
+        best_net_maker_p_bp: best_raw.map(|r| r - one_side_maker_p),
+        p50_rtt_ms: p50_rtt,
+        last_error,
+    })
+}
+
+async fn run_shadow(cfg: PairBasisConfig, duration_secs: u64, poll_ms: u64) -> Result<()> {
+    let mut shadow_cfg = cfg;
+    shadow_cfg.dry_run = true;
+    let (p_port, h_port) = build_book_ports(&shadow_cfg)?;
+    let start_ms = now_unix_ms();
+    let mut coord = PairBasisCoordinator::new(
+        shadow_cfg.clone(),
+        p_port,
+        h_port,
+        1_000.0,
+        utc_day_from_ms(start_ms),
+        None,
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(duration_secs);
+    while Instant::now() < deadline {
+        let now_ms = now_unix_ms();
+        let fx = coord
+            .audit()
+            .requires_cross_stablecoin_peg
+            .then_some(FxQuote {
+                primary_usd: 1.0,
+                hedge_usd: 1.0,
+                observed_at_ms: now_ms,
+            });
+        let _ = coord.step(now_ms, fx, session_regime_at(now_ms)).await?;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+    }
+
+    let summary = serde_json::json!({
+        "pair_id": coord.config().pair_id,
+        "audit": coord.audit(),
+        "metrics": coord.metrics(),
+        "primary_shm_hits": coord.primary_port().shm_hits(),
+        "primary_rest_fallbacks": coord.primary_port().rest_fallbacks(),
+        "hedge_shm_hits": coord.hedge_port().shm_hits(),
+        "hedge_rest_fallbacks": coord.hedge_port().rest_fallbacks(),
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --matrix [--samples N]";
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        bail!("{usage}");
+    };
+    match cmd {
+        "--check" => {
+            let path = args.get(2).context("missing config path")?;
+            let cfg = load_config(path)?;
+            let audit = cfg.validate()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "ok",
+                    "pair_id": cfg.pair_id,
+                    "audit": audit,
+                }))?
+            );
+            Ok(())
+        }
+        "--probe" => {
+            let path = args.get(2).context("missing config path")?;
+            let samples = args
+                .windows(2)
+                .find(|w| w[0] == "--samples")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .unwrap_or(5);
+            let cfg = load_config(path)?;
+            let row = probe_pair_row(cfg.pair_id, cfg.primary, cfg.hedge, samples).await?;
+            println!("{}", serde_json::to_string_pretty(&row)?);
+            Ok(())
+        }
+        "--shadow" => {
+            let path = args.get(2).context("missing config path")?;
+            let duration_secs = args
+                .windows(2)
+                .find(|w| w[0] == "--duration-secs")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(15);
+            let poll_ms = args
+                .windows(2)
+                .find(|w| w[0] == "--poll-ms")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(200);
+            let cfg = load_config(path)?;
+            run_shadow(cfg, duration_secs, poll_ms).await
+        }
+        "--matrix" => {
+            let samples = args
+                .windows(2)
+                .find(|w| w[0] == "--samples")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .unwrap_or(5);
+            let futs = default_matrix_catalog()
+                .into_iter()
+                .map(|(id, p, h)| probe_pair_row(id, p, h, samples));
+            let results = futures::future::join_all(futs).await;
+            let mut rows = Vec::new();
+            for item in results {
+                rows.push(item?);
+            }
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            Ok(())
+        }
+        _ => bail!("{usage}"),
+    }
+}

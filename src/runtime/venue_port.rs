@@ -1,0 +1,462 @@
+//! Exchange-agnostic venue port abstraction and capability auditor.
+//!
+//! Decouples cross-venue strategies and runtimes from exchange-specific types so any
+//! `(Primary, Hedge)` venue pair — `Arcus`, `TradeXYZ`, `Entropy`, `Hyperliquid`,
+//! `BULK`, `Lighter`, `Extended`, `Binance`, or future venues — plugs into the same
+//! execution, risk, journaling, and shutdown-verification pipeline.
+
+#[path = "venue_port_adapters.rs"]
+pub mod adapters;
+
+#[cfg(test)]
+#[path = "venue_port_tests.rs"]
+mod tests;
+
+use crate::strategy::basis_core::{BasisLegConstraints, NormalizedLegBook};
+use crate::venues::{
+    BatchQuotaSemantics, CapabilityAssetScope, ExecutionTopology, GroupedOrdersSemantics,
+    ScheduledCancelSupport, VENUE_CAPABILITY_SNAPSHOT_VERSION, VenueExecutionCapability,
+    audited_execution_capabilities, select_execution_topology,
+};
+use aleph_domain::VenueId;
+use anyhow::{Result, bail, ensure};
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Neutral role inside any two-leg cross-venue strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegRole {
+    Primary,
+    Hedge,
+}
+
+impl LegRole {
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Primary => Self::Hedge,
+            Self::Hedge => Self::Primary,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Hedge => "hedge",
+        }
+    }
+}
+
+/// Canonical exchange/domain identifier independent of any single venue runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueKind {
+    Hyperliquid,
+    TradeXyz,
+    Entropy,
+    Arcus,
+    Bulk,
+    Lighter,
+    LighterRobinhood,
+    Extended,
+    Binance,
+}
+
+impl VenueKind {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hyperliquid" | "hl" | "hyperliquid:core" => Ok(Self::Hyperliquid),
+            "trade_xyz" | "tradexyz" | "xyz" | "hyperliquid:xyz" => Ok(Self::TradeXyz),
+            "entropy" | "io" | "hyperliquid:io" => Ok(Self::Entropy),
+            "arcus" => Ok(Self::Arcus),
+            "bulk" => Ok(Self::Bulk),
+            "lighter" | "lighter_core" => Ok(Self::Lighter),
+            "lighter_robinhood" | "lighter_rh" | "lighter:robinhood" => Ok(Self::LighterRobinhood),
+            "extended" => Ok(Self::Extended),
+            "binance" => Ok(Self::Binance),
+            other => bail!("unsupported venue kind: {other}"),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hyperliquid => "hyperliquid",
+            Self::TradeXyz => "trade_xyz",
+            Self::Entropy => "entropy",
+            Self::Arcus => "arcus",
+            Self::Bulk => "bulk",
+            Self::Lighter => "lighter",
+            Self::LighterRobinhood => "lighter_robinhood",
+            Self::Extended => "extended",
+            Self::Binance => "binance",
+        }
+    }
+
+    pub const fn liquidity_domain(self) -> &'static str {
+        match self {
+            Self::Hyperliquid => "hyperliquid:core",
+            Self::TradeXyz => "hyperliquid:xyz",
+            Self::Entropy => "hyperliquid:io",
+            Self::Arcus => "arcus",
+            Self::Bulk => "bulk",
+            Self::Lighter => "lighter",
+            Self::LighterRobinhood => "lighter:robinhood",
+            Self::Extended => "extended",
+            Self::Binance => "binance",
+        }
+    }
+
+    pub const fn venue_id(self) -> VenueId {
+        match self {
+            Self::Hyperliquid => VenueId::HYPERLIQUID,
+            Self::TradeXyz => VenueId::TRADE_XYZ,
+            Self::Entropy => VenueId::ENTROPY,
+            Self::Arcus => VenueId::ARCUS,
+            Self::Bulk => VenueId::BULK,
+            Self::Lighter => VenueId::LIGHTER_CORE,
+            Self::LighterRobinhood => VenueId::LIGHTER_ROBINHOOD,
+            Self::Extended => VenueId::EXTENDED,
+            Self::Binance => VenueId::BINANCE,
+        }
+    }
+
+    pub const fn default_shm_exchange_id(self) -> u8 {
+        self.venue_id().0
+    }
+
+    pub const fn default_settlement_currency(self) -> &'static str {
+        match self {
+            Self::Arcus | Self::LighterRobinhood => "USDG",
+            Self::Binance => "USDT",
+            Self::Hyperliquid
+            | Self::TradeXyz
+            | Self::Entropy
+            | Self::Bulk
+            | Self::Lighter
+            | Self::Extended => "USDC",
+        }
+    }
+
+    pub const fn is_hyperliquid_family(self) -> bool {
+        matches!(self, Self::Hyperliquid | Self::TradeXyz | Self::Entropy)
+    }
+}
+
+impl fmt::Display for VenueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Venue-neutral contract, fee, latency, and SHM routing specification for one leg.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueMarketSpec {
+    pub venue: VenueKind,
+    pub market: String,
+    #[serde(default = "default_asset_class")]
+    pub asset_class: String,
+    #[serde(default = "default_tier")]
+    pub tier: String,
+    #[serde(default)]
+    pub settlement_currency: Option<String>,
+    pub maker_fee_bps: f64,
+    pub taker_fee_bps: f64,
+    #[serde(default)]
+    pub maker_delay_ms: u64,
+    #[serde(default)]
+    pub taker_delay_ms: u64,
+    #[serde(default = "default_step_size")]
+    pub step_size: Decimal,
+    #[serde(default = "default_min_order_size")]
+    pub min_order_size: Decimal,
+    #[serde(default = "default_min_order_notional_usd")]
+    pub min_order_notional_usd: f64,
+    #[serde(default)]
+    pub shm_exchange_id: Option<u8>,
+    #[serde(default)]
+    pub shm_symbol_id: Option<usize>,
+}
+
+fn default_asset_class() -> String {
+    "equity".to_owned()
+}
+
+fn default_tier() -> String {
+    "default".to_owned()
+}
+
+fn default_step_size() -> Decimal {
+    Decimal::new(1, 3)
+}
+
+fn default_min_order_size() -> Decimal {
+    Decimal::new(1, 3)
+}
+
+fn default_min_order_notional_usd() -> f64 {
+    10.0
+}
+
+impl VenueMarketSpec {
+    pub fn settlement_currency(&self) -> String {
+        self.settlement_currency
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.venue.default_settlement_currency().to_owned())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.market.trim().is_empty(),
+            "venue {} market symbol must not be empty",
+            self.venue
+        );
+        ensure!(
+            matches!(self.asset_class.as_str(), "equity" | "crypto"),
+            "venue {} asset_class must be 'equity' or 'crypto', got {}",
+            self.venue,
+            self.asset_class
+        );
+        ensure!(
+            self.maker_fee_bps.is_finite()
+                && self.taker_fee_bps.is_finite()
+                && self.maker_fee_bps >= -10.0
+                && self.taker_fee_bps >= 0.0,
+            "venue {} fee rates must be finite (maker >= -10 bps, taker >= 0 bps)",
+            self.venue
+        );
+        ensure!(
+            self.step_size > Decimal::ZERO
+                && self.min_order_size >= self.step_size
+                && self.min_order_notional_usd.is_finite()
+                && self.min_order_notional_usd >= 0.0,
+            "venue {} lot or notional constraints are invalid",
+            self.venue
+        );
+        Ok(())
+    }
+
+    /// Resolve audited capability from [`crate::venues`] when available, or build an explicit
+    /// capability record from this market spec for per-asset/onboarded venues (HIP-3, BULK, etc.).
+    pub fn to_execution_capability(&self) -> VenueExecutionCapability {
+        if let Some(found) = audited_execution_capabilities().into_iter().find(|cap| {
+            cap.venue_id == self.venue.as_str()
+                && cap.tier == self.tier
+                && cap.asset_scope.matches(&self.asset_class)
+        }) {
+            return found;
+        }
+        let maker_dec = Decimal::from_f64_retain(self.maker_fee_bps).unwrap_or(Decimal::ZERO);
+        let taker_dec = Decimal::from_f64_retain(self.taker_fee_bps).unwrap_or(Decimal::ZERO);
+        let scope = if self.asset_class == "crypto" {
+            CapabilityAssetScope::Crypto
+        } else {
+            CapabilityAssetScope::Equity
+        };
+        let settlement_static = match self.settlement_currency().as_str() {
+            "USDG" => "USDG",
+            "USDT" => "USDT",
+            "USD" => "USD",
+            _ => "USDC",
+        };
+        VenueExecutionCapability {
+            snapshot_version: VENUE_CAPABILITY_SNAPSHOT_VERSION,
+            venue_id: self.venue.as_str(),
+            liquidity_domain: self.venue.liquidity_domain(),
+            settlement_currency: settlement_static,
+            tier: "configured",
+            asset_scope: scope,
+            maker_post_only_delay_ms: self.maker_delay_ms,
+            non_post_only_limit_delay_ms: self.taker_delay_ms,
+            cancel_delay_ms: self.maker_delay_ms,
+            modify_delay_ms: self.maker_delay_ms,
+            taker_delay_ms: self.taker_delay_ms,
+            maker_fee_bps: maker_dec,
+            taker_fee_bps: taker_dec,
+            batch_quota_semantics: BatchQuotaSemantics::RateLimitedApi,
+            grouped_orders_semantics: GroupedOrdersSemantics::Unsupported,
+            scheduled_cancel_support: ScheduledCancelSupport::Unsupported,
+            max_creates_per_min: None,
+            max_cancels_per_min: None,
+            max_rest_requests_per_min: None,
+            soft_entry_cap_per_min: None,
+            rate_limit_cooldown_ms: None,
+            ip_bucket_capacity: None,
+            ip_bucket_refill_per_sec: None,
+            primary_source: "configured_market_spec",
+        }
+    }
+}
+
+/// Pair-level structural capability, fee, and topology audit for any two venues.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PairCapabilityAudit {
+    pub primary_venue: VenueKind,
+    pub hedge_venue: VenueKind,
+    pub primary_settlement: String,
+    pub hedge_settlement: String,
+    pub same_settlement_currency: bool,
+    pub requires_cross_stablecoin_peg: bool,
+    pub recommended_topology: ExecutionTopology,
+    pub recommended_first_leg: LegRole,
+    pub roundtrip_taker_fee_bps: f64,
+    pub roundtrip_maker_primary_fee_bps: f64,
+    pub roundtrip_maker_hedge_fee_bps: f64,
+    pub has_speed_bump_asymmetry: bool,
+}
+
+/// Audit any `(primary, hedge)` venue pair using canonical latency, domain, and settlement rules.
+pub fn audit_pair_capabilities(
+    primary: &VenueMarketSpec,
+    hedge: &VenueMarketSpec,
+    dual_taker_required: bool,
+) -> Result<PairCapabilityAudit> {
+    primary.validate()?;
+    hedge.validate()?;
+    ensure!(
+        primary.venue.liquidity_domain() != hedge.venue.liquidity_domain(),
+        "primary and hedge cannot share liquidity domain {}",
+        primary.venue.liquidity_domain()
+    );
+
+    let primary_settlement = primary.settlement_currency();
+    let hedge_settlement = hedge.settlement_currency();
+    let same_settlement_currency = primary_settlement == hedge_settlement;
+
+    let mut p_cap = primary.to_execution_capability();
+    let mut h_cap = hedge.to_execution_capability();
+    // Preserve explicit per-market fees/delays configured by the operator.
+    p_cap.taker_delay_ms = primary.taker_delay_ms;
+    p_cap.maker_post_only_delay_ms = primary.maker_delay_ms;
+    p_cap.maker_fee_bps = Decimal::from_f64_retain(primary.maker_fee_bps).unwrap_or(Decimal::ZERO);
+    p_cap.taker_fee_bps = Decimal::from_f64_retain(primary.taker_fee_bps).unwrap_or(Decimal::ZERO);
+    h_cap.taker_delay_ms = hedge.taker_delay_ms;
+    h_cap.maker_post_only_delay_ms = hedge.maker_delay_ms;
+    h_cap.maker_fee_bps = Decimal::from_f64_retain(hedge.maker_fee_bps).unwrap_or(Decimal::ZERO);
+    h_cap.taker_fee_bps = Decimal::from_f64_retain(hedge.taker_fee_bps).unwrap_or(Decimal::ZERO);
+
+    // Compute latency/fee topology via canonical venues.rs selector. Cross-stablecoin pairs are
+    // flagged explicitly via `requires_cross_stablecoin_peg` so the runtime enforces peg/FX gates.
+    let mut p_for_topology = p_cap.clone();
+    let mut h_for_topology = h_cap.clone();
+    if !same_settlement_currency {
+        p_for_topology.settlement_currency = "USD_NORMALIZED";
+        h_for_topology.settlement_currency = "USD_NORMALIZED";
+    }
+    let recommended_topology =
+        select_execution_topology(&p_for_topology, &h_for_topology, dual_taker_required)?;
+
+    let recommended_first_leg = match recommended_topology {
+        ExecutionTopology::MakerFirst { maker_leg: 0, .. }
+        | ExecutionTopology::SlowLegFirst { first_leg: 0, .. }
+        | ExecutionTopology::ConcurrentProtectedIoc => LegRole::Primary,
+        ExecutionTopology::MakerFirst { .. } | ExecutionTopology::SlowLegFirst { .. } => {
+            LegRole::Hedge
+        }
+    };
+
+    let roundtrip_taker_fee_bps = 2.0 * (primary.taker_fee_bps + hedge.taker_fee_bps);
+    let roundtrip_maker_primary_fee_bps =
+        primary.maker_fee_bps + primary.taker_fee_bps + 2.0 * hedge.taker_fee_bps;
+    let roundtrip_maker_hedge_fee_bps =
+        hedge.maker_fee_bps + hedge.taker_fee_bps + 2.0 * primary.taker_fee_bps;
+    let has_speed_bump_asymmetry = primary.taker_delay_ms != hedge.taker_delay_ms;
+
+    Ok(PairCapabilityAudit {
+        primary_venue: primary.venue,
+        hedge_venue: hedge.venue,
+        primary_settlement,
+        hedge_settlement,
+        same_settlement_currency,
+        requires_cross_stablecoin_peg: !same_settlement_currency,
+        recommended_topology,
+        recommended_first_leg,
+        roundtrip_taker_fee_bps,
+        roundtrip_maker_primary_fee_bps,
+        roundtrip_maker_hedge_fee_bps,
+        has_speed_bump_asymmetry,
+    })
+}
+
+/// Convert two neutral [`VenueMarketSpec`] records into [`BasisLegConstraints`].
+pub fn pair_leg_constraints(
+    primary: &VenueMarketSpec,
+    hedge: &VenueMarketSpec,
+) -> Result<BasisLegConstraints> {
+    let constraints = BasisLegConstraints {
+        primary_step_size: primary.step_size,
+        primary_min_order_size: primary.min_order_size,
+        primary_min_order_notional_usd: primary.min_order_notional_usd,
+        hedge_step_size: hedge.step_size,
+        hedge_min_order_size: hedge.min_order_size,
+        hedge_min_order_notional_usd: hedge.min_order_notional_usd,
+    };
+    constraints.validate()?;
+    Ok(constraints)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderTimeInForce {
+    Ioc,
+    PostOnly,
+    Gtc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueOrderReq {
+    pub client_order_id: String,
+    pub is_buy: bool,
+    pub qty: Decimal,
+    pub limit_price: Decimal,
+    pub tif: OrderTimeInForce,
+    pub reduce_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueOrderStatus {
+    Filled,
+    PartialFill,
+    Rejected,
+    UncertainTimeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueOrderResult {
+    pub client_order_id: String,
+    pub exchange_order_id: Option<String>,
+    pub status: VenueOrderStatus,
+    pub filled_qty: Decimal,
+    pub avg_fill_price: Option<Decimal>,
+    pub reason: Option<String>,
+}
+
+/// Authoritative account state snapshot returned by a [`VenuePort`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VenueAccountState {
+    pub equity_usd: f64,
+    pub available_margin_usd: f64,
+    pub position_qty: Decimal,
+    pub open_orders_count: usize,
+    pub observed_at_ms: u64,
+    pub is_authoritative: bool,
+}
+
+/// Exchange-agnostic async execution & market-data port.
+#[async_trait]
+pub trait VenuePort: Send + Sync {
+    fn spec(&self) -> &VenueMarketSpec;
+
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook>;
+
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState>;
+
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult>;
+
+    async fn cancel_all(&self) -> Result<usize>;
+}

@@ -18,6 +18,7 @@ pub mod microprice;
 pub mod multiday_carry;
 pub mod multiday_carry_v2;
 pub mod oneleg;
+pub mod pair_basis;
 pub mod passive_internalize;
 pub mod passive_internalize_sim;
 pub mod pipeline_driver;

@@ -1,0 +1,51 @@
+# Exchange-agnostic PairBasis profile: BULK (USDC) <-> Hyperliquid Core (USDC) on BTC.
+# Native same-currency USDC pair: zero Lighter, zero USDG peg friction, zero speed-bump.
+
+pair_id = "bulk_hl_btc"
+entry_bp = 12.0
+exit_bp = 0.0
+max_entry_bp = 80.0
+persist_ms = 250
+post_trade_refresh_lock = true
+
+clip_usd = 20.0
+max_notional_usd = 40.0
+max_order_usd = 20.0
+max_total_notional_usd = 40.0
+
+max_hold_ms = 28_800_000
+max_book_age_ms = 5_000
+max_venue_clock_skew_ms = 5_000
+slippage_bps = 8.0
+orphan_unwind_slippage_bps = 25.0
+daily_loss_limit_pct = 0.05
+dual_taker_required = false
+dry_run = true
+
+[primary]
+venue = "bulk"
+market = "BTC-USD"
+asset_class = "crypto"
+tier = "default"
+settlement_currency = "USDC"
+maker_fee_bps = 0.0
+taker_fee_bps = 2.50
+maker_delay_ms = 0
+taker_delay_ms = 0
+step_size = "0.0001"
+min_order_size = "0.0001"
+min_order_notional_usd = 5.0
+
+[hedge]
+venue = "hyperliquid"
+market = "BTC"
+asset_class = "crypto"
+tier = "base"
+settlement_currency = "USDC"
+maker_fee_bps = 1.50
+taker_fee_bps = 4.50
+maker_delay_ms = 0
+taker_delay_ms = 0
+step_size = "0.0001"
+min_order_size = "0.0001"
+min_order_notional_usd = 10.0

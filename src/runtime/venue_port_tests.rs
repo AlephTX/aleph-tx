@@ -1,0 +1,191 @@
+use super::adapters::{SimOrderOutcome, SimVenuePort};
+use super::*;
+use crate::strategy::basis_core::NormalizedLegBook;
+use crate::venues::ExecutionTopology;
+use rust_decimal::Decimal;
+
+fn spec(
+    venue: VenueKind,
+    market: &str,
+    maker_fee_bps: f64,
+    taker_fee_bps: f64,
+    taker_delay_ms: u64,
+) -> VenueMarketSpec {
+    VenueMarketSpec {
+        venue,
+        market: market.to_owned(),
+        asset_class: "equity".to_owned(),
+        tier: "default".to_owned(),
+        settlement_currency: None,
+        maker_fee_bps,
+        taker_fee_bps,
+        maker_delay_ms: 0,
+        taker_delay_ms,
+        step_size: Decimal::new(1, 3),
+        min_order_size: Decimal::new(1, 3),
+        min_order_notional_usd: 10.0,
+        shm_exchange_id: None,
+        shm_symbol_id: None,
+    }
+}
+
+#[test]
+fn venue_kind_parses_all_supported_exchanges_and_aliases() {
+    assert_eq!(VenueKind::parse("arcus").expect("arcus"), VenueKind::Arcus);
+    assert_eq!(
+        VenueKind::parse("tradexyz").expect("tradexyz"),
+        VenueKind::TradeXyz
+    );
+    assert_eq!(VenueKind::parse("xyz").expect("xyz"), VenueKind::TradeXyz);
+    assert_eq!(VenueKind::parse("io").expect("io"), VenueKind::Entropy);
+    assert_eq!(VenueKind::parse("bulk").expect("bulk"), VenueKind::Bulk);
+    assert_eq!(
+        VenueKind::parse("hyperliquid").expect("hl"),
+        VenueKind::Hyperliquid
+    );
+    assert_eq!(
+        VenueKind::parse("lighter").expect("lighter"),
+        VenueKind::Lighter
+    );
+    assert!(VenueKind::parse("unknown_exchange").is_err());
+}
+
+#[test]
+fn audit_arcus_xyz_detects_cross_stablecoin_and_arcus_maker_first() {
+    let arcus = spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+    let xyz = spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+
+    let maker_audit = audit_pair_capabilities(&arcus, &xyz, false).expect("arcus-xyz maker audit");
+    assert!(!maker_audit.same_settlement_currency);
+    assert!(maker_audit.requires_cross_stablecoin_peg);
+    assert_eq!(
+        maker_audit.recommended_topology,
+        ExecutionTopology::MakerFirst {
+            maker_leg: 0,
+            hedge_leg: 1
+        }
+    );
+    assert_eq!(maker_audit.recommended_first_leg, LegRole::Primary);
+    assert!((maker_audit.roundtrip_taker_fee_bps - 6.30).abs() < 1e-9);
+    assert!((maker_audit.roundtrip_maker_primary_fee_bps - 4.05).abs() < 1e-9);
+
+    let taker_audit = audit_pair_capabilities(&arcus, &xyz, true).expect("arcus-xyz taker audit");
+    assert_eq!(
+        taker_audit.recommended_topology,
+        ExecutionTopology::ConcurrentProtectedIoc
+    );
+}
+
+#[test]
+fn audit_xyz_entropy_is_native_usdc_without_cross_stablecoin_peg() {
+    let xyz = spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let io = spec(VenueKind::Entropy, "io:NVDA", 0.30, 0.90, 0);
+
+    let audit = audit_pair_capabilities(&xyz, &io, true).expect("xyz-io audit");
+    assert!(audit.same_settlement_currency);
+    assert!(!audit.requires_cross_stablecoin_peg);
+    assert_eq!(audit.primary_settlement, "USDC");
+    assert_eq!(audit.hedge_settlement, "USDC");
+    assert_eq!(
+        audit.recommended_topology,
+        ExecutionTopology::ConcurrentProtectedIoc
+    );
+    assert!((audit.roundtrip_taker_fee_bps - 3.60).abs() < 1e-9);
+}
+
+#[test]
+fn audit_bulk_hyperliquid_crypto_is_native_usdc_zero_speedbump() {
+    let mut bulk = spec(VenueKind::Bulk, "BTC-USD", 0.0, 2.50, 0);
+    bulk.asset_class = "crypto".to_owned();
+    let mut hl = spec(VenueKind::Hyperliquid, "BTC", 1.50, 4.50, 0);
+    hl.asset_class = "crypto".to_owned();
+
+    let audit = audit_pair_capabilities(&bulk, &hl, false).expect("bulk-hl audit");
+    assert!(audit.same_settlement_currency);
+    assert!(!audit.requires_cross_stablecoin_peg);
+    assert!(!audit.has_speed_bump_asymmetry);
+    assert_eq!(
+        audit.recommended_topology,
+        ExecutionTopology::MakerFirst {
+            maker_leg: 0,
+            hedge_leg: 1
+        }
+    );
+}
+
+#[test]
+fn audit_asymmetric_speedbump_selects_slow_leg_first_in_dual_taker() {
+    let xyz = spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let lighter = spec(VenueKind::Lighter, "110", 0.0, 0.0, 300);
+
+    let audit = audit_pair_capabilities(&xyz, &lighter, true).expect("xyz-lighter audit");
+    assert!(audit.same_settlement_currency);
+    assert!(audit.has_speed_bump_asymmetry);
+    assert_eq!(
+        audit.recommended_topology,
+        ExecutionTopology::SlowLegFirst {
+            first_leg: 1,
+            second_leg: 0
+        }
+    );
+    assert_eq!(audit.recommended_first_leg, LegRole::Hedge);
+}
+
+#[test]
+fn audit_rejects_same_liquidity_domain_pair() {
+    let a = spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+    let b = spec(VenueKind::Arcus, "MU-USD", 0.0, 2.25, 0);
+    assert!(audit_pair_capabilities(&a, &b, true).is_err());
+}
+
+#[tokio::test]
+async fn sim_venue_port_tracks_fills_rejects_timeouts_and_account_faults() {
+    let port =
+        SimVenuePort::new(spec(VenueKind::Bulk, "BTC-USD", 0.0, 2.5, 0), 500.0).expect("sim port");
+    let book = NormalizedLegBook::from_l1(
+        1_700_000_000_000,
+        1_700_000_000_005,
+        Decimal::new(90000, 0),
+        Decimal::new(5, 0),
+        Decimal::new(90010, 0),
+        Decimal::new(5, 0),
+    )
+    .expect("book");
+    port.set_book(book);
+    port.push_outcome(SimOrderOutcome::FillRatio(Decimal::new(5, 1)));
+    port.push_outcome(SimOrderOutcome::UncertainTimeout);
+    port.fail_next_account_queries(1);
+
+    let r1 = port
+        .submit_order(&VenueOrderReq {
+            client_order_id: "c-1".to_owned(),
+            is_buy: true,
+            qty: Decimal::new(2, 0),
+            limit_price: Decimal::new(90050, 0),
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: false,
+        })
+        .await
+        .expect("r1");
+    assert_eq!(r1.status, VenueOrderStatus::PartialFill);
+    assert_eq!(r1.filled_qty, Decimal::new(1, 0));
+    assert_eq!(port.position(), Decimal::new(1, 0));
+
+    let r2 = port
+        .submit_order(&VenueOrderReq {
+            client_order_id: "c-2".to_owned(),
+            is_buy: false,
+            qty: Decimal::new(1, 0),
+            limit_price: Decimal::new(89950, 0),
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: true,
+        })
+        .await
+        .expect("r2");
+    assert_eq!(r2.status, VenueOrderStatus::UncertainTimeout);
+
+    assert!(port.fetch_account(1_700_000_001_000).await.is_err());
+    let acct = port.fetch_account(1_700_000_002_000).await.expect("acct");
+    assert_eq!(acct.position_qty, Decimal::new(1, 0));
+    assert_eq!(port.account_queries(), 2);
+}

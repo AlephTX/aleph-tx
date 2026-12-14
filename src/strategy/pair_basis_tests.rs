@@ -1,0 +1,380 @@
+use super::*;
+use crate::daily_loss::utc_day_from_ms;
+use crate::runtime::venue_port::VenueKind;
+use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::kalman_basis::SessionRegime;
+use aleph_domain::JournalNs;
+use aleph_exec::journal::ExecutionJournal;
+use rust_decimal::Decimal;
+use std::path::PathBuf;
+
+const T0: u64 = 1_797_200_000_000;
+
+fn mk_spec(
+    venue: VenueKind,
+    market: &str,
+    maker_fee_bps: f64,
+    taker_fee_bps: f64,
+    taker_delay_ms: u64,
+) -> VenueMarketSpec {
+    VenueMarketSpec {
+        venue,
+        market: market.to_owned(),
+        asset_class: "equity".to_owned(),
+        tier: "default".to_owned(),
+        settlement_currency: None,
+        maker_fee_bps,
+        taker_fee_bps,
+        maker_delay_ms: 0,
+        taker_delay_ms,
+        step_size: Decimal::new(1, 3),
+        min_order_size: Decimal::new(1, 3),
+        min_order_notional_usd: 5.0,
+        shm_exchange_id: None,
+        shm_symbol_id: None,
+    }
+}
+
+fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec, dry_run: bool) -> PairBasisConfig {
+    PairBasisConfig {
+        pair_id: format!("{}_{}", primary.venue, hedge.venue),
+        primary,
+        hedge,
+        entry_bp: 10.0,
+        exit_bp: 0.0,
+        max_entry_bp: 80.0,
+        persist_ms: 0,
+        post_trade_refresh_lock: true,
+        clip_usd: 20.0,
+        max_notional_usd: 40.0,
+        max_order_usd: 20.0,
+        max_total_notional_usd: 40.0,
+        max_hold_ms: 3_600_000,
+        max_book_age_ms: 5_000,
+        max_venue_clock_skew_ms: 5_000,
+        slippage_bps: 8.0,
+        orphan_unwind_slippage_bps: 25.0,
+        daily_loss_limit_pct: 0.05,
+        first_leg_override: None,
+        dual_taker_required: true,
+        cross_stablecoin_max_depeg_bps: 30.0,
+        cross_stablecoin_max_fx_age_ms: 60_000,
+        dry_run,
+        shm_bbo_path: None,
+        shm_depth_path: None,
+    }
+}
+
+fn book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+    NormalizedLegBook::from_l1(
+        ts,
+        ts,
+        bid.parse().expect("bid"),
+        Decimal::new(100, 0),
+        ask.parse().expect("ask"),
+        Decimal::new(100, 0),
+    )
+    .expect("valid book")
+}
+
+fn temp_journal(tag: &str) -> (PathBuf, ExecutionJournal) {
+    let dir = std::env::temp_dir().join(format!("pb-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("journal.jsonl");
+    let mut j = ExecutionJournal::open_and_check_restart(&path).expect("open journal");
+    j.write_session_start("pair_basis", "track02", tag, JournalNs(T0 * 1_000_000))
+        .expect("session start");
+    (dir, j)
+}
+
+#[tokio::test]
+async fn same_currency_bulk_hyperliquid_executes_paired_entry_without_fx_gate() {
+    let mut bulk = mk_spec(VenueKind::Bulk, "BTC-USD", 0.0, 1.5, 0);
+    bulk.asset_class = "crypto".to_owned();
+    let mut hl = mk_spec(VenueKind::Hyperliquid, "BTC", 1.5, 4.5, 0);
+    hl.asset_class = "crypto".to_owned();
+    let cfg = mk_cfg(bulk.clone(), hl.clone(), false);
+
+    let p = SimVenuePort::new(bulk, 500.0).expect("p");
+    let h = SimVenuePort::new(hl, 500.0).expect("h");
+    // 25 bps executable edge: buy Primary @ 100.00, sell Hedge @ 100.25 (> 12 bps 4-leg fee).
+    p.set_book(book(T0, "99.98", "100.00"));
+    h.set_book(book(T0, "100.25", "100.27"));
+
+    let (dir, journal) = temp_journal("bulk_hl");
+    let mut coord = PairBasisCoordinator::new(
+        cfg,
+        p.clone(),
+        h.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        Some(journal),
+    )
+    .expect("coord");
+    assert!(!coord.audit().requires_cross_stablecoin_peg);
+
+    let out = coord
+        .step(T0, None, SessionRegime::UsRth)
+        .await
+        .expect("step");
+    match out {
+        PairStepOutcome::PairedExecuted {
+            kind,
+            first_filled,
+            second_filled,
+            orphan_unwound,
+            residual,
+            ..
+        } => {
+            assert_eq!(kind, "enter");
+            assert!(first_filled > Decimal::ZERO);
+            assert_eq!(first_filled, second_filled);
+            assert_eq!(orphan_unwound, Decimal::ZERO);
+            assert_eq!(residual, Decimal::ZERO);
+        }
+        other => panic!("expected PairedExecuted, got {other:?}"),
+    }
+    assert_eq!(p.position() + h.position(), Decimal::ZERO);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cross_stablecoin_arcus_xyz_blocks_without_fx_and_executes_with_fresh_fx() {
+    let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let cfg = mk_cfg(arcus.clone(), xyz.clone(), false);
+
+    let p = SimVenuePort::new(arcus, 500.0).expect("p");
+    let h = SimVenuePort::new(xyz, 500.0).expect("h");
+    p.set_book(book(T0, "100.00", "100.02"));
+    h.set_book(book(T0, "100.25", "100.27"));
+
+    let mut coord =
+        PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1000.0, utc_day_from_ms(T0), None)
+            .expect("coord");
+    assert!(coord.audit().requires_cross_stablecoin_peg);
+
+    // 1. Missing FX quote blocks cross-stablecoin entry fail-closed.
+    let blocked = coord
+        .step(T0, None, SessionRegime::UsRth)
+        .await
+        .expect("step none");
+    assert!(matches!(blocked, PairStepOutcome::Hold { .. }));
+    assert_eq!(coord.metrics().fx_blocks, 1);
+
+    // 2. Depegged FX quote (> 30 bps) blocks entry fail-closed.
+    let depeg = coord
+        .step(
+            T0 + 100,
+            Some(FxQuote {
+                primary_usd: 0.995,
+                hedge_usd: 1.0,
+                observed_at_ms: T0 + 100,
+            }),
+            SessionRegime::UsRth,
+        )
+        .await
+        .expect("step depeg");
+    assert!(matches!(depeg, PairStepOutcome::Hold { .. }));
+    assert_eq!(coord.metrics().fx_blocks, 2);
+
+    // 3. Fresh healthy FX quote permits entry.
+    let ok = coord
+        .step(
+            T0 + 200,
+            Some(FxQuote {
+                primary_usd: 0.9999,
+                hedge_usd: 1.0,
+                observed_at_ms: T0 + 150,
+            }),
+            SessionRegime::UsRth,
+        )
+        .await
+        .expect("step ok");
+    assert!(matches!(ok, PairStepOutcome::PairedExecuted { .. }));
+}
+
+#[tokio::test]
+async fn leg2_rejection_triggers_bounded_reduce_only_orphan_unwind() {
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let io = mk_spec(VenueKind::Entropy, "io:NVDA", 0.30, 0.90, 0);
+    let cfg = mk_cfg(xyz.clone(), io.clone(), false);
+
+    let p = SimVenuePort::new(xyz, 500.0).expect("p");
+    let h = SimVenuePort::new(io, 500.0).expect("h");
+    p.set_book(book(T0, "99.98", "100.00"));
+    h.set_book(book(T0, "100.25", "100.27"));
+    // Leg 1 fills, Leg 2 rejects -> Leg 1 protective reduce-only unwind fills.
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::Reject("ioc_no_liquidity".to_owned()));
+    p.push_outcome(SimOrderOutcome::FillFull);
+
+    let mut coord =
+        PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1000.0, utc_day_from_ms(T0), None)
+            .expect("coord");
+
+    let out = coord
+        .step(T0, None, SessionRegime::UsRth)
+        .await
+        .expect("step");
+    match out {
+        PairStepOutcome::PairedExecuted {
+            first_filled,
+            second_filled,
+            orphan_unwound,
+            residual,
+            ..
+        } => {
+            assert!(first_filled > Decimal::ZERO);
+            assert_eq!(second_filled, Decimal::ZERO);
+            assert_eq!(orphan_unwound, first_filled);
+            assert_eq!(residual, Decimal::ZERO);
+        }
+        other => panic!("expected unwind execution, got {other:?}"),
+    }
+    assert_eq!(p.position(), Decimal::ZERO);
+    assert_eq!(h.position(), Decimal::ZERO);
+    let orders = p.submitted_orders();
+    assert_eq!(orders.len(), 2);
+    assert!(orders[1].reduce_only);
+}
+
+#[tokio::test]
+async fn shutdown_verification_is_strictly_fail_closed_on_account_failure_or_uncertain_intent() {
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let io = mk_spec(VenueKind::Entropy, "io:NVDA", 0.30, 0.90, 0);
+    let cfg = mk_cfg(xyz.clone(), io.clone(), false);
+
+    let p = SimVenuePort::new(xyz, 500.0).expect("p");
+    let h = SimVenuePort::new(io, 500.0).expect("h");
+    p.set_book(book(T0, "99.98", "100.00"));
+    h.set_book(book(T0, "100.25", "100.27"));
+
+    // Case 1: Fresh account query fails on hedge -> ShutdownUnverified blocks restart.
+    let (dir1, j1) = temp_journal("shut_fail");
+    let path1 = dir1.join("journal.jsonl");
+    let mut c1 = PairBasisCoordinator::new(
+        cfg.clone(),
+        p.clone(),
+        h.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        Some(j1),
+    )
+    .expect("c1");
+    h.fail_next_account_queries(1);
+    assert!(c1.verify_clean_shutdown(T0 + 500).await.is_err());
+    drop(c1);
+    assert!(ExecutionJournal::check_clean_restart(&path1).is_err());
+    let _ = std::fs::remove_dir_all(dir1);
+
+    // Case 2: UncertainTimeout leaves unresolved intent -> halts & blocks CleanShutdown.
+    let (dir2, j2) = temp_journal("shut_uncertain");
+    let path2 = dir2.join("journal.jsonl");
+    p.push_outcome(SimOrderOutcome::UncertainTimeout);
+    let mut c2 = PairBasisCoordinator::new(
+        cfg.clone(),
+        p.clone(),
+        h.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        Some(j2),
+    )
+    .expect("c2");
+    let step = c2
+        .step(T0, None, SessionRegime::UsRth)
+        .await
+        .expect("step uncertain");
+    assert!(matches!(step, PairStepOutcome::HaltedUncertain { .. }));
+    assert!(c2.is_halted());
+    assert!(c2.verify_clean_shutdown(T0 + 600).await.is_err());
+    drop(c2);
+    assert!(ExecutionJournal::check_clean_restart(&path2).is_err());
+    let _ = std::fs::remove_dir_all(dir2);
+
+    // Case 3: Both accounts fresh, flat, 0 open orders, 0 unresolved -> CleanShutdown passes!
+    let (dir3, j3) = temp_journal("shut_clean");
+    let path3 = dir3.join("journal.jsonl");
+    let mut c3 = PairBasisCoordinator::new(
+        cfg,
+        p.clone(),
+        h.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        Some(j3),
+    )
+    .expect("c3");
+    c3.verify_clean_shutdown(T0 + 700)
+        .await
+        .expect("clean shutdown");
+    drop(c3);
+    assert!(ExecutionJournal::check_clean_restart(&path3).is_ok());
+    let _ = std::fs::remove_dir_all(dir3);
+}
+
+#[tokio::test]
+async fn dry_run_and_zero_fill_do_not_stall_in_flight() {
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let io = mk_spec(VenueKind::Entropy, "io:NVDA", 0.30, 0.90, 0);
+    let p = SimVenuePort::new(xyz.clone(), 500.0).expect("p");
+    let h = SimVenuePort::new(io.clone(), 500.0).expect("h");
+    p.set_book(book(T0, "99.98", "100.00"));
+    h.set_book(book(T0, "100.25", "100.27"));
+
+    // Dry-run emits consecutive shadow signals without stalling in_flight.
+    let mut shadow = PairBasisCoordinator::new(
+        mk_cfg(xyz.clone(), io.clone(), true),
+        p.clone(),
+        h.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .expect("shadow");
+    assert!(matches!(
+        shadow
+            .step(T0, None, SessionRegime::UsRth)
+            .await
+            .expect("s1"),
+        PairStepOutcome::ShadowSignal {
+            action_kind: "enter_pair_ioc",
+            ..
+        }
+    ));
+    assert!(matches!(
+        shadow
+            .step(T0 + 50, None, SessionRegime::UsRth)
+            .await
+            .expect("s2"),
+        PairStepOutcome::ShadowSignal {
+            action_kind: "enter_pair_ioc",
+            ..
+        }
+    ));
+    assert!(p.submitted_orders().is_empty());
+
+    // Live leg1 rejection clears in_flight so next tick can still execute.
+    p.push_outcome(SimOrderOutcome::Reject("ioc_miss".to_owned()));
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::FillFull);
+    let mut live = PairBasisCoordinator::new(
+        mk_cfg(xyz, io, false),
+        p.clone(),
+        h.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .expect("live");
+    assert!(matches!(
+        live.step(T0, None, SessionRegime::UsRth).await.expect("l1"),
+        PairStepOutcome::Hold { .. }
+    ));
+    assert!(matches!(
+        live.step(T0 + 50, None, SessionRegime::UsRth)
+            .await
+            .expect("l2"),
+        PairStepOutcome::PairedExecuted { .. }
+    ));
+}
