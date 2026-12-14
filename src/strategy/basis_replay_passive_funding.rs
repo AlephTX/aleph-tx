@@ -180,6 +180,15 @@ impl FundingTimelineTracker {
         }
         (slots.len() as u64).max(u64::from(missing_schedule))
     }
+
+    pub(super) fn has_passive_clock_gap(&self) -> bool {
+        self.passive_funding.as_ref().is_some_and(|passive| {
+            passive
+                .delayed_fills
+                .iter()
+                .any(|fill| !passive.schedule_covers(fill))
+        })
+    }
 }
 
 #[cfg(test)]

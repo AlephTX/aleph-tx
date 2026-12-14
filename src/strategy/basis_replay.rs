@@ -5,6 +5,9 @@
 //! [`PerpFrame`] tapes) under `#694` continuous-coverage accounting, marketable-touch IOC
 //! simulation, and deterministic ADL surviving-leg reduction checks.
 
+#[path = "basis_replay_wp2.rs"]
+pub mod wp2;
+
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::execution::oms::{OmsSide, OmsTimeInForce};
 use crate::execution::types::{VenueId, VenueMarketId};

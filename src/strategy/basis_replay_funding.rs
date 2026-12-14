@@ -239,7 +239,7 @@ impl FundingTimelineTracker {
         }
     }
 
-    fn inv_at_settlement(
+    pub(super) fn inv_at_settlement(
         &self,
         at_ms: u64,
         fallback_p: Decimal,
@@ -386,6 +386,10 @@ impl FundingTimelineTracker {
 
     pub(super) fn evidence_complete(&self) -> bool {
         !self.held_without_funding_clock && self.unverified_count() == 0
+    }
+
+    pub(super) fn has_clock_gap(&self) -> bool {
+        self.held_without_funding_clock || self.has_passive_clock_gap()
     }
 
     pub(super) fn finalize(&self, net_cash_usd: f64) -> Option<FundingTimelineAttribution> {

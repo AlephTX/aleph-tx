@@ -37,6 +37,8 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) last_pm: f64,
     pub(super) last_hm: f64,
     pub(super) last_mid_eq_delta_usd: f64,
+    pub(super) entry_inputs_fresh: bool,
+    pub(super) decision_feed_override: Option<(Option<Decimal>, Option<FundingClockSample>)>,
     pub(super) funding_tracker: FundingTimelineTracker,
     pub(super) episodes: Option<same_kernel_episodes::EpisodeRecorder>,
     pub(super) st: SameKernelStats,
@@ -133,6 +135,8 @@ impl<'a> SameKernelSession<'a> {
             last_pm: 0.0,
             last_hm: 0.0,
             last_mid_eq_delta_usd: 0.0,
+            entry_inputs_fresh: true,
+            decision_feed_override: None,
             funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions)
                 .with_episode_cash(cfg.execution_latency.episode_ledger),
             episodes: cfg.execution_latency.episode_ledger.then(Default::default),
@@ -246,8 +250,11 @@ impl<'a> SameKernelSession<'a> {
                         SequentialLeg::Entropy => order.is_buy,
                         SequentialLeg::Lighter => !order.is_buy,
                     };
+                    let entry_clock = self
+                        .decision_feed_override
+                        .map_or(frame.funding_clock, |(_, fc)| fc);
                     self.funding_tracker
-                        .observe_entry_carry(frame.funding_clock, is_primary_long);
+                        .observe_entry_carry(entry_clock, is_primary_long);
                 } else if !is_entry
                     && filled > Decimal::ZERO
                     && self
@@ -655,8 +662,9 @@ impl<'a> SameKernelSession<'a> {
                 && self.last_cancel_or_order_ms.is_some_and(|t| {
                     now_ms < t.saturating_add(self.cfg.execution_latency.cancel_delay_ms)
                 });
-            self.engine
-                .set_entry_admission_enabled(!in_warmup && !in_drain && !cooldown_blocked);
+            self.engine.set_entry_admission_enabled(
+                self.entry_inputs_fresh && !in_warmup && !in_drain && !cooldown_blocked,
+            );
             let prev_oracle_blocks = self.engine.core().counters.oracle_blocked_entries;
             self.clock.advance_ns(100_000);
             let gate_fn = portfolio_entry_allow.map(|allow_fn| {
@@ -674,6 +682,9 @@ impl<'a> SameKernelSession<'a> {
                     .as_ref()
                     .map(|f| f as &dyn Fn(f64, f64, f64) -> bool),
             };
+            let (decision_oracle_px, decision_funding_clock) = self
+                .decision_feed_override
+                .unwrap_or((frame.reference_oracle_px, frame.funding_clock));
             let act = self.engine.on_books_with_portfolio_gate(
                 SequentialBooksInput {
                     now_ms,
@@ -681,10 +692,10 @@ impl<'a> SameKernelSession<'a> {
                     entropy_book: &vis_p,
                     lighter_book: &vis_h,
                     daily_loss: &self.daily_loss,
-                    reference_oracle_px: frame.reference_oracle_px,
+                    reference_oracle_px: decision_oracle_px,
                 },
                 BasisMarketContext {
-                    funding_clock: frame.funding_clock,
+                    funding_clock: decision_funding_clock,
                     hedge_rtt_ms: frame.hedge_rtt_ms,
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
                     session_regime_override: (!self.cfg.use_dynamic_session_regime)
