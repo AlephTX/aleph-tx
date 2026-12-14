@@ -114,6 +114,7 @@ fn base_cfg() -> PairBasisConfig {
         dry_run: false,
         shm_bbo_path: None,
         shm_depth_path: None,
+        leg1_edge_bounded_min_net_bps: None,
     }
 }
 

@@ -427,6 +427,7 @@ where
 
     let started = Instant::now();
     let mut last_reconcile = started;
+    let mut last_heartbeat = started;
     let mut consecutive_reconcile_err = 0_u32;
     let mut consecutive_step_err = 0_u32;
 
@@ -520,6 +521,44 @@ where
             } else {
                 consecutive_reconcile_err = 0;
             }
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(60) {
+            last_heartbeat = Instant::now();
+            let open_slots = coords
+                .iter()
+                .filter(|c| !c.core().inv_primary().is_zero() || !c.core().inv_hedge().is_zero())
+                .count();
+            let open_notional_usd: f64 = coords
+                .iter()
+                .map(PairBasisCoordinator::open_notional_usd)
+                .sum();
+            let (ticks, book_errs, sig_en, sig_ex, ex_en, ex_ex, unwinds) =
+                coords.iter().fold((0_u64, 0, 0, 0, 0, 0, 0), |acc, c| {
+                    let m = c.metrics();
+                    (
+                        acc.0 + m.ticks,
+                        acc.1 + m.book_errors,
+                        acc.2 + m.signals_enter,
+                        acc.3 + m.signals_exit,
+                        acc.4 + m.executed_entries,
+                        acc.5 + m.executed_exits,
+                        acc.6 + m.orphan_unwinds,
+                    )
+                });
+            tracing::info!(
+                portfolio_id,
+                pair_count = coords.len(),
+                open_slots,
+                open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
+                ticks,
+                book_errs,
+                signals_enter = sig_en,
+                signals_exit = sig_ex,
+                executed_entries = ex_en,
+                executed_exits = ex_ex,
+                orphan_unwinds = unwinds,
+                "pair_basis_portfolio_heartbeat"
+            );
         }
         tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
     };

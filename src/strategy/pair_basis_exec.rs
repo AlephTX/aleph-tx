@@ -1,6 +1,9 @@
 //! Execution & fail-closed shutdown coordinator for [`super::PairBasisConfig`].
 
-use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome};
+use super::{
+    FxQuote, PairBasisConfig, PairBasisMetrics, PairLimitContext, PairStepOutcome,
+    protective_unwind_price, scale_book_prices,
+};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, PairCapabilityAudit, VenueAccountState, VenueOrderReq,
@@ -15,40 +18,6 @@ use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-
-fn scale_book_prices(book: &NormalizedLegBook, mult: Decimal) -> Result<NormalizedLegBook> {
-    ensure!(mult > Decimal::ZERO, "FX scale factor must be positive");
-    let scale_levels = |levels: &[(Decimal, Decimal)]| -> Vec<(Decimal, Decimal)> {
-        levels.iter().map(|&(px, sz)| (px * mult, sz)).collect()
-    };
-    Ok(NormalizedLegBook {
-        source_ms: book.source_ms,
-        receipt_ms: book.receipt_ms,
-        bid_px: book.bid_px * mult,
-        bid_sz: book.bid_sz,
-        ask_px: book.ask_px * mult,
-        ask_sz: book.ask_sz,
-        bids: scale_levels(&book.bids),
-        asks: scale_levels(&book.asks),
-    })
-}
-
-fn protective_unwind_price(
-    book: &NormalizedLegBook,
-    is_buy: bool,
-    slip_bps: f64,
-) -> Result<Decimal> {
-    let touch = if is_buy { book.ask_px } else { book.bid_px };
-    let slip = Decimal::from_f64_retain(slip_bps / 10_000.0).context("invalid unwind slippage")?;
-    let mult = if is_buy {
-        Decimal::ONE + slip
-    } else {
-        Decimal::ONE - slip
-    };
-    let px = touch * mult;
-    ensure!(px > Decimal::ZERO, "computed unwind price must be positive");
-    Ok(px)
-}
 
 /// Exchange-agnostic paired-venue basis coordinator.
 pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
@@ -464,13 +433,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         qty: Some(qty),
                     });
                 }
+                let (p_lim, h_lim) = self.cfg.bound_pair_limits(PairLimitContext {
+                    first_leg: self.resolved_first_leg(),
+                    direction_primary_buy,
+                    reduce_only: false,
+                    timed_out: false,
+                    eval_primary: &eval_primary,
+                    hedge_book: &hedge_book,
+                    primary_price_scale,
+                    primary_native_limit: primary_limit_px / primary_price_scale,
+                    hedge_native_limit: hedge_limit_px,
+                });
                 let out = self
                     .execute_paired_ioc(
                         "enter",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px / primary_price_scale,
-                        hedge_limit_px,
+                        p_lim,
+                        h_lim,
                         false,
                         &raw_primary,
                         &hedge_book,
@@ -487,7 +467,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 qty,
                 primary_limit_px,
                 hedge_limit_px,
-                ..
+                timed_out,
             } => {
                 self.metrics.signals_exit += 1;
                 if self.cfg.dry_run {
@@ -499,13 +479,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         qty: Some(qty),
                     });
                 }
+                let (p_lim, h_lim) = self.cfg.bound_pair_limits(PairLimitContext {
+                    first_leg: self.resolved_first_leg(),
+                    direction_primary_buy,
+                    reduce_only: true,
+                    timed_out,
+                    eval_primary: &eval_primary,
+                    hedge_book: &hedge_book,
+                    primary_price_scale,
+                    primary_native_limit: primary_limit_px / primary_price_scale,
+                    hedge_native_limit: hedge_limit_px,
+                });
                 let out = self
                     .execute_paired_ioc(
                         "exit",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px / primary_price_scale,
-                        hedge_limit_px,
+                        p_lim,
+                        h_lim,
                         true,
                         &raw_primary,
                         &hedge_book,

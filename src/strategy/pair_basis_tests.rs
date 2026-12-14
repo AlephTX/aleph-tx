@@ -63,6 +63,7 @@ fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec, dry_run: bool) -> Pa
         dry_run,
         shm_bbo_path: None,
         shm_depth_path: None,
+        leg1_edge_bounded_min_net_bps: None,
     }
 }
 
@@ -581,4 +582,77 @@ async fn periodic_authoritative_open_order_latches_halt_before_inventory_update(
         assert!(p.submitted_orders().is_empty());
         assert!(h.submitted_orders().is_empty());
     }
+}
+
+#[tokio::test]
+async fn edge_bounded_leg1_limit_tightens_entry_and_normal_exit_but_preserves_timeout_exit() {
+    let p_spec = mk_spec(VenueKind::TradeXyz, "xyz:MU", 0.30, 0.90, 0);
+    let h_spec = mk_spec(VenueKind::Entropy, "io:MU", 0.30, 0.90, 0);
+    let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), false);
+    cfg.entry_bp = 5.0;
+    cfg.exit_bp = 0.0;
+    cfg.slippage_bps = 15.0;
+    cfg.max_hold_ms = 60_000;
+    cfg.leg1_edge_bounded_min_net_bps = Some(2.0); // rt_fee=3.60 -> hurdle=5.60 bp
+
+    let p = SimVenuePort::new(p_spec, 500.0).expect("sim p");
+    let h = SimVenuePort::new(h_spec, 500.0).expect("sim h");
+    // Entry: primary ask = 100.00, hedge bid = 100.12 (+12 bp raw).
+    // Static 15bp slip would allow buy up to 100.15 (negative edge!), whereas
+    // edge-bounded limit must cap Leg-1 buy at 100.12 * (1 - 0.00056) = 100.0639328!
+    p.set_book(book(T0, "99.99", "100.00"));
+    h.set_book(book(T0, "100.12", "100.13"));
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::FillFull);
+
+    let mut coord = PairBasisCoordinator::new(
+        cfg.clone(),
+        p.clone(),
+        h.clone(),
+        1_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .expect("coord");
+    let entered = coord
+        .step(T0, None, SessionRegime::UsRth)
+        .await
+        .expect("enter");
+    assert!(matches!(entered, PairStepOutcome::PairedExecuted { .. }));
+    let entry_lim = p.submitted_orders()[0].limit_price;
+    assert!(
+        entry_lim > Decimal::new(10006, 2) && entry_lim < Decimal::new(10007, 2),
+        "expected edge-bounded entry buy limit ~100.0639, got {entry_lim}"
+    );
+
+    // Normal convergence exit (timed_out=false): primary bid=100.05, hedge ask=100.03.
+    // Static 15bp slip would sell down to 99.90; exit edge guard (exit_bp=0 - 2bp tol) keeps floor >= 100.01!
+    p.set_book(book(T0 + 500, "100.05", "100.06"));
+    h.set_book(book(T0 + 500, "100.02", "100.03"));
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::FillFull);
+    let exited = coord
+        .step(T0 + 500, None, SessionRegime::UsRth)
+        .await
+        .expect("exit");
+    assert!(matches!(exited, PairStepOutcome::PairedExecuted { .. }));
+    let exit_lim = p.submitted_orders()[1].limit_price;
+    assert!(
+        exit_lim >= Decimal::new(10000, 2),
+        "expected tight edge-bounded exit sell limit >= 100.00, got {exit_lim}"
+    );
+
+    // Forced timeout exit (timed_out=true) MUST preserve full static slippage_bps (~99.85).
+    let (to_p, _) = cfg.bound_pair_limits(PairLimitContext {
+        first_leg: LegRole::Primary,
+        direction_primary_buy: false,
+        reduce_only: true,
+        timed_out: true,
+        eval_primary: &book(T0 + 6_000, "100.00", "100.01"),
+        hedge_book: &book(T0 + 6_000, "100.02", "100.03"),
+        primary_price_scale: Decimal::ONE,
+        primary_native_limit: Decimal::new(9985, 2),
+        hedge_native_limit: Decimal::new(10018, 2),
+    });
+    assert_eq!(to_p, Decimal::new(9985, 2));
 }

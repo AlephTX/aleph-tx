@@ -18,8 +18,9 @@ use crate::runtime::venue_port::{
 };
 use crate::strategy::basis_core::{
     BasisCoreConfig, BasisLegConstraints, FundingSettlementConfig, LatencyBudgetConfig,
-    ResidualRecoveryPolicy,
+    NormalizedLegBook, ResidualRecoveryPolicy,
 };
+use crate::strategy::oneleg::OneLegRecoveryConfig;
 use crate::strategy::tail_risk::AdlDeltaBreakerConfig;
 use crate::venues::MAX_CROSS_STABLECOIN_DEPEG_REDUCE_ONLY_BPS;
 use anyhow::{Result, ensure};
@@ -27,6 +28,44 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 pub use exec::PairBasisCoordinator;
+
+pub(super) fn scale_book_prices(
+    book: &NormalizedLegBook,
+    mult: Decimal,
+) -> Result<NormalizedLegBook> {
+    ensure!(mult > Decimal::ZERO, "FX scale factor must be positive");
+    let scale_levels = |levels: &[(Decimal, Decimal)]| -> Vec<(Decimal, Decimal)> {
+        levels.iter().map(|&(px, sz)| (px * mult, sz)).collect()
+    };
+    Ok(NormalizedLegBook {
+        source_ms: book.source_ms,
+        receipt_ms: book.receipt_ms,
+        bid_px: book.bid_px * mult,
+        bid_sz: book.bid_sz,
+        ask_px: book.ask_px * mult,
+        ask_sz: book.ask_sz,
+        bids: scale_levels(&book.bids),
+        asks: scale_levels(&book.asks),
+    })
+}
+
+pub(super) fn protective_unwind_price(
+    book: &NormalizedLegBook,
+    is_buy: bool,
+    slip_bps: f64,
+) -> Result<Decimal> {
+    use anyhow::Context;
+    let touch = if is_buy { book.ask_px } else { book.bid_px };
+    let slip = Decimal::from_f64_retain(slip_bps / 10_000.0).context("invalid unwind slippage")?;
+    let mult = if is_buy {
+        Decimal::ONE + slip
+    } else {
+        Decimal::ONE - slip
+    };
+    let px = touch * mult;
+    ensure!(px > Decimal::ZERO, "computed unwind price must be positive");
+    Ok(px)
+}
 
 /// Live cross-stablecoin FX observation used ONLY when primary and hedge settle in different assets.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -144,6 +183,10 @@ pub struct PairBasisConfig {
     pub shm_bbo_path: Option<String>,
     #[serde(default)]
     pub shm_depth_path: Option<String>,
+    /// Optional economic net-edge floor (bps after 4-leg roundtrip taker fees against Leg-2 touch)
+    /// for Leg-1 IOC limits, reusing [`OneLegRecoveryConfig`]'s edge-bounded entry & exit guards.
+    #[serde(default)]
+    pub leg1_edge_bounded_min_net_bps: Option<f64>,
 }
 
 impl PairBasisConfig {
@@ -216,8 +259,92 @@ impl PairBasisConfig {
                     <= MAX_CROSS_STABLECOIN_DEPEG_REDUCE_ONLY_BPS,
             "cross_stablecoin_max_depeg_bps must be in (0, {MAX_CROSS_STABLECOIN_DEPEG_REDUCE_ONLY_BPS}]"
         );
+        if let Some(min_net_bps) = self.leg1_edge_bounded_min_net_bps {
+            ensure!(
+                min_net_bps.is_finite() && (-50.0..=200.0).contains(&min_net_bps),
+                "leg1_edge_bounded_min_net_bps must be finite and in [-50, 200]"
+            );
+        }
         Ok(audit)
     }
+
+    /// Apply optional economic edge-bounded Leg-1 IOC limits (reusing [`OneLegRecoveryConfig`])
+    /// while leaving Leg-2 and forced time-stop exits untouched.
+    #[must_use]
+    pub fn bound_pair_limits(&self, ctx: PairLimitContext<'_>) -> (Decimal, Decimal) {
+        if self.leg1_edge_bounded_min_net_bps.is_none() || (ctx.reduce_only && ctx.timed_out) {
+            return (ctx.primary_native_limit, ctx.hedge_native_limit);
+        }
+        let scale = if ctx.primary_price_scale > Decimal::ZERO {
+            ctx.primary_price_scale
+        } else {
+            Decimal::ONE
+        };
+        let rec = OneLegRecoveryConfig {
+            leg1_edge_bounded_min_net_bps: self.leg1_edge_bounded_min_net_bps,
+            ..Default::default()
+        };
+        let (first_buy, first_book, second_book, fallback_eval) = match ctx.first_leg {
+            LegRole::Primary => (
+                ctx.direction_primary_buy,
+                ctx.eval_primary,
+                ctx.hedge_book,
+                ctx.primary_native_limit * scale,
+            ),
+            LegRole::Hedge => (
+                !ctx.direction_primary_buy,
+                ctx.hedge_book,
+                ctx.eval_primary,
+                ctx.hedge_native_limit,
+            ),
+        };
+        let first_touch = if first_buy {
+            first_book.ask_px
+        } else {
+            first_book.bid_px
+        };
+        let second_touch = if first_buy {
+            second_book.bid_px
+        } else {
+            second_book.ask_px
+        };
+        let bounded_eval = if ctx.reduce_only {
+            rec.edge_bounded_leg1_exit_ioc_limit(
+                first_buy,
+                first_touch,
+                second_touch,
+                self.exit_bp,
+                fallback_eval,
+            )
+        } else {
+            let rt_fee_bps = 2.0 * (self.primary.taker_fee_bps + self.hedge.taker_fee_bps);
+            rec.edge_bounded_leg1_ioc_limit(
+                first_buy,
+                first_touch,
+                second_touch,
+                rt_fee_bps,
+                fallback_eval,
+            )
+        };
+        match ctx.first_leg {
+            LegRole::Primary => ((bounded_eval / scale).normalize(), ctx.hedge_native_limit),
+            LegRole::Hedge => (ctx.primary_native_limit, bounded_eval),
+        }
+    }
+}
+
+/// Inputs for [`PairBasisConfig::bound_pair_limits`].
+#[derive(Debug, Clone, Copy)]
+pub struct PairLimitContext<'a> {
+    pub first_leg: LegRole,
+    pub direction_primary_buy: bool,
+    pub reduce_only: bool,
+    pub timed_out: bool,
+    pub eval_primary: &'a NormalizedLegBook,
+    pub hedge_book: &'a NormalizedLegBook,
+    pub primary_price_scale: Decimal,
+    pub primary_native_limit: Decimal,
+    pub hedge_native_limit: Decimal,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
