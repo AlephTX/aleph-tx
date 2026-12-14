@@ -240,21 +240,36 @@ def _reconcile_cycles(cycle_ledger: dict[str, Any], obligations: list[dict[str, 
     cycles = cycle_ledger.get("cycles")
     if not isinstance(cycles, list):
         raise ValueError("invalid cycle_ledger.cycles")
+    unreconciled = dict(status="unreconciled", cycles=[], max_cycle_drawdown_usdc_bounds=None)
     if not cash_ok or status not in ("reconciled", "reconciled_ex_funding"):
-        return dict(status="unreconciled", cycles=[], max_cycle_drawdown_usdc_bounds=None)
+        return unreconciled
     per_cycle: list[dict[str, Any]] = []
+    previous_close_ms = 0
     with localcontext() as context:
         context.prec = 160
         context.traps[Inexact] = True
-        for row in cycles:
+        for index, row in enumerate(cycles):
+            open_ms = row.get("open_ms")
+            close_ms = row.get("close_ms")
+            cycle_index = row.get("cycle_index")
+            if (
+                type(cycle_index) is not int
+                or cycle_index != index
+                or type(open_ms) is not int
+                or type(close_ms) is not int
+                or not 0 < open_ms <= close_ms
+                or previous_close_ms > open_ms
+            ):
+                return unreconciled
+            previous_close_ms = close_ms
             pnl = parse_decimal(str(row["realized_pnl_usd"]), "cycle realized_pnl_usd")
             fee = parse_decimal(str(row["fees_usd"]), "cycle fees_usd")
             per_cycle.append(
                 dict(
-                    cycle_index=int(row["cycle_index"]),
-                    open_ms=ms(int(row["open_ms"])),
+                    cycle_index=cycle_index,
+                    open_ms=open_ms,
                     first_fill_venue_ms=ms(int(row["first_fill_venue_ms"])),
-                    close_ms=ms(int(row["close_ms"])),
+                    close_ms=close_ms,
                     opening_count=int(row["opening_count"]),
                     entries_filled=int(row["entries_filled"]),
                     trade_net=pnl - fee,

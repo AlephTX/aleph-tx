@@ -308,6 +308,62 @@ class Contract(unittest.TestCase):
         self.assertEqual(cycles[0]["funding_usdc_bounds"], ["-0.3", "0.7"])
         self.assertEqual(cycles[1]["funding_usdc_bounds"], ["0", "0"])
 
+    def test_rejects_out_of_order_or_invalid_cycle_indices_while_preserving_cash(self):
+        c0 = {
+            "cycle_index": 0,
+            "open_ms": T - 5000,
+            "first_fill_venue_ms": T - 4000,
+            "close_ms": T,
+            "opening_count": 1,
+            "entries_filled": 1,
+            "realized_pnl_usd": -2.0,
+            "fees_usd": 0.0,
+        }
+        c1 = {
+            "cycle_index": 1,
+            "open_ms": T + 100,
+            "first_fill_venue_ms": T + 100,
+            "close_ms": T + 500,
+            "opening_count": 1,
+            "entries_filled": 1,
+            "realized_pnl_usd": 3.0,
+            "fees_usd": 0.0,
+        }
+        c2 = {
+            "cycle_index": 2,
+            "open_ms": T + 600,
+            "first_fill_venue_ms": T + 600,
+            "close_ms": D - 1000,
+            "opening_count": 1,
+            "entries_filled": 1,
+            "realized_pnl_usd": -2.0,
+            "fees_usd": 0.0,
+        }
+        bad_cases = [
+            # Swapped rows keeping original indices
+            [c0, c2, c1],
+            # Swapped rows renumbered 0,1,2 (timestamps still out of order)
+            [c0, {**c2, "cycle_index": 1}, {**c1, "cycle_index": 2}],
+            # Inverted open_ms > close_ms
+            [{**c0, "open_ms": T + 10, "close_ms": T}],
+            # Boolean cycle_index (isinstance(False, int) trap)
+            [{**c0, "cycle_index": False}],
+        ]
+        for bad_cycles in bad_cases:
+            self.r["report"]["cycle_ledger"] = {
+                "status": "reconciled_ex_funding",
+                "max_cycle_drawdown_usd": 0.0,
+                "cycles": bad_cycles,
+            }
+            res = self.run_case()
+            self.assertTrue(res["cash_complete"])
+            self.assertTrue(res["clock_complete"])
+            self.assertEqual(res["funding_usdc_bounds"], ["-0.3", "0.7"])
+            self.assertFalse(res["cycle_evidence_complete"])
+            self.assertFalse(res["evidence_complete"])
+            self.assertEqual(res["cycle_reconciliation"]["status"], "unreconciled")
+            self.assertIsNone(res["cycle_reconciliation"]["max_cycle_drawdown_usdc_bounds"])
+
     def test_health_independent_of_age(self):
         ok = dict(stats_age_ms=7000, clock_refresh=False, disconnected=False, l2_continuous=True, heartbeat_ok=True)
         h = c.health(
