@@ -298,6 +298,44 @@ pub(crate) async fn fetch_portfolio_account_batch<C: Clock>(
     })
 }
 
+/// Conservative open notional (USD) when a slot misses SHM/REST books on a tick.
+#[must_use]
+pub(crate) fn fallback_open_notional_usd(
+    slot_pos: Decimal,
+    last_arc: Option<&ArcusBookSnapshot>,
+    hl_oracle: Option<Decimal>,
+    max_notional_usd: f64,
+) -> f64 {
+    if slot_pos <= Decimal::ZERO {
+        return 0.0;
+    }
+    let mark = last_arc
+        .map(|b| (b.bid_px + b.ask_px) / Decimal::TWO)
+        .filter(|px| *px > Decimal::ZERO)
+        .or_else(|| hl_oracle.filter(|px| *px > Decimal::ZERO));
+    mark.and_then(|px| (slot_pos * px).to_f64())
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or_else(|| max_notional_usd.max(0.0))
+}
+
+pub(crate) fn add_shm_miss_open(
+    s: &PortfolioSlot,
+    snap: &VenueSnapshot,
+    open: &mut usize,
+    usd: &mut f64,
+) {
+    let pos = snap.inv_arc.abs().max(snap.inv_xyz.abs());
+    if !pos.is_zero() {
+        *open += 1;
+        *usd += fallback_open_notional_usd(
+            pos,
+            s.last_arc_snap.as_ref(),
+            snap.hl_oracle_px,
+            s.cfg.max_notional_usd,
+        );
+    }
+}
+
 /// Evaluated action candidate for one slot in the portfolio loop.
 #[derive(Clone, Copy)]
 pub(crate) struct PortfolioSlotEval<'a> {
@@ -670,102 +708,5 @@ pub(super) fn maybe_emit_portfolio_snapshot(
             lease_ok,
             false,
         ));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn enter(raw: f64, req: f64) -> BasisAction {
-        BasisAction::EnterPairIoc {
-            direction_arcus_buy: true,
-            qty: Decimal::ONE,
-            arcus_limit_px: Decimal::ONE,
-            xyz_limit_px: Decimal::ONE,
-            raw_edge_bp: raw,
-            req_edge_bp: req,
-            brake_scale: 1.0,
-        }
-    }
-
-    fn exit_act() -> BasisAction {
-        BasisAction::ExitPairIoc {
-            direction_arcus_buy: false,
-            qty: Decimal::ONE,
-            arcus_limit_px: Decimal::ONE,
-            xyz_limit_px: Decimal::ONE,
-            timed_out: false,
-        }
-    }
-
-    #[test]
-    fn portfolio_selector_prioritizes_exits_and_highest_surplus_entry_within_cap() {
-        let a0 = enter(18.0, 16.3);
-        let a1 = enter(25.0, 16.3);
-        let a2 = exit_act();
-
-        // Exit beats even a huge +25 bp entry.
-        let evals = [
-            PortfolioSlotEval {
-                slot_idx: 0,
-                action: &a0,
-                clip_usd: 20.0,
-            },
-            PortfolioSlotEval {
-                slot_idx: 1,
-                action: &a1,
-                clip_usd: 20.0,
-            },
-            PortfolioSlotEval {
-                slot_idx: 2,
-                action: &a2,
-                clip_usd: 20.0,
-            },
-        ];
-        assert_eq!(select_best_portfolio_action(&evals, 40.0, 60.0), Some(2));
-
-        // Among entries, picks highest net surplus (+8.7 bp over +1.7 bp).
-        let entries_only = [evals[0], evals[1]];
-        assert_eq!(
-            select_best_portfolio_action(&entries_only, 20.0, 60.0),
-            Some(1)
-        );
-
-        // Respects shared portfolio notional ceiling (current 45 + clip 20 > 60 -> blocked).
-        assert_eq!(
-            select_best_portfolio_action(&entries_only, 45.0, 60.0),
-            None
-        );
-    }
-
-    #[test]
-    fn portfolio_equity_basis_aggregates_sibling_arcus_pnl_without_drift() {
-        let mut t1 = ArcusLegPnlTracker::new(Decimal::ZERO, None);
-        t1.record_fill(true, Decimal::new(1, 0), Decimal::new(100, 0), 0.000225);
-        let mut t2 = ArcusLegPnlTracker::new(Decimal::ZERO, None);
-        t2.record_fill(true, Decimal::new(2, 0), Decimal::new(50, 0), 0.000225);
-        let mut arc_trackers = BTreeMap::new();
-        arc_trackers.insert(7_u16, t1);
-        arc_trackers.insert(11_u16, t2);
-        let basis = PortfolioEquityBasis {
-            scope: "test".into(),
-            allocated: 150.0,
-            limit_pct: 0.033,
-            initial_hl_equity: Decimal::new(50, 0),
-            arc_trackers,
-        };
-        let mut mids = BTreeMap::new();
-        mids.insert(7_u16, Decimal::new(102, 0));
-        mids.insert(11_u16, Decimal::new(51, 0));
-
-        let sib_for_7 = basis.other_arc_pnl_usd(7, &mids).unwrap();
-        assert!((sib_for_7 - 1.9775).abs() < 1e-6);
-
-        let (total, hl_delta, arc_total) =
-            basis.total_equity(Decimal::new(4850, 2), &mids).unwrap();
-        assert!((hl_delta + 1.5).abs() < 1e-6);
-        assert!((arc_total - 3.955).abs() < 1e-6);
-        assert!((total - 152.455).abs() < 1e-6);
     }
 }

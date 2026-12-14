@@ -23,8 +23,8 @@ use super::portfolio_preflight::{
 };
 use super::portfolio_state::{
     PortfolioAccountBatch, PortfolioEquityBasis, PortfolioHeartbeatTracker, PortfolioSlot,
-    SharedPortfolioState, choose_and_release_portfolio_slot, fetch_portfolio_account_batch,
-    maybe_emit_portfolio_snapshot, slot_shutdown_ids,
+    SharedPortfolioState, add_shm_miss_open, choose_and_release_portfolio_slot,
+    fetch_portfolio_account_batch, maybe_emit_portfolio_snapshot, slot_shutdown_ids,
 };
 use super::preflight::LiveHandles;
 use super::risk::{
@@ -423,6 +423,7 @@ async fn run_portfolio_loop(
         for slot in slots.iter_mut() {
             let snap: VenueSnapshot =
                 batch.snapshot_for(slot.arc_market.market_id, &slot.cfg.hl_coin)?;
+            let slot_pos = snap.inv_arc.abs().max(snap.inv_xyz.abs());
             let books = if let Some(shm) = slot.shm_feed.as_mut() {
                 shm.read_books(&slot.cfg, eval_now_ms)
             } else {
@@ -432,6 +433,7 @@ async fn run_portfolio_loop(
             };
             let Some((arc, hl, hl_rx)) = books else {
                 hb_tracker.record_shm_miss();
+                add_shm_miss_open(slot, &snap, &mut open_slots, &mut total_notional_usd);
                 slot_valuations.push(None);
                 slot_actions.push(None);
                 continue;
@@ -459,7 +461,6 @@ async fn run_portfolio_loop(
                     eval_now_ms,
                 );
             }
-            let slot_pos = snap.inv_arc.abs().max(snap.inv_xyz.abs());
             if !slot_pos.is_zero() {
                 open_slots += 1;
                 hb_tracker.record_open_slot(

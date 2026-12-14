@@ -541,3 +541,119 @@ fn portfolio_heartbeat_tracker_records_peak_edge_holds_and_resets() {
     assert_eq!(empty.open_pos, "none");
     assert!(empty.holds.is_empty());
 }
+
+#[test]
+fn fallback_open_notional_preserves_cap_on_transient_shm_miss() {
+    use crate::runtime::runners::arcus_xyz::portfolio_state::fallback_open_notional_usd;
+    use crate::strategy::arcus_xyz_basis::ArcusBookSnapshot;
+
+    let last = ArcusBookSnapshot {
+        bid_px: Decimal::new(32500, 2),
+        bid_sz: Decimal::ONE,
+        ask_px: Decimal::new(32520, 2),
+        ask_sz: Decimal::ONE,
+        source_ms: 1000,
+        receipt_ms: 1000,
+    };
+    let from_last = fallback_open_notional_usd(Decimal::new(1, 1), Some(&last), None, 40.0);
+    assert!((from_last - 32.51).abs() < 1e-6);
+    let from_oracle =
+        fallback_open_notional_usd(Decimal::new(1, 1), None, Some(Decimal::new(32000, 2)), 40.0);
+    assert!((from_oracle - 32.0).abs() < 1e-6);
+    let conservative = fallback_open_notional_usd(Decimal::new(1, 1), None, None, 40.0);
+    assert!((conservative - 40.0).abs() < 1e-6);
+    assert_eq!(
+        fallback_open_notional_usd(Decimal::ZERO, Some(&last), None, 40.0),
+        0.0
+    );
+}
+
+#[test]
+fn portfolio_selector_prioritizes_exits_and_highest_surplus_entry_within_cap() {
+    use crate::runtime::runners::arcus_xyz::portfolio_state::{
+        PortfolioSlotEval, select_best_portfolio_action,
+    };
+    use crate::strategy::arcus_xyz_basis::BasisAction;
+
+    let a0 = BasisAction::EnterPairIoc {
+        direction_arcus_buy: true,
+        qty: Decimal::ONE,
+        arcus_limit_px: Decimal::ONE,
+        xyz_limit_px: Decimal::ONE,
+        raw_edge_bp: 18.0,
+        req_edge_bp: 16.3,
+        brake_scale: 1.0,
+    };
+    let a1 = BasisAction::EnterPairIoc {
+        direction_arcus_buy: true,
+        qty: Decimal::ONE,
+        arcus_limit_px: Decimal::ONE,
+        xyz_limit_px: Decimal::ONE,
+        raw_edge_bp: 25.0,
+        req_edge_bp: 16.3,
+        brake_scale: 1.0,
+    };
+    let a2 = BasisAction::ExitPairIoc {
+        direction_arcus_buy: false,
+        qty: Decimal::ONE,
+        arcus_limit_px: Decimal::ONE,
+        xyz_limit_px: Decimal::ONE,
+        timed_out: false,
+    };
+    let evals = [
+        PortfolioSlotEval {
+            slot_idx: 0,
+            action: &a0,
+            clip_usd: 20.0,
+        },
+        PortfolioSlotEval {
+            slot_idx: 1,
+            action: &a1,
+            clip_usd: 20.0,
+        },
+        PortfolioSlotEval {
+            slot_idx: 2,
+            action: &a2,
+            clip_usd: 20.0,
+        },
+    ];
+    assert_eq!(select_best_portfolio_action(&evals, 40.0, 60.0), Some(2));
+    let entries_only = [evals[0], evals[1]];
+    assert_eq!(
+        select_best_portfolio_action(&entries_only, 20.0, 60.0),
+        Some(1)
+    );
+    assert_eq!(
+        select_best_portfolio_action(&entries_only, 45.0, 60.0),
+        None
+    );
+}
+
+#[test]
+fn portfolio_equity_basis_aggregates_sibling_arcus_pnl_without_drift() {
+    use crate::runtime::runners::arcus_xyz::portfolio_state::PortfolioEquityBasis;
+    use crate::strategy::arcus_xyz_basis::ArcusLegPnlTracker;
+
+    let mut t1 = ArcusLegPnlTracker::new(Decimal::ZERO, None);
+    t1.record_fill(true, Decimal::new(1, 0), Decimal::new(100, 0), 0.000225);
+    let mut t2 = ArcusLegPnlTracker::new(Decimal::ZERO, None);
+    t2.record_fill(true, Decimal::new(2, 0), Decimal::new(50, 0), 0.000225);
+    let mut arc_trackers = BTreeMap::new();
+    arc_trackers.insert(7_u16, t1);
+    arc_trackers.insert(11_u16, t2);
+    let basis = PortfolioEquityBasis {
+        scope: "test".into(),
+        allocated: 150.0,
+        limit_pct: 0.033,
+        initial_hl_equity: Decimal::new(50, 0),
+        arc_trackers,
+    };
+    let mut mids = BTreeMap::new();
+    mids.insert(7_u16, Decimal::new(102, 0));
+    mids.insert(11_u16, Decimal::new(51, 0));
+    assert!((basis.other_arc_pnl_usd(7, &mids).unwrap() - 1.9775).abs() < 1e-6);
+    let (total, hl_delta, arc_total) = basis.total_equity(Decimal::new(4850, 2), &mids).unwrap();
+    assert!((hl_delta + 1.5).abs() < 1e-6);
+    assert!((arc_total - 3.955).abs() < 1e-6);
+    assert!((total - 152.455).abs() < 1e-6);
+}
