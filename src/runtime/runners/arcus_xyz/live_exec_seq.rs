@@ -331,6 +331,14 @@ pub(crate) async fn execute_sequential_hl_first(
             ctx.cfg.total_roundtrip_fee_bps(),
             m.xyz_limit_px,
         )
+    } else if !m.timed_out {
+        ctx.cfg.oneleg_recovery.edge_bounded_leg1_exit_ioc_limit(
+            hl_is_buy,
+            m.hl_touch,
+            m.arc_touch,
+            ctx.cfg.exit_bp,
+            m.xyz_limit_px,
+        )
     } else {
         m.xyz_limit_px
     };

@@ -202,7 +202,10 @@ pub(crate) async fn dispatch_live_action(
             ..
         } => {
             state.consecutive_residual_rejects = 0;
-            let reduce_only = matches!(action, BasisAction::ExitPairIoc { .. });
+            let (reduce_only, timed_out) = match action {
+                BasisAction::ExitPairIoc { timed_out, .. } => (true, timed_out),
+                _ => (false, false),
+            };
             let q = quantize_shared_base_qty(
                 qty,
                 ctx.handles.arc_market.step_size,
@@ -247,6 +250,7 @@ pub(crate) async fn dispatch_live_action(
             let meta = PairOrderMeta {
                 direction_arcus_buy,
                 reduce_only,
+                timed_out,
                 q,
                 arc_cid,
                 hl_cloid,

@@ -222,6 +222,7 @@ async fn check_hl_first_unwind(block_unwind_signer: bool) {
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
         reduce_only: false,
+        timed_out: false,
         q: d("0.5"),
         arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
         hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
@@ -379,6 +380,7 @@ async fn check_arcus_first_unwind(fault: ArcusFirstFault) {
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
         reduce_only: false,
+        timed_out: false,
         q: d("0.5"),
         arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
         hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
@@ -585,6 +587,7 @@ async fn seq_and_pair_typestate_exposure_is_unclamped_and_values_at_ref_touch() 
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
         reduce_only: false,
+        timed_out: false,
         q: d("1.0"),
         arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
         hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),

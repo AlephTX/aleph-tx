@@ -1,27 +1,34 @@
 //! Preflight, check, and fail-closed shutdown for single-process multi-symbol
 //! `Arcus <-> TradeXYZ` portfolio mode.
 
+use super::budget::record_multi_bucket_rate_limit;
 use super::live_shutdown::{
     finish_shutdown_verification, is_graceful_signal, poll_shutdown_open_orders_settled,
 };
 use super::portfolio_config::ArcusXyzPortfolioConfig;
-use super::portfolio_state::fetch_portfolio_account_batch;
+use super::portfolio_state::{
+    PortfolioAccountBatch, PortfolioSlot, SharedPortfolioState, fetch_portfolio_account_batch,
+};
 use super::preflight::{
     LiveHandles, ensure_account_time, ensure_preflight_tail_risk, validate_flat_start,
 };
 use super::risk::{account_locks, account_scopes};
-use super::venues::ARCUS_DMS_TRACK_ID;
-use super::{parse_networks, read_env, resolve_hl_trading_account};
+use super::venues::{ARCUS_DMS_TRACK_ID, BudgetVenue, tag_venue_err, venue_from_error};
+use super::{parse_networks, read_env, resolve_hl_trading_account, utc_day_from_clock};
 use crate::exchanges::arcus::{
-    Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, Market as ArcusMarket,
+    Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, HistoryWindow,
+    Market as ArcusMarket,
 };
 use crate::exchanges::hyperliquid::{
     CancelAction, CancelWire, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading,
     HyperliquidWsExecSession, PerpMarket, SharedNoncePool, aggregate_multi_dex_equity,
     aggregate_multi_dex_margin_used,
 };
-use crate::execution::CancelLeaseSupervisor;
-use crate::runtime::app_harness::{PreflightReport, disarm_arcus_dms_lease};
+use crate::execution::{CancelLeaseSupervisor, DmsTrackStatus};
+use crate::order_budget::looks_like_rate_limit_error;
+use crate::runtime::app_harness::{
+    PreflightReport, clock_to_monotonic_instant, disarm_arcus_dms_lease, renew_arcus_dms_lease,
+};
 use crate::runtime::runners::common_preflight::validate_arcus_market_preflight;
 use crate::strategy::arcus_xyz_basis::{
     ArcusLegPnlTracker, ArcusXyzBasisConfig, BasisJournal, BasisJournalEvent, ShutdownDisposition,
@@ -513,4 +520,195 @@ pub(super) async fn handle_portfolio_shutdown(
             bail!("portfolio shutdown unverified ({reason}) after {sig}")
         }
     }
+}
+
+const PORTFOLIO_LEASE_RECOVERY_BASE_MS: u64 = 3_000;
+const PORTFOLIO_LEASE_RECOVERY_MAX_MS: u64 = 15_000;
+
+/// Maintains the account-wide Arcus DMS cancel lease for multi-symbol portfolio mode, including
+/// fail-closed reconciliation & auto-recovery whenever a transient `/v1/scheduleCancel` error
+/// invalidates the lease (so open positions continue evaluating `ExitPairIoc` uninterrupted while
+/// entries automatically resume once Arcus is verified clean).
+pub(super) async fn maintain_portfolio_cancel_lease<C: Clock>(
+    p_cfg: &ArcusXyzPortfolioConfig,
+    handles: &LiveHandles,
+    slots: &[PortfolioSlot],
+    shared: &mut SharedPortfolioState,
+    mids: &mut BTreeMap<u16, Decimal>,
+    clock: &C,
+) -> Result<Option<PortfolioAccountBatch>> {
+    if !p_cfg.base.require_arcus_cancel_lease {
+        return Ok(None);
+    }
+    let now_inst = clock_to_monotonic_instant(clock);
+    let today = utc_day_from_clock(clock);
+    if shared
+        .dms_supervisor
+        .needs_renewal(ARCUS_DMS_TRACK_ID, now_inst)
+    {
+        match renew_arcus_dms_lease(
+            &handles.arc_trading,
+            &mut shared.dms_supervisor,
+            ARCUS_DMS_TRACK_ID,
+            None,
+            clock,
+            today,
+        )
+        .await
+        {
+            Ok(()) => {
+                shared.consecutive_lease_errors = 0;
+                shared.last_lease_recovery_mono_ns = None;
+            }
+            Err(err) => {
+                let err_msg = format!("{err:#}");
+                if looks_like_rate_limit_error(&err_msg) {
+                    shared.arcus_order_rate_limited = true;
+                    let _ = record_multi_bucket_rate_limit(
+                        BudgetVenue::Arcus,
+                        "portfolio_cancel_lease_renew",
+                        clock.now_unix_ms(),
+                        &mut shared.order_budget,
+                    );
+                }
+                tracing::warn!(
+                    error = %err,
+                    "portfolio DMS lease renewal failed; entering fail-closed recovery"
+                );
+            }
+        }
+    }
+    let check_inst = clock_to_monotonic_instant(clock);
+    let check_day = utc_day_from_clock(clock);
+    match shared
+        .dms_supervisor
+        .status(ARCUS_DMS_TRACK_ID, check_inst, check_day)
+    {
+        Some(DmsTrackStatus::DailyFireLimitReached) => {
+            let _ = shared.halt_gate.record_sticky_breach(
+                clock.now_unix_ms() as i64,
+                "portfolio_dms_daily_fire_limit_reached",
+            );
+            bail!("portfolio DMS daily fire limit reached");
+        }
+        Some(DmsTrackStatus::RequiresReconciliation) => {
+            let now_mono = clock.now_monotonic_ns().0;
+            let shift = shared.consecutive_lease_errors.saturating_sub(1).min(3);
+            let backoff_ms = PORTFOLIO_LEASE_RECOVERY_BASE_MS
+                .saturating_mul(1_u64 << shift)
+                .min(PORTFOLIO_LEASE_RECOVERY_MAX_MS);
+            if shared.last_lease_recovery_mono_ns.is_some_and(|prev| {
+                now_mono.saturating_sub(prev) < backoff_ms.saturating_mul(1_000_000)
+            }) {
+                return Ok(None);
+            }
+            shared.last_lease_recovery_mono_ns = Some(now_mono);
+            match recover_portfolio_cancel_lease(p_cfg, handles, slots, shared, mids, clock).await {
+                Ok(batch) => {
+                    shared.consecutive_lease_errors = 0;
+                    shared.last_lease_recovery_mono_ns = None;
+                    tracing::info!("portfolio_cancel_lease_recovered");
+                    Ok(Some(batch))
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if looks_like_rate_limit_error(&msg)
+                        && let Some(venue) = venue_from_error(&err)
+                    {
+                        let _ = record_multi_bucket_rate_limit(
+                            venue,
+                            "portfolio_cancel_lease_recovery",
+                            clock.now_unix_ms(),
+                            &mut shared.order_budget,
+                        );
+                    }
+                    shared.consecutive_lease_errors =
+                        shared.consecutive_lease_errors.saturating_add(1);
+                    tracing::warn!(
+                        error = %err,
+                        consecutive = shared.consecutive_lease_errors,
+                        next_retry_ms = PORTFOLIO_LEASE_RECOVERY_BASE_MS
+                            .saturating_mul(1_u64 << shared.consecutive_lease_errors.saturating_sub(1).min(3))
+                            .min(PORTFOLIO_LEASE_RECOVERY_MAX_MS),
+                        "portfolio DMS lease recovery failed"
+                    );
+                    if shared.daily_loss.risk_scale() <= 0.0 {
+                        return Err(err);
+                    }
+                    Ok(None)
+                }
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn recover_portfolio_cancel_lease<C: Clock>(
+    p_cfg: &ArcusXyzPortfolioConfig,
+    handles: &LiveHandles,
+    slots: &[PortfolioSlot],
+    shared: &mut SharedPortfolioState,
+    mids: &mut BTreeMap<u16, Decimal>,
+    clock: &C,
+) -> Result<PortfolioAccountBatch> {
+    handles
+        .arc_trading
+        .cancel_all_acknowledged(None)
+        .await
+        .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))
+        .context("cancel all Arcus orders during portfolio lease recovery")?;
+    let arc_open = handles
+        .arc_info
+        .open_orders(
+            &handles.arc_account,
+            &HistoryWindow {
+                limit: Some(1_000),
+                ..HistoryWindow::default()
+            },
+        )
+        .await
+        .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))
+        .context("verify Arcus open orders cleared during portfolio lease recovery")?;
+    ensure!(
+        arc_open.is_empty(),
+        "Arcus still has {} open order(s) during portfolio CancelLease recovery",
+        arc_open.len()
+    );
+    let batch = fetch_portfolio_account_batch(handles, &p_cfg.base.hl_dex, clock).await?;
+    for slot in slots {
+        let snap = batch.snapshot_for(slot.arc_market.market_id, &slot.cfg.hl_coin)?;
+        ensure!(
+            snap.inv_arc == slot.engine.inv_arc() && snap.inv_xyz == slot.engine.inv_xyz(),
+            "portfolio lease recovery position mismatch on {}: arc {}/{} xyz {}/{}",
+            slot.cfg.arcus_symbol,
+            snap.inv_arc,
+            slot.engine.inv_arc(),
+            snap.inv_xyz,
+            slot.engine.inv_xyz()
+        );
+        if !mids.contains_key(&slot.arc_market.market_id)
+            && let Some(last) = &slot.last_arc_snap
+        {
+            mids.insert(
+                slot.arc_market.market_id,
+                (last.bid_px + last.ask_px) / Decimal::TWO,
+            );
+        }
+    }
+    let (eq, _, _) = shared.basis.total_equity(batch.hl_equity, mids)?;
+    shared.session_eq = eq;
+    let today = utc_day_from_clock(clock);
+    shared.daily_loss.check(eq, today)?;
+    shared.dms_supervisor.mark_reconciled(ARCUS_DMS_TRACK_ID)?;
+    renew_arcus_dms_lease(
+        &handles.arc_trading,
+        &mut shared.dms_supervisor,
+        ARCUS_DMS_TRACK_ID,
+        None,
+        clock,
+        today,
+    )
+    .await
+    .map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
+    Ok(batch)
 }

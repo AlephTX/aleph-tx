@@ -64,6 +64,7 @@ pub(super) struct SharedPortfolioState {
     pub(super) session_eq: f64,
     pub(super) consecutive_poll_errors: u32,
     pub(super) consecutive_lease_errors: u32,
+    pub(super) last_lease_recovery_mono_ns: Option<u64>,
     pub(super) consecutive_residual_rejects: u32,
     pub(super) arcus_order_rate_limited: bool,
     pub(super) hl_order_rate_limited: bool,
@@ -74,9 +75,9 @@ pub(super) struct SharedPortfolioState {
 /// per-market Arcus PnL trackers across all active symbol slots.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PortfolioEquityBasis {
-    scope: String,
-    allocated: f64,
-    limit_pct: f64,
+    pub(super) scope: String,
+    pub(super) allocated: f64,
+    pub(super) limit_pct: f64,
     #[serde(with = "rust_decimal::serde::str")]
     pub(crate) initial_hl_equity: Decimal,
     pub(crate) arc_trackers: BTreeMap<u16, ArcusLegPnlTracker>,
@@ -370,6 +371,7 @@ pub(crate) struct PortfolioHeartbeatTracker {
     pub(crate) best_edge_bps: f64,
     pub(crate) best_edge_sym: String,
     pub(crate) last_edges: BTreeMap<String, f64>,
+    pub(crate) open_positions: BTreeMap<String, (Decimal, f64)>,
     pub(crate) hold_reasons: BTreeMap<&'static str, u64>,
 }
 
@@ -382,6 +384,7 @@ pub(crate) struct PortfolioHeartbeatSummary {
     pub(crate) best_edge_sym: String,
     pub(crate) best_edge_bps: f64,
     pub(crate) edges: String,
+    pub(crate) open_pos: String,
     pub(crate) holds: String,
 }
 
@@ -423,6 +426,31 @@ impl PortfolioHeartbeatTracker {
         }
     }
 
+    pub(crate) fn record_open_slot(
+        &mut self,
+        symbol: &str,
+        inv_arc: Decimal,
+        arc_bid: Decimal,
+        arc_ask: Decimal,
+        hl_bid: Decimal,
+        hl_ask: Decimal,
+    ) {
+        let mid = ((arc_bid + arc_ask) / Decimal::TWO).to_f64().unwrap_or(0.0);
+        if !mid.is_finite() || mid <= 0.0 || inv_arc.is_zero() {
+            return;
+        }
+        let close_edge_bp = if inv_arc > Decimal::ZERO {
+            (arc_bid - hl_ask).to_f64().unwrap_or(0.0) / mid * 10_000.0
+        } else {
+            (hl_bid - arc_ask).to_f64().unwrap_or(0.0) / mid * 10_000.0
+        };
+        if close_edge_bp.is_finite() {
+            let short_sym = symbol.strip_suffix("-USD").unwrap_or(symbol);
+            self.open_positions
+                .insert(short_sym.to_owned(), (inv_arc, close_edge_bp));
+        }
+    }
+
     pub(crate) fn record_dispatch(&mut self) {
         self.dispatches = self.dispatches.saturating_add(1);
     }
@@ -449,6 +477,15 @@ impl PortfolioHeartbeatTracker {
             .map(|(k, v)| format!("{k}:{v}"))
             .collect::<Vec<_>>()
             .join(",");
+        let open_pos = if self.open_positions.is_empty() {
+            "none".into()
+        } else {
+            self.open_positions
+                .iter()
+                .map(|(s, (inv, e))| format!("{s}:{inv:+}({e:+.1}bp)"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         let out = PortfolioHeartbeatSummary {
             ticks: self.ticks,
             shm_ok_pct,
@@ -460,6 +497,7 @@ impl PortfolioHeartbeatTracker {
             },
             best_edge_bps: (self.best_edge_bps * 100.0).round() / 100.0,
             edges,
+            open_pos,
             holds,
         };
         self.ticks = 0;
@@ -468,6 +506,7 @@ impl PortfolioHeartbeatTracker {
         self.dispatches = 0;
         self.best_edge_bps = 0.0;
         self.last_edges.clear();
+        self.open_positions.clear();
         self.hold_reasons.clear();
         out
     }
@@ -477,6 +516,7 @@ impl PortfolioHeartbeatTracker {
         &mut self,
         slots: usize,
         open_slots: usize,
+        lease_ok: bool,
         arc_eq: f64,
         hl_eq: f64,
         session_eq: f64,
@@ -486,6 +526,7 @@ impl PortfolioHeartbeatTracker {
         tracing::info!(
             slots,
             open_slots,
+            lease_ok,
             arc_eq = (arc_eq * 100.0).round() / 100.0,
             hl_eq = (hl_eq * 100.0).round() / 100.0,
             session_eq = (session_eq * 100.0).round() / 100.0,
@@ -495,6 +536,7 @@ impl PortfolioHeartbeatTracker {
             dispatches = hb.dispatches,
             best_edge_sym = %hb.best_edge_sym,
             best_edge_bps = hb.best_edge_bps,
+            open_pos = %hb.open_pos,
             edges = %hb.edges,
             holds = %hb.holds,
             "portfolio_heartbeat"
@@ -624,6 +666,14 @@ mod tests {
         );
         tr.record_shm_miss();
         tr.record_dispatch();
+        tr.record_open_slot(
+            "NBIS-USD",
+            Decimal::new(23, 2),
+            Decimal::new(8640, 2),
+            Decimal::new(8642, 2),
+            Decimal::new(8636, 2),
+            Decimal::new(8638, 2),
+        );
 
         let s = tr.drain_summary();
         assert_eq!(s.ticks, 1);
@@ -632,11 +682,13 @@ mod tests {
         assert!(s.best_edge_bps > 12.0 && s.best_edge_bps < 14.0);
         assert!((s.shm_ok_pct - 66.7).abs() < 0.2);
         assert!(s.edges.contains("MU:") && s.edges.contains("SNDK:"));
+        assert!(s.open_pos.contains("NBIS:+0.23(+2.3bp)"));
         assert!(s.holds.contains("below_entry:1") && s.holds.contains("persist_waiting:1"));
 
         let empty = tr.drain_summary();
         assert_eq!(empty.ticks, 0);
         assert_eq!(empty.best_edge_sym, "none");
+        assert_eq!(empty.open_pos, "none");
         assert!(empty.holds.is_empty());
     }
 }

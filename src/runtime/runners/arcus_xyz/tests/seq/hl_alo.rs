@@ -15,6 +15,7 @@ fn make_alo_entry_meta(journal: &BasisJournal, val: &Valuation) -> PairOrderMeta
     PairOrderMeta {
         direction_arcus_buy: true,
         reduce_only: false,
+        timed_out: false,
         q: Decimal::ONE,
         arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
         hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),

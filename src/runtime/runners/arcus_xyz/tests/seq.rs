@@ -147,6 +147,9 @@ struct MockVenueState {
     hl_require_arcus_before_oid_found: bool,
     hl_oid_lookup_hits: u32,
     hl_reject_ioc: bool,
+    hl_last_limit_px: Option<Decimal>,
+    arc_fail_schedule_cancel_remaining: u32,
+    arc_cancel_all_hits: u32,
     hl_info_counts: HashMap<String, u32>,
 }
 
@@ -441,6 +444,34 @@ async fn spawn_test_servers(
                 }
             }
             "/v1/openOrders" => (200, "OK", json!({"orders": []}).to_string()),
+            "/v1/cancelAllOrders" => {
+                m_arc.lock().unwrap().arc_cancel_all_hits += 1;
+                (
+                    202,
+                    "Accepted",
+                    json!({"status": "CANCEL_ALL_ACKNOWLEDGED"}).to_string(),
+                )
+            }
+            "/v1/scheduleCancel" => {
+                let mut g = m_arc.lock().unwrap();
+                if g.arc_fail_schedule_cancel_remaining > 0 {
+                    g.arc_fail_schedule_cancel_remaining -= 1;
+                    (503, "Service Unavailable", r#"{"error":"transient"}"#.to_owned())
+                } else {
+                    let v: Value = serde_json::from_str(body).unwrap_or_default();
+                    (
+                        200,
+                        "OK",
+                        json!({
+                            "address": ACCOUNT_ADDR,
+                            "accountIndex": 0,
+                            "time": v["time"],
+                            "status": if v["time"].is_null() { "disarmed" } else { "scheduled" }
+                        })
+                        .to_string(),
+                    )
+                }
+            }
             "/v1/orders" => (200, "OK", json!({"orders": m_arc.lock().unwrap().arc_orders}).to_string()),
             "/v1/fills" => {
                 let mut venue = m_arc.lock().unwrap();
@@ -557,6 +588,7 @@ async fn spawn_test_servers(
                 let oid = 9000 + seq_hl.fetch_add(1, Ordering::Relaxed);
                 let mut g = m_hl.lock().unwrap();
                 g.hl_placed.push((is_buy, ro, qty));
+                g.hl_last_limit_px = ord["p"].as_str().and_then(|s| s.parse::<Decimal>().ok());
                 if let Some(arrived) = &g.hl_order_arrived {
                     arrived.notify_one();
                 }

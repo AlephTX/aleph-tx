@@ -35,6 +35,7 @@ use serde_json::json;
 pub(crate) struct PairOrderMeta {
     pub(crate) direction_arcus_buy: bool,
     pub(crate) reduce_only: bool,
+    pub(crate) timed_out: bool,
     pub(crate) q: Decimal,
     pub(crate) arc_cid: String,
     pub(crate) hl_cloid: String,

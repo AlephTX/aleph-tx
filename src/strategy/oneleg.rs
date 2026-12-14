@@ -136,6 +136,9 @@ pub struct OneLegRecoveryConfig {
 
 /// Hard safety cap (bps from Leg-1 touch) for dynamic edge-bounded Leg-1 IOC limits.
 pub const MAX_EDGE_BOUNDED_LEG1_SLIP_BPS: f64 = 35.0;
+/// Maximum adverse slip (bps beyond configured `exit_bp`) allowed on non-timed-out Leg-1 IOC exits
+/// when dynamic edge-bounded limits are enabled.
+pub const EXIT_EDGE_TOLERANCE_BPS: f64 = 2.0;
 
 impl OneLegRecoveryConfig {
     /// Whether `SequentialBounded` HL-first dispatch should attempt a passive `HlTif::Alo`
@@ -189,6 +192,49 @@ impl OneLegRecoveryConfig {
             let slip_floor = (leg1_touch * (Decimal::ONE - max_slip_d)).max(Decimal::ZERO);
             let bounded = econ_floor.max(slip_floor);
             bounded.normalize()
+        }
+    }
+
+    /// Compute the edge-bounded Leg-1 IOC limit for a **non-timed-out** `exit_pair` order when
+    /// `leg1_edge_bounded_min_net_bps` is configured, preventing wide static `slippage_bps` fills
+    /// during HL speedbump jumps while never loosening past `fallback_limit`.
+    #[must_use]
+    pub fn edge_bounded_leg1_exit_ioc_limit(
+        &self,
+        leg1_is_buy: bool,
+        leg1_touch: Decimal,
+        hedge_touch: Decimal,
+        exit_bp: f64,
+        fallback_limit: Decimal,
+    ) -> Decimal {
+        if self.leg1_edge_bounded_min_net_bps.is_none()
+            || !exit_bp.is_finite()
+            || leg1_touch <= Decimal::ZERO
+            || hedge_touch <= Decimal::ZERO
+            || fallback_limit <= Decimal::ZERO
+        {
+            return fallback_limit;
+        }
+        let floor_bps = (exit_bp - EXIT_EDGE_TOLERANCE_BPS) / 10_000.0;
+        let Some(floor_d) = Decimal::from_f64_retain(floor_bps) else {
+            return fallback_limit;
+        };
+        if leg1_is_buy {
+            let econ_ceil = (hedge_touch * (Decimal::ONE - floor_d)).max(Decimal::ZERO);
+            let bounded = econ_ceil.min(fallback_limit);
+            if bounded > Decimal::ZERO {
+                bounded.normalize()
+            } else {
+                fallback_limit
+            }
+        } else {
+            let econ_floor = (hedge_touch * (Decimal::ONE + floor_d)).max(Decimal::ZERO);
+            let bounded = econ_floor.max(fallback_limit);
+            if bounded > Decimal::ZERO {
+                bounded.normalize()
+            } else {
+                fallback_limit
+            }
         }
     }
 }
@@ -628,6 +674,48 @@ mod tests {
         assert!(
             sell_narrow > d("230.05") && sell_narrow > d("229.80"),
             "sell narrowed spread must stay above touch ({sell_narrow})"
+        );
+    }
+
+    #[test]
+    fn edge_bounded_leg1_exit_ioc_limit_caps_adverse_exit_slippage() {
+        let cfg = OneLegRecoveryConfig {
+            leg1_edge_bounded_min_net_bps: Some(2.0),
+            ..Default::default()
+        };
+        // Live NBIS 19:02:04Z case: HL ask=86.370, Arcus bid=86.390, static 12 bp limit=86.473.
+        // Non-timed-out exit caps buy at arc_bid * (1 + 2bp) = 86.407278 instead of 86.473!
+        let buy_exit =
+            cfg.edge_bounded_leg1_exit_ioc_limit(true, d("86.370"), d("86.390"), 0.0, d("86.473"));
+        assert!(
+            buy_exit > d("86.40") && buy_exit < d("86.41"),
+            "expected bounded buy exit ~86.407, got {buy_exit}"
+        );
+        // Never loosens past static fallback_limit when exit edge is already huge (+20 bp).
+        let buy_wide =
+            cfg.edge_bounded_leg1_exit_ioc_limit(true, d("100.00"), d("100.20"), 0.0, d("100.12"));
+        assert_eq!(buy_wide, d("100.12"));
+
+        // Sell HL exit (closing Arcus short / HL long): Arcus ask=100.00, HL bid=100.02,
+        // static 12 bp limit=99.90 -> floored at 100.00 * (1 - 2bp) = 99.98!
+        let sell_exit =
+            cfg.edge_bounded_leg1_exit_ioc_limit(false, d("100.02"), d("100.00"), 0.0, d("99.90"));
+        assert!(
+            (sell_exit - d("99.98")).abs() < d("0.0001"),
+            "expected bounded sell exit ~99.98, got {sell_exit}"
+        );
+
+        // Disabled when `leg1_edge_bounded_min_net_bps` is None -> returns fallback unchanged.
+        let disabled = OneLegRecoveryConfig::default();
+        assert_eq!(
+            disabled.edge_bounded_leg1_exit_ioc_limit(
+                true,
+                d("86.370"),
+                d("86.390"),
+                0.0,
+                d("86.473")
+            ),
+            d("86.473")
         );
     }
 }

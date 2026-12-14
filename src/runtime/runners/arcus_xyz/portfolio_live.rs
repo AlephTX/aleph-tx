@@ -18,7 +18,9 @@ use super::live_gates::{
 use super::live_reconcile::{LiveMutableState, LiveStaticCtx};
 use super::live_shutdown::finish_post_lease_result;
 use super::portfolio_config::ArcusXyzPortfolioConfig;
-use super::portfolio_preflight::{handle_portfolio_shutdown, load_portfolio_and_preflight};
+use super::portfolio_preflight::{
+    handle_portfolio_shutdown, load_portfolio_and_preflight, maintain_portfolio_cancel_lease,
+};
 use super::portfolio_state::{
     PortfolioAccountBatch, PortfolioEquityBasis, PortfolioHeartbeatTracker, PortfolioSlot,
     PortfolioSlotEval, SharedPortfolioState, fetch_portfolio_account_batch,
@@ -243,6 +245,7 @@ pub async fn run_portfolio_canary(
         session_eq,
         consecutive_poll_errors: 0,
         consecutive_lease_errors: 0,
+        last_lease_recovery_mono_ns: None,
         consecutive_residual_rejects: 0,
         arcus_order_rate_limited: false,
         hl_order_rate_limited: false,
@@ -340,27 +343,10 @@ async fn run_portfolio_loop(
             .await?;
             break;
         }
-        if base.require_arcus_cancel_lease {
-            let now_inst = clock_to_monotonic_instant(clock);
-            let today = utc_day_from_clock(clock);
-            if shared
-                .dms_supervisor
-                .needs_renewal(ARCUS_DMS_TRACK_ID, now_inst)
-                && let Err(err) = renew_arcus_dms_lease(
-                    &handles.arc_trading,
-                    &mut shared.dms_supervisor,
-                    ARCUS_DMS_TRACK_ID,
-                    None,
-                    clock,
-                    today,
-                )
-                .await
-            {
-                shared.consecutive_lease_errors = shared.consecutive_lease_errors.saturating_add(1);
-                tracing::warn!(error = %err, consecutive = shared.consecutive_lease_errors, "portfolio DMS lease renewal failed");
-            } else {
-                shared.consecutive_lease_errors = 0;
-            }
+        if let Some(batch) =
+            maintain_portfolio_cancel_lease(p_cfg, handles, slots, shared, &mut mids, clock).await?
+        {
+            cached_batch = Some(batch);
         }
 
         let now_mono_ns = clock.now_monotonic_ns().0;
@@ -472,6 +458,14 @@ async fn run_portfolio_loop(
             let slot_pos = snap.inv_arc.abs().max(snap.inv_xyz.abs());
             if !slot_pos.is_zero() {
                 open_slots += 1;
+                hb_tracker.record_open_slot(
+                    &slot.cfg.arcus_symbol,
+                    snap.inv_arc,
+                    arc.bid_px,
+                    arc.ask_px,
+                    hl.bbo.bid,
+                    hl.bbo.ask,
+                );
             }
             total_notional_usd += (slot_pos * arc_mid).to_f64().unwrap_or(0.0);
 
@@ -766,6 +760,7 @@ async fn run_portfolio_loop(
             hb_tracker.emit_and_reset(
                 slots.len(),
                 open_slots,
+                lease_ok,
                 arc_eq_cur,
                 hl_eq_cur,
                 shared.session_eq,

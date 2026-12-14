@@ -48,6 +48,7 @@ async fn zero_fill_hl_leg1_avoids_redundant_reconcile_and_meta_asset_ctxs_weight
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
         reduce_only: false,
+        timed_out: false,
         q: d("0.5"),
         arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
         hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
