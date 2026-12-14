@@ -16,8 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-fn scale_book_prices(book: &NormalizedLegBook, factor: f64) -> Result<NormalizedLegBook> {
-    let mult = Decimal::from_f64_retain(factor).context("invalid FX scale factor")?;
+fn scale_book_prices(book: &NormalizedLegBook, mult: Decimal) -> Result<NormalizedLegBook> {
     ensure!(mult > Decimal::ZERO, "FX scale factor must be positive");
     let scale_levels = |levels: &[(Decimal, Decimal)]| -> Vec<(Decimal, Decimal)> {
         levels.iter().map(|&(px, sz)| (px * mult, sz)).collect()
@@ -288,6 +287,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         };
 
         let mut fx_entry_blocked_reason: Option<String> = None;
+        let mut primary_price_scale = Decimal::ONE;
         let eval_primary = if self.audit.requires_cross_stablecoin_peg {
             match fx_quote {
                 None => {
@@ -296,7 +296,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
                 Some(fx) => {
                     let age_ms = now_ms.saturating_sub(fx.observed_at_ms);
-                    if age_ms > self.cfg.cross_stablecoin_max_fx_age_ms {
+                    if fx.observed_at_ms > now_ms {
+                        fx_entry_blocked_reason = Some("future_cross_stablecoin_fx".to_owned());
+                        raw_primary.clone()
+                    } else if age_ms > self.cfg.cross_stablecoin_max_fx_age_ms {
                         fx_entry_blocked_reason =
                             Some(format!("stale_cross_stablecoin_fx:{age_ms}ms"));
                         raw_primary.clone()
@@ -307,7 +310,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         ));
                         raw_primary.clone()
                     } else if let Some(ratio) = fx.ratio_primary_to_hedge() {
-                        scale_book_prices(&raw_primary, ratio)?
+                        primary_price_scale =
+                            Decimal::from_f64_retain(ratio).context("invalid FX scale factor")?;
+                        scale_book_prices(&raw_primary, primary_price_scale)?
                     } else {
                         fx_entry_blocked_reason = Some("invalid_cross_stablecoin_fx".to_owned());
                         raw_primary.clone()
@@ -364,7 +369,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     LegRole::Primary,
                     is_buy,
                     qty,
-                    limit_price,
+                    limit_price / primary_price_scale,
                     raw_primary.receipt_ms,
                     hedge_book.receipt_ms,
                     now_ms,
@@ -417,7 +422,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "enter",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px,
+                        primary_limit_px / primary_price_scale,
                         hedge_limit_px,
                         false,
                         &raw_primary,
@@ -452,7 +457,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "exit",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px,
+                        primary_limit_px / primary_price_scale,
                         hedge_limit_px,
                         true,
                         &raw_primary,

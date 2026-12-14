@@ -443,3 +443,94 @@ async fn dry_run_shutdown_skips_write_cancel_all_but_keeps_authoritative_account
     .expect("live");
     assert!(live.verify_clean_shutdown(T0 + 300).await.is_err());
 }
+
+#[tokio::test]
+async fn cross_stablecoin_unscales_primary_limit_prices_to_native_currency_and_rejects_future_fx() {
+    use crate::runtime::venue_port::live::quantize_price_for_tick;
+
+    let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let cfg = mk_cfg(arcus.clone(), xyz.clone(), false);
+
+    let p = SimVenuePort::new(arcus, 500.0).expect("p");
+    let h = SimVenuePort::new(xyz, 500.0).expect("h");
+    // Raw Arcus book is 100.00 / 100.02 USDG; TradeXYZ is 100.25 / 100.27 USDC (+23 bp raw edge > entry_bp).
+    // With USDG = 0.9980 USD (within 30 bps depeg limit), scaled Arcus ask is ~99.82 USDC -> +43 bp edge.
+    p.set_book(book(T0, "100.00", "100.02"));
+    h.set_book(book(T0, "100.25", "100.27"));
+
+    let mut coord =
+        PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1000.0, utc_day_from_ms(T0), None)
+            .expect("coord");
+
+    // 1. Future FX timestamp (> now_ms) MUST block entry cleanly.
+    let future_fx = FxQuote {
+        primary_usd: 0.9980,
+        hedge_usd: 1.0,
+        observed_at_ms: T0 + 1,
+    };
+    let blocked = coord
+        .step(T0, Some(future_fx), SessionRegime::UsRth)
+        .await
+        .expect("future fx step");
+    assert!(matches!(
+        blocked,
+        PairStepOutcome::Hold { ref reason } if reason == "future_cross_stablecoin_fx"
+    ));
+    assert_eq!(coord.metrics().fx_blocks, 1);
+
+    // 2. Valid non-unit FX (0.9980) MUST unscale primary buy limit back to native USDG (~100.02 * 1.0008 = 100.100016),
+    // NOT leave it at the scaled USDC value (~99.90)!
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::FillFull);
+    let fx = FxQuote {
+        primary_usd: 0.9980,
+        hedge_usd: 1.0,
+        observed_at_ms: T0,
+    };
+    let entered = coord
+        .step(T0, Some(fx), SessionRegime::UsRth)
+        .await
+        .expect("enter step");
+    assert!(matches!(entered, PairStepOutcome::PairedExecuted { .. }));
+
+    let p_orders = p.submitted_orders();
+    assert_eq!(p_orders.len(), 1);
+    let native_buy_limit = p_orders[0].limit_price;
+    // Raw ask is 100.02 with 8 bp slippage => ~100.100016 USDG (strictly > 100.05, proving unscaling occurred!).
+    assert!(
+        native_buy_limit > Decimal::new(10005, 2) && native_buy_limit < Decimal::new(10015, 2),
+        "expected unscaled native USDG buy limit ~100.10, got {native_buy_limit}"
+    );
+    // Conservative buy tick quantization rounds down to 100.10 (never exceeding unscaled limit).
+    let tick = Decimal::new(1, 2);
+    let q_buy = quantize_price_for_tick(native_buy_limit, tick, true);
+    assert!(q_buy <= native_buy_limit);
+    assert_eq!(q_buy, Decimal::new(10010, 2));
+
+    // 3. ExitPairIoc with same 0.9980 FX must also unscale primary sell limit back to native USDG (~99.92 USDG).
+    p.set_book(book(T0 + 500, "100.00", "100.02"));
+    h.set_book(book(T0 + 500, "99.78", "99.80"));
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::FillFull);
+    let fx_exit = FxQuote {
+        primary_usd: 0.9980,
+        hedge_usd: 1.0,
+        observed_at_ms: T0 + 500,
+    };
+    let exited = coord
+        .step(T0 + 500, Some(fx_exit), SessionRegime::UsRth)
+        .await
+        .expect("exit step");
+    assert!(matches!(exited, PairStepOutcome::PairedExecuted { .. }));
+    let p_orders2 = p.submitted_orders();
+    assert_eq!(p_orders2.len(), 2);
+    let native_sell_limit = p_orders2[1].limit_price;
+    // Raw bid is 100.00 with 8 bp slippage => ~99.92 USDG (strictly > 99.85, whereas scaled would be ~99.72!).
+    assert!(
+        native_sell_limit > Decimal::new(9985, 2) && native_sell_limit < Decimal::new(9995, 2),
+        "expected unscaled native USDG sell limit ~99.92, got {native_sell_limit}"
+    );
+    let q_sell = quantize_price_for_tick(native_sell_limit, tick, false);
+    assert!(q_sell >= native_sell_limit);
+}
