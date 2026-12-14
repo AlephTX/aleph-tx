@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
+from typing import Any
 
 from evidence_decimal import format_decimal, parse_decimal
 from research_windows import TEN_HOURS_MS
@@ -217,13 +218,83 @@ def reconcile(replay: dict, audited: list, pins: dict, *, as_of_ms: int, lag_ms:
             categories[key].append(t)
     clock_ok = replay["held_without_funding_clock"] is False
     cash_ok = not categories["unverified_slots"]
-    return dict(
+    out: dict[str, Any] = dict(
         **categories,
         obligations=legs,
         cash_complete=cash_ok,
         clock_complete=clock_ok,
         evidence_complete=cash_ok and clock_ok,
         funding_usdc_bounds=list(map(format_decimal, total)) if cash_ok else None,
+    )
+    if "cycle_ledger" in r and r["cycle_ledger"] is not None:
+        out["cycle_reconciliation"] = _reconcile_cycles(r["cycle_ledger"], legs, cash_ok)
+    return out
+
+
+def _reconcile_cycles(cycle_ledger: dict[str, Any], obligations: list[dict[str, Any]], cash_ok: bool) -> dict[str, Any]:
+    status = cycle_ledger.get("status")
+    cycles = cycle_ledger.get("cycles")
+    if not isinstance(cycles, list):
+        raise ValueError("invalid cycle_ledger.cycles")
+    if not cash_ok or status not in ("reconciled", "reconciled_ex_funding"):
+        return dict(status="unreconciled", cycles=[], max_cycle_drawdown_usdc_bounds=None)
+    per_cycle: list[dict[str, Any]] = []
+    with localcontext() as context:
+        context.prec = 160
+        context.traps[Inexact] = True
+        for row in cycles:
+            pnl = parse_decimal(str(row["realized_pnl_usd"]), "cycle realized_pnl_usd")
+            fee = parse_decimal(str(row["fees_usd"]), "cycle fees_usd")
+            per_cycle.append(
+                dict(
+                    cycle_index=int(row["cycle_index"]),
+                    open_ms=ms(int(row["open_ms"])),
+                    first_fill_venue_ms=ms(int(row["first_fill_venue_ms"])),
+                    close_ms=ms(int(row["close_ms"])),
+                    opening_count=int(row["opening_count"]),
+                    entries_filled=int(row["entries_filled"]),
+                    trade_net=pnl - fee,
+                    funding_low=Decimal(0),
+                    funding_high=Decimal(0),
+                )
+            )
+        for ob in obligations:
+            t = ms(ob["at_ms"])
+            lo = amount(ob["cash_low"])
+            hi = amount(ob["cash_high"])
+            matches = [c for c in per_cycle if c["first_fill_venue_ms"] < t <= c["close_ms"]]
+            require(len(matches) == 1, f"funding obligation at {t} did not map to a unique flat-to-flat cycle")
+            matches[0]["funding_low"] += lo
+            matches[0]["funding_high"] += hi
+        cum_low = peak_low = dd_low = Decimal(0)
+        cum_high = peak_high = dd_high = Decimal(0)
+        out_rows = []
+        for c in per_cycle:
+            net_lo = c["trade_net"] + c["funding_low"]
+            net_hi = c["trade_net"] + c["funding_high"]
+            cum_low += net_lo
+            peak_low = max(peak_low, cum_low)
+            dd_low = max(dd_low, peak_low - cum_low)
+            cum_high += net_hi
+            peak_high = max(peak_high, cum_high)
+            dd_high = max(dd_high, peak_high - cum_high)
+            out_rows.append(
+                dict(
+                    cycle_index=c["cycle_index"],
+                    open_ms=c["open_ms"],
+                    first_fill_venue_ms=c["first_fill_venue_ms"],
+                    close_ms=c["close_ms"],
+                    opening_count=c["opening_count"],
+                    entries_filled=c["entries_filled"],
+                    trade_net_usdc=format_decimal(c["trade_net"]),
+                    funding_usdc_bounds=[format_decimal(c["funding_low"]), format_decimal(c["funding_high"])],
+                    net_usdc_bounds=[format_decimal(net_lo), format_decimal(net_hi)],
+                )
+            )
+    return dict(
+        status="reconciled",
+        cycles=out_rows,
+        max_cycle_drawdown_usdc_bounds=[format_decimal(min(dd_low, dd_high)), format_decimal(max(dd_low, dd_high))],
     )
 
 

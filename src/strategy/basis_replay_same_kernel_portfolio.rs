@@ -515,6 +515,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 .finalize(self.ledger.realized_pnl_usd - self.ledger.fees_usd),
         })?;
         rep.episode_ledger = self.finalize_episode_ledger(terminal_drain_verified);
+        rep.cycle_ledger = self.finalize_cycle_ledger(terminal_drain_verified);
         Ok((rep, port_blocked))
     }
 }

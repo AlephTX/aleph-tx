@@ -41,6 +41,7 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) decision_feed_override: Option<(Option<Decimal>, Option<FundingClockSample>)>,
     pub(super) funding_tracker: FundingTimelineTracker,
     pub(super) episodes: Option<same_kernel_episodes::EpisodeRecorder>,
+    pub(super) cycles: Option<same_kernel_cycles::CycleRecorder>,
     pub(super) st: SameKernelStats,
 }
 
@@ -137,9 +138,11 @@ impl<'a> SameKernelSession<'a> {
             last_mid_eq_delta_usd: 0.0,
             entry_inputs_fresh: true,
             decision_feed_override: None,
-            funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions)
-                .with_episode_cash(cfg.execution_latency.episode_ledger),
+            funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions).with_episode_cash(
+                cfg.execution_latency.episode_ledger || cfg.execution_latency.cycle_ledger,
+            ),
             episodes: cfg.execution_latency.episode_ledger.then(Default::default),
+            cycles: cfg.execution_latency.cycle_ledger.then(Default::default),
             st: SameKernelStats::default(),
         })
     }
@@ -631,7 +634,7 @@ impl<'a> SameKernelSession<'a> {
             }
         }
 
-        if self.episodes.is_some() {
+        if self.episodes.is_some() || self.cycles.is_some() {
             self.close_episode_if_flat(now_ms);
         }
         if decision_tick
@@ -739,6 +742,7 @@ impl<'a> SameKernelSession<'a> {
         let post_ntl = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.st.peak_gross_notional_usd = self.st.peak_gross_notional_usd.max(post_ntl);
+        self.observe_cycle_notional(post_ntl);
         let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1);
         let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
         self.last_pm = pm;
@@ -755,7 +759,7 @@ impl<'a> SameKernelSession<'a> {
                 .unwrap_or(0.0);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
-        if self.episodes.is_some() {
+        if self.episodes.is_some() || self.cycles.is_some() {
             self.close_episode_if_flat(now_ms);
         }
         Ok(())

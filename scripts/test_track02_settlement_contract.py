@@ -183,6 +183,34 @@ class Contract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_case()
 
+    def test_reconciles_overlapping_flat_to_flat_cycle_with_post_drain_funding(self):
+        self.r["report"]["cycle_ledger"] = {
+            "status": "reconciled_ex_funding",
+            "max_cycle_drawdown_usd": 0.0,
+            "cycles": [
+                {
+                    "cycle_index": 0,
+                    "open_ms": T - 5000,
+                    "first_fill_venue_ms": T - 4000,
+                    "close_ms": D - 1000,
+                    "opening_count": 2,
+                    "entries_filled": 2,
+                    "realized_pnl_usd": 0.5,
+                    "fees_usd": 0.1,
+                }
+            ],
+        }
+        res = self.run_case()
+        self.assertTrue(res["evidence_complete"])
+        cr = res["cycle_reconciliation"]
+        self.assertEqual(cr["status"], "reconciled")
+        self.assertEqual(len(cr["cycles"]), 1)
+        self.assertEqual(cr["cycles"][0]["opening_count"], 2)
+        self.assertEqual(cr["cycles"][0]["trade_net_usdc"], "0.4")
+        # 2 * [-0.3, -0.1] + (-3) * [-0.3, -0.1] = [-0.6, -0.2] + [0.3, 0.9] = [-0.3, 0.7]
+        self.assertEqual(cr["cycles"][0]["funding_usdc_bounds"], ["-0.3", "0.7"])
+        self.assertEqual(cr["cycles"][0]["net_usdc_bounds"], ["0.1", "1.1"])
+
     def test_health_independent_of_age(self):
         ok = dict(stats_age_ms=7000, clock_refresh=False, disconnected=False, l2_continuous=True, heartbeat_ok=True)
         h = c.health(

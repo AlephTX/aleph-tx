@@ -22,8 +22,8 @@ pub(super) fn validate_passive_replay_config(cfg: &BasisReplayConfig) -> Result<
 
 pub(super) fn require_legacy_compatible(cfg: &BasisReplayConfig) -> Result<()> {
     ensure!(
-        !cfg.execution_latency.episode_ledger,
-        "episode_ledger requires the same-kernel evaluator"
+        !cfg.execution_latency.episode_ledger && !cfg.execution_latency.cycle_ledger,
+        "episode_ledger/cycle_ledger requires the same-kernel evaluator"
     );
     ensure!(
         cfg.track02_extensions

@@ -112,12 +112,12 @@ pub struct EpisodeLedger {
 }
 
 #[derive(Clone, Copy)]
-struct AccountControl {
-    pnl: f64,
-    fees: f64,
-    turnover: f64,
-    paired: u64,
-    cancel_fills: u64,
+pub(super) struct AccountControl {
+    pub(super) pnl: f64,
+    pub(super) fees: f64,
+    pub(super) turnover: f64,
+    pub(super) paired: u64,
+    pub(super) cancel_fills: u64,
 }
 
 struct ActiveEpisode {
@@ -162,7 +162,7 @@ impl EpisodeRecorder {
 }
 
 impl same_kernel::SameKernelSession<'_> {
-    fn episode_control(&self) -> AccountControl {
+    pub(super) fn episode_control(&self) -> AccountControl {
         AccountControl {
             pnl: self.ledger.realized_pnl_usd,
             fees: self.ledger.fees_usd,
@@ -173,9 +173,13 @@ impl same_kernel::SameKernelSession<'_> {
     }
 
     pub(super) fn start_episode(&mut self, at: u64, req: &SameKernelSubmitReq) {
-        if self.episodes.is_none()
+        if (self.episodes.is_none() && self.cycles.is_none())
             || !matches!(req.kind, SameKernelOrderKind::Leg1 { is_entry: true })
         {
+            return;
+        }
+        self.start_cycle(at, req);
+        if self.episodes.is_none() {
             return;
         }
         let before = self.episode_control();
@@ -237,6 +241,11 @@ impl same_kernel::SameKernelSession<'_> {
     }
 
     pub(super) fn record_episode_fill(&mut self, fill: OpeningFill) {
+        self.record_cycle_fill(
+            fill.venue_ms,
+            fill.observed_ms,
+            fill.cancel_window.is_some(),
+        );
         if let Some(recorder) = &mut self.episodes {
             recorder.observe_fill(fill);
         }
@@ -293,6 +302,7 @@ impl same_kernel::SameKernelSession<'_> {
         {
             return;
         }
+        self.close_cycle_if_flat(at);
         let after = self.episode_control();
         let Some(trace) = self.episodes.as_mut() else {
             return;

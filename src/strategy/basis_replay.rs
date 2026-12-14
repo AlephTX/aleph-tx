@@ -289,6 +289,8 @@ pub struct ReplayExecutionLatencyConfig {
     /// Retain a reconciled, per-symbol entry-episode ledger in same-kernel reports.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub episode_ledger: bool,
+    #[serde(default)]
+    pub cycle_ledger: bool,
     /// Execution arrival delay on primary-leg IOC/taker orders (`ms`, default `0`).
     pub primary_order_delay_ms: u64,
     /// Execution arrival delay on hedge-leg IOC/taker orders (`ms`, default `0`).
@@ -342,6 +344,7 @@ impl Default for ReplayExecutionLatencyConfig {
         Self {
             decision_interval_ms: None,
             episode_ledger: false,
+            cycle_ledger: false,
             primary_order_delay_ms: 0,
             hedge_order_delay_ms: 0,
             primary_feed_delay_ms: 0,
@@ -516,6 +519,8 @@ pub struct BasisReplayReport {
     pub passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_ledger: Option<same_kernel_episodes::EpisodeLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_ledger: Option<same_kernel_cycles::CycleLedger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_drain_verified: Option<bool>,
     #[serde(default)]
@@ -3879,6 +3884,7 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
         cancel_in_flight_toxic_fills: inp.cancel_in_flight_toxic_fills,
         passive_leg1: inp.passive_leg1,
         episode_ledger: None,
+        cycle_ledger: None,
         terminal_drain_verified: inp.terminal_drain_verified,
         residual_reserve_blocked_entries: inp.residual_reserve_blocked_entries,
         drain_flatten_fills: inp.drain_flatten_fills,
@@ -5045,6 +5051,8 @@ struct SameKernelStats {
 mod decision_clock;
 #[path = "basis_replay_same_kernel.rs"]
 mod same_kernel;
+#[path = "basis_replay_cycles.rs"]
+mod same_kernel_cycles;
 #[path = "basis_replay_same_kernel_episodes.rs"]
 mod same_kernel_episodes;
 #[path = "basis_replay_same_kernel_orders.rs"]
