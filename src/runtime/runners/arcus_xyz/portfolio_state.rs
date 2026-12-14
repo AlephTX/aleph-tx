@@ -89,19 +89,84 @@ impl PortfolioEquityBasis {
         append_path_suffix(&cfg.base.daily_loss_state_path, ".portfolio_basis")
     }
 
+    pub(crate) fn scope_for(cfg: &ArcusXyzPortfolioConfig, scopes: &[String; 2]) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            scopes[0],
+            scopes[1],
+            cfg.base.hl_dex,
+            cfg.sorted_scope_key()
+        )
+    }
+
+    /// Return market IDs whose persisted Arcus PnL tracker currently holds a non-zero position.
+    pub(crate) fn non_zero_tracker_markets(cfg: &ArcusXyzPortfolioConfig) -> Result<Vec<u16>> {
+        match fs::read(Self::path(cfg)) {
+            Ok(bytes) => {
+                let state: Self = serde_json::from_slice(&bytes)?;
+                Ok(state
+                    .arc_trackers
+                    .iter()
+                    .filter(|(_, t)| !t.position().is_zero())
+                    .map(|(&mid, _)| mid)
+                    .collect())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Reconcile stale non-zero Arcus trackers after an authoritative flat verification
+    /// (`--portfolio-flatten-once --reconcile-journal`), preserving realized daily PnL and fees
+    /// while fail-closing on scope/allocation mismatches.
+    pub(crate) fn reconcile_flat_on_recovery(
+        cfg: &ArcusXyzPortfolioConfig,
+        scopes: &[String; 2],
+        mark_prices: &BTreeMap<u16, (Decimal, f64)>,
+    ) -> Result<Vec<u16>> {
+        let bytes = match fs::read(Self::path(cfg)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut state: Self = serde_json::from_slice(&bytes)?;
+        let expected_scope = Self::scope_for(cfg, scopes);
+        ensure!(
+            state.scope == expected_scope
+                && state.allocated == cfg.base.allocated_capital_usd
+                && state.limit_pct == cfg.base.daily_loss_limit_pct,
+            "portfolio equity checkpoint scope/allocation mismatch during flat recovery"
+        );
+        let mut reconciled = Vec::new();
+        for (&mid, tracker) in &mut state.arc_trackers {
+            if tracker.position().is_zero() {
+                continue;
+            }
+            if let Some(&(px, fee_rate)) = mark_prices.get(&mid)
+                && px > Decimal::ZERO
+            {
+                let is_buy = tracker.position().is_sign_negative();
+                let qty = tracker.position().abs();
+                tracker.record_fill(is_buy, qty, px, fee_rate);
+            }
+            if !tracker.position().is_zero() {
+                tracker.sync_position(Decimal::ZERO, None);
+            }
+            reconciled.push(mid);
+        }
+        if !reconciled.is_empty() {
+            state.persist(cfg)?;
+        }
+        Ok(reconciled)
+    }
+
     pub(crate) fn read(
         cfg: &ArcusXyzPortfolioConfig,
         scopes: &[String; 2],
         hl: Decimal,
         market_ids: &[u16],
     ) -> Result<(Self, bool)> {
-        let scope = format!(
-            "{}/{}/{}/{}",
-            scopes[0],
-            scopes[1],
-            cfg.base.hl_dex,
-            cfg.sorted_scope_key()
-        );
+        let scope = Self::scope_for(cfg, scopes);
         match fs::read(Self::path(cfg)) {
             Ok(bytes) => {
                 let mut state: Self = serde_json::from_slice(&bytes)?;
