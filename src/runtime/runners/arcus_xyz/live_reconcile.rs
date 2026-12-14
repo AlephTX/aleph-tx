@@ -1,18 +1,23 @@
 use super::budget::PendingMarkoutRecord;
+use super::live_exec_seq_recovery::UnsentFollowupExpired;
 use super::live_shutdown::{emit_basis_snapshot, handle_canary_shutdown};
 use super::preflight::LiveHandles;
 use super::risk::{EquityBasis, MtmStopStore, PersistentHaltGate};
 use super::venues::{
     ARCUS_DMS_TRACK_ID, RECONCILE_BASE_BACKOFF_MS, RECONCILE_MAX_ATTEMPTS, Valuation,
-    VenueSnapshot, reconcile_both_venues, valuation,
+    VenueSnapshot, fetch_arcus_book, reconcile_both_venues_positions, valuation,
 };
 use super::{build_xyz_hedge_fill_record, retry_with_backoff, utc_day_from_clock};
 use crate::daily_loss::DailyLossGuard;
-use crate::exchanges::arcus::{
-    self, ArcusTrading, HistoryWindow, LimitOrder, Market as ArcusMarket,
+use crate::exchanges::arcus::{self, HistoryWindow};
+#[cfg(test)]
+use crate::exchanges::arcus::{ArcusTrading, LimitOrder, Market as ArcusMarket};
+use crate::exchanges::hyperliquid::{
+    ExecutionStatus as HlExecutionStatus, HlOrderDispatchError, HlWsSubmitError, OrderAction,
+    SubmissionError as HlSubmissionError, submit_hl_orders_ws_or_rest,
 };
 use crate::execution::{CancelLeaseSupervisor, PreTradeRiskPipeline};
-use crate::order_budget::MultiBucketOrderBudget;
+use crate::order_budget::{MultiBucketOrderBudget, looks_like_rate_limit_error};
 use crate::runtime::app_harness::renew_arcus_dms_lease;
 use crate::runtime::live_gateway::LiveVenueGateway;
 use crate::strategy::arcus_xyz_basis::{
@@ -21,7 +26,7 @@ use crate::strategy::arcus_xyz_basis::{
     VerifiedLegTerminal, verify_arcus_leg_terminal, verify_hl_leg_terminal,
 };
 use crate::telemetry_sink::TelemetrySink;
-use aleph_domain::{Clock, LatencyTrace, MonotonicNs, SystemClock};
+use aleph_domain::{Clock, LatencyStage, LatencyTrace, MonotonicNs, SystemClock};
 use aleph_exec::ExposureReservationLedger;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
@@ -99,13 +104,131 @@ pub(crate) async fn observe_submission<T>(
     observe_submission_impl(ctx, decision, signed, false, submit).await
 }
 
-pub(crate) async fn observe_hedge_submission<T>(
+fn record_hl_trace(ctx: &LiveStaticCtx<'_>, is_hedge: bool, trace: &LatencyTrace) {
+    if is_hedge {
+        ctx.gateway.record_hedge_stage_trace(trace);
+    } else {
+        ctx.gateway.record_stage_trace(trace);
+    }
+}
+
+/// Submit a Hyperliquid `OrderAction` over the persistent `HyperliquidWsExecSession` when
+/// connected, falling back strictly on pre-wire `NotSent` to REST `/exchange`. When
+/// `submit_before_ns` is set, aborts with [`UnsentFollowupExpired`] if signing or lock acquisition
+/// runs past the monotonic quote deadline before touching the wire.
+pub(crate) async fn dispatch_hl_order_action(
     ctx: &LiveStaticCtx<'_>,
-    decision: MonotonicNs,
-    signed: MonotonicNs,
-    submit: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    observe_submission_impl(ctx, decision, signed, true, submit).await
+    action: &OrderAction,
+    decision_mono: MonotonicNs,
+    is_hedge: bool,
+    submit_before_ns: Option<u64>,
+) -> Result<Vec<HlExecutionStatus>> {
+    let mut trace = LatencyTrace::new();
+    trace.set_strategy_decision(decision_mono);
+    trace.set_risk_admitted(decision_mono);
+    if let Some(deadline_ns) = submit_before_ns {
+        if let Some(ws_arc) = ctx.handles.hl_ws_exec.as_ref() {
+            let rem = deadline_ns.saturating_sub(ctx.clock.now_monotonic_ns().0);
+            if rem == 0 {
+                return Err(UnsentFollowupExpired.into());
+            }
+            let mut ws = tokio::time::timeout(Duration::from_nanos(rem), ws_arc.lock())
+                .await
+                .map_err(|_| UnsentFollowupExpired)?;
+            ws.drain_events();
+            if ws.is_connected() {
+                let ws_exp = ctx.clock.now_unix_ms().saturating_add(5_000);
+                let rem = deadline_ns.saturating_sub(ctx.clock.now_monotonic_ns().0);
+                if rem == 0 {
+                    return Err(UnsentFollowupExpired.into());
+                }
+                let op = tokio::time::timeout(
+                    Duration::from_nanos(rem),
+                    ctx.handles
+                        .hl_trading
+                        .sign_order_ws_op(action, Some(ws_exp)),
+                )
+                .await
+                .map_err(|_| UnsentFollowupExpired)??;
+                if ctx.clock.now_monotonic_ns().0 >= deadline_ns {
+                    return Err(UnsentFollowupExpired.into());
+                }
+                trace.set_signed(ctx.clock.now_monotonic_ns());
+                match ws
+                    .submit_action(
+                        op,
+                        "order",
+                        action.orders.len(),
+                        &ctx.handles.hl_trading,
+                        Some(&mut trace),
+                        Some(ctx.clock),
+                    )
+                    .await
+                {
+                    Ok(statuses) => {
+                        tracing::info!(orders = action.orders.len(), "hl_ws_post_ok");
+                        record_hl_trace(ctx, is_hedge, &trace);
+                        return Ok(statuses);
+                    }
+                    Err(HlWsSubmitError::NotSent(reason)) => {
+                        tracing::warn!(
+                            error = %reason,
+                            "HL WS followup unsent; falling back to REST /exchange"
+                        );
+                    }
+                    Err(HlWsSubmitError::DefiniteReject(err) | HlWsSubmitError::Uncertain(err)) => {
+                        record_hl_trace(ctx, is_hedge, &trace);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let rem = deadline_ns.saturating_sub(ctx.clock.now_monotonic_ns().0);
+        if rem == 0 {
+            return Err(UnsentFollowupExpired.into());
+        }
+        let rest_exp = ctx.clock.now_unix_ms().saturating_add(5_000);
+        let prepared = tokio::time::timeout(
+            Duration::from_nanos(rem),
+            ctx.handles
+                .hl_trading
+                .prepare_orders(action, Some(rest_exp)),
+        )
+        .await
+        .map_err(|_| UnsentFollowupExpired)??;
+        let signed_mono = ctx.clock.now_monotonic_ns();
+        if signed_mono.0 >= deadline_ns {
+            return Err(UnsentFollowupExpired.into());
+        }
+        return observe_submission_impl(ctx, decision_mono, signed_mono, is_hedge, prepared.send())
+            .await;
+    }
+
+    let res = submit_hl_orders_ws_or_rest(
+        ctx.handles.hl_ws_exec.as_ref(),
+        &ctx.handles.hl_trading,
+        action,
+        Some(&mut trace),
+        Some(ctx.clock),
+    )
+    .await;
+    let out = match res {
+        Ok((statuses, _transport)) => Ok(statuses),
+        Err(HlOrderDispatchError::PreSubmit(err) | HlOrderDispatchError::Uncertain { err, .. }) => {
+            if matches!(
+                err.downcast_ref::<HlSubmissionError>(),
+                Some(HlSubmissionError::Rejected(_))
+            ) && trace
+                .stage_delta_ns(LatencyStage::StrategyDecision, LatencyStage::VenueAck)
+                .is_none()
+            {
+                trace.set_venue_ack(ctx.clock.now_monotonic_ns());
+            }
+            Err(err)
+        }
+    };
+    record_hl_trace(ctx, is_hedge, &trace);
+    out
 }
 
 pub(crate) fn submission_latency<T>(
@@ -234,7 +357,7 @@ pub(crate) async fn verify_intent_round(
         None => None,
     };
 
-    let snap = reconcile_both_venues(handles, cfg).await?;
+    let snap = reconcile_both_venues_positions(handles, cfg, None).await?;
     let hl_proof = match (hl_ctx, hl_evidence.as_ref()) {
         (Some((hl_intent, hl_submit)), Some((hl_lookup, hl_open))) => verify_hl_leg_terminal(
             hl_intent,
@@ -282,6 +405,7 @@ pub(crate) async fn verify_single_leg_terminal(
     VenueSnapshot,
 )> {
     for attempt in 0..RECONCILE_MAX_ATTEMPTS {
+        let mut is_rate_limit = false;
         match verify_intent_round(handles, cfg, arc_ctx, hl_ctx).await {
             Ok(Some(res)) => return Ok(res),
             Ok(None) if attempt + 1 < RECONCILE_MAX_ATTEMPTS => {}
@@ -291,7 +415,8 @@ pub(crate) async fn verify_single_leg_terminal(
                 );
             }
             Err(err) => {
-                let err_msg = err.to_string();
+                let err_msg = format!("{err:#}");
+                is_rate_limit = looks_like_rate_limit_error(&err_msg);
                 let is_fatal_verify = hl_ctx
                     .is_some_and(|(_, hl_submit)| is_fatal_verify_error(hl_submit, &err_msg))
                     || arc_ctx.is_some()
@@ -302,7 +427,10 @@ pub(crate) async fn verify_single_leg_terminal(
             }
         }
         let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-        let delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
+        let mut delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
+        if is_rate_limit {
+            delay_ms = delay_ms.max(2_000);
+        }
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
@@ -339,6 +467,11 @@ pub(crate) struct FinalizeIntentParams<'a> {
     pub(crate) intent_id: String,
     pub(crate) arc_ctx: Option<(&'a ArcusLegIntent, &'a ArcusSubmitOutcome)>,
     pub(crate) hl_ctx: Option<(&'a HlLegIntent, &'a HlSubmitOutcome)>,
+    pub(crate) preverified: Option<(
+        Option<VerifiedLegTerminal>,
+        Option<VerifiedLegTerminal>,
+        VenueSnapshot,
+    )>,
     pub(crate) exec_ms: f64,
 }
 
@@ -348,46 +481,49 @@ pub(crate) async fn finalize_reconciled_intent(
     params: FinalizeIntentParams<'_>,
 ) -> Result<FinalizedIntentResult> {
     let rec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let mut resolved: Option<(
-        Option<VerifiedLegTerminal>,
-        Option<VerifiedLegTerminal>,
-        VenueSnapshot,
-    )> = None;
-    for attempt in 0..RECONCILE_MAX_ATTEMPTS {
-        match verify_intent_round(ctx.handles, ctx.cfg, params.arc_ctx, params.hl_ctx).await {
-            Ok(Some(res)) => {
-                resolved = Some(res);
-                break;
-            }
-            Ok(None) if attempt + 1 < RECONCILE_MAX_ATTEMPTS => {}
-            Ok(None) => {
-                if let Some(sink) = ctx.telemetry {
-                    let _ = sink.stopped().await;
+    let mut resolved = params.preverified;
+    if resolved.is_none() {
+        for attempt in 0..RECONCILE_MAX_ATTEMPTS {
+            let mut is_rate_limit = false;
+            match verify_intent_round(ctx.handles, ctx.cfg, params.arc_ctx, params.hl_ctx).await {
+                Ok(Some(res)) => {
+                    resolved = Some(res);
+                    break;
                 }
-                bail!(
-                    "authoritative reconciliation remained non-terminal for {}; keeping restart barrier armed",
-                    params.intent_id
-                );
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                let is_fatal_verify = params
-                    .hl_ctx
-                    .is_some_and(|(_, hl_submit)| is_fatal_verify_error(hl_submit, &err_msg))
-                    || params.arc_ctx.is_some()
-                        && is_fatal_verify_error(&HlSubmitOutcome::CanceledAck, &err_msg);
-                if is_fatal_verify || attempt + 1 >= RECONCILE_MAX_ATTEMPTS {
+                Ok(None) if attempt + 1 < RECONCILE_MAX_ATTEMPTS => {}
+                Ok(None) => {
                     if let Some(sink) = ctx.telemetry {
                         let _ = sink.stopped().await;
                     }
-                    return Err(err);
+                    bail!(
+                        "authoritative reconciliation remained non-terminal for {}; keeping restart barrier armed",
+                        params.intent_id
+                    );
+                }
+                Err(err) => {
+                    let err_msg = format!("{err:#}");
+                    is_rate_limit = looks_like_rate_limit_error(&err_msg);
+                    let is_fatal_verify = params
+                        .hl_ctx
+                        .is_some_and(|(_, hl_submit)| is_fatal_verify_error(hl_submit, &err_msg))
+                        || params.arc_ctx.is_some()
+                            && is_fatal_verify_error(&HlSubmitOutcome::CanceledAck, &err_msg);
+                    if is_fatal_verify || attempt + 1 >= RECONCILE_MAX_ATTEMPTS {
+                        if let Some(sink) = ctx.telemetry {
+                            let _ = sink.stopped().await;
+                        }
+                        return Err(err);
+                    }
                 }
             }
-        }
-        let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-        let delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
-        if delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
+            let mut delay_ms = RECONCILE_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
+            if is_rate_limit {
+                delay_ms = delay_ms.max(2_000);
+            }
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
         }
     }
     let (arc_proof, hl_proof, snap) = resolved
@@ -441,19 +577,30 @@ pub(crate) async fn finalize_reconciled_intent(
         state.basis.arc.position() == snap.inv_arc,
         "fill ledger differs from authoritative Arcus position"
     );
-    let v = retry_with_backoff(RECONCILE_MAX_ATTEMPTS, RECONCILE_BASE_BACKOFF_MS, || {
-        valuation(ctx.handles, ctx.cfg, ctx.clock)
-    })
-    .await?;
-    v.verify_positions(snap.inv_arc, snap.inv_xyz)?;
-    ensure!(
-        v.account.hl_account_time_ms >= snap.hl_account_time_ms,
-        "account watermark regressed"
-    );
-    let arc_snap = &v.arc;
-    let (equity, hl_delta, arc_est_pnl) = state.basis.equity(v.account.hl_equity, v.mid())?;
+    let (arc_snap, hl_rx) = if let Some((arc, _, hl_rx)) = state
+        .shm_feed
+        .as_mut()
+        .and_then(|feed| feed.read_books(ctx.cfg, ctx.clock.now_unix_ms()))
+    {
+        (arc, hl_rx)
+    } else {
+        let arc = retry_with_backoff(RECONCILE_MAX_ATTEMPTS, RECONCILE_BASE_BACKOFF_MS, || {
+            fetch_arcus_book(ctx.handles, ctx.cfg, ctx.clock)
+        })
+        .await?;
+        let hl_rx = snap.hl_account_time_ms.max(arc.receipt_ms);
+        (arc, hl_rx)
+    };
+    let mid = (arc_snap.bid_px + arc_snap.ask_px) * Decimal::new(5, 1);
+    let (equity, hl_delta, arc_est_pnl) = state.basis.equity(snap.hl_equity, mid)?;
     state.session_eq = equity;
     state.basis.persist(ctx.cfg)?;
+    if let Some((cached, refreshed_mono)) = state.cached_account.take() {
+        let mut merged = snap.clone();
+        merged.hl_market = cached.hl_market;
+        merged.hl_oracle_px = cached.hl_oracle_px;
+        state.cached_account = Some((merged, refreshed_mono));
+    }
     let loss_check = state
         .daily_loss
         .check(equity, utc_day_from_clock(ctx.clock));
@@ -462,14 +609,14 @@ pub(crate) async fn finalize_reconciled_intent(
         snap.inv_arc,
         snap.inv_xyz,
         arc_snap.receipt_ms,
-        v.hl_rx,
+        hl_rx,
         now_ms,
     );
     if let Err(err) = loss_check {
         let _ = state
             .halt_gate
             .record_sticky_breach(now_ms as i64, format!("daily_loss_breached: {err:#}"));
-        emit_basis_snapshot(ctx, state, arc_snap, params.lease_ok, true);
+        emit_basis_snapshot(ctx, state, &arc_snap, params.lease_ok, true);
         let _ = handle_canary_shutdown("daily_loss_breached", ctx, &mut state.dms_supervisor).await;
         return Err(err);
     }
@@ -486,7 +633,19 @@ pub(crate) async fn finalize_reconciled_intent(
         hl_terminal_at_ms: hl_proof.as_ref().and_then(|p| p.terminal_at_ms),
         hl_account_time_ms: hl_proof.as_ref().and_then(|p| p.account_time_ms),
     })?;
-    emit_basis_snapshot(ctx, state, arc_snap, params.lease_ok, false);
+    emit_basis_snapshot(ctx, state, &arc_snap, params.lease_ok, false);
+    let hl_submit_detail = params.hl_ctx.and_then(|(_, s)| match s {
+        HlSubmitOutcome::DefinitiveRejected { reason } | HlSubmitOutcome::Ambiguous { reason } => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    });
+    let arc_submit_detail = params.arc_ctx.and_then(|(_, s)| match s {
+        ArcusSubmitOutcome::GatewayRejected { reason, .. }
+        | ArcusSubmitOutcome::HardRejected { reason }
+        | ArcusSubmitOutcome::Ambiguous { reason } => Some(reason.as_str()),
+        ArcusSubmitOutcome::GatewayAccepted { .. } => None,
+    });
     println!(
         "{}",
         json!({
@@ -495,8 +654,10 @@ pub(crate) async fn finalize_reconciled_intent(
             "intent_id": params.intent_id,
             "arc_status": arc_proof.as_ref().map(|p| p.status.as_str()),
             "arc_filled": arc_proof.as_ref().map(|p| p.filled_qty.to_string()),
+            "arc_submit_detail": arc_submit_detail,
             "hl_status": hl_proof.as_ref().map(|p| p.status.as_str()),
             "hl_filled": hl_proof.as_ref().map(|p| p.filled_qty.to_string()),
+            "hl_submit_detail": hl_submit_detail,
             "hl_account_time_ms": hl_proof.as_ref().and_then(|p| p.account_time_ms),
             "hl_reported_equity_delta_usd": (hl_delta * 10_000.0).round() / 10_000.0,
             "arcus_estimated_pnl_usd": (arc_est_pnl * 10_000.0).round() / 10_000.0,
@@ -569,6 +730,7 @@ pub(crate) async fn recover_cancel_lease(
 }
 
 /// Both signing paths finish before the caller receives anything it can dispatch.
+#[cfg(test)]
 pub(crate) async fn prepare_pair<H>(
     arc: &ArcusTrading,
     market: &ArcusMarket,

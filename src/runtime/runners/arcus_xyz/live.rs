@@ -497,7 +497,11 @@ async fn run_canary_live_post_lease(
             evaluate_budget_and_risk_gates(ctx, state, &v, &action, eval_now_ms, lease_ok).await?
         };
 
-        if !skip_for_budget && !matches!(action, BasisAction::Hold { .. }) && !account_fresh {
+        if !skip_for_budget
+            && !matches!(action, BasisAction::Hold { .. })
+            && !account_fresh
+            && state.shm_feed.is_none()
+        {
             match refresh_and_recheck_before_dispatch(
                 ctx,
                 state,

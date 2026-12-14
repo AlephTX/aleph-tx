@@ -9,7 +9,7 @@ use super::live_exec::{
 use super::live_exec_pair::{PairFinishParams, PairOrderMeta, finish_pair_is_and_halt};
 use super::live_exec_seq_recovery::UnsentFollowupExpired;
 use super::live_reconcile::{
-    LiveMutableState, LiveStaticCtx, observe_hedge_submission, observe_submission,
+    LiveMutableState, LiveStaticCtx, dispatch_hl_order_action, observe_submission,
 };
 use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
@@ -28,7 +28,6 @@ use anyhow::Result;
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::future::Future;
-use std::time::Duration;
 
 pub(super) fn apply_signed_delta(prev: Decimal, is_buy: bool, filled: Decimal) -> Decimal {
     if is_buy { prev + filled } else { prev - filled }
@@ -247,12 +246,6 @@ pub(super) async fn submit_hl_ioc_followup(
     if decision_mono.0 >= spec.submit_before_ns {
         return Err(UnsentFollowupExpired.into());
     }
-    let prepare = ctx.handles.hl_trading.prepare_orders(&hl_action, None);
-    let remaining = spec.submit_before_ns.saturating_sub(decision_mono.0);
-    let prepared = tokio::time::timeout(Duration::from_nanos(remaining), prepare)
-        .await
-        .map_err(|_| UnsentFollowupExpired)??;
-    let signed_mono = ctx.clock.now_monotonic_ns();
     let sent_ms = ctx.clock.now_unix_ms();
     let intent = HlLegIntent {
         cloid: spec.client_id,
@@ -263,13 +256,22 @@ pub(super) async fn submit_hl_ioc_followup(
         sent_at_ms: sent_ms,
         prev_inv_xyz: spec.prev_inv,
     };
-    if ctx.clock.now_monotonic_ns().0 >= spec.submit_before_ns {
+    let res = dispatch_hl_order_action(
+        ctx,
+        &hl_action,
+        decision_mono,
+        true,
+        Some(spec.submit_before_ns),
+    )
+    .await;
+    if let Err(ref err) = res
+        && err.is::<UnsentFollowupExpired>()
+    {
         return Err(UnsentFollowupExpired.into());
     }
     state
         .order_budget
         .record_linked_dispatch(sent_ms, &[LinkedLimitWeightPair::unit("hl")]);
-    let res = observe_hedge_submission(ctx, decision_mono, signed_mono, prepared.send()).await;
     let submit = classify_hl_submit(&res, spec.qty);
     let rate_limited = is_hl_rate_limit(&res, &HlSubmitOutcomeAdapter(&submit));
     let halted = update_multi_bucket_submit_budget(
@@ -420,7 +422,7 @@ where
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit(meta.venue_key)]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
     let res = if meta.venue_key == "hl" {
-        observe_hedge_submission(ctx, meta.decision_mono, meta.signed_mono, send_op()).await
+        send_op().await
     } else {
         observe_submission(ctx, meta.decision_mono, meta.signed_mono, send_op()).await
     };

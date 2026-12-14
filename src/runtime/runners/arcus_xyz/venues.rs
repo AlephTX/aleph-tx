@@ -287,20 +287,20 @@ pub(crate) fn venue_from_error(err: &anyhow::Error) -> Option<BudgetVenue> {
         .find_map(|cause| cause.downcast_ref::<VenueTaggedError>().map(|t| t.venue))
 }
 
-pub(crate) async fn reconcile_both_venues(
+/// Reconcile authoritative positions, equities, and margins without fetching HL `metaAndAssetCtxs`
+/// (HL `/info` weight 4 instead of 24). Carries forward `cached_market` / `hl_oracle_px` when supplied.
+pub(crate) async fn reconcile_both_venues_positions(
     handles: &LiveHandles,
     cfg: &ArcusXyzBasisConfig,
+    cached_market: Option<&PerpMarket>,
 ) -> Result<VenueSnapshot> {
-    let (arc_res, arc_acct_res, core_res, dex_res, markets_res) = tokio::join!(
+    let (arc_res, arc_acct_res, core_res, dex_res) = tokio::join!(
         handles.arc_info.positions(&handles.arc_account),
         handles.arc_info.account(&handles.arc_account),
         handles.hl_info.account_state(&handles.hl_account),
         handles
             .hl_info
             .account_state_for_dex(&handles.hl_account, &cfg.hl_dex),
-        handles
-            .hl_info
-            .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str())),
     );
     let arc_positions = arc_res.map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
     let arc_acct = arc_acct_res.map_err(|e| tag_venue_err(BudgetVenue::Arcus, e))?;
@@ -308,11 +308,6 @@ pub(crate) async fn reconcile_both_venues(
     let arc_margin_used = (arc_acct.equity - arc_acct.free_collateral).max(Decimal::ZERO);
     let core_state = core_res.map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
     let dex_state = dex_res.map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?;
-    let hl_market = markets_res
-        .map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?
-        .into_iter()
-        .find(|m| m.asset.name == cfg.hl_coin);
-    let hl_oracle_px = hl_market.as_ref().map(|m| m.oracle_price);
     let inv_arc = arc_positions
         .get(&handles.arc_market.market_id)
         .map(|p| p.size)
@@ -331,18 +326,38 @@ pub(crate) async fn reconcile_both_venues(
         arc_margin_used,
         hl_margin_used,
         hl_liq_px,
-        hl_oracle_px,
-        hl_market,
+        hl_oracle_px: cached_market.map(|m| m.oracle_price),
+        hl_market: cached_market.cloned(),
         hl_account_time_ms: dex_state.time,
     })
 }
 
-pub(crate) async fn reconcile_both_venues_with_retry(
+pub(crate) async fn reconcile_both_venues(
+    handles: &LiveHandles,
+    cfg: &ArcusXyzBasisConfig,
+) -> Result<VenueSnapshot> {
+    let (pos_res, markets_res) = tokio::join!(
+        reconcile_both_venues_positions(handles, cfg, None),
+        handles
+            .hl_info
+            .perpetual_markets((!cfg.hl_dex.is_empty()).then_some(cfg.hl_dex.as_str())),
+    );
+    let mut snap = pos_res?;
+    let hl_market = markets_res
+        .map_err(|e| tag_venue_err(BudgetVenue::Hl, e))?
+        .into_iter()
+        .find(|m| m.asset.name == cfg.hl_coin);
+    snap.hl_oracle_px = hl_market.as_ref().map(|m| m.oracle_price);
+    snap.hl_market = hl_market;
+    Ok(snap)
+}
+
+pub(crate) async fn reconcile_both_venues_positions_with_retry(
     handles: &LiveHandles,
     cfg: &ArcusXyzBasisConfig,
 ) -> Result<VenueSnapshot> {
     retry_with_backoff(RECONCILE_MAX_ATTEMPTS, RECONCILE_BASE_BACKOFF_MS, || {
-        reconcile_both_venues(handles, cfg)
+        reconcile_both_venues_positions(handles, cfg, None)
     })
     .await
 }

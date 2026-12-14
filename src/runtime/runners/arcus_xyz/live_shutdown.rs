@@ -1,5 +1,7 @@
 use super::live_reconcile::{LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_POLL_ERRORS};
-use super::venues::{ARCUS_DMS_TRACK_ID, classify_poll_error, reconcile_both_venues_with_retry};
+use super::venues::{
+    ARCUS_DMS_TRACK_ID, classify_poll_error, reconcile_both_venues_positions_with_retry,
+};
 use crate::execution::CancelLeaseSupervisor;
 use crate::runtime::app_harness::disarm_arcus_dms_lease;
 use crate::runtime::panic_guard::LiveLoopPanic;
@@ -55,15 +57,36 @@ const SHUTDOWN_OPEN_ORDER_POLL_STEP: std::time::Duration = std::time::Duration::
 async fn poll_shutdown_open_orders_settled<F, Fut>(
     max_attempts: usize,
     step: std::time::Duration,
-    probe: F,
+    mut probe: F,
 ) -> Result<(usize, usize)>
 where
     F: FnMut(usize) -> Fut,
     Fut: std::future::Future<Output = Result<(usize, usize)>>,
 {
-    crate::runtime::reconcile_lag::poll_until_settled(max_attempts, step, probe, |res| {
-        matches!(res, Ok((0, 0)))
-    })
+    let attempts = max_attempts.max(1);
+    crate::runtime::reconcile_lag::poll_until_settled(
+        attempts,
+        step,
+        |attempt| {
+            let fut = probe(attempt);
+            async move {
+                let res = fut.await;
+                if attempt + 1 < attempts
+                    && step >= std::time::Duration::from_millis(10)
+                    && res.as_ref().err().is_some_and(|e| {
+                        crate::order_budget::looks_like_rate_limit_error(&format!("{e:#}"))
+                    })
+                {
+                    let extra = std::time::Duration::from_millis(2_000).saturating_sub(step);
+                    if !extra.is_zero() {
+                        tokio::time::sleep(extra).await;
+                    }
+                }
+                res
+            }
+        },
+        |res| matches!(res, Ok((0, 0))),
+    )
     .await
 }
 
@@ -112,7 +135,7 @@ pub(crate) async fn handle_canary_shutdown(
         },
     )
     .await;
-    let rec_res = reconcile_both_venues_with_retry(ctx.handles, ctx.cfg)
+    let rec_res = reconcile_both_venues_positions_with_retry(ctx.handles, ctx.cfg)
         .await
         .map(|snap| (snap.inv_arc, snap.inv_xyz));
 

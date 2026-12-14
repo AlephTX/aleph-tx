@@ -6,7 +6,7 @@ use super::live_exec_pair::{PairOrderMeta, execute_concurrent_pair};
 use super::live_exec_seq::{execute_sequential_arcus_first, execute_sequential_hl_first};
 use super::live_reconcile::{
     FinalizeIntentParams, LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_RESIDUAL_REJECTS,
-    finalize_reconciled_intent, observe_hedge_submission, observe_submission,
+    dispatch_hl_order_action, finalize_reconciled_intent, observe_submission,
     release_on_verified_terminal,
 };
 use super::live_shutdown::{emit_basis_snapshot, halt_canary_on_budget, handle_canary_shutdown};
@@ -512,13 +512,13 @@ pub(crate) async fn execute_emergency_reduce_arcus(
                 intent_id,
                 arc_ctx: Some((&arc_intent, &arc_submit)),
                 hl_ctx: None,
+                preverified: None,
                 exec_ms,
             },
         )
         .await,
         "residual_arcus_terminal",
     )?;
-    state.cached_account = None;
     state.last_snapshot_mono_ns = Some(ctx.clock.now_monotonic_ns().0);
     if arc_halted {
         return Err(halt_canary_on_budget(
@@ -582,12 +582,6 @@ pub(crate) async fn execute_hedge_residual_xyz(
         ),
         "normalized residual exceeds cap"
     );
-    let hl_prepared = ctx
-        .handles
-        .hl_trading
-        .prepare_orders(&hl_action, None)
-        .await?;
-    let signed_mono = ctx.clock.now_monotonic_ns();
     let sent_at_ms = ctx.clock.now_unix_ms();
     let hl_intent = HlLegIntent {
         cloid: cloid.clone(),
@@ -641,15 +635,13 @@ pub(crate) async fn execute_hedge_residual_xyz(
         admit_or_shutdown(ctx, state, v, &intent_id, spec.reduce_only, probe).await?
     {
         let _ = journaled.rollback("admit_or_shutdown");
-        drop(hl_prepared);
         return Ok(step);
     }
     state
         .order_budget
         .record_linked_dispatch(sent_at_ms, &[LinkedLimitWeightPair::unit("hl")]);
     let exec_started_ns = ctx.clock.now_monotonic_ns().0;
-    let hl_submit_res =
-        observe_hedge_submission(ctx, decision_mono, signed_mono, hl_prepared.send()).await;
+    let hl_submit_res = dispatch_hl_order_action(ctx, &hl_action, decision_mono, true, None).await;
     let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
     let ack_mono = ctx.clock.now_monotonic_ns();
     let exec_ms = ack_mono.0.saturating_sub(exec_started_ns) as f64 / 1_000_000.0;
@@ -700,13 +692,13 @@ pub(crate) async fn execute_hedge_residual_xyz(
                 intent_id,
                 arc_ctx: None,
                 hl_ctx: Some((&hl_intent, &hl_submit)),
+                preverified: None,
                 exec_ms,
             },
         )
         .await,
         "residual_hl_terminal",
     )?;
-    state.cached_account = None;
     if hl_halted {
         return Err(halt_canary_on_budget(
             "hl_rate_limited",

@@ -7,8 +7,8 @@ use super::live_exec::{
     reserve_and_journal_xyz_intent,
 };
 use super::live_reconcile::{
-    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
-    observe_hedge_submission, observe_submission, prepare_pair, release_on_verified_terminal,
+    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, dispatch_hl_order_action,
+    finalize_reconciled_intent, observe_submission, release_on_verified_terminal,
 };
 use super::live_shutdown::halt_canary_on_budget;
 use super::risk::{PersistentHaltGate, persist_mtm_stop};
@@ -116,13 +116,10 @@ pub(crate) async fn execute_concurrent_pair(
             state.dynamic_max_notional_usd
         );
     }
-    let (arc_prepared, hl_prepared) = prepare_pair(
-        &ctx.handles.arc_trading,
-        &ctx.handles.arc_market,
-        arc_order,
-        ctx.handles.hl_trading.prepare_orders(&hl_action, None),
-    )
-    .await?;
+    let arc_prepared = ctx
+        .handles
+        .arc_trading
+        .prepare_limit(&ctx.handles.arc_market, arc_order)?;
     let signed_mono = ctx.clock.now_monotonic_ns();
     let sent_at_ms = ctx.clock.now_unix_ms();
     let arc_intent = ArcusLegIntent {
@@ -176,7 +173,7 @@ pub(crate) async fn execute_concurrent_pair(
     if let Some(step) = admit_or_shutdown(ctx, state, v, &m.intent_id, m.reduce_only, probe).await?
     {
         let _ = journaled.rollback("admit_or_shutdown");
-        drop((arc_prepared, hl_prepared));
+        drop(arc_prepared);
         return Ok(step);
     }
     state.order_budget.record_linked_dispatch(
@@ -194,7 +191,7 @@ pub(crate) async fn execute_concurrent_pair(
             signed_mono,
             ctx.handles.arc_trading.submit_limit(arc_prepared)
         ),
-        observe_hedge_submission(ctx, decision_mono, signed_mono, hl_prepared.send())
+        dispatch_hl_order_action(ctx, &hl_action, decision_mono, true, None)
     );
     let dispatched = journaled.into_dispatched(ctx.clock.now_monotonic_ns());
     let ack_mono = ctx.clock.now_monotonic_ns();
@@ -255,6 +252,7 @@ pub(crate) async fn execute_concurrent_pair(
                 intent_id: m.intent_id.clone(),
                 arc_ctx: Some((&arc_intent, &arc_submit)),
                 hl_ctx: Some((&hl_intent, &hl_submit)),
+                preverified: None,
                 exec_ms,
             },
         )
@@ -499,7 +497,6 @@ pub(crate) async fn finish_pair_is_and_halt(
             );
         }
     }
-    state.cached_account = None;
     state.last_snapshot_mono_ns = Some(ctx.clock.now_monotonic_ns().0);
     if p.arc_halted || p.hl_halted {
         let halt_reason = if p.arc_halted {

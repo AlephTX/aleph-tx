@@ -291,9 +291,14 @@ where
     for attempt in 0..attempts {
         match op().await {
             Ok(val) => return Ok(val),
-            Err(_err) if attempt + 1 < attempts => {
+            Err(err) if attempt + 1 < attempts => {
                 let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
-                let delay_ms = base_backoff_ms.saturating_mul(1_u64 << shift);
+                let mut delay_ms = base_backoff_ms.saturating_mul(1_u64 << shift);
+                if base_backoff_ms > 0
+                    && crate::order_budget::looks_like_rate_limit_error(&format!("{err:#}"))
+                {
+                    delay_ms = delay_ms.max(2_000);
+                }
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }

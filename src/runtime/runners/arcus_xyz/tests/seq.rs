@@ -142,6 +142,8 @@ struct MockVenueState {
     stale_public_hedge: bool,
     hl_order_arrived: Option<Arc<tokio::sync::Notify>>,
     hl_orders: HashMap<String, Value>,
+    hl_reject_ioc: bool,
+    hl_info_counts: HashMap<String, u32>,
 }
 
 fn hl_state_json(coin: &str, pos: Decimal, time_ms: u64) -> String {
@@ -253,6 +255,7 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
         hl_using_vault: false,
         hl_info,
         hl_trading,
+        hl_ws_exec: None,
         hl_market: hl_market.clone(),
         inv_arc: Decimal::ZERO,
         inv_xyz: Decimal::ZERO,
@@ -475,7 +478,14 @@ async fn spawn_test_servers(
         match path.split('?').next().unwrap_or(path) {
             "/info" => {
                 let v: Value = serde_json::from_str(body).unwrap();
-                match v["type"].as_str().unwrap_or("") {
+                let req_type = v["type"].as_str().unwrap_or("");
+                *m_hl
+                    .lock()
+                    .unwrap()
+                    .hl_info_counts
+                    .entry(req_type.to_owned())
+                    .or_insert(0) += 1;
+                match req_type {
                     "clearinghouseState" => {
                         let g = m_hl.lock().unwrap();
                         let pos = if v["dex"].as_str().unwrap_or("") == "xyz" { g.hl_pos } else { Decimal::ZERO };
@@ -521,6 +531,32 @@ async fn spawn_test_servers(
                 g.hl_placed.push((is_buy, ro, qty));
                 if let Some(arrived) = &g.hl_order_arrived {
                     arrived.notify_one();
+                }
+                if g.hl_reject_ioc {
+                    g.hl_orders.insert(
+                        cloid.clone(),
+                        json!({
+                            "order": {
+                                "coin": hl_coin, "side": if is_buy { "B" } else { "A" },
+                                "limitPx": ord["p"], "sz": qty.normalize().to_string(),
+                                "oid": oid, "timestamp": now_ms, "cloid": cloid,
+                                "origSz": qty.normalize().to_string(),
+                            },
+                            "status": "iocCancelRejected",
+                            "statusTimestamp": now_ms,
+                        }),
+                    );
+                    return (
+                        200,
+                        "OK",
+                        json!({
+                            "status": "ok",
+                            "response": {"type": "order", "data": {"statuses": [{
+                                "error": "Order could not immediately match against any resting orders."
+                            }]}}
+                        })
+                        .to_string(),
+                    );
                 }
                 g.hl_pos = if is_buy {
                     g.hl_pos + qty

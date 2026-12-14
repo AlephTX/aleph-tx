@@ -5,8 +5,9 @@ use crate::exchanges::arcus::{
     Network as ArcusNetwork,
 };
 use crate::exchanges::hyperliquid::{
-    self, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, Network as HlNetwork, PerpMarket,
-    SharedNoncePool, aggregate_multi_dex_equity, aggregate_multi_dex_margin_used,
+    self, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, HyperliquidWsExecSession,
+    Network as HlNetwork, PerpMarket, SharedNoncePool, aggregate_multi_dex_equity,
+    aggregate_multi_dex_margin_used,
 };
 use crate::runtime::app_harness::{PreflightReport, ProcessLockGuard};
 pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
@@ -26,6 +27,9 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) fn to_arcus_snapshot(book: &arcus::Book, receipt_ms: u64) -> Result<ArcusBookSnapshot> {
     let bid = book.best_bid.as_ref().context("Arcus missing best_bid")?;
@@ -242,6 +246,7 @@ pub struct LiveHandles {
     pub(crate) hl_using_vault: bool,
     pub(crate) hl_info: HyperliquidInfo,
     pub(crate) hl_trading: HyperliquidTrading,
+    pub(crate) hl_ws_exec: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
     pub(crate) hl_market: PerpMarket,
     pub(crate) inv_arc: Decimal,
     pub(crate) inv_xyz: Decimal,
@@ -329,6 +334,28 @@ pub async fn load_and_preflight<C: Clock>(
         hl_vault,
         SharedNoncePool::default(),
     )?;
+    let hl_ws_exec = if live {
+        match HyperliquidWsExecSession::spawn(hl_net) {
+            Ok(mut ws) => {
+                let connected = ws.wait_connected(Duration::from_secs(3)).await;
+                tracing::info!(
+                    connected,
+                    ws_url = ws.ws_url(),
+                    "arcus_xyz HL WS execution session initialized"
+                );
+                Some(Arc::new(AsyncMutex::new(ws)))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "arcus_xyz HL WS execution spawn failed; continuing with HTTP /exchange"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let arc_markets = arc_info.markets().await?;
     let arc_market = arc_markets
@@ -419,6 +446,7 @@ pub async fn load_and_preflight<C: Clock>(
         hl_using_vault,
         hl_info,
         hl_trading,
+        hl_ws_exec,
         hl_market,
         inv_arc,
         inv_xyz,

@@ -14,8 +14,8 @@ use super::live_exec_seq_recovery::{
     SequentialRecovery, UnsentFollowupExpired, plan_verified_followup,
 };
 use super::live_reconcile::{
-    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, finalize_reconciled_intent,
-    release_on_verified_terminal, verify_single_leg_terminal,
+    FinalizeIntentParams, LiveMutableState, LiveStaticCtx, dispatch_hl_order_action,
+    finalize_reconciled_intent, release_on_verified_terminal, verify_single_leg_terminal,
 };
 use super::venues::{BudgetVenue, Valuation};
 use crate::exchanges::arcus::{LimitOrder, Side as ArcusSide, TimeInForce as ArcusTif};
@@ -132,7 +132,7 @@ pub(crate) async fn execute_sequential_arcus_first(
         },
         &mut state.order_budget,
     );
-    let (arc_proof_opt, _, _) = release_on_verified_terminal(
+    let (arc_proof_opt, _, arc_snap) = release_on_verified_terminal(
         dispatched,
         verify_single_leg_terminal(
             ctx.handles,
@@ -256,6 +256,11 @@ pub(crate) async fn execute_sequential_arcus_first(
     let arc_ctx_ref = arc_final_ctx
         .as_ref()
         .map_or((&arc_intent, &arc_submit), |(i, s)| (i, s));
+    let preverified = if arc_final_ctx.is_none() && hl_leg2_ctx.is_none() {
+        Some((Some(arc_proof.clone()), None, arc_snap))
+    } else {
+        None
+    };
     let finalized = finalize_reconciled_intent(
         ctx,
         state,
@@ -265,6 +270,7 @@ pub(crate) async fn execute_sequential_arcus_first(
             intent_id: m.intent_id.clone(),
             arc_ctx: Some(arc_ctx_ref),
             hl_ctx: hl_leg2_ctx.as_ref().map(|(i, s)| (i, s)),
+            preverified,
             exec_ms,
         },
     )
@@ -324,11 +330,6 @@ pub(crate) async fn execute_sequential_hl_first(
         &hl_order,
     )?;
     let hl_action = OrderAction::new(vec![wire])?;
-    let hl_prepared = ctx
-        .handles
-        .hl_trading
-        .prepare_orders(&hl_action, None)
-        .await?;
     let signed_mono = ctx.clock.now_monotonic_ns();
     let sent_at_ms = ctx.clock.now_unix_ms();
     let hl_intent = HlLegIntent {
@@ -359,7 +360,7 @@ pub(crate) async fn execute_sequential_hl_first(
             decision_mono,
             signed_mono,
         },
-        || hl_prepared.send(),
+        || dispatch_hl_order_action(ctx, &hl_action, decision_mono, true, None),
     )
     .await?
     {
@@ -387,7 +388,7 @@ pub(crate) async fn execute_sequential_hl_first(
         },
         &mut state.order_budget,
     );
-    let (_, hl_proof_opt, _) = release_on_verified_terminal(
+    let (_, hl_proof_opt, hl_snap) = release_on_verified_terminal(
         dispatched,
         verify_single_leg_terminal(
             ctx.handles,
@@ -515,6 +516,11 @@ pub(crate) async fn execute_sequential_hl_first(
     let hl_ctx_ref = hl_final_ctx
         .as_ref()
         .map_or((&hl_intent, &hl_submit), |(i, s)| (i, s));
+    let preverified = if hl_final_ctx.is_none() && arc_leg2_ctx.is_none() {
+        Some((None, Some(hl_proof.clone()), hl_snap))
+    } else {
+        None
+    };
     let finalized = finalize_reconciled_intent(
         ctx,
         state,
@@ -524,6 +530,7 @@ pub(crate) async fn execute_sequential_hl_first(
             intent_id: m.intent_id.clone(),
             arc_ctx: arc_leg2_ctx.as_ref().map(|(i, s)| (i, s)),
             hl_ctx: Some(hl_ctx_ref),
+            preverified,
             exec_ms,
         },
     )

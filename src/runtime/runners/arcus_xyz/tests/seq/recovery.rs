@@ -625,3 +625,129 @@ async fn seq_and_pair_typestate_exposure_is_unclamped_and_values_at_ref_touch() 
     hl_srv.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn zero_fill_hl_leg1_avoids_redundant_reconcile_and_meta_asset_ctxs_weight() {
+    let mock = Arc::new(Mutex::new(MockVenueState {
+        hl_reject_ioc: true,
+        ..Default::default()
+    }));
+    let cfg_ref = example_cfg();
+    let (arc_url, arc_srv, hl_url, hl_srv) = spawn_test_servers(
+        &cfg_ref,
+        Arc::clone(&mock),
+        d("98.9"),
+        d("99.0"),
+        d("100.0"),
+        d("100.1"),
+    )
+    .await;
+    let root = std::env::temp_dir().join(format!("seq_zero_fill_{}", uuid::Uuid::new_v4()));
+    let (cfg, handles, journal, gateway, mut state, v) = setup_test_env(
+        arc_url,
+        hl_url,
+        &root,
+        d("98.9"),
+        d("99.0"),
+        d("100.0"),
+        d("100.1"),
+    );
+    let orig_refresh_mono = 123_456_789_u64;
+    state.cached_account = Some((v.account.clone(), orig_refresh_mono));
+    let clock = SystemClock;
+    let ctx = LiveStaticCtx {
+        pegs: tokio::sync::watch::channel(Default::default()).1,
+        handles: &handles,
+        cfg: &cfg,
+        journal: &journal,
+        exposure_ledger: default_live_exposure_ledger(),
+        telemetry: None,
+        session_start_equity: 1000.0,
+        gateway: &gateway,
+        clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
+    };
+    let meta = PairOrderMeta {
+        direction_arcus_buy: true,
+        reduce_only: false,
+        q: d("0.5"),
+        arc_cid: journal.next_arcus_client_order_id().unwrap().to_string(),
+        hl_cloid: format!("0x{}", uuid::Uuid::new_v4().simple()),
+        intent_id: "zero-fill-weight-check".into(),
+        kind: "entry_pair",
+        arc_px: d("99.0"),
+        arc_side: ArcusSide::Buy,
+        arc_touch: d("99.0"),
+        hl_touch: d("100.0"),
+        xyz_limit_px: d("99.9"),
+        leg_plan: LegOrderPlan {
+            first_leg: BasisVenue::Hyperliquid,
+            hedge_leg: BasisVenue::Arcus,
+            first_leg_is_buy: false,
+            hedge_leg_is_buy: true,
+            hedge_fee_bps: 2.25,
+            avoided_arcus_taker_on_hedge: false,
+            rationale: "test_zero_fill".into(),
+        },
+        arcus_fee_rate: 0.000225,
+        hl_fee_rate: 0.00009,
+        eval_now_ms: v.sampled_ms,
+        lease_ok: true,
+    };
+    let latch = crate::runtime::app_harness::ShutdownLatch::new();
+    let sig = Arc::new(Mutex::new("SIGINT"));
+    let probe = ShutdownSignalProbe {
+        latch: &latch,
+        signal_name: &sig,
+        panic_flag: &std::sync::atomic::AtomicBool::new(false),
+    };
+    let step = execute_sequential_hl_first(&ctx, &mut state, &v, &meta, &probe)
+        .await
+        .expect("zero-fill HL Leg 1 must reconcile cleanly");
+    assert!(matches!(step, DispatchLoopStep::Continue));
+    assert_eq!(journal.unresolved_count(), 0);
+    // Cached account must retain hl_market/oracle & original meta refresh timer.
+    let (cached, refreshed_mono) = state
+        .cached_account
+        .as_ref()
+        .expect("cached_account must be preserved");
+    assert_eq!(*refreshed_mono, orig_refresh_mono);
+    assert!(cached.hl_market.is_some());
+    assert!(cached.hl_oracle_px.is_some());
+    let g = mock.lock().unwrap();
+    assert!(g.arc_placed.is_empty());
+    assert_eq!(
+        g.hl_info_counts
+            .get("metaAndAssetCtxs")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "zero-fill reconcile must NOT call weight-20 metaAndAssetCtxs"
+    );
+    assert_eq!(
+        g.hl_info_counts.get("l2Book").copied().unwrap_or(0),
+        0,
+        "zero-fill finalize must NOT call HL l2Book"
+    );
+    assert_eq!(
+        g.hl_info_counts.get("orderStatus").copied().unwrap_or(0),
+        1,
+        "zero-fill must verify orderStatus exactly once (reusing preverified Leg 1 proof)"
+    );
+    assert_eq!(
+        g.hl_info_counts.get("openOrders").copied().unwrap_or(0),
+        1,
+        "zero-fill must verify openOrders exactly once"
+    );
+    assert_eq!(
+        g.hl_info_counts
+            .get("clearinghouseState")
+            .copied()
+            .unwrap_or(0),
+        2,
+        "zero-fill must query core+dex clearinghouseState exactly once (2 calls = 4 weight)"
+    );
+    arc_srv.abort();
+    hl_srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
