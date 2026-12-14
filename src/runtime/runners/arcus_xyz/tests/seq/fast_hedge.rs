@@ -354,6 +354,23 @@ async fn portfolio_cancel_lease_recovers_after_transient_schedule_failure() {
     // Empty Arcus openOrders must skip global cancelAllOrders (avoiding 429 account_partial).
     assert_eq!(mock.lock().unwrap().arc_cancel_all_hits, 0);
 
+    // Periodic portfolio StrategySnapshot reports live equity, daily_loss & defense_regime.
+    let ok_snap = crate::runtime::runners::arcus_xyz::portfolio_state::build_portfolio_snapshot(
+        &shared, 100.0, &slots, true, true, false,
+    );
+    assert_eq!(ok_snap.defense_regime, Some("normal"));
+    assert!((ok_snap.equity - shared.session_eq).abs() < 1e-9);
+    assert_eq!(ok_snap.exchange_position, 0.0);
+    assert!(ok_snap.daily_loss.is_some());
+    let deg_snap = crate::runtime::runners::arcus_xyz::portfolio_state::build_portfolio_snapshot(
+        &shared, 100.0, &slots, true, false, false,
+    );
+    assert_eq!(deg_snap.defense_regime, Some("reduce_only"));
+    let halt_snap = crate::runtime::runners::arcus_xyz::portfolio_state::build_portfolio_snapshot(
+        &shared, 100.0, &slots, true, true, true,
+    );
+    assert_eq!(halt_snap.defense_regime, Some("halt"));
+
     arc_srv.abort();
     hl_srv.abort();
     let _ = fs::remove_dir_all(&root);

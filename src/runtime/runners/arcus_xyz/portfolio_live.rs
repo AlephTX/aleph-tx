@@ -24,7 +24,7 @@ use super::portfolio_preflight::{
 use super::portfolio_state::{
     PortfolioAccountBatch, PortfolioEquityBasis, PortfolioHeartbeatTracker, PortfolioSlot,
     PortfolioSlotEval, SharedPortfolioState, fetch_portfolio_account_batch,
-    select_best_portfolio_action, slot_shutdown_ids,
+    maybe_emit_portfolio_snapshot, select_best_portfolio_action, slot_shutdown_ids,
 };
 use super::preflight::LiveHandles;
 use super::risk::{
@@ -296,6 +296,9 @@ pub async fn run_portfolio_canary(
         "shutdown",
         gateway.latency_histogram(),
     );
+    if let Some(sink) = telemetry.as_ref() {
+        let _ = sink.stopped().await;
+    }
     final_res
 }
 
@@ -320,6 +323,7 @@ async fn run_portfolio_loop(
     let base = &p_cfg.base;
     let mut cached_batch: Option<PortfolioAccountBatch> = None;
     let mut last_hb_mono_ns: Option<u64> = None;
+    let mut last_snapshot_mono_ns: Option<u64> = None;
     let mut hb_tracker = PortfolioHeartbeatTracker::default();
     let mut mids: BTreeMap<u16, Decimal> = BTreeMap::new();
 
@@ -755,6 +759,16 @@ async fn run_portfolio_loop(
         }
 
         let hb_now = clock.now_monotonic_ns().0;
+        maybe_emit_portfolio_snapshot(
+            telemetry,
+            &mut last_snapshot_mono_ns,
+            hb_now,
+            shared,
+            session_start_equity,
+            slots,
+            base.require_arcus_cancel_lease,
+            lease_ok,
+        );
         if last_hb_mono_ns.is_none_or(|prev| hb_now.saturating_sub(prev) >= 60_000_000_000) {
             last_hb_mono_ns = Some(hb_now);
             hb_tracker.emit_and_reset(

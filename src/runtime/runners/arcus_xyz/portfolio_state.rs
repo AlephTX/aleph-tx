@@ -20,6 +20,7 @@ use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusLegPnlTracker, ArcusXyzBasisConfig, ArcusXyzBasisEngine, BasisAction,
     parse_hl_market_liquidation_px, parse_hl_market_position,
 };
+use crate::telemetry_sink::{StrategySnapshot, TelemetrySink};
 use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -541,6 +542,97 @@ impl PortfolioHeartbeatTracker {
             holds = %hb.holds,
             "portfolio_heartbeat"
         );
+    }
+}
+
+/// Build a periodic [`StrategySnapshot`] for Oasis monitor ingestion and staleness liveness.
+///
+/// Matches single-symbol `emit_basis_snapshot` semantics: when flat or holding heterogeneous
+/// multi-symbol positions, `exchange_position` and `mid` remain `0.0` (avoiding nonsensical
+/// share-count sums across tickers) while `confirmed_position` sums net cross-venue residuals.
+pub(crate) fn build_portfolio_snapshot(
+    shared: &SharedPortfolioState,
+    session_start_equity: f64,
+    slots: &[PortfolioSlot],
+    require_arcus_cancel_lease: bool,
+    lease_ok: bool,
+    force_halt: bool,
+) -> StrategySnapshot {
+    let risk_scale = shared.daily_loss.risk_scale();
+    let any_blocked = slots.iter().any(|s| s.engine.residual_blocked().is_some());
+    let defense_regime = if force_halt || risk_scale <= 0.0 || any_blocked {
+        "halt"
+    } else if risk_scale < 1.0 || (require_arcus_cancel_lease && !lease_ok) {
+        "reduce_only"
+    } else {
+        "normal"
+    };
+    let open: Vec<&PortfolioSlot> = slots
+        .iter()
+        .filter(|s| !s.engine.inv_arc().is_zero() || !s.engine.inv_xyz().is_zero())
+        .collect();
+    let confirmed_position: f64 = open
+        .iter()
+        .map(|s| {
+            (s.engine.inv_arc() + s.engine.inv_xyz())
+                .to_f64()
+                .unwrap_or(0.0)
+        })
+        .sum();
+    let mut snap = StrategySnapshot {
+        equity: shared.session_eq,
+        session_start_equity,
+        daily_loss: Some(shared.daily_loss.snapshot()),
+        confirmed_position,
+        defense_regime: Some(defense_regime),
+        ..StrategySnapshot::default()
+    };
+    if let [s] = open.as_slice() {
+        snap.exchange_position = s.engine.inv_arc().to_f64().unwrap_or(0.0);
+        if let Some(book) = s.last_arc_snap.as_ref() {
+            let m = ((book.bid_px + book.ask_px) * Decimal::new(5, 1))
+                .to_f64()
+                .unwrap_or(0.0);
+            snap.mid = m;
+            snap.spread_bps = if m > 0.0 {
+                (book.ask_px - book.bid_px)
+                    .to_f64()
+                    .map_or(0.0, |d| d / m * 10_000.0)
+            } else {
+                0.0
+            };
+            snap.mark_source = Some("local_book");
+            snap.mark_sampled_ms = Some(book.receipt_ms);
+            snap.mark_feed_ms = Some(book.source_ms);
+        }
+    }
+    snap
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_emit_portfolio_snapshot(
+    telemetry: Option<&TelemetrySink>,
+    last_snapshot_mono_ns: &mut Option<u64>,
+    now_mono_ns: u64,
+    shared: &SharedPortfolioState,
+    session_start_equity: f64,
+    slots: &[PortfolioSlot],
+    require_arcus_cancel_lease: bool,
+    lease_ok: bool,
+) {
+    if last_snapshot_mono_ns.is_some_and(|prev| now_mono_ns.saturating_sub(prev) < 5_000_000_000) {
+        return;
+    }
+    *last_snapshot_mono_ns = Some(now_mono_ns);
+    if let Some(sink) = telemetry {
+        sink.snapshot(build_portfolio_snapshot(
+            shared,
+            session_start_equity,
+            slots,
+            require_arcus_cancel_lease,
+            lease_ok,
+            false,
+        ));
     }
 }
 
