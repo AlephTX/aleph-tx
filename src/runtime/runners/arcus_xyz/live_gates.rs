@@ -397,7 +397,7 @@ pub(crate) async fn check_oracle_gate(
         v.account.hl_oracle_px,
         ctx.cfg.max_oracle_divergence_bps,
         OracleFreshness {
-            source_ms: v.account.hl_account_time_ms,
+            source_ms: v.account.hl_oracle_request_ms.unwrap_or_default(),
             now_ms: ts_ms,
             max_age_ms: ctx.cfg.max_oracle_age_ms,
             max_future_skew_ms: ctx.cfg.tail_risk.max_future_skew_ms,
@@ -646,7 +646,7 @@ pub(crate) async fn refresh_and_recheck_before_dispatch(
     eval_now_ms: u64,
     lease_ok: bool,
 ) -> Result<PreDispatchOutcome> {
-    match reconcile_both_venues(ctx.handles, ctx.cfg).await {
+    match reconcile_both_venues(ctx.handles, ctx.cfg, ctx.clock).await {
         Ok(fresh_account) => {
             v.account = fresh_account;
             state.cached_account = Some((v.account.clone(), ctx.clock.now_monotonic_ns().0));

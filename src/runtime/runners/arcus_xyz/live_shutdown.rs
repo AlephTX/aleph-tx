@@ -2,6 +2,7 @@ use super::live_reconcile::{LiveMutableState, LiveStaticCtx, MAX_CONSECUTIVE_POL
 use super::venues::{
     ARCUS_DMS_TRACK_ID, classify_poll_error, reconcile_both_venues_positions_with_retry,
 };
+use crate::exchanges::hyperliquid::{CancelAction, CancelWire};
 use crate::execution::CancelLeaseSupervisor;
 use crate::runtime::app_harness::disarm_arcus_dms_lease;
 use crate::runtime::panic_guard::LiveLoopPanic;
@@ -101,6 +102,32 @@ pub(crate) async fn handle_canary_shutdown(
         .arc_trading
         .cancel_all_acknowledged(Some(ctx.handles.arc_market.market_id))
         .await;
+    if ctx.cfg.oneleg_recovery.hl_leg1_passive_wait_ms > 0
+        && let Ok(hl_open) = ctx
+            .handles
+            .hl_info
+            .open_orders_for_dex(&ctx.handles.hl_account, &ctx.cfg.hl_dex)
+            .await
+    {
+        let wires: Vec<CancelWire> = hl_open
+            .iter()
+            .filter(|o| o.coin == ctx.cfg.hl_coin)
+            .map(|o| CancelWire {
+                a: ctx.handles.hl_market.asset_id,
+                o: o.oid,
+            })
+            .collect();
+        if !wires.is_empty()
+            && let Ok(action) = CancelAction::new(wires).map(|a| a.with_fast(true))
+            && let Err(err) = ctx.handles.hl_trading.cancel_orders(&action).await
+        {
+            tracing::warn!(
+                error = %err,
+                hl_coin = %ctx.cfg.hl_coin,
+                "best-effort HL shutdown cancel_orders failed; open-order verifier will enforce fail-closed"
+            );
+        }
+    }
     let open_orders_res = poll_shutdown_open_orders_settled(
         SHUTDOWN_OPEN_ORDER_POLLS,
         SHUTDOWN_OPEN_ORDER_POLL_STEP,

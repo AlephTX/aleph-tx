@@ -118,6 +118,24 @@ pub struct OneLegRecoveryConfig {
     pub prefer_avoid_arcus_taker_on_hedge: bool,
     /// Optional explicit first-leg override (`"hyperliquid"` or `"arcus"`) for slow-leg-first sequencing.
     pub first_leg_override: Option<BasisVenue>,
+    /// Optional resting wait budget (ms) for Hyperliquid ALO (Post-Only) Leg-1 orders in
+    /// `SequentialBounded` mode (`0` keeps legacy HL IOC Leg-1 behavior).
+    pub hl_leg1_passive_wait_ms: u64,
+    /// When `true` and `hl_leg1_passive_wait_ms > 0`, also use HL ALO (Post-Only) for normal
+    /// convergence `reduce_only` exits (`exit_pair`). Urgent/time-stop and emergency flattens stay IOC.
+    pub hl_leg1_passive_exit_enabled: bool,
+    /// Minimum live net edge (bps, against Arcus touch) required to keep a resting HL ALO order
+    /// alive before fast-canceling it (`default 0.5 bp`).
+    pub hl_leg1_passive_cancel_edge_floor_bps: f64,
+}
+
+impl OneLegRecoveryConfig {
+    /// Whether `SequentialBounded` HL-first dispatch should attempt a passive `HlTif::Alo`
+    /// quote before falling back/hedging on Arcus.
+    #[must_use]
+    pub fn use_hl_leg1_passive(&self, reduce_only: bool) -> bool {
+        self.hl_leg1_passive_wait_ms > 0 && (!reduce_only || self.hl_leg1_passive_exit_enabled)
+    }
 }
 
 impl Default for OneLegRecoveryConfig {
@@ -129,6 +147,9 @@ impl Default for OneLegRecoveryConfig {
             max_recovery_window_ms: 1_500,
             prefer_avoid_arcus_taker_on_hedge: true,
             first_leg_override: None,
+            hl_leg1_passive_wait_ms: 0,
+            hl_leg1_passive_exit_enabled: false,
+            hl_leg1_passive_cancel_edge_floor_bps: 0.5,
         }
     }
 }
@@ -411,6 +432,7 @@ mod tests {
             max_recovery_window_ms: 1_500,
             prefer_avoid_arcus_taker_on_hedge: true,
             first_leg_override: None,
+            ..Default::default()
         };
         // Arcus bought at 100.00; HL bid is 100.04 (+4 bp gross vs 3.15 bp fees -> +0.85 bp net)
         let bounded = evaluate_oneleg_recovery(

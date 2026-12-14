@@ -14,6 +14,7 @@ pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
 use crate::runtime::runners::common_preflight::{
     ensure_clock_skew_within_ms, ensure_venue_flat_start, validate_arcus_market_preflight,
 };
+use crate::runtime::runners::entropy_lighter::ws_state::SharedHlPrivateWs;
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusXyzBasisConfig, BasisJournal, evaluate_arcus_xyz_topology_check,
     parse_hl_market_position, validate_hl_market_preflight,
@@ -247,6 +248,7 @@ pub struct LiveHandles {
     pub(crate) hl_info: HyperliquidInfo,
     pub(crate) hl_trading: HyperliquidTrading,
     pub(crate) hl_ws_exec: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
+    pub(crate) hl_private_ws: Option<SharedHlPrivateWs>,
     pub(crate) hl_market: PerpMarket,
     pub(crate) inv_arc: Decimal,
     pub(crate) inv_xyz: Decimal,
@@ -357,6 +359,34 @@ pub async fn load_and_preflight<C: Clock>(
         None
     };
 
+    let hl_private_ws = if live && cfg.oneleg_recovery.hl_leg1_passive_wait_ms > 0 {
+        match SharedHlPrivateWs::spawn(hl_net, &hl_account, &cfg.hl_dex, &cfg.hl_coin) {
+            Ok(ws) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while !ws.is_ready() && tokio::time::Instant::now() < deadline {
+                    let notified = ws.notified();
+                    let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+                }
+                tracing::info!(
+                    ready = ws.is_ready(),
+                    hl_dex = %cfg.hl_dex,
+                    hl_coin = %cfg.hl_coin,
+                    "arcus_xyz HL private WS initialized for passive ALO Leg-1"
+                );
+                Some(ws)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "arcus_xyz HL private WS spawn failed; passive ALO will fall back to REST poll"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let arc_markets = arc_info.markets().await?;
     let arc_market = arc_markets
         .into_iter()
@@ -447,6 +477,7 @@ pub async fn load_and_preflight<C: Clock>(
         hl_info,
         hl_trading,
         hl_ws_exec,
+        hl_private_ws,
         hl_market,
         inv_arc,
         inv_xyz,

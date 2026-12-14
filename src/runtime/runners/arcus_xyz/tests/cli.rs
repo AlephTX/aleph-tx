@@ -106,6 +106,7 @@ async fn dispatch_after_slow_book_read_or_journal_delay_rechecks_every_gate() {
             hl_margin_used: Decimal::ZERO,
             hl_liq_px: None,
             hl_oracle_px: None,
+            hl_oracle_request_ms: None,
             hl_market: None,
             inv_arc: Decimal::ZERO,
             inv_xyz: Decimal::ZERO,
@@ -390,6 +391,7 @@ fn cached_account_freshness_respects_spread_and_post_reconcile_book_age() {
             hl_margin_used: Decimal::ZERO,
             hl_liq_px: None,
             hl_oracle_px: None,
+            hl_oracle_request_ms: None,
             hl_market: None,
             hl_account_time_ms: now - cfg.account_refresh_interval_ms,
         },
@@ -496,6 +498,7 @@ fn cross_venue_tail_risk_enforces_arcus_margin_imbalance_and_missing_peg_fail_cl
         hl_margin_used: Decimal::ZERO,
         hl_liq_px: None,
         hl_oracle_px: None,
+        hl_oracle_request_ms: None,
         hl_market: None,
         hl_account_time_ms: ts_ms,
     };

@@ -357,7 +357,7 @@ pub(crate) async fn verify_intent_round(
         None => None,
     };
 
-    let snap = reconcile_both_venues_positions(handles, cfg, None).await?;
+    let snap = reconcile_both_venues_positions(handles, cfg).await?;
     let hl_proof = match (hl_ctx, hl_evidence.as_ref()) {
         (Some((hl_intent, hl_submit)), Some((hl_lookup, hl_open))) => verify_hl_leg_terminal(
             hl_intent,
@@ -599,6 +599,7 @@ pub(crate) async fn finalize_reconciled_intent(
         let mut merged = snap.clone();
         merged.hl_market = cached.hl_market;
         merged.hl_oracle_px = cached.hl_oracle_px;
+        merged.hl_oracle_request_ms = cached.hl_oracle_request_ms;
         state.cached_account = Some((merged, refreshed_mono));
     }
     let loss_check = state

@@ -256,6 +256,7 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
         hl_info,
         hl_trading,
         hl_ws_exec: None,
+        hl_private_ws: None,
         hl_market: hl_market.clone(),
         inv_arc: Decimal::ZERO,
         inv_xyz: Decimal::ZERO,
@@ -368,6 +369,7 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
             hl_margin_used: Decimal::ZERO,
             hl_liq_px: None,
             hl_oracle_px: Some(hl_bid),
+            hl_oracle_request_ms: Some(now_ms),
             hl_market: Some(hl_market),
             hl_account_time_ms: now_ms,
         },
@@ -590,7 +592,9 @@ async fn spawn_test_servers(
     (au, at, hu, ht)
 }
 
+mod hl_alo;
 mod recovery;
+mod zero_fill;
 
 #[tokio::test]
 async fn reduce_only_exit_always_closes_surviving_leg2_even_on_adverse_move() {

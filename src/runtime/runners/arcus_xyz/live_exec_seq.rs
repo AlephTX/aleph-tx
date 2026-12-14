@@ -4,6 +4,7 @@ use super::budget::{
 };
 use super::build_xyz_hedge_fill_record;
 use super::live_exec::{DispatchLoopStep, ShutdownSignalProbe};
+use super::live_exec_hl_alo::{hl_alo_passive_price, settle_resting_hl_alo, should_use_hl_alo};
 use super::live_exec_pair::PairOrderMeta;
 use super::live_exec_seq_helpers::{
     SeqFinishArgs, SeqFollowupSpec, SeqLeg1Dispatch, SeqLeg1Meta, apply_signed_delta,
@@ -317,12 +318,20 @@ pub(crate) async fn execute_sequential_hl_first(
     probe: &ShutdownSignalProbe<'_>,
 ) -> Result<DispatchLoopStep> {
     let decision_mono = ctx.clock.now_monotonic_ns();
+    let hl_is_buy = !m.direction_arcus_buy;
+    let use_hl_alo = should_use_hl_alo(ctx, v, hl_is_buy, m.reduce_only);
+    let hl_tif = if use_hl_alo { HlTif::Alo } else { HlTif::Ioc };
+    let hl_raw_limit_px = if use_hl_alo {
+        hl_alo_passive_price(hl_is_buy, v)
+    } else {
+        m.xyz_limit_px
+    };
     let hl_order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
-        is_buy: !m.direction_arcus_buy,
-        limit_price: m.xyz_limit_px,
+        is_buy: hl_is_buy,
+        limit_price: hl_raw_limit_px,
         size: m.q,
         reduce_only: m.reduce_only,
-        time_in_force: HlTif::Ioc,
+        time_in_force: hl_tif,
         client_order_id: Some(m.hl_cloid.clone()),
     })?;
     let wire = OrderWire::new(
@@ -389,26 +398,56 @@ pub(crate) async fn execute_sequential_hl_first(
         },
         &mut state.order_budget,
     );
-    let (_, hl_proof_opt, hl_snap) = release_on_verified_terminal(
-        dispatched,
-        verify_single_leg_terminal(
-            ctx.handles,
-            ctx.cfg,
-            &m.intent_id,
-            None,
-            Some((&hl_intent, &hl_submit)),
-        )
-        .await,
-        "seq_hl_leg1_terminal",
-    )?;
-    let hl_proof = hl_proof_opt.context("missing Leg 1 HL terminal proof")?;
+    let mut alo_settled_resting = false;
+    let (hl_proof, hl_snap, recovery_started_ns) = match (use_hl_alo, &hl_submit) {
+        (true, HlSubmitOutcome::UnexpectedResting { order_id }) => {
+            alo_settled_resting = true;
+            let alo_res = release_on_verified_terminal(
+                dispatched,
+                settle_resting_hl_alo(ctx, state, probe, &hl_intent, *order_id, m.reduce_only)
+                    .await,
+                "seq_hl_alo_leg1_terminal",
+            )?;
+            hl_halted |= alo_res.hl_halted;
+            let rest_ms = alo_res
+                .fill_observed_mono_ns
+                .saturating_sub(exec_started_ns) as f64
+                / 1_000_000.0;
+            tracing::info!(
+                intent_id = %m.intent_id,
+                cloid = %hl_intent.cloid,
+                resting_oid = *order_id,
+                outcome_tag = alo_res.outcome_tag,
+                filled = %alo_res.proof.filled_qty,
+                rest_ms = (rest_ms * 10.0).round() / 10.0,
+                "seq_hl_alo_leg1_settled"
+            );
+            (alo_res.proof, alo_res.snap, alo_res.fill_observed_mono_ns)
+        }
+        _ => {
+            let (_, hl_proof_opt, hl_snap) = release_on_verified_terminal(
+                dispatched,
+                verify_single_leg_terminal(
+                    ctx.handles,
+                    ctx.cfg,
+                    &m.intent_id,
+                    None,
+                    Some((&hl_intent, &hl_submit)),
+                )
+                .await,
+                "seq_hl_leg1_terminal",
+            )?;
+            let hl_proof = hl_proof_opt.context("missing Leg 1 HL terminal proof")?;
+            (hl_proof, hl_snap, exec_started_ns)
+        }
+    };
     let l1_filled = hl_proof.filled_qty;
     let l1_fill_px = hl_proof.avg_price.unwrap_or(hl_order.limit_price);
     let mut arc_halted = false;
     let mut arc_leg2_ctx: Option<(ArcusLegIntent, ArcusSubmitOutcome)> = None;
     let mut hl_final_ctx: Option<(HlLegIntent, HlSubmitOutcome)> = None;
     let mut unwind_fallback_px: Option<Decimal> = None;
-    let mut recovery = SequentialRecovery::new(exec_started_ns);
+    let mut recovery = SequentialRecovery::new(recovery_started_ns);
     loop {
         match plan_verified_followup(
             ctx,
@@ -523,6 +562,16 @@ pub(crate) async fn execute_sequential_hl_first(
         .map_or((&hl_intent, &hl_submit), |(i, s)| (i, s));
     let preverified = if hl_final_ctx.is_none() && arc_leg2_ctx.is_none() {
         Some((None, Some(hl_proof.clone()), hl_snap))
+    } else if alo_settled_resting && hl_final_ctx.is_none() {
+        let (arc_proof_opt, _, post_arc_snap) = verify_single_leg_terminal(
+            ctx.handles,
+            ctx.cfg,
+            &m.intent_id,
+            arc_leg2_ctx.as_ref().map(|(i, s)| (i, s)),
+            None,
+        )
+        .await?;
+        Some((arc_proof_opt, Some(hl_proof.clone()), post_arc_snap))
     } else {
         None
     };
