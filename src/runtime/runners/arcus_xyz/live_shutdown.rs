@@ -76,7 +76,7 @@ pub(crate) async fn handle_canary_shutdown(
     let cancel_res = ctx
         .handles
         .arc_trading
-        .cancel_all_confirmed(Some(ctx.handles.arc_market.market_id))
+        .cancel_all_acknowledged(Some(ctx.handles.arc_market.market_id))
         .await;
     let open_orders_res = poll_shutdown_open_orders_settled(
         SHUTDOWN_OPEN_ORDER_POLLS,

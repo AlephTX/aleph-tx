@@ -529,7 +529,7 @@ pub(crate) async fn recover_cancel_lease(
 ) -> Result<()> {
     ctx.handles
         .arc_trading
-        .cancel_all_confirmed(Some(ctx.handles.arc_market.market_id))
+        .cancel_all_acknowledged(Some(ctx.handles.arc_market.market_id))
         .await
         .map_err(|e| super::venues::tag_venue_err(super::venues::BudgetVenue::Arcus, e))
         .context("cancel all Arcus orders during lease recovery")?;

@@ -349,7 +349,8 @@ async fn run_canary_live_post_lease(
             }
             Err(err) => {
                 let err_msg = format!("{err:#}");
-                if looks_like_rate_limit_error(&err_msg)
+                let is_rate_limit = looks_like_rate_limit_error(&err_msg);
+                if is_rate_limit
                     && let Some(venue) = venue_from_error(&err)
                     && record_multi_bucket_rate_limit(
                         venue,
@@ -379,7 +380,12 @@ async fn run_canary_live_post_lease(
                     .await);
                 }
                 record_poll_error(ctx, state, &err, eval_now_ms).await?;
-                if sleep_or_shutdown(ctx, state, probe, shutdown_notify).await? {
+                let backoff_ms = if is_rate_limit {
+                    cfg.poll_interval_ms.max(2_000)
+                } else {
+                    cfg.poll_interval_ms
+                };
+                if sleep_ms_or_shutdown(ctx, state, probe, shutdown_notify, backoff_ms).await? {
                     break;
                 }
                 continue;
@@ -556,6 +562,16 @@ async fn sleep_or_shutdown(
     probe: &ShutdownSignalProbe<'_>,
     shutdown_notify: &Notify,
 ) -> Result<bool> {
+    sleep_ms_or_shutdown(ctx, state, probe, shutdown_notify, ctx.cfg.poll_interval_ms).await
+}
+
+async fn sleep_ms_or_shutdown(
+    ctx: &LiveStaticCtx<'_>,
+    state: &mut LiveMutableState,
+    probe: &ShutdownSignalProbe<'_>,
+    shutdown_notify: &Notify,
+    sleep_ms: u64,
+) -> Result<bool> {
     if let Some(sig) = probe.active_signal() {
         handle_canary_shutdown(sig, ctx, &mut state.dms_supervisor).await?;
         return Ok(true);
@@ -567,6 +583,6 @@ async fn sleep_or_shutdown(
             handle_canary_shutdown(sig, ctx, &mut state.dms_supervisor).await?;
             Ok(true)
         }
-        _ = tokio::time::sleep(Duration::from_millis(ctx.cfg.poll_interval_ms)) => Ok(false),
+        _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => Ok(false),
     }
 }
