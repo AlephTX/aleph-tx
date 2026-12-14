@@ -1,7 +1,17 @@
-//! Public BULK market discovery and top-of-book snapshots.
-use anyhow::{Context, Result, ensure};
+//! Public BULK market discovery, top-of-book snapshots, account queries, and signed trading.
+#[path = "bulk_trading.rs"]
+pub mod trading;
+
+pub use trading::{
+    BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus, BulkSigner, BulkTimeInForce,
+    BulkTrading, decode_base58, decode_base58_32, encode_base58,
+};
+
+use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::str::FromStr;
 use std::time::Duration;
 
 const API: &str = "https://mainnet-api1.bulk.trade/api/v1";
@@ -127,6 +137,11 @@ impl BulkInfo {
         .bbo(symbol)
     }
 
+    /// Query authoritative unsigned `fullAccount` state (margins, positions, open orders, fee tiers).
+    pub async fn full_account(&self, pubkey: &str) -> Result<BulkFullAccount> {
+        fetch_full_account(&self.0, API, pubkey).await
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
         self.0
             .get(format!("{API}{path}"))
@@ -138,6 +153,158 @@ impl BulkInfo {
             .await
             .context("Invalid BULK public API response")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BulkAccountMargin {
+    pub total_margin: f64,
+    pub available_margin: f64,
+    pub margin_used: f64,
+    pub unrealized_pnl: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BulkPosition {
+    pub symbol: String,
+    pub size: Decimal,
+    pub entry_price: Option<Decimal>,
+    pub unrealized_pnl: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BulkFeeTier {
+    pub tier_index: u32,
+    pub maker_bps: f64,
+    pub taker_bps: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BulkFullAccount {
+    pub margin: BulkAccountMargin,
+    pub positions: Vec<BulkPosition>,
+    pub open_orders_count: usize,
+    pub fee_tier: Option<BulkFeeTier>,
+    pub authorized_agent_wallets: Vec<String>,
+}
+
+impl BulkFullAccount {
+    pub fn position_for(&self, symbol: &str) -> Decimal {
+        self.positions
+            .iter()
+            .find(|p| p.symbol == symbol)
+            .map(|p| p.size)
+            .unwrap_or(Decimal::ZERO)
+    }
+}
+
+pub(crate) fn parse_decimal_val(v: &Value) -> Option<Decimal> {
+    if let Some(s) = v.as_str() {
+        Decimal::from_str(s).ok()
+    } else if let Some(n) = v.as_f64() {
+        Decimal::from_f64_retain(n)
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn fetch_full_account(
+    client: &reqwest::Client,
+    api_base: &str,
+    pubkey: &str,
+) -> Result<BulkFullAccount> {
+    let _ = decode_base58_32(pubkey)?;
+    let raw: Value = client
+        .post(format!("{api_base}/account"))
+        .json(&json!({ "type": "fullAccount", "user": pubkey }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .context("parsing BULK fullAccount JSON")?;
+
+    let entry = match &raw {
+        Value::Array(arr) => arr.first().context("empty BULK account response")?,
+        Value::Object(_) => &raw,
+        _ => bail!("unexpected BULK account JSON type"),
+    };
+    let acct = entry.get("fullAccount").unwrap_or(entry);
+    let m = acct
+        .get("margin")
+        .context("missing margin in BULK fullAccount")?;
+    let margin = BulkAccountMargin {
+        total_margin: m
+            .get("totalMargin")
+            .and_then(Value::as_f64)
+            .context("missing totalMargin")?,
+        available_margin: m
+            .get("availableMargin")
+            .and_then(Value::as_f64)
+            .context("missing availableMargin")?,
+        margin_used: m.get("marginUsed").and_then(Value::as_f64).unwrap_or(0.0),
+        unrealized_pnl: m
+            .get("unrealizedPnl")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    };
+    let mut positions = Vec::new();
+    if let Some(arr) = acct.get("positions").and_then(Value::as_array) {
+        for item in arr {
+            let sym = item
+                .get("symbol")
+                .and_then(Value::as_str)
+                .context("missing position symbol")?;
+            let size = item
+                .get("size")
+                .and_then(parse_decimal_val)
+                .context("missing position size")?;
+            if size.is_zero() {
+                continue;
+            }
+            positions.push(BulkPosition {
+                symbol: sym.to_owned(),
+                size,
+                entry_price: item.get("entryPrice").and_then(parse_decimal_val),
+                unrealized_pnl: item
+                    .get("unrealizedPnl")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+            });
+        }
+    }
+    let open_orders_count = acct
+        .get("openOrders")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let fee_tier = acct
+        .get("feeTiers")
+        .and_then(Value::as_array)
+        .and_then(|tiers| tiers.first())
+        .and_then(|t| {
+            Some(BulkFeeTier {
+                tier_index: t.get("tierIndex")?.as_u64()? as u32,
+                maker_bps: t.get("makerBps")?.as_f64()?,
+                taker_bps: t.get("takerBps")?.as_f64()?,
+            })
+        });
+    let authorized_agent_wallets = acct
+        .get("authorizedAgentWallets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(BulkFullAccount {
+        margin,
+        positions,
+        open_orders_count,
+        fee_tier,
+        authorized_agent_wallets,
+    })
 }
 
 #[cfg(test)]
