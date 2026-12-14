@@ -127,7 +127,15 @@ pub struct OneLegRecoveryConfig {
     /// Minimum live net edge (bps, against Arcus touch) required to keep a resting HL ALO order
     /// alive before fast-canceling it (`default 0.5 bp`).
     pub hl_leg1_passive_cancel_edge_floor_bps: f64,
+    /// Optional economic profit floor (bps, net after 4-leg roundtrip fees against Leg-2 touch)
+    /// for Leg-1 IOC entries. When `Some(min_net_bps)`, dynamically adjusts the Leg-1 IOC limit
+    /// to the exact break-even + `min_net_bps` price (capped at 35 bp from touch), capturing
+    /// large spikes (`+20..+30 bp`) while refusing sub-floor fills on marginal signals.
+    pub leg1_edge_bounded_min_net_bps: Option<f64>,
 }
+
+/// Hard safety cap (bps from Leg-1 touch) for dynamic edge-bounded Leg-1 IOC limits.
+pub const MAX_EDGE_BOUNDED_LEG1_SLIP_BPS: f64 = 35.0;
 
 impl OneLegRecoveryConfig {
     /// Whether `SequentialBounded` HL-first dispatch should attempt a passive `HlTif::Alo`
@@ -135,6 +143,57 @@ impl OneLegRecoveryConfig {
     #[must_use]
     pub fn use_hl_leg1_passive(&self, reduce_only: bool) -> bool {
         self.hl_leg1_passive_wait_ms > 0 && (!reduce_only || self.hl_leg1_passive_exit_enabled)
+    }
+
+    /// Compute the economic edge-bounded Leg-1 IOC limit price when `leg1_edge_bounded_min_net_bps`
+    /// is configured, guaranteeing at least `min_net_bps` net edge against `hedge_touch` while
+    /// capping slippage from `leg1_touch` at `MAX_EDGE_BOUNDED_LEG1_SLIP_BPS`.
+    #[must_use]
+    pub fn edge_bounded_leg1_ioc_limit(
+        &self,
+        leg1_is_buy: bool,
+        leg1_touch: Decimal,
+        hedge_touch: Decimal,
+        roundtrip_fee_bps: f64,
+        fallback_limit: Decimal,
+    ) -> Decimal {
+        let Some(min_net_bps) = self.leg1_edge_bounded_min_net_bps else {
+            return fallback_limit;
+        };
+        if !min_net_bps.is_finite()
+            || !roundtrip_fee_bps.is_finite()
+            || leg1_touch <= Decimal::ZERO
+            || hedge_touch <= Decimal::ZERO
+        {
+            return fallback_limit;
+        }
+        let hurdle = (roundtrip_fee_bps + min_net_bps).max(0.0) / 10_000.0;
+        let max_slip = MAX_EDGE_BOUNDED_LEG1_SLIP_BPS / 10_000.0;
+        let Some(hurdle_d) = Decimal::from_f64_retain(hurdle) else {
+            return fallback_limit;
+        };
+        let Some(max_slip_d) = Decimal::from_f64_retain(max_slip) else {
+            return fallback_limit;
+        };
+        if leg1_is_buy {
+            let econ_ceil = (hedge_touch * (Decimal::ONE - hurdle_d)).max(Decimal::ZERO);
+            let slip_ceil = leg1_touch * (Decimal::ONE + max_slip_d);
+            let bounded = econ_ceil.min(slip_ceil);
+            if bounded >= leg1_touch {
+                bounded.normalize()
+            } else {
+                fallback_limit
+            }
+        } else {
+            let econ_floor = hedge_touch * (Decimal::ONE + hurdle_d);
+            let slip_floor = (leg1_touch * (Decimal::ONE - max_slip_d)).max(Decimal::ZERO);
+            let bounded = econ_floor.max(slip_floor);
+            if bounded <= leg1_touch && bounded > Decimal::ZERO {
+                bounded.normalize()
+            } else {
+                fallback_limit
+            }
+        }
     }
 }
 
@@ -150,6 +209,7 @@ impl Default for OneLegRecoveryConfig {
             hl_leg1_passive_wait_ms: 0,
             hl_leg1_passive_exit_enabled: false,
             hl_leg1_passive_cancel_edge_floor_bps: 0.5,
+            leg1_edge_bounded_min_net_bps: None,
         }
     }
 }
@@ -530,5 +590,33 @@ mod tests {
         assert!(!hl_first.first_leg_is_buy);
         assert!(hl_first.hedge_leg_is_buy);
         assert!((hl_first.hedge_fee_bps - 2.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn edge_bounded_leg1_ioc_limit_widens_on_large_spike_and_protects_small_edge() {
+        let cfg = OneLegRecoveryConfig {
+            leg1_edge_bounded_min_net_bps: Some(2.0),
+            ..Default::default()
+        };
+        // Sell HL on +27 bp spike (Arcus ask = 230.00, HL bid = 230.622, 6.30 bp roundtrip fees).
+        let sell_spike =
+            cfg.edge_bounded_leg1_ioc_limit(false, d("230.622"), d("230.00"), 6.30, d("230.391"));
+        assert!(sell_spike < d("230.25") && sell_spike >= d("230.19"));
+
+        // Sell HL on smaller +14 bp edge: tighter than static 10 bp so net profit >= +2.0 bp.
+        let sell_small =
+            cfg.edge_bounded_leg1_ioc_limit(false, d("230.322"), d("230.00"), 6.30, d("230.091"));
+        assert!(sell_small >= d("230.19") && sell_small > d("230.091"));
+
+        // Buy HL on +27 bp spike (HL ask = 230.00, Arcus bid = 230.622): sweeps up to ~230.43.
+        let buy_spike =
+            cfg.edge_bounded_leg1_ioc_limit(true, d("230.00"), d("230.622"), 6.30, d("230.23"));
+        assert!(buy_spike > d("230.40") && buy_spike <= d("230.44"));
+
+        // Huge +80 bp spike is clamped at MAX_EDGE_BOUNDED_LEG1_SLIP_BPS (35 bp from touch).
+        let sell_clamped =
+            cfg.edge_bounded_leg1_ioc_limit(false, d("231.84"), d("230.00"), 6.30, d("231.60"));
+        let expected_cap = d("231.84") * (Decimal::ONE - d("0.0035"));
+        assert!((sell_clamped - expected_cap).abs() < d("0.001"));
     }
 }

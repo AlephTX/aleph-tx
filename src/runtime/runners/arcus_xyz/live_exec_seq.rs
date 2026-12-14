@@ -323,6 +323,14 @@ pub(crate) async fn execute_sequential_hl_first(
     let hl_tif = if use_hl_alo { HlTif::Alo } else { HlTif::Ioc };
     let hl_raw_limit_px = if use_hl_alo {
         hl_alo_passive_price(hl_is_buy, v)
+    } else if !m.reduce_only {
+        ctx.cfg.oneleg_recovery.edge_bounded_leg1_ioc_limit(
+            hl_is_buy,
+            m.hl_touch,
+            m.arc_touch,
+            ctx.cfg.total_roundtrip_fee_bps(),
+            m.xyz_limit_px,
+        )
     } else {
         m.xyz_limit_px
     };
