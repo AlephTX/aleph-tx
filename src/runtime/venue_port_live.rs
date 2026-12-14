@@ -3,10 +3,13 @@
 
 #[path = "venue_port_live_bulk.rs"]
 mod bulk;
+#[path = "venue_port_live_hl.rs"]
+mod hl;
 
 pub use bulk::BulkLivePort;
 #[cfg(test)]
 pub(crate) use bulk::classify_bulk_order_receipt;
+pub use hl::HyperliquidLivePort;
 
 use super::adapters::ShmBookPort;
 use super::{
@@ -19,10 +22,7 @@ use crate::exchanges::arcus::{
     Order as ArcusOrder, Side as ArcusSide, TimeInForce as ArcusTif,
 };
 use crate::exchanges::hyperliquid::{
-    AssetPosition as HlAssetPosition, CancelAction, CancelWire, ExecutionStatus as HlExecStatus,
-    HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, Network as HlNetwork, OrderAction,
-    OrderWire, PerpMarket as HlMarket, PerpOrder, TimeInForce as HlTif,
-    aggregate_multi_dex_equity_with_unified_spot, aggregate_multi_dex_margin_used, validate_hex,
+    AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, validate_hex,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, bail, ensure};
@@ -461,247 +461,6 @@ impl VenuePort for ArcusLivePort {
             trading
                 .cancel_all_acknowledged(Some(self.market.market_id))
                 .await?;
-        }
-        Ok(count)
-    }
-}
-
-/// Live [`VenuePort`] backed by Hyperliquid Core / TradeXYZ (`xyz:`) / Entropy (`io:`).
-pub struct HyperliquidLivePort {
-    spec: VenueMarketSpec,
-    info: HyperliquidInfo,
-    trading: Option<HyperliquidTrading>,
-    account_address: String,
-    dex: String,
-    user_abstraction: Option<String>,
-    market: HlMarket,
-    shm: Option<ShmBookPort>,
-    max_shm_age_ms: u64,
-}
-
-impl HyperliquidLivePort {
-    pub async fn connect(
-        spec: VenueMarketSpec,
-        env: &BTreeMap<String, String>,
-        shm: Option<ShmBookPort>,
-        max_shm_age_ms: u64,
-        require_signer: bool,
-    ) -> Result<Self> {
-        spec.validate()?;
-        let dex = match spec.venue {
-            VenueKind::Hyperliquid => "",
-            VenueKind::TradeXyz => "xyz",
-            VenueKind::Entropy => "io",
-            other => bail!("HyperliquidLivePort does not support venue {other}"),
-        };
-        let account_address = env_val(
-            env,
-            &["HYPERLIQUID_ACCOUNT_ADDRESS", "ALEPH_MONITOR_HL_ADDRESS"],
-        )
-        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
-        .to_owned();
-        let vault_address = env_val(env, &["HYPERLIQUID_VAULT_ADDRESS"]).map(str::to_owned);
-        let info = HyperliquidInfo::new(HlNetwork::Mainnet)?;
-        let trading = if let Some(key_hex) = env_val(env, &["HYPERLIQUID_AGENT_PRIVATE_KEY"]) {
-            let signer = HyperliquidSigner::from_private_key(key_hex)
-                .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
-            info.validate_agent(&signer, &account_address).await?;
-            Some(HyperliquidTrading::new(
-                info.clone(),
-                signer,
-                vault_address,
-            )?)
-        } else {
-            ensure!(
-                !require_signer,
-                "missing HYPERLIQUID_AGENT_PRIVATE_KEY for live signing"
-            );
-            None
-        };
-        let user_abstraction = info.user_abstraction(&account_address).await.ok();
-        let markets = info
-            .perpetual_markets((!dex.is_empty()).then_some(dex))
-            .await?;
-        let market = markets
-            .into_iter()
-            .find(|m| m.asset.name == spec.market)
-            .with_context(|| {
-                format!(
-                    "Hyperliquid market {} not found on dex '{dex}'",
-                    spec.market
-                )
-            })?;
-        Ok(Self {
-            spec,
-            info,
-            trading,
-            account_address,
-            dex: dex.to_owned(),
-            user_abstraction,
-            market,
-            shm,
-            max_shm_age_ms,
-        })
-    }
-
-    pub fn growth_mode(&self) -> Option<&str> {
-        self.market.asset.growth_mode.as_deref()
-    }
-
-    pub fn user_abstraction(&self) -> Option<&str> {
-        self.user_abstraction.as_deref()
-    }
-
-    pub fn has_signer(&self) -> bool {
-        self.trading.is_some()
-    }
-}
-
-#[async_trait]
-impl VenuePort for HyperliquidLivePort {
-    fn spec(&self) -> &VenueMarketSpec {
-        &self.spec
-    }
-
-    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
-        if let Some(shm) = &self.shm
-            && let Ok(book) = shm.try_read_sync()
-            && now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms
-        {
-            return Ok(book);
-        }
-        let book = self.info.l2_book(&self.spec.market).await?;
-        Ok(NormalizedLegBook {
-            source_ms: book.bbo.timestamp_ms,
-            receipt_ms: now_ms,
-            bid_px: book.bbo.bid,
-            bid_sz: book.bbo.bid_size,
-            ask_px: book.bbo.ask,
-            ask_sz: book.bbo.ask_size,
-            bids: book.bids,
-            asks: book.asks,
-        })
-    }
-
-    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
-        let is_unified = matches!(
-            self.user_abstraction.as_deref(),
-            Some("unifiedAccount" | "portfolioMargin")
-        );
-        let (core_res, dex_res, ord_res) = tokio::join!(
-            self.info.account_state(&self.account_address),
-            self.info
-                .account_state_for_dex(&self.account_address, &self.dex),
-            self.info
-                .open_orders_for_dex(&self.account_address, &self.dex),
-        );
-        let core_state = core_res?;
-        let dex_state = dex_res?;
-        let orders = ord_res?;
-        let spot_state = if is_unified {
-            Some(
-                self.info
-                    .spot_clearinghouse_state(&self.account_address)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let dex_slice = [(&*self.dex, &dex_state)];
-        let equity = aggregate_multi_dex_equity_with_unified_spot(
-            &core_state,
-            &dex_slice,
-            spot_state.as_ref(),
-            self.user_abstraction.as_deref(),
-        )?;
-        let margin_used = aggregate_multi_dex_margin_used(&core_state, &dex_slice)?;
-        let equity_usd = equity.to_f64().context("HL equity f64")?;
-        let avail_usd = (equity - margin_used)
-            .max(Decimal::ZERO)
-            .to_f64()
-            .context("HL available margin f64")?;
-        let pos_qty = parse_hl_market_position(&dex_state.asset_positions, &self.spec.market)?;
-        let open_orders_count = orders.iter().filter(|o| o.coin == self.spec.market).count();
-        Ok(VenueAccountState {
-            equity_usd,
-            available_margin_usd: avail_usd,
-            position_qty: pos_qty,
-            open_orders_count,
-            observed_at_ms: now_ms,
-            is_authoritative: true,
-        })
-    }
-
-    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("HyperliquidLivePort is read-only (no signing key configured)")?;
-        let tif = match req.tif {
-            OrderTimeInForce::Ioc => HlTif::Ioc,
-            OrderTimeInForce::PostOnly => HlTif::Alo,
-            OrderTimeInForce::Gtc => HlTif::Gtc,
-        };
-        let cloid = derive_hl_cloid(&req.client_order_id);
-        let raw_order = PerpOrder {
-            is_buy: req.is_buy,
-            limit_price: req.limit_price,
-            size: req.qty,
-            reduce_only: req.reduce_only,
-            time_in_force: tif,
-            client_order_id: Some(cloid),
-        };
-        let norm = self.market.asset.normalize_order(raw_order)?;
-        if norm.size <= Decimal::ZERO {
-            return Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some("quantized_qty_zero".to_owned()),
-            });
-        }
-        let wire = OrderWire::new(self.market.asset_id, &self.market.asset, &norm)?;
-        let action = OrderAction::new(vec![wire])?;
-        match trading.submit_orders(&action).await {
-            Ok(statuses) => Ok(classify_hl_exec_status(
-                &req.client_order_id,
-                norm.size,
-                statuses.into_iter().next(),
-            )),
-            Err(err) => Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::UncertainTimeout,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some(err.to_string()),
-            }),
-        }
-    }
-
-    async fn cancel_all(&self) -> Result<usize> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("HyperliquidLivePort is read-only (no signing key configured)")?;
-        let orders = self
-            .info
-            .open_orders_for_dex(&self.account_address, &self.dex)
-            .await?;
-        let cancels: Vec<CancelWire> = orders
-            .into_iter()
-            .filter(|o| o.coin == self.spec.market)
-            .map(|o| CancelWire {
-                a: self.market.asset_id,
-                o: o.oid,
-            })
-            .collect();
-        let count = cancels.len();
-        if count > 0 {
-            let action = CancelAction::new(cancels)?;
-            let _ = trading.cancel_orders(&action).await?;
         }
         Ok(count)
     }
