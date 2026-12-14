@@ -1,6 +1,10 @@
 """Synthetic two-leg obligations. No private or archived exchange data."""
 
+import hashlib
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -202,6 +206,7 @@ class Contract(unittest.TestCase):
         }
         res = self.run_case()
         self.assertTrue(res["evidence_complete"])
+        self.assertTrue(res["cycle_evidence_complete"])
         cr = res["cycle_reconciliation"]
         self.assertEqual(cr["status"], "reconciled")
         self.assertEqual(len(cr["cycles"]), 1)
@@ -210,6 +215,98 @@ class Contract(unittest.TestCase):
         # 2 * [-0.3, -0.1] + (-3) * [-0.3, -0.1] = [-0.6, -0.2] + [0.3, 0.9] = [-0.3, 0.7]
         self.assertEqual(cr["cycles"][0]["funding_usdc_bounds"], ["-0.3", "0.7"])
         self.assertEqual(cr["cycles"][0]["net_usdc_bounds"], ["0.1", "1.1"])
+
+    def test_failed_cycle_ledger_blocks_evidence_complete_and_cli_exit_zero(self):
+        for bad_status in ("reconciliation_failed", "terminal_exposure"):
+            self.r["report"]["cycle_ledger"] = {
+                "status": bad_status,
+                "max_cycle_drawdown_usd": 0.0,
+                "cycles": [],
+            }
+            res = self.run_case()
+            self.assertTrue(res["cash_complete"])
+            self.assertTrue(res["clock_complete"])
+            self.assertIsNotNone(res["funding_usdc_bounds"])
+            self.assertFalse(res["cycle_evidence_complete"])
+            self.assertFalse(res["evidence_complete"])
+            self.assertEqual(res["cycle_reconciliation"]["status"], "unreconciled")
+        # Verify real CLI exits non-zero (1) when cycle_ledger is requested and unreconciled.
+        with tempfile.TemporaryDirectory() as d:
+            replay_p = Path(d) / "r.json"
+            audit_p = Path(d) / "a.json"
+            pin_p = Path(d) / "p.json"
+            rb = json.dumps(self.r).encode("utf-8")
+            ab = json.dumps({"observations": self.proofs}).encode("utf-8")
+            pb = json.dumps(PINS).encode("utf-8")
+            replay_p.write_bytes(rb)
+            audit_p.write_bytes(ab)
+            pin_p.write_bytes(pb)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(c.__file__).resolve()),
+                    "--replay",
+                    str(replay_p),
+                    "--replay-sha256",
+                    hashlib.sha256(rb).hexdigest(),
+                    "--audit",
+                    str(audit_p),
+                    "--audit-sha256",
+                    hashlib.sha256(ab).hexdigest(),
+                    "--pins",
+                    str(pin_p),
+                    "--pins-sha256",
+                    hashlib.sha256(pb).hexdigest(),
+                    "--as-of-ms",
+                    str(D + 9942),
+                    "--lag-ms",
+                    "300000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            out_doc = json.loads(proc.stdout)
+            self.assertFalse(out_doc["cycle_evidence_complete"])
+            self.assertFalse(out_doc["evidence_complete"])
+            self.assertTrue(out_doc["cash_complete"])
+            self.assertIsNotNone(out_doc["funding_usdc_bounds"])
+
+    def test_same_ms_cycle_close_and_reopen_attributes_slot_to_closing_cycle(self):
+        self.r["report"]["cycle_ledger"] = {
+            "status": "reconciled_ex_funding",
+            "max_cycle_drawdown_usd": 0.0,
+            "cycles": [
+                {
+                    "cycle_index": 0,
+                    "open_ms": T - 5000,
+                    "first_fill_venue_ms": T - 4000,
+                    "close_ms": T,
+                    "opening_count": 1,
+                    "entries_filled": 1,
+                    "realized_pnl_usd": 0.5,
+                    "fees_usd": 0.1,
+                },
+                {
+                    "cycle_index": 1,
+                    "open_ms": T,
+                    "first_fill_venue_ms": T,
+                    "close_ms": D - 1000,
+                    "opening_count": 1,
+                    "entries_filled": 1,
+                    "realized_pnl_usd": 0.2,
+                    "fees_usd": 0.05,
+                },
+            ],
+        }
+        res = self.run_case()
+        self.assertTrue(res["evidence_complete"])
+        self.assertTrue(res["cycle_evidence_complete"])
+        cycles = res["cycle_reconciliation"]["cycles"]
+        self.assertEqual(len(cycles), 2)
+        self.assertEqual(cycles[0]["funding_usdc_bounds"], ["-0.3", "0.7"])
+        self.assertEqual(cycles[1]["funding_usdc_bounds"], ["0", "0"])
 
     def test_health_independent_of_age(self):
         ok = dict(stats_age_ms=7000, clock_refresh=False, disconnected=False, l2_continuous=True, heartbeat_ok=True)

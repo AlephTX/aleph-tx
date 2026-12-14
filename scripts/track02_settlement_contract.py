@@ -227,7 +227,11 @@ def reconcile(replay: dict, audited: list, pins: dict, *, as_of_ms: int, lag_ms:
         funding_usdc_bounds=list(map(format_decimal, total)) if cash_ok else None,
     )
     if "cycle_ledger" in r and r["cycle_ledger"] is not None:
-        out["cycle_reconciliation"] = _reconcile_cycles(r["cycle_ledger"], legs, cash_ok)
+        cycle = _reconcile_cycles(r["cycle_ledger"], legs, cash_ok)
+        cycle_complete = cycle["status"] == "reconciled"
+        out["cycle_reconciliation"] = cycle
+        out["cycle_evidence_complete"] = cycle_complete
+        out["evidence_complete"] = cash_ok and clock_ok and cycle_complete
     return out
 
 
