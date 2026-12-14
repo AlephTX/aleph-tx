@@ -1181,6 +1181,30 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             finally:
                 store.db.close()
 
+    def test_arcus_xyz_portfolio_session_resolves_for_unit_and_marks_primary_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = (
+                {"type": "session", "ts_ms": 1_000, "exchange": "arcus_xyz_portfolio", "symbol": "MU-USD"},
+                {"type": "snapshot", "ts_ms": 15_000, "equity": 150.2, "session_start_equity": 150.0, "mid": 100.0},
+            )
+            (root / "arcus-xyz-portfolio-1000.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n"
+            )
+            store = TelemetryStore(":memory:", root)
+            try:
+                store.ingest()
+                sess = store.latest_session_for_unit("aleph-tx-arcus-xyz")
+                self.assertIsNotNone(sess)
+                assert sess is not None
+                self.assertEqual(sess["session_id"], "arcus-xyz-portfolio-1000")
+                summary = store.summary(now_ms=20_000, session_id=sess["session_id"])
+                self.assertAlmostEqual(summary["snapshot"]["equity"], 150.2)
+                self.assertIn("arcus_fill_ledger", summary["session"]["valuation"]["missing"])
+                self.assertIsNone(summary["windows"]["today"]["net_pnl"])
+            finally:
+                store.db.close()
+
     def test_prune_telemetry_dir_enforces_age_max_bytes_and_active_grace(self):
         import os
 
