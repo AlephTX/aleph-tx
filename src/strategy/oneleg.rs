@@ -179,7 +179,7 @@ impl OneLegRecoveryConfig {
             let econ_ceil = (hedge_touch * (Decimal::ONE - hurdle_d)).max(Decimal::ZERO);
             let slip_ceil = leg1_touch * (Decimal::ONE + max_slip_d);
             let bounded = econ_ceil.min(slip_ceil);
-            if bounded >= leg1_touch {
+            if bounded > Decimal::ZERO {
                 bounded.normalize()
             } else {
                 fallback_limit
@@ -188,11 +188,7 @@ impl OneLegRecoveryConfig {
             let econ_floor = hedge_touch * (Decimal::ONE + hurdle_d);
             let slip_floor = (leg1_touch * (Decimal::ONE - max_slip_d)).max(Decimal::ZERO);
             let bounded = econ_floor.max(slip_floor);
-            if bounded <= leg1_touch && bounded > Decimal::ZERO {
-                bounded.normalize()
-            } else {
-                fallback_limit
-            }
+            bounded.normalize()
         }
     }
 }
@@ -618,5 +614,20 @@ mod tests {
             cfg.edge_bounded_leg1_ioc_limit(false, d("231.84"), d("230.00"), 6.30, d("231.60"));
         let expected_cap = d("231.84") * (Decimal::ONE - d("0.0035"));
         assert!((sell_clamped - expected_cap).abs() < d("0.001"));
+
+        // Narrowed spread below hurdle MUST keep non-crossing economic bound instead of falling
+        // back to the more aggressive static IOC limit (buy <= econ_ceil, sell >= econ_floor).
+        let buy_narrow =
+            cfg.edge_bounded_leg1_ioc_limit(true, d("230.00"), d("230.12"), 6.30, d("230.25"));
+        assert!(
+            buy_narrow < d("230.00") && buy_narrow < d("230.25"),
+            "buy narrowed spread must stay below touch ({buy_narrow})"
+        );
+        let sell_narrow =
+            cfg.edge_bounded_leg1_ioc_limit(false, d("230.05"), d("230.00"), 6.30, d("229.80"));
+        assert!(
+            sell_narrow > d("230.05") && sell_narrow > d("229.80"),
+            "sell narrowed spread must stay above touch ({sell_narrow})"
+        );
     }
 }
