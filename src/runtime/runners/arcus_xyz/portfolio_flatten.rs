@@ -5,7 +5,7 @@ use super::portfolio_config::ArcusXyzPortfolioConfig;
 use super::portfolio_preflight::{
     cancel_arcus_portfolio_open_orders, count_arcus_portfolio_open_orders,
 };
-use super::portfolio_state::{FlatRecoveryOutcome, PortfolioEquityBasis, VerifiedArcusCloseFill};
+use super::portfolio_state::PortfolioEquityBasis;
 use super::risk::{account_locks, account_scopes};
 use super::{parse_networks, read_env, resolve_hl_trading_account};
 use crate::exchanges::arcus::{
@@ -17,8 +17,9 @@ use crate::exchanges::hyperliquid::{
     OrderWire, PerpMarket, PerpOrder, SharedNoncePool, TimeInForce as HlTif,
 };
 use crate::strategy::arcus_xyz_basis::{
-    ArcusLegIntent, ArcusSubmitOutcome, BasisJournal, parse_hl_market_position,
-    quantize_arcus_limit_price, verify_arcus_leg_terminal,
+    ArcusLegIntent, ArcusLegPnlTracker, ArcusSubmitOutcome, BasisJournal, VerifiedLegTerminal,
+    classify_arcus_submit, parse_hl_market_position, quantize_arcus_limit_price,
+    verify_arcus_leg_terminal,
 };
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::{ExecutionJournalRecord, ReconciledRecovery};
@@ -324,7 +325,9 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
                     client_id: &cid,
                 },
             )?;
-            let receipt = arc_trading.submit_limit(prepared).await?;
+            let result = arc_trading.submit_limit(prepared).await;
+            let submit = classify_arcus_submit(&result, &cid);
+            let receipt = result?;
             let intent = ArcusLegIntent {
                 market_id: slot.arc_market.market_id,
                 client_id: cid.clone(),
@@ -333,10 +336,6 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
                 limit_price: limit_px,
                 sent_at_us,
                 prev_inv_arc: inv_arc,
-            };
-            let submit = ArcusSubmitOutcome::GatewayAccepted {
-                http_status: 202,
-                order_id: receipt.order_id.clone(),
             };
             submitted_arc_flattens.push((
                 slot.arc_market.market_id,
@@ -413,26 +412,6 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
     let mut journal_reconciled = false;
     let mut recovery_outcome = FlatRecoveryOutcome::default();
     if reconcile_journal {
-        if BasisJournal::check_clean_restart(&base.journal_path).is_err() {
-            let (dirty_epoch, resolved_client_ids) = scan_dirty_journal_state(&base.journal_path)?;
-            let proof = ReconciledRecovery {
-                recovered_epoch: dirty_epoch,
-                resolved_client_ids,
-                venues: vec!["arcus".into(), "hyperliquid".into()],
-                evidence: format!(
-                    "portfolio_flatten_once verified all {} slots flat (0/0) with 0 open orders (arc_eq={}, hl_dex_eq={})",
-                    slots.len(),
-                    final_arc_eq,
-                    final_hl_eq
-                ),
-            };
-            BasisJournal::record_reconciled_recovery(
-                &base.journal_path,
-                &proof,
-                JournalNs(clock.now_unix_ns()),
-            )?;
-            journal_reconciled = true;
-        }
         let mut verified_arc_fills: BTreeMap<u16, VerifiedArcusCloseFill> = BTreeMap::new();
         for (mid, quote_asset, intent, submit) in &submitted_arc_flattens {
             let oid = match submit {
@@ -469,18 +448,47 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
                     *mid,
                     VerifiedArcusCloseFill {
                         side: intent.side,
+                        client_id: intent.client_id.clone(),
                         proof,
                         quote_asset: quote_asset.clone(),
                     },
                 );
             }
         }
-        recovery_outcome =
-            PortfolioEquityBasis::reconcile_flat_on_recovery(&p_cfg, &scopes, &verified_arc_fills)?;
+        let verified_markets: BTreeSet<u16> =
+            slots.iter().map(|slot| slot.arc_market.market_id).collect();
+        recovery_outcome = reconcile_flat_equity_on_recovery(
+            &p_cfg,
+            &scopes,
+            &verified_markets,
+            &verified_arc_fills,
+        )?;
+        if recovery_outcome.unattributed_markets.is_empty()
+            && BasisJournal::check_clean_restart(&base.journal_path).is_err()
+        {
+            let (dirty_epoch, resolved_client_ids) = scan_dirty_journal_state(&base.journal_path)?;
+            let proof = ReconciledRecovery {
+                recovered_epoch: dirty_epoch,
+                resolved_client_ids,
+                venues: vec!["arcus".into(), "hyperliquid".into()],
+                evidence: format!(
+                    "portfolio_flatten_once verified all {} slots flat (0/0) with 0 open orders (arc_eq={}, hl_dex_eq={})",
+                    slots.len(),
+                    final_arc_eq,
+                    final_hl_eq
+                ),
+            };
+            BasisJournal::record_reconciled_recovery(
+                &base.journal_path,
+                &proof,
+                JournalNs(clock.now_unix_ns()),
+            )?;
+            journal_reconciled = true;
+        }
     }
 
-    let equity_basis_reconciled = !recovery_outcome.verified_fill_markets.is_empty()
-        || !recovery_outcome.resynced_flat_markets.is_empty();
+    let equity_basis_reconciled = recovery_outcome.unattributed_markets.is_empty()
+        && !recovery_outcome.verified_fill_markets.is_empty();
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -495,6 +503,7 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
             "equity_basis_reconciled": equity_basis_reconciled,
             "verified_fill_arcus_markets": recovery_outcome.verified_fill_markets,
             "resynced_flat_arcus_markets": recovery_outcome.resynced_flat_markets,
+            "unattributed_arcus_markets": recovery_outcome.unattributed_markets,
         }))?
     );
     Ok(())
@@ -614,147 +623,118 @@ pub async fn run_portfolio_sync_leverage(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::strategy::arcus_xyz_basis::BasisJournalEvent;
-
-    #[test]
-    fn scan_dirty_journal_state_recovers_unverified_epoch_and_unresolved_intent() {
-        let dir = std::env::temp_dir().join(format!("pf_recover_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("journal.ndjson");
-        {
-            let j = BasisJournal::open_and_check_restart(path.clone()).unwrap();
-            j.append(&BasisJournalEvent::SessionStart {
-                network: "mainnet".into(),
-                arcus_symbol: "NBIS-USD".into(),
-                hl_coin: "xyz:portfolio(18)".into(),
-                dry_run: false,
-                journal_ms: 1_000,
-            })
-            .unwrap();
-            j.append(&BasisJournalEvent::IntentOpen {
-                intent_id: "pair-1797268801484".into(),
-                kind: "entry_pair".into(),
-                arcus_client_id: None,
-                hl_cloid: Some("0x3e3b".into()),
-                qty: Decimal::new(23, 2),
-                journal_ms: 2_000,
-            })
-            .unwrap();
-            j.append(&BasisJournalEvent::ShutdownUnverified {
-                reason: "ResidualPosition { inv_arc: 0, inv_xyz: 0.23 }".into(),
-                cancel_ok: true,
-                open_orders_arcus: Some(0),
-                open_orders_hl: Some(0),
-                inv_arc: Some(Decimal::ZERO),
-                inv_xyz: Some(Decimal::new(23, 2)),
-                journal_ms: 3_000,
-            })
-            .unwrap();
-        }
-        assert!(BasisJournal::check_clean_restart(&path).is_err());
-        let (epoch, unresolved) = scan_dirty_journal_state(&path).unwrap();
-        assert_eq!(epoch, 1);
-        assert_eq!(unresolved, vec!["pair-1797268801484".to_owned()]);
-        let proof = ReconciledRecovery {
-            recovered_epoch: epoch,
-            resolved_client_ids: unresolved,
-            venues: vec!["arcus".into(), "hyperliquid".into()],
-            evidence: "verified flat".into(),
-        };
-        BasisJournal::record_reconciled_recovery(&path, &proof, JournalNs(4_000_000_000)).unwrap();
-        assert!(BasisJournal::check_clean_restart(&path).is_ok());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reconcile_flat_on_recovery_separates_verified_fills_from_resynced_flat_trackers() {
-        use crate::runtime::runners::arcus_xyz::tests::example_cfg;
-        use crate::strategy::arcus_xyz_basis::{ArcusLegPnlTracker, VerifiedLegTerminal};
-        let dir = std::env::temp_dir().join(format!("pf_eq_recover_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let mut p_cfg = ArcusXyzPortfolioConfig {
-            portfolio_max_notional_usd: 150.0,
-            base: example_cfg(),
-            symbols: Vec::new(),
-        };
-        p_cfg.base.daily_loss_state_path = dir.join("daily_loss.json");
-        p_cfg.base.allocated_capital_usd = 150.0;
-        p_cfg.base.daily_loss_limit_pct = 0.033;
-        fs::write(&p_cfg.base.daily_loss_state_path, "{}").unwrap();
-        let scopes = ["arc_scope".to_owned(), "hl_scope".to_owned()];
-
-        let mut t_verified = ArcusLegPnlTracker::new(Decimal::ZERO, None);
-        t_verified.record_fill(true, Decimal::new(2, 1), Decimal::new(100, 0), 0.0005);
-        let mut t_preflat = ArcusLegPnlTracker::new(Decimal::ZERO, None);
-        t_preflat.record_fill(true, Decimal::new(2, 1), Decimal::new(100, 0), 0.0005);
-        let preflat_realized_before = t_preflat.realized_pnl_usd();
-        let preflat_fees_before = t_preflat.estimated_fees_usd();
-
-        let mut trackers = BTreeMap::new();
-        trackers.insert(37_u16, t_verified);
-        trackers.insert(81_u16, t_preflat);
-        let basis = PortfolioEquityBasis {
-            scope: PortfolioEquityBasis::scope_for(&p_cfg, &scopes),
-            allocated: p_cfg.base.allocated_capital_usd,
-            limit_pct: p_cfg.base.daily_loss_limit_pct,
-            initial_hl_equity: Decimal::new(68, 0),
-            arc_trackers: trackers,
-        };
-        basis.persist(&p_cfg).unwrap();
-
-        // Startup must fail closed while checkpoint retains open tracker positions.
-        assert!(
-            PortfolioEquityBasis::read(&p_cfg, &scopes, Decimal::new(68, 0), &[37, 81]).is_err()
-        );
-
-        // Market 37 has a real exchange-verified close fill; market 81 was already flat on venue
-        // (no tool fill) and must NOT fabricate synthetic realized PnL or estimated fees!
-        let mut verified = BTreeMap::new();
-        verified.insert(
-            37_u16,
-            VerifiedArcusCloseFill {
-                side: ArcusSide::Sell,
-                proof: VerifiedLegTerminal {
-                    filled_qty: Decimal::new(2, 1),
-                    avg_price: Some(Decimal::new(102, 0)),
-                    status: "FILLED".into(),
-                    arcus_fee_quote: Some(Decimal::new(102, 4)),
-                    terminal_at_ms: Some(1_797_280_000_000),
-                    account_time_ms: Some(1_797_280_000_100),
-                },
-                quote_asset: "USD".into(),
-            },
-        );
-        let out =
-            PortfolioEquityBasis::reconcile_flat_on_recovery(&p_cfg, &scopes, &verified).unwrap();
-        assert_eq!(out.verified_fill_markets, vec![37]);
-        assert_eq!(out.resynced_flat_markets, vec![81]);
-
-        let (reloaded, created) =
-            PortfolioEquityBasis::read(&p_cfg, &scopes, Decimal::new(68, 0), &[37, 81]).unwrap();
-        assert!(!created);
-
-        let r37 = reloaded.tracker_clone(37);
-        assert!(r37.position().is_zero());
-        assert!(!r37.resynced());
-        assert!((r37.realized_pnl_usd() - 0.4).abs() < 1e-9);
-        assert!((r37.estimated_fees_usd() - 0.0202).abs() < 1e-9);
-
-        let r81 = reloaded.tracker_clone(81);
-        assert!(r81.position().is_zero());
-        assert!(r81.resynced());
-        assert!((r81.realized_pnl_usd() - preflat_realized_before).abs() < 1e-12);
-        assert!((r81.estimated_fees_usd() - preflat_fees_before).abs() < 1e-12);
-
-        // Wrong scope still fails closed.
-        let wrong_scopes = ["other_arc".to_owned(), "hl_scope".to_owned()];
-        assert!(
-            PortfolioEquityBasis::reconcile_flat_on_recovery(&p_cfg, &wrong_scopes, &verified)
-                .is_err()
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
+/// Exchange-verified Arcus close fill produced by `--portfolio-flatten-once`.
+pub(crate) struct VerifiedArcusCloseFill {
+    pub(crate) side: ArcusSide,
+    pub(crate) client_id: String,
+    pub(crate) proof: VerifiedLegTerminal,
+    pub(crate) quote_asset: String,
 }
+
+/// Separation between verified execution-fill reconciliation, out-of-band flat resyncs, and
+/// markets requiring manual cash attribution before restart.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlatRecoveryOutcome {
+    pub(crate) verified_fill_markets: Vec<u16>,
+    pub(crate) resynced_flat_markets: Vec<u16>,
+    pub(crate) unattributed_markets: Vec<u16>,
+}
+
+/// Reconcile stale non-zero Arcus trackers after an authoritative flat verification
+/// (`--portfolio-flatten-once --reconcile-journal`).
+///
+/// Updates realized PnL and fees idempotently (by `client_id`) ONLY when exchange-verified close
+/// fill quantity, direction, market scope, quote currency (`USD`), and persisted cost basis match
+/// the tracked inventory. Any quantity mismatch, missing close receipt, or absent cost basis
+/// preserves the prior tracker snapshot under `unattributed_arcus_positions`, leaving both the
+/// daily-loss restart gate and recovery journal fail-closed until explicitly resolved.
+pub(crate) fn reconcile_flat_equity_on_recovery(
+    cfg: &ArcusXyzPortfolioConfig,
+    scopes: &[String; 2],
+    verified_flat_markets: &BTreeSet<u16>,
+    verified_fills: &BTreeMap<u16, VerifiedArcusCloseFill>,
+) -> Result<FlatRecoveryOutcome> {
+    let bytes = match fs::read(PortfolioEquityBasis::path(cfg)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                verified_fills.is_empty(),
+                "verified Arcus close has no persisted cost basis"
+            );
+            return Ok(FlatRecoveryOutcome::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut state: PortfolioEquityBasis = serde_json::from_slice(&bytes)?;
+    let expected_scope = PortfolioEquityBasis::scope_for(cfg, scopes);
+    ensure!(
+        state.scope == expected_scope
+            && state.allocated == cfg.base.allocated_capital_usd
+            && state.limit_pct == cfg.base.daily_loss_limit_pct,
+        "portfolio equity checkpoint scope/allocation mismatch during flat recovery"
+    );
+    ensure!(
+        state.arc_trackers.iter().all(|(mid, tracker)| {
+            tracker.position().is_zero() || verified_flat_markets.contains(mid)
+        }) && verified_fills
+            .keys()
+            .all(|mid| verified_flat_markets.contains(mid)),
+        "Arcus recovery attempted accounting outside verified flat markets"
+    );
+    let mut outcome = FlatRecoveryOutcome::default();
+    let mut changed = false;
+    for &mid in verified_flat_markets {
+        if state.unattributed_arcus_positions.contains_key(&mid) {
+            continue;
+        }
+        let close = verified_fills.get(&mid);
+        let tracker = state
+            .arc_trackers
+            .entry(mid)
+            .or_insert_with(|| ArcusLegPnlTracker::new(Decimal::ZERO, None));
+        let position = tracker.position();
+        let duplicate = close.is_some_and(|fill| {
+            state
+                .verified_recovery_clients
+                .get(&mid)
+                .is_some_and(|clients| clients.contains(&fill.client_id))
+        });
+        if position.is_zero() && (close.is_none() || duplicate) {
+            continue;
+        }
+        if !duplicate
+            && let Some(fill) = close
+            && !position.is_zero()
+            && tracker.avg_cost() > Decimal::ZERO
+            && fill.proof.filled_qty == position.abs()
+            && matches!(fill.side, ArcusSide::Buy) == position.is_sign_negative()
+            && fill.quote_asset.eq_ignore_ascii_case("USD")
+        {
+            tracker.record_verified_fill(fill.side, &fill.proof, &fill.quote_asset)?;
+            state
+                .verified_recovery_clients
+                .entry(mid)
+                .or_default()
+                .insert(fill.client_id.clone());
+            outcome.verified_fill_markets.push(mid);
+        } else {
+            state
+                .unattributed_arcus_positions
+                .insert(mid, tracker.clone());
+            tracker.sync_position(Decimal::ZERO, None);
+            outcome.resynced_flat_markets.push(mid);
+        }
+        changed = true;
+    }
+    outcome
+        .unattributed_markets
+        .extend(state.unattributed_arcus_positions.keys().copied());
+    if changed {
+        state.persist(cfg)?;
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+#[path = "portfolio_recovery_tests.rs"]
+mod tests;

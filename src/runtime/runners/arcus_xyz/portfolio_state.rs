@@ -9,9 +9,7 @@ use super::preflight::LiveHandles;
 use super::risk::{MtmStopStore, PersistentHaltGate};
 use super::venues::{BudgetVenue, ShmBookFeed, VenueSnapshot, tag_venue_err};
 use crate::daily_loss::DailyLossGuard;
-use crate::exchanges::arcus::{
-    self, Market as ArcusMarket, Position as ArcusPosition, Side as ArcusSide,
-};
+use crate::exchanges::arcus::{self, Market as ArcusMarket, Position as ArcusPosition};
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, PerpMarket, aggregate_multi_dex_equity,
     aggregate_multi_dex_margin_used,
@@ -20,7 +18,7 @@ use crate::execution::{CancelLeaseSupervisor, PreTradeRiskPipeline};
 use crate::order_budget::MultiBucketOrderBudget;
 use crate::strategy::arcus_xyz_basis::{
     ArcusBookSnapshot, ArcusLegPnlTracker, ArcusXyzBasisConfig, ArcusXyzBasisEngine, BasisAction,
-    VerifiedLegTerminal, parse_hl_market_liquidation_px, parse_hl_market_position,
+    parse_hl_market_liquidation_px, parse_hl_market_position,
 };
 use crate::telemetry_sink::{StrategySnapshot, TelemetrySink};
 use aleph_domain::Clock;
@@ -28,7 +26,7 @@ use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
@@ -74,20 +72,6 @@ pub(super) struct SharedPortfolioState {
     pub(super) process_started_mono_ns: u64,
 }
 
-/// Exchange-verified Arcus close fill produced by `--portfolio-flatten-once`.
-pub(crate) struct VerifiedArcusCloseFill {
-    pub(crate) side: ArcusSide,
-    pub(crate) proof: VerifiedLegTerminal,
-    pub(crate) quote_asset: String,
-}
-
-/// Separation between verified execution-fill reconciliation and out-of-band flat resyncs.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct FlatRecoveryOutcome {
-    pub(crate) verified_fill_markets: Vec<u16>,
-    pub(crate) resynced_flat_markets: Vec<u16>,
-}
-
 /// Portfolio-wide equity checkpoint combining one Hyperliquid multi-DEX equity baseline with
 /// per-market Arcus PnL trackers across all active symbol slots.
 #[derive(Serialize, Deserialize)]
@@ -98,6 +82,11 @@ pub(crate) struct PortfolioEquityBasis {
     #[serde(with = "rust_decimal::serde::str")]
     pub(crate) initial_hl_equity: Decimal,
     pub(crate) arc_trackers: BTreeMap<u16, ArcusLegPnlTracker>,
+    /// Preserve prior cost and inventory when flatness has no attributable close cash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unattributed_arcus_positions: BTreeMap<u16, ArcusLegPnlTracker>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) verified_recovery_clients: BTreeMap<u16, BTreeSet<String>>,
 }
 
 impl PortfolioEquityBasis {
@@ -113,54 +102,6 @@ impl PortfolioEquityBasis {
             cfg.base.hl_dex,
             cfg.sorted_scope_key()
         )
-    }
-
-    /// Reconcile stale non-zero Arcus trackers after an authoritative flat verification
-    /// (`--portfolio-flatten-once --reconcile-journal`), applying ONLY exchange-verified close
-    /// fills via [`ArcusLegPnlTracker::record_verified_fill`] and strictly calling
-    /// `sync_position(0, None)` (without fabricating synthetic realized PnL or fees from live BBO)
-    /// for markets already flat on venue.
-    pub(crate) fn reconcile_flat_on_recovery(
-        cfg: &ArcusXyzPortfolioConfig,
-        scopes: &[String; 2],
-        verified_fills: &BTreeMap<u16, VerifiedArcusCloseFill>,
-    ) -> Result<FlatRecoveryOutcome> {
-        let bytes = match fs::read(Self::path(cfg)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(FlatRecoveryOutcome::default());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let mut state: Self = serde_json::from_slice(&bytes)?;
-        let expected_scope = Self::scope_for(cfg, scopes);
-        ensure!(
-            state.scope == expected_scope
-                && state.allocated == cfg.base.allocated_capital_usd
-                && state.limit_pct == cfg.base.daily_loss_limit_pct,
-            "portfolio equity checkpoint scope/allocation mismatch during flat recovery"
-        );
-        let mut outcome = FlatRecoveryOutcome::default();
-        for (&mid, tracker) in &mut state.arc_trackers {
-            if tracker.position().is_zero() {
-                continue;
-            }
-            if let Some(fill) = verified_fills.get(&mid)
-                && fill.proof.filled_qty > Decimal::ZERO
-            {
-                tracker.record_verified_fill(fill.side, &fill.proof, &fill.quote_asset)?;
-                if tracker.position().is_zero() {
-                    outcome.verified_fill_markets.push(mid);
-                    continue;
-                }
-            }
-            tracker.sync_position(Decimal::ZERO, None);
-            outcome.resynced_flat_markets.push(mid);
-        }
-        if !outcome.verified_fill_markets.is_empty() || !outcome.resynced_flat_markets.is_empty() {
-            state.persist(cfg)?;
-        }
-        Ok(outcome)
     }
 
     pub(crate) fn read(
@@ -183,6 +124,10 @@ impl PortfolioEquityBasis {
                 ensure!(
                     cfg.base.daily_loss_state_path.try_exists()?,
                     "portfolio equity checkpoint missing its daily loss state"
+                );
+                ensure!(
+                    state.unattributed_arcus_positions.is_empty(),
+                    "portfolio restart requires authoritative accounting for unattributed Arcus closes"
                 );
                 for &mid in market_ids {
                     state
@@ -208,6 +153,8 @@ impl PortfolioEquityBasis {
                         limit_pct: cfg.base.daily_loss_limit_pct,
                         initial_hl_equity: hl,
                         arc_trackers,
+                        unattributed_arcus_positions: BTreeMap::new(),
+                        verified_recovery_clients: BTreeMap::new(),
                     },
                     true,
                 ))

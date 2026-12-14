@@ -298,6 +298,8 @@ async fn portfolio_cancel_lease_recovers_after_transient_schedule_failure() {
             limit_pct: 0.05,
             initial_hl_equity: d("1000"),
             arc_trackers,
+            unattributed_arcus_positions: Default::default(),
+            verified_recovery_clients: Default::default(),
         },
         daily_loss: DailyLossGuard::open(None, 0.05, 1000.0, today).unwrap(),
         halt_gate: PersistentHaltGate::open(None).unwrap(),
@@ -647,6 +649,8 @@ fn portfolio_equity_basis_aggregates_sibling_arcus_pnl_without_drift() {
         limit_pct: 0.033,
         initial_hl_equity: Decimal::new(50, 0),
         arc_trackers,
+        unattributed_arcus_positions: Default::default(),
+        verified_recovery_clients: Default::default(),
     };
     let mut mids = BTreeMap::new();
     mids.insert(7_u16, Decimal::new(102, 0));
