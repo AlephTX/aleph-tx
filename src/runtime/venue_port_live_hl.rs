@@ -15,8 +15,8 @@ use super::{classify_hl_exec_status, derive_hl_cloid, env_val, parse_hl_market_p
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, CancelAction, CancelWire, HlOrderDispatchError,
     HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, HyperliquidWsExecSession,
-    Network as HlNetwork, OrderAction, OrderWire, PerpMarket as HlMarket, PerpOrder,
-    SharedNoncePool, SpotClearinghouseState, TimeInForce as HlTif,
+    Network as HlNetwork, OpenOrder as HlOpenOrder, OrderAction, OrderWire, PerpMarket as HlMarket,
+    PerpOrder, SharedNoncePool, SpotClearinghouseState, TimeInForce as HlTif,
     aggregate_multi_dex_equity_with_unified_spot, aggregate_multi_dex_margin_used,
     submit_hl_orders_ws_or_rest,
 };
@@ -26,17 +26,127 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
+
+type HlAbstractionCache = BTreeMap<String, (Instant, Option<String>)>;
+type HlMarketsCache = BTreeMap<String, (Instant, Vec<HlMarket>)>;
+type HlOnlyIsolatedCache = BTreeMap<String, (Instant, HashSet<String>)>;
+type HlAccountSnapCache = BTreeMap<(String, String), (Instant, HlAccountState, Vec<HlOpenOrder>)>;
 
 static SHARED_HL_NONCE_POOLS: OnceLock<StdMutex<BTreeMap<String, SharedNoncePool>>> =
     OnceLock::new();
 static SHARED_HL_WS_EXEC: OnceLock<
     StdMutex<BTreeMap<String, Arc<AsyncMutex<HyperliquidWsExecSession>>>>,
 > = OnceLock::new();
+static SHARED_HL_VALIDATED_AGENTS: OnceLock<AsyncMutex<BTreeMap<(String, String), Instant>>> =
+    OnceLock::new();
+static SHARED_HL_ABSTRACTION: OnceLock<AsyncMutex<HlAbstractionCache>> = OnceLock::new();
+static SHARED_HL_MARKETS: OnceLock<AsyncMutex<HlMarketsCache>> = OnceLock::new();
+static SHARED_HL_ONLY_ISOLATED: OnceLock<AsyncMutex<HlOnlyIsolatedCache>> = OnceLock::new();
+static SHARED_HL_ACCOUNT_SNAP: OnceLock<AsyncMutex<HlAccountSnapCache>> = OnceLock::new();
+
+const HL_META_CACHE_TTL: Duration = Duration::from_secs(60);
+const HL_AGENT_CACHE_TTL: Duration = Duration::from_secs(300);
+const HL_ACCOUNT_SNAP_TTL: Duration = Duration::from_millis(1_500);
+
+async fn invalidate_hl_account_cache(account_address: &str, dex: &str) {
+    let key = (account_address.to_ascii_lowercase(), dex.to_owned());
+    let mut g = SHARED_HL_ACCOUNT_SNAP
+        .get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+        .lock()
+        .await;
+    g.remove(&key);
+}
+
+async fn cached_validate_agent(
+    info: &HyperliquidInfo,
+    signer: &HyperliquidSigner,
+    account_address: &str,
+) -> Result<()> {
+    let key = (
+        signer.address().to_ascii_lowercase(),
+        account_address.to_ascii_lowercase(),
+    );
+    let cache = SHARED_HL_VALIDATED_AGENTS.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if g.get(&key)
+        .is_some_and(|ts| ts.elapsed() < HL_AGENT_CACHE_TTL)
+    {
+        return Ok(());
+    }
+    info.validate_agent(signer, account_address).await?;
+    g.insert(key, Instant::now());
+    Ok(())
+}
+
+async fn cached_user_abstraction(info: &HyperliquidInfo, account_address: &str) -> Option<String> {
+    let key = account_address.to_ascii_lowercase();
+    let cache = SHARED_HL_ABSTRACTION.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if let Some((ts, val)) = g.get(&key)
+        && ts.elapsed() < HL_META_CACHE_TTL
+    {
+        return val.clone();
+    }
+    let val = info.user_abstraction(account_address).await.ok();
+    g.insert(key, (Instant::now(), val.clone()));
+    val
+}
+
+async fn cached_perpetual_markets(info: &HyperliquidInfo, dex: &str) -> Result<Vec<HlMarket>> {
+    let cache = SHARED_HL_MARKETS.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if let Some((ts, mkts)) = g.get(dex)
+        && ts.elapsed() < HL_META_CACHE_TTL
+    {
+        return Ok(mkts.clone());
+    }
+    let dex_opt = (!dex.is_empty()).then_some(dex);
+    let mkts = info.perpetual_markets(dex_opt).await?;
+    g.insert(dex.to_owned(), (Instant::now(), mkts.clone()));
+    Ok(mkts)
+}
+
+async fn cached_only_isolated(info: &HyperliquidInfo, dex: &str) -> Option<HashSet<String>> {
+    let cache = SHARED_HL_ONLY_ISOLATED.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if let Some((ts, set)) = g.get(dex)
+        && ts.elapsed() < HL_AGENT_CACHE_TTL
+    {
+        return Some(set.clone());
+    }
+    let dex_opt = (!dex.is_empty()).then_some(dex);
+    let set = info.only_isolated_coins(dex_opt).await.ok()?;
+    g.insert(dex.to_owned(), (Instant::now(), set.clone()));
+    Some(set)
+}
+
+async fn cached_dex_account_and_orders(
+    info: &HyperliquidInfo,
+    account_address: &str,
+    dex: &str,
+) -> Result<(HlAccountState, Vec<HlOpenOrder>)> {
+    let key = (account_address.to_ascii_lowercase(), dex.to_owned());
+    let cache = SHARED_HL_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if let Some((ts, st, ords)) = g.get(&key)
+        && ts.elapsed() < HL_ACCOUNT_SNAP_TTL
+    {
+        return Ok((st.clone(), ords.clone()));
+    }
+    let (dex_res, ord_res) = tokio::join!(
+        info.account_state_for_dex(account_address, dex),
+        info.open_orders_for_dex(account_address, dex),
+    );
+    let st = dex_res?;
+    let ords = ord_res?;
+    g.insert(key, (Instant::now(), st.clone(), ords.clone()));
+    Ok((st, ords))
+}
 
 /// Process-wide shared monotonic nonce pool keyed by lowercased Hyperliquid signer address.
 pub(crate) fn shared_hl_nonce_pool_for_signer(signer_address: &str) -> SharedNoncePool {
@@ -154,7 +264,7 @@ impl HyperliquidLivePort {
             if let Some(key_hex) = env_val(env, &["HYPERLIQUID_AGENT_PRIVATE_KEY"]) {
                 let signer = HyperliquidSigner::from_private_key(key_hex)
                     .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
-                info.validate_agent(&signer, &account_address).await?;
+                cached_validate_agent(&info, &signer, &account_address).await?;
                 let signer_addr = signer.address();
                 let nonce_pool = shared_hl_nonce_pool_for_signer(&signer_addr);
                 let client = HyperliquidTrading::with_shared_nonce(
@@ -176,9 +286,8 @@ impl HyperliquidLivePort {
                 );
                 (None, None)
             };
-        let user_abstraction = info.user_abstraction(&account_address).await.ok();
-        let dex_opt = (!dex.is_empty()).then_some(dex);
-        let markets = info.perpetual_markets(dex_opt).await?;
+        let user_abstraction = cached_user_abstraction(&info, &account_address).await;
+        let markets = cached_perpetual_markets(&info, dex).await?;
         let market = markets
             .into_iter()
             .find(|m| m.asset.name == spec.market)
@@ -191,7 +300,7 @@ impl HyperliquidLivePort {
         // Protect `onlyIsolated` HIP-3 markets against Hyperliquid's default 10x isolated leverage.
         if require_signer
             && let Some(ref tr) = trading
-            && let Ok(only_iso) = info.only_isolated_coins(dex_opt).await
+            && let Some(only_iso) = cached_only_isolated(&info, dex).await
             && only_iso.contains(spec.market.as_str())
         {
             let lev = 2_u32.min(market.asset.max_leverage).max(1);
@@ -269,16 +378,19 @@ impl VenuePort for HyperliquidLivePort {
             self.user_abstraction.as_deref(),
             Some("unifiedAccount" | "portfolioMargin")
         );
-        let (core_res, dex_res, ord_res) = tokio::join!(
-            self.info.account_state(&self.account_address),
-            self.info
-                .account_state_for_dex(&self.account_address, &self.dex),
-            self.info
-                .open_orders_for_dex(&self.account_address, &self.dex),
-        );
-        let core_state = core_res?;
-        let dex_state = dex_res?;
-        let orders = ord_res?;
+        let (dex_state, orders) =
+            cached_dex_account_and_orders(&self.info, &self.account_address, &self.dex).await?;
+        let core_state = if is_unified || self.dex.is_empty() {
+            if self.dex.is_empty() {
+                dex_state.clone()
+            } else {
+                cached_dex_account_and_orders(&self.info, &self.account_address, "")
+                    .await?
+                    .0
+            }
+        } else {
+            dex_state.clone()
+        };
         let spot_state = if is_unified {
             Some(
                 self.info
@@ -344,15 +456,17 @@ impl VenuePort for HyperliquidLivePort {
         }
         let wire = OrderWire::new(self.market.asset_id, &self.market.asset, &norm)?;
         let action = OrderAction::new(vec![wire])?;
-        match submit_hl_orders_ws_or_rest(
+        invalidate_hl_account_cache(&self.account_address, &self.dex).await;
+        let dispatch_res = submit_hl_orders_ws_or_rest(
             self.ws_exec.as_ref(),
             trading,
             &action,
             None,
             Some(&SystemClock),
         )
-        .await
-        {
+        .await;
+        invalidate_hl_account_cache(&self.account_address, &self.dex).await;
+        match dispatch_res {
             Ok((statuses, _transport)) => Ok(classify_hl_exec_status(
                 &req.client_order_id,
                 norm.size,
@@ -397,7 +511,9 @@ impl VenuePort for HyperliquidLivePort {
         let count = cancels.len();
         if count > 0 {
             let action = CancelAction::new(cancels)?;
+            invalidate_hl_account_cache(&self.account_address, &self.dex).await;
             let _ = trading.cancel_orders(&action).await?;
+            invalidate_hl_account_cache(&self.account_address, &self.dex).await;
         }
         Ok(count)
     }
@@ -463,5 +579,26 @@ mod tests {
         let n1 = p1.next_nonce_now(1_700_000_000_000).unwrap();
         let n2 = p2.next_nonce_now(1_700_000_000_000).unwrap();
         assert!(n2 > n1, "shared pool must strictly advance across ports");
+    }
+
+    #[tokio::test]
+    async fn account_cache_invalidation_evicts_target_dex_only() {
+        let addr = "0xdeadbeef00000000000000000000000000000001";
+        let cache = SHARED_HL_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+        {
+            let mut g = cache.lock().await;
+            g.insert(
+                (addr.to_owned(), "xyz".to_owned()),
+                (Instant::now(), acct("50.0", "0.0"), Vec::new()),
+            );
+            g.insert(
+                (addr.to_owned(), "io".to_owned()),
+                (Instant::now(), acct("22.0", "0.0"), Vec::new()),
+            );
+        }
+        invalidate_hl_account_cache(addr, "xyz").await;
+        let g = cache.lock().await;
+        assert!(!g.contains_key(&(addr.to_owned(), "xyz".to_owned())));
+        assert!(g.contains_key(&(addr.to_owned(), "io".to_owned())));
     }
 }

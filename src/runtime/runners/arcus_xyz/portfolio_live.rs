@@ -385,7 +385,9 @@ async fn run_portfolio_loop(
                         shared.consecutive_poll_errors.saturating_add(1);
                     tracing::warn!(error = %err, consecutive = shared.consecutive_poll_errors, "portfolio account batch poll error");
                     let wait_ms = if is_rl {
-                        base.poll_interval_ms.max(2_000)
+                        let exp = shared.consecutive_poll_errors.saturating_sub(1).min(3);
+                        base.poll_interval_ms
+                            .max(2_000_u64.saturating_mul(1_u64 << exp).min(15_000))
                     } else {
                         base.poll_interval_ms
                     };

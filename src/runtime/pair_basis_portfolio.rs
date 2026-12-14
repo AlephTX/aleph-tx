@@ -571,18 +571,19 @@ pub async fn run_portfolio_preflight(
     let mut rows = Vec::with_capacity(expanded.len());
     let mut all_ready = true;
     for (pcfg, audit) in expanded {
+        let (p_shm, h_shm) = build_shm_ports(&pcfg);
         let (p_port, h_port) = tokio::try_join!(
             connect_live_port(
                 pcfg.primary.clone(),
                 &env_map,
-                None,
+                p_shm,
                 pcfg.max_book_age_ms,
                 false
             ),
             connect_live_port(
                 pcfg.hedge.clone(),
                 &env_map,
-                None,
+                h_shm,
                 pcfg.max_book_age_ms,
                 false
             ),
