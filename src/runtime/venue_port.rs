@@ -425,6 +425,7 @@ pub struct VenueOrderReq {
 pub enum VenueOrderStatus {
     Filled,
     PartialFill,
+    Resting,
     Rejected,
     UncertainTimeout,
 }
@@ -462,4 +463,29 @@ pub trait VenuePort: Send + Sync {
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult>;
 
     async fn cancel_all(&self) -> Result<usize>;
+
+    /// Exchange price tick at `price`, when known from live market metadata (used for strictly
+    /// non-crossing inside-spread Post-Only pricing).
+    fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
+        None
+    }
+
+    /// Cancel a single resting order identified by client order ID (and optional exchange order ID).
+    async fn cancel_order(
+        &self,
+        _client_order_id: &str,
+        _exchange_order_id: Option<&str>,
+    ) -> Result<()> {
+        self.cancel_all().await.map(|_| ())
+    }
+
+    /// Query authoritative terminal state for a previously submitted order.
+    /// Returns `Ok(None)` while the order is still open/resting or not yet visible as terminal.
+    async fn query_order_terminal(
+        &self,
+        _client_order_id: &str,
+        _exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        Ok(None)
+    }
 }

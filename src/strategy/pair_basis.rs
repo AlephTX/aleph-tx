@@ -8,6 +8,8 @@
 
 #[path = "pair_basis_exec.rs"]
 mod exec;
+#[path = "pair_basis_passive.rs"]
+mod passive;
 
 #[cfg(test)]
 #[path = "pair_basis_tests.rs"]
@@ -139,6 +141,10 @@ fn default_cross_stablecoin_max_fx_age_ms() -> u64 {
     60_000
 }
 
+fn default_passive_exit_cancel_edge_floor_bps() -> f64 {
+    0.5
+}
+
 /// Pure venue-agnostic TOML/JSON configuration for any two-venue basis pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +193,17 @@ pub struct PairBasisConfig {
     /// for Leg-1 IOC limits, reusing [`OneLegRecoveryConfig`]'s edge-bounded entry & exit guards.
     #[serde(default)]
     pub leg1_edge_bounded_min_net_bps: Option<f64>,
+    /// Optional resting wait window (ms) for Exit-Only `PostOnly` Leg-1 orders on non-timed-out
+    /// convergence exits (`0` disables passive exits and keeps legacy IOC exits).
+    #[serde(default)]
+    pub passive_exit_wait_ms: u64,
+    /// When `true` and `passive_exit_wait_ms > 0`, step Post-Only exit quotes inside wide spreads
+    /// up to `1 tick` shy of the opposite Leg-1 touch (bounded by Leg-2 touch + `exit_bp`).
+    #[serde(default)]
+    pub passive_exit_improve_inside_spread: bool,
+    /// Live edge floor cushion (bps below `exit_bp`) before fast-canceling a resting Post-Only exit.
+    #[serde(default = "default_passive_exit_cancel_edge_floor_bps")]
+    pub passive_exit_cancel_edge_floor_bps: f64,
 }
 
 impl PairBasisConfig {
@@ -265,7 +282,62 @@ impl PairBasisConfig {
                 "leg1_edge_bounded_min_net_bps must be finite and in [-50, 200]"
             );
         }
+        ensure!(
+            self.passive_exit_wait_ms <= 60_000,
+            "passive_exit_wait_ms must be <= 60_000 ms"
+        );
+        ensure!(
+            self.passive_exit_cancel_edge_floor_bps.is_finite()
+                && (0.0..=50.0).contains(&self.passive_exit_cancel_edge_floor_bps),
+            "passive_exit_cancel_edge_floor_bps must be finite and in [0, 50]"
+        );
         Ok(audit)
+    }
+
+    /// Validate and resolve cross-stablecoin FX scale factor (primary -> hedge currency).
+    /// Returns `(scale, entry_block_reason)` without altering non-cross-stablecoin pairs.
+    pub fn resolve_fx_scale(
+        &self,
+        requires_peg: bool,
+        fx_quote: Option<FxQuote>,
+        now_ms: u64,
+    ) -> Result<(Decimal, Option<String>)> {
+        use anyhow::Context;
+        if !requires_peg {
+            return Ok((Decimal::ONE, None));
+        }
+        let Some(fx) = fx_quote else {
+            return Ok((
+                Decimal::ONE,
+                Some("missing_cross_stablecoin_fx_quote".to_owned()),
+            ));
+        };
+        if fx.observed_at_ms > now_ms {
+            return Ok((Decimal::ONE, Some("future_cross_stablecoin_fx".to_owned())));
+        }
+        let age_ms = now_ms.saturating_sub(fx.observed_at_ms);
+        if age_ms > self.cross_stablecoin_max_fx_age_ms {
+            return Ok((
+                Decimal::ONE,
+                Some(format!("stale_cross_stablecoin_fx:{age_ms}ms")),
+            ));
+        }
+        if fx.max_depeg_bps() > self.cross_stablecoin_max_depeg_bps {
+            return Ok((
+                Decimal::ONE,
+                Some(format!(
+                    "cross_stablecoin_depeg:{:.2}bp",
+                    fx.max_depeg_bps()
+                )),
+            ));
+        }
+        match fx.ratio_primary_to_hedge() {
+            Some(ratio) => Ok((
+                Decimal::from_f64_retain(ratio).context("invalid FX scale factor")?,
+                None,
+            )),
+            None => Ok((Decimal::ONE, Some("invalid_cross_stablecoin_fx".to_owned()))),
+        }
     }
 
     /// Apply optional economic edge-bounded Leg-1 IOC limits (reusing [`OneLegRecoveryConfig`])

@@ -22,7 +22,8 @@ use crate::exchanges::arcus::{
     Order as ArcusOrder, Side as ArcusSide, TimeInForce as ArcusTif,
 };
 use crate::exchanges::hyperliquid::{
-    AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, validate_hex,
+    AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus,
+    OrderLookup as HlOrderLookup, validate_hex,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, bail, ensure};
@@ -166,6 +167,94 @@ pub(crate) fn parse_hl_market_position(
         found = Some(parsed);
     }
     Ok(found.unwrap_or(Decimal::ZERO))
+}
+
+/// Classify a Hyperliquid order submission status strictly, allowing [`VenueOrderStatus::Resting`]
+/// ONLY for explicit [`OrderTimeInForce::PostOnly`] orders while keeping unexpected IOC resting
+/// orders fail-closed as [`VenueOrderStatus::UncertainTimeout`].
+pub(crate) fn classify_hl_exec_status_for_tif(
+    client_order_id: &str,
+    expected_qty: Decimal,
+    status: Option<HlExecStatus>,
+    tif: OrderTimeInForce,
+) -> VenueOrderResult {
+    if tif == OrderTimeInForce::PostOnly
+        && let Some(HlExecStatus::Resting { order_id }) = status
+    {
+        return VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: Some(order_id.to_string()),
+            status: VenueOrderStatus::Resting,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            reason: None,
+        };
+    }
+    classify_hl_exec_status(client_order_id, expected_qty, status)
+}
+
+/// Convert a Hyperliquid `orderStatus` lookup into a terminal [`VenueOrderResult`].
+/// Returns `Ok(None)` when the order is still open/resting or not yet indexed.
+pub(crate) fn classify_hl_order_lookup(
+    client_order_id: &str,
+    expected_market: &str,
+    lookup: HlOrderLookup,
+) -> Result<Option<VenueOrderResult>> {
+    let HlOrderLookup::Found(loc) = lookup else {
+        return Ok(None);
+    };
+    ensure!(
+        loc.order.coin == expected_market,
+        "Hyperliquid order lookup coin mismatch: expected {expected_market}, got {}",
+        loc.order.coin
+    );
+    let status_lc = loc.status.to_ascii_lowercase();
+    if status_lc == "open" || status_lc == "triggered" {
+        return Ok(None);
+    }
+    let rem = Decimal::from_str(&loc.order.sz).context("invalid HL order remaining sz")?;
+    let orig = match loc.order.original_size.as_deref() {
+        Some(s) => Decimal::from_str(s).context("invalid HL order origSz")?,
+        None => rem,
+    };
+    let filled = (orig - rem).max(Decimal::ZERO);
+    let avg_px = Decimal::from_str(&loc.order.limit_px)
+        .ok()
+        .filter(|p| *p > Decimal::ZERO);
+    let oid_str = Some(loc.order.oid.to_string());
+    if status_lc == "filled" {
+        ensure!(
+            filled > Decimal::ZERO,
+            "HL filled order reported zero filled qty"
+        );
+        return Ok(Some(VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: oid_str,
+            status: if rem.is_zero() {
+                VenueOrderStatus::Filled
+            } else {
+                VenueOrderStatus::PartialFill
+            },
+            filled_qty: filled,
+            avg_fill_price: avg_px,
+            reason: None,
+        }));
+    }
+    if status_lc.contains("cancel") || status_lc.contains("reject") || status_lc == "expired" {
+        return Ok(Some(VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: oid_str,
+            status: if filled > Decimal::ZERO {
+                VenueOrderStatus::PartialFill
+            } else {
+                VenueOrderStatus::Rejected
+            },
+            filled_qty: filled,
+            avg_fill_price: (filled > Decimal::ZERO).then_some(avg_px).flatten(),
+            reason: Some(loc.status),
+        }));
+    }
+    Ok(None)
 }
 
 /// Classify a Hyperliquid order submission status strictly, isolating Resting and contradictory fills.
@@ -464,6 +553,10 @@ impl VenuePort for ArcusLivePort {
         }
         Ok(count)
     }
+
+    fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
+        (self.market.tick_size > Decimal::ZERO).then_some(self.market.tick_size)
+    }
 }
 
 /// Unified enum dispatching any live venue adapter behind [`VenuePort`].
@@ -522,6 +615,47 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.cancel_all().await,
             Self::Hyperliquid(p) => p.cancel_all().await,
             Self::Bulk(p) => p.cancel_all().await,
+        }
+    }
+
+    fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.price_tick_at(price),
+            Self::Hyperliquid(p) => p.price_tick_at(price),
+            Self::Bulk(p) => p.price_tick_at(price),
+        }
+    }
+
+    async fn cancel_order(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Arcus(p) => p.cancel_order(client_order_id, exchange_order_id).await,
+            Self::Hyperliquid(p) => p.cancel_order(client_order_id, exchange_order_id).await,
+            Self::Bulk(p) => p.cancel_order(client_order_id, exchange_order_id).await,
+        }
+    }
+
+    async fn query_order_terminal(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        match self {
+            Self::Arcus(p) => {
+                p.query_order_terminal(client_order_id, exchange_order_id)
+                    .await
+            }
+            Self::Hyperliquid(p) => {
+                p.query_order_terminal(client_order_id, exchange_order_id)
+                    .await
+            }
+            Self::Bulk(p) => {
+                p.query_order_terminal(client_order_id, exchange_order_id)
+                    .await
+            }
         }
     }
 }

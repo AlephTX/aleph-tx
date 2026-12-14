@@ -21,13 +21,13 @@ use rust_decimal::prelude::ToPrimitive;
 
 /// Exchange-agnostic paired-venue basis coordinator.
 pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
-    cfg: PairBasisConfig,
+    pub(super) cfg: PairBasisConfig,
     audit: PairCapabilityAudit,
     core: BasisCoreEngine,
     daily_loss: DailyLossGuard,
     journal: Option<ExecutionJournal>,
-    primary: P,
-    hedge: H,
+    pub(super) primary: P,
+    pub(super) hedge: H,
     dust_qty: Decimal,
     seq_counter: u64,
     halted: bool,
@@ -174,6 +174,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => self.cfg.primary.venue.as_str(),
             LegRole::Hedge => self.cfg.hedge.venue.as_str(),
         };
+        let kind = if req.reduce_only {
+            "reduce_only"
+        } else {
+            "basis"
+        };
         journal.append(&ExecutionJournalRecord::IntentPendingCreate {
             client_id: req.client_order_id.clone(),
             venue: venue.to_owned(),
@@ -182,18 +187,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             qty: req.qty.to_string(),
             price: req.limit_price.to_string(),
             journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
-            kind: Some(
-                if req.reduce_only {
-                    "reduce_only"
-                } else {
-                    "basis"
-                }
-                .to_owned(),
-            ),
+            kind: Some(kind.to_owned()),
         })
     }
 
-    fn journal_terminal(&mut self, result: &VenueOrderResult, now_ms: u64) -> Result<()> {
+    pub(super) fn journal_terminal(
+        &mut self,
+        result: &VenueOrderResult,
+        now_ms: u64,
+    ) -> Result<()> {
         let Some(journal) = &mut self.journal else {
             return Ok(());
         };
@@ -201,7 +203,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             VenueOrderStatus::Filled => "filled",
             VenueOrderStatus::PartialFill => "partial_fill",
             VenueOrderStatus::Rejected => "rejected",
-            VenueOrderStatus::UncertainTimeout => return Ok(()),
+            VenueOrderStatus::Resting | VenueOrderStatus::UncertainTimeout => return Ok(()),
         };
         journal.append(&ExecutionJournalRecord::IntentTerminal {
             client_id: result.client_order_id.clone(),
@@ -214,12 +216,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         })
     }
 
-    async fn dispatch_leg(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dispatch_leg(
         &mut self,
         leg: LegRole,
         is_buy: bool,
         qty: Decimal,
         limit_price: Decimal,
+        tif: OrderTimeInForce,
         reduce_only: bool,
         now_ms: u64,
     ) -> Result<VenueOrderResult> {
@@ -229,7 +233,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             is_buy,
             qty,
             limit_price,
-            tif: OrderTimeInForce::Ioc,
+            tif,
             reduce_only,
         };
         // Journal-before-wire: refuse dispatch if durable write fails.
@@ -238,7 +242,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => self.primary.submit_order(&req).await?,
             LegRole::Hedge => self.hedge.submit_order(&req).await?,
         };
-        if res.status != VenueOrderStatus::UncertainTimeout {
+        if !matches!(
+            res.status,
+            VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
+        ) {
             self.journal_terminal(&res, now_ms)?;
         }
         Ok(res)
@@ -294,41 +301,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         };
 
-        let mut fx_entry_blocked_reason: Option<String> = None;
-        let mut primary_price_scale = Decimal::ONE;
-        let eval_primary = if self.audit.requires_cross_stablecoin_peg {
-            match fx_quote {
-                None => {
-                    fx_entry_blocked_reason = Some("missing_cross_stablecoin_fx_quote".to_owned());
-                    raw_primary.clone()
-                }
-                Some(fx) => {
-                    let age_ms = now_ms.saturating_sub(fx.observed_at_ms);
-                    if fx.observed_at_ms > now_ms {
-                        fx_entry_blocked_reason = Some("future_cross_stablecoin_fx".to_owned());
-                        raw_primary.clone()
-                    } else if age_ms > self.cfg.cross_stablecoin_max_fx_age_ms {
-                        fx_entry_blocked_reason =
-                            Some(format!("stale_cross_stablecoin_fx:{age_ms}ms"));
-                        raw_primary.clone()
-                    } else if fx.max_depeg_bps() > self.cfg.cross_stablecoin_max_depeg_bps {
-                        fx_entry_blocked_reason = Some(format!(
-                            "cross_stablecoin_depeg:{:.2}bp",
-                            fx.max_depeg_bps()
-                        ));
-                        raw_primary.clone()
-                    } else if let Some(ratio) = fx.ratio_primary_to_hedge() {
-                        primary_price_scale =
-                            Decimal::from_f64_retain(ratio).context("invalid FX scale factor")?;
-                        scale_book_prices(&raw_primary, primary_price_scale)?
-                    } else {
-                        fx_entry_blocked_reason = Some("invalid_cross_stablecoin_fx".to_owned());
-                        raw_primary.clone()
-                    }
-                }
-            }
-        } else {
+        let (primary_price_scale, fx_entry_blocked_reason) = self.cfg.resolve_fx_scale(
+            self.audit.requires_cross_stablecoin_peg,
+            fx_quote,
+            now_ms,
+        )?;
+        let eval_primary = if primary_price_scale == Decimal::ONE {
             raw_primary.clone()
+        } else {
+            scale_book_prices(&raw_primary, primary_price_scale)?
         };
 
         if let (Some(p_bid), Some(p_ask), Some(h_bid), Some(h_ask)) = (
@@ -433,26 +414,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         qty: Some(qty),
                     });
                 }
-                let (p_lim, h_lim) = self.cfg.bound_pair_limits(PairLimitContext {
-                    first_leg: self.resolved_first_leg(),
-                    direction_primary_buy,
-                    reduce_only: false,
-                    timed_out: false,
-                    eval_primary: &eval_primary,
-                    hedge_book: &hedge_book,
-                    primary_price_scale,
-                    primary_native_limit: primary_limit_px / primary_price_scale,
-                    hedge_native_limit: hedge_limit_px,
-                });
                 let out = self
-                    .execute_paired_ioc(
+                    .execute_paired_order(
                         "enter",
                         direction_primary_buy,
                         qty,
-                        p_lim,
-                        h_lim,
+                        primary_limit_px / primary_price_scale,
+                        hedge_limit_px,
                         false,
+                        false,
+                        primary_price_scale,
                         &raw_primary,
+                        &eval_primary,
                         &hedge_book,
                         now_ms,
                     )
@@ -479,26 +452,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         qty: Some(qty),
                     });
                 }
-                let (p_lim, h_lim) = self.cfg.bound_pair_limits(PairLimitContext {
-                    first_leg: self.resolved_first_leg(),
-                    direction_primary_buy,
-                    reduce_only: true,
-                    timed_out,
-                    eval_primary: &eval_primary,
-                    hedge_book: &hedge_book,
-                    primary_price_scale,
-                    primary_native_limit: primary_limit_px / primary_price_scale,
-                    hedge_native_limit: hedge_limit_px,
-                });
                 let out = self
-                    .execute_paired_ioc(
+                    .execute_paired_order(
                         "exit",
                         direction_primary_buy,
                         qty,
-                        p_lim,
-                        h_lim,
+                        primary_limit_px / primary_price_scale,
+                        hedge_limit_px,
                         true,
+                        timed_out,
+                        primary_price_scale,
                         &raw_primary,
+                        &eval_primary,
                         &hedge_book,
                         now_ms,
                     )
@@ -540,7 +505,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
         let res = self
-            .dispatch_leg(leg, is_buy, qty, limit_price, true, now_ms)
+            .dispatch_leg(
+                leg,
+                is_buy,
+                qty,
+                limit_price,
+                OrderTimeInForce::Ioc,
+                true,
+                now_ms,
+            )
             .await?;
         if res.status == VenueOrderStatus::UncertainTimeout {
             self.halted = true;
@@ -569,43 +542,81 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn execute_paired_ioc(
+    async fn execute_paired_order(
         &mut self,
         kind: &'static str,
         direction_primary_buy: bool,
         qty: Decimal,
-        primary_limit_px: Decimal,
-        hedge_limit_px: Decimal,
+        primary_native_limit: Decimal,
+        hedge_native_limit: Decimal,
         reduce_only: bool,
+        timed_out: bool,
+        primary_price_scale: Decimal,
         primary_book: &NormalizedLegBook,
+        eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
         now_ms: u64,
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
-        let (first_buy, first_px, second_buy, second_px, second_step, first_book) = match first_leg
-        {
-            LegRole::Primary => (
-                direction_primary_buy,
-                primary_limit_px,
-                !direction_primary_buy,
-                hedge_limit_px,
-                self.cfg.hedge.step_size,
-                primary_book,
-            ),
-            LegRole::Hedge => (
-                !direction_primary_buy,
-                hedge_limit_px,
-                direction_primary_buy,
-                primary_limit_px,
-                self.cfg.primary.step_size,
-                hedge_book,
-            ),
-        };
+        let (primary_limit_px, hedge_limit_px) = self.cfg.bound_pair_limits(PairLimitContext {
+            first_leg,
+            direction_primary_buy,
+            reduce_only,
+            timed_out,
+            eval_primary,
+            hedge_book,
+            primary_price_scale,
+            primary_native_limit,
+            hedge_native_limit,
+        });
+        let use_passive_first_leg = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
+        let (first_buy, first_px, second_buy, second_px, second_step, first_book, second_book) =
+            match first_leg {
+                LegRole::Primary => (
+                    direction_primary_buy,
+                    primary_limit_px,
+                    !direction_primary_buy,
+                    hedge_limit_px,
+                    self.cfg.hedge.step_size,
+                    primary_book,
+                    hedge_book,
+                ),
+                LegRole::Hedge => (
+                    !direction_primary_buy,
+                    hedge_limit_px,
+                    direction_primary_buy,
+                    primary_limit_px,
+                    self.cfg.primary.step_size,
+                    hedge_book,
+                    primary_book,
+                ),
+            };
 
-        let leg1 = self
-            .dispatch_leg(first_leg, first_buy, qty, first_px, reduce_only, now_ms)
-            .await?;
+        let leg1 = if use_passive_first_leg {
+            self.dispatch_passive_leg1_exit(
+                first_leg,
+                first_buy,
+                qty,
+                reduce_only,
+                first_book,
+                second_book,
+                primary_price_scale,
+                now_ms,
+            )
+            .await?
+        } else {
+            self.dispatch_leg(
+                first_leg,
+                first_buy,
+                qty,
+                first_px,
+                OrderTimeInForce::Ioc,
+                reduce_only,
+                now_ms,
+            )
+            .await?
+        };
         if leg1.status == VenueOrderStatus::UncertainTimeout {
             self.halted = true;
             self.metrics.uncertain_halts += 1;
@@ -631,6 +642,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     second_buy,
                     hedge_qty,
                     second_px,
+                    OrderTimeInForce::Ioc,
                     reduce_only,
                     now_ms,
                 )
@@ -656,7 +668,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.cfg.orphan_unwind_slippage_bps,
             )?;
             let unwind = self
-                .dispatch_leg(first_leg, !first_buy, residual, unwind_px, true, now_ms)
+                .dispatch_leg(
+                    first_leg,
+                    !first_buy,
+                    residual,
+                    unwind_px,
+                    OrderTimeInForce::Ioc,
+                    true,
+                    now_ms,
+                )
                 .await?;
             if unwind.status == VenueOrderStatus::UncertainTimeout {
                 self.halted = true;

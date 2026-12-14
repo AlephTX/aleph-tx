@@ -64,6 +64,9 @@ fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec, dry_run: bool) -> Pa
         shm_bbo_path: None,
         shm_depth_path: None,
         leg1_edge_bounded_min_net_bps: None,
+        passive_exit_wait_ms: 0,
+        passive_exit_improve_inside_spread: false,
+        passive_exit_cancel_edge_floor_bps: 0.5,
     }
 }
 
@@ -655,4 +658,113 @@ async fn edge_bounded_leg1_limit_tightens_entry_and_normal_exit_but_preserves_ti
         hedge_native_limit: Decimal::new(10018, 2),
     });
     assert_eq!(to_p, Decimal::new(9985, 2));
+}
+
+#[tokio::test]
+async fn passive_post_only_exit_inside_spread_fill_cancel_race_and_fail_closed() {
+    use crate::runtime::venue_port::OrderTimeInForce;
+    let p_spec = mk_spec(VenueKind::TradeXyz, "xyz:MU", 0.30, 0.90, 0);
+    let h_spec = mk_spec(VenueKind::Entropy, "io:MU", 0.30, 0.90, 0);
+    let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), false);
+    cfg.entry_bp = 5.0;
+    cfg.exit_bp = 0.0;
+    cfg.passive_exit_wait_ms = 60;
+    cfg.passive_exit_improve_inside_spread = true;
+    cfg.passive_exit_cancel_edge_floor_bps = 0.5;
+
+    // 1. Inside-spread Post-Only exit fills passively after 1 poll -> Leg-2 IOC hedges!
+    let p = SimVenuePort::new(p_spec.clone(), 500.0).expect("sim p");
+    let h = SimVenuePort::new(h_spec.clone(), 500.0).expect("sim h");
+    p.set_tick_size(Decimal::new(1, 2)); // $0.01 tick
+    p.set_book(book(T0, "99.95", "100.00"));
+    h.set_book(book(T0, "100.12", "100.14"));
+    p.push_outcome(SimOrderOutcome::FillFull);
+    h.push_outcome(SimOrderOutcome::FillFull);
+
+    let (jdir, journal) = temp_journal("passive_exit");
+    let mut coord = PairBasisCoordinator::new(
+        cfg.clone(),
+        p.clone(),
+        h.clone(),
+        1_000.0,
+        utc_day_from_ms(T0),
+        Some(journal),
+    )
+    .expect("coord");
+    assert!(matches!(
+        coord.step(T0, None, SessionRegime::UsRth).await.unwrap(),
+        PairStepOutcome::PairedExecuted { kind: "enter", .. }
+    ));
+    // Wide primary spread 100.00 / 100.10, hedge ask 100.00 -> sell PostOnly steps inside to 100.01!
+    p.set_book(book(T0 + 300, "100.00", "100.10"));
+    h.set_book(book(T0 + 300, "99.98", "100.00"));
+    p.push_outcome(SimOrderOutcome::RestThenFill { after_polls: 1 });
+    h.push_outcome(SimOrderOutcome::FillFull);
+    let exited = coord
+        .step(T0 + 300, None, SessionRegime::UsRth)
+        .await
+        .unwrap();
+    assert!(matches!(
+        exited,
+        PairStepOutcome::PairedExecuted { kind: "exit", .. }
+    ));
+    let exit_req = &p.submitted_orders()[1];
+    assert_eq!(exit_req.tif, OrderTimeInForce::PostOnly);
+    assert!(exit_req.reduce_only);
+    assert_eq!(exit_req.limit_price, Decimal::new(10001, 2));
+    assert!(p.position().is_zero() && h.position().is_zero());
+    coord.verify_clean_shutdown(T0 + 400).await.unwrap();
+    let _ = std::fs::remove_dir_all(&jdir);
+
+    // 2. Cancel-race fill (fill_on_cancel_ratio=1) hedges Leg-2 immediately with zero orphan;
+    //    zero-fill cancel clears in_flight cleanly; uncertain post-cancel halts fail-closed!
+    for (ratio, expect_halt) in [
+        (Decimal::ZERO, false),
+        (Decimal::ONE, false),
+        (Decimal::ZERO, true),
+    ] {
+        let p2 = SimVenuePort::new(p_spec.clone(), 500.0).expect("sim p2");
+        let h2 = SimVenuePort::new(h_spec.clone(), 500.0).expect("sim h2");
+        p2.set_tick_size(Decimal::new(1, 2));
+        p2.set_book(book(T0, "99.95", "100.00"));
+        h2.set_book(book(T0, "100.12", "100.14"));
+        p2.push_outcome(SimOrderOutcome::FillFull);
+        h2.push_outcome(SimOrderOutcome::FillFull);
+        let mut c2 = PairBasisCoordinator::new(
+            cfg.clone(),
+            p2.clone(),
+            h2.clone(),
+            1_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .expect("c2");
+        let _ = c2.step(T0, None, SessionRegime::UsRth).await.unwrap();
+
+        p2.set_book(book(T0 + 300, "100.00", "100.10"));
+        h2.set_book(book(T0 + 300, "99.98", "100.00"));
+        if expect_halt {
+            p2.push_outcome(SimOrderOutcome::RestUncertainAfterCancel);
+        } else {
+            p2.push_outcome(SimOrderOutcome::RestUntilCanceled {
+                fill_on_cancel_ratio: ratio,
+            });
+            h2.push_outcome(SimOrderOutcome::FillFull);
+        }
+        let out = c2.step(T0 + 300, None, SessionRegime::UsRth).await.unwrap();
+        assert!(p2.cancel_calls() >= 1);
+        if expect_halt {
+            assert!(matches!(out, PairStepOutcome::HaltedUncertain { .. }));
+            assert!(c2.is_halted());
+        } else if ratio == Decimal::ONE {
+            assert!(matches!(
+                out,
+                PairStepOutcome::PairedExecuted { kind: "exit", .. }
+            ));
+            assert!(p2.position().is_zero() && h2.position().is_zero());
+        } else {
+            assert!(matches!(out, PairStepOutcome::Hold { .. }));
+            assert!(!c2.is_halted());
+        }
+    }
 }

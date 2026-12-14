@@ -436,3 +436,78 @@ fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
             .is_err()
     );
 }
+
+#[test]
+fn hl_post_only_allows_resting_and_order_lookup_classifies_terminal_states() {
+    use super::live::{classify_hl_exec_status_for_tif, classify_hl_order_lookup};
+    use crate::exchanges::hyperliquid::{
+        ExecutionStatus as HlExecStatus, LocatedOrder, OpenOrder, OrderLookup,
+    };
+
+    let qty = Decimal::new(2, 1);
+    assert_eq!(
+        classify_hl_exec_status_for_tif(
+            "po-1",
+            qty,
+            Some(HlExecStatus::Resting { order_id: 77 }),
+            OrderTimeInForce::PostOnly,
+        )
+        .status,
+        VenueOrderStatus::Resting
+    );
+    assert_eq!(
+        classify_hl_exec_status_for_tif(
+            "ioc-1",
+            qty,
+            Some(HlExecStatus::Resting { order_id: 77 }),
+            OrderTimeInForce::Ioc,
+        )
+        .status,
+        VenueOrderStatus::UncertainTimeout
+    );
+
+    let mk_loc = |coin: &str, status: &str, sz: &str, orig: &str| {
+        OrderLookup::Found(LocatedOrder {
+            order: OpenOrder {
+                coin: coin.into(),
+                side: "B".into(),
+                limit_px: "100.01".into(),
+                sz: sz.into(),
+                oid: 77,
+                timestamp: 1_700_000_000_000,
+                cloid: None,
+                original_size: Some(orig.into()),
+            },
+            status: status.into(),
+            status_timestamp: 1_700_000_000_100,
+        })
+    };
+    assert!(
+        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "open", "0.2", "0.2"))
+            .unwrap()
+            .is_none()
+    );
+    let filled = classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "filled", "0", "0.2"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(filled.status, VenueOrderStatus::Filled);
+    assert_eq!(filled.filled_qty, qty);
+
+    let partial =
+        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "canceled", "0.1", "0.2"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(partial.status, VenueOrderStatus::PartialFill);
+    assert_eq!(partial.filled_qty, Decimal::new(1, 1));
+
+    let zero =
+        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "canceled", "0.2", "0.2"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(zero.status, VenueOrderStatus::Rejected);
+    assert!(zero.filled_qty.is_zero());
+
+    assert!(
+        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("io:MU", "filled", "0", "0.2")).is_err()
+    );
+}

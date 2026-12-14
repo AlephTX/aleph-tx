@@ -74,6 +74,9 @@ fn bulk_xyz_config(dry_run: bool) -> PairBasisConfig {
         shm_bbo_path: None,
         shm_depth_path: None,
         leg1_edge_bounded_min_net_bps: None,
+        passive_exit_wait_ms: 0,
+        passive_exit_improve_inside_spread: false,
+        passive_exit_cancel_edge_floor_bps: 0.5,
     }
 }
 

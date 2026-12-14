@@ -5,9 +5,13 @@
 //! - [`HybridBookPort`]: SHM-first with automatic REST fallback and hit-rate counters.
 //! - [`SimVenuePort`]: deterministic fault-injecting simulator for offline safety & parity tests.
 
+#[path = "venue_port_sim.rs"]
+mod sim;
+
+pub use sim::{SimOrderOutcome, SimVenuePort};
+
 use super::{
-    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
-    VenueOrderStatus, VenuePort,
+    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
 };
 use crate::exchanges::arcus::{ArcusInfo, Network as ArcusNetwork};
 use crate::exchanges::bulk::BulkInfo;
@@ -17,11 +21,8 @@ use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use crossbeam::channel;
-use parking_lot::Mutex;
 use rust_decimal::Decimal;
-use std::collections::VecDeque;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -444,208 +445,5 @@ impl VenuePort for HybridBookPort {
 
     async fn cancel_all(&self) -> Result<usize> {
         self.rest.cancel_all().await
-    }
-}
-
-/// Scripted order outcome for deterministic fault-injection testing with [`SimVenuePort`].
-#[derive(Debug, Clone)]
-pub enum SimOrderOutcome {
-    FillFull,
-    FillRatio(Decimal),
-    Reject(String),
-    UncertainTimeout,
-}
-
-#[derive(Debug)]
-struct SimInner {
-    book: Option<NormalizedLegBook>,
-    equity_usd: f64,
-    position_qty: Decimal,
-    open_orders_count: usize,
-    authoritative_account: bool,
-    fail_next_account_queries: usize,
-    outcomes: VecDeque<SimOrderOutcome>,
-    submitted: Vec<VenueOrderReq>,
-    cancel_calls: usize,
-    account_queries: usize,
-}
-
-/// Deterministic fault-injecting in-memory [`VenuePort`] for offline strategy & safety verification.
-#[derive(Debug, Clone)]
-pub struct SimVenuePort {
-    spec: VenueMarketSpec,
-    inner: Arc<Mutex<SimInner>>,
-}
-
-impl SimVenuePort {
-    pub fn new(spec: VenueMarketSpec, initial_equity_usd: f64) -> Result<Self> {
-        spec.validate()?;
-        Ok(Self {
-            spec,
-            inner: Arc::new(Mutex::new(SimInner {
-                book: None,
-                equity_usd: initial_equity_usd,
-                position_qty: Decimal::ZERO,
-                open_orders_count: 0,
-                authoritative_account: true,
-                fail_next_account_queries: 0,
-                outcomes: VecDeque::new(),
-                submitted: Vec::new(),
-                cancel_calls: 0,
-                account_queries: 0,
-            })),
-        })
-    }
-
-    pub fn set_book(&self, book: NormalizedLegBook) {
-        self.inner.lock().book = Some(book);
-    }
-
-    pub fn set_position(&self, qty: Decimal) {
-        self.inner.lock().position_qty = qty;
-    }
-
-    pub fn set_open_orders(&self, count: usize) {
-        self.inner.lock().open_orders_count = count;
-    }
-
-    pub fn set_equity(&self, equity_usd: f64) {
-        self.inner.lock().equity_usd = equity_usd;
-    }
-
-    pub fn set_authoritative_account(&self, authoritative: bool) {
-        self.inner.lock().authoritative_account = authoritative;
-    }
-
-    pub fn fail_next_account_queries(&self, n: usize) {
-        self.inner.lock().fail_next_account_queries = n;
-    }
-
-    pub fn push_outcome(&self, outcome: SimOrderOutcome) {
-        self.inner.lock().outcomes.push_back(outcome);
-    }
-
-    pub fn position(&self) -> Decimal {
-        self.inner.lock().position_qty
-    }
-
-    pub fn submitted_orders(&self) -> Vec<VenueOrderReq> {
-        self.inner.lock().submitted.clone()
-    }
-
-    pub fn cancel_calls(&self) -> usize {
-        self.inner.lock().cancel_calls
-    }
-
-    pub fn account_queries(&self) -> usize {
-        self.inner.lock().account_queries
-    }
-}
-
-#[async_trait]
-impl VenuePort for SimVenuePort {
-    fn spec(&self) -> &VenueMarketSpec {
-        &self.spec
-    }
-
-    async fn fetch_book(&self, _now_ms: u64) -> Result<NormalizedLegBook> {
-        self.inner
-            .lock()
-            .book
-            .clone()
-            .with_context(|| format!("SimVenuePort {} has no book loaded", self.spec.venue))
-    }
-
-    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
-        let mut g = self.inner.lock();
-        g.account_queries += 1;
-        if g.fail_next_account_queries > 0 {
-            g.fail_next_account_queries -= 1;
-            bail!("injected account query failure on {}", self.spec.venue);
-        }
-        Ok(VenueAccountState {
-            equity_usd: g.equity_usd,
-            available_margin_usd: g.equity_usd,
-            position_qty: g.position_qty,
-            open_orders_count: g.open_orders_count,
-            observed_at_ms: now_ms,
-            is_authoritative: g.authoritative_account,
-        })
-    }
-
-    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-        let mut g = self.inner.lock();
-        g.submitted.push(req.clone());
-        let outcome = g.outcomes.pop_front().unwrap_or(SimOrderOutcome::FillFull);
-        let fill_px = g
-            .book
-            .as_ref()
-            .map(|b| if req.is_buy { b.ask_px } else { b.bid_px })
-            .unwrap_or(req.limit_price);
-        let seq = g.submitted.len();
-        match outcome {
-            SimOrderOutcome::FillFull => {
-                if req.is_buy {
-                    g.position_qty += req.qty;
-                } else {
-                    g.position_qty -= req.qty;
-                }
-                Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: Some(format!("sim-{}-{seq}", self.spec.venue)),
-                    status: VenueOrderStatus::Filled,
-                    filled_qty: req.qty,
-                    avg_fill_price: Some(fill_px),
-                    reason: None,
-                })
-            }
-            SimOrderOutcome::FillRatio(ratio) => {
-                let filled = (req.qty * ratio).max(Decimal::ZERO).min(req.qty);
-                if req.is_buy {
-                    g.position_qty += filled;
-                } else {
-                    g.position_qty -= filled;
-                }
-                let status = if filled == req.qty {
-                    VenueOrderStatus::Filled
-                } else if filled > Decimal::ZERO {
-                    VenueOrderStatus::PartialFill
-                } else {
-                    VenueOrderStatus::Rejected
-                };
-                Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: Some(format!("sim-{}-{seq}", self.spec.venue)),
-                    status,
-                    filled_qty: filled,
-                    avg_fill_price: (filled > Decimal::ZERO).then_some(fill_px),
-                    reason: (filled < req.qty).then(|| "partial_fill".to_owned()),
-                })
-            }
-            SimOrderOutcome::Reject(msg) => Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some(msg),
-            }),
-            SimOrderOutcome::UncertainTimeout => Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::UncertainTimeout,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some("timeout_receipt_uncertain".to_owned()),
-            }),
-        }
-    }
-
-    async fn cancel_all(&self) -> Result<usize> {
-        let mut g = self.inner.lock();
-        g.cancel_calls += 1;
-        let canceled = g.open_orders_count;
-        g.open_orders_count = 0;
-        Ok(canceled)
     }
 }

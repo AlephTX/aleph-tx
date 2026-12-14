@@ -11,13 +11,17 @@ use super::super::{
     OrderTimeInForce, VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq,
     VenueOrderResult, VenueOrderStatus, VenuePort,
 };
-use super::{classify_hl_exec_status, derive_hl_cloid, env_val, parse_hl_market_position};
+use super::{
+    classify_hl_exec_status_for_tif, classify_hl_order_lookup, derive_hl_cloid, env_val,
+    parse_hl_market_position,
+};
 use crate::exchanges::hyperliquid::{
-    AccountState as HlAccountState, CancelAction, CancelWire, HlOrderDispatchError,
-    HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, HyperliquidWsExecSession,
-    Network as HlNetwork, OpenOrder as HlOpenOrder, OrderAction, OrderWire, PerpMarket as HlMarket,
-    PerpOrder, SharedNoncePool, SpotClearinghouseState, TimeInForce as HlTif,
-    aggregate_multi_dex_equity_with_unified_spot, aggregate_multi_dex_margin_used,
+    AccountState as HlAccountState, CancelAction, CancelByCloidAction, CancelByCloidWire,
+    CancelWire, HlOrderDispatchError, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading,
+    HyperliquidWsExecSession, Network as HlNetwork, OpenOrder as HlOpenOrder, OrderAction,
+    OrderLookup as HlOrderLookup, OrderWire, PerpMarket as HlMarket, PerpOrder, SharedNoncePool,
+    SpotClearinghouseState, TimeInForce as HlTif, aggregate_multi_dex_equity_with_unified_spot,
+    aggregate_multi_dex_margin_used, cancel_hl_by_cloid_ws_or_rest_traced,
     submit_hl_orders_ws_or_rest,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
@@ -467,10 +471,11 @@ impl VenuePort for HyperliquidLivePort {
         .await;
         invalidate_hl_account_cache(&self.account_address, &self.dex).await;
         match dispatch_res {
-            Ok((statuses, _transport)) => Ok(classify_hl_exec_status(
+            Ok((statuses, _transport)) => Ok(classify_hl_exec_status_for_tif(
                 &req.client_order_id,
                 norm.size,
                 statuses.into_iter().next(),
+                req.tif,
             )),
             Err(HlOrderDispatchError::PreSubmit(err)) => Ok(VenueOrderResult {
                 client_order_id: req.client_order_id.clone(),
@@ -516,6 +521,55 @@ impl VenuePort for HyperliquidLivePort {
             invalidate_hl_account_cache(&self.account_address, &self.dex).await;
         }
         Ok(count)
+    }
+
+    fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {
+        self.market.asset.price_tick_at(price)
+    }
+
+    async fn cancel_order(
+        &self,
+        client_order_id: &str,
+        _exchange_order_id: Option<&str>,
+    ) -> Result<()> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("HyperliquidLivePort is read-only (no signing key configured)")?;
+        let cloid = derive_hl_cloid(client_order_id);
+        let action = CancelByCloidAction::new(vec![CancelByCloidWire {
+            asset: self.market.asset_id,
+            cloid,
+        }])?
+        .with_fast(true);
+        invalidate_hl_account_cache(&self.account_address, &self.dex).await;
+        let _ = cancel_hl_by_cloid_ws_or_rest_traced(
+            self.ws_exec.as_ref(),
+            trading,
+            &action,
+            Some(&SystemClock),
+        )
+        .await?;
+        invalidate_hl_account_cache(&self.account_address, &self.dex).await;
+        Ok(())
+    }
+
+    async fn query_order_terminal(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        let cloid = derive_hl_cloid(client_order_id);
+        let mut lookup = self
+            .info
+            .order_by_client_id(&self.account_address, &cloid)
+            .await?;
+        if matches!(lookup, HlOrderLookup::Unknown)
+            && let Some(oid) = exchange_order_id.and_then(|s| s.parse::<u64>().ok())
+        {
+            lookup = self.info.order_by_oid(&self.account_address, oid).await?;
+        }
+        classify_hl_order_lookup(client_order_id, &self.spec.market, lookup)
     }
 }
 
