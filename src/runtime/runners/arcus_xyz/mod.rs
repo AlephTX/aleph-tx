@@ -11,7 +11,7 @@ mod live_exec_seq_recovery;
 mod live_gates;
 mod live_reconcile;
 mod live_shutdown;
-mod pegs;
+pub(crate) mod pegs;
 mod preflight;
 mod risk;
 mod shadow;

@@ -1,9 +1,10 @@
-//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--canary-preflight`, `--matrix`).
+//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--canary-preflight`, `--canary`, `--matrix`).
 //!
 //! Operates on ANY `(Primary, Hedge)` venue pair via [`VenuePort`] and [`PairBasisCoordinator`]
 //! without exchange-specific branching.
 
 use aleph_tx::daily_loss::utc_day_from_ms;
+use aleph_tx::runtime::pair_basis_runner::{PairBasisRunOptions, run_live_canary};
 use aleph_tx::runtime::venue_port::adapters::{
     HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
 };
@@ -371,7 +372,7 @@ async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Res
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --matrix [--samples N]";
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
         bail!("{usage}");
     };
@@ -426,6 +427,46 @@ async fn main() -> Result<()> {
                 .collect();
             let cfg = load_config(path)?;
             run_canary_preflight(cfg, &env_files).await
+        }
+        "--canary" => {
+            let path = args.get(2).context("missing config path")?;
+            let env_files: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--env")
+                .map(|w| w[1].clone())
+                .collect();
+            let state_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--state-dir")
+                .map(|w| std::path::PathBuf::from(&w[1]))
+                .unwrap_or_else(|| std::path::PathBuf::from(".agent-state/pair_basis"));
+            let poll_ms = args
+                .windows(2)
+                .find(|w| w[0] == "--poll-ms")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(100);
+            let reconcile_interval_ms = args
+                .windows(2)
+                .find(|w| w[0] == "--reconcile-ms")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(30_000);
+            let max_duration_secs = args
+                .windows(2)
+                .find(|w| w[0] == "--duration-secs")
+                .and_then(|w| w[1].parse::<u64>().ok());
+            let confirm_live_canary = args.iter().any(|a| a == "--confirm-live-canary");
+            let cfg = load_config(path)?;
+            let opts = PairBasisRunOptions {
+                env_files,
+                state_dir,
+                confirm_live_canary,
+                poll_ms,
+                reconcile_interval_ms,
+                max_duration_secs,
+            };
+            let report = run_live_canary(cfg, opts).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
         "--matrix" => {
             let samples = args

@@ -374,3 +374,33 @@ fn bitstamp_and_okx_supply_independent_usdg_quorum_when_kraken_is_quiet() {
     let cov = snapshot.coverage(NOW, &TailRiskConfig::default());
     assert_eq!(cov["fresh_sources"], json!({"USDG": 2, "USDC": 2}));
 }
+
+#[test]
+fn fx_quote_for_enforces_two_source_quorum_and_selects_conservative_price() {
+    let mut snapshot = PegSnapshot::default();
+    // Only 1 USDG source -> quorum not met -> None.
+    record(&mut snapshot, 1, NOW, 0.9998, 1);
+    record(&mut snapshot, 2, NOW, 1.0000, 1);
+    record(&mut snapshot, 3, NOW, 0.9999, 1);
+    assert!(
+        snapshot
+            .fx_quote_for("USDG", "USDC", NOW, 60_000, 5_000)
+            .is_none()
+    );
+
+    // Add 2nd independent USDG source (OKX) with larger depeg -> conservative price selected.
+    record(&mut snapshot, 4, NOW - 2_000, 0.9994, 1);
+    let q = snapshot
+        .fx_quote_for("USDG", "USDC", NOW, 60_000, 5_000)
+        .expect("quorum met");
+    assert!((q.primary_usd - 0.9994).abs() < 1e-12);
+    assert!((q.hedge_usd - 0.9999).abs() < 1e-12);
+    assert_eq!(q.observed_at_ms, NOW - 2_000);
+
+    // Once OKX quote ages past max_age_ms, quorum drops back to 1 -> None.
+    assert!(
+        snapshot
+            .fx_quote_for("USDG", "USDC", NOW + 60_000, 60_000, 5_000)
+            .is_none()
+    );
+}

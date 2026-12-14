@@ -1,0 +1,247 @@
+use super::*;
+use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+use crate::strategy::basis_core::NormalizedLegBook;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_state_dir(label: &str) -> PathBuf {
+    let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "aleph_pair_basis_runner_{label}_{}_{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn bulk_xyz_config(dry_run: bool) -> PairBasisConfig {
+    PairBasisConfig {
+        pair_id: "bulk_xyz_mu_test".to_owned(),
+        primary: VenueMarketSpec {
+            venue: VenueKind::Bulk,
+            market: "MU-USD".to_owned(),
+            asset_class: "equity".to_owned(),
+            tier: "tier_0".to_owned(),
+            settlement_currency: Some("USDC".to_owned()),
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 3.50,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: Decimal::new(1, 3),
+            min_order_size: Decimal::new(1, 3),
+            min_order_notional_usd: 5.0,
+            shm_exchange_id: None,
+            shm_symbol_id: None,
+        },
+        hedge: VenueMarketSpec {
+            venue: VenueKind::TradeXyz,
+            market: "xyz:MU".to_owned(),
+            asset_class: "equity".to_owned(),
+            tier: "growth_mode".to_owned(),
+            settlement_currency: Some("USDC".to_owned()),
+            maker_fee_bps: 0.30,
+            taker_fee_bps: 0.90,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: Decimal::new(1, 3),
+            min_order_size: Decimal::new(1, 3),
+            min_order_notional_usd: 10.0,
+            shm_exchange_id: None,
+            shm_symbol_id: None,
+        },
+        entry_bp: 10.0,
+        exit_bp: 0.0,
+        max_entry_bp: 80.0,
+        persist_ms: 0,
+        post_trade_refresh_lock: false,
+        clip_usd: 20.0,
+        max_notional_usd: 40.0,
+        max_order_usd: 20.0,
+        max_total_notional_usd: 40.0,
+        max_hold_ms: 28_800_000,
+        max_book_age_ms: 30_000,
+        max_venue_clock_skew_ms: 30_000,
+        slippage_bps: 8.0,
+        orphan_unwind_slippage_bps: 25.0,
+        daily_loss_limit_pct: 0.05,
+        first_leg_override: None,
+        dual_taker_required: true,
+        cross_stablecoin_max_depeg_bps: 30.0,
+        cross_stablecoin_max_fx_age_ms: 60_000,
+        dry_run,
+        shm_bbo_path: None,
+        shm_depth_path: None,
+    }
+}
+
+fn fresh_book(bid: i64, ask: i64) -> NormalizedLegBook {
+    let now = now_unix_ms();
+    NormalizedLegBook::from_l1(
+        now,
+        now,
+        Decimal::new(bid, 2),
+        Decimal::new(10, 0),
+        Decimal::new(ask, 2),
+        Decimal::new(10, 0),
+    )
+    .expect("book")
+}
+
+#[tokio::test]
+async fn refuses_live_mode_without_explicit_confirm_flag() {
+    let dir = temp_state_dir("no_confirm");
+    let cfg = bulk_xyz_config(false);
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p");
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h");
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: false,
+        poll_ms: 5,
+        max_duration_secs: Some(1),
+        ..Default::default()
+    };
+    let err = run_guarded_pair_loop(cfg, p, h, &opts, ShutdownLatch::new(), |_| None)
+        .await
+        .expect_err("must reject live mode without confirm");
+    assert!(err.to_string().contains("--confirm-live-canary"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn refuses_non_flat_startup_and_leaves_journal_clean() {
+    let dir = temp_state_dir("non_flat");
+    let cfg = bulk_xyz_config(true);
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p");
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h");
+    p.set_book(fresh_book(75000, 75010));
+    p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+    let _ = p
+        .submit_order(&crate::runtime::venue_port::VenueOrderReq {
+            client_order_id: "seed".to_owned(),
+            is_buy: true,
+            qty: Decimal::new(1, 1),
+            limit_price: Decimal::new(75100, 2),
+            tif: crate::runtime::venue_port::OrderTimeInForce::Ioc,
+            reduce_only: false,
+        })
+        .await
+        .expect("seed pos");
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        poll_ms: 5,
+        max_duration_secs: Some(1),
+        ..Default::default()
+    };
+    let err = run_guarded_pair_loop(cfg, p, h, &opts, ShutdownLatch::new(), |_| None)
+        .await
+        .expect_err("must refuse non-flat startup");
+    assert!(err.to_string().contains("non-flat startup"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn refuses_duplicate_process_lock() {
+    let dir = temp_state_dir("dup_lock");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let cfg = bulk_xyz_config(true);
+    let _held = ProcessLockGuard::acquire(dir.join("bulk_xyz_mu_test.lock")).expect("hold lock");
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p");
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h");
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        poll_ms: 5,
+        max_duration_secs: Some(1),
+        ..Default::default()
+    };
+    let err = run_guarded_pair_loop(cfg, p, h, &opts, ShutdownLatch::new(), |_| None)
+        .await
+        .expect_err("must refuse duplicate lock");
+    assert!(err.to_string().contains("already held"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clean_dry_run_session_verifies_shutdown_and_allows_clean_restart() {
+    let dir = temp_state_dir("clean_restart");
+    let cfg = bulk_xyz_config(true);
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p");
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h");
+    p.set_book(fresh_book(75000, 75005));
+    h.set_book(fresh_book(75000, 75005));
+
+    let latch = ShutdownLatch::new();
+    let latch_trip = latch.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        latch_trip.trigger();
+    });
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        poll_ms: 5,
+        reconcile_interval_ms: 500,
+        max_duration_secs: Some(5),
+        ..Default::default()
+    };
+    let rep1 = run_guarded_pair_loop(cfg.clone(), p, h, &opts, latch, |_| None)
+        .await
+        .expect("clean run 1");
+    assert!(rep1.clean_shutdown_verified);
+    assert_eq!(rep1.session_epoch, 1);
+    assert!(rep1.metrics.ticks >= 1);
+
+    // Second run must cleanly open next epoch on the same journal.
+    let p2 = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p2");
+    let h2 = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h2");
+    p2.set_book(fresh_book(75000, 75005));
+    h2.set_book(fresh_book(75000, 75005));
+    let latch2 = ShutdownLatch::new();
+    latch2.trigger();
+    let rep2 = run_guarded_pair_loop(cfg, p2, h2, &opts, latch2, |_| None)
+        .await
+        .expect("clean run 2");
+    assert!(rep2.clean_shutdown_verified);
+    assert_eq!(rep2.session_epoch, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn shutdown_account_failure_records_unverified_and_blocks_restart() {
+    let dir = temp_state_dir("dirty_shutdown");
+    let cfg = bulk_xyz_config(true);
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p");
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h");
+    p.set_book(fresh_book(75000, 75005));
+    h.set_book(fresh_book(75000, 75005));
+
+    // Succeed on initial preflight, then fail on shutdown query!
+    let p_clone = p.clone();
+    let latch = ShutdownLatch::new();
+    let latch_trip = latch.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        p_clone.fail_next_account_queries(2);
+        latch_trip.trigger();
+    });
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        poll_ms: 5,
+        reconcile_interval_ms: 60_000,
+        max_duration_secs: Some(5),
+        ..Default::default()
+    };
+    let err = run_guarded_pair_loop(cfg.clone(), p, h, &opts, latch, |_| None)
+        .await
+        .expect_err("must fail closed on shutdown account query failure");
+    assert!(err.to_string().contains("shutdown unverified"));
+
+    // Subsequent restart MUST be blocked until operator reconciles the journal!
+    let p2 = SimVenuePort::new(cfg.primary.clone(), 100.0).expect("p2");
+    let h2 = SimVenuePort::new(cfg.hedge.clone(), 100.0).expect("h2");
+    let err2 = run_guarded_pair_loop(cfg, p2, h2, &opts, ShutdownLatch::new(), |_| None)
+        .await
+        .expect_err("restart must be blocked by dirty journal");
+    assert!(err2.to_string().contains("prior shutdown unverified"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -358,6 +358,54 @@ impl PegSnapshot {
         exchanges.len()
     }
 
+    pub(crate) fn fx_quote_for(
+        &self,
+        primary_asset: &str,
+        hedge_asset: &str,
+        now_ms: u64,
+        max_age_ms: u64,
+        max_future_skew_ms: u64,
+    ) -> Option<crate::strategy::pair_basis::FxQuote> {
+        let cfg = TailRiskConfig {
+            max_peg_age_ms: max_age_ms,
+            max_future_skew_ms,
+            ..TailRiskConfig::default()
+        };
+        let resolve = |asset: &str| -> Option<(f64, u64)> {
+            let norm = asset.trim().to_ascii_uppercase();
+            if norm == "USD" {
+                return Some((1.0, now_ms));
+            }
+            let mut exchanges = std::collections::BTreeSet::new();
+            let mut worst_px: Option<f64> = None;
+            let mut oldest_ms = u64::MAX;
+            for (market, slot) in MARKETS.iter().zip(&self.slots) {
+                if market.asset == norm
+                    && slot.fresh(now_ms, &cfg)
+                    && let Some(trade) = slot.trade
+                {
+                    exchanges.insert(market.exchange.name());
+                    oldest_ms = oldest_ms.min(trade.source_ms);
+                    worst_px = Some(match worst_px {
+                        Some(prev) if (prev - 1.0).abs() >= (trade.price - 1.0).abs() => prev,
+                        _ => trade.price,
+                    });
+                }
+            }
+            if exchanges.len() < MIN_CROSS_STABLECOIN_PEG_SOURCES {
+                return None;
+            }
+            Some((worst_px?, oldest_ms))
+        };
+        let (primary_usd, p_ms) = resolve(primary_asset)?;
+        let (hedge_usd, h_ms) = resolve(hedge_asset)?;
+        Some(crate::strategy::pair_basis::FxQuote {
+            primary_usd,
+            hedge_usd,
+            observed_at_ms: p_ms.min(h_ms),
+        })
+    }
+
     pub(crate) fn coverage(&self, now_ms: u64, cfg: &TailRiskConfig) -> Value {
         let sources: Vec<_> = MARKETS
             .iter()
