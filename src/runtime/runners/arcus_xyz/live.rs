@@ -231,6 +231,7 @@ pub async fn run_canary_live(
         pending_markouts: VecDeque::new(),
         last_snapshot_mono_ns: None,
         process_started_mono_ns: clock.now_monotonic_ns().0,
+        skip_basis_persist: false,
     };
 
     let loop_res = catch_unwind_result(

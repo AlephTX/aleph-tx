@@ -13,6 +13,10 @@ mod live_gates;
 mod live_reconcile;
 mod live_shutdown;
 pub(crate) mod pegs;
+mod portfolio_config;
+mod portfolio_live;
+mod portfolio_preflight;
+mod portfolio_state;
 mod preflight;
 mod risk;
 mod shadow;
@@ -82,10 +86,21 @@ pub enum Command {
         config: PathBuf,
         reason: String,
     },
+    PortfolioCheck {
+        config: PathBuf,
+    },
+    PortfolioPreflight {
+        config: PathBuf,
+        env_path: PathBuf,
+    },
+    PortfolioCanary {
+        config: PathBuf,
+        env_path: PathBuf,
+    },
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text>";
+    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text> | --portfolio-check <portfolio.toml> | --portfolio-preflight <portfolio.toml> --env <file> | --portfolio-canary <portfolio.toml> --env <file> --confirm-live-canary";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -106,6 +121,24 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
         "--shadow" => parse_shadow(&args[1..], usage),
         "--canary-preflight" | "--canary" => parse_canary(first == "--canary", &args[1..], usage),
         "--manual-unlock" => parse_manual_unlock(&args[1..], usage),
+        "--portfolio-check" => {
+            ensure!(args.len() == 2, "{usage}");
+            Ok(Command::PortfolioCheck {
+                config: PathBuf::from(&args[1]),
+            })
+        }
+        "--portfolio-preflight" | "--portfolio-canary" => {
+            let live = first == "--portfolio-canary";
+            match parse_canary(live, &args[1..], usage)? {
+                Command::CanaryPreflight { config, env_path } => {
+                    Ok(Command::PortfolioPreflight { config, env_path })
+                }
+                Command::CanaryLive { config, env_path } => {
+                    Ok(Command::PortfolioCanary { config, env_path })
+                }
+                _ => bail!("{usage}"),
+            }
+        }
         _ => bail!("{usage}"),
     }
 }
@@ -398,5 +431,14 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
             run_canary_live(&config, &env_path, &clock).await
         }
         Command::ManualUnlock { config, reason } => run_manual_unlock(&config, &reason, &clock),
+        Command::PortfolioCheck { config } => {
+            portfolio_preflight::run_portfolio_check(&config, &clock)
+        }
+        Command::PortfolioPreflight { config, env_path } => {
+            portfolio_preflight::run_portfolio_preflight(&config, &env_path, &clock).await
+        }
+        Command::PortfolioCanary { config, env_path } => {
+            portfolio_live::run_portfolio_canary(&config, &env_path, &clock).await
+        }
     }
 }

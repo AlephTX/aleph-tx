@@ -317,6 +317,7 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
         pending_markouts: VecDeque::new(),
         last_snapshot_mono_ns: None,
         process_started_mono_ns: SystemClock.now_monotonic_ns().0,
+        skip_basis_persist: false,
     };
 
     let now_ms = SystemClock.now_unix_ms();

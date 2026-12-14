@@ -76,6 +76,9 @@ pub(crate) struct LiveMutableState {
     pub(crate) pending_markouts: VecDeque<PendingMarkoutRecord>,
     pub(crate) last_snapshot_mono_ns: Option<u64>,
     pub(crate) process_started_mono_ns: u64,
+    /// When `true`, `finalize_reconciled_intent` skips single-symbol `EquityBasis::persist`
+    /// so the multi-symbol portfolio coordinator persists its unified checkpoint atomically.
+    pub(crate) skip_basis_persist: bool,
 }
 
 async fn observe_submission_impl<T>(
@@ -594,7 +597,9 @@ pub(crate) async fn finalize_reconciled_intent(
     let mid = (arc_snap.bid_px + arc_snap.ask_px) * Decimal::new(5, 1);
     let (equity, hl_delta, arc_est_pnl) = state.basis.equity(snap.hl_equity, mid)?;
     state.session_eq = equity;
-    state.basis.persist(ctx.cfg)?;
+    if !state.skip_basis_persist {
+        state.basis.persist(ctx.cfg)?;
+    }
     if let Some((cached, refreshed_mono)) = state.cached_account.take() {
         let mut merged = snap.clone();
         merged.hl_market = cached.hl_market;

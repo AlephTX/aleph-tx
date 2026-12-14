@@ -125,6 +125,9 @@ pub(crate) struct EquityBasis {
     #[serde(with = "rust_decimal::serde::str")]
     pub(crate) initial_hl_equity: Decimal,
     pub(crate) arc: ArcusLegPnlTracker,
+    /// Optional unrealized+realized Arcus PnL from sibling symbols in multi-symbol portfolio mode.
+    #[serde(skip)]
+    pub(crate) other_arc_pnl_usd: f64,
 }
 
 impl EquityBasis {
@@ -181,10 +184,29 @@ impl EquityBasis {
                     limit_pct: cfg.daily_loss_limit_pct,
                     initial_hl_equity: hl,
                     arc: ArcusLegPnlTracker::new(Decimal::ZERO, None),
+                    other_arc_pnl_usd: 0.0,
                 };
                 Ok((state, true))
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Construct an in-memory slot view backed by a multi-symbol [`PortfolioEquityBasis`].
+    pub(crate) fn for_portfolio_slot(
+        allocated: f64,
+        limit_pct: f64,
+        initial_hl_equity: Decimal,
+        arc: ArcusLegPnlTracker,
+        other_arc_pnl_usd: f64,
+    ) -> Self {
+        Self {
+            scope: String::new(),
+            allocated,
+            limit_pct,
+            initial_hl_equity,
+            arc,
+            other_arc_pnl_usd,
         }
     }
 
@@ -196,9 +218,9 @@ impl EquityBasis {
             .arc
             .estimated_total_pnl_usd(mid.to_f64().context("invalid mark")?)
             .context("Arcus cost basis unavailable")?;
-        let total = self.allocated + delta + arc;
+        let total = self.allocated + delta + arc + self.other_arc_pnl_usd;
         ensure!(total.is_finite(), "combined valuation unavailable");
-        Ok((total, delta, arc))
+        Ok((total, delta, arc + self.other_arc_pnl_usd))
     }
 
     pub(crate) fn persist(&self, cfg: &ArcusXyzBasisConfig) -> Result<()> {

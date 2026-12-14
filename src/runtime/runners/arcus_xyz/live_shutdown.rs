@@ -55,7 +55,7 @@ where
 const SHUTDOWN_OPEN_ORDER_POLLS: usize = 5;
 const SHUTDOWN_OPEN_ORDER_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(200);
 
-async fn poll_shutdown_open_orders_settled<F, Fut>(
+pub(super) async fn poll_shutdown_open_orders_settled<F, Fut>(
     max_attempts: usize,
     step: std::time::Duration,
     mut probe: F,
@@ -311,7 +311,7 @@ pub(crate) async fn handle_canary_shutdown(
     res
 }
 
-async fn finish_shutdown_verification(
+pub(super) async fn finish_shutdown_verification(
     disposition: ShutdownDisposition,
     unresolved: usize,
     reserved: u64,
