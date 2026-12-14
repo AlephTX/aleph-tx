@@ -204,11 +204,23 @@ def _evaluate_session_alerts(
                                  f"当日回撤 {drawdown * 100:.2f}%（UTC 日亏熔断 {limit * 100:g}%）"))
 
     if running and snapshot and session.get("hedge_account"):
-        primary = snapshot.get("exchange_position")
-        hedge = session.get("hedge_position")
-        if primary is not None and hedge is not None and abs(net := primary + hedge) > max(abs(primary) * 0.5, 1e-12):
-            alerts.append(_alert(f"{key_prefix}hedge_imbalance", WARNING,
-                                 f"两腿净敞口 {net:+.4f}（{primary_venue} {primary:+.4f}）"))
+        if session.get("exchange") == "arcus_xyz_portfolio":
+            # Multi-symbol portfolios cannot add heterogeneous share counts across tickers;
+            # build_portfolio_snapshot reports exact sum(inv_arc + inv_xyz) in confirmed_position.
+            net = snapshot.get("confirmed_position")
+            if (isinstance(net, (int, float))
+                    and not isinstance(net, bool)
+                    and math.isfinite(net)
+                    and abs(net) > 1e-12):
+                alerts.append(_alert(f"{key_prefix}hedge_imbalance", WARNING,
+                                     f"组合两腿净敞口 {net:+.4f}"))
+        else:
+            primary = snapshot.get("exchange_position")
+            hedge = session.get("hedge_position")
+            if (primary is not None and hedge is not None
+                    and abs(net := primary + hedge) > max(abs(primary) * 0.5, 1e-12)):
+                alerts.append(_alert(f"{key_prefix}hedge_imbalance", WARNING,
+                                     f"两腿净敞口 {net:+.4f}（{primary_venue} {primary:+.4f}）"))
 
     if running and snapshot:
         if include_quota:

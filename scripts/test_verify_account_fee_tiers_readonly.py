@@ -166,7 +166,7 @@ class VerifyAccountFeeTiersReadonlyTests(unittest.TestCase):
             out_path = Path(tmp) / "out.json"
             env_lines = [
                 f"LIGHTER_BASE_URL=https://mainnet.zklighter.elliot.ai",
-                f"LIGHTER_CHAIN_ID=304",
+                f"LIGHTER_CHAIN_ID=304987",
                 f"LIGHTER_ACCOUNT_INDEX={lgt_idx}",
                 f"LIGHTER_API_KEY_INDEX=2",
                 f"LIGHTER_PRIVATE_KEY={lgt_priv}",

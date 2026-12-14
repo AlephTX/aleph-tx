@@ -107,6 +107,50 @@ class EvaluateTest(unittest.TestCase):
         hedge_only = summary(hedge_account="0xabc", hedge_position=-0.1)
         self.assertEqual(keys(evaluate(status(), hedge_only, NOW)), ["hedge_imbalance"])
 
+    def test_portfolio_hedge_imbalance_uses_confirmed_residual_not_cross_ticker_sum(self):
+        # Multi-symbol portfolio holding hedged NBIS (+0.46/-0.46) + RKLB (-0.35/+0.35)
+        # has heterogeneous raw hedge sum -0.11, but confirmed cross-venue residual is 0.0.
+        st = {**status(live="inactive"), "services": {
+            **status(live="inactive")["services"],
+            "aleph-tx-arcus-xyz": {"ActiveState": "active", "Result": "success"},
+        }}
+        hedged_portfolio = {
+            "unit_sessions": {
+                "aleph-tx-arcus-xyz": {
+                    "telemetry_status": "ok",
+                    "session": {
+                        "exchange": "arcus_xyz_portfolio",
+                        "last_ms": NOW - 5_000,
+                        "hedge_account": "0xabc",
+                        "hedge_position": -0.11,
+                    },
+                    "snapshot": {
+                        "exchange_position": 0.0,
+                        "confirmed_position": 0.0,
+                    },
+                }
+            }
+        }
+        self.assertEqual(evaluate(st, hedged_portfolio, NOW), [])
+        unhedged_portfolio = {
+            "unit_sessions": {
+                "aleph-tx-arcus-xyz": {
+                    "telemetry_status": "ok",
+                    "session": {
+                        "exchange": "arcus_xyz_portfolio",
+                        "last_ms": NOW - 5_000,
+                        "hedge_account": "0xabc",
+                        "hedge_position": -0.11,
+                    },
+                    "snapshot": {
+                        "exchange_position": 0.0,
+                        "confirmed_position": 0.23,
+                    },
+                }
+            }
+        }
+        self.assertEqual(keys(evaluate(st, unhedged_portfolio, NOW)), ["arcus_hedge_imbalance"])
+
     def test_volume_quota_and_defense_regime_alerts(self):
         warn_q = summary()
         warn_q["snapshot"]["volume_quota_remaining"] = 200
