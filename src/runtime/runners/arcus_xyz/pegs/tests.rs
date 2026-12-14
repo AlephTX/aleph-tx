@@ -184,7 +184,10 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
             .await
             .unwrap()
     );
-    tx.send_modify(|snapshot| snapshot.slots[1].observe(None, now, 0));
+    tx.send_modify(|snapshot| {
+        snapshot.slots[1].observe(None, now, 0);
+        snapshot.slots[4].observe(None, now, 0);
+    });
     let probe = ShutdownSignalProbe {
         latch: &ShutdownLatch::new(),
         signal_name: &Arc::new(Mutex::new("test")),
@@ -259,8 +262,10 @@ async fn public_probe_http_failures_invalid_json_and_oversize_never_supply_votes
         (200, "OK", body.to_string())
     }).await;
     let urls: [String; 4] = std::array::from_fn(|i| format!("{url}/{i}"));
-    let markets = std::array::from_fn(|i| Market {
+    let markets: [Market<'_>; 4] = std::array::from_fn(|i| Market {
         url: &urls[i],
+        fallback_url: None,
+        ticker_url: None,
         ..MARKETS[i]
     });
     let client = build_http_client(&HttpRestConfig::default()).unwrap();
@@ -316,6 +321,7 @@ async fn bitstamp_minute_first_falls_back_to_hour_only_when_empty() {
         asset: "USDC",
         url: &minute_url,
         fallback_url: Some(&hour_url),
+        ticker_url: None,
     };
     let client = build_http_client(&HttpRestConfig::default()).unwrap();
     let t1 = market.fetch(&client).await.unwrap();
@@ -327,4 +333,44 @@ async fn bitstamp_minute_first_falls_back_to_hour_only_when_empty() {
     assert_eq!(t2.id, 77);
     assert_eq!(hour_hits.load(Ordering::Relaxed), 1);
     server.abort();
+}
+
+#[test]
+fn bitstamp_ticker_and_okx_cross_usd_decode_conservatively_and_reject_wide_books() {
+    let bs_ok = json!({"timestamp":"1700000000","bid":"0.9999","ask":"1.0000"});
+    let t = decode_bitstamp_ticker(&bs_ok).expect("bs ticker");
+    assert_eq!(t.source_ms, NOW);
+    assert!((t.price - 0.9999).abs() < 1e-12);
+
+    // Wide >25 bps spread must never vote.
+    let bs_wide = json!({"timestamp":"1700000000","bid":"0.9950","ask":"1.0010"});
+    assert!(decode_bitstamp_ticker(&bs_wide).is_none());
+
+    let leg1 =
+        json!({"code":"0","data":[{"bidPx":"1.0007","askPx":"1.0008","ts":"1700000005000"}]});
+    let leg2 =
+        json!({"code":"0","data":[{"bidPx":"0.99925","askPx":"0.99926","ts":"1700000002000"}]});
+    let cross = decode_okx_cross_usd(&leg1, &leg2).expect("okx cross");
+    // Must take older timestamp across both legs and conservative price.
+    assert_eq!(cross.source_ms, 1_700_000_002_000);
+    assert!((cross.price - 1.0).abs() < 0.0002);
+
+    // Wide implied cross spread (>25 bps) rejected.
+    let leg1_wide =
+        json!({"code":"0","data":[{"bidPx":"0.9900","askPx":"1.0050","ts":"1700000005000"}]});
+    assert!(decode_okx_cross_usd(&leg1_wide, &leg2).is_none());
+}
+
+#[test]
+fn bitstamp_and_okx_supply_independent_usdg_quorum_when_kraken_is_quiet() {
+    let mut snapshot = PegSnapshot::default();
+    // Kraken USDG (slot 0) absent; Bitstamp USDG (slot 1) + OKX USDG (slot 4) fresh;
+    // Kraken USDC (slot 2) + Bitstamp USDC (slot 3) fresh.
+    record(&mut snapshot, 1, NOW, 0.99999, 1);
+    record(&mut snapshot, 2, NOW, 1.0, 1);
+    record(&mut snapshot, 3, NOW, 1.0, 1);
+    record(&mut snapshot, 4, NOW, 0.99996, 1);
+    assert_eq!(assess(&snapshot, NOW).action, TailRiskAction::Normal);
+    let cov = snapshot.coverage(NOW, &TailRiskConfig::default());
+    assert_eq!(cov["fresh_sources"], json!({"USDG": 2, "USDC": 2}));
 }

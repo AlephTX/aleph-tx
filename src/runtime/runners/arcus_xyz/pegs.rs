@@ -14,12 +14,24 @@ use tokio::sync::watch;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: usize = 1_048_576;
+const MAX_TICKER_SPREAD_BPS: f64 = 25.0;
 const ASSETS: [&str; 2] = ["USDG", "USDC"];
 
 #[derive(Clone, Copy)]
 enum Exchange {
     Kraken,
     Bitstamp,
+    OkxCross,
+}
+
+impl Exchange {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Kraken => "kraken",
+            Self::Bitstamp => "bitstamp",
+            Self::OkxCross => "okx",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -28,32 +40,44 @@ struct Market<'a> {
     asset: &'static str,
     url: &'a str,
     fallback_url: Option<&'a str>,
+    ticker_url: Option<&'a str>,
 }
 
-const MARKETS: [Market<'static>; 4] = [
+const MARKETS: [Market<'static>; 5] = [
     Market {
         exchange: Exchange::Kraken,
         asset: "USDG",
         url: "https://api.kraken.com/0/public/Trades?pair=USDGUSD&count=1",
         fallback_url: None,
+        ticker_url: None,
     },
     Market {
         exchange: Exchange::Bitstamp,
         asset: "USDG",
         url: "https://www.bitstamp.net/api/v2/transactions/usdgusd/?time=minute",
         fallback_url: Some("https://www.bitstamp.net/api/v2/transactions/usdgusd/?time=hour"),
+        ticker_url: Some("https://www.bitstamp.net/api/v2/ticker/usdgusd/"),
     },
     Market {
         exchange: Exchange::Kraken,
         asset: "USDC",
         url: "https://api.kraken.com/0/public/Trades?pair=USDCUSD&count=1",
         fallback_url: None,
+        ticker_url: None,
     },
     Market {
         exchange: Exchange::Bitstamp,
         asset: "USDC",
         url: "https://www.bitstamp.net/api/v2/transactions/usdcusd/?time=minute",
         fallback_url: Some("https://www.bitstamp.net/api/v2/transactions/usdcusd/?time=hour"),
+        ticker_url: None,
+    },
+    Market {
+        exchange: Exchange::OkxCross,
+        asset: "USDG",
+        url: "https://www.okx.com/api/v5/market/ticker?instId=USDG-USDT",
+        fallback_url: Some("https://www.okx.com/api/v5/market/ticker?instId=USDT-USD"),
+        ticker_url: None,
     },
 ];
 
@@ -68,13 +92,74 @@ fn unsigned(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
+fn conservative_bbo_peg_price(bid: f64, ask: f64) -> Option<f64> {
+    if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask < bid {
+        return None;
+    }
+    let mid = 0.5 * (bid + ask);
+    let spread_bps = ((ask - bid) / mid) * 10_000.0;
+    if !spread_bps.is_finite() || spread_bps > MAX_TICKER_SPREAD_BPS {
+        return None;
+    }
+    // Use the side further from $1.00 so wide/skewed quotes never understate depeg severity.
+    if (bid - 1.0).abs() >= (ask - 1.0).abs() {
+        Some(bid)
+    } else {
+        Some(ask)
+    }
+}
+
+fn decode_okx_ticker(body: &Value) -> Option<(f64, f64, u64)> {
+    if body.get("code").and_then(Value::as_str) != Some("0") {
+        return None;
+    }
+    let row = body.get("data")?.as_array()?.first()?;
+    let bid: f64 = row.get("bidPx")?.as_str()?.parse().ok()?;
+    let ask: f64 = row.get("askPx")?.as_str()?.parse().ok()?;
+    let ts_ms = unsigned(row.get("ts")?)?;
+    if ts_ms == 0 || !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask < bid {
+        return None;
+    }
+    Some((bid, ask, ts_ms))
+}
+
+fn decode_bitstamp_ticker(body: &Value) -> Option<Trade> {
+    let bid: f64 = body.get("bid")?.as_str()?.parse().ok()?;
+    let ask: f64 = body.get("ask")?.as_str()?.parse().ok()?;
+    let source_ms = unsigned(body.get("timestamp")?)?.checked_mul(1000)?;
+    if source_ms == 0 {
+        return None;
+    }
+    let price = conservative_bbo_peg_price(bid, ask)?;
+    Some(Trade {
+        price,
+        source_ms,
+        id: source_ms,
+    })
+}
+
+fn decode_okx_cross_usd(leg1_body: &Value, leg2_body: &Value) -> Option<Trade> {
+    let (b1, a1, ts1) = decode_okx_ticker(leg1_body)?;
+    let (b2, a2, ts2) = decode_okx_ticker(leg2_body)?;
+    // Conservative cross-implied bid/ask and older of the two exchange timestamps.
+    let bid = b1 * b2;
+    let ask = a1 * a2;
+    let source_ms = ts1.min(ts2);
+    let price = conservative_bbo_peg_price(bid, ask)?;
+    Some(Trade {
+        price,
+        source_ms,
+        id: source_ms,
+    })
+}
+
 impl Market<'_> {
     fn decode(&self, body: &Value) -> Option<Trade> {
         let rows = match self.exchange {
             Exchange::Kraken if body["error"].as_array()?.is_empty() => body["result"]
                 .get(format!("{}USD", self.asset))?
                 .as_array()?,
-            Exchange::Kraken => return None,
+            Exchange::Kraken | Exchange::OkxCross => return None,
             Exchange::Bitstamp => body.as_array()?,
         };
         let mut latest: Option<Trade> = None;
@@ -97,6 +182,7 @@ impl Market<'_> {
                     price: row.get("price")?.as_str()?.parse().ok()?,
                     id: unsigned(row.get("tid")?)?,
                 },
+                Exchange::OkxCross => return None,
             };
             if trade.source_ms == 0 || !trade.price.is_finite() || trade.price <= 0.0 {
                 return None;
@@ -109,6 +195,28 @@ impl Market<'_> {
     }
 
     async fn fetch(&self, client: &reqwest::Client) -> Result<Trade> {
+        if matches!(self.exchange, Exchange::OkxCross) {
+            let leg2_url = self
+                .fallback_url
+                .context("OKX cross peg market missing quote leg URL")?;
+            let (r1, r2) = tokio::join!(client.get(self.url).send(), client.get(leg2_url).send());
+            let b1: Value =
+                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
+                    r1?,
+                    self.url,
+                    MAX_BODY_BYTES,
+                )
+                .await?;
+            let b2: Value =
+                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
+                    r2?,
+                    leg2_url,
+                    MAX_BODY_BYTES,
+                )
+                .await?;
+            return decode_okx_cross_usd(&b1, &b2).context("missing or invalid OKX cross peg");
+        }
+
         let body: Value =
             crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json(
                 client.get(self.url).send().await?,
@@ -119,6 +227,7 @@ impl Market<'_> {
         if let Some(trade) = self.decode(&body) {
             return Ok(trade);
         }
+        let mut fallback_trade: Option<Trade> = None;
         if body.as_array().is_some_and(Vec::is_empty)
             && let Some(fallback_url) = self.fallback_url
         {
@@ -129,9 +238,24 @@ impl Market<'_> {
                     MAX_BODY_BYTES,
                 )
                 .await?;
-            return self
-                .decode(&fallback_body)
-                .context("missing or invalid exchange trade");
+            fallback_trade = self.decode(&fallback_body);
+        }
+        if let Some(ticker_url) = self.ticker_url
+            && let Ok(resp) = client.get(ticker_url).send().await
+            && let Ok(ticker_body) =
+                crate::exchanges::lighter::rest_guard::check_bounded_response_waf_and_json::<Value>(
+                    resp,
+                    ticker_url,
+                    MAX_BODY_BYTES,
+                )
+                .await
+            && let Some(ticker_trade) = decode_bitstamp_ticker(&ticker_body)
+            && fallback_trade.is_none_or(|prev| ticker_trade.source_ms > prev.source_ms)
+        {
+            return Ok(ticker_trade);
+        }
+        if let Some(trade) = fallback_trade {
+            return Ok(trade);
         }
         anyhow::bail!("missing or invalid exchange trade")
     }
@@ -225,24 +349,32 @@ impl PegSnapshot {
     }
 
     fn fresh_count(&self, asset: &str, now_ms: u64, cfg: &TailRiskConfig) -> usize {
-        MARKETS
-            .iter()
-            .zip(&self.slots)
-            .filter(|(market, slot)| market.asset == asset && slot.fresh(now_ms, cfg))
-            .count()
+        let mut exchanges = std::collections::BTreeSet::new();
+        for (market, slot) in MARKETS.iter().zip(&self.slots) {
+            if market.asset == asset && slot.fresh(now_ms, cfg) {
+                exchanges.insert(market.exchange.name());
+            }
+        }
+        exchanges.len()
     }
 
     pub(crate) fn coverage(&self, now_ms: u64, cfg: &TailRiskConfig) -> Value {
-        let sources: Vec<_> = MARKETS.iter().zip(&self.slots).map(|(market, slot)| json!({
-            "asset": market.asset,
-            "exchange": match market.exchange { Exchange::Kraken => "kraken", Exchange::Bitstamp => "bitstamp" },
-            "source_ms": slot.trade.map(|trade| trade.source_ms),
-            "age_ms": slot.trade.map(|trade| now_ms.saturating_sub(trade.source_ms)),
-            "price_usd": slot.trade.map(|trade| trade.price),
-            "last_poll": slot.status,
-            "reported_source_ms": slot.reported_source_ms,
-            "fresh": slot.fresh(now_ms,cfg),
-        })).collect();
+        let sources: Vec<_> = MARKETS
+            .iter()
+            .zip(&self.slots)
+            .map(|(market, slot)| {
+                json!({
+                    "asset": market.asset,
+                    "exchange": market.exchange.name(),
+                    "source_ms": slot.trade.map(|trade| trade.source_ms),
+                    "age_ms": slot.trade.map(|trade| now_ms.saturating_sub(trade.source_ms)),
+                    "price_usd": slot.trade.map(|trade| trade.price),
+                    "last_poll": slot.status,
+                    "reported_source_ms": slot.reported_source_ms,
+                    "fresh": slot.fresh(now_ms,cfg),
+                })
+            })
+            .collect();
         json!({
             "required_fresh_sources_per_asset": MIN_CROSS_STABLECOIN_PEG_SOURCES,
             "fresh_sources": {"USDG": self.fresh_count("USDG", now_ms, cfg), "USDC": self.fresh_count("USDC", now_ms, cfg)},
@@ -264,7 +396,7 @@ pub(crate) async fn probe_once<C: Clock>(
 }
 
 async fn probe_markets<C: Clock>(
-    markets: &[Market<'_>; MARKETS.len()],
+    markets: &[Market<'_>],
     client: &reqwest::Client,
     max_skew: u64,
     clock: &C,
