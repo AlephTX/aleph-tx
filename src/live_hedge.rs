@@ -6,9 +6,10 @@
 
 use crate::exchange::{BatchAction, Side};
 use crate::exchanges::hyperliquid::{
-    AccountState, CancelAction, CancelWire, ExecutionStatus, HyperliquidInfo, HyperliquidSigner,
-    HyperliquidTrading, LocatedOrder, Network, OrderAction, OrderLookup, OrderWire, PerpMarket,
-    PerpOrder, TimeInForce, ValidatedBook,
+    AccountState, CancelAction, CancelWire, ExecutionStatus, HlOrderStatusKind as HlKind,
+    HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, LocatedOrder, Network, OrderAction,
+    OrderLookup, OrderWire, PerpMarket, PerpOrder, TimeInForce, ValidatedBook,
+    classify_hl_order_status_kind,
 };
 use crate::lighter_trading::{LighterTrading, PositionEvidence};
 use anyhow::{Context, Result, bail, ensure};
@@ -256,15 +257,11 @@ pub(crate) fn classify_lookup(
         "Hyperliquid lookup disagrees with the journaled IOC"
     );
     let remaining = Decimal::from_str_exact(&order.sz)?;
-    let filled = match located.status.as_str() {
-        "filled" | "canceled" | "marginCanceled" | "reduceOnlyCanceled" => {
-            terminal_fill(&located.status, intent.size, remaining)?
-        }
-        "rejected" | "iocCancelRejected" | "minTradeNtlRejected" | "reduceOnlyRejected" => {
-            Decimal::ZERO
-        }
-        "open" => return Ok(LookupOutcome::Open { oid: order.oid }),
-        status => bail!("Unhandled Hyperliquid IOC status {status}"),
+    let filled = match classify_hl_order_status_kind(&located.status) {
+        HlKind::TerminalFillOrCancel => terminal_fill(&located.status, intent.size, remaining)?,
+        HlKind::ZeroFillRejected => Decimal::ZERO,
+        HlKind::Open => return Ok(LookupOutcome::Open { oid: order.oid }),
+        HlKind::Unknown => bail!("Unhandled Hyperliquid IOC status {}", located.status),
     };
     Ok(LookupOutcome::Terminal {
         at_ms: located.status_timestamp,

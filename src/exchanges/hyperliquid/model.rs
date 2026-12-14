@@ -703,3 +703,48 @@ pub fn parse_execution_response(
         })
         .collect()
 }
+
+/// Canonical classification of Hyperliquid `orderStatus` wire status strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlOrderStatusKind {
+    Open,
+    TerminalFillOrCancel,
+    ZeroFillRejected,
+    Unknown,
+}
+
+/// Classify a Hyperliquid `orderStatus` / private WS status string into its terminal semantics.
+#[must_use]
+pub fn classify_hl_order_status_kind(status: &str) -> HlOrderStatusKind {
+    match status {
+        "open" => HlOrderStatusKind::Open,
+        "filled"
+        | "canceled"
+        | "marginCanceled"
+        | "vaultWithdrawalCanceled"
+        | "openInterestCapCanceled"
+        | "selfTradeCanceled"
+        | "reduceOnlyCanceled"
+        | "siblingFilledCanceled"
+        | "delistedCanceled"
+        | "liquidatedCanceled"
+        | "scheduledCancel" => HlOrderStatusKind::TerminalFillOrCancel,
+        "rejected"
+        | "badAloPxRejected"
+        | "iocCancelRejected"
+        | "tickRejected"
+        | "minTradeNtlRejected"
+        | "perpMarginRejected"
+        | "reduceOnlyRejected"
+        | "badTriggerPxRejected"
+        | "marketOrderNoLiquidityRejected"
+        | "oracleRejected"
+        | "perpMaxPositionRejected"
+        | "openInterestIncreaseRejected"
+        | "positionIncreaseAtOpenInterestCapRejected"
+        | "positionFlipAtOpenInterestCapRejected"
+        | "tooAggressiveAtOpenInterestCapRejected"
+        | "insufficientSpotBalanceRejected" => HlOrderStatusKind::ZeroFillRejected,
+        _ => HlOrderStatusKind::Unknown,
+    }
+}

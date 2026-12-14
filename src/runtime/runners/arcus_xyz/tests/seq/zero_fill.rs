@@ -162,3 +162,49 @@ async fn zero_fill_hl_leg1_avoids_redundant_reconcile_and_meta_asset_ctxs_weight
     hl_srv.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hl_classify_lookup_treats_bad_alo_px_rejected_as_terminal_zero_fill() {
+    use crate::exchanges::hyperliquid::{LocatedOrder, OpenOrder};
+    use crate::live_hedge::{IocIdentity, LookupOutcome, classify_lookup};
+
+    let identity = IocIdentity {
+        cloid: "0x0123456789abcdef0123456789abcdef",
+        coin: "xyz:WDC",
+        is_buy: false,
+        size: d("0.062"),
+        limit_price: d("317.64"),
+        sent_at_ms: 1_797_290_137_926,
+    };
+    let mk_loc = |status: &str, sz: &str| LocatedOrder {
+        order: OpenOrder {
+            coin: "xyz:WDC".into(),
+            side: "A".into(),
+            limit_px: "317.64".into(),
+            sz: sz.into(),
+            oid: 634800001,
+            timestamp: 1_797_290_137_926,
+            cloid: Some(identity.cloid.into()),
+            original_size: Some("0.062".into()),
+        },
+        status: status.into(),
+        status_timestamp: 1_797_290_138_461,
+    };
+    for status in ["badAloPxRejected", "tickRejected", "oracleRejected"] {
+        assert_eq!(
+            classify_lookup(&identity, &mk_loc(status, "0.062")).unwrap(),
+            LookupOutcome::Terminal {
+                at_ms: 1_797_290_138_461,
+                filled: Decimal::ZERO,
+            }
+        );
+    }
+    assert_eq!(
+        classify_lookup(&identity, &mk_loc("selfTradeCanceled", "0.022")).unwrap(),
+        LookupOutcome::Terminal {
+            at_ms: 1_797_290_138_461,
+            filled: d("0.04"),
+        }
+    );
+    assert!(classify_lookup(&identity, &mk_loc("brandNewUnknownStatus", "0.062")).is_err());
+}
