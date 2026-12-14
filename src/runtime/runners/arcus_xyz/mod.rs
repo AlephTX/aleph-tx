@@ -103,10 +103,16 @@ pub enum Command {
         env_path: PathBuf,
         reconcile_journal: bool,
     },
+    PortfolioSyncLeverage {
+        config: PathBuf,
+        env_path: PathBuf,
+        leverage: u32,
+        add_isolated_margin_usd: Option<u32>,
+    },
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command> {
-    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text> | --portfolio-check <portfolio.toml> | --portfolio-preflight <portfolio.toml> --env <file> | --portfolio-canary <portfolio.toml> --env <file> --confirm-live-canary | --portfolio-flatten-once <portfolio.toml> --env <file> --confirm-live-canary [--reconcile-journal]";
+    let usage = "Usage: arcus_xyz_basis --check <config.toml> | --probe-pegs <config.toml> | --probe-public [--samples N] [--arcus-symbol S] [--hl-dex D] [--hl-coin C] | --shadow <config.toml> [--duration-secs N] [--env <file>] | --canary-preflight <config.toml> --env <file> | --canary <config.toml> --env <file> --confirm-live-canary | --manual-unlock <config.toml> --reason <text> | --portfolio-check <portfolio.toml> | --portfolio-preflight <portfolio.toml> --env <file> | --portfolio-canary <portfolio.toml> --env <file> --confirm-live-canary | --portfolio-flatten-once <portfolio.toml> --env <file> --confirm-live-canary [--reconcile-journal] | --portfolio-sync-leverage <portfolio.toml> --env <file> --confirm-live-canary [--leverage N] [--add-isolated-margin-usd X]";
     let Some(first) = args.first().map(String::as_str) else {
         bail!("{usage}");
     };
@@ -146,6 +152,7 @@ pub fn parse_command(args: &[String]) -> Result<Command> {
             }
         }
         "--portfolio-flatten-once" => parse_portfolio_flatten(&args[1..], usage),
+        "--portfolio-sync-leverage" => parse_portfolio_sync_leverage(&args[1..], usage),
         _ => bail!("{usage}"),
     }
 }
@@ -271,6 +278,54 @@ fn parse_portfolio_flatten(args: &[String], usage: &str) -> Result<Command> {
         config,
         env_path,
         reconcile_journal,
+    })
+}
+
+fn parse_portfolio_sync_leverage(args: &[String], usage: &str) -> Result<Command> {
+    let config = PathBuf::from(args.first().context(usage.to_owned())?);
+    let mut env_path: Option<PathBuf> = None;
+    let mut confirm_live = false;
+    let mut leverage = 2_u32;
+    let mut add_isolated_margin_usd: Option<u32> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" => {
+                i += 1;
+                env_path = Some(PathBuf::from(args.get(i).context("missing --env path")?));
+            }
+            "--confirm-live-canary" => confirm_live = true,
+            "--leverage" => {
+                i += 1;
+                leverage = args.get(i).context("missing --leverage value")?.parse()?;
+                ensure!((1..=5).contains(&leverage), "--leverage must be in 1..=5");
+            }
+            "--add-isolated-margin-usd" => {
+                i += 1;
+                let usd: u32 = args
+                    .get(i)
+                    .context("missing --add-isolated-margin-usd value")?
+                    .parse()?;
+                ensure!(
+                    (1..=50).contains(&usd),
+                    "--add-isolated-margin-usd must be in 1..=50"
+                );
+                add_isolated_margin_usd = Some(usd);
+            }
+            other => bail!("unknown flag {other}\n{usage}"),
+        }
+        i += 1;
+    }
+    let env_path = env_path.context("--env <file> is required")?;
+    ensure!(
+        confirm_live,
+        "--portfolio-sync-leverage requires explicit --confirm-live-canary authorization flag"
+    );
+    Ok(Command::PortfolioSyncLeverage {
+        config,
+        env_path,
+        leverage,
+        add_isolated_margin_usd,
     })
 }
 
@@ -487,6 +542,20 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
                 &env_path,
                 reconcile_journal,
                 &clock,
+            )
+            .await
+        }
+        Command::PortfolioSyncLeverage {
+            config,
+            env_path,
+            leverage,
+            add_isolated_margin_usd,
+        } => {
+            portfolio_flatten::run_portfolio_sync_leverage(
+                &config,
+                &env_path,
+                leverage,
+                add_isolated_margin_usd,
             )
             .await
         }

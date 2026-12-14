@@ -1,8 +1,9 @@
 //! Hyperliquid L1 `agentSetAbstraction` action (`i` = disabled/Standard, `u` = unifiedAccount, `p` = portfolioMargin).
 
-use super::{HyperliquidTrading, SubmissionError};
-use anyhow::{Result, bail};
+use super::{HyperliquidInfo, HyperliquidTrading, SubmissionError};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HyperliquidAbstractionMode {
@@ -58,6 +59,82 @@ impl AgentSetAbstractionAction {
     }
 }
 
+/// Wire field order matters for EIP-712 MessagePack hashing: `type`, `asset`, `isCross`, `leverage`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLeverageAction {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    pub asset: u32,
+    pub is_cross: bool,
+    pub leverage: u32,
+}
+
+impl UpdateLeverageAction {
+    pub fn new(asset: u32, is_cross: bool, leverage: u32) -> Result<Self> {
+        ensure!(leverage > 0, "Hyperliquid leverage must be >= 1");
+        Ok(Self {
+            kind: "updateLeverage",
+            asset,
+            is_cross,
+            leverage,
+        })
+    }
+}
+
+/// Wire field order matters for EIP-712 MessagePack hashing: `type`, `asset`, `isBuy`, `ntli`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateIsolatedMarginAction {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    pub asset: u32,
+    pub is_buy: bool,
+    pub ntli: i64,
+}
+
+impl UpdateIsolatedMarginAction {
+    pub fn new(asset: u32, ntli_usd_micros: i64) -> Result<Self> {
+        ensure!(
+            ntli_usd_micros != 0,
+            "Hyperliquid updateIsolatedMargin ntli must be non-zero"
+        );
+        Ok(Self {
+            kind: "updateIsolatedMargin",
+            asset,
+            is_buy: true,
+            ntli: ntli_usd_micros,
+        })
+    }
+}
+
+impl HyperliquidInfo {
+    /// Returns the set of coin names on `dex` whose metadata marks them `onlyIsolated` / `noCross`.
+    pub async fn only_isolated_coins(&self, dex: Option<&str>) -> Result<HashSet<String>> {
+        let dex = dex.unwrap_or("");
+        let meta: serde_json::Value = self
+            .info(serde_json::json!({"type": "meta", "dex": dex}))
+            .await?;
+        let mut out = HashSet::new();
+        if let Some(universe) = meta.get("universe").and_then(|v| v.as_array()) {
+            for item in universe {
+                let only_iso = item
+                    .get("onlyIsolated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || item
+                        .get("marginMode")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.eq_ignore_ascii_case("noCross"));
+                if only_iso && let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl HyperliquidTrading {
     pub(super) async fn send_default_action<T: Serialize>(
         &self,
@@ -104,6 +181,28 @@ impl HyperliquidTrading {
             &action,
             "agentSetAbstraction",
             "Unexpected agentSetAbstraction envelope",
+        )
+        .await
+    }
+
+    /// Update cross/isolated leverage for a perpetual asset ID (e.g. `2x` isolated on `onlyIsolated` HIP-3 markets).
+    pub async fn update_leverage(&self, asset: u32, is_cross: bool, leverage: u32) -> Result<()> {
+        let action = UpdateLeverageAction::new(asset, is_cross, leverage)?;
+        self.send_default_action(
+            &action,
+            "updateLeverage",
+            "Unexpected updateLeverage envelope",
+        )
+        .await
+    }
+
+    /// Add (positive `ntli_usd_micros`) or remove (negative) USDC margin on an open isolated position.
+    pub async fn update_isolated_margin(&self, asset: u32, ntli_usd_micros: i64) -> Result<()> {
+        let action = UpdateIsolatedMarginAction::new(asset, ntli_usd_micros)?;
+        self.send_default_action(
+            &action,
+            "updateIsolatedMargin",
+            "Unexpected updateIsolatedMargin envelope",
         )
         .await
     }
@@ -171,5 +270,27 @@ mod tests {
         );
         assert!(HyperliquidAbstractionMode::from_cli_str("dexAbstraction").is_err());
         assert!(HyperliquidAbstractionMode::from_cli_str("unknown").is_err());
+    }
+
+    #[test]
+    fn update_leverage_and_isolated_margin_actions_match_hl_wire_schema() {
+        assert!(UpdateLeverageAction::new(110_086, false, 0).is_err());
+        assert!(UpdateIsolatedMarginAction::new(110_086, 0).is_err());
+
+        let lev = UpdateLeverageAction::new(110_086, false, 2).unwrap();
+        assert_eq!(
+            serde_json::to_value(&lev).unwrap(),
+            json!({"type": "updateLeverage", "asset": 110_086, "isCross": false, "leverage": 2})
+        );
+        let h1 = action_hash(&lev, None, SAMPLE_NONCE, None).unwrap();
+        assert_eq!(h1.len(), 32);
+
+        let margin = UpdateIsolatedMarginAction::new(110_086, 15_000_000).unwrap();
+        assert_eq!(
+            serde_json::to_value(&margin).unwrap(),
+            json!({"type": "updateIsolatedMargin", "asset": 110_086, "isBuy": true, "ntli": 15_000_000})
+        );
+        let h2 = action_hash(&margin, None, SAMPLE_NONCE, None).unwrap();
+        assert_ne!(h1, h2);
     }
 }

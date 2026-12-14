@@ -226,6 +226,27 @@ fn cli_rejects_live_canary_without_explicit_confirmation() {
             reconcile_journal: true,
         }
     );
+
+    let sync_lev_ok = vec![
+        "--portfolio-sync-leverage".into(),
+        "p.toml".into(),
+        "--env".into(),
+        ".env".into(),
+        "--confirm-live-canary".into(),
+        "--leverage".into(),
+        "2".into(),
+        "--add-isolated-margin-usd".into(),
+        "15".into(),
+    ];
+    assert_eq!(
+        parse_command(&sync_lev_ok).unwrap(),
+        Command::PortfolioSyncLeverage {
+            config: PathBuf::from("p.toml"),
+            env_path: PathBuf::from(".env"),
+            leverage: 2,
+            add_isolated_margin_usd: Some(15),
+        }
+    );
 }
 
 #[test]

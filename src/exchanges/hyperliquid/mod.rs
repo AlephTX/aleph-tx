@@ -14,7 +14,10 @@ mod signing;
 pub mod ws_codec;
 pub mod ws_exec;
 
-pub use abstraction::{AgentSetAbstractionAction, HyperliquidAbstractionMode};
+pub use abstraction::{
+    AgentSetAbstractionAction, HyperliquidAbstractionMode, UpdateIsolatedMarginAction,
+    UpdateLeverageAction,
+};
 pub use client::{
     AccountState, AssetPosition, HyperliquidInfo, HyperliquidTrading, LocatedOrder, MarginSummary,
     OpenOrder, OrderLookup, Position, PreparedWsOp, SharedNoncePool, SpotBalance,

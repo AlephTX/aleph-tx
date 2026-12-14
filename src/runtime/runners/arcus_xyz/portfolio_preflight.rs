@@ -237,6 +237,39 @@ pub(super) async fn load_portfolio_and_preflight<C: Clock>(
         format!("{} symbol pairs verified", resolved.len()),
     );
 
+    // Ensure `onlyIsolated` HIP-3 markets (e.g. NBIS/AMD/HOOD/CRWV) never sit at default 10x isolated
+    // leverage, where a ~4% equity move can trigger liquidation despite ample free USDC collateral.
+    if live {
+        let dex_opt = (!base.hl_dex.is_empty()).then_some(base.hl_dex.as_str());
+        if let Ok(only_iso) = hl_info.only_isolated_coins(dex_opt).await {
+            for slot in &resolved {
+                if only_iso.contains(slot.cfg.hl_coin.as_str()) {
+                    let target_lev = (base.leverage.ceil() as u32)
+                        .max(2)
+                        .min(slot.hl_market.asset.max_leverage);
+                    match hl_trading
+                        .update_leverage(slot.hl_market.asset_id, false, target_lev)
+                        .await
+                    {
+                        Ok(()) => tracing::info!(
+                            coin = %slot.cfg.hl_coin,
+                            asset_id = slot.hl_market.asset_id,
+                            isolated_leverage = target_lev,
+                            "portfolio_isolated_leverage_configured"
+                        ),
+                        Err(err) => tracing::warn!(
+                            coin = %slot.cfg.hl_coin,
+                            asset_id = slot.hl_market.asset_id,
+                            isolated_leverage = target_lev,
+                            error = %err,
+                            "portfolio_isolated_leverage_update_warn"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
     let (hl_open, arc_positions, arc_summary, core_state, dex_state) = tokio::try_join!(
         hl_info.open_orders_for_dex(&hl_account, &base.hl_dex),
         arc_info.positions(&arc_account),

@@ -526,7 +526,7 @@ impl GenericShmBookFeed {
                     levels
                 } else {
                     let count = self.depth_fallback_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count == 1 || count.is_multiple_of(1_000) {
+                    if count == 1 || count.is_multiple_of(50_000) {
                         tracing::warn!(
                             symbol_id = self.symbol_id,
                             exchange_id,

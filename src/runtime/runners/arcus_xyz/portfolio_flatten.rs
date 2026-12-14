@@ -422,6 +422,120 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
     Ok(())
 }
 
+/// Safe live margin/leverage maintenance for `onlyIsolated` HIP-3 markets:
+/// sets isolated leverage on flat `onlyIsolated` slots and optionally adds isolated USDC margin
+/// to any currently open `onlyIsolated` position without disturbing open positions or orders.
+pub async fn run_portfolio_sync_leverage(
+    config_path: &Path,
+    env_path: &Path,
+    leverage: u32,
+    add_isolated_margin_usd: Option<u32>,
+) -> Result<()> {
+    let p_cfg = ArcusXyzPortfolioConfig::load(config_path)?;
+    let base = &p_cfg.base;
+    let env_map = read_env(env_path)?;
+    let hl_master = env_map
+        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
+        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
+        .clone();
+    let (hl_vault, hl_account) = resolve_hl_trading_account(
+        &hl_master,
+        env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
+    );
+    let hl_key_hex = env_map
+        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
+        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
+    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
+        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+    let (_, hl_net) = parse_networks(&base.network)?;
+    let hl_info = HyperliquidInfo::new(hl_net)?;
+    hl_info.validate_agent(&hl_signer, &hl_master).await?;
+    let hl_trading = HyperliquidTrading::with_shared_nonce(
+        hl_info.clone(),
+        hl_signer,
+        hl_vault,
+        SharedNoncePool::default(),
+    )?;
+
+    let dex_opt = (!base.hl_dex.is_empty()).then_some(base.hl_dex.as_str());
+    let (hl_markets, only_iso, dex_state) = tokio::try_join!(
+        hl_info.perpetual_markets(dex_opt),
+        hl_info.only_isolated_coins(dex_opt),
+        hl_info.account_state_for_dex(&hl_account, &base.hl_dex),
+    )?;
+
+    let mut results: Vec<Value> = Vec::new();
+    for spec in &p_cfg.symbols {
+        let sc = p_cfg.symbol_config(spec);
+        if !only_iso.contains(sc.hl_coin.as_str()) {
+            continue;
+        }
+        let hl_market = hl_markets
+            .iter()
+            .find(|m| m.asset.name == sc.hl_coin)
+            .with_context(|| format!("unknown HL market {}", sc.hl_coin))?;
+        let inv_xyz = parse_hl_market_position(&dex_state, &sc.hl_coin)?;
+        if inv_xyz.is_zero() {
+            let lev = leverage.clamp(1, hl_market.asset.max_leverage);
+            hl_trading
+                .update_leverage(hl_market.asset_id, false, lev)
+                .await?;
+            results.push(json!({
+                "coin": sc.hl_coin,
+                "asset_id": hl_market.asset_id,
+                "action": "update_leverage",
+                "isolated_leverage": lev,
+            }));
+        } else if let Some(add_usd) = add_isolated_margin_usd {
+            let ntli = i64::from(add_usd).saturating_mul(1_000_000);
+            hl_trading
+                .update_isolated_margin(hl_market.asset_id, ntli)
+                .await?;
+            results.push(json!({
+                "coin": sc.hl_coin,
+                "asset_id": hl_market.asset_id,
+                "action": "add_isolated_margin",
+                "inv_xyz": inv_xyz.to_string(),
+                "added_usd": add_usd,
+            }));
+        } else {
+            results.push(json!({
+                "coin": sc.hl_coin,
+                "asset_id": hl_market.asset_id,
+                "action": "skipped_open_position",
+                "inv_xyz": inv_xyz.to_string(),
+            }));
+        }
+    }
+
+    let post_state = hl_info
+        .account_state_for_dex(&hl_account, &base.hl_dex)
+        .await?;
+    let open_after: Vec<Value> = post_state
+        .asset_positions
+        .iter()
+        .filter(|ap| ap.position.szi != "0" && ap.position.szi != "0.0")
+        .map(|ap| {
+            json!({
+                "coin": ap.position.coin,
+                "szi": ap.position.szi,
+                "liquidation_px": ap.position.liquidation_px,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "mode": "portfolio_sync_leverage",
+            "status": "OK",
+            "results": results,
+            "open_positions_after": open_after,
+            "hl_dex_equity": post_state.margin_summary.account_value,
+        }))?
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
