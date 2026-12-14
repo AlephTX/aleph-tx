@@ -356,6 +356,152 @@ pub(crate) fn select_best_portfolio_action(
     best.map(|(idx, _)| idx)
 }
 
+/// 60-second rolling telemetry accumulator for single-process multi-symbol portfolio mode.
+///
+/// Captures per-symbol peak cross-venue edge, hold-reason distribution, SHM feed health, and
+/// dispatch count with zero extra API weight so live operators immediately see any silent
+/// gate/depth/staleness blocker.
+#[derive(Debug, Default)]
+pub(crate) struct PortfolioHeartbeatTracker {
+    pub(crate) ticks: u64,
+    pub(crate) shm_ok: u64,
+    pub(crate) shm_miss: u64,
+    pub(crate) dispatches: u64,
+    pub(crate) best_edge_bps: f64,
+    pub(crate) best_edge_sym: String,
+    pub(crate) last_edges: BTreeMap<String, f64>,
+    pub(crate) hold_reasons: BTreeMap<&'static str, u64>,
+}
+
+/// Snapshot produced once per 60s heartbeat window before resetting accumulators.
+#[derive(Debug, Clone)]
+pub(crate) struct PortfolioHeartbeatSummary {
+    pub(crate) ticks: u64,
+    pub(crate) shm_ok_pct: f64,
+    pub(crate) dispatches: u64,
+    pub(crate) best_edge_sym: String,
+    pub(crate) best_edge_bps: f64,
+    pub(crate) edges: String,
+    pub(crate) holds: String,
+}
+
+impl PortfolioHeartbeatTracker {
+    pub(crate) fn record_tick(&mut self) {
+        self.ticks = self.ticks.saturating_add(1);
+    }
+
+    pub(crate) fn record_shm_miss(&mut self) {
+        self.shm_miss = self.shm_miss.saturating_add(1);
+    }
+
+    pub(crate) fn record_slot_eval(
+        &mut self,
+        symbol: &str,
+        arc_bid: Decimal,
+        arc_ask: Decimal,
+        hl_bid: Decimal,
+        hl_ask: Decimal,
+        action: &BasisAction,
+    ) {
+        self.shm_ok = self.shm_ok.saturating_add(1);
+        let mid = ((arc_bid + arc_ask) / Decimal::TWO).to_f64().unwrap_or(0.0);
+        if mid.is_finite() && mid > 0.0 {
+            let e_long_hl = (arc_bid - hl_ask).to_f64().unwrap_or(0.0) / mid * 10_000.0;
+            let e_short_hl = (hl_bid - arc_ask).to_f64().unwrap_or(0.0) / mid * 10_000.0;
+            let best_dir = e_long_hl.max(e_short_hl);
+            if best_dir.is_finite() {
+                let short_sym = symbol.strip_suffix("-USD").unwrap_or(symbol);
+                self.last_edges.insert(short_sym.to_owned(), best_dir);
+                if self.best_edge_sym.is_empty() || best_dir > self.best_edge_bps {
+                    self.best_edge_bps = best_dir;
+                    self.best_edge_sym = short_sym.to_owned();
+                }
+            }
+        }
+        if let BasisAction::Hold { reason } = action {
+            *self.hold_reasons.entry(reason).or_insert(0) += 1;
+        }
+    }
+
+    pub(crate) fn record_dispatch(&mut self) {
+        self.dispatches = self.dispatches.saturating_add(1);
+    }
+
+    pub(crate) fn drain_summary(&mut self) -> PortfolioHeartbeatSummary {
+        let total_reads = self.shm_ok.saturating_add(self.shm_miss);
+        let shm_ok_pct = if total_reads == 0 {
+            0.0
+        } else {
+            ((self.shm_ok as f64 / total_reads as f64) * 1000.0).round() / 10.0
+        };
+        let edges = self
+            .last_edges
+            .iter()
+            .map(|(s, e)| format!("{s}:{e:+.1}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut hold_pairs: Vec<(&'static str, u64)> =
+            self.hold_reasons.iter().map(|(&k, &v)| (k, v)).collect();
+        hold_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let holds = hold_pairs
+            .into_iter()
+            .take(4)
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let out = PortfolioHeartbeatSummary {
+            ticks: self.ticks,
+            shm_ok_pct,
+            dispatches: self.dispatches,
+            best_edge_sym: if self.best_edge_sym.is_empty() {
+                "none".into()
+            } else {
+                std::mem::take(&mut self.best_edge_sym)
+            },
+            best_edge_bps: (self.best_edge_bps * 100.0).round() / 100.0,
+            edges,
+            holds,
+        };
+        self.ticks = 0;
+        self.shm_ok = 0;
+        self.shm_miss = 0;
+        self.dispatches = 0;
+        self.best_edge_bps = 0.0;
+        self.last_edges.clear();
+        self.hold_reasons.clear();
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_and_reset(
+        &mut self,
+        slots: usize,
+        open_slots: usize,
+        arc_eq: f64,
+        hl_eq: f64,
+        session_eq: f64,
+        notional_usd: f64,
+    ) {
+        let hb = self.drain_summary();
+        tracing::info!(
+            slots,
+            open_slots,
+            arc_eq = (arc_eq * 100.0).round() / 100.0,
+            hl_eq = (hl_eq * 100.0).round() / 100.0,
+            session_eq = (session_eq * 100.0).round() / 100.0,
+            notional_usd = (notional_usd * 100.0).round() / 100.0,
+            ticks = hb.ticks,
+            shm_ok_pct = hb.shm_ok_pct,
+            dispatches = hb.dispatches,
+            best_edge_sym = %hb.best_edge_sym,
+            best_edge_bps = hb.best_edge_bps,
+            edges = %hb.edges,
+            holds = %hb.holds,
+            "portfolio_heartbeat"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +596,47 @@ mod tests {
         assert!((hl_delta + 1.5).abs() < 1e-6);
         assert!((arc_total - 3.955).abs() < 1e-6);
         assert!((total - 152.455).abs() < 1e-6);
+    }
+
+    #[test]
+    fn portfolio_heartbeat_tracker_records_peak_edge_holds_and_resets() {
+        let mut tr = PortfolioHeartbeatTracker::default();
+        tr.record_tick();
+        tr.record_slot_eval(
+            "MU-USD",
+            Decimal::new(10005, 2),
+            Decimal::new(10007, 2),
+            Decimal::new(10000, 2),
+            Decimal::new(10002, 2),
+            &BasisAction::Hold {
+                reason: "below_entry",
+            },
+        );
+        tr.record_slot_eval(
+            "SNDK-USD",
+            Decimal::new(10015, 2),
+            Decimal::new(10017, 2),
+            Decimal::new(10000, 2),
+            Decimal::new(10002, 2),
+            &BasisAction::Hold {
+                reason: "persist_waiting",
+            },
+        );
+        tr.record_shm_miss();
+        tr.record_dispatch();
+
+        let s = tr.drain_summary();
+        assert_eq!(s.ticks, 1);
+        assert_eq!(s.dispatches, 1);
+        assert_eq!(s.best_edge_sym, "SNDK");
+        assert!(s.best_edge_bps > 12.0 && s.best_edge_bps < 14.0);
+        assert!((s.shm_ok_pct - 66.7).abs() < 0.2);
+        assert!(s.edges.contains("MU:") && s.edges.contains("SNDK:"));
+        assert!(s.holds.contains("below_entry:1") && s.holds.contains("persist_waiting:1"));
+
+        let empty = tr.drain_summary();
+        assert_eq!(empty.ticks, 0);
+        assert_eq!(empty.best_edge_sym, "none");
+        assert!(empty.holds.is_empty());
     }
 }

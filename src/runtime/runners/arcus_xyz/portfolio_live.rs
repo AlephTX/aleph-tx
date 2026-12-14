@@ -20,9 +20,9 @@ use super::live_shutdown::finish_post_lease_result;
 use super::portfolio_config::ArcusXyzPortfolioConfig;
 use super::portfolio_preflight::{handle_portfolio_shutdown, load_portfolio_and_preflight};
 use super::portfolio_state::{
-    PortfolioAccountBatch, PortfolioEquityBasis, PortfolioSlot, PortfolioSlotEval,
-    SharedPortfolioState, fetch_portfolio_account_batch, select_best_portfolio_action,
-    slot_shutdown_ids,
+    PortfolioAccountBatch, PortfolioEquityBasis, PortfolioHeartbeatTracker, PortfolioSlot,
+    PortfolioSlotEval, SharedPortfolioState, fetch_portfolio_account_batch,
+    select_best_portfolio_action, slot_shutdown_ids,
 };
 use super::preflight::LiveHandles;
 use super::risk::{
@@ -317,6 +317,7 @@ async fn run_portfolio_loop(
     let base = &p_cfg.base;
     let mut cached_batch: Option<PortfolioAccountBatch> = None;
     let mut last_hb_mono_ns: Option<u64> = None;
+    let mut hb_tracker = PortfolioHeartbeatTracker::default();
     let mut mids: BTreeMap<u16, Decimal> = BTreeMap::new();
 
     loop {
@@ -425,6 +426,9 @@ async fn run_portfolio_loop(
         let mut slot_valuations: Vec<Option<Valuation>> = Vec::with_capacity(slots.len());
         let mut slot_actions: Vec<Option<BasisAction>> = Vec::with_capacity(slots.len());
         let mut total_notional_usd = 0.0_f64;
+        let mut open_slots = 0_usize;
+        let last_hedge_rtt_ms = gateway.take_last_hedge_rtt_ms();
+        hb_tracker.record_tick();
 
         for slot in slots.iter_mut() {
             let snap: VenueSnapshot =
@@ -437,6 +441,7 @@ async fn run_portfolio_loop(
                 fetch_rest_books(handles, &slot.cfg, clock).await.ok()
             };
             let Some((arc, hl, hl_rx)) = books else {
+                hb_tracker.record_shm_miss();
                 slot_valuations.push(None);
                 slot_actions.push(None);
                 continue;
@@ -465,6 +470,9 @@ async fn run_portfolio_loop(
                 );
             }
             let slot_pos = snap.inv_arc.abs().max(snap.inv_xyz.abs());
+            if !slot_pos.is_zero() {
+                open_slots += 1;
+            }
             total_notional_usd += (slot_pos * arc_mid).to_f64().unwrap_or(0.0);
 
             let action = slot.engine.on_books_with_context(
@@ -479,9 +487,17 @@ async fn run_portfolio_loop(
                     regime: live_rwa_session_regime_at(eval_now_ms),
                 },
                 BasisMarketContext {
-                    hedge_rtt_ms: gateway.take_last_hedge_rtt_ms(),
+                    hedge_rtt_ms: last_hedge_rtt_ms,
                     ..BasisMarketContext::default()
                 },
+            );
+            hb_tracker.record_slot_eval(
+                &slot.cfg.arcus_symbol,
+                arc.bid_px,
+                arc.ask_px,
+                hl.bbo.bid,
+                hl.bbo.ask,
+                &action,
             );
             slot_valuations.push(Some(Valuation {
                 sampled_mono_ns: clock.now_monotonic_ns().0,
@@ -683,6 +699,7 @@ async fn run_portfolio_loop(
                 .await?
             };
             let dispatch_res = if !skip_for_budget {
+                hb_tracker.record_dispatch();
                 tracing::info!(
                     symbol = %slot_sym,
                     portfolio_notional_usd = (total_notional_usd * 100.0).round() / 100.0,
@@ -746,6 +763,14 @@ async fn run_portfolio_loop(
         let hb_now = clock.now_monotonic_ns().0;
         if last_hb_mono_ns.is_none_or(|prev| hb_now.saturating_sub(prev) >= 60_000_000_000) {
             last_hb_mono_ns = Some(hb_now);
+            hb_tracker.emit_and_reset(
+                slots.len(),
+                open_slots,
+                arc_eq_cur,
+                hl_eq_cur,
+                shared.session_eq,
+                total_notional_usd,
+            );
             emit_latency_histogram_summary(
                 "arcus_xyz_portfolio",
                 &p_cfg.sorted_scope_key(),
