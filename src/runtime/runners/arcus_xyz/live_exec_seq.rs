@@ -4,7 +4,9 @@ use super::budget::{
 };
 use super::build_xyz_hedge_fill_record;
 use super::live_exec::{DispatchLoopStep, ShutdownSignalProbe};
-use super::live_exec_hl_alo::{hl_alo_passive_price, settle_resting_hl_alo, should_use_hl_alo};
+use super::live_exec_hl_alo::{
+    hl_alo_passive_price_for_asset, settle_resting_hl_alo, should_use_hl_alo,
+};
 use super::live_exec_pair::PairOrderMeta;
 use super::live_exec_seq_helpers::{
     SeqFinishArgs, SeqFollowupSpec, SeqLeg1Dispatch, SeqLeg1Meta, apply_signed_delta,
@@ -331,7 +333,7 @@ pub(crate) async fn execute_sequential_hl_first(
     let use_hl_alo = should_use_hl_alo(ctx, v, hl_is_buy, m.reduce_only, m.timed_out);
     let hl_tif = if use_hl_alo { HlTif::Alo } else { HlTif::Ioc };
     let hl_raw_limit_px = if use_hl_alo {
-        hl_alo_passive_price(hl_is_buy, v)
+        hl_alo_passive_price_for_asset(ctx, v, hl_is_buy, m.reduce_only)
     } else if !m.reduce_only {
         ctx.cfg.oneleg_recovery.edge_bounded_leg1_ioc_limit(
             hl_is_buy,

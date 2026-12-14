@@ -47,6 +47,115 @@ pub(super) fn hl_alo_passive_price(hl_is_buy: bool, v: &Valuation) -> Decimal {
     }
 }
 
+/// Compute a strictly non-crossing Hyperliquid ALO price, optionally stepping inside a wide HL
+/// spread up to `1 tick` shy of the opposite HL touch while preserving `target_edge_bp` against
+/// Arcus touch so the resting quote sits at `#1` queue priority without crossing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_hl_alo_passive_price(
+    asset: &crate::exchanges::hyperliquid::PerpAsset,
+    hl_bid: Decimal,
+    hl_ask: Decimal,
+    arc_bid: Decimal,
+    arc_ask: Decimal,
+    hl_is_buy: bool,
+    improve_inside_spread: bool,
+    target_edge_bp: f64,
+) -> Decimal {
+    let join_px = if hl_is_buy { hl_bid } else { hl_ask };
+    if !improve_inside_spread
+        || hl_bid <= Decimal::ZERO
+        || hl_ask <= hl_bid
+        || !target_edge_bp.is_finite()
+    {
+        return join_px;
+    }
+    let Some(edge_frac) = Decimal::from_f64_retain(target_edge_bp / 10_000.0) else {
+        return join_px;
+    };
+    if hl_is_buy {
+        let Some(tick) = asset.price_tick_at(hl_ask) else {
+            return join_px;
+        };
+        let max_non_cross = hl_ask - tick;
+        if max_non_cross <= hl_bid || arc_bid <= Decimal::ZERO {
+            return join_px;
+        }
+        let denom = Decimal::ONE + edge_frac;
+        if denom <= Decimal::ZERO {
+            return join_px;
+        }
+        let econ_cap = arc_bid / denom;
+        let raw = max_non_cross.min(econ_cap).max(hl_bid);
+        let Some(dp) = asset.price_decimals_at(raw) else {
+            return join_px;
+        };
+        let q = raw
+            .round_dp_with_strategy(dp, rust_decimal::RoundingStrategy::ToNegativeInfinity)
+            .normalize();
+        if q >= hl_bid && q < hl_ask {
+            q
+        } else {
+            join_px
+        }
+    } else {
+        let Some(tick) = asset.price_tick_at(hl_bid) else {
+            return join_px;
+        };
+        let min_non_cross = hl_bid + tick;
+        if min_non_cross >= hl_ask || arc_ask <= Decimal::ZERO {
+            return join_px;
+        }
+        let factor = Decimal::ONE + edge_frac;
+        if factor <= Decimal::ZERO {
+            return join_px;
+        }
+        let econ_floor = arc_ask * factor;
+        let raw = min_non_cross.max(econ_floor).min(hl_ask);
+        let Some(dp) = asset.price_decimals_at(raw) else {
+            return join_px;
+        };
+        let q = raw
+            .round_dp_with_strategy(dp, rust_decimal::RoundingStrategy::ToPositiveInfinity)
+            .normalize();
+        if q <= hl_ask && q > hl_bid {
+            q
+        } else {
+            join_px
+        }
+    }
+}
+
+/// Asset-aware HL ALO price honoring `hl_leg1_passive_improve_inside_spread`.
+pub(super) fn hl_alo_passive_price_for_asset(
+    ctx: &LiveStaticCtx<'_>,
+    v: &Valuation,
+    hl_is_buy: bool,
+    reduce_only: bool,
+) -> Decimal {
+    let target_edge_bp = if reduce_only {
+        ctx.cfg.exit_bp
+    } else {
+        ctx.cfg.total_roundtrip_fee_bps()
+            + ctx
+                .cfg
+                .oneleg_recovery
+                .hl_leg1_passive_cancel_edge_floor_bps
+                .max(0.0)
+    };
+    compute_hl_alo_passive_price(
+        &ctx.handles.hl_market.asset,
+        v.hl.bbo.bid,
+        v.hl.bbo.ask,
+        v.arc.bid_px,
+        v.arc.ask_px,
+        hl_is_buy,
+        ctx.cfg
+            .oneleg_recovery
+            .hl_leg1_passive_improve_inside_spread,
+        target_edge_bp,
+    )
+}
+
 /// Whether `execute_sequential_hl_first` should send an `HlTif::Alo` quote for this action.
 ///
 /// For `reduce_only` exits, if the live gross close edge at the passive touch is already below
@@ -559,5 +668,123 @@ pub(super) async fn settle_resting_hl_alo(
             "HL ALO order {} (oid={resting_oid}) remained non-terminal after fast cancel; keeping restart barrier armed",
             intent.cloid
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchanges::hyperliquid::{PerpAsset, PerpOrder, TimeInForce as HlTif};
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn asset(sz_decimals: u32) -> PerpAsset {
+        PerpAsset {
+            name: "xyz:NET".to_owned(),
+            sz_decimals,
+            max_leverage: 10,
+            is_delisted: false,
+            growth_mode: None,
+            deployer_fee_scale: None,
+        }
+    }
+
+    fn valid_alo(a: &PerpAsset, is_buy: bool, px: Decimal) -> bool {
+        a.validate_order(&PerpOrder {
+            is_buy,
+            limit_price: px,
+            size: d("0.10"),
+            reduce_only: true,
+            time_in_force: HlTif::Alo,
+            client_order_id: None,
+        })
+        .is_ok()
+    }
+
+    #[test]
+    fn inside_spread_alo_improves_buy_exit_to_front_of_queue_without_crossing() {
+        let a = asset(2);
+        // Live NET-USD 21:25:40Z scenario: HL 322.87 / 323.63, Arcus bid 323.997 -> +11.6 bp!
+        let px = compute_hl_alo_passive_price(
+            &a,
+            d("322.87"),
+            d("323.63"),
+            d("323.997"),
+            d("324.10"),
+            true,
+            true,
+            0.0,
+        );
+        assert_eq!(px, d("323.62"));
+        assert!(valid_alo(&a, true, px));
+    }
+
+    #[test]
+    fn inside_spread_alo_respects_arcus_economic_cap_and_floor() {
+        let a = asset(2);
+        let buy_px = compute_hl_alo_passive_price(
+            &a,
+            d("325.00"),
+            d("325.41"),
+            d("325.20"),
+            d("325.30"),
+            true,
+            true,
+            0.0,
+        );
+        assert_eq!(buy_px, d("325.2"));
+        let sell_px = compute_hl_alo_passive_price(
+            &a,
+            d("56.80"),
+            d("56.97"),
+            d("56.82"),
+            d("56.85"),
+            false,
+            true,
+            0.0,
+        );
+        assert_eq!(sell_px, d("56.85"));
+    }
+
+    #[test]
+    fn inside_spread_alo_joins_touch_on_one_tick_spread_and_when_disabled() {
+        let a = asset(2);
+        let one_tick = compute_hl_alo_passive_price(
+            &a,
+            d("101.35"),
+            d("101.36"),
+            d("101.40"),
+            d("101.42"),
+            true,
+            true,
+            0.0,
+        );
+        assert_eq!(one_tick, d("101.35"));
+        let disabled = compute_hl_alo_passive_price(
+            &a,
+            d("322.87"),
+            d("323.63"),
+            d("323.997"),
+            d("324.10"),
+            true,
+            false,
+            0.0,
+        );
+        assert_eq!(disabled, d("322.87"));
+        let boundary_sell = compute_hl_alo_passive_price(
+            &a,
+            d("99.99"),
+            d("100.00"),
+            d("99.95"),
+            d("99.96"),
+            false,
+            true,
+            0.0,
+        );
+        assert!(boundary_sell > d("99.99") && boundary_sell <= d("100.00"));
+        assert!(valid_alo(&a, false, boundary_sell));
     }
 }

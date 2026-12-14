@@ -132,6 +132,9 @@ pub struct OneLegRecoveryConfig {
     /// Minimum live net edge (bps, against Arcus touch) required to keep a resting HL ALO order
     /// alive before fast-canceling it (`default 0.5 bp`).
     pub hl_leg1_passive_cancel_edge_floor_bps: f64,
+    /// When `true`, step HL ALO quotes inside wide HL spreads up to `1 tick` shy of the opposite
+    /// HL touch (strictly non-crossing and bounded by Arcus hedge edge) for `#1` queue priority.
+    pub hl_leg1_passive_improve_inside_spread: bool,
     /// Optional economic profit floor (bps, net after 4-leg roundtrip fees against Leg-2 touch)
     /// for Leg-1 IOC entries. When `Some(min_net_bps)`, dynamically adjusts the Leg-1 IOC limit
     /// to the exact break-even + `min_net_bps` price (capped at 35 bp from touch), capturing
@@ -262,6 +265,7 @@ impl Default for OneLegRecoveryConfig {
             hl_leg1_passive_entry_enabled: true,
             hl_leg1_passive_exit_enabled: false,
             hl_leg1_passive_cancel_edge_floor_bps: 0.5,
+            hl_leg1_passive_improve_inside_spread: false,
             leg1_edge_bounded_min_net_bps: None,
         }
     }

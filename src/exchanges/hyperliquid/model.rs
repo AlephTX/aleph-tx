@@ -344,6 +344,41 @@ impl PerpAsset {
         Ok(())
     }
 
+    /// Allowed decimal precision for `price` under Hyperliquid's 5-sig-fig & `6 - sz_decimals` rule.
+    #[must_use]
+    pub fn price_decimals_at(&self, price: Decimal) -> Option<u32> {
+        if self.sz_decimals > 6 || price <= Decimal::ZERO {
+            return None;
+        }
+        let allowed_decimals = 6 - self.sz_decimals;
+        let integer_digits = price
+            .trunc()
+            .normalize()
+            .mantissa()
+            .unsigned_abs()
+            .to_string()
+            .len();
+        let significant_decimals = if price >= Decimal::ONE {
+            5_u32.saturating_sub(integer_digits as u32)
+        } else {
+            // Leading fractional zeros do not count as significant figures.
+            let mut scaled = price;
+            let mut zeros = 0;
+            while scaled < Decimal::ONE && zeros < 28 {
+                scaled *= Decimal::TEN;
+                zeros += 1;
+            }
+            zeros + 4
+        };
+        Some(allowed_decimals.min(significant_decimals))
+    }
+
+    /// Minimum Hyperliquid price tick (`10^-decimals`) at `price`.
+    #[must_use]
+    pub fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {
+        Some(Decimal::new(1, self.price_decimals_at(price)?))
+    }
+
     /// Conservatively quantize: never increase size or cross the caller's limit.
     pub fn normalize_order(&self, mut order: PerpOrder) -> Result<PerpOrder> {
         ensure!(
@@ -355,28 +390,9 @@ impl PerpAsset {
         order.size = order
             .size
             .round_dp_with_strategy(self.sz_decimals, rust_decimal::RoundingStrategy::ToZero);
-        let allowed_decimals = 6 - self.sz_decimals;
-        let integer_digits = order
-            .limit_price
-            .trunc()
-            .normalize()
-            .mantissa()
-            .unsigned_abs()
-            .to_string()
-            .len();
-        let significant_decimals = if order.limit_price >= Decimal::ONE {
-            5_u32.saturating_sub(integer_digits as u32)
-        } else {
-            // Leading fractional zeros do not count as significant figures.
-            let mut scaled = order.limit_price;
-            let mut zeros = 0;
-            while scaled < Decimal::ONE && zeros < 28 {
-                scaled *= Decimal::TEN;
-                zeros += 1;
-            }
-            zeros + 4
-        };
-        let decimals = allowed_decimals.min(significant_decimals);
+        let decimals = self
+            .price_decimals_at(order.limit_price)
+            .ok_or_else(|| anyhow::anyhow!("Invalid order or metadata"))?;
         let direction = if order.is_buy {
             rust_decimal::RoundingStrategy::ToNegativeInfinity
         } else {
