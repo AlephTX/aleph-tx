@@ -293,16 +293,14 @@ pub(super) async fn load_portfolio_and_preflight<C: Clock>(
         hl_target_open == 0,
         "refusing portfolio startup with {hl_target_open} open HL orders on configured coins"
     );
+    let arc_mids: HashSet<u16> = resolved.iter().map(|s| s.arc_market.market_id).collect();
+    let arc_target_open =
+        count_arcus_portfolio_open_orders(&arc_info, &arc_account, &arc_mids).await?;
+    ensure!(
+        arc_target_open == 0,
+        "refusing portfolio startup with {arc_target_open} open Arcus orders on configured markets"
+    );
     for slot in &resolved {
-        let arc_open = arc_info
-            .complete_market_open_orders(&arc_account, slot.arc_market.market_id, 1000)
-            .await?;
-        ensure!(
-            arc_open.is_empty(),
-            "refusing portfolio startup with {} open Arcus orders on {}",
-            arc_open.len(),
-            slot.cfg.arcus_symbol
-        );
         let inv_arc = arc_positions
             .get(&slot.arc_market.market_id)
             .map(|p| p.size)
@@ -400,6 +398,36 @@ pub async fn run_portfolio_preflight<C: Clock>(
     Ok(())
 }
 
+/// Fail-closed single-request count of Arcus open orders across all configured portfolio markets.
+///
+/// Replaces O(N) per-market `/v1/openOrders?market=...` polling loops (which burst-429 at 27+
+/// symbols) with one account-wide `/v1/openOrders?limit=1000` request while failing closed if the
+/// response page reaches its 1000-row cap.
+pub(super) async fn count_arcus_portfolio_open_orders(
+    arc_info: &ArcusInfo,
+    arc_account: &ArcusAccount,
+    market_ids: &HashSet<u16>,
+) -> Result<usize> {
+    let open = arc_info
+        .open_orders(
+            arc_account,
+            &HistoryWindow {
+                limit: Some(1_000),
+                ..HistoryWindow::default()
+            },
+        )
+        .await
+        .context("query Arcus open orders across portfolio")?;
+    ensure!(
+        open.len() < 1_000,
+        "Arcus open orders page reached limit (1000); order absence is unverified"
+    );
+    Ok(open
+        .iter()
+        .filter(|o| market_ids.contains(&o.market_id))
+        .count())
+}
+
 /// Fail-closed Arcus open-order cancellation for multi-symbol portfolio operations.
 ///
 /// Queries `/v1/openOrders` first and cancels strictly per market that actually holds open orders,
@@ -459,6 +487,7 @@ pub(super) async fn handle_portfolio_shutdown(
     )
     .await;
     let hl_coins: HashSet<&str> = slot_ids.iter().map(|(_, c, _)| c.as_str()).collect();
+    let arc_mids: HashSet<u16> = slot_ids.iter().map(|(m, _, _)| *m).collect();
     let hl_asset_by_coin: BTreeMap<&str, u32> =
         slot_ids.iter().map(|(_, c, a)| (c.as_str(), *a)).collect();
     if let Ok(hl_open) = handles
@@ -482,22 +511,20 @@ pub(super) async fn handle_portfolio_shutdown(
     }
     let open_orders_res =
         poll_shutdown_open_orders_settled(10, Duration::from_millis(250), |_| async {
-            let hl_open = handles
-                .hl_info
-                .open_orders_for_dex(&handles.hl_account, &p_cfg.base.hl_dex)
-                .await?;
+            let (hl_open, arc_n) = tokio::try_join!(
+                handles
+                    .hl_info
+                    .open_orders_for_dex(&handles.hl_account, &p_cfg.base.hl_dex),
+                count_arcus_portfolio_open_orders(
+                    &handles.arc_info,
+                    &handles.arc_account,
+                    &arc_mids
+                ),
+            )?;
             let hl_n = hl_open
                 .iter()
                 .filter(|o| hl_coins.contains(o.coin.as_str()))
                 .count();
-            let mut arc_n = 0_usize;
-            for (arc_mid, _, _) in slot_ids {
-                let open = handles
-                    .arc_info
-                    .complete_market_open_orders(&handles.arc_account, *arc_mid, 1000)
-                    .await?;
-                arc_n += open.len();
-            }
             Ok((arc_n, hl_n))
         })
         .await;

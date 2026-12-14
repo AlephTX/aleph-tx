@@ -2,7 +2,9 @@
 //! for single-process multi-symbol `Arcus <-> TradeXYZ` portfolio mode.
 
 use super::portfolio_config::ArcusXyzPortfolioConfig;
-use super::portfolio_preflight::cancel_arcus_portfolio_open_orders;
+use super::portfolio_preflight::{
+    cancel_arcus_portfolio_open_orders, count_arcus_portfolio_open_orders,
+};
 use super::risk::{account_locks, account_scopes};
 use super::{parse_networks, read_env, resolve_hl_trading_account};
 use crate::exchanges::arcus::{
@@ -349,13 +351,11 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
             .iter()
             .filter(|o| hl_coins.contains(o.coin.as_str()))
             .count();
-        let mut arc_open_n = 0_usize;
+        let arc_mids: HashSet<u16> = slots.iter().map(|s| s.arc_market.market_id).collect();
+        let arc_open_n =
+            count_arcus_portfolio_open_orders(&arc_info, &arc_account, &arc_mids).await?;
         final_residuals.clear();
         for slot in &slots {
-            let open = arc_info
-                .complete_market_open_orders(&arc_account, slot.arc_market.market_id, 1000)
-                .await?;
-            arc_open_n += open.len();
             let inv_arc = arc_pos
                 .get(&slot.arc_market.market_id)
                 .map(|p| p.size)
