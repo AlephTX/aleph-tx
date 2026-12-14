@@ -348,6 +348,16 @@ pub(crate) async fn execute_sequential_hl_first(
         &hl_order,
     )?;
     let hl_action = OrderAction::new(vec![wire])?;
+    tracing::info!(
+        symbol = %ctx.cfg.arcus_symbol,
+        hl_is_buy,
+        hl_touch = %m.hl_touch,
+        arc_touch = %m.arc_touch,
+        hl_limit_px = %hl_order.limit_price,
+        qty = %m.q,
+        tif = ?hl_tif,
+        "seq_hl_leg1_dispatch"
+    );
     let signed_mono = ctx.clock.now_monotonic_ns();
     let sent_at_ms = ctx.clock.now_unix_ms();
     let hl_intent = HlLegIntent {

@@ -59,12 +59,48 @@ fn symbol_matches_arcus(candidate: &str, arcus_symbol: &str) -> bool {
     cand_base.eq_ignore_ascii_case(target_base)
 }
 
+/// Post-execution safety cooldown (`1 hour`) after an effective corporate-action timestamp
+/// before treating a past `CONFIRMED` record as historical and unlocking the market.
+const POST_EFFECTIVE_COOLDOWN_MS: i64 = 3_600_000;
+
+fn corporate_action_is_historical(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    now_ms: i64,
+) -> bool {
+    if let Some(effective_ms) = ["splitTime", "split_time", "effectiveTime", "effective_time"]
+        .into_iter()
+        .filter_map(|k| obj.get(k).and_then(parse_corp_action_ts_ms))
+        .max()
+    {
+        return now_ms >= effective_ms.saturating_add(POST_EFFECTIVE_COOLDOWN_MS);
+    }
+    if let Some(ex_date) = [
+        "exDate",
+        "ex_date",
+        "effectiveDate",
+        "effective_date",
+        "cutoffDate",
+    ]
+    .into_iter()
+    .filter_map(|k| obj.get(k).and_then(parse_corp_action_ex_date))
+    .next()
+        && let Some(next_day) = ex_date.succ_opt()
+        && let Some(ndt) = next_day.and_hms_opt(0, 0, 0)
+    {
+        let unlock_ms =
+            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc)
+                .timestamp_millis();
+        return now_ms >= unlock_ms;
+    }
+    false
+}
+
 pub(crate) fn parse_arcus_corporate_actions(
     body: &str,
     arcus_symbol: &str,
     close_hour_utc: u32,
     close_minute_utc: u32,
-    fallback_announced_ms: i64,
+    now_ms: i64,
 ) -> Result<Option<CorporateActionGuard>> {
     let root: serde_json::Value =
         serde_json::from_str(body).context("parse Arcus /v1/corporateActions JSON")?;
@@ -103,7 +139,7 @@ pub(crate) fn parse_arcus_corporate_actions(
         .into_iter()
         .filter_map(|k| obj.get(k).and_then(|v| v.as_str()))
         .any(|s| symbol_matches_arcus(s, arcus_symbol));
-        if !matched_sym {
+        if !matched_sym || corporate_action_is_historical(obj, now_ms) {
             continue;
         }
         let announced_at_ms = [
@@ -116,7 +152,7 @@ pub(crate) fn parse_arcus_corporate_actions(
         .into_iter()
         .filter_map(|k| obj.get(k).and_then(parse_corp_action_ts_ms))
         .next()
-        .unwrap_or(fallback_announced_ms);
+        .unwrap_or(now_ms);
         let action_kind = ["kind", "type", "actionType", "corporateActionType"]
             .into_iter()
             .filter_map(|k| obj.get(k).and_then(|v| v.as_str()))
@@ -291,5 +327,87 @@ impl CorporateActionTracker {
             return Ok(self.cached_guard.clone());
         }
         self.poll_once(cfg, engine, now_ms).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIVE_SNDK_HISTORICAL_SPLIT_JSON: &str = r#"{"corporateActions":[{"id":"CA-1SQHZ20K51TSZYEA","marketId":33,"marketDisplayName":"SNDK-USD","type":"SPLIT","status":"CONFIRMED","exDate":"2026-11-20","effectiveTime":"2026-11-20T01:05:00Z","splitTime":"2026-11-20T01:06:18Z"}]}"#;
+
+    fn ts_ms(rfc3339: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn historical_confirmed_split_is_active_before_and_during_cooldown_then_unlocks() {
+        // Before split (day before exDate): guard MUST be active.
+        let before = parse_arcus_corporate_actions(
+            LIVE_SNDK_HISTORICAL_SPLIT_JSON,
+            "SNDK-USD",
+            20,
+            55,
+            ts_ms("2026-11-19T20:00:00Z"),
+        )
+        .unwrap();
+        assert!(before.is_some(), "upcoming split must arm guard");
+
+        // 24 minutes after splitTime (inside 1h post-effective cooldown): guard MUST remain active.
+        let during_cooldown = parse_arcus_corporate_actions(
+            LIVE_SNDK_HISTORICAL_SPLIT_JSON,
+            "SNDK-USD",
+            20,
+            55,
+            ts_ms("2026-11-20T01:30:00Z"),
+        )
+        .unwrap();
+        assert!(
+            during_cooldown.is_some(),
+            "post-effective cooldown must remain armed"
+        );
+
+        // After 1h cooldown (and 24 days later): historical CONFIRMED split MUST NOT lock out SNDK.
+        let unlocked = parse_arcus_corporate_actions(
+            LIVE_SNDK_HISTORICAL_SPLIT_JSON,
+            "SNDK-USD",
+            20,
+            55,
+            ts_ms("2026-12-14T17:00:00Z"),
+        )
+        .unwrap();
+        assert!(
+            unlocked.is_none(),
+            "historical completed split must not permanently disable trading"
+        );
+    }
+
+    #[test]
+    fn ex_date_only_action_remains_active_through_ex_date_and_unlocks_next_utc_day() {
+        let payload = r#"{"corporateActions":[{"marketDisplayName":"NVDA-USD","type":"SPLIT","status":"CONFIRMED","exDate":"2026-11-20"}]}"#;
+        assert!(
+            parse_arcus_corporate_actions(
+                payload,
+                "NVDA-USD",
+                20,
+                55,
+                ts_ms("2026-11-20T23:59:59Z"),
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            parse_arcus_corporate_actions(
+                payload,
+                "NVDA-USD",
+                20,
+                55,
+                ts_ms("2026-11-21T00:00:00Z"),
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }
