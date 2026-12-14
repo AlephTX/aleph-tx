@@ -24,6 +24,7 @@ use crate::exchanges::hyperliquid::{
     aggregate_multi_dex_margin_used, cancel_hl_by_cloid_ws_or_rest_traced,
     submit_hl_orders_ws_or_rest,
 };
+use crate::runtime::runners::entropy_lighter::SharedHlPrivateWs;
 use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_domain::SystemClock;
 use anyhow::{Context, Result, bail, ensure};
@@ -46,6 +47,8 @@ static SHARED_HL_NONCE_POOLS: OnceLock<StdMutex<BTreeMap<String, SharedNoncePool
 static SHARED_HL_WS_EXEC: OnceLock<
     StdMutex<BTreeMap<String, Arc<AsyncMutex<HyperliquidWsExecSession>>>>,
 > = OnceLock::new();
+static SHARED_HL_PRIVATE_WS: OnceLock<StdMutex<BTreeMap<(String, String), SharedHlPrivateWs>>> =
+    OnceLock::new();
 static SHARED_HL_VALIDATED_AGENTS: OnceLock<AsyncMutex<BTreeMap<(String, String), Instant>>> =
     OnceLock::new();
 static SHARED_HL_ABSTRACTION: OnceLock<AsyncMutex<HlAbstractionCache>> = OnceLock::new();
@@ -190,6 +193,32 @@ async fn shared_hl_ws_exec_for_signer(
     }
 }
 
+fn shared_hl_private_ws_for_dex(account_address: &str, dex: &str) -> Option<SharedHlPrivateWs> {
+    let key = (account_address.to_ascii_lowercase(), dex.to_owned());
+    let map = SHARED_HL_PRIVATE_WS.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Some(existing.clone());
+    }
+    match SharedHlPrivateWs::spawn(HlNetwork::Mainnet, account_address, dex, "*") {
+        Ok(ws) => {
+            tracing::info!(
+                dex,
+                "venue_port Hyperliquid private WS orderUpdates cache initialized"
+            );
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            Some(guard.entry(key).or_insert(ws).clone())
+        }
+        Err(err) => {
+            tracing::warn!(
+                dex,
+                error = %err,
+                "venue_port Hyperliquid private WS spawn failed; continuing with throttled REST lookup"
+            );
+            None
+        }
+    }
+}
+
 /// Compute `(equity_usd, margin_used_usd)` for a single Hyperliquid port without double-counting
 /// Core collateral when two non-unified HIP-3 DEXs (`xyz:` + `io:`) run as Primary and Hedge.
 pub(crate) fn compute_hl_port_equity_and_margin(
@@ -233,6 +262,7 @@ pub struct HyperliquidLivePort {
     info: HyperliquidInfo,
     trading: Option<HyperliquidTrading>,
     ws_exec: Option<Arc<AsyncMutex<HyperliquidWsExecSession>>>,
+    private_ws: Option<SharedHlPrivateWs>,
     account_address: String,
     dex: String,
     user_abstraction: Option<String>,
@@ -324,11 +354,17 @@ impl HyperliquidLivePort {
                 ),
             }
         }
+        let private_ws = if require_signer {
+            shared_hl_private_ws_for_dex(&account_address, dex)
+        } else {
+            None
+        };
         Ok(Self {
             spec,
             info,
             trading,
             ws_exec,
+            private_ws,
             account_address,
             dex: dex.to_owned(),
             user_abstraction,
@@ -527,6 +563,43 @@ impl VenuePort for HyperliquidLivePort {
         self.market.asset.price_tick_at(price)
     }
 
+    fn has_fast_book_feed(&self) -> bool {
+        self.shm.is_some()
+    }
+
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        let shm = self.shm.as_ref()?;
+        let book = shm.try_read_sync().ok()?;
+        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+    }
+
+    fn has_fast_terminal_feed(&self) -> bool {
+        self.private_ws.as_ref().is_some_and(|ws| ws.is_ready())
+    }
+
+    fn try_poll_order_terminal_fast(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        let ws = self.private_ws.as_ref()?;
+        if !ws.is_ready() {
+            return None;
+        }
+        let cloid = derive_hl_cloid(client_order_id);
+        let oid = exchange_order_id
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let loc = ws.lookup_order(&cloid, oid)?;
+        classify_hl_order_lookup(
+            client_order_id,
+            &self.spec.market,
+            HlOrderLookup::Found(loc),
+        )
+        .ok()
+        .flatten()
+    }
+
     async fn cancel_order(
         &self,
         client_order_id: &str,
@@ -559,6 +632,9 @@ impl VenuePort for HyperliquidLivePort {
         client_order_id: &str,
         exchange_order_id: Option<&str>,
     ) -> Result<Option<VenueOrderResult>> {
+        if let Some(term) = self.try_poll_order_terminal_fast(client_order_id, exchange_order_id) {
+            return Ok(Some(term));
+        }
         let cloid = derive_hl_cloid(client_order_id);
         let mut lookup = self
             .info

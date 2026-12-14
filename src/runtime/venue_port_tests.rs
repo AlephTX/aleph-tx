@@ -507,6 +507,37 @@ fn hl_post_only_allows_resting_and_order_lookup_classifies_terminal_states() {
     assert_eq!(zero.status, VenueOrderStatus::Rejected);
     assert!(zero.filled_qty.is_zero());
 
+    let bad_alo = classify_hl_order_lookup(
+        "po-1",
+        "xyz:MU",
+        mk_loc("xyz:MU", "badAloPxRejected", "0.2", "0.2"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bad_alo.status, VenueOrderStatus::Rejected);
+    assert!(bad_alo.filled_qty.is_zero());
+    assert!(bad_alo.avg_fill_price.is_none());
+
+    // Contradictory zero-fill reject reporting non-zero fill must fail closed.
+    assert!(
+        classify_hl_order_lookup(
+            "po-1",
+            "xyz:MU",
+            mk_loc("xyz:MU", "badAloPxRejected", "0.1", "0.2"),
+        )
+        .is_err()
+    );
+
+    // Unknown Hyperliquid order status must fail closed rather than silently stay open.
+    assert!(
+        classify_hl_order_lookup(
+            "po-1",
+            "xyz:MU",
+            mk_loc("xyz:MU", "unknownFutureStatus", "0.2", "0.2"),
+        )
+        .is_err()
+    );
+
     assert!(
         classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("io:MU", "filled", "0", "0.2")).is_err()
     );

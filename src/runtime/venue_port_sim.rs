@@ -60,6 +60,11 @@ struct SimInner {
     resting: Option<SimRestingOrder>,
     cancel_calls: usize,
     account_queries: usize,
+    terminal_queries: usize,
+    book_queries: usize,
+    last_book_now_ms: Option<u64>,
+    max_fast_book_age_ms: Option<u64>,
+    fast_terminal_push: bool,
 }
 
 /// Deterministic fault-injecting in-memory [`VenuePort`] for offline strategy & safety verification.
@@ -87,6 +92,11 @@ impl SimVenuePort {
                 resting: None,
                 cancel_calls: 0,
                 account_queries: 0,
+                terminal_queries: 0,
+                book_queries: 0,
+                last_book_now_ms: None,
+                max_fast_book_age_ms: None,
+                fast_terminal_push: false,
             })),
         })
     }
@@ -138,6 +148,96 @@ impl SimVenuePort {
     pub fn account_queries(&self) -> usize {
         self.inner.lock().account_queries
     }
+
+    pub fn terminal_queries(&self) -> usize {
+        self.inner.lock().terminal_queries
+    }
+
+    pub fn book_queries(&self) -> usize {
+        self.inner.lock().book_queries
+    }
+
+    pub fn last_book_now_ms(&self) -> Option<u64> {
+        self.inner.lock().last_book_now_ms
+    }
+
+    pub fn set_fast_book_max_age_ms(&self, max_age_ms: Option<u64>) {
+        self.inner.lock().max_fast_book_age_ms = max_age_ms;
+    }
+
+    pub fn set_fast_terminal_push(&self, enabled: bool) {
+        self.inner.lock().fast_terminal_push = enabled;
+    }
+}
+
+impl SimVenuePort {
+    fn poll_resting_locked(g: &mut SimInner, client_order_id: &str) -> Option<VenueOrderResult> {
+        let r = g.resting.as_mut()?;
+        if r.client_order_id != client_order_id {
+            return None;
+        }
+        if let Some(done) = r.settled.clone() {
+            return Some(done);
+        }
+        if let Some(rem) = r.polls_remaining.as_mut() {
+            if *rem > 0 {
+                *rem -= 1;
+                return None;
+            }
+            let filled = r.qty;
+            let is_buy = r.is_buy;
+            let res = VenueOrderResult {
+                client_order_id: r.client_order_id.clone(),
+                exchange_order_id: Some(r.exchange_order_id.clone()),
+                status: VenueOrderStatus::Filled,
+                filled_qty: filled,
+                avg_fill_price: Some(r.limit_price),
+                reason: None,
+            };
+            r.settled = Some(res.clone());
+            g.open_orders_count = g.open_orders_count.saturating_sub(1);
+            if is_buy {
+                g.position_qty += filled;
+            } else {
+                g.position_qty -= filled;
+            }
+            return Some(res);
+        }
+        if r.canceled {
+            if r.uncertain_after_cancel {
+                return None;
+            }
+            let filled = (r.qty * r.fill_on_cancel_ratio)
+                .max(Decimal::ZERO)
+                .min(r.qty);
+            let is_buy = r.is_buy;
+            let status = if filled == r.qty {
+                VenueOrderStatus::Filled
+            } else if filled > Decimal::ZERO {
+                VenueOrderStatus::PartialFill
+            } else {
+                VenueOrderStatus::Rejected
+            };
+            let res = VenueOrderResult {
+                client_order_id: r.client_order_id.clone(),
+                exchange_order_id: Some(r.exchange_order_id.clone()),
+                status,
+                filled_qty: filled,
+                avg_fill_price: (filled > Decimal::ZERO).then_some(r.limit_price),
+                reason: (filled < r.qty).then(|| "canceled".to_owned()),
+            };
+            r.settled = Some(res.clone());
+            if filled > Decimal::ZERO {
+                if is_buy {
+                    g.position_qty += filled;
+                } else {
+                    g.position_qty -= filled;
+                }
+            }
+            return Some(res);
+        }
+        None
+    }
 }
 
 #[async_trait]
@@ -146,12 +246,41 @@ impl VenuePort for SimVenuePort {
         &self.spec
     }
 
-    async fn fetch_book(&self, _now_ms: u64) -> Result<NormalizedLegBook> {
-        self.inner
-            .lock()
-            .book
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        let mut g = self.inner.lock();
+        g.book_queries += 1;
+        g.last_book_now_ms = Some(now_ms);
+        g.book
             .clone()
             .with_context(|| format!("SimVenuePort {} has no book loaded", self.spec.venue))
+    }
+
+    fn has_fast_book_feed(&self) -> bool {
+        self.inner.lock().max_fast_book_age_ms.is_some()
+    }
+
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        let mut g = self.inner.lock();
+        let max_age = g.max_fast_book_age_ms?;
+        g.last_book_now_ms = Some(now_ms);
+        let book = g.book.clone()?;
+        (now_ms.saturating_sub(book.receipt_ms) <= max_age).then_some(book)
+    }
+
+    fn has_fast_terminal_feed(&self) -> bool {
+        self.inner.lock().fast_terminal_push
+    }
+
+    fn try_poll_order_terminal_fast(
+        &self,
+        client_order_id: &str,
+        _exchange_order_id: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        let mut g = self.inner.lock();
+        if !g.fast_terminal_push {
+            return None;
+        }
+        Self::poll_resting_locked(&mut g, client_order_id)
     }
 
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
@@ -350,72 +479,7 @@ impl VenuePort for SimVenuePort {
         _exchange_order_id: Option<&str>,
     ) -> Result<Option<VenueOrderResult>> {
         let mut g = self.inner.lock();
-        let Some(r) = g.resting.as_mut() else {
-            return Ok(None);
-        };
-        if r.client_order_id != client_order_id {
-            return Ok(None);
-        }
-        if let Some(done) = r.settled.clone() {
-            return Ok(Some(done));
-        }
-        if let Some(rem) = r.polls_remaining.as_mut() {
-            if *rem > 0 {
-                *rem -= 1;
-                return Ok(None);
-            }
-            let filled = r.qty;
-            let is_buy = r.is_buy;
-            let res = VenueOrderResult {
-                client_order_id: r.client_order_id.clone(),
-                exchange_order_id: Some(r.exchange_order_id.clone()),
-                status: VenueOrderStatus::Filled,
-                filled_qty: filled,
-                avg_fill_price: Some(r.limit_price),
-                reason: None,
-            };
-            r.settled = Some(res.clone());
-            g.open_orders_count = g.open_orders_count.saturating_sub(1);
-            if is_buy {
-                g.position_qty += filled;
-            } else {
-                g.position_qty -= filled;
-            }
-            return Ok(Some(res));
-        }
-        if r.canceled {
-            if r.uncertain_after_cancel {
-                return Ok(None);
-            }
-            let filled = (r.qty * r.fill_on_cancel_ratio)
-                .max(Decimal::ZERO)
-                .min(r.qty);
-            let is_buy = r.is_buy;
-            let status = if filled == r.qty {
-                VenueOrderStatus::Filled
-            } else if filled > Decimal::ZERO {
-                VenueOrderStatus::PartialFill
-            } else {
-                VenueOrderStatus::Rejected
-            };
-            let res = VenueOrderResult {
-                client_order_id: r.client_order_id.clone(),
-                exchange_order_id: Some(r.exchange_order_id.clone()),
-                status,
-                filled_qty: filled,
-                avg_fill_price: (filled > Decimal::ZERO).then_some(r.limit_price),
-                reason: (filled < r.qty).then(|| "canceled".to_owned()),
-            };
-            r.settled = Some(res.clone());
-            if filled > Decimal::ZERO {
-                if is_buy {
-                    g.position_qty += filled;
-                } else {
-                    g.position_qty -= filled;
-                }
-            }
-            return Ok(Some(res));
-        }
-        Ok(None)
+        g.terminal_queries += 1;
+        Ok(Self::poll_resting_locked(&mut g, client_order_id))
     }
 }

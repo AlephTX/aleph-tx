@@ -16,6 +16,9 @@ use anyhow::Result;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::time::{Duration, Instant};
 
+const PASSIVE_EDGE_TICK_MS: u64 = 20;
+const PASSIVE_TERMINAL_POLL_INTERVAL_MS: u64 = 300;
+const PASSIVE_REST_BOOK_POLL_INTERVAL_MS: u64 = 250;
 const POST_CANCEL_POLL_BACKOFF_MS: [u64; 6] = [0, 50, 100, 200, 300, 400];
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
@@ -62,6 +65,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             )
             .await?;
         let was_resting = initial.status == VenueOrderStatus::Resting;
+        let wait_started = Instant::now();
         let settled = settle_resting_passive_leg1(
             &self.primary,
             &self.hedge,
@@ -84,7 +88,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
             )
         {
-            self.journal_terminal(&settled, now_ms)?;
+            let settled_ms = now_ms.saturating_add(
+                u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            self.journal_terminal(&settled, settled_ms)?;
         }
         Ok(settled)
     }
@@ -292,33 +299,77 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         LegRole::Primary => req.limit_price * scale,
         LegRole::Hedge => req.limit_price,
     };
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(wait_ms);
+    let mut next_terminal_poll = if first_port.has_fast_terminal_feed() {
+        started + Duration::from_millis(PASSIVE_TERMINAL_POLL_INTERVAL_MS)
+    } else {
+        started
+    };
+    let mut next_rest_book_poll = started;
     let mut cancel_reason = "alo_wait_expired";
+    let mut last_book_ok = true;
 
     loop {
-        if let Ok(Some(term)) = first_port
-            .query_order_terminal(&req.client_order_id, oid)
-            .await
+        let loop_now = Instant::now();
+        let elapsed_ms = u64::try_from(loop_now.saturating_duration_since(started).as_millis())
+            .unwrap_or(u64::MAX);
+        let live_now_ms = now_ms.saturating_add(elapsed_ms);
+
+        // 1. Check non-blocking private WS/cache terminal updates on every tick (zero HTTP),
+        //    and throttle fallback async REST `query_order_terminal` to >= 300 ms to avoid HL 429s.
+        if let Some(term) = first_port.try_poll_order_terminal_fast(&req.client_order_id, oid)
             && term.status != VenueOrderStatus::Resting
         {
             return Ok(term);
         }
+        if loop_now >= next_terminal_poll {
+            next_terminal_poll =
+                loop_now + Duration::from_millis(PASSIVE_TERMINAL_POLL_INTERVAL_MS);
+            if let Ok(Some(term)) = first_port
+                .query_order_terminal(&req.client_order_id, oid)
+                .await
+                && term.status != VenueOrderStatus::Resting
+            {
+                return Ok(term);
+            }
+        }
 
-        let live_edge_ok = match second_port.fetch_book(now_ms).await {
-            Ok(sec_raw) => {
-                let sec_common = match first_leg {
-                    LegRole::Primary => Ok(sec_raw),
-                    LegRole::Hedge => scale_book_prices(&sec_raw, scale),
-                };
-                match sec_common {
-                    Ok(book) => passive_leg1_net_edge_bps(req.is_buy, limit_common, &book, 0.0)
-                        .is_some_and(|edge| edge >= threshold_bp),
-                    Err(_) => false,
+        // 2. Supervise hedge-leg edge using advancing `live_now_ms` so SHM staleness is enforced.
+        //    When a local/SHM fast feed is attached, read it every 20 ms with zero HTTP fallback
+        //    and cancel fail-closed if SHM stalls. Otherwise throttle HTTP book polls to >= 250 ms.
+        let sec_book_opt = if second_port.has_fast_book_feed() {
+            match second_port.try_read_fast_book(live_now_ms) {
+                Some(b) => Some(Ok(b)),
+                None => {
+                    cancel_reason = "alo_book_stale";
+                    break;
                 }
             }
-            Err(_) => false,
+        } else if loop_now >= next_rest_book_poll {
+            next_rest_book_poll =
+                loop_now + Duration::from_millis(PASSIVE_REST_BOOK_POLL_INTERVAL_MS);
+            Some(second_port.fetch_book(live_now_ms).await)
+        } else {
+            None
         };
-        if !live_edge_ok {
+        if let Some(book_res) = sec_book_opt {
+            last_book_ok = match book_res {
+                Ok(sec_raw) => {
+                    let sec_common = match first_leg {
+                        LegRole::Primary => Ok(sec_raw),
+                        LegRole::Hedge => scale_book_prices(&sec_raw, scale),
+                    };
+                    match sec_common {
+                        Ok(book) => passive_leg1_net_edge_bps(req.is_buy, limit_common, &book, 0.0)
+                            .is_some_and(|edge| edge >= threshold_bp),
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => false,
+            };
+        }
+        if !last_book_ok {
             cancel_reason = "alo_edge_below_floor";
             break;
         }
@@ -327,7 +378,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         if remaining.is_zero() {
             break;
         }
-        tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+        tokio::time::sleep(remaining.min(Duration::from_millis(PASSIVE_EDGE_TICK_MS))).await;
     }
 
     let cancel_ok = first_port
@@ -357,4 +408,152 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
             "passive_post_cancel_unverified(reason={cancel_reason},cancel_ok={cancel_ok})"
         )),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+    use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).expect("decimal")
+    }
+
+    fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
+        VenueMarketSpec {
+            venue,
+            market: market.into(),
+            asset_class: "equity".into(),
+            tier: "growth".into(),
+            settlement_currency: Some("USDC".into()),
+            maker_fee_bps: 0.30,
+            taker_fee_bps: 0.90,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: d("0.01"),
+            min_order_size: d("0.01"),
+            min_order_notional_usd: 10.0,
+            shm_exchange_id: None,
+            shm_symbol_id: None,
+        }
+    }
+
+    fn mk_book(ts_ms: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+        NormalizedLegBook {
+            source_ms: ts_ms,
+            receipt_ms: ts_ms,
+            bid_px: d(bid),
+            bid_sz: d("10"),
+            ask_px: d(ask),
+            ask_sz: d("10"),
+            bids: vec![(d(bid), d("10"))],
+            asks: vec![(d(ask), d("10"))],
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_wait_throttles_rest_polling_and_advances_live_clock() {
+        let p = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
+        let h = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
+        let t0 = 1_797_300_000_000_u64;
+        h.set_book(mk_book(t0, "99.98", "100.00"));
+        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: Decimal::ZERO,
+        });
+        let req = VenueOrderReq {
+            client_order_id: "po-throttle".into(),
+            is_buy: false,
+            qty: d("0.20"),
+            limit_price: d("100.01"),
+            tif: OrderTimeInForce::PostOnly,
+            reduce_only: true,
+        };
+        let initial = p.submit_order(&req).await.unwrap();
+        assert_eq!(initial.status, VenueOrderStatus::Resting);
+
+        // Over a 100 ms wait without private WS, async terminal lookup must fire at most ONCE
+        // during the wait loop (+1 post-cancel verification = <= 2 total), never 5+ (20 ms storm).
+        let res = supervise_resting_passive_leg1(
+            &p,
+            &h,
+            initial,
+            &req,
+            LegRole::Primary,
+            Decimal::ONE,
+            100,
+            0.0,
+            0.5,
+            t0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, VenueOrderStatus::Rejected);
+        assert_eq!(p.cancel_calls(), 1);
+        assert!(
+            p.terminal_queries() <= 2,
+            "expected <= 2 throttled terminal queries (1 wait + 1 post-cancel), got {}",
+            p.terminal_queries()
+        );
+        assert!(
+            h.book_queries() <= 1,
+            "expected <= 1 throttled REST book query during 100 ms wait, got {}",
+            h.book_queries()
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wait_cancels_fail_closed_when_fast_book_goes_stale_with_advancing_clock() {
+        let p = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
+        let h = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
+        let t0 = 1_797_300_000_000_u64;
+        h.set_book(mk_book(t0, "99.98", "100.00"));
+        h.set_fast_book_max_age_ms(Some(35)); // SHM expires after 35 ms if receipt_ms stays at t0
+        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: Decimal::ZERO,
+        });
+        let req = VenueOrderReq {
+            client_order_id: "po-stale".into(),
+            is_buy: false,
+            qty: d("0.20"),
+            limit_price: d("100.01"),
+            tif: OrderTimeInForce::PostOnly,
+            reduce_only: true,
+        };
+        let initial = p.submit_order(&req).await.unwrap();
+
+        let started = Instant::now();
+        let res = supervise_resting_passive_leg1(
+            &p,
+            &h,
+            initial,
+            &req,
+            LegRole::Primary,
+            Decimal::ONE,
+            500,
+            0.0,
+            0.5,
+            t0,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res.status, VenueOrderStatus::Rejected);
+        assert_eq!(p.cancel_calls(), 1);
+        assert_eq!(
+            h.book_queries(),
+            0,
+            "stale SHM must fail-closed without hammering HTTP fetch_book"
+        );
+        assert!(
+            h.last_book_now_ms().unwrap_or(0) > t0,
+            "supervision clock must advance beyond entry t0"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "stale SHM should cancel early instead of waiting full 500 ms (took {:?})",
+            elapsed
+        );
+    }
 }

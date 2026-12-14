@@ -254,4 +254,18 @@ impl VenuePort for BulkLivePort {
             .await?;
         Ok(before.open_orders_count)
     }
+
+    fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
+        (self.tick_size > Decimal::ZERO).then_some(self.tick_size)
+    }
+
+    fn has_fast_book_feed(&self) -> bool {
+        self.shm.is_some()
+    }
+
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        let shm = self.shm.as_ref()?;
+        let book = shm.try_read_sync().ok()?;
+        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+    }
 }

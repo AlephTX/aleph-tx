@@ -470,6 +470,33 @@ pub trait VenuePort: Send + Sync {
         None
     }
 
+    /// True when this port owns a local/SHM fast book feed whose staleness should fail-closed
+    /// during tight passive supervision loops rather than falling back to repeated REST book polls.
+    fn has_fast_book_feed(&self) -> bool {
+        false
+    }
+
+    /// Non-blocking local/SHM book read at `now_ms` (zero HTTP calls).
+    /// Returns `None` when no local feed exists or the local feed is stale at `now_ms`.
+    fn try_read_fast_book(&self, _now_ms: u64) -> Option<NormalizedLegBook> {
+        None
+    }
+
+    /// True when a healthy non-blocking private event stream backs [`Self::try_poll_order_terminal_fast`].
+    fn has_fast_terminal_feed(&self) -> bool {
+        false
+    }
+
+    /// Non-blocking check for a terminal order state already delivered via private WS/cache
+    /// (zero HTTP calls). Returns `None` while still open or absent from local cache.
+    fn try_poll_order_terminal_fast(
+        &self,
+        _client_order_id: &str,
+        _exchange_order_id: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        None
+    }
+
     /// Cancel a single resting order identified by client order ID (and optional exchange order ID).
     async fn cancel_order(
         &self,

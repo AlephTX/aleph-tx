@@ -47,6 +47,7 @@ pub(in crate::runtime::runners) mod venues;
 #[cfg(test)]
 mod wire_parity_tests;
 pub(in crate::runtime::runners) mod ws_state;
+pub(in crate::runtime) use ws_state::SharedHlPrivateWs;
 #[cfg(test)]
 mod ws_state_tests;
 

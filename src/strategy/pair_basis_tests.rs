@@ -672,10 +672,11 @@ async fn passive_post_only_exit_inside_spread_fill_cancel_race_and_fail_closed()
     cfg.passive_exit_improve_inside_spread = true;
     cfg.passive_exit_cancel_edge_floor_bps = 0.5;
 
-    // 1. Inside-spread Post-Only exit fills passively after 1 poll -> Leg-2 IOC hedges!
+    // 1. Inside-spread Post-Only exit fills passively via private-WS fast push after 1 tick -> Leg-2 IOC hedges!
     let p = SimVenuePort::new(p_spec.clone(), 500.0).expect("sim p");
     let h = SimVenuePort::new(h_spec.clone(), 500.0).expect("sim h");
     p.set_tick_size(Decimal::new(1, 2)); // $0.01 tick
+    p.set_fast_terminal_push(true);
     p.set_book(book(T0, "99.95", "100.00"));
     h.set_book(book(T0, "100.12", "100.14"));
     p.push_outcome(SimOrderOutcome::FillFull);
