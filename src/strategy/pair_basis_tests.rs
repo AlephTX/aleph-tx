@@ -378,3 +378,68 @@ async fn dry_run_and_zero_fill_do_not_stall_in_flight() {
         PairStepOutcome::PairedExecuted { .. }
     ));
 }
+
+struct ReadOnlyWrapper(SimVenuePort);
+
+#[async_trait::async_trait]
+impl crate::runtime::venue_port::VenuePort for ReadOnlyWrapper {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.0.spec()
+    }
+    async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+        self.0.fetch_book(now_ms).await
+    }
+    async fn fetch_account(
+        &self,
+        now_ms: u64,
+    ) -> anyhow::Result<crate::runtime::venue_port::VenueAccountState> {
+        self.0.fetch_account(now_ms).await
+    }
+    async fn submit_order(
+        &self,
+        _req: &crate::runtime::venue_port::VenueOrderReq,
+    ) -> anyhow::Result<crate::runtime::venue_port::VenueOrderResult> {
+        anyhow::bail!("read-only port")
+    }
+    async fn cancel_all(&self) -> anyhow::Result<usize> {
+        anyhow::bail!("read-only port")
+    }
+}
+
+#[tokio::test]
+async fn dry_run_shutdown_skips_write_cancel_all_but_keeps_authoritative_account_checks() {
+    let bulk = mk_spec(VenueKind::Bulk, "MU-USD", 0.0, 3.50, 0);
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:MU", 0.30, 0.90, 0);
+    let p_sim = SimVenuePort::new(bulk.clone(), 100.0).expect("p");
+    let h_sim = SimVenuePort::new(xyz.clone(), 100.0).expect("h");
+
+    // Dry-run with read-only primary succeeds when both accounts are fresh & flat.
+    let mut dry = PairBasisCoordinator::new(
+        mk_cfg(bulk.clone(), xyz.clone(), true),
+        ReadOnlyWrapper(p_sim.clone()),
+        h_sim.clone(),
+        200.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .expect("dry");
+    dry.verify_clean_shutdown(T0 + 100)
+        .await
+        .expect("dry-run shutdown passes with read-only port");
+
+    // Dry-run STILL fails closed when authoritative account query fails.
+    p_sim.fail_next_account_queries(1);
+    assert!(dry.verify_clean_shutdown(T0 + 200).await.is_err());
+
+    // Live mode MUST fail closed when cancel_all errors on a read-only port.
+    let mut live = PairBasisCoordinator::new(
+        mk_cfg(bulk, xyz, false),
+        ReadOnlyWrapper(p_sim),
+        h_sim,
+        200.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .expect("live");
+    assert!(live.verify_clean_shutdown(T0 + 300).await.is_err());
+}

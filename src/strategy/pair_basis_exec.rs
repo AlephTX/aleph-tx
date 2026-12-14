@@ -665,7 +665,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// Never reuses cached zero state: requires FRESH authoritative account queries from BOTH
     /// venues proving zero open orders, zero position, and zero unresolved journal intents.
     pub async fn verify_clean_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        let (c1, c2) = tokio::join!(self.primary.cancel_all(), self.hedge.cancel_all());
+        // In dry-run mode zero live orders are ever placed, so skip write-side cancel_all
+        // (allowing read-only credentials) while STILL enforcing fresh authoritative account checks.
+        let (c1, c2) = if self.cfg.dry_run {
+            (Ok(0), Ok(0))
+        } else {
+            tokio::join!(self.primary.cancel_all(), self.hedge.cancel_all())
+        };
         let (a1, a2) = tokio::join!(
             self.primary.fetch_account(now_ms),
             self.hedge.fetch_account(now_ms)
