@@ -189,3 +189,56 @@ async fn sim_venue_port_tracks_fills_rejects_timeouts_and_account_faults() {
     assert_eq!(acct.position_qty, Decimal::new(1, 0));
     assert_eq!(port.account_queries(), 2);
 }
+
+#[test]
+fn live_port_quantization_cloid_and_env_loader_work_deterministically() {
+    use super::live::{
+        derive_hl_cloid, load_env_files, quantize_price_for_tick, quantize_qty_for_step,
+    };
+
+    // Buy rounds down to avoid crossing more aggressively; sell rounds up.
+    let tick = Decimal::new(1, 2); // 0.01
+    assert_eq!(
+        quantize_price_for_tick(Decimal::new(123456, 3), tick, true),
+        Decimal::new(12345, 2)
+    );
+    assert_eq!(
+        quantize_price_for_tick(Decimal::new(123451, 3), tick, false),
+        Decimal::new(12346, 2)
+    );
+    // Quantity always truncates toward zero on step size.
+    let step = Decimal::new(1, 3); // 0.001
+    assert_eq!(
+        quantize_qty_for_step(Decimal::new(12349, 4), step),
+        Decimal::new(1234, 3)
+    );
+
+    // Valid 16-byte hex cloid passes through lowercase; arbitrary IDs hash to valid 0x + 32 hex.
+    let valid_hex = "0x0123456789ABCDEF0123456789abcdef";
+    assert_eq!(
+        derive_hl_cloid(valid_hex),
+        "0x0123456789abcdef0123456789abcdef"
+    );
+    let derived = derive_hl_cloid("pb-arcus-xyz-42");
+    assert!(derived.starts_with("0x"));
+    assert_eq!(derived.len(), 34);
+    assert_eq!(derived, derive_hl_cloid("pb-arcus-xyz-42"));
+
+    // Env file loader handles comments, export prefixes, quotes, and multi-file overrides.
+    let dir =
+        std::env::temp_dir().join(format!("aleph_venue_port_env_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let f1 = dir.join("a.env");
+    let f2 = dir.join("b.env");
+    std::fs::write(&f1, "# comment\nexport FOO=\"one\"\nBAR='two'\n").expect("write f1");
+    std::fs::write(&f2, "BAR=override\nBAZ=three\n").expect("write f2");
+    let merged = load_env_files(&[
+        f1.to_string_lossy().into_owned(),
+        f2.to_string_lossy().into_owned(),
+    ])
+    .expect("load env");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(merged.get("FOO").map(String::as_str), Some("one"));
+    assert_eq!(merged.get("BAR").map(String::as_str), Some("override"));
+    assert_eq!(merged.get("BAZ").map(String::as_str), Some("three"));
+}

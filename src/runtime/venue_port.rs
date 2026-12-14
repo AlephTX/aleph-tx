@@ -8,6 +8,9 @@
 #[path = "venue_port_adapters.rs"]
 pub mod adapters;
 
+#[path = "venue_port_live.rs"]
+pub mod live;
+
 #[cfg(test)]
 #[path = "venue_port_tests.rs"]
 mod tests;

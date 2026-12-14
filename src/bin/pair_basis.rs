@@ -1,4 +1,4 @@
-//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--matrix`).
+//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--canary-preflight`, `--matrix`).
 //!
 //! Operates on ANY `(Primary, Hedge)` venue pair via [`VenuePort`] and [`PairBasisCoordinator`]
 //! without exchange-specific branching.
@@ -7,6 +7,7 @@ use aleph_tx::daily_loss::utc_day_from_ms;
 use aleph_tx::runtime::venue_port::adapters::{
     HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
 };
+use aleph_tx::runtime::venue_port::live::{connect_live_port, load_env_files};
 use aleph_tx::runtime::venue_port::{
     VenueKind, VenueMarketSpec, VenuePort, audit_pair_capabilities,
 };
@@ -143,27 +144,27 @@ fn default_matrix_catalog() -> Vec<(String, VenueMarketSpec, VenueMarketSpec)> {
         ),
         (
             "bulk_hl_btc".into(),
-            spec(VenueKind::Bulk, "BTC-USD", "crypto", 0.0, 2.50, 0),
+            spec(VenueKind::Bulk, "BTC-USD", "crypto", 0.0, 3.50, 0),
             spec(VenueKind::Hyperliquid, "BTC", "crypto", 1.50, 4.50, 0),
         ),
         (
             "bulk_hl_eth".into(),
-            spec(VenueKind::Bulk, "ETH-USD", "crypto", 0.0, 2.50, 0),
+            spec(VenueKind::Bulk, "ETH-USD", "crypto", 0.0, 3.50, 0),
             spec(VenueKind::Hyperliquid, "ETH", "crypto", 1.50, 4.50, 0),
         ),
         (
             "bulk_hl_sol".into(),
-            spec(VenueKind::Bulk, "SOL-USD", "crypto", 0.0, 2.50, 0),
+            spec(VenueKind::Bulk, "SOL-USD", "crypto", 0.0, 3.50, 0),
             spec(VenueKind::Hyperliquid, "SOL", "crypto", 1.50, 4.50, 0),
         ),
         (
             "bulk_xyz_nvda".into(),
-            spec(VenueKind::Bulk, "NVDA-USD", "equity", 0.0, 2.50, 0),
+            spec(VenueKind::Bulk, "NVDA-USD", "equity", 0.0, 3.50, 0),
             spec(VenueKind::TradeXyz, "xyz:NVDA", "equity", 0.30, 0.90, 0),
         ),
         (
             "bulk_xyz_mu".into(),
-            spec(VenueKind::Bulk, "MU-USD", "equity", 0.0, 2.50, 0),
+            spec(VenueKind::Bulk, "MU-USD", "equity", 0.0, 3.50, 0),
             spec(VenueKind::TradeXyz, "xyz:MU", "equity", 0.30, 0.90, 0),
         ),
         (
@@ -305,10 +306,72 @@ async fn run_shadow(cfg: PairBasisConfig, duration_secs: u64, poll_ms: u64) -> R
     Ok(())
 }
 
+async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Result<()> {
+    let audit = cfg.validate()?;
+    let env_map = load_env_files(env_files)?;
+    let now_ms = now_unix_ms();
+    let (p_port, h_port) = tokio::try_join!(
+        connect_live_port(
+            cfg.primary.clone(),
+            &env_map,
+            None,
+            cfg.max_book_age_ms,
+            false
+        ),
+        connect_live_port(
+            cfg.hedge.clone(),
+            &env_map,
+            None,
+            cfg.max_book_age_ms,
+            false
+        ),
+    )?;
+    let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
+        p_port.fetch_account(now_ms),
+        h_port.fetch_account(now_ms),
+        p_port.fetch_book(now_ms),
+        h_port.fetch_book(now_ms),
+    )?;
+    let summary = serde_json::json!({
+        "preflight": "OK",
+        "pair_id": cfg.pair_id,
+        "audit": audit,
+        "primary": {
+            "venue": cfg.primary.venue.as_str(),
+            "market": cfg.primary.market,
+            "signer_ready": p_port.has_signer(),
+            "equity_usd": p_acct.equity_usd,
+            "available_margin_usd": p_acct.available_margin_usd,
+            "position_qty": p_acct.position_qty.to_string(),
+            "open_orders_count": p_acct.open_orders_count,
+            "bid_px": p_book.bid_px.to_string(),
+            "ask_px": p_book.ask_px.to_string(),
+        },
+        "hedge": {
+            "venue": cfg.hedge.venue.as_str(),
+            "market": cfg.hedge.market,
+            "signer_ready": h_port.has_signer(),
+            "equity_usd": h_acct.equity_usd,
+            "available_margin_usd": h_acct.available_margin_usd,
+            "position_qty": h_acct.position_qty.to_string(),
+            "open_orders_count": h_acct.open_orders_count,
+            "bid_px": h_book.bid_px.to_string(),
+            "ask_px": h_book.ask_px.to_string(),
+        },
+        "ready_for_live_execution": p_port.has_signer() && h_port.has_signer()
+            && p_acct.open_orders_count == 0
+            && h_acct.open_orders_count == 0
+            && p_acct.position_qty.is_zero()
+            && h_acct.position_qty.is_zero(),
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --matrix [--samples N]";
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
         bail!("{usage}");
     };
@@ -353,6 +416,16 @@ async fn main() -> Result<()> {
                 .unwrap_or(200);
             let cfg = load_config(path)?;
             run_shadow(cfg, duration_secs, poll_ms).await
+        }
+        "--canary-preflight" => {
+            let path = args.get(2).context("missing config path")?;
+            let env_files: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--env")
+                .map(|w| w[1].clone())
+                .collect();
+            let cfg = load_config(path)?;
+            run_canary_preflight(cfg, &env_files).await
         }
         "--matrix" => {
             let samples = args
