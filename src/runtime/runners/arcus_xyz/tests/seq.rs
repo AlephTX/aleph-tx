@@ -591,3 +591,74 @@ async fn spawn_test_servers(
 }
 
 mod recovery;
+
+#[tokio::test]
+async fn reduce_only_exit_always_closes_surviving_leg2_even_on_adverse_move() {
+    use crate::runtime::runners::arcus_xyz::live_exec_seq_recovery::{
+        SequentialRecovery, plan_verified_followup,
+    };
+    let mock = Arc::new(Mutex::new(MockVenueState::default()));
+    // Extreme adverse move on Arcus (95.0 vs HL Leg-1 exit fill 100.0): for an entry this would
+    // AbortAndFlattenLeg1, but for reduce_only exit Leg 1 is already flat so Leg 2 MUST close.
+    let (arc_url, arc_srv, hl_url, hl_srv) = spawn_test_servers(
+        &example_cfg(),
+        Arc::clone(&mock),
+        d("95.0"),
+        d("95.1"),
+        d("100.0"),
+        d("100.1"),
+    )
+    .await;
+    let root = std::env::temp_dir().join(format!("seq_ro_exit_{}", uuid::Uuid::new_v4()));
+    let (cfg, handles, journal, gateway, _, v) = setup_test_env(
+        arc_url,
+        hl_url,
+        &root,
+        d("95.0"),
+        d("95.1"),
+        d("100.0"),
+        d("100.1"),
+    );
+    let clock = SystemClock;
+    let ctx = LiveStaticCtx {
+        pegs: tokio::sync::watch::channel(Default::default()).1,
+        handles: &handles,
+        cfg: &cfg,
+        journal: &journal,
+        exposure_ledger: default_live_exposure_ledger(),
+        telemetry: None,
+        session_start_equity: 1000.0,
+        gateway: &gateway,
+        clock: &clock,
+        shutdown_done: std::sync::atomic::AtomicBool::new(false),
+    };
+    let plan = LegOrderPlan {
+        first_leg: BasisVenue::Hyperliquid,
+        hedge_leg: BasisVenue::Arcus,
+        first_leg_is_buy: true,
+        hedge_leg_is_buy: false,
+        hedge_fee_bps: 2.25,
+        avoided_arcus_taker_on_hedge: false,
+        rationale: "exit_hl_first".into(),
+    };
+    let mut rec = SequentialRecovery::new(clock.now_monotonic_ns().0);
+    let decision =
+        plan_verified_followup(&ctx, None, &v, &plan, true, d("0.5"), d("100.1"), &mut rec)
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            decision,
+            SequentialLeg2Decision::DispatchBoundedHedge {
+                hedge_venue: BasisVenue::Arcus,
+                hedge_is_buy: false,
+                qty,
+                ..
+            } if qty == d("0.5")
+        ),
+        "reduce_only exit must always dispatch Leg-2 close on surviving venue, got: {decision:?}"
+    );
+    arc_srv.abort();
+    hl_srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}

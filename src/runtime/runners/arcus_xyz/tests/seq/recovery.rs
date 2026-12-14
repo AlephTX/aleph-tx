@@ -47,26 +47,51 @@ async fn confirmed_followup_needs_fresh_books_for_hedging_and_none_for_zero_fill
         rationale: "test".into(),
     };
     let start = || SequentialRecovery::new(clock.now_monotonic_ns().0);
-    let positive =
-        plan_verified_followup(&ctx, None, &v, &plan, d("0.5"), d("100.1"), &mut start())
-            .await
-            .unwrap();
+    let positive = plan_verified_followup(
+        &ctx,
+        None,
+        &v,
+        &plan,
+        false,
+        d("0.5"),
+        d("100.1"),
+        &mut start(),
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(positive,SequentialLeg2Decision::DispatchBoundedHedge {qty,..} if qty==d("0.5"))
     );
     mock.lock().unwrap().stale_public_hedge = true;
-    let protected =
-        plan_verified_followup(&ctx, None, &v, &plan, d("0.5"), d("100.1"), &mut start())
-            .await
-            .unwrap();
+    let protected = plan_verified_followup(
+        &ctx,
+        None,
+        &v,
+        &plan,
+        false,
+        d("0.5"),
+        d("100.1"),
+        &mut start(),
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(protected,SequentialLeg2Decision::AbortAndFlattenLeg1 {flatten_venue:BasisVenue::Arcus,flatten_is_buy:false,qty,..} if qty==d("0.5"))
     );
     mock.lock().unwrap().stale_public_book = true;
     v.arc.source_ms = 0; // No usable prior first-leg quote either.
-    let refused = plan_verified_followup(&ctx, None, &v, &plan, d("0.5"), d("100.1"), &mut start())
-        .await
-        .unwrap_err();
+    let refused = plan_verified_followup(
+        &ctx,
+        None,
+        &v,
+        &plan,
+        false,
+        d("0.5"),
+        d("100.1"),
+        &mut start(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         refused
             .to_string()
@@ -104,6 +129,7 @@ async fn confirmed_followup_needs_fresh_books_for_hedging_and_none_for_zero_fill
         Some(&mut shm),
         &v,
         &plan,
+        false,
         d("0.5"),
         d("100.1"),
         &mut start(),
@@ -121,6 +147,7 @@ async fn confirmed_followup_needs_fresh_books_for_hedging_and_none_for_zero_fill
         None,
         &v,
         &plan,
+        false,
         Decimal::ZERO,
         d("100.1"),
         &mut start(),
@@ -486,9 +513,10 @@ async fn expired_hedge_deadline_never_reuses_pre_leg1_quote_without_protection_r
     };
     let mut rec = SequentialRecovery::new(clock.now_monotonic_ns().0.saturating_sub(2_000_000));
     let before_reads = mock.lock().unwrap().hl_book_reads;
-    let decision = plan_verified_followup(&ctx, None, &v, &plan, d("0.5"), d("102.1"), &mut rec)
-        .await
-        .unwrap();
+    let decision =
+        plan_verified_followup(&ctx, None, &v, &plan, false, d("0.5"), d("102.1"), &mut rec)
+            .await
+            .unwrap();
     let after_reads = mock.lock().unwrap().hl_book_reads;
     assert!(matches!(
         decision,

@@ -158,6 +158,7 @@ pub(crate) async fn execute_sequential_arcus_first(
             state.shm_feed.as_mut(),
             v,
             &m.leg_plan,
+            m.reduce_only,
             l1_filled,
             l1_fill_px,
             &mut recovery,
@@ -414,6 +415,7 @@ pub(crate) async fn execute_sequential_hl_first(
             state.shm_feed.as_mut(),
             v,
             &m.leg_plan,
+            m.reduce_only,
             l1_filled,
             l1_fill_px,
             &mut recovery,
@@ -444,6 +446,9 @@ pub(crate) async fn execute_sequential_hl_first(
                 .await
                 {
                     Err(e) if e.is::<UnsentFollowupExpired>() => {
+                        if !recovery.allow_hedge {
+                            return Err(e);
+                        }
                         recovery.allow_hedge = false;
                         continue;
                     }
