@@ -6,6 +6,7 @@
 //! across heterogeneous slots (`TradeXYZ` + `Entropy` + `Arcus` + `BULK`), and never blocks
 //! the trading hot path.
 
+use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::venue_port::{VenueAccountState, VenuePort};
 use crate::strategy::pair_basis::{PairBasisCoordinator, PairStepOutcome};
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
@@ -14,6 +15,34 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_BACKOFF_MS: u64 = 15_000;
+
+/// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
+pub(super) fn looks_like_rate_limit(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+}
+
+/// Exponential backoff matching live `arcus_xyz` (`2s -> 4s -> 8s -> 15s` on 429;
+/// `250ms -> 500ms -> 1s -> ... -> 15s` on generic transient network/502 errors).
+pub(super) fn transient_error_backoff_ms(consecutive_errs: u32, rate_limited: bool) -> u64 {
+    let shift = consecutive_errs.saturating_sub(1).min(6);
+    let base = if rate_limited { 2_000_u64 } else { 250_u64 };
+    base.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_MS)
+}
+
+/// Sleep up to `total_ms` while waking promptly (`<= 50 ms`) if shutdown is requested.
+pub(super) async fn sleep_interruptible(shutdown: &ShutdownLatch, total_ms: u64) {
+    let mut rem = total_ms;
+    while rem > 0 && !shutdown.is_triggered() {
+        let step = rem.min(50);
+        tokio::time::sleep(Duration::from_millis(step)).await;
+        rem = rem.saturating_sub(step);
+    }
+}
 
 pub(super) struct PortfolioTelemetry {
     sink: Option<TelemetrySink>,
@@ -285,5 +314,23 @@ mod tests {
         assert!(!tel.venue_allows_entry("entropy", 0.0, 10.0, 0.70, 1.5));
         // Unknown venue fails closed.
         assert!(!tel.venue_allows_entry("bulk", 0.0, 10.0, 0.70, 1.5));
+    }
+
+    #[test]
+    fn transient_and_rate_limit_backoff_scales_and_caps_at_15s() {
+        assert!(looks_like_rate_limit("HTTP 429 Too Many Requests"));
+        assert!(looks_like_rate_limit("venue rate_limit exceeded"));
+        assert!(!looks_like_rate_limit("HTTP 502 Bad Gateway"));
+
+        assert_eq!(transient_error_backoff_ms(1, true), 2_000);
+        assert_eq!(transient_error_backoff_ms(2, true), 4_000);
+        assert_eq!(transient_error_backoff_ms(3, true), 8_000);
+        assert_eq!(transient_error_backoff_ms(4, true), 15_000);
+        assert_eq!(transient_error_backoff_ms(9, true), 15_000);
+
+        assert_eq!(transient_error_backoff_ms(1, false), 250);
+        assert_eq!(transient_error_backoff_ms(2, false), 500);
+        assert_eq!(transient_error_backoff_ms(3, false), 1_000);
+        assert_eq!(transient_error_backoff_ms(8, false), 15_000);
     }
 }

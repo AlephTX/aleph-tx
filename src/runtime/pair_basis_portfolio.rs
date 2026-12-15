@@ -397,6 +397,7 @@ where
         });
 
         let mut tick_had_err = false;
+        let mut tick_rate_limited = false;
         let mut halted_reason: Option<String> = None;
         for idx in order {
             let agg_notional: f64 = coords
@@ -453,9 +454,11 @@ where
                 }
                 Err(err) => {
                     tick_had_err = true;
+                    let err_str = format!("{err:#}");
+                    tick_rate_limited |= telemetry::looks_like_rate_limit(&err_str);
                     tracing::warn!(
                         pair_id = %coords[idx].config().pair_id,
-                        error = %err,
+                        error = %err_str,
                         "pair_basis_portfolio slot tick failed"
                     );
                 }
@@ -464,11 +467,21 @@ where
         if let Some(reason) = halted_reason {
             break reason;
         }
+        let mut extra_backoff_ms = 0_u64;
         if tick_had_err {
             consecutive_step_err = consecutive_step_err.saturating_add(1);
             if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
                 break "step_error_limit".to_owned();
             }
+            extra_backoff_ms =
+                telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited);
+            tracing::warn!(
+                portfolio_id,
+                consecutive_step_err,
+                rate_limited = tick_rate_limited,
+                backoff_ms = extra_backoff_ms,
+                "pair_basis_portfolio backing off after transient slot error"
+            );
         } else {
             consecutive_step_err = 0;
         }
@@ -490,6 +503,19 @@ where
             }
             if let Some(err_str) = rec_err {
                 consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
+                let rl = telemetry::looks_like_rate_limit(&err_str);
+                extra_backoff_ms = extra_backoff_ms.max(telemetry::transient_error_backoff_ms(
+                    consecutive_reconcile_err,
+                    rl,
+                ));
+                tracing::warn!(
+                    portfolio_id,
+                    consecutive_reconcile_err,
+                    rate_limited = rl,
+                    backoff_ms = extra_backoff_ms,
+                    error = %err_str,
+                    "pair_basis_portfolio reconcile error"
+                );
                 if consecutive_reconcile_err >= MAX_CONSECUTIVE_RECONCILE_FAILURES
                     || coords.iter().any(PairBasisCoordinator::is_halted)
                 {
@@ -543,7 +569,8 @@ where
             );
         }
         telemetry.maybe_emit_snapshot(&coords);
-        tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
+        let sleep_ms = opts.poll_ms.max(extra_backoff_ms);
+        telemetry::sleep_interruptible(&shutdown, sleep_ms).await;
     };
 
     // Gracefully flatten open non-halted live slots, then enforce fail-closed shutdown verification.
