@@ -133,16 +133,7 @@ fn portfolio_config_expands_and_rejects_duplicates() {
                 primary_market: "xyz:NVDA".to_owned(),
                 hedge_market: "io:NVDA".to_owned(),
                 shm_symbol_id: Some(1003),
-                entry_bp: None,
-                exit_bp: None,
-                clip_usd: None,
-                max_notional_usd: None,
-                primary_step_size: None,
-                hedge_step_size: None,
-                primary_min_order_size: None,
-                hedge_min_order_size: None,
-                primary_min_order_notional_usd: None,
-                hedge_min_order_notional_usd: None,
+                ..Default::default()
             },
             PairPortfolioSlotOverride {
                 pair_id: "xyz_io_nbis".to_owned(),
@@ -150,15 +141,7 @@ fn portfolio_config_expands_and_rejects_duplicates() {
                 hedge_market: "io:NBIS".to_owned(),
                 shm_symbol_id: Some(1019),
                 entry_bp: Some(6.0),
-                exit_bp: None,
-                clip_usd: None,
-                max_notional_usd: None,
-                primary_step_size: None,
-                hedge_step_size: None,
-                primary_min_order_size: None,
-                hedge_min_order_size: None,
-                primary_min_order_notional_usd: None,
-                hedge_min_order_notional_usd: None,
+                ..Default::default()
             },
         ],
     };
@@ -170,6 +153,68 @@ fn portfolio_config_expands_and_rejects_duplicates() {
     let mut dup = cfg.clone();
     dup.pairs[1].pair_id = "xyz_io_nvda".to_owned();
     assert!(dup.expand_and_validate().is_err());
+}
+
+#[test]
+fn heterogeneous_multi_venue_portfolio_expands_cleanly_and_blocks_overlapping_legs() {
+    let mut base = base_cfg();
+    base.primary.shm_exchange_id = Some(7);
+    base.hedge.shm_exchange_id = Some(8);
+    let cfg = PairPortfolioConfig {
+        portfolio_id: "mixed_multivenue".to_owned(),
+        portfolio_max_notional_usd: 60.0,
+        base,
+        pairs: vec![
+            // Slot 0: TradeXYZ <-> Entropy (same-currency USDC, no FX peg)
+            PairPortfolioSlotOverride {
+                pair_id: "xyz_io_nvda".to_owned(),
+                primary_market: "xyz:NVDA".to_owned(),
+                hedge_market: "io:NVDA".to_owned(),
+                shm_symbol_id: Some(1003),
+                ..Default::default()
+            },
+            // Slot 1: Arcus <-> TradeXYZ (USDG vs USDC -> requires FX peg; resets shm_exchange_id)
+            PairPortfolioSlotOverride {
+                pair_id: "arc_xyz_rklb".to_owned(),
+                primary_venue: Some(VenueKind::Arcus),
+                primary_market: "RKLB-USD".to_owned(),
+                hedge_venue: Some(VenueKind::TradeXyz),
+                hedge_market: "xyz:RKLB".to_owned(),
+                primary_taker_fee_bps: Some(2.25),
+                hedge_taker_fee_bps: Some(0.90),
+                shm_symbol_id: Some(1012),
+                ..Default::default()
+            },
+            // Slot 2: BULK <-> TradeXYZ (same-currency USDC)
+            PairPortfolioSlotOverride {
+                pair_id: "bulk_xyz_btc".to_owned(),
+                primary_venue: Some(VenueKind::Bulk),
+                primary_market: "BTC-USD".to_owned(),
+                hedge_venue: Some(VenueKind::Hyperliquid),
+                hedge_market: "BTC".to_owned(),
+                primary_taker_fee_bps: Some(0.0),
+                hedge_taker_fee_bps: Some(3.5),
+                ..Default::default()
+            },
+        ],
+    };
+    let expanded = cfg.expand_and_validate().unwrap();
+    assert_eq!(expanded.len(), 3);
+    assert!(!expanded[0].1.requires_cross_stablecoin_peg);
+    assert!(expanded[1].1.requires_cross_stablecoin_peg);
+    assert_eq!(expanded[1].0.primary.venue, VenueKind::Arcus);
+    assert_eq!(expanded[1].0.primary.shm_exchange_id, None);
+    assert_eq!(expanded[1].0.hedge.venue, VenueKind::TradeXyz);
+    assert_eq!(expanded[1].0.hedge.shm_exchange_id, None);
+    assert!((expanded[1].0.primary.taker_fee_bps - 2.25).abs() < 1e-9);
+    assert!(!expanded[2].1.requires_cross_stablecoin_peg);
+    assert_eq!(expanded[2].0.primary.venue, VenueKind::Bulk);
+
+    // Overlapping leg on TradeXyz:xyz:NVDA across two different venue pairs MUST fail closed!
+    let mut overlap = cfg.clone();
+    overlap.pairs[1].hedge_market = "xyz:nvda".to_owned();
+    let err = overlap.expand_and_validate().unwrap_err().to_string();
+    assert!(err.contains("overlapping venue/market leg"), "got: {err}");
 }
 
 #[tokio::test]

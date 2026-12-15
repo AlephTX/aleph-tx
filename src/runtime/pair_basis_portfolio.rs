@@ -9,13 +9,18 @@
 //! - Process-wide shared [`HyperliquidLivePort`] nonce pools & WS execution sessions per signer
 //! - Shared SHM BBO/Depth feeds with automatic REST fallback.
 
+#[path = "pair_basis_portfolio_config.rs"]
+mod config;
+
+pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride};
+
 use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
 use crate::runtime::pair_basis_runner::PairBasisRunOptions;
 use crate::runtime::runners::arcus_xyz::pegs;
+use crate::runtime::venue_port::VenuePort;
 use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, ShmBookPort};
 use crate::runtime::venue_port::live::{connect_live_port, load_env_files};
-use crate::runtime::venue_port::{PairCapabilityAudit, VenuePort};
 use crate::shm_book::ShmPairFeedConfig;
 use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::pair_basis::{
@@ -24,144 +29,14 @@ use crate::strategy::pair_basis::{
 use aleph_domain::{Clock, JournalNs, SystemClock};
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
+use config::sanitize_id;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde::Serialize;
 use std::time::{Duration, Instant};
 
 const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
-
-/// Per-symbol override inside a [`PairPortfolioConfig`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PairPortfolioSlotOverride {
-    pub pair_id: String,
-    pub primary_market: String,
-    pub hedge_market: String,
-    #[serde(default)]
-    pub shm_symbol_id: Option<usize>,
-    #[serde(default)]
-    pub entry_bp: Option<f64>,
-    #[serde(default)]
-    pub exit_bp: Option<f64>,
-    #[serde(default)]
-    pub clip_usd: Option<f64>,
-    #[serde(default)]
-    pub max_notional_usd: Option<f64>,
-    #[serde(default)]
-    pub primary_step_size: Option<Decimal>,
-    #[serde(default)]
-    pub hedge_step_size: Option<Decimal>,
-    #[serde(default)]
-    pub primary_min_order_size: Option<Decimal>,
-    #[serde(default)]
-    pub hedge_min_order_size: Option<Decimal>,
-    #[serde(default)]
-    pub primary_min_order_notional_usd: Option<f64>,
-    #[serde(default)]
-    pub hedge_min_order_notional_usd: Option<f64>,
-}
-
-/// Multi-symbol exchange-agnostic portfolio configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PairPortfolioConfig {
-    pub portfolio_id: String,
-    pub portfolio_max_notional_usd: f64,
-    pub base: PairBasisConfig,
-    pub pairs: Vec<PairPortfolioSlotOverride>,
-}
-
-fn sanitize_id(id: &str) -> Result<String> {
-    let trimmed = id.trim();
-    ensure!(
-        !trimmed.is_empty()
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
-        "identifier '{id}' must contain only ASCII alphanumeric, '_' or '-'"
-    );
-    Ok(trimmed.to_owned())
-}
-
-impl PairPortfolioConfig {
-    /// Expand and validate every symbol slot in this portfolio.
-    pub fn expand_and_validate(&self) -> Result<Vec<(PairBasisConfig, PairCapabilityAudit)>> {
-        let _ = sanitize_id(&self.portfolio_id)?;
-        ensure!(
-            self.portfolio_max_notional_usd.is_finite() && self.portfolio_max_notional_usd > 0.0,
-            "portfolio_max_notional_usd must be finite and > 0"
-        );
-        ensure!(
-            !self.pairs.is_empty(),
-            "portfolio must define at least 1 pair"
-        );
-        let mut seen_ids = HashSet::new();
-        let mut seen_markets = HashSet::new();
-        let mut out = Vec::with_capacity(self.pairs.len());
-        for slot in &self.pairs {
-            let pid = sanitize_id(&slot.pair_id)?;
-            ensure!(seen_ids.insert(pid.clone()), "duplicate pair_id '{pid}'");
-            let mut cfg = self.base.clone();
-            cfg.pair_id = pid;
-            cfg.primary.market = slot.primary_market.clone();
-            cfg.hedge.market = slot.hedge_market.clone();
-            if let Some(sid) = slot.shm_symbol_id {
-                cfg.primary.shm_symbol_id = Some(sid);
-                cfg.hedge.shm_symbol_id = Some(sid);
-            }
-            if let Some(v) = slot.entry_bp {
-                cfg.entry_bp = v;
-            }
-            if let Some(v) = slot.exit_bp {
-                cfg.exit_bp = v;
-            }
-            if let Some(v) = slot.clip_usd {
-                cfg.clip_usd = v;
-            }
-            if let Some(v) = slot.max_notional_usd {
-                cfg.max_notional_usd = v;
-                cfg.max_total_notional_usd = cfg.max_total_notional_usd.max(v);
-            }
-            if let Some(v) = slot.primary_step_size {
-                cfg.primary.step_size = v;
-            }
-            if let Some(v) = slot.hedge_step_size {
-                cfg.hedge.step_size = v;
-            }
-            if let Some(v) = slot.primary_min_order_size {
-                cfg.primary.min_order_size = v;
-            }
-            if let Some(v) = slot.hedge_min_order_size {
-                cfg.hedge.min_order_size = v;
-            }
-            if let Some(v) = slot.primary_min_order_notional_usd {
-                cfg.primary.min_order_notional_usd = v;
-            }
-            if let Some(v) = slot.hedge_min_order_notional_usd {
-                cfg.hedge.min_order_notional_usd = v;
-            }
-            let mkey = (
-                cfg.primary.venue.as_str().to_owned(),
-                cfg.primary.market.clone(),
-                cfg.hedge.venue.as_str().to_owned(),
-                cfg.hedge.market.clone(),
-            );
-            ensure!(
-                seen_markets.insert(mkey.clone()),
-                "duplicate venue/market pair {:?} in portfolio",
-                mkey
-            );
-            let audit = cfg
-                .validate()
-                .with_context(|| format!("validating portfolio slot {}", cfg.pair_id))?;
-            out.push((cfg, audit));
-        }
-        Ok(out)
-    }
-}
 
 fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
     let (Some(bbo), Some(depth), Some(sym)) = (
