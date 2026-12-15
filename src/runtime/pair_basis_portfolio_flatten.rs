@@ -251,16 +251,17 @@ pub async fn run_portfolio_flatten_with_ports<P: VenuePort, H: VenuePort>(
     let mut all_verified_flat = true;
     for (cfg, p_port, h_port) in &slots {
         let constraints = cfg.to_leg_constraints()?;
-        let dust_qty = constraints
-            .primary_step_size
-            .min(constraints.hedge_step_size)
-            * Decimal::new(5, 1);
+        let primary_step = constraints.primary_step_size.max(p_port.spec().step_size);
+        let hedge_step = constraints.hedge_step_size.max(h_port.spec().step_size);
+        let dust_qty = primary_step.min(hedge_step) * Decimal::new(5, 1);
         let slip = cfg.orphan_unwind_slippage_bps.max(MIN_FLATTEN_SLIPPAGE_BPS);
-        let (p_rep, h_rep) = tokio::try_join!(
+        // A sibling may already have sent its reduce-only order when the other leg fails.
+        // Keep the portfolio lock until both legs have completed verification or errored.
+        let (primary, hedge) = tokio::join!(
             flatten_single_leg(
                 p_port,
                 &cfg.pair_id,
-                constraints.primary_step_size,
+                primary_step,
                 dust_qty,
                 slip,
                 opts.verify_rounds,
@@ -269,13 +270,16 @@ pub async fn run_portfolio_flatten_with_ports<P: VenuePort, H: VenuePort>(
             flatten_single_leg(
                 h_port,
                 &cfg.pair_id,
-                constraints.hedge_step_size,
+                hedge_step,
                 dust_qty,
                 slip,
                 opts.verify_rounds,
                 opts.verify_delay_ms,
             ),
-        )?;
+        );
+        let p_rep =
+            primary.with_context(|| format!("primary flatten failed for {}", cfg.pair_id))?;
+        let h_rep = hedge.with_context(|| format!("hedge flatten failed for {}", cfg.pair_id))?;
         let slot_flat = p_rep.verified_flat && h_rep.verified_flat;
         all_verified_flat &= slot_flat;
         reports.push(FlattenSlotReport {

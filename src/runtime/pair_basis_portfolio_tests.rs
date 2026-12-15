@@ -541,3 +541,98 @@ fn multivenue_zero_lighter_example_portfolio_config_validates_all_34_disjoint_sl
     assert_eq!(xyz_io_count, 11);
     assert_eq!(arcus_xyz_count, 23);
 }
+
+#[derive(Clone)]
+struct FlattenRacePort {
+    port: MockPort,
+    fail_book: bool,
+    submitted: Arc<tokio::sync::Notify>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl VenuePort for FlattenRacePort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.port.spec()
+    }
+
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        if self.fail_book {
+            self.submitted.notified().await;
+            anyhow::bail!("synthetic primary book unavailable");
+        }
+        self.port.fetch_book(now_ms).await
+    }
+
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        self.port.fetch_account(now_ms).await
+    }
+
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        assert!(req.reduce_only);
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.submitted.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        self.port.submit_order(req).await
+    }
+
+    async fn cancel_all(&self) -> Result<usize> {
+        self.port.cancel_all().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn portfolio_flatten_waits_for_in_flight_sibling_on_book_error() {
+    let cfg = base_cfg();
+    let submitted = Arc::new(tokio::sync::Notify::new());
+    let make = |spec: &VenueMarketSpec, pos: Decimal, fail_book| {
+        let port = MockPort::new(
+            spec.venue,
+            &spec.market,
+            Decimal::from(100),
+            Decimal::new(10001, 2),
+        );
+        port.state.lock().unwrap().2 = pos;
+        FlattenRacePort {
+            port,
+            fail_book,
+            submitted: Arc::clone(&submitted),
+            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    };
+    let primary = make(&cfg.primary, Decimal::ONE, true);
+    let hedge = make(&cfg.hedge, -Decimal::ONE, false);
+    let dir = std::env::temp_dir().join(format!("pair-flatten-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(format!("{}.journal.jsonl", cfg.pair_id));
+    let mut journal = ExecutionJournal::open_and_check_restart(&path).unwrap();
+    journal
+        .write_session_start("mock", "flatten-race", "TEST", JournalNs(1))
+        .unwrap();
+    drop(journal);
+    let before = std::fs::read(&path).unwrap();
+    let opts = PairPortfolioFlattenOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        reconcile_journal: true,
+        verify_rounds: 1,
+        verify_delay_ms: 0,
+        ..Default::default()
+    };
+    let started = tokio::time::Instant::now();
+    let error = run_portfolio_flatten_with_ports(
+        "flatten_error",
+        vec![(cfg, primary.clone(), hedge.clone())],
+        &opts,
+    )
+    .await
+    .expect_err("primary book failure blocks portfolio verification");
+    assert!(format!("{error:#}").contains("synthetic primary book unavailable"));
+    assert_eq!(primary.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(hedge.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(hedge.port.state.lock().unwrap().2, Decimal::ZERO);
+    assert_eq!(started.elapsed().as_millis(), 30);
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
