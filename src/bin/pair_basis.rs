@@ -24,6 +24,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing_subscriber::EnvFilter;
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -383,6 +384,12 @@ async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Res
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
     let args: Vec<String> = std::env::args().collect();
     let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-check <portfolio.toml>\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] --confirm-live-canary [--reconcile-journal]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {

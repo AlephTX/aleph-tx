@@ -510,3 +510,34 @@ async fn portfolio_flatten_once_recovers_dirty_journal_and_fails_closed_when_res
     assert!(restart_rep.all_clean_shutdown_verified);
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn multivenue_zero_lighter_example_portfolio_config_validates_all_34_disjoint_slots() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config.pair_basis.multivenue_portfolio.example.toml");
+    let raw = std::fs::read_to_string(&path).expect("read multivenue portfolio example TOML");
+    let cfg: PairPortfolioConfig = toml::from_str(&raw).expect("parse multivenue portfolio TOML");
+    let expanded = cfg
+        .expand_and_validate()
+        .expect("34-symbol heterogeneous zero-Lighter portfolio must validate cleanly");
+    assert_eq!(expanded.len(), 34);
+    let xyz_io_count = expanded
+        .iter()
+        .filter(|(c, a)| {
+            c.primary.venue == VenueKind::TradeXyz
+                && c.hedge.venue == VenueKind::Entropy
+                && !a.requires_cross_stablecoin_peg
+        })
+        .count();
+    let arcus_xyz_count = expanded
+        .iter()
+        .filter(|(c, a)| {
+            c.primary.venue == VenueKind::Arcus
+                && c.hedge.venue == VenueKind::TradeXyz
+                && a.requires_cross_stablecoin_peg
+                && c.first_leg_override == Some(crate::runtime::venue_port::LegRole::Hedge)
+        })
+        .count();
+    assert_eq!(xyz_io_count, 11);
+    assert_eq!(arcus_xyz_count, 23);
+}

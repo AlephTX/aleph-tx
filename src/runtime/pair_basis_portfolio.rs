@@ -13,6 +13,8 @@
 mod config;
 #[path = "pair_basis_portfolio_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_portfolio_telemetry.rs"]
+mod telemetry;
 
 pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride};
 pub use flatten::{
@@ -23,6 +25,7 @@ pub use flatten::{
 use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
 use crate::runtime::pair_basis_runner::PairBasisRunOptions;
+use crate::runtime::panic_guard::LivePanicHookGuard;
 use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::VenuePort;
 use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, ShmBookPort};
@@ -243,6 +246,7 @@ where
 
     let start_ms = SystemClock.now_unix_ms();
     let today = utc_day_from_ms(start_ms);
+    let mut telemetry = telemetry::PortfolioTelemetry::from_env(&safe_portfolio, start_ms);
     let mut coords = Vec::with_capacity(slots.len());
     for (cfg, primary, hedge) in slots {
         let _audit = cfg.validate()?;
@@ -285,6 +289,8 @@ where
             "initial equity must be > 0 for {}, got {init_eq}",
             cfg.pair_id
         );
+        telemetry.record_venue_account(cfg.primary.venue.as_str(), &p_acct);
+        telemetry.record_venue_account(cfg.hedge.venue.as_str(), &h_acct);
 
         journal.write_session_start(
             format!(
@@ -305,6 +311,8 @@ where
             Some(journal),
         )?);
     }
+    telemetry.finalize_session_start();
+    telemetry.maybe_emit_snapshot(&coords);
 
     let started = Instant::now();
     let mut last_reconcile = started;
@@ -352,7 +360,15 @@ where
                 .step_with_entry_gate(now_ms, fx, regime, allow_new_entry)
                 .await
             {
-                Ok(_) => {
+                Ok(outcome) => {
+                    telemetry.record_step_outcome(
+                        &coords[idx].config().pair_id,
+                        &outcome,
+                        coords[idx].core().inv_primary(),
+                        coords[idx].core().inv_hedge(),
+                        coords[idx].open_notional_usd(),
+                        coords[idx].metrics().cooldown_blocks,
+                    );
                     if coords[idx].is_halted() {
                         halted_reason = Some(format!(
                             "coordinator_halted:{}",
@@ -387,9 +403,15 @@ where
             last_reconcile = Instant::now();
             let mut rec_err = None;
             for c in &mut coords {
-                if let Err(err) = c.reconcile_from_venues(SystemClock.now_unix_ms()).await {
-                    rec_err = Some(format!("{}:{err}", c.config().pair_id));
-                    break;
+                match c.reconcile_from_venues(SystemClock.now_unix_ms()).await {
+                    Ok((p_acct, h_acct)) => {
+                        telemetry.record_venue_account(c.config().primary.venue.as_str(), &p_acct);
+                        telemetry.record_venue_account(c.config().hedge.venue.as_str(), &h_acct);
+                    }
+                    Err(err) => {
+                        rec_err = Some(format!("{}:{err}", c.config().pair_id));
+                        break;
+                    }
                 }
             }
             if let Some(err_str) = rec_err {
@@ -413,8 +435,8 @@ where
                 .iter()
                 .map(PairBasisCoordinator::open_notional_usd)
                 .sum();
-            let (ticks, book_errs, sig_en, sig_ex, ex_en, ex_ex, unwinds) =
-                coords.iter().fold((0_u64, 0, 0, 0, 0, 0, 0), |acc, c| {
+            let (ticks, book_errs, sig_en, sig_ex, ex_en, ex_ex, unwinds, cooldowns) =
+                coords.iter().fold((0_u64, 0, 0, 0, 0, 0, 0, 0), |acc, c| {
                     let m = c.metrics();
                     (
                         acc.0 + m.ticks,
@@ -424,6 +446,7 @@ where
                         acc.4 + m.executed_entries,
                         acc.5 + m.executed_exits,
                         acc.6 + m.orphan_unwinds,
+                        acc.7 + m.cooldown_blocks,
                     )
                 });
             tracing::info!(
@@ -431,6 +454,9 @@ where
                 pair_count = coords.len(),
                 open_slots,
                 open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
+                equity_usd = (telemetry.total_equity_usd() * 100.0).round() / 100.0,
+                available_margin_usd =
+                    (telemetry.total_available_margin_usd() * 100.0).round() / 100.0,
                 ticks,
                 book_errs,
                 signals_enter = sig_en,
@@ -438,9 +464,11 @@ where
                 executed_entries = ex_en,
                 executed_exits = ex_ex,
                 orphan_unwinds = unwinds,
+                cooldown_blocks = cooldowns,
                 "pair_basis_portfolio_heartbeat"
             );
         }
+        telemetry.maybe_emit_snapshot(&coords);
         tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
     };
 
@@ -468,6 +496,7 @@ where
         });
     }
     let all_clean = unverified_errs.is_empty();
+    telemetry.finish(&coords).await;
     let report = PortfolioLiveSessionReport {
         portfolio_id: portfolio_id.to_owned(),
         dry_run: !any_live,
@@ -601,6 +630,7 @@ pub async fn run_portfolio_live_canary(
     };
     let max_fx_age = cfg.base.cross_stablecoin_max_fx_age_ms;
     let shutdown = ShutdownLatch::new();
+    let _panic_guard = LivePanicHookGuard::install("pair_basis_portfolio", shutdown.clone());
     let sig_handle = shutdown.install_signal_handlers()?;
     let res = run_guarded_portfolio_loop(
         &cfg.portfolio_id,

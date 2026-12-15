@@ -1,0 +1,471 @@
+# Unified Zero-Lighter Heterogeneous Multi-Venue Basis Portfolio (34 Disjoint Symbols)
+#
+# Runs TWO exchange pairs inside ONE single process sharing:
+#   - One Hyperliquid SharedNoncePool + HyperliquidWsExecSession + SharedHlPrivateWs per DEX
+#   - One ArcusTrading Ed25519 signing pool + 1.5s account/position/open-order snapshot cache
+#   - One shared SHM BBO + 20-level Depth ring (/run/aleph-tx-market/aleph-{matrix,depth})
+#   - One shared portfolio_max_notional_usd cap & per-pair fail-closed ExecutionJournal
+#
+# Strict disjoint-leg invariant (enforced by PairPortfolioConfig::expand_and_validate):
+#   - Group 1 (11 symbols): TradeXYZ (xyz:) <-> Entropy (io:) | 3.60 bp RT taker fee | Zero FX peg risk
+#   - Group 2 (23 symbols): Arcus (-USD)    <-> TradeXYZ (xyz:) | 6.30 bp RT taker fee | Auto USDG/USDC peg guard
+#
+# Live venue step_size & min_order_size are automatically hydrated from exchange metadata on connect.
+
+portfolio_id = "multivenue_zero_lighter_34sym"
+portfolio_max_notional_usd = 120.0
+
+[base]
+pair_id = "base"
+entry_bp = 8.0
+exit_bp = 0.0
+max_entry_bp = 80.0
+persist_ms = 250
+post_trade_refresh_lock = true
+
+clip_usd = 20.0
+max_notional_usd = 40.0
+max_order_usd = 20.0
+max_total_notional_usd = 40.0
+
+max_hold_ms = 7_200_000
+max_book_age_ms = 5_000
+max_venue_clock_skew_ms = 5_000
+slippage_bps = 8.0
+orphan_unwind_slippage_bps = 25.0
+daily_loss_limit_pct = 0.05
+dual_taker_required = true
+cross_stablecoin_max_depeg_bps = 30.0
+cross_stablecoin_max_fx_age_ms = 60_000
+dry_run = true
+
+shm_bbo_path = "/run/aleph-tx-market/aleph-matrix"
+shm_depth_path = "/run/aleph-tx-market/aleph-depth"
+leg1_edge_bounded_min_net_bps = 1.0
+passive_exit_wait_ms = 3_500
+passive_exit_improve_inside_spread = true
+passive_exit_cancel_edge_floor_bps = 0.5
+orphan_unwind_cooldown_ms = 30_000
+
+[base.primary]
+venue = "trade_xyz"
+market = "xyz:MU"
+asset_class = "equity"
+tier = "growth_mode"
+settlement_currency = "USDC"
+maker_fee_bps = 0.30
+taker_fee_bps = 0.90
+maker_delay_ms = 0
+taker_delay_ms = 0
+step_size = "0.001"
+min_order_size = "0.001"
+min_order_notional_usd = 10.0
+
+[base.hedge]
+venue = "entropy"
+market = "io:MU"
+asset_class = "equity"
+tier = "growth_mode"
+settlement_currency = "USDC"
+maker_fee_bps = 0.30
+taker_fee_bps = 0.90
+maker_delay_ms = 0
+taker_delay_ms = 0
+step_size = "0.001"
+min_order_size = "0.001"
+min_order_notional_usd = 10.0
+
+# ---------------------------------------------------------------------------
+# Group 1: TradeXYZ (xyz:) <-> Entropy (io:) — 11 symbols (3.60 bp RT fee)
+# ---------------------------------------------------------------------------
+[[pairs]]
+pair_id = "xyz_io_mu"
+primary_market = "xyz:MU"
+hedge_market = "io:MU"
+shm_symbol_id = 1006
+
+[[pairs]]
+pair_id = "xyz_io_dram"
+primary_market = "xyz:DRAM"
+hedge_market = "io:DRAM"
+shm_symbol_id = 1020
+
+[[pairs]]
+pair_id = "xyz_io_sndk"
+primary_market = "xyz:SNDK"
+hedge_market = "io:SNDK"
+shm_symbol_id = 1004
+
+[[pairs]]
+pair_id = "xyz_io_nvda"
+primary_market = "xyz:NVDA"
+hedge_market = "io:NVDA"
+shm_symbol_id = 1003
+
+[[pairs]]
+pair_id = "xyz_io_aapl"
+primary_market = "xyz:AAPL"
+hedge_market = "io:AAPL"
+shm_symbol_id = 1015
+
+[[pairs]]
+pair_id = "xyz_io_googl"
+primary_market = "xyz:GOOGL"
+hedge_market = "io:GOOGL"
+shm_symbol_id = 1012
+
+[[pairs]]
+pair_id = "xyz_io_crcl"
+primary_market = "xyz:CRCL"
+hedge_market = "io:CRCL"
+shm_symbol_id = 1022
+
+[[pairs]]
+pair_id = "xyz_io_meta"
+primary_market = "xyz:META"
+hedge_market = "io:META"
+shm_symbol_id = 1009
+
+[[pairs]]
+pair_id = "xyz_io_nbis"
+primary_market = "xyz:NBIS"
+hedge_market = "io:NBIS"
+shm_symbol_id = 1019
+
+[[pairs]]
+pair_id = "xyz_io_amd"
+primary_market = "xyz:AMD"
+hedge_market = "io:AMD"
+shm_symbol_id = 1018
+
+[[pairs]]
+pair_id = "xyz_io_intc"
+primary_market = "xyz:INTC"
+hedge_market = "io:INTC"
+shm_symbol_id = 1023
+
+# ---------------------------------------------------------------------------
+# Group 2: Arcus (-USD) <-> TradeXYZ (xyz:) — 23 disjoint symbols (6.30 bp RT fee)
+# TradeXYZ acts as fast first leg (WS IOC / Exit-Only ALO), Arcus hedges second.
+# ---------------------------------------------------------------------------
+[[pairs]]
+pair_id = "arcus_xyz_rklb"
+primary_venue = "arcus"
+primary_market = "RKLB-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:RKLB"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1030
+
+[[pairs]]
+pair_id = "arcus_xyz_wdc"
+primary_venue = "arcus"
+primary_market = "WDC-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:WDC"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1033
+
+[[pairs]]
+pair_id = "arcus_xyz_pltr"
+primary_venue = "arcus"
+primary_market = "PLTR-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:PLTR"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1029
+
+[[pairs]]
+pair_id = "arcus_xyz_orcl"
+primary_venue = "arcus"
+primary_market = "ORCL-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:ORCL"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1024
+
+[[pairs]]
+pair_id = "arcus_xyz_crwd"
+primary_venue = "arcus"
+primary_market = "CRWD-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:CRWD"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1034
+
+[[pairs]]
+pair_id = "arcus_xyz_coin"
+primary_venue = "arcus"
+primary_market = "COIN-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:COIN"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1027
+
+[[pairs]]
+pair_id = "arcus_xyz_avgo"
+primary_venue = "arcus"
+primary_market = "AVGO-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:AVGO"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1035
+
+[[pairs]]
+pair_id = "arcus_xyz_tsla"
+primary_venue = "arcus"
+primary_market = "TSLA-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:TSLA"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1016
+
+[[pairs]]
+pair_id = "arcus_xyz_msft"
+primary_venue = "arcus"
+primary_market = "MSFT-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:MSFT"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1010
+
+[[pairs]]
+pair_id = "arcus_xyz_amzn"
+primary_venue = "arcus"
+primary_market = "AMZN-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:AMZN"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1007
+
+[[pairs]]
+pair_id = "arcus_xyz_hood"
+primary_venue = "arcus"
+primary_market = "HOOD-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:HOOD"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1014
+
+[[pairs]]
+pair_id = "arcus_xyz_net"
+primary_venue = "arcus"
+primary_market = "NET-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:NET"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1028
+
+[[pairs]]
+pair_id = "arcus_xyz_nflx"
+primary_venue = "arcus"
+primary_market = "NFLX-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:NFLX"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1036
+
+[[pairs]]
+pair_id = "arcus_xyz_mrvl"
+primary_venue = "arcus"
+primary_market = "MRVL-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:MRVL"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1025
+
+[[pairs]]
+pair_id = "arcus_xyz_mrna"
+primary_venue = "arcus"
+primary_market = "MRNA-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:MRNA"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1026
+
+[[pairs]]
+pair_id = "arcus_xyz_baba"
+primary_venue = "arcus"
+primary_market = "BABA-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:BABA"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1031
+
+[[pairs]]
+pair_id = "arcus_xyz_be"
+primary_venue = "arcus"
+primary_market = "BE-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:BE"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1032
+
+[[pairs]]
+pair_id = "arcus_xyz_spcx"
+primary_venue = "arcus"
+primary_market = "SPCX-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:SPCX"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1013
+
+[[pairs]]
+pair_id = "arcus_xyz_ant"
+primary_venue = "arcus"
+primary_market = "ANT-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:ANT"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1011
+
+[[pairs]]
+pair_id = "arcus_xyz_cbrs"
+primary_venue = "arcus"
+primary_market = "CBRS-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:CBRS"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1037
+
+[[pairs]]
+pair_id = "arcus_xyz_skhy"
+primary_venue = "arcus"
+primary_market = "SKHY-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:SKHY"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1017
+
+[[pairs]]
+pair_id = "arcus_xyz_gme"
+primary_venue = "arcus"
+primary_market = "GME-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:GME"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1038
+
+[[pairs]]
+pair_id = "arcus_xyz_crwv"
+primary_venue = "arcus"
+primary_market = "CRWV-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:CRWV"
+first_leg_override = "hedge"
+entry_bp = 10.5
+shm_symbol_id = 1021
