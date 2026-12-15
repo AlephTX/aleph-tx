@@ -631,6 +631,7 @@ pub(super) async fn maintain_portfolio_cancel_lease<C: Clock>(
                 shared.consecutive_lease_errors = 0;
                 shared.last_lease_recovery_mono_ns = None;
                 shared.arcus_order_rate_limited = false;
+                let _ = shared.order_budget.record_success("arcus");
             }
             Err(err) => {
                 let err_msg = format!("{err:#}");
@@ -686,6 +687,8 @@ pub(super) async fn maintain_portfolio_cancel_lease<C: Clock>(
                 Ok(batch) => {
                     shared.consecutive_lease_errors = 0;
                     shared.last_lease_recovery_mono_ns = None;
+                    shared.arcus_order_rate_limited = false;
+                    let _ = shared.order_budget.record_success("arcus");
                     tracing::info!("portfolio_cancel_lease_recovered");
                     Ok(Some(batch))
                 }

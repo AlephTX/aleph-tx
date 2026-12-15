@@ -1,4 +1,6 @@
-use super::super::metrics::{compute_realized_pair_edge_bps, should_use_passive_leg1_exit};
+use super::super::metrics::{
+    PassiveExitEval, compute_realized_pair_edge_bps, should_use_passive_leg1_exit,
+};
 use super::PairBasisCoordinator;
 use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueKind, VenueMarketSpec};
@@ -233,22 +235,34 @@ async fn passive_exit_bypasses_alo_into_ioc_on_deep_convergence_and_rests_on_mar
     let deep_h = book(t0, "99.99", "100.00");
     assert!(!should_use_passive_leg1_exit(
         &cfg,
-        LegRole::Hedge,
-        true,
-        true,
-        false,
-        &deep_p,
-        &deep_h,
+        PassiveExitEval {
+            first_leg: LegRole::Hedge,
+            first_buy: true,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &deep_p,
+            hedge_book: &deep_h,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10004, 2),
+            primary_price_scale: Decimal::ONE,
+        },
     ));
     let marginal_p = book(t0, "100.005", "100.015");
     assert!(should_use_passive_leg1_exit(
         &cfg,
-        LegRole::Hedge,
-        true,
-        true,
-        false,
-        &marginal_p,
-        &deep_h,
+        PassiveExitEval {
+            first_leg: LegRole::Hedge,
+            first_buy: true,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &marginal_p,
+            hedge_book: &deep_h,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10004, 2),
+            primary_price_scale: Decimal::ONE,
+        },
     ));
     cfg.passive_exit_ioc_bypass_edge_bp = Some(f64::NAN);
     assert!(cfg.validate().is_err());
@@ -648,4 +662,96 @@ fn p0_5_validate_rejects_bulk_first_leg_passive_exit_wait() {
     cfg.first_leg_override = Some(LegRole::Primary);
     cfg.passive_exit_wait_ms = 0;
     assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
+    let primary = spec(VenueKind::TradeXyz, "xyz:SNDK");
+    let hedge = spec(VenueKind::Entropy, "io:SNDK");
+    let mut cfg = mk_test_cfg("sndk_l2_vwap", primary, hedge, false);
+    cfg.passive_exit_wait_ms = 3_500;
+    cfg.passive_exit_ioc_bypass_edge_bp = Some(2.0);
+    let t0 = 1_700_000_000_000_u64;
+
+    // Primary L1 is deep at 100.04 bid; Hedge L1 shows a tiny 0.01-share mirage at 100.00 ask
+    // (+4.0 bp L1) while the remaining size sits at 100.09 ask (-4.55 bp true L2 VWAP for 0.20).
+    let deep_primary = book(t0, "100.04", "100.05");
+    let thin_hedge = NormalizedLegBook {
+        source_ms: t0,
+        receipt_ms: t0,
+        bid_px: "99.98".parse().unwrap(),
+        bid_sz: Decimal::new(1, 0),
+        ask_px: "100.00".parse().unwrap(),
+        ask_sz: Decimal::new(1, 2),
+        bids: vec![("99.98".parse().unwrap(), Decimal::new(1, 0))],
+        asks: vec![
+            ("100.00".parse().unwrap(), Decimal::new(1, 2)),
+            ("100.09".parse().unwrap(), Decimal::new(1, 0)),
+        ],
+    };
+    // Must stay passive (true) rather than bypassing ALO into a -4.55 bp L2 sweep.
+    assert!(should_use_passive_leg1_exit(
+        &cfg,
+        PassiveExitEval {
+            first_leg: LegRole::Primary,
+            first_buy: false,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &deep_primary,
+            hedge_book: &thin_hedge,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10010, 2),
+            primary_price_scale: Decimal::ONE,
+        },
+    ));
+    // Insufficient L2 depth within limit must also keep passive ALO.
+    assert!(should_use_passive_leg1_exit(
+        &cfg,
+        PassiveExitEval {
+            first_leg: LegRole::Primary,
+            first_buy: false,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &deep_primary,
+            hedge_book: &thin_hedge,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10002, 2),
+            primary_price_scale: Decimal::ONE,
+        },
+    ));
+    // When full 0.20 size clears L2 VWAP >= 2.0 bp (with FX scale applied), IOC bypass fires.
+    let deep_hedge = book(t0, "99.98", "100.00");
+    assert!(!should_use_passive_leg1_exit(
+        &cfg,
+        PassiveExitEval {
+            first_leg: LegRole::Hedge,
+            first_buy: true,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &deep_primary,
+            hedge_book: &deep_hedge,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10004, 2),
+            primary_price_scale: Decimal::ONE,
+        },
+    ));
+    // Adverse FX scale compressing VWAP edge below 2.0 bp must keep passive ALO.
+    assert!(should_use_passive_leg1_exit(
+        &cfg,
+        PassiveExitEval {
+            first_leg: LegRole::Hedge,
+            first_buy: true,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &deep_primary,
+            hedge_book: &deep_hedge,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10004, 2),
+            primary_price_scale: Decimal::new(9997, 4),
+        },
+    ));
 }

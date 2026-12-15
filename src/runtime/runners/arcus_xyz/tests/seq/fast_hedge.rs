@@ -349,6 +349,20 @@ async fn portfolio_cancel_lease_recovers_after_transient_schedule_failure() {
     let mut mids = BTreeMap::new();
     mids.insert(handles.arc_market.market_id, d("100.0"));
 
+    // Seed Arcus order budget 1 strike below halt so we prove DMS recovery resets the streak
+    // via `order_budget.record_success("arcus")` and clears `arcus_order_rate_limited`.
+    let max_rl = cfg.order_budget.max_consecutive_rate_limits_before_halt;
+    assert!(max_rl >= 2);
+    for _ in 0..(max_rl - 1) {
+        assert!(
+            !shared
+                .order_budget
+                .record_rate_limit(clock.now_unix_ms(), "arcus", None)
+                .unwrap()
+        );
+    }
+    shared.arcus_order_rate_limited = true;
+
     // Lease starts unarmed -> first renewal hits 503 -> invalidates -> immediately runs recovery
     // (cancel_all -> open_orders -> account batch -> mark_reconciled -> scheduleCancel 200 OK)!
     let recovered_batch =
@@ -368,6 +382,49 @@ async fn portfolio_cancel_lease_recovers_after_transient_schedule_failure() {
         "DMS lease must allow new exposure immediately after recovery"
     );
     assert_eq!(shared.consecutive_lease_errors, 0);
+    assert!(!shared.arcus_order_rate_limited);
+    assert!(
+        !shared
+            .order_budget
+            .record_rate_limit(clock.now_unix_ms(), "arcus", None)
+            .unwrap(),
+        "DMS recovery must reset consecutive Arcus rate-limit streak before halting"
+    );
+    assert!(!shared.order_budget.is_any_halted());
+    // Also verify direct renewal (`Ok(())`) resets the streak after re-priming near halt.
+    for _ in 0..(max_rl - 2) {
+        assert!(
+            !shared
+                .order_budget
+                .record_rate_limit(clock.now_unix_ms(), "arcus", None)
+                .unwrap()
+        );
+    }
+    shared.arcus_order_rate_limited = true;
+    shared.dms_supervisor = build_dms_supervisor(DmsLeaseSpec {
+        track_id: ARCUS_DMS_TRACK_ID,
+        venue_id: VenueId::ARCUS,
+        account_index: 0,
+        market_id: None,
+        policy: cfg.dms_preset.policy(),
+        max_daily_fires: 5,
+        today_utc_day: today,
+    })
+    .unwrap();
+    let direct_renew =
+        maintain_portfolio_cancel_lease(&p_cfg, &handles, &slots, &mut shared, &mut mids, &clock)
+            .await
+            .expect("direct DMS renewal must succeed once /v1/scheduleCancel is healthy");
+    assert!(direct_renew.is_none());
+    assert!(!shared.arcus_order_rate_limited);
+    assert!(
+        !shared
+            .order_budget
+            .record_rate_limit(clock.now_unix_ms(), "arcus", None)
+            .unwrap(),
+        "direct DMS renewal must reset consecutive Arcus rate-limit streak before halting"
+    );
+    assert!(!shared.order_budget.is_any_halted());
     // Empty Arcus openOrders must skip global cancelAllOrders (avoiding 429 account_partial).
     assert_eq!(mock.lock().unwrap().arc_cancel_all_hits, 0);
 

@@ -536,6 +536,7 @@ fn multivenue_zero_lighter_example_portfolio_config_validates_all_34_disjoint_sl
             c.primary.venue == VenueKind::TradeXyz
                 && c.hedge.venue == VenueKind::Entropy
                 && !a.requires_cross_stablecoin_peg
+                && c.first_leg_override == Some(crate::runtime::venue_port::LegRole::Hedge)
         })
         .count();
     let arcus_xyz_count = expanded

@@ -166,12 +166,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let passive_eligible = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
         let use_passive_first_leg = metrics::should_use_passive_leg1_exit(
             &self.cfg,
-            first_leg,
-            first_buy,
-            reduce_only,
-            timed_out,
-            eval_primary,
-            hedge_book,
+            metrics::PassiveExitEval {
+                first_leg,
+                first_buy,
+                reduce_only,
+                timed_out,
+                qty,
+                primary_book,
+                hedge_book,
+                primary_limit_px,
+                hedge_limit_px,
+                primary_price_scale,
+            },
         );
         if passive_eligible && !use_passive_first_leg {
             self.metrics.passive_exit_ioc_bypasses += 1;
