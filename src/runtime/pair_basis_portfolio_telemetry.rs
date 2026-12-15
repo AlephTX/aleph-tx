@@ -137,6 +137,7 @@ where
 pub(super) struct PortfolioTelemetry {
     sink: Option<TelemetrySink>,
     venue_accounts: BTreeMap<&'static str, (f64, f64)>,
+    venue_cooldowns: BTreeMap<&'static str, (u32, u64)>,
     session_start_equity: f64,
     last_snapshot: Option<Instant>,
 }
@@ -155,9 +156,64 @@ impl PortfolioTelemetry {
         Self {
             sink,
             venue_accounts: BTreeMap::new(),
+            venue_cooldowns: BTreeMap::new(),
             session_start_equity: 0.0,
             last_snapshot: None,
         }
+    }
+
+    /// Record a transient/429 error for a pair and arm exponential entry cooldown ONLY on the
+    /// implicated venue(s), keeping unrelated healthy venues trading at full speed.
+    pub(super) fn record_pair_error(
+        &mut self,
+        p_venue: &'static str,
+        h_venue: &'static str,
+        err_str: &str,
+        now_ms: u64,
+    ) -> u64 {
+        let lower = err_str.to_ascii_lowercase();
+        let rl = looks_like_rate_limit(&lower);
+        let p_hit = lower.contains(p_venue) || lower.contains("primary");
+        let h_hit = lower.contains(h_venue) || lower.contains("hedge");
+        let targets: &[&'static str] = match (p_hit, h_hit) {
+            (true, false) => &[p_venue],
+            (false, true) => &[h_venue],
+            _ => &[p_venue, h_venue],
+        };
+        let mut max_backoff = 0_u64;
+        for &v in targets {
+            let entry = self.venue_cooldowns.entry(v).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            let bo = transient_error_backoff_ms(entry.0, rl);
+            entry.1 = entry.1.max(now_ms.saturating_add(bo));
+            max_backoff = max_backoff.max(bo);
+        }
+        max_backoff
+    }
+
+    pub(super) fn record_venue_healthy(&mut self, venue: &'static str, now_ms: u64) {
+        if let Some(entry) = self.venue_cooldowns.get_mut(venue)
+            && now_ms >= entry.1
+        {
+            entry.0 = 0;
+        }
+    }
+
+    pub(super) fn venue_in_cooldown(&self, venue: &'static str, now_ms: u64) -> bool {
+        self.venue_cooldowns
+            .get(venue)
+            .is_some_and(|&(_, until)| now_ms < until)
+    }
+
+    pub(super) fn any_slot_uncooled<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        now_ms: u64,
+    ) -> bool {
+        coords.iter().any(|c| {
+            !self.venue_in_cooldown(c.config().primary.venue.as_str(), now_ms)
+                && !self.venue_in_cooldown(c.config().hedge.venue.as_str(), now_ms)
+        })
     }
 
     pub(super) fn record_venue_account(&mut self, venue: &'static str, acct: &VenueAccountState) {
@@ -392,6 +448,7 @@ mod tests {
         let mut tel = PortfolioTelemetry {
             sink: None,
             venue_accounts: BTreeMap::new(),
+            venue_cooldowns: BTreeMap::new(),
             session_start_equity: 0.0,
             last_snapshot: None,
         };
@@ -442,21 +499,52 @@ mod tests {
         assert_eq!(transient_error_backoff_ms(2, false), 500);
         assert_eq!(transient_error_backoff_ms(3, false), 1_000);
         assert_eq!(transient_error_backoff_ms(8, false), 15_000);
+
+        let mut tel = PortfolioTelemetry {
+            sink: None,
+            venue_accounts: BTreeMap::new(),
+            venue_cooldowns: BTreeMap::new(),
+            session_start_equity: 0.0,
+            last_snapshot: None,
+        };
+        let t0 = 1_700_000_000_000_u64;
+        // Primary Arcus 429 arms 2s cooldown on arcus ONLY; trade_xyz & entropy stay unblocked!
+        assert_eq!(
+            tel.record_pair_error(
+                "arcus",
+                "trade_xyz",
+                "failed to query primary venue account: HTTP 429",
+                t0
+            ),
+            2_000
+        );
+        assert!(tel.venue_in_cooldown("arcus", t0 + 500));
+        assert!(!tel.venue_in_cooldown("trade_xyz", t0 + 500));
+        assert!(!tel.venue_in_cooldown("entropy", t0 + 500));
+        // Second 429 scales to 4s; ambiguous error arms both legs of that pair, still not entropy.
+        assert_eq!(
+            tel.record_pair_error("arcus", "trade_xyz", "HTTP 429", t0 + 500),
+            4_000
+        );
+        assert!(tel.venue_in_cooldown("arcus", t0 + 4_400));
+        assert!(tel.venue_in_cooldown("trade_xyz", t0 + 2_400));
+        assert!(!tel.venue_in_cooldown("entropy", t0 + 500));
+        // Once cooldown elapses, healthy mark resets consecutive error escalation cleanly.
+        assert!(!tel.venue_in_cooldown("arcus", t0 + 4_500));
+        tel.record_venue_healthy("arcus", t0 + 4_500);
+        assert_eq!(
+            tel.record_pair_error("arcus", "trade_xyz", "primary HTTP 429", t0 + 5_000),
+            2_000
+        );
     }
 
-    #[tokio::test]
-    async fn portfolio_prioritizes_open_exits_then_highest_net_edge_across_heterogeneous_venues() {
-        use super::super::{
-            PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
-        };
-        use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
-        use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
-        use crate::strategy::basis_core::NormalizedLegBook;
-        use crate::strategy::pair_basis::PairBasisConfig;
-        use aleph_domain::{Clock, SystemClock};
-
-        let now = SystemClock.now_unix_ms();
-        let mk_spec = |venue: VenueKind, market: &str, ccy: &str, taker_bp: f64| VenueMarketSpec {
+    fn sim_spec(
+        venue: crate::runtime::venue_port::VenueKind,
+        market: &str,
+        ccy: &str,
+        taker_bp: f64,
+    ) -> crate::runtime::venue_port::VenueMarketSpec {
+        crate::runtime::venue_port::VenueMarketSpec {
             venue,
             market: market.to_owned(),
             asset_class: "equity".to_owned(),
@@ -471,98 +559,115 @@ mod tests {
             min_order_notional_usd: 10.0,
             shm_exchange_id: None,
             shm_symbol_id: None,
-        };
-        let mk_book = |bid: i64, ask: i64| {
-            NormalizedLegBook::from_l1(
-                now,
-                now,
-                Decimal::new(bid, 2),
-                Decimal::from(100),
-                Decimal::new(ask, 2),
-                Decimal::from(100),
-            )
-            .unwrap()
-        };
-        let mk_slot = |id: &str,
-                       p_spec: VenueMarketSpec,
-                       h_spec: VenueMarketSpec,
-                       entry_bp: f64,
-                       pb: NormalizedLegBook,
-                       hb: NormalizedLegBook| {
-            let cfg = PairBasisConfig {
-                pair_id: id.to_owned(),
-                primary: p_spec.clone(),
-                hedge: h_spec.clone(),
-                entry_bp,
-                exit_bp: 50.0,
-                max_entry_bp: 80.0,
-                persist_ms: 0,
-                post_trade_refresh_lock: false,
-                clip_usd: 20.0,
-                max_notional_usd: 40.0,
-                max_order_usd: 20.0,
-                max_total_notional_usd: 40.0,
-                max_hold_ms: 3_600_000,
-                max_book_age_ms: 5_000,
-                max_venue_clock_skew_ms: 5_000,
-                slippage_bps: 10.0,
-                orphan_unwind_slippage_bps: 25.0,
-                daily_loss_limit_pct: 0.05,
-                first_leg_override: None,
-                dual_taker_required: true,
-                cross_stablecoin_max_depeg_bps: 30.0,
-                cross_stablecoin_max_fx_age_ms: 60_000,
-                dry_run: false,
-                shm_bbo_path: None,
-                shm_depth_path: None,
-                leg1_edge_bounded_min_net_bps: None,
-                passive_exit_wait_ms: 0,
-                passive_exit_improve_inside_spread: false,
-                passive_exit_cancel_edge_floor_bps: 0.5,
-                passive_exit_ioc_bypass_edge_bp: None,
-                orphan_unwind_cooldown_ms: 0,
-            };
-            let p = SimVenuePort::new(p_spec, 100.0).unwrap();
-            let h = SimVenuePort::new(h_spec, 100.0).unwrap();
-            p.set_fast_book_max_age_ms(Some(5_000));
-            h.set_fast_book_max_age_ms(Some(5_000));
-            p.set_book(pb);
-            h.set_book(hb);
-            p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-            h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-            // Shutdown flatten fills.
-            p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-            h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-            (cfg, p, h)
-        };
+        }
+    }
 
-        // Slot 0 (listed first!): Arcus <-> TradeXYZ (6.30 bp RT fee), raw = +11.0 bp -> NET = +4.70 bp
-        let s0 = mk_slot(
+    fn sim_book(now: u64, bid: i64, ask: i64) -> crate::strategy::basis_core::NormalizedLegBook {
+        crate::strategy::basis_core::NormalizedLegBook::from_l1(
+            now,
+            now,
+            Decimal::new(bid, 2),
+            Decimal::from(100),
+            Decimal::new(ask, 2),
+            Decimal::from(100),
+        )
+        .unwrap()
+    }
+
+    fn sim_slot(
+        id: &str,
+        primary: crate::runtime::venue_port::VenueMarketSpec,
+        hedge: crate::runtime::venue_port::VenueMarketSpec,
+        entry_bp: f64,
+        pb: crate::strategy::basis_core::NormalizedLegBook,
+        hb: crate::strategy::basis_core::NormalizedLegBook,
+    ) -> (
+        crate::strategy::pair_basis::PairBasisConfig,
+        crate::runtime::venue_port::adapters::SimVenuePort,
+        crate::runtime::venue_port::adapters::SimVenuePort,
+    ) {
+        use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+        let cfg = crate::strategy::pair_basis::PairBasisConfig {
+            pair_id: id.to_owned(),
+            primary: primary.clone(),
+            hedge: hedge.clone(),
+            entry_bp,
+            exit_bp: 50.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 10.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: None,
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: false,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: None,
+            passive_exit_wait_ms: 0,
+            passive_exit_improve_inside_spread: false,
+            passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: None,
+            orphan_unwind_cooldown_ms: 0,
+        };
+        let p = SimVenuePort::new(primary, 100.0).unwrap();
+        let h = SimVenuePort::new(hedge, 100.0).unwrap();
+        p.set_fast_book_max_age_ms(Some(5_000));
+        h.set_fast_book_max_age_ms(Some(5_000));
+        p.set_book(pb);
+        h.set_book(hb);
+        for _ in 0..2 {
+            p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+            h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        }
+        (cfg, p, h)
+    }
+
+    #[tokio::test]
+    async fn portfolio_prioritizes_open_exits_then_highest_net_edge_across_heterogeneous_venues() {
+        use super::super::{
+            PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
+        };
+        use crate::runtime::venue_port::VenueKind;
+        use aleph_domain::{Clock, SystemClock};
+
+        let now = SystemClock.now_unix_ms();
+        // Slot 0: Arcus <-> TradeXYZ (6.30 bp RT fee), raw = +11.0 bp -> NET = +4.70 bp
+        let s0 = sim_slot(
             "arc_xyz_rklb",
-            mk_spec(VenueKind::Arcus, "RKLB-USD", "USDG", 2.25),
-            mk_spec(VenueKind::TradeXyz, "xyz:RKLB", "USDC", 0.90),
+            sim_spec(VenueKind::Arcus, "RKLB-USD", "USDG", 2.25),
+            sim_spec(VenueKind::TradeXyz, "xyz:RKLB", "USDC", 0.90),
             10.0,
-            mk_book(9999, 10000),
-            mk_book(10011, 10012),
+            sim_book(now, 9999, 10000),
+            sim_book(now, 10011, 10012),
         );
-        // Slot 1 (listed second!): TradeXYZ <-> Entropy (3.60 bp RT fee), raw = +10.0 bp -> NET = +6.40 bp!
-        // Lower raw bps than Slot 0, HIGHER net edge -> MUST win the scarce $20 portfolio cap!
-        let s1 = mk_slot(
+        // Slot 1: TradeXYZ <-> Entropy (3.60 bp RT fee), raw = +10.0 bp -> NET = +6.40 bp (wins cap!)
+        let s1 = sim_slot(
             "xyz_io_ewy",
-            mk_spec(VenueKind::TradeXyz, "xyz:EWY", "USDC", 0.90),
-            mk_spec(VenueKind::Entropy, "io:EWY", "USDC", 0.90),
+            sim_spec(VenueKind::TradeXyz, "xyz:EWY", "USDC", 0.90),
+            sim_spec(VenueKind::Entropy, "io:EWY", "USDC", 0.90),
             6.0,
-            mk_book(9999, 10000),
-            mk_book(10010, 10011),
+            sim_book(now, 9999, 10000),
+            sim_book(now, 10010, 10011),
         );
-        // Slot 2: outlier raw = +120 bp (> max_entry_bp = 80 bp) -> MUST be demoted!
-        let s2 = mk_slot(
+        // Slot 2: outlier raw = +120 bp (> max_entry_bp = 80 bp) -> demoted!
+        let s2 = sim_slot(
             "xyz_io_outlier",
-            mk_spec(VenueKind::TradeXyz, "xyz:SOXS", "USDC", 0.90),
-            mk_spec(VenueKind::Entropy, "io:SOXS", "USDC", 0.90),
+            sim_spec(VenueKind::TradeXyz, "xyz:SOXS", "USDC", 0.90),
+            sim_spec(VenueKind::Entropy, "io:SOXS", "USDC", 0.90),
             6.0,
-            mk_book(9999, 10000),
-            mk_book(10120, 10121),
+            sim_book(now, 9999, 10000),
+            sim_book(now, 10120, 10121),
         );
 
         let mut fx_fn = |_: &str, _: &str, ts: u64| {
@@ -572,43 +677,18 @@ mod tests {
                 observed_at_ms: ts,
             })
         };
-        let ranked = prioritize_slot_indices(
-            &[
-                PairBasisCoordinator::new(
-                    s0.0.clone(),
-                    s0.1.clone(),
-                    s0.2.clone(),
-                    200.0,
-                    20_000,
-                    None,
-                )
-                .unwrap(),
-                PairBasisCoordinator::new(
-                    s1.0.clone(),
-                    s1.1.clone(),
-                    s1.2.clone(),
-                    200.0,
-                    20_000,
-                    None,
-                )
-                .unwrap(),
-                PairBasisCoordinator::new(
-                    s2.0.clone(),
-                    s2.1.clone(),
-                    s2.2.clone(),
-                    200.0,
-                    20_000,
-                    None,
-                )
-                .unwrap(),
-            ],
-            now,
-            &mut fx_fn,
+        let coords: Vec<_> = [&s0, &s1, &s2]
+            .into_iter()
+            .map(|(c, p, h)| {
+                PairBasisCoordinator::new(c.clone(), p.clone(), h.clone(), 200.0, 20_000, None)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            prioritize_slot_indices(&coords, now, &mut fx_fn),
+            vec![1, 0, 2]
         );
-        assert_eq!(ranked, vec![1, 0, 2]);
 
-        // End-to-end portfolio loop with scarce $25 portfolio cap (fits ONLY ONE $20 clip!):
-        // Slot 1 (xyz_io_ewy, +6.40 bp net) MUST capture the $20 budget while Slot 0 stays flat.
         let state_dir = std::env::temp_dir().join(format!("pb-rank-{}", uuid::Uuid::new_v4()));
         let opts = PairBasisRunOptions {
             env_files: Vec::new(),
@@ -642,6 +722,74 @@ mod tests {
         assert_eq!(rep.pairs[0].metrics.executed_entries, 0);
         assert_eq!(rep.pairs[1].metrics.executed_entries, 1);
         assert_eq!(rep.pairs[2].metrics.executed_entries, 0);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn venue_reconcile_fault_cools_faulted_venue_without_stalling_healthy_venues() {
+        use super::super::{
+            PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
+        };
+        use crate::runtime::venue_port::VenueKind;
+        use aleph_domain::{Clock, SystemClock};
+
+        let now = SystemClock.now_unix_ms();
+        let s_arc = sim_slot(
+            "arc_xyz_rklb",
+            sim_spec(VenueKind::Arcus, "RKLB-USD", "USDG", 2.25),
+            sim_spec(VenueKind::TradeXyz, "xyz:RKLB", "USDC", 0.9),
+            10.0,
+            sim_book(now, 9999, 10000),
+            sim_book(now, 10015, 10016),
+        );
+        let s_io = sim_slot(
+            "xyz_io_ewy",
+            sim_spec(VenueKind::TradeXyz, "xyz:EWY", "USDC", 0.9),
+            sim_spec(VenueKind::Entropy, "io:EWY", "USDC", 0.9),
+            6.0,
+            sim_book(now, 9999, 10000),
+            sim_book(now, 10015, 10016),
+        );
+        let arc_port = s_arc.1.clone();
+        let state_dir = std::env::temp_dir().join(format!("pb-iso-{}", uuid::Uuid::new_v4()));
+        let opts = PairBasisRunOptions {
+            env_files: Vec::new(),
+            state_dir: state_dir.clone(),
+            confirm_live_canary: true,
+            poll_ms: 5,
+            reconcile_interval_ms: 15,
+            max_duration_secs: Some(1),
+        };
+        let latch = ShutdownLatch::new();
+        let latch_c = latch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            arc_port.fail_next_account_queries(1);
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            latch_c.trigger();
+        });
+        let rep = run_guarded_portfolio_loop_with_caps(
+            "venue_iso",
+            PortfolioRiskCaps {
+                portfolio_max_notional_usd: 100.0,
+                max_venue_margin_util: 0.70,
+                max_venue_leverage: 1.5,
+            },
+            vec![s_arc, s_io],
+            &opts,
+            latch,
+            |_, _, ts| {
+                Some(FxQuote {
+                    primary_usd: 1.0,
+                    hedge_usd: 1.0,
+                    observed_at_ms: ts,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(rep.all_clean_shutdown_verified);
+        assert!(rep.pairs[1].metrics.executed_entries >= 1);
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

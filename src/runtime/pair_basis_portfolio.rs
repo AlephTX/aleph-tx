@@ -405,6 +405,8 @@ where
             let p_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, p_venue);
             let h_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, h_venue);
             let allow_new_entry = agg_notional + clip <= portfolio_max_notional_usd + 1e-6
+                && !telemetry.venue_in_cooldown(p_venue, now_ms)
+                && !telemetry.venue_in_cooldown(h_venue, now_ms)
                 && telemetry.venue_allows_entry(
                     p_venue,
                     p_open,
@@ -451,8 +453,10 @@ where
                     tick_had_err = true;
                     let err_str = format!("{err:#}");
                     tick_rate_limited |= telemetry::looks_like_rate_limit(&err_str);
+                    let venue_bo = telemetry.record_pair_error(p_venue, h_venue, &err_str, now_ms);
                     tracing::warn!(
                         pair_id = %coords[idx].config().pair_id,
+                        venue_cooldown_ms = venue_bo,
                         error = %err_str,
                         "pair_basis_portfolio slot tick failed"
                     );
@@ -468,15 +472,10 @@ where
             if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
                 break "step_error_limit".to_owned();
             }
-            extra_backoff_ms =
-                telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited);
-            tracing::warn!(
-                portfolio_id,
-                consecutive_step_err,
-                rate_limited = tick_rate_limited,
-                backoff_ms = extra_backoff_ms,
-                "pair_basis_portfolio backing off after transient slot error"
-            );
+            if !telemetry.any_slot_uncooled(&coords, now_ms) {
+                extra_backoff_ms =
+                    telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited);
+            }
         } else {
             consecutive_step_err = 0;
         }
@@ -484,25 +483,37 @@ where
         if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
             last_reconcile = Instant::now();
             let mut rec_err = None;
+            let rec_now = SystemClock.now_unix_ms();
             for c in &mut coords {
-                match c.reconcile_from_venues(SystemClock.now_unix_ms()).await {
+                let (pv, hv) = (
+                    c.config().primary.venue.as_str(),
+                    c.config().hedge.venue.as_str(),
+                );
+                match c.reconcile_from_venues(rec_now).await {
                     Ok((p_acct, h_acct)) => {
-                        telemetry.record_venue_account(c.config().primary.venue.as_str(), &p_acct);
-                        telemetry.record_venue_account(c.config().hedge.venue.as_str(), &h_acct);
+                        telemetry.record_venue_account(pv, &p_acct);
+                        telemetry.record_venue_account(hv, &h_acct);
+                        telemetry.record_venue_healthy(pv, rec_now);
+                        telemetry.record_venue_healthy(hv, rec_now);
                     }
                     Err(err) => {
-                        rec_err = Some(format!("{}:{err}", c.config().pair_id));
-                        break;
+                        let msg = format!("{}:{err}", c.config().pair_id);
+                        let _ = telemetry.record_pair_error(pv, hv, &msg, rec_now);
+                        if rec_err.is_none() {
+                            rec_err = Some(msg);
+                        }
                     }
                 }
             }
             if let Some(err_str) = rec_err {
                 consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
                 let rl = telemetry::looks_like_rate_limit(&err_str);
-                extra_backoff_ms = extra_backoff_ms.max(telemetry::transient_error_backoff_ms(
-                    consecutive_reconcile_err,
-                    rl,
-                ));
+                if !telemetry.any_slot_uncooled(&coords, rec_now) {
+                    extra_backoff_ms = extra_backoff_ms.max(telemetry::transient_error_backoff_ms(
+                        consecutive_reconcile_err,
+                        rl,
+                    ));
+                }
                 tracing::warn!(
                     portfolio_id,
                     consecutive_reconcile_err,
