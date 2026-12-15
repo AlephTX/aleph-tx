@@ -388,13 +388,8 @@ where
         let now_ms = SystemClock.now_unix_ms();
         let regime = session_regime_at(now_ms);
 
-        // Prioritize slots holding open inventory (exits/reduces) before flat entry candidates.
-        let mut order: Vec<usize> = (0..coords.len()).collect();
-        order.sort_by_key(|&i| {
-            let open = !coords[i].core().inv_primary().is_zero()
-                || !coords[i].core().inv_hedge().is_zero();
-            (!open, i)
-        });
+        // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
+        let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
 
         let mut tick_had_err = false;
         let mut tick_rate_limited = false;
@@ -535,20 +530,23 @@ where
                 .iter()
                 .map(PairBasisCoordinator::open_notional_usd)
                 .sum();
-            let (ticks, book_errs, sig_en, sig_ex, ex_en, ex_ex, unwinds, cooldowns) =
-                coords.iter().fold((0_u64, 0, 0, 0, 0, 0, 0, 0), |acc, c| {
-                    let m = c.metrics();
-                    (
-                        acc.0 + m.ticks,
-                        acc.1 + m.book_errors,
-                        acc.2 + m.signals_enter,
-                        acc.3 + m.signals_exit,
-                        acc.4 + m.executed_entries,
-                        acc.5 + m.executed_exits,
-                        acc.6 + m.orphan_unwinds,
-                        acc.7 + m.cooldown_blocks,
-                    )
-                });
+            let (ticks, book_errs, sig_en, sig_ex, ex_en, ex_ex, bypasses, unwinds, cooldowns) =
+                coords
+                    .iter()
+                    .fold((0_u64, 0, 0, 0, 0, 0, 0, 0, 0), |acc, c| {
+                        let m = c.metrics();
+                        (
+                            acc.0 + m.ticks,
+                            acc.1 + m.book_errors,
+                            acc.2 + m.signals_enter,
+                            acc.3 + m.signals_exit,
+                            acc.4 + m.executed_entries,
+                            acc.5 + m.executed_exits,
+                            acc.6 + m.passive_exit_ioc_bypasses,
+                            acc.7 + m.orphan_unwinds,
+                            acc.8 + m.cooldown_blocks,
+                        )
+                    });
             tracing::info!(
                 portfolio_id,
                 pair_count = coords.len(),
@@ -563,6 +561,7 @@ where
                 signals_exit = sig_ex,
                 executed_entries = ex_en,
                 executed_exits = ex_ex,
+                passive_exit_ioc_bypasses = bypasses,
                 orphan_unwinds = unwinds,
                 cooldown_blocks = cooldowns,
                 "pair_basis_portfolio_heartbeat"
