@@ -2,7 +2,8 @@
 # Shared by the source installer and the self-contained rollback command.
 managed_units=(
   aleph-tx-feeder.service aleph-tx-monitor.service aleph-tx-live.service
-  aleph-tx-arcus-xyz.service aleph-tx-flywheel.service aleph-tx-alert@.service
+  aleph-tx-arcus-xyz.service aleph-tx-pair-basis.service
+  aleph-tx-flywheel.service aleph-tx-alert@.service
   aleph-tx-flywheel.timer aleph-perp-capture-crypto.service
   aleph-perp-capture-rwa.service aleph-perp-capture-bulk.service
 )

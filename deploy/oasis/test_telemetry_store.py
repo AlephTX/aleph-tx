@@ -1806,14 +1806,20 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
     def test_install_portable_rpath_prereg_and_cpu_affinity_layout(self):
         oasis_dir = Path(__file__).resolve().parent
         install_src = (oasis_dir / "install.sh").read_text(encoding="utf-8")
+        release_state_src = (oasis_dir / "release-state.sh").read_text(encoding="utf-8")
         self.assertIn("/etc/aleph-tx/prereg", install_src)
         self.assertIn("${ALEPH_VERIFY_PORTABLE_RPATH:-1}", install_src)
+        self.assertIn("pair_basis", install_src)
+        self.assertIn("aleph-tx-pair-basis.service", release_state_src)
 
         live_unit = (oasis_dir / "aleph-tx-live.service").read_text(encoding="utf-8")
         arcus_unit = (oasis_dir / "aleph-tx-arcus-xyz.service").read_text(encoding="utf-8")
+        pair_unit = (oasis_dir / "aleph-tx-pair-basis.service").read_text(encoding="utf-8")
         self.assertIn("CPUAffinity=1", live_unit)
         self.assertIn("CPUAffinity=2", arcus_unit)
         self.assertNotIn("CPUAffinity=1\n", arcus_unit)
+        self.assertIn("CPUAffinity=2", pair_unit)
+        self.assertNotIn("CPUAffinity=1\n", pair_unit)
 
     def test_ingest_tracks_corrupt_lines_and_truncated_files_strictly_on_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:

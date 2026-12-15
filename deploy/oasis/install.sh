@@ -110,7 +110,7 @@ verify_release_sha256sums() {
     return 1
   fi
   local required_bin
-  for required_bin in feeder-app perp-capture arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm; do
+  for required_bin in feeder-app perp-capture arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm; do
     if [[ -L "$rel_dir/bin/$required_bin" || ! -f "$rel_dir/bin/$required_bin" ]]; then
       printf 'SHA256SUMS verification failed: missing required binary bin/%s in %s\n' "$required_bin" "$rel_dir" >&2
       return 1
@@ -347,7 +347,7 @@ run_priv chmod 0755 "$stage"
 run_priv mv "$stage" "$dest"
 run_priv install -d -m 0755 "$dest/bin" "$dest/lib" "$dest/dashboard" "$dest/examples" "$dest/scripts" "$dest/systemd"
 
-release_bins=(arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm)
+release_bins=(arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm)
 if [[ -f target/release/track01_track02_shadow ]]; then
   release_bins+=(track01_track02_shadow)
 fi
