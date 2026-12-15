@@ -732,4 +732,67 @@ mod tests {
         assert_eq!(p_orders.len(), 2);
         assert_eq!(p_orders[1].tif, OrderTimeInForce::PostOnly);
     }
+
+    #[tokio::test]
+    async fn dispatch_leg_wraps_submit_error_with_leg_role_and_venue_id() {
+        let primary = spec(VenueKind::Arcus, "RKLB-USD");
+        let hedge = spec(VenueKind::TradeXyz, "xyz:RKLB");
+        let cfg = PairBasisConfig {
+            pair_id: "rklb_err_ctx".to_owned(),
+            primary: primary.clone(),
+            hedge: hedge.clone(),
+            entry_bp: 10.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: Some(super::LegRole::Primary),
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: false,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: None,
+            passive_exit_wait_ms: 0,
+            passive_exit_improve_inside_spread: false,
+            passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: None,
+            orphan_unwind_cooldown_ms: 0,
+        };
+        let p = SimVenuePort::new(primary, 100.0).unwrap();
+        let h = SimVenuePort::new(hedge, 100.0).unwrap();
+        let t0 = 1_700_000_000_000_u64;
+        p.set_book(book(t0, "99.98", "100.00"));
+        h.set_book(book(t0, "100.20", "100.22"));
+        p.push_outcome(SimOrderOutcome::SubmitError(
+            "HTTP 429 Too Many Requests".to_owned(),
+        ));
+        let mut coord = PairBasisCoordinator::new(cfg, p, h, 200.0, 20_000, None).unwrap();
+        let fx = crate::strategy::pair_basis::FxQuote {
+            primary_usd: 1.0,
+            hedge_usd: 1.0,
+            observed_at_ms: t0,
+        };
+        let err = coord
+            .step(t0, Some(fx), SessionRegime::UsRth)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("primary venue (arcus) submit_order failed"),
+            "{msg}"
+        );
+        assert!(msg.contains("HTTP 429"), "{msg}");
+    }
 }

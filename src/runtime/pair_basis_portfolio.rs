@@ -375,6 +375,7 @@ where
     let mut last_heartbeat = started;
     let mut consecutive_reconcile_err = 0_u32;
     let mut consecutive_step_err = 0_u32;
+    let mut slot_retry_after_ms = vec![0_u64; coords.len()];
 
     let stop_reason = loop {
         if shutdown.is_triggered() {
@@ -392,21 +393,28 @@ where
         let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
 
         let mut tick_had_err = false;
+        let mut tick_systemic_err = false;
         let mut tick_rate_limited = false;
         let mut halted_reason: Option<String> = None;
         for idx in order {
+            if now_ms < slot_retry_after_ms[idx] {
+                continue;
+            }
             let agg_notional: f64 = coords
                 .iter()
                 .map(PairBasisCoordinator::open_notional_usd)
                 .sum();
             let clip = coords[idx].config().clip_usd;
-            let p_venue = coords[idx].config().primary.venue.as_str();
-            let h_venue = coords[idx].config().hedge.venue.as_str();
+            let (p_venue, h_venue) = (
+                coords[idx].config().primary.venue.as_str(),
+                coords[idx].config().hedge.venue.as_str(),
+            );
             let p_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, p_venue);
             let h_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, h_venue);
-            let allow_new_entry = agg_notional + clip <= portfolio_max_notional_usd + 1e-6
-                && !telemetry.venue_in_cooldown(p_venue, now_ms)
-                && !telemetry.venue_in_cooldown(h_venue, now_ms)
+            let slot_cooled = telemetry.venue_in_cooldown(p_venue, now_ms)
+                || telemetry.venue_in_cooldown(h_venue, now_ms);
+            let allow_new_entry = !slot_cooled
+                && agg_notional + clip <= portfolio_max_notional_usd + 1e-6
                 && telemetry.venue_allows_entry(
                     p_venue,
                     p_open,
@@ -451,9 +459,13 @@ where
                 }
                 Err(err) => {
                     tick_had_err = true;
+                    if !slot_cooled {
+                        tick_systemic_err = true;
+                    }
                     let err_str = format!("{err:#}");
                     tick_rate_limited |= telemetry::looks_like_rate_limit(&err_str);
                     let venue_bo = telemetry.record_pair_error(p_venue, h_venue, &err_str, now_ms);
+                    slot_retry_after_ms[idx] = now_ms.saturating_add(venue_bo.min(1_000));
                     tracing::warn!(
                         pair_id = %coords[idx].config().pair_id,
                         venue_cooldown_ms = venue_bo,
@@ -467,16 +479,17 @@ where
             break reason;
         }
         let mut extra_backoff_ms = 0_u64;
-        if tick_had_err {
+        let all_cooled = !telemetry.any_slot_uncooled(&coords, now_ms);
+        if tick_systemic_err || (tick_had_err && all_cooled) {
             consecutive_step_err = consecutive_step_err.saturating_add(1);
             if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
                 break "step_error_limit".to_owned();
             }
-            if !telemetry.any_slot_uncooled(&coords, now_ms) {
+            if all_cooled {
                 extra_backoff_ms =
                     telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited);
             }
-        } else {
+        } else if !tick_had_err {
             consecutive_step_err = 0;
         }
 
@@ -541,23 +554,10 @@ where
                 .iter()
                 .map(PairBasisCoordinator::open_notional_usd)
                 .sum();
-            let (ticks, book_errs, sig_en, sig_ex, ex_en, ex_ex, bypasses, unwinds, cooldowns) =
-                coords
-                    .iter()
-                    .fold((0_u64, 0, 0, 0, 0, 0, 0, 0, 0), |acc, c| {
-                        let m = c.metrics();
-                        (
-                            acc.0 + m.ticks,
-                            acc.1 + m.book_errors,
-                            acc.2 + m.signals_enter,
-                            acc.3 + m.signals_exit,
-                            acc.4 + m.executed_entries,
-                            acc.5 + m.executed_exits,
-                            acc.6 + m.passive_exit_ioc_bypasses,
-                            acc.7 + m.orphan_unwinds,
-                            acc.8 + m.cooldown_blocks,
-                        )
-                    });
+            let sum_u64 = |f: fn(&PairBasisMetrics) -> u64| -> u64 {
+                coords.iter().map(|c| f(c.metrics())).sum()
+            };
+            let est_fees: f64 = coords.iter().map(|c| c.metrics().total_est_fees_usd).sum();
             tracing::info!(
                 portfolio_id,
                 pair_count = coords.len(),
@@ -566,15 +566,17 @@ where
                 equity_usd = (telemetry.total_equity_usd() * 100.0).round() / 100.0,
                 available_margin_usd =
                     (telemetry.total_available_margin_usd() * 100.0).round() / 100.0,
-                ticks,
-                book_errs,
-                signals_enter = sig_en,
-                signals_exit = sig_ex,
-                executed_entries = ex_en,
-                executed_exits = ex_ex,
-                passive_exit_ioc_bypasses = bypasses,
-                orphan_unwinds = unwinds,
-                cooldown_blocks = cooldowns,
+                ticks = sum_u64(|m| m.ticks),
+                book_errs = sum_u64(|m| m.book_errors),
+                signals_enter = sum_u64(|m| m.signals_enter),
+                signals_exit = sum_u64(|m| m.signals_exit),
+                executed_entries = sum_u64(|m| m.executed_entries),
+                executed_exits = sum_u64(|m| m.executed_exits),
+                passive_exit_fills = sum_u64(|m| m.passive_exit_fills),
+                passive_exit_ioc_bypasses = sum_u64(|m| m.passive_exit_ioc_bypasses),
+                total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
+                orphan_unwinds = sum_u64(|m| m.orphan_unwinds),
+                cooldown_blocks = sum_u64(|m| m.cooldown_blocks),
                 "pair_basis_portfolio_heartbeat"
             );
         }

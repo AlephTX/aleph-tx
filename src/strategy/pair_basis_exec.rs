@@ -210,10 +210,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         };
         // Journal-before-wire: refuse dispatch if durable write fails.
         self.journal_pending(leg, &req, now_ms)?;
-        let res = match leg {
-            LegRole::Primary => self.primary.submit_order(&req).await?,
-            LegRole::Hedge => self.hedge.submit_order(&req).await?,
+        let venue_id = match leg {
+            LegRole::Primary => self.cfg.primary.venue.as_str(),
+            LegRole::Hedge => self.cfg.hedge.venue.as_str(),
         };
+        let res = match leg {
+            LegRole::Primary => self.primary.submit_order(&req).await,
+            LegRole::Hedge => self.hedge.submit_order(&req).await,
+        }
+        .with_context(|| format!("{} venue ({venue_id}) submit_order failed", leg.as_str()))?;
         if !matches!(
             res.status,
             VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting

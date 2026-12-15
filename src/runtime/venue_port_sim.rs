@@ -18,6 +18,8 @@ pub enum SimOrderOutcome {
     FillFull,
     FillRatio(Decimal),
     Reject(String),
+    /// Injected transport / HTTP error (e.g. HTTP 429) returned as `Err(anyhow!(...))`.
+    SubmitError(String),
     UncertainTimeout,
     /// Rests on the book, then fills passively after `after_polls` terminal-status queries.
     RestThenFill {
@@ -357,6 +359,7 @@ impl VenuePort for SimVenuePort {
                 avg_fill_price: None,
                 reason: Some(msg),
             }),
+            SimOrderOutcome::SubmitError(msg) => bail!("{msg}"),
             SimOrderOutcome::UncertainTimeout => Ok(VenueOrderResult {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: None,
