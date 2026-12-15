@@ -243,6 +243,12 @@ pub struct PairBasisConfig {
     /// Optional floor exit edge (bps, `<= exit_bp`) reached at `hold_ms >= max_hold_ms`.
     #[serde(default)]
     pub exit_taper_floor_bp: Option<f64>,
+    /// Optional minimum FX-normalized L2-VWAP crossing exit edge (bps, gross before fees)
+    /// required to execute a `max_hold_ms` timeout IOC exit before the 2x hard cap
+    /// (`hold_ms >= max_hold_ms.saturating_mul(2)`). Prevents forced off-RTH time stops from
+    /// dumping delta-neutral hedges across blown-out spreads; emergency flattens remain exempt.
+    #[serde(default)]
+    pub timeout_exit_min_edge_bp: Option<f64>,
     /// Optional causal entry hurdle surcharge proportional to simultaneous top-of-book spread sum.
     #[serde(default)]
     pub spread_cost_entry_coeff: f64,
@@ -369,6 +375,12 @@ impl PairBasisConfig {
             _ => anyhow::bail!(
                 "exit_taper_start_ms and exit_taper_floor_bp must both be set or both omitted"
             ),
+        }
+        if let Some(min_timeout_bp) = self.timeout_exit_min_edge_bp {
+            ensure!(
+                min_timeout_bp.is_finite() && (-100.0..=self.exit_bp).contains(&min_timeout_bp),
+                "timeout_exit_min_edge_bp must be finite and in [-100, exit_bp]"
+            );
         }
         ensure!(
             self.spread_cost_entry_coeff.is_finite()
@@ -534,6 +546,7 @@ pub struct PairBasisMetrics {
     pub executed_exits: u64,
     pub passive_exit_fills: u64,
     pub passive_exit_ioc_bypasses: u64,
+    pub timeout_exit_deferrals: u64,
     pub total_est_fees_usd: f64,
     pub orphan_unwinds: u64,
     pub cooldown_blocks: u64,
@@ -658,6 +671,7 @@ mod toxicity_wiring_tests {
             orphan_unwind_cooldown_ms: 0,
             exit_taper_start_ms: None,
             exit_taper_floor_bp: None,
+            timeout_exit_min_edge_bp: None,
             spread_cost_entry_coeff: 0.5,
             toxicity_guard: BasisToxicityGuardConfig {
                 enabled: true,

@@ -197,6 +197,7 @@ fn sim_slot(
         orphan_unwind_cooldown_ms: 0,
         exit_taper_start_ms: None,
         exit_taper_floor_bp: None,
+        timeout_exit_min_edge_bp: None,
         spread_cost_entry_coeff: 0.0,
         toxicity_guard: Default::default(),
     };

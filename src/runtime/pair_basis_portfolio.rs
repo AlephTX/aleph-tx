@@ -484,6 +484,7 @@ where
                 executed_exits = sum_u64(|m| m.executed_exits),
                 passive_exit_fills = sum_u64(|m| m.passive_exit_fills),
                 passive_exit_ioc_bypasses = sum_u64(|m| m.passive_exit_ioc_bypasses),
+                timeout_exit_deferrals = sum_u64(|m| m.timeout_exit_deferrals),
                 total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
                 orphan_unwinds = sum_u64(|m| m.orphan_unwinds),
                 cooldown_blocks = sum_u64(|m| m.cooldown_blocks),

@@ -131,15 +131,55 @@ pub(super) struct PassiveExitEval<'a> {
     pub(super) primary_price_scale: Decimal,
 }
 
+/// Compute the FX-normalized L2-VWAP crossing exit edge (bps, gross before fees) across BOTH legs
+/// for `eval.qty` within `(primary_limit_px, hedge_limit_px)` in each leg's native currency.
+/// Returns `None` when either leg lacks full displayed L2 depth within its limit price.
+#[must_use]
+pub(super) fn l2_crossing_exit_edge_bps(eval: PassiveExitEval<'_>) -> Option<f64> {
+    let primary_buy = match eval.first_leg {
+        LegRole::Primary => eval.first_buy,
+        LegRole::Hedge => !eval.first_buy,
+    };
+    let primary_vwap =
+        eval.primary_book
+            .vwap_within_limit(primary_buy, eval.primary_limit_px, eval.qty)?;
+    let hedge_vwap =
+        eval.hedge_book
+            .vwap_within_limit(!primary_buy, eval.hedge_limit_px, eval.qty)?;
+    let scale = if eval.primary_price_scale > Decimal::ZERO {
+        eval.primary_price_scale
+    } else {
+        Decimal::ONE
+    };
+    let (p_vwap, h_vwap, scale_f) = (
+        primary_vwap.to_f64()?,
+        hedge_vwap.to_f64()?,
+        scale.to_f64()?,
+    );
+    let p_eval = p_vwap * scale_f;
+    let (v1, v2) = match eval.first_leg {
+        LegRole::Primary => (p_eval, h_vwap),
+        LegRole::Hedge => (h_vwap, p_eval),
+    };
+    if !v1.is_finite() || !v2.is_finite() || v1 <= 0.0 || v2 <= 0.0 {
+        return None;
+    }
+    let edge_bp = if eval.first_buy {
+        (v2 - v1) / v1 * 10_000.0
+    } else {
+        (v1 - v2) / v1 * 10_000.0
+    };
+    edge_bp.is_finite().then_some(edge_bp)
+}
+
 /// Decide whether a paired order should rest a passive `PostOnly` Leg-1 exit quote instead of
 /// crossing immediately via IOC.
 ///
 /// Always returns `false` for entries, timed-out exits, or when `passive_exit_wait_ms == 0`.
-/// When `passive_exit_ioc_bypass_edge_bp` is configured, walks L2 depth across BOTH legs for
-/// `eval.qty` within `(primary_limit_px, hedge_limit_px)` in each leg's native currency and
-/// normalizes via `primary_price_scale`; only bypasses passive `PostOnly` into immediate dual-IOC
-/// when BOTH legs carry full L2 depth AND the true VWAP crossing exit edge is `>= threshold`
-/// (preventing thin L1 top-of-book mirages from triggering costly L2 sweep slippage).
+/// When `passive_exit_ioc_bypass_edge_bp` is configured, uses [`l2_crossing_exit_edge_bps`] so
+/// passive `PostOnly` is bypassed into immediate dual-IOC only when BOTH legs carry full L2 depth
+/// AND the true VWAP crossing exit edge is `>= threshold` (preventing thin L1 top-of-book mirages
+/// from triggering costly L2 sweep slippage).
 #[must_use]
 pub(super) fn should_use_passive_leg1_exit(
     cfg: &PairBasisConfig,
@@ -154,40 +194,5 @@ pub(super) fn should_use_passive_leg1_exit(
     else {
         return true;
     };
-    let primary_buy = match eval.first_leg {
-        LegRole::Primary => eval.first_buy,
-        LegRole::Hedge => !eval.first_buy,
-    };
-    let (Some(primary_vwap), Some(hedge_vwap)) = (
-        eval.primary_book
-            .vwap_within_limit(primary_buy, eval.primary_limit_px, eval.qty),
-        eval.hedge_book
-            .vwap_within_limit(!primary_buy, eval.hedge_limit_px, eval.qty),
-    ) else {
-        return true;
-    };
-    let scale = if eval.primary_price_scale > Decimal::ZERO {
-        eval.primary_price_scale
-    } else {
-        Decimal::ONE
-    };
-    let (Some(p_vwap), Some(h_vwap), Some(scale_f)) =
-        (primary_vwap.to_f64(), hedge_vwap.to_f64(), scale.to_f64())
-    else {
-        return true;
-    };
-    let p_eval = p_vwap * scale_f;
-    let (v1, v2) = match eval.first_leg {
-        LegRole::Primary => (p_eval, h_vwap),
-        LegRole::Hedge => (h_vwap, p_eval),
-    };
-    if !v1.is_finite() || !v2.is_finite() || v1 <= 0.0 || v2 <= 0.0 {
-        return true;
-    }
-    let ioc_edge_bp = if eval.first_buy {
-        (v2 - v1) / v1 * 10_000.0
-    } else {
-        (v1 - v2) / v1 * 10_000.0
-    };
-    !(ioc_edge_bp.is_finite() && ioc_edge_bp >= bypass_bp)
+    !l2_crossing_exit_edge_bps(eval).is_some_and(|edge| edge >= bypass_bp)
 }

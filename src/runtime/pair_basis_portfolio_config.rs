@@ -54,6 +54,8 @@ pub struct PairPortfolioSlotOverride {
     #[serde(default)]
     pub exit_taper_floor_bp: Option<f64>,
     #[serde(default)]
+    pub timeout_exit_min_edge_bp: Option<f64>,
+    #[serde(default)]
     pub spread_cost_entry_coeff: Option<f64>,
     #[serde(default)]
     pub toxicity_guard: Option<BasisToxicityGuardConfig>,
@@ -190,6 +192,9 @@ impl PairPortfolioConfig {
             }
             if let Some(v) = slot.exit_taper_floor_bp {
                 cfg.exit_taper_floor_bp = Some(v);
+            }
+            if let Some(v) = slot.timeout_exit_min_edge_bp {
+                cfg.timeout_exit_min_edge_bp = Some(v);
             }
             if let Some(v) = slot.spread_cost_entry_coeff {
                 cfg.spread_cost_entry_coeff = v;
