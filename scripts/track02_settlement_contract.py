@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from decimal import Decimal, Inexact, localcontext
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -249,9 +249,16 @@ def _reconcile_cycles(cycle_ledger: dict[str, Any], obligations: list[dict[str, 
         context.prec = 160
         context.traps[Inexact] = True
         for index, row in enumerate(cycles):
+            if not isinstance(row, dict):
+                return unreconciled
             open_ms = row.get("open_ms")
             close_ms = row.get("close_ms")
             cycle_index = row.get("cycle_index")
+            first_fill = row.get("first_fill_venue_ms")
+            opening_count = row.get("opening_count")
+            entries_filled = row.get("entries_filled")
+            raw_pnl = row.get("realized_pnl_usd")
+            raw_fee = row.get("fees_usd")
             if (
                 type(cycle_index) is not int
                 or cycle_index != index
@@ -259,20 +266,34 @@ def _reconcile_cycles(cycle_ledger: dict[str, Any], obligations: list[dict[str, 
                 or type(close_ms) is not int
                 or not 0 < open_ms <= close_ms
                 or previous_close_ms > open_ms
+                or type(first_fill) is not int
+                or not 0 < first_fill <= close_ms
+                or type(opening_count) is not int
+                or opening_count < 0
+                or type(entries_filled) is not int
+                or entries_filled < 0
+                or not isinstance(raw_pnl, (int, float, str))
+                or isinstance(raw_pnl, bool)
+                or not isinstance(raw_fee, (int, float, str))
+                or isinstance(raw_fee, bool)
             ):
                 return unreconciled
             previous_close_ms = close_ms
-            pnl = parse_decimal(str(row["realized_pnl_usd"]), "cycle realized_pnl_usd")
-            fee = parse_decimal(str(row["fees_usd"]), "cycle fees_usd")
+            try:
+                pnl = parse_decimal(str(raw_pnl), "cycle realized_pnl_usd")
+                fee = parse_decimal(str(raw_fee), "cycle fees_usd")
+                trade_net = pnl - fee
+            except (ValueError, DecimalException):
+                return unreconciled
             per_cycle.append(
                 dict(
                     cycle_index=cycle_index,
                     open_ms=open_ms,
-                    first_fill_venue_ms=ms(int(row["first_fill_venue_ms"])),
+                    first_fill_venue_ms=first_fill,
                     close_ms=close_ms,
-                    opening_count=int(row["opening_count"]),
-                    entries_filled=int(row["entries_filled"]),
-                    trade_net=pnl - fee,
+                    opening_count=opening_count,
+                    entries_filled=entries_filled,
+                    trade_net=trade_net,
                     funding_low=Decimal(0),
                     funding_high=Decimal(0),
                 )
@@ -283,37 +304,44 @@ def _reconcile_cycles(cycle_ledger: dict[str, Any], obligations: list[dict[str, 
             hi = amount(ob["cash_high"])
             matches = [c for c in per_cycle if c["first_fill_venue_ms"] < t <= c["close_ms"]]
             require(len(matches) == 1, f"funding obligation at {t} did not map to a unique flat-to-flat cycle")
-            matches[0]["funding_low"] += lo
-            matches[0]["funding_high"] += hi
+            try:
+                matches[0]["funding_low"] += lo
+                matches[0]["funding_high"] += hi
+            except DecimalException:
+                return unreconciled
         cum_low = peak_low = dd_low = Decimal(0)
         cum_high = peak_high = dd_high = Decimal(0)
         out_rows = []
-        for c in per_cycle:
-            net_lo = c["trade_net"] + c["funding_low"]
-            net_hi = c["trade_net"] + c["funding_high"]
-            cum_low += net_lo
-            peak_low = max(peak_low, cum_low)
-            dd_low = max(dd_low, peak_low - cum_low)
-            cum_high += net_hi
-            peak_high = max(peak_high, cum_high)
-            dd_high = max(dd_high, peak_high - cum_high)
-            out_rows.append(
-                dict(
-                    cycle_index=c["cycle_index"],
-                    open_ms=c["open_ms"],
-                    first_fill_venue_ms=c["first_fill_venue_ms"],
-                    close_ms=c["close_ms"],
-                    opening_count=c["opening_count"],
-                    entries_filled=c["entries_filled"],
-                    trade_net_usdc=format_decimal(c["trade_net"]),
-                    funding_usdc_bounds=[format_decimal(c["funding_low"]), format_decimal(c["funding_high"])],
-                    net_usdc_bounds=[format_decimal(net_lo), format_decimal(net_hi)],
+        try:
+            for c in per_cycle:
+                net_lo = c["trade_net"] + c["funding_low"]
+                net_hi = c["trade_net"] + c["funding_high"]
+                cum_low += net_lo
+                peak_low = max(peak_low, cum_low)
+                dd_low = max(dd_low, peak_low - cum_low)
+                cum_high += net_hi
+                peak_high = max(peak_high, cum_high)
+                dd_high = max(dd_high, peak_high - cum_high)
+                out_rows.append(
+                    dict(
+                        cycle_index=c["cycle_index"],
+                        open_ms=c["open_ms"],
+                        first_fill_venue_ms=c["first_fill_venue_ms"],
+                        close_ms=c["close_ms"],
+                        opening_count=c["opening_count"],
+                        entries_filled=c["entries_filled"],
+                        trade_net_usdc=format_decimal(c["trade_net"]),
+                        funding_usdc_bounds=[format_decimal(c["funding_low"]), format_decimal(c["funding_high"])],
+                        net_usdc_bounds=[format_decimal(net_lo), format_decimal(net_hi)],
+                    )
                 )
-            )
+            dd_bounds = [format_decimal(min(dd_low, dd_high)), format_decimal(max(dd_low, dd_high))]
+        except DecimalException:
+            return unreconciled
     return dict(
         status="reconciled",
         cycles=out_rows,
-        max_cycle_drawdown_usdc_bounds=[format_decimal(min(dd_low, dd_high)), format_decimal(max(dd_low, dd_high))],
+        max_cycle_drawdown_usdc_bounds=dd_bounds,
     )
 
 

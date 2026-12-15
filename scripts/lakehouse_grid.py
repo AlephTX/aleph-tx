@@ -62,6 +62,7 @@ class Grid:
     raw_events: int
     max_gap_ms: int
     cadence: dict | None = None
+    book_capacity_id: Any = None
 
     @property
     def n(self) -> int:
@@ -164,42 +165,139 @@ def _sql_list(files: Sequence[str]) -> str:
     return "[" + ", ".join("'" + f.replace("'", "''") + "'" for f in files) + "]"
 
 
-def load_bucket_rows(con, files: Sequence[str], market: str, step_ms: int):
+DIRECT_BBO_MIN_EXCESS_PCT = 35
+
+
+def load_bucket_rows(con, files: Sequence[str], market: str, step_ms: int, *,
+                     with_capacity_id: bool = False, preserve_book_retirements: bool = False):
     """Return (bucket, bid, ask, bid_sz, ask_sz) numpy columns plus raw stats."""
     if not files:
         return None, {"raw_events": 0, "max_gap_ms": 0}
     src = _sql_list(files)
+    relation = f"read_parquet({src}, union_by_name=true)" if with_capacity_id else f"read_parquet({src})"
+    selected_rows = f"""
+        SELECT * FROM {relation}
+        WHERE market = ? AND tradable AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+          AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
+    """
+    capacity_sql = ""
+    direct_rows = None
+    if with_capacity_id:
+        names = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()}
+        if {"raw_source", "raw_source_time", "venue_seq"} <= names:
+            exact_price_checks = "".join(
+                f" OR min({price}) IS DISTINCT FROM max({price}) OR count({price}) NOT IN (0, count(*))"
+                for price in ("bid_px", "ask_px") if price in names
+            )
+            prices_sql = "".join(f", {price}" for price in ("bid_px", "ask_px") if price in names)
+            ranked_rows = f"""
+                SELECT available_at_ms, sequence, bid_px_f64, ask_px_f64, bid_sz, ask_sz,
+                       raw_source, raw_source_time, venue_seq{prices_sql},
+                       CASE WHEN raw_source IN ('lighter', 'lighter_robinhood')
+                                 AND raw_source_time > 0 AND venue_seq > 0
+                            THEN dense_rank() OVER (ORDER BY raw_source, raw_source_time, venue_seq)
+                       END AS native_capacity_id
+                FROM market_quotes
+            """
+            match_key = """
+                ON r.available_at_ms IS NOT DISTINCT FROM d.available_at_ms
+               AND r.sequence IS NOT DISTINCT FROM d.sequence
+            """
+            aggregate = f"""
+                SELECT r.available_at_ms, r.sequence, min(bid_px_f64) AS bid_px_f64,
+                       min(ask_px_f64) AS ask_px_f64, min(bid_sz) AS bid_sz, min(ask_sz) AS ask_sz,
+                       max(native_capacity_id) AS capacity_id
+                FROM ranked r {{join_clause}}
+                GROUP BY r.available_at_ms, r.sequence
+                HAVING CASE
+                    WHEN min(bid_px_f64) IS DISTINCT FROM max(bid_px_f64)
+                      OR min(ask_px_f64) IS DISTINCT FROM max(ask_px_f64)
+                      OR min(bid_sz) IS DISTINCT FROM max(bid_sz) OR count(bid_sz) NOT IN (0, count(*))
+                      OR min(ask_sz) IS DISTINCT FROM max(ask_sz) OR count(ask_sz) NOT IN (0, count(*))
+                      {exact_price_checks}
+                      OR min(raw_source) IS DISTINCT FROM max(raw_source) OR count(raw_source) NOT IN (0, count(*))
+                      OR min(raw_source_time) IS DISTINCT FROM max(raw_source_time) OR count(raw_source_time) NOT IN (0, count(*))
+                      OR min(venue_seq) IS DISTINCT FROM max(venue_seq) OR count(venue_seq) NOT IN (0, count(*))
+                      OR min(native_capacity_id) IS DISTINCT FROM max(native_capacity_id) OR count(native_capacity_id) NOT IN (0, count(*))
+                    THEN error('conflicting BBO on identical collector receipt')
+                    ELSE true
+                END
+            """
+            direct_rows = f"""
+                WITH market_quotes AS NOT MATERIALIZED ({selected_rows}),
+                ranked AS NOT MATERIALIZED ({ranked_rows})
+                {aggregate.format(join_clause="")}
+            """
+            selected_rows = f"""
+                WITH market_quotes AS NOT MATERIALIZED ({selected_rows}),
+                repeated_keys AS MATERIALIZED (
+                    SELECT available_at_ms, sequence FROM market_quotes
+                    GROUP BY available_at_ms, sequence HAVING count(*) > 1
+                ), ranked AS MATERIALIZED ({ranked_rows})
+                SELECT r.available_at_ms, r.sequence, bid_px_f64, ask_px_f64, bid_sz, ask_sz,
+                       native_capacity_id AS capacity_id
+                FROM ranked r ANTI JOIN repeated_keys d {match_key}
+                UNION ALL
+                {aggregate.format(join_clause="SEMI JOIN repeated_keys d " + match_key)}
+            """
+            capacity_sql = ", capacity_id"
+    receipt_order = "available_at_ms, sequence" if direct_rows is not None else "available_at_ms"
+    key_lags = """
+        , sequence, LAG(sequence) OVER arrivals AS prev_sequence,
+        LAG(true, 1, false) OVER arrivals AS has_prev
+    """ if direct_rows is not None else ""
+    excess_count = """
+        , count(*) FILTER (WHERE has_prev AND available_at_ms IS NOT DISTINCT FROM p
+                           AND sequence IS NOT DISTINCT FROM prev_sequence)
+    """ if direct_rows is not None else ""
     stats = con.execute(
         f"""
         WITH s AS (
-          SELECT available_at_ms, LAG(available_at_ms) OVER (ORDER BY available_at_ms) AS p
-          FROM read_parquet({src})
+          SELECT available_at_ms, LAG(available_at_ms) OVER arrivals AS p {key_lags}
+          FROM {relation}
           WHERE market = ? AND tradable AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+            AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
+          WINDOW arrivals AS (ORDER BY {receipt_order})
         )
         SELECT COUNT(*), COALESCE(MAX(available_at_ms - p), 0),
                COALESCE(quantile_cont(available_at_ms - p, 0.5), 0),
                COALESCE(quantile_cont(available_at_ms - p, 0.9), 0),
-               (SELECT string_agg(DISTINCT transport, ',') FROM read_parquet({src}) WHERE market = ?)
+               (SELECT string_agg(DISTINCT transport, ',') FROM {relation} WHERE market = ?) {excess_count}
         FROM s
         """,
         [market, market],
     ).fetchone()
+    if direct_rows is not None and stats[0] and stats[5] * 100 >= stats[0] * DIRECT_BBO_MIN_EXCESS_PCT:
+        selected_rows = direct_rows
+    source_args = [market]
+    validity_column = validity_order = ""
+    if preserve_book_retirements:
+        # Preserve observed empty/crossed books as NaN updates at their own arrival.
+        quote_columns = f"available_at_ms, sequence, bid_px_f64, ask_px_f64, bid_sz, ask_sz{capacity_sql}"
+        selected_rows = f"""
+            SELECT {quote_columns}, TRUE AS book_is_tradable FROM ({selected_rows}) valid_quotes
+            UNION ALL BY NAME
+            SELECT available_at_ms, sequence, FALSE AS book_is_tradable
+            FROM {relation} WHERE market = ? AND tradable IS FALSE
+        """
+        source_args.append(market)
+        validity_column = ", book_is_tradable"
+        validity_order = ", book_is_tradable ASC"
     cols = con.execute(
         f"""
         SELECT (available_at_ms // {int(step_ms)}) AS b,
                bid_px_f64 AS bid,
                ask_px_f64 AS ask,
                CAST(bid_sz AS DOUBLE) AS bsz,
-               CAST(ask_sz AS DOUBLE) AS asz
-        FROM read_parquet({src})
-        WHERE market = ? AND tradable AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+               CAST(ask_sz AS DOUBLE) AS asz{capacity_sql}{validity_column}
+        FROM ({selected_rows}) last_quotes
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY (available_at_ms // {int(step_ms)})
-            ORDER BY available_at_ms DESC, sequence DESC
+            ORDER BY available_at_ms DESC, sequence DESC{validity_order}
         ) = 1
         ORDER BY 1
         """,
-        [market],
+        source_args,
     ).fetchnumpy()
     return cols, {
         "raw_events": int(stats[0] or 0),
@@ -222,18 +320,21 @@ def build_grid(cols, stats, t0_ms: int, t1_ms: int, step_ms: int) -> Grid | None
     keep = (idx >= 0) & (idx < n)
     # Quotes before t0 seed the first value (carry forward the last pre-window quote).
     pre = idx < 0
+    updated = np.zeros(n, dtype=bool)
+    updated[idx[keep]] = True
+    preserve_book_retirements = "book_is_tradable" in cols
     out = {}
     for k in ("bid", "ask", "bsz", "asz"):
         arr = np.full(n, np.nan)
         src = np.asarray(cols[k], dtype=np.float64)
+        if preserve_book_retirements:
+            src = np.where(cols["book_is_tradable"], src, np.nan)
         arr[idx[keep]] = src[keep]
-        if pre.any() and np.isnan(arr[0]):
+        if pre.any() and (not updated[0] if preserve_book_retirements else np.isnan(arr[0])):
             arr[0] = src[pre][-1]
         out[k] = arr
-    updated = np.zeros(n, dtype=bool)
-    updated[idx[keep]] = True
-    # forward fill
-    valid = ~np.isnan(out["bid"])
+    # A retired publication masks the held quote until the next valid observation.
+    valid = updated if preserve_book_retirements else ~np.isnan(out["bid"])
     pos = np.where(valid, np.arange(n), 0)
     np.maximum.accumulate(pos, out=pos)
     for k in out:
@@ -241,6 +342,18 @@ def build_grid(cols, stats, t0_ms: int, t1_ms: int, step_ms: int) -> Grid | None
     upos = np.where(updated, np.arange(n), -1)
     np.maximum.accumulate(upos, out=upos)
     age = np.where(upos >= 0, np.arange(n) - upos, n).astype(np.int64)
+    if preserve_book_retirements:
+        age = np.where(np.isfinite(out["bid"]), age, np.iinfo(np.int64).max)
+    book_capacity_id = None
+    if "capacity_id" in cols:
+        native = np.ma.filled(cols["capacity_id"], 0).astype(np.int64, copy=False)
+        if preserve_book_retirements:
+            native = np.where(cols["book_is_tradable"], native, 0)
+        ids = np.zeros(n, dtype=np.int64)
+        ids[idx[keep]] = native[keep]
+        if pre.any() and not updated[0]:
+            ids[0] = native[pre][-1]
+        book_capacity_id = ids[pos]
     return Grid(
         t0_ms=int(t0_ms),
         step_ms=int(step_ms),
@@ -252,6 +365,7 @@ def build_grid(cols, stats, t0_ms: int, t1_ms: int, step_ms: int) -> Grid | None
         raw_events=stats["raw_events"],
         max_gap_ms=stats["max_gap_ms"],
         cadence={k: stats.get(k) for k in ("p50_interarrival_ms", "p90_interarrival_ms", "transport")},
+        book_capacity_id=book_capacity_id,
     )
 
 
@@ -633,6 +747,7 @@ def load_trades(con, files: Sequence[str], market: str, t0_ms: int, t1_ms: int) 
         SELECT {", ".join(select_parts)}
         FROM read_parquet({src}, {read_opts})
         WHERE market = ? AND NOT is_zero_price_transfer AND price_f64 > 0 AND size_f64 > 0
+          AND isfinite(price_f64) AND isfinite(size_f64)
         ORDER BY {", ".join(order_parts)}
         """,
         [market],

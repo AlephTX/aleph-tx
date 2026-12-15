@@ -327,6 +327,44 @@ class Track03Core4HoldAblationTests(unittest.TestCase):
         self.assertGreater(sym["welch_t_up_minus_down_mean_usd"], 5.0)
         self.assertLess(sym["welch_p_two_sided"], 0.01)
 
+    def test_build_core4_toxic_window_events_enforces_causal_ref_admission_and_declared_end(self) -> None:
+        replay_start = 60_000
+        declared_end = 120_000
+        replay_books = [(replay_start + i * 250, 100.0, 5.0, 100.04, 5.0) for i in range(241)]
+        arcus_mkt = ab.VENUE_SYMBOL_MAP["arcus"]["AAPL"]
+        xyz_mkt = ab.VENUE_SYMBOL_MAP["trade_xyz"]["AAPL"]
+        # arcus has 205 valid rows in [replay_start, declared_end] plus 5 post-declared_end rows -> emits 6 rows [199..205).
+        arcus_rows = [(replay_start + i * 250, 100.0, 5.0, 100.04, 5.0) for i in range(205)] + [
+            (declared_end + 250 * (i + 1), 100.0, 5.0, 100.04, 5.0) for i in range(5)
+        ]
+        # trade_xyz has only 199 rows in window (plus 10 post-declared_end rows) -> must NOT be admitted!
+        xyz_rows = [(replay_start + i * 250, 100.0, 5.0, 100.04, 5.0) for i in range(199)] + [
+            (declared_end + 250 * (i + 1), 100.0, 5.0, 100.04, 5.0) for i in range(10)
+        ]
+        tr_rows = [
+            (replay_start - 100, "BUY", 100.02, 1.0),
+            (replay_start + 500, "BUY", 100.02, 1.0),
+            (declared_end + 1, "SELL", 100.00, 1.0),
+            (replay_start + 750, "UNKNOWN", 100.02, 1.0),
+        ]
+        events = ab._build_core4_toxic_window_events(
+            replay_books,
+            {"arcus": {arcus_mkt: arcus_rows}, "trade_xyz": {xyz_mkt: xyz_rows}},
+            tr_rows,
+            sym="AAPL",
+            ref_venues=("arcus", "trade_xyz"),
+            replay_start=replay_start,
+            declared_end=declared_end,
+        )
+        ref_events = [e for e in events if e["kind"] == "ref"]
+        trade_events = [e for e in events if e["kind"] == "trade"]
+        self.assertEqual(len(ref_events), 6)
+        self.assertTrue(all(e["venue"] == "arcus" for e in ref_events))
+        self.assertEqual(ref_events[0]["ts"], arcus_rows[199][0])
+        self.assertTrue(all(replay_start <= e["ts"] <= declared_end for e in ref_events))
+        self.assertEqual(len(trade_events), 1)
+        self.assertEqual(trade_events[0]["ts"], replay_start + 500)
+
 
 if __name__ == "__main__":
     unittest.main()

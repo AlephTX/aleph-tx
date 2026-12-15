@@ -66,11 +66,25 @@ impl CycleRecorder {
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        active.row.first_fill_venue_ms.get_or_insert(venue_ms);
-        active.row.first_fill_observed_ms.get_or_insert(observed_ms);
+        active.row.first_fill_venue_ms = Some(
+            active
+                .row
+                .first_fill_venue_ms
+                .map_or(venue_ms, |prev| prev.min(venue_ms)),
+        );
+        active.row.first_fill_observed_ms = Some(
+            active
+                .row
+                .first_fill_observed_ms
+                .map_or(observed_ms, |prev| prev.min(observed_ms)),
+        );
         if is_cancel_window {
             active.row.cancel_window_fill_events += 1;
         }
+    }
+
+    fn observe_cancel_window_fill(&mut self, venue_ms: u64, observed_ms: u64) {
+        self.observe_fill(venue_ms, observed_ms, true);
     }
 
     fn observe_notional(&mut self, gross_notional_usd: f64) {
@@ -232,6 +246,47 @@ impl same_kernel::SameKernelSession<'_> {
         }
     }
 
+    pub(super) fn record_cycle_cancel_window_fill(&mut self, venue_ms: u64, observed_ms: u64) {
+        if let Some(rec) = &mut self.cycles {
+            rec.observe_cancel_window_fill(venue_ms, observed_ms);
+        }
+    }
+
+    pub(super) fn ensure_cycle_active_for_pending_cancel(
+        &mut self,
+        open_ms: u64,
+        side: EpisodeSide,
+        was_entry: bool,
+        before: AccountControl,
+    ) {
+        let Some(rec) = self.cycles.as_mut() else {
+            return;
+        };
+        if rec.failure.is_some() || rec.active.is_some() {
+            return;
+        }
+        rec.active = Some(ActiveCycle {
+            before,
+            row: InventoryCycle {
+                cycle_index: rec.closed.len() as u64,
+                open_ms,
+                first_fill_venue_ms: None,
+                first_fill_observed_ms: None,
+                close_ms: open_ms,
+                side,
+                opening_count: u64::from(was_entry),
+                entries_filled: 0,
+                peak_gross_notional_usd: 0.0,
+                realized_pnl_usd: 0.0,
+                fees_usd: 0.0,
+                realized_funding_usd: 0.0,
+                gross_turnover_usd: 0.0,
+                cancel_window_fill_events: 0,
+                funding_evidence_complete: false,
+            },
+        });
+    }
+
     pub(super) fn observe_cycle_notional(&mut self, gross_notional_usd: f64) {
         if let Some(rec) = &mut self.cycles {
             rec.observe_notional(gross_notional_usd);
@@ -385,5 +440,243 @@ mod tests {
         let cl_open = rep_open.cycle_ledger.as_ref().unwrap();
         assert_eq!(cl_open.status, CycleLedgerStatus::TerminalExposure);
         assert!(cl_open.cycles.is_empty());
+    }
+
+    #[test]
+    fn cycle_ledger_alone_records_ioc_and_passive_entry_fills_without_episode_ledger() {
+        // 1. IOC entry with cycle_ledger=true, episode_ledger=false must populate first_fill_venue_ms.
+        let mut cfg = base_same_kernel_cfg(1_000, 1_100);
+        cfg.window.drain_end_ms = 1_200;
+        cfg.execution_latency.episode_ledger = false;
+        cfg.execution_latency.cycle_ledger = true;
+        cfg.execution_latency.drain_flatten_positions = true;
+        let mut frames = vec![
+            mk_frame(1_000, "99.99", "100.00", "100.20", "100.21"),
+            mk_frame(1_200, "100.05", "100.06", "100.05", "100.06"),
+        ];
+        for f in &mut frames {
+            f.funding_clock = Some(FundingClockSample {
+                next_settlement_ms: 2_000,
+                ..Default::default()
+            });
+        }
+        let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+        assert!(rep.episode_ledger.is_none());
+        let cl = rep.cycle_ledger.as_ref().unwrap();
+        assert_eq!(cl.status, CycleLedgerStatus::Reconciled);
+        assert_eq!(cl.cycles.len(), 1);
+        assert_eq!(cl.cycles[0].first_fill_venue_ms, Some(1_000));
+        assert_eq!(cl.cycles[0].first_fill_observed_ms, Some(1_000));
+
+        // 2. Passive Leg1 entry fill inside cancel window with cycle_ledger=true, episode_ledger=false.
+        let mut pcfg = base_same_kernel_cfg(1_000, 1_400);
+        pcfg.window.drain_end_ms = 1_600;
+        pcfg.core.max_notional_usd = 100.0;
+        pcfg.core.max_total_notional_usd = 100.0;
+        pcfg.primary_taker_fee_bps = 0.90;
+        pcfg.primary_maker_fee_bps = Some(0.30);
+        pcfg.execution_latency.cancel_delay_ms = 200;
+        pcfg.execution_latency.episode_ledger = false;
+        pcfg.execution_latency.cycle_ledger = true;
+        pcfg.execution_latency.drain_flatten_positions = true;
+        pcfg.track02_extensions = Some(Track02ExtensionsConfig {
+            leg1_passive_wait_ms: 100,
+            ..Track02ExtensionsConfig::default()
+        });
+        let mut pframes = vec![
+            mk_frame(1_000, "99.99", "100.00", "100.20", "100.21"),
+            mk_frame(1_100, "99.99", "100.00", "100.20", "100.21"),
+            mk_frame(1_160, "99.97", "99.98", "100.20", "100.21"),
+            mk_frame(1_400, "100.22", "100.23", "100.20", "100.21"),
+            mk_frame(1_600, "100.22", "100.23", "100.20", "100.21"),
+        ];
+        pframes[2].primary.source_ms = 1_120;
+        for f in &mut pframes {
+            f.funding_clock = Some(FundingClockSample {
+                next_settlement_ms: 2_000,
+                ..Default::default()
+            });
+        }
+        let prep = run_same_kernel_basis_replay(&pcfg, &pframes).unwrap();
+        assert_eq!(prep.cancel_in_flight_toxic_fills, 1);
+        let pcl = prep.cycle_ledger.as_ref().unwrap();
+        assert_eq!(pcl.status, CycleLedgerStatus::Reconciled);
+        assert_eq!(pcl.cycles.len(), 1);
+        assert_eq!(pcl.cycles[0].first_fill_venue_ms, Some(1_120));
+        assert_eq!(pcl.cycles[0].first_fill_observed_ms, Some(1_160));
+        assert_eq!(pcl.cycles[0].cancel_window_fill_events, 1);
+    }
+
+    #[test]
+    fn passive_exit_and_pending_cancel_fills_reconcile_both_ledgers() {
+        // 1. Passive Leg1 exit fill inside cancel window must reconcile both CycleLedger & EpisodeLedger.
+        let mut cfg = base_same_kernel_cfg(1_000, 1_900);
+        cfg.window.drain_end_ms = 2_000;
+        cfg.core.max_notional_usd = 100.0;
+        cfg.core.max_total_notional_usd = 100.0;
+        cfg.primary_taker_fee_bps = 0.90;
+        cfg.primary_maker_fee_bps = Some(0.30);
+        cfg.execution_latency.cancel_delay_ms = 200;
+        cfg.execution_latency.episode_ledger = true;
+        cfg.execution_latency.cycle_ledger = true;
+        cfg.execution_latency.drain_flatten_positions = true;
+        cfg.track02_extensions = Some(Track02ExtensionsConfig {
+            leg1_passive_wait_ms: 100,
+            leg1_passive_exit_wait_ms: 100,
+            ..Track02ExtensionsConfig::default()
+        });
+        let mut frames = vec![
+            mk_frame(1_000, "99.99", "100.00", "100.20", "100.21"),
+            // Resting entry BUY @ 99.99 fills cleanly before cancel window.
+            mk_frame(1_050, "99.97", "99.98", "100.20", "100.21"),
+            // Spread reverses -> passive exit SELL @ 100.23 rests at t=1_300 (after cancel_delay cooldown).
+            mk_frame(1_300, "100.22", "100.23", "100.20", "100.21"),
+            // Wait expires at t=1_400 -> cancel requested (effective 1_600).
+            mk_frame(1_400, "100.22", "100.23", "100.20", "100.21"),
+            // Strict buy-through (bid=100.24 > 100.23) inside cancel window at t=1_450!
+            mk_frame(1_450, "100.24", "100.25", "100.20", "100.21"),
+            mk_frame(1_700, "100.10", "100.11", "100.10", "100.11"),
+            mk_frame(2_000, "100.10", "100.11", "100.10", "100.11"),
+        ];
+        for f in &mut frames {
+            f.funding_clock = Some(FundingClockSample {
+                next_settlement_ms: 3_000,
+                ..Default::default()
+            });
+        }
+        let rep = run_same_kernel_basis_replay(&cfg, &frames).unwrap();
+        assert_eq!(rep.cancel_in_flight_toxic_fills, 1);
+        let cl = rep.cycle_ledger.as_ref().unwrap();
+        assert_eq!(cl.status, CycleLedgerStatus::Reconciled);
+        assert_eq!(cl.cycles[0].cancel_window_fill_events, 1);
+        assert_eq!(cl.cycles[0].first_fill_venue_ms, Some(1_050));
+        let ep = rep.episode_ledger.as_ref().unwrap();
+        assert_eq!(ep.status, EpisodeLedgerStatus::Reconciled);
+        assert_eq!(ep.episodes[0].cancel_window_fill_events, 1);
+        assert_eq!(ep.episodes[0].first_fill_venue_ms, Some(1_050));
+        assert!(ep.episodes[0].first_cancel_window_fill.is_some());
+
+        // 2. PendingCancel toxic fill from a flat start (active == None) must open & reconcile both ledgers.
+        let mut pcfg = base_same_kernel_cfg(1_000, 1_500);
+        pcfg.window.drain_end_ms = 1_700;
+        pcfg.execution_latency.cancel_delay_ms = 200;
+        pcfg.execution_latency.episode_ledger = true;
+        pcfg.execution_latency.cycle_ledger = true;
+        pcfg.execution_latency.drain_flatten_positions = true;
+        let mut pframes = vec![
+            // Flat start (no spread edge -> no IOC cycle opened on frame 0).
+            mk_frame(1_000, "100.05", "100.06", "100.05", "100.06"),
+            mk_frame(1_050, "99.95", "99.96", "100.05", "100.06"),
+            mk_frame(1_600, "100.05", "100.06", "100.05", "100.06"),
+            mk_frame(1_700, "100.05", "100.06", "100.05", "100.06"),
+        ];
+        for f in &mut pframes {
+            f.funding_clock = Some(FundingClockSample {
+                next_settlement_ms: 3_000,
+                ..Default::default()
+            });
+        }
+        let mut sess = same_kernel::SameKernelSession::new_with_budgets(&pcfg, None, 0).unwrap();
+        sess.step_frame_with_gate(&pframes[0], None).unwrap();
+        let _ = sess
+            .submit_and_dispatch(
+                SameKernelSubmitReq {
+                    kind: SameKernelOrderKind::EmergencyReduce { reduce_only: false },
+                    leg: SequentialLeg::Entropy,
+                    client_id: "alo-pending-cancel-flat-test".to_owned(),
+                    is_buy: true,
+                    qty: Decimal::new(1, 1),
+                    limit_price: Decimal::new(10005, 2),
+                    time_in_force: OmsTimeInForce::Alo,
+                    reduce_only: false,
+                },
+                &pframes[0],
+            )
+            .unwrap();
+        for f in &pframes[1..] {
+            sess.step_frame_with_gate(f, None).unwrap();
+        }
+        let prep = sess.finalize_with_portfolio_stats().unwrap().0;
+        assert!(prep.cancel_in_flight_toxic_fills >= 1);
+        let pcl = prep.cycle_ledger.as_ref().unwrap();
+        assert_eq!(pcl.status, CycleLedgerStatus::Reconciled);
+        assert_eq!(
+            pcl.cycles
+                .iter()
+                .map(|c| c.cancel_window_fill_events)
+                .sum::<u64>(),
+            prep.cancel_in_flight_toxic_fills
+        );
+        let pep = prep.episode_ledger.as_ref().unwrap();
+        assert_eq!(pep.status, EpisodeLedgerStatus::Reconciled);
+        assert_eq!(
+            pep.episodes
+                .iter()
+                .map(|e| e.cancel_window_fill_events)
+                .sum::<u64>(),
+            prep.cancel_in_flight_toxic_fills
+        );
+    }
+
+    #[test]
+    fn out_of_order_venue_fill_and_primary_first_leg2_ioc_keep_minimum_first_fill_ms() {
+        let mut rec = CycleRecorder {
+            active: Some(ActiveCycle {
+                before: AccountControl {
+                    pnl: 0.0,
+                    fees: 0.0,
+                    turnover: 0.0,
+                    paired: 0,
+                    cancel_fills: 0,
+                },
+                row: InventoryCycle {
+                    cycle_index: 0,
+                    open_ms: 1_000,
+                    first_fill_venue_ms: None,
+                    first_fill_observed_ms: None,
+                    close_ms: 1_000,
+                    side: EpisodeSide::BuyPrimary,
+                    opening_count: 1,
+                    entries_filled: 0,
+                    peak_gross_notional_usd: 0.0,
+                    realized_pnl_usd: 0.0,
+                    fees_usd: 0.0,
+                    realized_funding_usd: 0.0,
+                    gross_turnover_usd: 0.0,
+                    cancel_window_fill_events: 0,
+                    funding_evidence_complete: false,
+                },
+            }),
+            ..Default::default()
+        };
+        rec.observe_fill(1_205, 1_190, false);
+        rec.observe_cancel_window_fill(1_180, 1_198);
+        let row = &rec.active.as_ref().unwrap().row;
+        assert_eq!(row.first_fill_venue_ms, Some(1_180));
+        assert_eq!(row.first_fill_observed_ms, Some(1_190));
+        assert_eq!(row.cancel_window_fill_events, 1);
+
+        // Primary-first IOC entry where Leg-2 hedge has an earlier source_ms must record the earlier venue_ms.
+        let mut cfg = base_same_kernel_cfg(1_200, 1_300);
+        cfg.window.drain_end_ms = 1_400;
+        cfg.execution_latency.episode_ledger = true;
+        cfg.execution_latency.cycle_ledger = true;
+        cfg.execution_latency.drain_flatten_positions = true;
+        let mut f0 = mk_frame(1_200, "99.99", "100.00", "100.20", "100.21");
+        f0.primary.source_ms = 1_200;
+        f0.hedge.source_ms = 1_150;
+        let mut f1 = mk_frame(1_400, "100.05", "100.06", "100.05", "100.06");
+        f1.funding_clock = Some(FundingClockSample {
+            next_settlement_ms: 3_000,
+            ..Default::default()
+        });
+        f0.funding_clock = f1.funding_clock;
+        let rep = run_same_kernel_basis_replay(&cfg, &[f0, f1]).unwrap();
+        let cl = rep.cycle_ledger.as_ref().unwrap();
+        assert_eq!(cl.status, CycleLedgerStatus::Reconciled);
+        assert_eq!(cl.cycles[0].first_fill_venue_ms, Some(1_150));
+        let ep = rep.episode_ledger.as_ref().unwrap();
+        assert_eq!(ep.status, EpisodeLedgerStatus::Reconciled);
+        assert_eq!(ep.episodes[0].first_fill_venue_ms, Some(1_150));
     }
 }

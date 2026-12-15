@@ -84,12 +84,92 @@ class LeadLagTests(unittest.TestCase):
 
     def test_select_params_requires_min_trades_and_positive_mean(self):
         grid = [{"trades": 10, "net_bps_mean": 5.0, "net_bps_total": 50.0},
-                {"trades": 40, "net_bps_mean": -1.0, "net_bps_total": -40.0}]
+                {"trades": 40, "net_bps_mean": -1.0, "net_bps_total": -40.0},
+                {"trades": 40, "net_bps_mean": 5.0, "net_bps_total": 200.0, "unsettled_exits": 1}]
         self.assertIsNone(ll.select_params(grid))
-        grid.append({"trades": 40, "net_bps_mean": 0.5, "net_bps_total": 20.0})
+        grid.append({"trades": 40, "net_bps_mean": 0.5, "net_bps_total": 20.0, "unsettled_exits": 0})
         selected = ll.select_params(grid)
         assert selected is not None
         self.assertEqual(selected["net_bps_total"], 20.0)
+
+    def test_quant_cli_selection_and_oos_propagate_unsettled_exits(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        class _DummyGrid:
+            def __init__(self, vals):
+                self._vals = vals
+                self.t0_ms = 0
+                self.bid = vals - 0.001
+                self.ask = vals + 0.001
+
+            def mid(self):
+                return self._vals
+
+        dummy = _DummyGrid(np.full(300, 100.0))
+        pair_data = {
+            "ref": dummy,
+            "tgt": dummy,
+            "continuous_10h": True,
+            "span_ms": 36_000_000,
+            "max_gap_ms": 250,
+            "cadence": "event",
+        }
+
+        def run_cli(scenarios):
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "out.json"
+                argv = [
+                    "research_lead_lag_quant.py",
+                    "--output",
+                    str(out_path),
+                    "--pairs",
+                    ll.PAIRS[1][5],
+                    "--exit-modes",
+                    "fixed",
+                ]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(ll, "THETAS_BPS", (5.0, 15.0)),
+                    mock.patch.object(ll, "HOLD_STEPS", (10,)),
+                    mock.patch.object(ll, "TAUS_S", (30,)),
+                    mock.patch.object(ll.lg, "connect", return_value=mock.MagicMock()),
+                    mock.patch.object(ll, "information_coefficient", return_value=0.0),
+                    mock.patch.object(ll, "load_pair", side_effect=lambda _con, _lh, w, _p: pair_data if w in scenarios else None),
+                    mock.patch.object(ll, "run_variant", side_effect=scenarios["run_fn"]),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    rc = ll.main()
+                self.assertEqual(rc, 0)
+                return json.loads(out_path.read_text(encoding="utf-8"))["pairs"][0]
+
+        def unsettled_only(_data, _pair, _theta, _hold, _tau, **_kw):
+            return {"trades": 30, "net_bps_mean": 5.0, "net_bps_total": 150.0, "unsettled_exits": 1}
+
+        no_go = run_cli({"w19": True, "run_fn": unsettled_only})
+        self.assertEqual(no_go["status"], "no_go_selection")
+        self.assertEqual(no_go["w19_positive_variants"], 0)
+        self.assertEqual(no_go["w19_unsettled_variants"], 2)
+
+        def stressed_oos_unsettled(data, _pair, theta, _hold, _tau, **kw):
+            extra = kw.get("extra_delay_ms", 0)
+            if theta == 5.0:
+                return {"trades": 30, "net_bps_mean": 5.0, "net_bps_total": 150.0, "unsettled_exits": 1}
+            return {
+                "trades": 30,
+                "net_bps_mean": 2.0,
+                "net_bps_total": 60.0,
+                "unsettled_exits": 1 if (data is not None and extra == 250) else 0,
+            }
+
+        partial = run_cli({"w19": True, "w24": True, "run_fn": stressed_oos_unsettled})
+        self.assertEqual(partial["frozen_params"]["theta_bps"], 15.0)
+        self.assertEqual(partial["status"], "evaluated_unverified_terminal_drain")
+        self.assertEqual(partial["w24"]["delay_plus_250ms"]["status"], "unverified_terminal_drain")
+        self.assertNotIn("status", partial["w24"]["delay_plus_1000ms"])
 
     def test_stale_entry_is_skipped_and_counted(self):
         n = 80
@@ -2674,6 +2754,824 @@ class PrintCausalityTests(unittest.TestCase):
 
         distinct = resolve(canonical, dict(canonical, sequence=2, _trade_id="mk-2"))
         self.assertEqual(fills(distinct), [*single, (412., True, True, None)])
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_hybrid_clip_bounded_passive_exit_budget_partial_fill_and_conflict(self):
+        n = 160
+        ref = np.full(n, 100.0)
+        bid = np.full(n, 99.99)
+        ask = np.full(n, 100.01)
+        bsz = np.full(n, 40.0)  # 0.5 * L1 >= $2,000 -> clips 500 and 1000 bind directly
+        asz = np.full(n, 40.0)
+        z = np.zeros(n, int)
+        # Signal at step 20 (entry step 22 -> wall 2300ms, hold 10 steps -> timeout 3300ms).
+        ref[20] = 100.10
+        # Trailing ask touch lifts to 100.20 at step 24 (t=2400..2500ms) while print hits 100.30 at 2680ms.
+        bid[24:28] = 100.19
+        ask[24:28] = 100.20
+
+        # 1) Tiny 0.001-base print leaves almost all notional to taker timeout fallback.
+        tiny_prints = {
+            "ts": np.array([2680], dtype=np.int64),
+            "sgn": np.array([1], dtype=np.int8),
+            "px": np.array([100.30]),
+            "sz": np.array([0.001]),
+        }
+        r_tiny = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, z, z, tiny_prints,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        self.assertEqual(r_tiny["trades"], 1)
+        self.assertEqual(r_tiny["passive_fills"], 0)
+        self.assertEqual(r_tiny["partial_passive_fills"], 1)
+        self.assertLess(r_tiny["clip_pnl_usd"]["1000"], 0.0)
+
+        # 2) 5-base (~$500) print fills $500 clip completely passively, splits $1000 clip ~50/50,
+        #    and keeps overlapping signal at step 27 blocked until taker timeout step 32!
+        ref_overlap = ref.copy()
+        ref_overlap[27] = 100.10
+        mid_prints = {
+            "ts": np.array([2680], dtype=np.int64),
+            "sgn": np.array([1], dtype=np.int8),
+            "px": np.array([100.30]),
+            "sz": np.array([5.0]),
+        }
+        r_500 = hl.simulate_hybrid(
+            ref_overlap, bid, ask, bsz, asz, z, z, mid_prints,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=500.0,
+        )
+        r_1000 = hl.simulate_hybrid(
+            ref_overlap, bid, ask, bsz, asz, z, z, mid_prints,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        self.assertEqual(r_500["trades"], 2)  # exited fully at 2680ms -> step 26 < 27
+        self.assertEqual(r_500["passive_fills"], 1)
+        self.assertEqual(r_1000["trades"], 1)  # partial fill waits until x_=32 > 27
+        self.assertEqual(r_1000["partial_passive_fills"], 1)
+
+        # 3) Receipt-time identity conflict blocks passive fill; later conflict preserves causal fill.
+        conflict_base = {
+            "ts": np.array([2680], dtype=np.int64),
+            "sgn": np.array([1], dtype=np.int8),
+            "px": np.array([100.30]),
+            "sz": np.array([12.0]),
+            "strict_excluded": np.array([True]),
+            "unproven_identity": np.array([False]),
+            "same_receipt_copy": np.array([False]),
+        }
+        r_early_conf = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, z, z,
+            {**conflict_base, "identity_conflict_at_ms": np.array([2680], dtype=np.int64)},
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        r_late_conf = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, z, z,
+            {**conflict_base, "identity_conflict_at_ms": np.array([10_000], dtype=np.int64)},
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        self.assertEqual(r_early_conf["passive_fills"], 0)
+        self.assertEqual(r_early_conf["partial_passive_fills"], 0)
+        self.assertEqual(r_late_conf["passive_fills"], 1)
+        self.assertGreater(r_late_conf["clip_pnl_usd"]["1000"], 1.5)
+
+    def test_hybrid_unsettled_residue_and_single_l1_exit_size_gate(self):
+        # 1) Long bounded clip: repeated shallow bid snapshots + partial print leave unsettled residue.
+        n = 50
+        ref = np.full(n, 100.0)
+        bid = np.full(n, 99.99)
+        ask = np.full(n, 100.00)
+        bsz = np.full(n, 40.0)
+        asz = np.full(n, 40.0)
+        z = np.zeros(n, int)
+        ref[20] = 100.10  # e=22, x_orig=32; partial passive print leaves 8.0 base remaining.
+        bid[24:28] = 100.19
+        ask[24:28] = 100.20
+        bsz[32:] = 4.0  # repeated 4.0 ticks must not sum to 8.0 across snapshots
+        prints = {
+            "ts": np.array([2680], dtype=np.int64),
+            "sgn": np.array([1], dtype=np.int8),
+            "px": np.array([100.30]),
+            "sz": np.array([2.0]),
+        }
+        r_long_unsettled = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, z, z, prints,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=1.0, maker_fee_bps=0.5, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        self.assertEqual(r_long_unsettled["trades"], 0)
+        self.assertEqual(r_long_unsettled["unsettled_exits"], 1)
+        self.assertEqual(r_long_unsettled["deferred_exits"], 0)
+        self.assertEqual(r_long_unsettled["partial_passive_fills"], 1)
+        self.assertAlmostEqual(r_long_unsettled["terminal_partial_passive_base"], 2.0, places=9)
+        self.assertAlmostEqual(r_long_unsettled["terminal_open_base"], 8.0, places=9)
+        exp_long_cash = (200.40 - 1000.0) - (1000.0 * 1.0 + 200.40 * 0.5) * 1e-4
+        self.assertAlmostEqual(r_long_unsettled["terminal_cash_net_fees_usd"], exp_long_cash, places=6)
+
+        # 2) Short bounded clip: repeated shallow ask snapshots record negative open base and net short cash.
+        ref_short = np.full(n, 100.0)
+        ref_short[20] = 99.89
+        bid_s = np.full(n, 100.00)
+        ask_s = np.full(n, 100.01)
+        asz_s = np.full(n, 40.0)
+        asz_s[32:] = 4.0
+        r_short_unsettled = hl.simulate_hybrid(
+            ref_short, bid_s, ask_s, bsz, asz_s, z, z, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=1.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        self.assertEqual(r_short_unsettled["trades"], 0)
+        self.assertEqual(r_short_unsettled["unsettled_exits"], 1)
+        self.assertAlmostEqual(r_short_unsettled["terminal_open_base"], -10.0, places=9)
+        self.assertAlmostEqual(r_short_unsettled["terminal_cash_net_fees_usd"], 999.90, places=6)
+
+        # 3) One later sufficient L1 snapshot settles the trade and clears terminal fields.
+        bsz_defer = bsz.copy()
+        bsz_defer[45] = 10.0
+        bid_defer = bid.copy()
+        bid_defer[45] = 100.20
+        r_deferred = hl.simulate_hybrid(
+            ref, bid_defer, ask, bsz_defer, asz, z, z, prints,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=1.0, maker_fee_bps=0.5, exit_mode="passive_trail_touch",
+            warmup_steps=10, decision_steps=n, max_age_steps=5, clip_usd=1000.0,
+        )
+        self.assertEqual(r_deferred["trades"], 1)
+        self.assertEqual(r_deferred["unsettled_exits"], 0)
+        self.assertEqual(r_deferred["deferred_exits"], 1)
+        self.assertAlmostEqual(r_deferred["terminal_open_base"], 0.0, places=9)
+        self.assertAlmostEqual(r_deferred["terminal_cash_net_fees_usd"], 0.0, places=9)
+        self.assertAlmostEqual(r_deferred["terminal_partial_passive_base"], 0.0, places=9)
+
+        # 4) main() W19 gate blocks an arm with >=20 profitable trades when an unsettled tail exists.
+        lbl = "lighter_rh ETH <- binance"
+        arm = {
+            "pair": ("binance", "ETHUSDT", "lighter_robinhood", "0", "crypto", lbl),
+            "theta_bps": 2.0, "hold_steps": 10, "tau_s": 1.0,
+        }
+        w = hl.WARMUP_MS // hl.STEP_MS
+        d = max(1, math.ceil(ll.TAKER_DELAY_MS["lighter_robinhood"] / hl.STEP_MS))
+        m_len = w + 1200
+        tail_i = m_len - d - 12
+        r_mid = np.full(m_len, 100.0)
+        b_arr = np.full(m_len, 99.99)
+        a_arr = np.full(m_len, 100.00)
+        bs_arr = np.full(m_len, 40.0)
+        as_arr = np.full(m_len, 40.0)
+        age0 = np.zeros(m_len, int)
+        for k in range(20):
+            idx = w + 10 + k * 50
+            r_mid[idx] = 100.20
+            b_arr[idx + d + 10] = 100.20
+            a_arr[idx + d + 10] = 100.21
+        r_mid[tail_i] = 100.20
+
+        class _MockGrid:
+            def __init__(self, mid_v, bid_v, ask_v, bsz_v, asz_v):
+                self._mid = mid_v
+                self.bid = bid_v
+                self.ask = ask_v
+                self.bid_sz = bsz_v
+                self.ask_sz = asz_v
+                self.age_steps = age0
+                self.t0_ms = 0
+
+            def mid(self):
+                return self._mid
+
+        def make_data(shallow_tail: bool):
+            bs_case = bs_arr.copy()
+            if shallow_tail:
+                bs_case[tail_i + d + 10:] = 1.0
+            return {
+                "ref": _MockGrid(r_mid, r_mid, r_mid, bs_case, as_arr),
+                "tgt": _MockGrid(0.5 * (b_arr + a_arr), b_arr, a_arr, bs_case, as_arr),
+                "prints": None,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            out_blocked = Path(td) / "blocked.json"
+            out_clean = Path(td) / "clean.json"
+            for shallow, out_path in [(True, out_blocked), (False, out_clean)]:
+                with (
+                    patch.object(hl, "FROZEN_ARMS", [arm]),
+                    patch.object(hl.lg, "connect", return_value=object()),
+                    patch.object(hl.ll, "load_pair", return_value=make_data(shallow)),
+                    patch.object(hl.wf, "discover_crypto_windows", return_value={}),
+                    patch.object(sys, "argv", ["research_lead_lag_hybrid.py", "--output", str(out_path)]),
+                ):
+                    self.assertEqual(hl.main(), 0)
+            rep_blocked = json.loads(out_blocked.read_text(encoding="utf-8"))
+            rep_clean = json.loads(out_clean.read_text(encoding="utf-8"))
+            w19_taker = rep_blocked["w19_selection"][lbl]["taker_only"]
+            self.assertEqual(w19_taker["trades"], 20)
+            self.assertGreater(w19_taker["clip_pnl_usd"]["1000"], 0.0)
+            self.assertEqual(w19_taker["unsettled_exits"], 1)
+            self.assertEqual(rep_blocked["frozen_portfolio_arms"], [])
+            self.assertEqual(len(rep_clean["frozen_portfolio_arms"]), 1)
+
+    def test_hybrid_forward_clip_mask_and_incomplete_window_aggregation(self):
+        # 1) summarize_usd_series keeps observed 0.0 distinct from missing None entries.
+        obs_zero = hl.summarize_usd_series([0.0, 10.0])
+        self.assertEqual(obs_zero["windows"], 2)
+        self.assertNotIn("incomplete_windows", obs_zero)
+        self.assertNotIn("sample_scope", obs_zero)
+        self.assertAlmostEqual(obs_zero["total_usd"], 10.0, places=6)
+        self.assertAlmostEqual(obs_zero["mean_usd_per_window"], 5.0, places=6)
+
+        with_gap = hl.summarize_usd_series([0.0, None, 10.0])
+        self.assertEqual(with_gap["windows"], 2)
+        self.assertEqual(with_gap["incomplete_windows"], 1)
+        self.assertEqual(with_gap["sample_scope"], "complete_windows_only")
+        self.assertAlmostEqual(with_gap["total_usd"], 10.0, places=6)
+        self.assertAlmostEqual(with_gap["mean_usd_per_window"], 5.0, places=6)
+
+        all_missing = hl.summarize_usd_series([None, None])
+        self.assertEqual(
+            all_missing,
+            {"windows": 0, "incomplete_windows": 2, "sample_scope": "complete_windows_only"},
+        )
+
+        # 2) portfolio_clip_value helper checks empty labels, missing arms, unsettled clips, and clean sums.
+        self.assertIsNone(hl.portfolio_clip_value({}, [], "1000"))
+        self.assertIsNone(hl.portfolio_clip_value({"a": None}, ["a"], "1000"))
+        clip_rows = {
+            "a": {
+                "settled_prefix_usd": {"1000": 12.5, "2000": 25.0},
+                "clip_evidence": {"1000": {"unsettled_exits": 0}, "2000": {"unsettled_exits": 1}},
+            },
+            "b": {
+                "settled_prefix_usd": {"1000": 7.5, "2000": 15.0},
+                "clip_evidence": {"1000": {"unsettled_exits": 0}, "2000": {"unsettled_exits": 0}},
+            },
+        }
+        self.assertAlmostEqual(hl.portfolio_clip_value(clip_rows, ["a", "b"], "1000"), 20.0, places=6)
+        self.assertIsNone(hl.portfolio_clip_value(clip_rows, ["a", "b"], "2000"))
+
+        # 3) main() masks per-clip portfolio stats across unsettled W20 $2000, missing W22 SOL, and W25.
+        eth_lbl, sol_lbl = "lighter ETH <- binance", "lighter SOL <- binance"
+        arms = [
+            {"pair": ("binance", "ETHUSDT", "lighter", "0", "crypto", eth_lbl),
+             "theta_bps": 2.0, "hold_steps": 10, "tau_s": 1.0},
+            {"pair": ("binance", "SOLUSDT", "lighter", "3", "crypto", sol_lbl),
+             "theta_bps": 2.0, "hold_steps": 10, "tau_s": 1.0},
+        ]
+        w = hl.WARMUP_MS // hl.STEP_MS
+        d = max(1, math.ceil(ll.TAKER_DELAY_MS["lighter"] / hl.STEP_MS))
+        m_len = w + 1200
+        tail_i = m_len - d - 12
+        age0 = np.zeros(m_len, int)
+
+        class _MaskGrid:
+            def __init__(self, mid_v, bid_v, ask_v, bsz_v, asz_v):
+                self._mid = mid_v
+                self.bid = bid_v
+                self.ask = ask_v
+                self.bid_sz = bsz_v
+                self.ask_sz = asz_v
+                self.age_steps = age0
+                self.t0_ms = 0
+
+            def mid(self):
+                return self._mid
+
+        def make_case(w20_shallow_2k: bool):
+            r_mid = np.full(m_len, 100.0)
+            b_arr = np.full(m_len, 99.99)
+            a_arr = np.full(m_len, 100.00)
+            bs_arr = np.full(m_len, 50.0)
+            as_arr = np.full(m_len, 50.0)
+            for k in range(20):
+                idx = w + 10 + k * 50
+                r_mid[idx] = 100.20
+                b_arr[idx + d + 10] = 100.20
+                a_arr[idx + d + 10] = 100.21
+            if w20_shallow_2k:
+                r_mid[tail_i] = 100.20
+                bs_arr[tail_i + d + 10:] = 12.0  # $500 (5b) & $1000 (10b) fit; $2000 (20b) stays open
+            return {
+                "ref": _MaskGrid(r_mid, r_mid, r_mid, bs_arr, as_arr),
+                "tgt": _MaskGrid(0.5 * (b_arr + a_arr), b_arr, a_arr, bs_arr, as_arr),
+                "prints": None,
+            }
+
+        def fake_load(_con, _lake, win_key: str, pair, *, with_capacity_id: bool = False):
+            self.assertTrue(with_capacity_id)
+            sym_lbl = pair[5]
+            if win_key in ("w22", "w25") and sym_lbl == sol_lbl:
+                return None
+            if win_key == "w20" and sym_lbl == eth_lbl:
+                return make_case(True)
+            return make_case(False)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "forward_mask.json"
+            with (
+                patch.object(hl, "FROZEN_ARMS", arms),
+                patch.object(hl.lg, "connect", return_value=object()),
+                patch.object(hl.ll, "load_pair", side_effect=fake_load),
+                patch.object(
+                    hl.wf,
+                    "discover_crypto_windows",
+                    return_value={20: "c20", 21: "c21", 22: "c22", 25: "c25"},
+                ),
+                patch.object(
+                    sys,
+                    "argv",
+                    ["research_lead_lag_hybrid.py", "--include-w25", "--output", str(out_path)],
+                ),
+            ):
+                self.assertEqual(hl.main(), 0)
+            rep = json.loads(out_path.read_text(encoding="utf-8"))
+
+        self.assertEqual([a["label"] for a in rep["frozen_portfolio_arms"]], [eth_lbl, sol_lbl])
+        for section in (
+            rep["portfolio_by_clip_usd"],
+            rep["forward_w20_w24_by_clip_usd"],
+            rep["core_eth_sol_basket_usd"]["w01_w24_by_clip_usd"],
+            rep["core_eth_sol_basket_usd"]["forward_w20_w24_by_clip_usd"],
+        ):
+            for clip_key in ("500", "1000"):
+                self.assertEqual(section[clip_key]["windows"], 2)
+                self.assertEqual(section[clip_key]["incomplete_windows"], 1)
+                self.assertEqual(section[clip_key]["sample_scope"], "complete_windows_only")
+            self.assertEqual(section["2000"]["windows"], 1)
+            self.assertEqual(section["2000"]["incomplete_windows"], 2)
+            self.assertEqual(section["2000"]["sample_scope"], "complete_windows_only")
+
+        self.assertIsNotNone(rep["per_window_1000_usd"]["20"])
+        self.assertIsNotNone(rep["per_window_1000_usd"]["21"])
+        self.assertIsNone(rep["per_window_1000_usd"]["22"])
+        self.assertEqual(rep["forward_arm_clips"]["20"][eth_lbl]["clip_evidence"]["2000"]["unsettled_exits"], 1)
+        eth_sum = rep["per_arm_walkforward"][eth_lbl]["summary_1000_usd"]
+        sol_sum = rep["per_arm_walkforward"][sol_lbl]["summary_1000_usd"]
+        self.assertEqual(eth_sum["windows"], 3)
+        self.assertNotIn("incomplete_windows", eth_sum)
+        self.assertEqual(sol_sum["windows"], 2)
+        self.assertEqual(sol_sum["incomplete_windows"], 1)
+        for clip_key in ("500", "1000", "2000"):
+            self.assertIsNone(rep["w25_untouched"]["by_clip_usd"][clip_key])
+            self.assertIsNone(rep["core_eth_sol_basket_usd"]["w25_untouched_by_clip_usd"][clip_key])
+
+    def test_hybrid_static_snapshot_capacity_not_double_counted(self):
+        # Static L1 snapshot depth must not satisfy two fallback exits without a fresh quote.
+        n = 70
+        ref = np.full(n, 100.0)
+        bid = np.full(n, 99.99)
+        ask = np.full(n, 100.00)
+        bsz = np.full(n, 50.0)
+        asz = np.full(n, 50.0)
+        ref_age = np.zeros(n, int)
+
+        ref[20] = 100.10  # e1=22, exit1=32 (~10.0 base)
+        ref[35] = 100.10  # e2=37, exit2=47 (~10.0 base)
+        bsz[31:] = 12.0  # single snapshot at k=31 has 12 base -> supports 1st exit only
+
+        # 1) Same static snapshot k=31 held through k=47 -> Exit 2 cannot settle.
+        age_single = np.zeros(n, int)
+        age_single[31:] = np.arange(n - 31)
+        r_single = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, ref_age, age_single, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+        )
+        self.assertEqual(r_single["trades"], 1)
+        self.assertEqual(r_single["unsettled_exits"], 1)
+        self.assertAlmostEqual(r_single["terminal_open_base"], 10.0, places=9)
+
+        # 2) Fresh snapshot arriving at k=46 (before Exit 2 at 47) settles both trades cleanly.
+        age_fresh = age_single.copy()
+        age_fresh[46:] = np.arange(n - 46)
+        r_fresh = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, ref_age, age_fresh, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+        )
+        self.assertEqual(r_fresh["trades"], 2)
+        self.assertEqual(r_fresh["unsettled_exits"], 0)
+        self.assertEqual(r_fresh["deferred_exits"], 0)
+
+        # 3) Late fresh snapshot arriving at k=52 (> 47) defers Exit 2 until k=52.
+        age_late = age_single.copy()
+        age_late[52:] = np.arange(n - 52)
+        r_late = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, ref_age, age_late, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+        )
+        self.assertEqual(r_late["trades"], 2)
+        self.assertEqual(r_late["deferred_exits"], 1)
+        self.assertEqual(r_late["unsettled_exits"], 0)
+
+        # 4) Same-side exit + subsequent entry sharing snapshot k=31 cap or skip entry depth.
+        ref_cross = np.full(n, 100.0)
+        ref_cross[20] = 99.89  # Short enters at 22 (99.99 -> ~10.001 base), exits ask at 32
+        ref_cross[35] = 100.10  # Long tries to enter at ask on same static snap k=31
+        bsz_full = np.full(n, 50.0)
+        asz_12 = np.full(n, 50.0)
+        asz_12[31:] = 12.0  # after ~10.001 short exit, ~1.999 ask remains -> 0.5*L1 < $100
+        age_upd = age_single.copy()
+        age_upd[46:] = np.arange(n - 46)
+        r_cross = hl.simulate_hybrid(
+            ref_cross, bid, ask, bsz_full, asz_12, ref_age, age_upd, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+        )
+        self.assertEqual(r_cross["trades"], 2)
+        # Median of initial 4999.5 L1 and residual (12.0 - 10.001) * 100.00 ~= 199.9 L1.
+        self.assertAlmostEqual(r_cross["median_l1_usd"], 2599.7, places=1)
+
+        # When ask snapshot k=31 exactly equals exit qty and drains to 0.0, entry skips cleanly.
+        asz_10 = np.full(n, 50.0)
+        asz_10[31:] = 1000.0 / 99.99
+        r_skip = hl.simulate_hybrid(
+            ref_cross, bid, ask, bsz_full, asz_10, ref_age, age_upd, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+        )
+        self.assertEqual(r_skip["trades"], 1)
+        self.assertEqual(r_skip["unsettled_exits"], 0)
+
+    def test_hybrid_native_book_capacity_id_blocks_late_rebroadcast(self):
+        # 1) build_grid preserves pre-t0 capacity_id seeding and fills NULL masks as 0.
+        cols = {
+            "b": np.array([9, 12, 13], dtype=np.int64),
+            "bid": np.array([99.9, 100.0, 100.1]),
+            "ask": np.array([100.1, 100.2, 100.3]),
+            "bsz": np.array([12.0, 12.0, 12.0]),
+            "asz": np.array([12.0, 12.0, 12.0]),
+            "capacity_id": np.ma.masked_array([7, 8, 99], mask=[False, False, True], dtype=np.int64),
+        }
+        grid = lg.build_grid(cols, {"raw_events": 3, "max_gap_ms": 200}, t0_ms=1000, t1_ms=1500, step_ms=100)
+        self.assertIsNotNone(grid)
+        assert grid is not None
+        self.assertEqual(list(grid.book_capacity_id), [7, 7, 8, 0, 0])
+
+        # 2) Same native_id rebroadcast at fresh receipt k=46 cannot replenish Exit 2 depth.
+        n = 70
+        ref = np.full(n, 100.0)
+        bid = np.full(n, 99.99)
+        ask = np.full(n, 100.00)
+        bsz = np.full(n, 50.0)
+        asz = np.full(n, 50.0)
+        ref_age = np.zeros(n, int)
+        ref[20] = 100.10
+        ref[35] = 100.10
+        bsz[31:] = 12.0
+        age_fresh = np.zeros(n, int)
+        age_fresh[31:] = np.arange(n - 31)
+        age_fresh[46:] = np.arange(n - 46)
+
+        cap_same = np.arange(100, 100 + n, dtype=np.int64)
+        cap_same[31:] = 5  # rebroadcast of same Lighter snapshot id=5 at k=46
+        r_rebroadcast = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, ref_age, age_fresh, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+            book_capacity_id=cap_same,
+        )
+        self.assertEqual(r_rebroadcast["trades"], 1)
+        self.assertEqual(r_rebroadcast["unsettled_exits"], 1)
+
+        cap_new = cap_same.copy()
+        cap_new[46:] = 6  # genuinely new native Lighter snapshot id=6 restores capacity
+        r_fresh_id = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, ref_age, age_fresh, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+            book_capacity_id=cap_new,
+        )
+        self.assertEqual(r_fresh_id["trades"], 2)
+        self.assertEqual(r_fresh_id["unsettled_exits"], 0)
+
+        cap_missing = cap_same.copy()
+        cap_missing[46:] = 0  # native_id=0 falls back to receipt-bucket key ("grid_receipt", 46)
+        r_fallback_id = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, ref_age, age_fresh, None,
+            t0_ms=0, theta_bps=2.0, hold_steps=10, alpha=0.0, delay_steps=2,
+            taker_fee_bps=0.0, exit_mode="taker_only",
+            warmup_steps=10, decision_steps=n, max_age_steps=50, clip_usd=1000.0,
+            book_capacity_id=cap_missing,
+        )
+        self.assertEqual(r_fallback_id["trades"], 2)
+        self.assertEqual(r_fallback_id["unsettled_exits"], 0)
+
+        # 3) run_arm_on_data forwards tgt.book_capacity_id from Grid to simulate_hybrid.
+        class _FwdGrid:
+            def __init__(self, cid):
+                self._m = np.full(10, 100.0)
+                self.bid = self._m - 0.01
+                self.ask = self._m + 0.01
+                self.bid_sz = np.full(10, 20.0)
+                self.ask_sz = np.full(10, 20.0)
+                self.age_steps = np.zeros(10, int)
+                self.t0_ms = 0
+                self.book_capacity_id = cid
+
+            def mid(self):
+                return self._m
+
+        sentinel_cid = np.arange(10, dtype=np.int64)
+        arm = {"pair": ("binance", "ETHUSDT", "lighter", "0", "crypto", "l"),
+               "theta_bps": 2.0, "hold_steps": 5, "tau_s": 1.0}
+        mock_data = {"ref": _FwdGrid(None), "tgt": _FwdGrid(sentinel_cid), "prints": None}
+        with patch.object(hl, "simulate_hybrid", return_value={
+            "clip_pnl_usd": {"500": 0.0, "1000": 0.0, "2000": 0.0},
+        }) as sim_mock:
+            hl.run_arm_on_data(arm, mock_data, "taker_only")
+        self.assertEqual(sim_mock.call_count, 3)
+        for call in sim_mock.call_args_list:
+            self.assertIs(call.kwargs["book_capacity_id"], sentinel_cid)
+
+    def test_load_bucket_rows_with_capacity_id_sql_reconciles_duplicates_and_conflicts(self):
+        class _Cursor:
+            def __init__(self, *, rows=None, one=None, num=None):
+                self._rows = rows or []
+                self._one = one
+                self._num = num or {}
+
+            def fetchall(self):
+                return self._rows
+
+            def fetchone(self):
+                return self._one
+
+            def fetchnumpy(self):
+                return self._num
+
+        class _FakeCon:
+            def __init__(self, col_names, *, total_rows=2, excess_rows=0):
+                self.col_names = col_names
+                self.total_rows = total_rows
+                self.excess_rows = excess_rows
+                self.calls = []
+
+            def execute(self, sql, params=None):
+                self.calls.append((sql, params))
+                if sql.lstrip().startswith("DESCRIBE "):
+                    return _Cursor(rows=[(name, "BIGINT") for name in self.col_names])
+                if "quantile_cont(" in sql:
+                    stats = (self.total_rows, 0, 0.0, 0.0, "ws")
+                    return _Cursor(one=(*stats, self.excess_rows) if "has_prev" in sql else stats)
+                return _Cursor(num={"b": np.array([1]), "capacity_id": np.array([1])})
+
+        modern_con = _FakeCon(["market", "raw_source", "raw_source_time", "venue_seq", "bid_px", "ask_px"])
+        lg.load_bucket_rows(modern_con, ["m.parquet", "l.parquet"], "2", 100, with_capacity_id=True)
+        self.assertEqual(len(modern_con.calls), 3)
+        self.assertIn("union_by_name=true", modern_con.calls[0][0])
+        self.assertIn("ORDER BY available_at_ms, sequence", modern_con.calls[1][0])
+        self.assertIn("LAG(sequence) OVER arrivals", modern_con.calls[1][0])
+        cols_sql, cols_params = modern_con.calls[2]
+        self.assertEqual(cols_params, ["2"])
+        for snippet in (
+            "ANTI JOIN repeated_keys",
+            "SEMI JOIN repeated_keys",
+            "IS NOT DISTINCT FROM d.sequence",
+            "GROUP BY r.available_at_ms, r.sequence",
+            "max(native_capacity_id) AS capacity_id",
+            "count(bid_sz) NOT IN (0, count(*))",
+            "count(ask_sz) NOT IN (0, count(*))",
+            "min(native_capacity_id) IS DISTINCT FROM max(native_capacity_id)",
+            "min(bid_px) IS DISTINCT FROM max(bid_px)",
+            "min(ask_px) IS DISTINCT FROM max(ask_px)",
+            "conflicting BBO on identical collector receipt",
+        ):
+            self.assertIn(snippet, cols_sql)
+
+        # Adaptive boundary around DIRECT_BBO_MIN_EXCESS_PCT (35%): 34% keeps split, 35% uses direct.
+        cols_names = ["market", "raw_source", "raw_source_time", "venue_seq", "bid_px", "ask_px"]
+        below_con = _FakeCon(cols_names, total_rows=100, excess_rows=34)
+        lg.load_bucket_rows(below_con, ["m.parquet"], "2", 100, with_capacity_id=True)
+        self.assertIn("ANTI JOIN repeated_keys", below_con.calls[2][0])
+
+        at_con = _FakeCon(cols_names, total_rows=100, excess_rows=35)
+        lg.load_bucket_rows(at_con, ["m.parquet"], "2", 100, with_capacity_id=True)
+        direct_sql = at_con.calls[2][0]
+        self.assertNotIn("ANTI JOIN repeated_keys", direct_sql)
+        self.assertIn("FROM ranked r", direct_sql)
+        self.assertIn("GROUP BY r.available_at_ms, r.sequence", direct_sql)
+        self.assertIn("conflicting BBO on identical collector receipt", direct_sql)
+
+        legacy_con = _FakeCon(["market", "bid_px_f64", "ask_px_f64"])
+        lg.load_bucket_rows(legacy_con, ["l.parquet"], "2", 100, with_capacity_id=True)
+        self.assertNotIn("GROUP BY available_at_ms, sequence", legacy_con.calls[2][0])
+        self.assertNotIn(", capacity_id", legacy_con.calls[2][0])
+
+        plain_con = _FakeCon([])
+        lg.load_bucket_rows(plain_con, ["l.parquet"], "2", 100)
+        self.assertEqual(len(plain_con.calls), 2)
+        self.assertFalse(any("DESCRIBE " in sql for sql, _ in plain_con.calls))
+        self.assertNotIn("union_by_name=true", plain_con.calls[0][0])
+
+    def test_preserve_book_retirements_masks_retired_quotes_and_wires_load_pair(self):
+        class _Cursor:
+            def __init__(self, *, rows=None, one=None, num=None):
+                self._rows = rows or []
+                self._one = one
+                self._num = num or {}
+
+            def fetchall(self):
+                return self._rows
+
+            def fetchone(self):
+                return self._one
+
+            def fetchnumpy(self):
+                return self._num
+
+        class _FakeCon:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, sql, params=None):
+                self.calls.append((sql, params))
+                if sql.lstrip().startswith("DESCRIBE "):
+                    return _Cursor(rows=[(name, "BIGINT") for name in ("market", "raw_source", "raw_source_time", "venue_seq")])
+                if "quantile_cont(" in sql:
+                    return _Cursor(one=(2, 0, 0.0, 0.0, "ws", 0))
+                return _Cursor(num={"b": np.array([1]), "book_is_tradable": np.array([True])})
+
+        for with_cap in (False, True):
+            con = _FakeCon()
+            lg.load_bucket_rows(con, ["l.parquet"], "2", 100, with_capacity_id=with_cap, preserve_book_retirements=True)
+            cols_sql, cols_params = con.calls[-1]
+            self.assertEqual(cols_params, ["2", "2"])
+            self.assertIn("UNION ALL BY NAME", cols_sql)
+            self.assertIn("tradable IS FALSE", cols_sql)
+            self.assertIn(", book_is_tradable", cols_sql)
+            self.assertIn("ORDER BY available_at_ms DESC, sequence DESC, book_is_tradable ASC", cols_sql)
+
+        # pre-t0 valid quote + bucket-0 retirement must leave bucket 0 unquoted & age=max & capacity_id=0.
+        cols_b0_retired = {
+            "b": np.array([9, 10, 12], dtype=np.int64),
+            "bid": np.array([99.0, 99.0, 100.0]),
+            "ask": np.array([100.0, 100.0, 101.0]),
+            "bsz": np.array([10.0, 10.0, 12.0]),
+            "asz": np.array([10.0, 10.0, 12.0]),
+            "capacity_id": np.array([7, 8, 9], dtype=np.int64),
+            "book_is_tradable": np.array([True, False, True]),
+        }
+        g0 = lg.build_grid(cols_b0_retired, {"raw_events": 3, "max_gap_ms": 0}, t0_ms=1000, t1_ms=1400, step_ms=100)
+        assert g0 is not None
+        self.assertTrue(np.isnan(g0.bid[0]) and np.isnan(g0.bid[1]))
+        self.assertEqual(float(g0.bid[2]), 100.0)
+        self.assertEqual(int(g0.age_steps[0]), np.iinfo(np.int64).max)
+        self.assertEqual(int(g0.age_steps[1]), np.iinfo(np.int64).max)
+        self.assertEqual(int(g0.age_steps[2]), 0)
+        self.assertEqual(list(g0.book_capacity_id), [0, 0, 9, 9])
+
+        # pre-t0 retirement + empty bucket-0 must stay NaN; mid-window retirement must mask held quote/capacity_id until restored.
+        cols_pre_retired = {
+            "b": np.array([9, 11, 12, 14], dtype=np.int64),
+            "bid": np.array([98.0, 99.5, 99.5, 100.5]),
+            "ask": np.array([99.0, 100.5, 100.5, 101.5]),
+            "bsz": np.array([10.0, 11.0, 11.0, 13.0]),
+            "asz": np.array([10.0, 11.0, 11.0, 13.0]),
+            "capacity_id": np.array([5, 6, 7, 8], dtype=np.int64),
+            "book_is_tradable": np.array([False, True, False, True]),
+        }
+        g1 = lg.build_grid(cols_pre_retired, {"raw_events": 4, "max_gap_ms": 0}, t0_ms=1000, t1_ms=1500, step_ms=100)
+        assert g1 is not None
+        self.assertTrue(np.isnan(g1.bid[0]) and np.isnan(g1.bid[2]) and np.isnan(g1.bid[3]))
+        self.assertEqual(float(g1.bid[1]), 99.5)
+        self.assertEqual(float(g1.bid[4]), 100.5)
+        self.assertEqual(int(g1.age_steps[0]), np.iinfo(np.int64).max)
+        self.assertEqual(int(g1.age_steps[1]), 0)
+        self.assertEqual(int(g1.age_steps[2]), np.iinfo(np.int64).max)
+        self.assertEqual(int(g1.age_steps[3]), np.iinfo(np.int64).max)
+        self.assertEqual(int(g1.age_steps[4]), 0)
+        self.assertEqual(list(g1.book_capacity_id), [0, 6, 0, 0, 8])
+
+        # ll.load_pair wires preserve_book_retirements=True to both ref and tgt iff with_capacity_id=True.
+        pair = ("binance", "ETHUSDT", "lighter", "0", "crypto", "l")
+        seen_calls = []
+
+        def fake_load_bucket_rows(_con, _files, market, _step, **kwargs):
+            seen_calls.append((market, dict(kwargs)))
+            return (
+                {
+                    "b": np.array([0], dtype=np.int64),
+                    "bid": np.array([100.0]),
+                    "ask": np.array([100.1]),
+                    "bsz": np.array([10.0]),
+                    "asz": np.array([10.0]),
+                    "book_is_tradable": np.array([True]),
+                },
+                {"raw_events": 1, "max_gap_ms": 0},
+            )
+
+        with patch.object(lg, "campaign_files", return_value=["f.parquet"]), \
+             patch.object(lg, "campaign_span", return_value=(0, 200)), \
+             patch.object(lg, "load_bucket_rows", side_effect=fake_load_bucket_rows), \
+             patch.object(lg, "load_trades", return_value=None):
+            ll.load_pair(None, Path(), "w19", pair, with_capacity_id=False)
+            ll.load_pair(None, Path(), "w19", pair, with_capacity_id=True)
+        self.assertEqual(
+            seen_calls,
+            [
+                ("ETHUSDT", {}),
+                ("0", {"with_capacity_id": False}),
+                ("ETHUSDT", {"preserve_book_retirements": True}),
+                ("0", {"with_capacity_id": True, "preserve_book_retirements": True}),
+            ],
+        )
+
+    def test_walkforward_discover_crypto_windows_hard_excludes_sealed_w41_w43(self) -> None:
+        import walkforward_lead_lag as wf
+
+        self.assertEqual(wf.SEALED_HOLDOUT_WINDOWS, frozenset({41, 42, 43}))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for w in (19, 35, 41, 42, 43, 410):
+                d = (
+                    root
+                    / "parquet/bbo_quotes/collector_region=tokyo/venue=lighter_robinhood"
+                    / f"utc_date=2026-12-01/campaign_id=tokyo-crypto-20261201T000000Z-w{w}"
+                )
+                d.mkdir(parents=True, exist_ok=True)
+            found = wf.discover_crypto_windows(root)
+            self.assertEqual(sorted(found.keys()), [19, 35, 410])
+            for sealed in (41, 42, 43):
+                self.assertNotIn(sealed, found)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_hybrid_bounded_diagnostic_prints_never_mutate_primary_passive_used(self) -> None:
+        # Trade 1 enters long at step 20 (e=21, t_entry_wall=2200ms), fails to fill passively,
+        # and exits taker at step 24 (t_exit_wall=2500ms); its diagnostic pv_taker window covers [2500, 3500)
+        # with aggressor_sgn=-1. Trade 2 enters short at step 25 (e=26, t_entry_wall=2700ms) and needs the
+        # single sell print at t=2900ms (sgn=-1, px=99.90 < bid=99.95) for its primary passive exit.
+        # Previously, Trade 1's diagnostic pv_taker stole that print via shared `used` bitmap!
+        n = 60
+        ref = np.full(n, 100.0)
+        bid = np.full(n, 99.95)
+        ask = np.full(n, 100.05)
+        bsz = np.full(n, 10.0)
+        asz = np.full(n, 10.0)
+        age = np.zeros(n, dtype=int)
+        ref[20] = 100.10  # +10 bp -> Trade 1 long at i=20, e=21, taker exit at x=24 (wall=2500ms)
+        ref[25] = 99.90   # -10 bp -> Trade 2 short at i=25, e=26 (wall=2700ms)
+        prints = {
+            "ts": np.array([2_250, 2_900], dtype=np.int64),
+            "sgn": np.array([1, -1], dtype=np.int8),
+            "px": np.array([100.05, 99.90]),
+            "sz": np.array([5.0, 5.0]),
+        }
+        res = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, age, age, prints, t0_ms=0, theta_bps=5.0, hold_steps=3,
+            alpha=0.5, delay_steps=1, taker_fee_bps=0.0, exit_mode="passive_static_touch",
+            warmup_steps=10, decision_steps=n, maker_delay_ms=100, clip_usd=100.0,
+        )
+        with patch.object(lg, "match_exclusive_hedge_prints", return_value=None):
+            res_no_diag = hl.simulate_hybrid(
+                ref, bid, ask, bsz, asz, age, age, prints, t0_ms=0, theta_bps=5.0, hold_steps=3,
+                alpha=0.5, delay_steps=1, taker_fee_bps=0.0, exit_mode="passive_static_touch",
+                warmup_steps=10, decision_steps=n, maker_delay_ms=100, clip_usd=100.0,
+            )
+        self.assertEqual(res["trades"], 2)
+        self.assertEqual(res["passive_fills"], 1)
+        for key in ("trades", "passive_fills", "partial_passive_fills", "net_bps_mean", "net_bps_total"):
+            self.assertEqual(res[key], res_no_diag[key], f"diagnostic print check mutated {key}")
+
+        # Diagnostic pv_nets must NOT double-count Print 2 when Trade 1's pv_taker already consumed it
+        # in pv_used while Trade 2's entry window still finds an earlier pre-conflict Print 1.
+        prints_overlap = {
+            "ts": np.array([2_250, 2_750, 2_850], dtype=np.int64),
+            "sgn": np.array([1, -1, -1], dtype=np.int8),
+            "px": np.array([100.05, 99.95, 99.90]),
+            "sz": np.array([5.0, 5.0, 5.0]),
+            "identity_conflict": np.array([False, True, False], dtype=bool),
+            "identity_conflict_at_ms": np.array([10**18, 3_000, 10**18], dtype=np.int64),
+            "unproven_identity": np.array([False, False, False], dtype=bool),
+            "strict_excluded": np.array([False, True, False], dtype=bool),
+            "sequence": np.array([1, 2, 3], dtype=np.int64),
+            "trade_index": np.array([0, 0, 0], dtype=np.int64),
+        }
+        res_ov = hl.simulate_hybrid(
+            ref, bid, ask, bsz, asz, age, age, prints_overlap, t0_ms=0, theta_bps=5.0, hold_steps=3,
+            alpha=0.5, delay_steps=1, taker_fee_bps=0.0, exit_mode="passive_static_touch",
+            warmup_steps=10, decision_steps=n, maker_delay_ms=100, clip_usd=100.0,
+        )
+        self.assertEqual(res_ov["trades"], 2)
+        self.assertEqual(res_ov["passive_fills"], 1)
+        self.assertEqual(res_ov["print_verified_trades"], 1)
 
 
 if __name__ == "__main__":

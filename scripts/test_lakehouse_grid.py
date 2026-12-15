@@ -96,6 +96,101 @@ class LakehouseGridTests(unittest.TestCase):
             )
             self.assertEqual([c["window"] for c in custom_camps], ["w41"])
 
+    def test_load_bucket_rows_rejects_nonfinite_prices_and_mixed_null_duplicate_conflicts(self) -> None:
+        try:
+            import duckdb
+        except ImportError:
+            self.skipTest("duckdb not installed")
+        con = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                # 1. Non-finite +Inf ask price must be filtered out from both cols and stats.
+                inf_pq = root / "inf.parquet"
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT '2' AS market, true AS tradable, 1000::BIGINT AS available_at_ms, 1::BIGINT AS sequence,
+                               100.0::DOUBLE AS bid_px_f64, 100.1::DOUBLE AS ask_px_f64,
+                               5.0::DOUBLE AS bid_sz, 5.0::DOUBLE AS ask_sz, 'ws' AS transport
+                        UNION ALL
+                        SELECT '2', true, 1100::BIGINT, 2::BIGINT,
+                               100.0::DOUBLE, 'inf'::DOUBLE, 5.0::DOUBLE, 5.0::DOUBLE, 'ws'
+                    ) TO '{inf_pq}' (FORMAT PARQUET)
+                    """
+                )
+                cols, stats = lg.load_bucket_rows(con, [str(inf_pq)], "2", 100)
+                self.assertEqual(stats["raw_events"], 1)
+                self.assertEqual(len(cols["b"]), 1)
+                self.assertEqual(float(cols["ask"][0]), 100.1)
+
+                # 2. Mixed NULL vs non-NULL on duplicate (available_at_ms, sequence) must raise conflict error.
+                for name, conflict_row in (
+                    (
+                        "venue_seq_null",
+                        "SELECT '2', true, 1000::BIGINT, 1::BIGINT, 100.0::DOUBLE, 100.1::DOUBLE, "
+                        "'100.0', '100.1', 5.0::DOUBLE, 5.0::DOUBLE, 'lighter', 1000::BIGINT, NULL::BIGINT, 'ws'",
+                    ),
+                    (
+                        "raw_source_null",
+                        "SELECT '2', true, 1000::BIGINT, 1::BIGINT, 100.0::DOUBLE, 100.1::DOUBLE, "
+                        "'100.0', '100.1', 5.0::DOUBLE, 5.0::DOUBLE, NULL::VARCHAR, 1000::BIGINT, 10::BIGINT, 'ws'",
+                    ),
+                    (
+                        "bid_px_null",
+                        "SELECT '2', true, 1000::BIGINT, 1::BIGINT, 100.0::DOUBLE, 100.1::DOUBLE, "
+                        "NULL::VARCHAR, '100.1', 5.0::DOUBLE, 5.0::DOUBLE, 'lighter', 1000::BIGINT, 10::BIGINT, 'ws'",
+                    ),
+                ):
+                    bad_pq = root / f"{name}.parquet"
+                    con.execute(
+                        f"""
+                        COPY (
+                            SELECT '2' AS market, true AS tradable, 1000::BIGINT AS available_at_ms, 1::BIGINT AS sequence,
+                                   100.0::DOUBLE AS bid_px_f64, 100.1::DOUBLE AS ask_px_f64,
+                                   '100.0' AS bid_px, '100.1' AS ask_px,
+                                   5.0::DOUBLE AS bid_sz, 5.0::DOUBLE AS ask_sz,
+                                   'lighter' AS raw_source, 1000::BIGINT AS raw_source_time,
+                                   10::BIGINT AS venue_seq, 'ws' AS transport
+                            UNION ALL
+                            {conflict_row}
+                        ) TO '{bad_pq}' (FORMAT PARQUET)
+                        """
+                    )
+                    with self.assertRaisesRegex(Exception, "conflicting BBO on identical collector receipt", msg=name):
+                        lg.load_bucket_rows(con, [str(bad_pq)], "2", 100, with_capacity_id=True)
+
+                # 3. Exact identical duplicates (both non-NULL and both NULL) still deduplicate cleanly.
+                ok_pq = root / "ok_dup.parquet"
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT '2' AS market, true AS tradable, 1000::BIGINT AS available_at_ms, 1::BIGINT AS sequence,
+                               100.0::DOUBLE AS bid_px_f64, 100.1::DOUBLE AS ask_px_f64,
+                               '100.0' AS bid_px, '100.1' AS ask_px,
+                               5.0::DOUBLE AS bid_sz, 5.0::DOUBLE AS ask_sz,
+                               'lighter' AS raw_source, 1000::BIGINT AS raw_source_time,
+                               10::BIGINT AS venue_seq, 'ws' AS transport
+                        UNION ALL
+                        SELECT '2', true, 1000::BIGINT, 1::BIGINT, 100.0::DOUBLE, 100.1::DOUBLE,
+                               '100.0', '100.1', 5.0::DOUBLE, 5.0::DOUBLE,
+                               'lighter', 1000::BIGINT, 10::BIGINT, 'ws'
+                        UNION ALL
+                        SELECT '2', true, 1200::BIGINT, 2::BIGINT, 100.2::DOUBLE, 100.3::DOUBLE,
+                               NULL::VARCHAR, NULL::VARCHAR, 4.0::DOUBLE, 4.0::DOUBLE,
+                               NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, 'ws'
+                        UNION ALL
+                        SELECT '2', true, 1200::BIGINT, 2::BIGINT, 100.2::DOUBLE, 100.3::DOUBLE,
+                               NULL::VARCHAR, NULL::VARCHAR, 4.0::DOUBLE, 4.0::DOUBLE,
+                               NULL::VARCHAR, NULL::BIGINT, NULL::BIGINT, 'ws'
+                    ) TO '{ok_pq}' (FORMAT PARQUET)
+                    """
+                )
+                ok_cols, _ = lg.load_bucket_rows(con, [str(ok_pq)], "2", 100, with_capacity_id=True)
+                self.assertEqual(len(ok_cols["b"]), 2)
+        finally:
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

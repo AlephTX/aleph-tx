@@ -33,6 +33,7 @@ import dataclasses
 import gc
 import glob
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -40,6 +41,7 @@ import re
 import sys
 from collections import defaultdict, deque
 from datetime import date, datetime, timedelta, timezone
+from itertools import repeat
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -48,7 +50,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
-from track03_sim_kernel import weighted_markout_bps  # noqa: E402
+from track03_sim_kernel import (  # noqa: E402
+    admit_reference_books,
+    normalize_public_trade,
+    tick_warmup,
+    weighted_markout_bps,
+)
 from track_fee_evidence import (  # noqa: E402
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
@@ -555,15 +562,6 @@ def _round_tick(px: float, tick: float, *, up: bool) -> float:
     return (math.ceil(units - 1e-9) if up else math.floor(units + 1e-9)) * tick
 
 
-def _infer_tick_from_prices(prices: Sequence[float]) -> float:
-    best = 1.0
-    for px in prices[:200]:
-        s = f"{px:.8f}".rstrip("0").rstrip(".")
-        if "." in s:
-            best = min(best, 10.0 ** (-len(s.split(".")[1])))
-    return max(best, 1e-6)
-
-
 @dataclasses.dataclass
 class _RestingOrder:
     side: str
@@ -575,6 +573,7 @@ class _RestingOrder:
     active_at_ms: int
     activated: bool = False
     cancel_effective_ms: int | None = None
+    reduce_only: bool = False
 
 
 @dataclasses.dataclass
@@ -602,9 +601,12 @@ class PreparedStream:
     realized_1s_vol_bps: float
     p99_1s_abs_ret_bps: float
     median_spread_bps: float
+    exclusive_reference: bool = False
 
 
-def prepare_replay_stream(events: Sequence[dict[str, Any]]) -> PreparedStream:
+def prepare_replay_stream(
+    events: Sequence[dict[str, Any]], *, exclusive_reference: bool = False
+) -> PreparedStream:
     """Normalize and sort events once, extracting window-level realized 1s vol & spread stats."""
     tuples: list[tuple[int, int, Any, float, float, float]] = []
     has_trade = False
@@ -614,30 +616,38 @@ def prepare_replay_stream(events: Sequence[dict[str, Any]]) -> PreparedStream:
         kind = ev.get("kind")
         if kind == "book":
             if "bb" in ev and "ba" in ev:
-                bb, bsz = float(ev["bb"]), max(float(ev["bsz"]), 1e-9)
-                ba, asz = float(ev["ba"]), max(float(ev["asz"]), 1e-9)
+                bb, bsz = float(ev["bb"]), float(ev["bsz"])
+                ba, asz = float(ev["ba"]), float(ev["asz"])
             elif "bids" in ev and "asks" in ev:
-                bb, bsz = float(ev["bids"][0][0]), max(float(ev["bids"][0][1]), 1e-9)
-                ba, asz = float(ev["asks"][0][0]), max(float(ev["asks"][0][1]), 1e-9)
+                bb, bsz = float(ev["bids"][0][0]), float(ev["bids"][0][1])
+                ba, asz = float(ev["asks"][0][0]), float(ev["asks"][0][1])
             else:
-                bb, bsz = float(ev["bid_px"]), max(float(ev["bid_sz"]), 1e-9)
-                ba, asz = float(ev["ask_px"]), max(float(ev["ask_sz"]), 1e-9)
-            if bb <= 0.0 or ba <= bb or bsz <= 0.0 or asz <= 0.0:
+                bb, bsz = float(ev["bid_px"]), float(ev["bid_sz"])
+                ba, asz = float(ev["ask_px"]), float(ev["ask_sz"])
+            if (
+                not (math.isfinite(bb) and math.isfinite(ba) and math.isfinite(bsz) and math.isfinite(asz))
+                or bb <= 0.0
+                or ba <= bb
+                or bsz <= 0.0
+                or asz <= 0.0
+            ):
                 continue
-            tuples.append((int(ev["ts"]), 0, bb, bsz, ba, asz))
+            tuples.append((int(ev["ts"]), 0, bb, max(bsz, 1e-9), ba, max(asz, 1e-9)))
         elif kind == "ref":
             rbid = float(ev["bid"])
             rask = float(ev["ask"])
-            if rbid <= 0.0 or rask <= rbid:
+            if not (math.isfinite(rbid) and math.isfinite(rask)) or rbid <= 0.0 or rask <= rbid:
                 continue
             has_ref = True
             tuples.append((int(ev["ts"]), 1, str(ev.get("venue") or "ref"), rbid, rask, 0.0))
         elif kind == "trade":
             px = float(ev["price"])
             sz = float(ev["size"])
-            if px <= 0.0 or sz <= 0.0:
+            if not (math.isfinite(px) and math.isfinite(sz)) or px <= 0.0 or sz <= 0.0:
                 continue
             s_up = str(ev["side"]).upper()
+            if s_up not in ("BUY", "B", "BID", "SELL", "S", "ASK"):
+                continue
             side_norm = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
             has_trade = True
             tuples.append((int(ev["ts"]), 2, side_norm, px, sz, 0.0))
@@ -692,6 +702,7 @@ def prepare_replay_stream(events: Sequence[dict[str, Any]]) -> PreparedStream:
         realized_1s_vol_bps=round(vol_1s, 4),
         p99_1s_abs_ret_bps=round(p99_ret, 4),
         median_spread_bps=round(med_sp, 4),
+        exclusive_reference=exclusive_reference,
     )
 
 
@@ -936,6 +947,11 @@ def simulate_prepared_arm(
             o = ask_ord
             if o is None or not o.activated:
                 return
+            if o.reduce_only:
+                o.remaining = min(o.remaining, max(pos_qty, 0.0))
+                if o.remaining <= 1e-12:
+                    ask_ord = None
+                    return
             filled_qty = 0.0
             if tr_px > o.price + tol_tick_10:
                 filled_qty = min(o.remaining, tr_sz)
@@ -955,6 +971,11 @@ def simulate_prepared_arm(
             o = bid_ord
             if o is None or not o.activated:
                 return
+            if o.reduce_only:
+                o.remaining = min(o.remaining, max(-pos_qty, 0.0))
+                if o.remaining <= 1e-12:
+                    bid_ord = None
+                    return
             filled_qty = 0.0
             if tr_px < o.price - tol_tick_10:
                 filled_qty = min(o.remaining, tr_sz)
@@ -1080,7 +1101,14 @@ def simulate_prepared_arm(
                     ord_cross = bid_ord.price >= ba - 1e-12
                     tdiff = round(abs(bid_ord.price - px_b) / tick)
                     tcdiff = round(abs(bid_ord.price - bb) / tick)
-                    if not ord_cross and (tdiff <= arm.keep_queue_ticks or (arm.keep_queue_ticks > 0 and tcdiff <= arm.keep_queue_ticks)):
+                    red_mismatch = bid_ord.reduce_only != is_red_bid or (
+                        is_red_bid and bid_ord.remaining > -pos_qty + 1e-12
+                    )
+                    if (
+                        not ord_cross
+                        and not red_mismatch
+                        and (tdiff <= arm.keep_queue_ticks or (arm.keep_queue_ticks > 0 and tcdiff <= arm.keep_queue_ticks))
+                    ):
                         qpres += 1
                     else:
                         bid_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
@@ -1091,9 +1119,10 @@ def simulate_prepared_arm(
                     if (not is_red_bid and arm.markout_shield_adverse_threshold_bps > 0.0 and markout_ewma_bid < -arm.markout_shield_adverse_threshold_bps)
                     else 1.0
                 )
-                ousd = max(arm.quote_usd, abs(pos_usd)) if is_red_bid else arm.quote_usd * sc
-                q_b = ousd / px_b
-                bid_ord = _RestingOrder("BID", px_b, q_b, q_b, 0.0, now_ms, now_ms + arm.order_delay_ms, False)
+                q_b = -pos_qty if is_red_bid else arm.quote_usd * sc / px_b
+                bid_ord = _RestingOrder(
+                    "BID", px_b, q_b, q_b, 0.0, now_ms, now_ms + arm.order_delay_ms, reduce_only=is_red_bid
+                )
                 orders_placed += 1
 
         # ASK
@@ -1130,7 +1159,14 @@ def simulate_prepared_arm(
                     ord_cross = ask_ord.price <= bb + 1e-12
                     tdiff = round(abs(ask_ord.price - px_a) / tick)
                     tcdiff = round(abs(ask_ord.price - ba) / tick)
-                    if not ord_cross and (tdiff <= arm.keep_queue_ticks or (arm.keep_queue_ticks > 0 and tcdiff <= arm.keep_queue_ticks)):
+                    red_mismatch = ask_ord.reduce_only != is_red_ask or (
+                        is_red_ask and ask_ord.remaining > pos_qty + 1e-12
+                    )
+                    if (
+                        not ord_cross
+                        and not red_mismatch
+                        and (tdiff <= arm.keep_queue_ticks or (arm.keep_queue_ticks > 0 and tcdiff <= arm.keep_queue_ticks))
+                    ):
                         qpres += 1
                     else:
                         ask_ord.cancel_effective_ms = now_ms + arm.cancel_delay_ms
@@ -1141,9 +1177,10 @@ def simulate_prepared_arm(
                     if (not is_red_ask and arm.markout_shield_adverse_threshold_bps > 0.0 and markout_ewma_ask < -arm.markout_shield_adverse_threshold_bps)
                     else 1.0
                 )
-                ousd = max(arm.quote_usd, abs(pos_usd)) if is_red_ask else arm.quote_usd * sc
-                q_a = ousd / px_a
-                ask_ord = _RestingOrder("ASK", px_a, q_a, q_a, 0.0, now_ms, now_ms + arm.order_delay_ms, False)
+                q_a = pos_qty if is_red_ask else arm.quote_usd * sc / px_a
+                ask_ord = _RestingOrder(
+                    "ASK", px_a, q_a, q_a, 0.0, now_ms, now_ms + arm.order_delay_ms, reduce_only=is_red_ask
+                )
                 orders_placed += 1
 
     last_sigma_bps = 0.0
@@ -1248,6 +1285,10 @@ def simulate_prepared_arm(
 
         elif kind == 1:
             activate_arrivals(ts)
+            if stream.exclusive_reference and c2 not in ref_books:
+                ref_books.clear()
+                ewma_basis = None
+                last_basis_ts = None
             ref_books[c2] = (ts, 0.5 * (c3 + c4))
             if arm.use_oracle_anchor and has_book:
                 decide(ts, last_sigma_bps, False)
@@ -1804,6 +1845,7 @@ def run_duckdb_multivenue_eval(
                     WHERE market = ?
                       AND tradable = true
                       AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+                      AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
                 )
                 SELECT COUNT(*), MIN(available_at_ms), MAX(available_at_ms), COALESCE(MAX(available_at_ms - prev_ts), 0)
                 FROM s
@@ -1834,6 +1876,7 @@ def run_duckdb_multivenue_eval(
                 WHERE market = ?
                   AND tradable = true
                   AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+                  AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY (available_at_ms // {int(bucket_ms)})
                     ORDER BY available_at_ms ASC, sequence ASC
@@ -1842,7 +1885,11 @@ def run_duckdb_multivenue_eval(
                 """,
                 [market],
             ).fetchall()
-            bucket_cache[ckey] = (rows, cont)
+            norm_rows = [
+                (int(ts_ms), float(bb), float(bsz), float(ba), float(asz))
+                for ts_ms, bb, bsz, ba, asz in rows
+            ]
+            bucket_cache[ckey] = (norm_rows, cont)
             return bucket_cache[ckey]
 
         def fetch_trades(venue: str, c_info: dict[str, str], market: str) -> list[tuple[int, str, float, float]]:
@@ -1859,6 +1906,8 @@ def run_duckdb_multivenue_eval(
                 WHERE market = ?
                   AND NOT is_zero_price_transfer
                   AND price_f64 > 0 AND size_f64 > 0
+                  AND isfinite(price_f64) AND isfinite(size_f64)
+                  AND upper(aggressor_side) IN ('BUY','B','BID','SELL','S','ASK')
                 ORDER BY available_at_ms ASC
                 """,
                 [market],
@@ -1870,7 +1919,14 @@ def run_duckdb_multivenue_eval(
                 continue
             raw_mkt = VENUE_SYMBOL_MAP[target.venue][target.symbol]
             b_rows, cont = fetch_books_bucketed(target.venue, c_info, raw_mkt, bucket_ms=250)
-            if len(b_rows) < 200:
+            frozen = tick_warmup(b_rows)
+            replay_books = [] if frozen is None else [r for r in b_rows if r[0] >= frozen[1]]
+            if frozen is None or len(replay_books) < 200:
+                skip_reason = f"too_few_post_warmup_books:{len(replay_books)}"
+                if len(b_rows) < 200:
+                    skip_reason = f"too_few_books:{len(b_rows)}"
+                elif frozen is None:
+                    skip_reason = "no_post_warmup_book"
                 rows_out.append(
                     {
                         "win": win_id,
@@ -1884,24 +1940,27 @@ def run_duckdb_multivenue_eval(
                         "fill_evidence_mode": "public_trades" if target.has_public_trades else "book_diff_diagnostic",
                         "cont": False,
                         "continuity": cont,
-                        "skipped": f"too_few_books:{len(b_rows)}",
+                        "skipped": skip_reason,
                     }
                 )
                 continue
 
+            tick, replay_start = frozen
+            declared_end = int(replay_books[-1][0])
             events: list[dict[str, Any]] = [
                 {
-                    "ts": int(r[0]),
+                    "ts": r[0],
                     "kind": "book",
-                    "bb": float(r[1]),
-                    "bsz": max(float(r[2]), 1e-9),
-                    "ba": float(r[3]),
-                    "asz": max(float(r[4]), 1e-9),
+                    "bb": r[1],
+                    "bsz": max(r[2], 1e-9),
+                    "ba": r[3],
+                    "asz": max(r[4], 1e-9),
                 }
-                for r in b_rows
+                for r in replay_books
             ]
 
-            ref_venue_used: str | None = None
+            ref_counts: dict[str, int] = {}
+            admitted_sources: list[tuple[str, list[tuple[int, float, float, float, float]]]] = []
             ref_c_info = _campaign_info(win_id, "arcus", target.domain)  # non-bulk domain campaign for refs
             if ref_c_info is not None:
                 for ref_v in target.ref_venues:
@@ -1909,37 +1968,45 @@ def run_duckdb_multivenue_eval(
                         continue
                     ref_raw = VENUE_SYMBOL_MAP[ref_v][target.symbol]
                     r_rows, _ = fetch_books_bucketed(ref_v, ref_c_info, ref_raw, bucket_ms=250)
-                    if len(r_rows) >= 200:
-                        ref_venue_used = ref_v
-                        for rr in r_rows:
-                            events.append(
-                                {
-                                    "ts": int(rr[0]),
-                                    "kind": "ref",
-                                    "venue": ref_v,
-                                    "bid": float(rr[1]),
-                                    "ask": float(rr[3]),
-                                }
-                            )
-                        break
+                    ref_counts[ref_v], qualified = admit_reference_books(r_rows, replay_start, declared_end)
+                    admitted_sources.append((ref_v, qualified))
+
+            reference_switches: list[dict[str, str | int]] = []
+            active_rank = len(admitted_sources)
+            # Each source is ordered by availability. For same-ms admissions,
+            # process the highest priority source first, independently of read order.
+            ranked_books = [zip(rows, repeat(rank)) for rank, (_, rows) in enumerate(admitted_sources)]
+            for row, rank in heapq.merge(*ranked_books, key=lambda item: (item[0][0], item[1])):
+                if rank > active_rank:
+                    continue
+                at, bid, _, ask, _ = row
+                venue = admitted_sources[rank][0]
+                if rank < active_rank:
+                    reference_switches.append({"venue": venue, "available_at_ms": at})
+                    active_rank = rank
+                events.append({"ts": at, "kind": "ref", "venue": venue, "bid": bid, "ask": ask})
+            ref_venue_used = admitted_sources[active_rank][0] if reference_switches else None
 
             if target.has_public_trades:
                 for ts_ms, agg_side, px, sz in fetch_trades(target.venue, c_info, raw_mkt):
-                    s_up = str(agg_side).upper()
-                    side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
+                    if not replay_start <= int(ts_ms) <= declared_end:
+                        continue
+                    norm = normalize_public_trade(px, sz, agg_side)
+                    if norm is None:
+                        continue
+                    side_str, px_f, sz_f = norm
                     events.append(
                         {
                             "ts": int(ts_ms),
                             "kind": "trade",
                             "side": side_str,
-                            "price": float(px),
-                            "size": float(sz),
+                            "price": px_f,
+                            "size": sz_f,
                         }
                     )
 
-            stream = prepare_replay_stream(events)
+            stream = prepare_replay_stream(events, exclusive_reference=True)
             del events
-            tick = _infer_tick_from_prices([float(r[1]) for r in b_rows])
             arms = build_ablation_arms(
                 target.venue,
                 target.domain,
@@ -1970,9 +2037,12 @@ def run_duckdb_multivenue_eval(
                         "taker_fee_bps": target.taker_fee_bps,
                         "rebate_bps": rebate_bps,
                         "tick_inferred": tick,
-                        "cont": bool(cont["is_continuous_10h"]),
+                        "replay_start_ms": replay_start,
+                        "cont": bool(cont["is_continuous_10h"] and declared_end - replay_start >= TEN_HOURS_MS),
                         "continuity": cont,
                         "ref_venue_used": ref_venue_used,
+                        "ref_rows_in_scored_window": ref_counts,
+                        "ref_selection_transitions": reference_switches,
                         **sim_res,
                     }
                 )

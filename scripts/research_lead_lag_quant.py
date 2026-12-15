@@ -242,7 +242,7 @@ def information_coefficient(ref_mid, tgt_bid, tgt_ask, alpha, delay_steps, hold_
     return round(c, 4) if math.isfinite(c) else None
 
 
-def load_pair(con, lakehouse: Path, window: str, pair) -> dict[str, Any] | None:
+def load_pair(con, lakehouse: Path, window: str, pair, *, with_capacity_id: bool = False) -> dict[str, Any] | None:
     ref_v, ref_m, tgt_v, tgt_m, domain, _ = pair
     camp = lg.WINDOWS[window][domain]
     rf = lg.campaign_files(lakehouse, "bbo_quotes", ref_v, camp)
@@ -251,8 +251,9 @@ def load_pair(con, lakehouse: Path, window: str, pair) -> dict[str, Any] | None:
     if rs is None or ts is None:
         return None
     t0, t1 = max(rs[0], ts[0]), min(rs[1], ts[1])
-    rc, rst = lg.load_bucket_rows(con, rf, ref_m, STEP_MS)
-    tc, tst = lg.load_bucket_rows(con, tf, tgt_m, STEP_MS)
+    retirements = {"preserve_book_retirements": True} if with_capacity_id else {}
+    rc, rst = lg.load_bucket_rows(con, rf, ref_m, STEP_MS, **retirements)
+    tc, tst = lg.load_bucket_rows(con, tf, tgt_m, STEP_MS, with_capacity_id=with_capacity_id, **retirements)
     rg, tg = lg.build_grid(rc, rst, t0, t1, STEP_MS), lg.build_grid(tc, tst, t0, t1, STEP_MS)
     if rg is None or tg is None:
         return None
@@ -292,8 +293,16 @@ def run_variant(data, pair, theta, hold, tau_s, extra_delay_ms=0, with_prints=Fa
     )
 
 
+def eligible_trial(result: dict[str, Any]) -> bool:
+    return (
+        result["trades"] >= MIN_TRADES
+        and result["net_bps_mean"] > 0
+        and result.get("unsettled_exits", 0) == 0
+    )
+
+
 def select_params(grid_results: list[dict[str, Any]]) -> dict[str, Any] | None:
-    eligible = [r for r in grid_results if r["trades"] >= MIN_TRADES and r["net_bps_mean"] > 0]
+    eligible = [r for r in grid_results if eligible_trial(r)]
     if not eligible:
         return None
     return max(eligible, key=lambda r: r["net_bps_total"])
@@ -346,7 +355,8 @@ def main() -> int:
             1.0 - math.exp(-STEP_MS / 30_000.0),
             max(1, math.ceil(TAKER_DELAY_MS[pair[2]] / STEP_MS)), 10, WARMUP_MS // STEP_MS,
         )
-        rec["w19_positive_variants"] = sum(1 for r in grid if r["trades"] >= MIN_TRADES and r["net_bps_mean"] > 0)
+        rec["w19_positive_variants"] = sum(1 for r in grid if eligible_trial(r))
+        rec["w19_unsettled_variants"] = sum(1 for r in grid if r["unsettled_exits"])
         chosen = select_params(grid)
         rec["w19_best"] = chosen
         if chosen is not None:
@@ -363,6 +373,7 @@ def main() -> int:
         frozen = {k: chosen[k] for k in ("theta_bps", "hold_steps", "tau_s")}
         frozen["exit_on_revert"] = bool(chosen.get("exit_on_revert", False))
         rec["frozen_params"] = frozen
+        unverified_terminal_drain = False
         for w in ("w24", "w23"):
             data = load_pair(con, args.lakehouse, w, pair)
             if data is None:
@@ -374,13 +385,20 @@ def main() -> int:
             r["cadence"] = data["cadence"]
             r["span_h"] = round(data["span_ms"] / 3_600_000, 3)
             r["max_gap_ms"] = data["max_gap_ms"]
+            if r["unsettled_exits"]:
+                r["status"] = "unverified_terminal_drain"
+                unverified_terminal_drain = True
             for extra in (250, 1000):
-                r[f"delay_plus_{extra}ms"] = run_variant(
+                stressed = run_variant(
                     data, pair, frozen["theta_bps"], frozen["hold_steps"], frozen["tau_s"],
                     extra_delay_ms=extra, with_prints=True, exit_on_revert=frozen["exit_on_revert"],
                 )
+                if stressed["unsettled_exits"]:
+                    stressed["status"] = "unverified_terminal_drain"
+                    unverified_terminal_drain = True
+                r[f"delay_plus_{extra}ms"] = stressed
             rec[w] = r
-        rec["status"] = "evaluated"
+        rec["status"] = "evaluated_unverified_terminal_drain" if unverified_terminal_drain else "evaluated"
         out["pairs"].append(rec)
         print(json.dumps({"pair": pair[5], "frozen": frozen, "w19": chosen.get("net_bps_mean"),
                           "w24": rec.get("w24", {}).get("net_bps_mean"),

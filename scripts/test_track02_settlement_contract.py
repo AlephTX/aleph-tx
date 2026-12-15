@@ -364,6 +364,78 @@ class Contract(unittest.TestCase):
             self.assertEqual(res["cycle_reconciliation"]["status"], "unreconciled")
             self.assertIsNone(res["cycle_reconciliation"]["max_cycle_drawdown_usdc_bounds"])
 
+    def test_rejects_missing_or_invalid_cycle_fill_and_counter_fields(self):
+        base = {
+            "cycle_index": 0,
+            "open_ms": T - 5000,
+            "first_fill_venue_ms": T - 4000,
+            "close_ms": T,
+            "opening_count": 1,
+            "entries_filled": 1,
+            "realized_pnl_usd": 0.5,
+            "fees_usd": 0.1,
+        }
+        missing_fill = {k: v for k, v in base.items() if k != "first_fill_venue_ms"}
+        bad_rows = [
+            "not-a-dict",
+            missing_fill,
+            {**base, "first_fill_venue_ms": None},
+            {**base, "first_fill_venue_ms": True},
+            {**base, "first_fill_venue_ms": str(T - 4000)},
+            {**base, "first_fill_venue_ms": 0},
+            {**base, "first_fill_venue_ms": T + 1},
+            {**base, "opening_count": None},
+            {**base, "opening_count": False},
+            {**base, "opening_count": -1},
+            {**base, "entries_filled": None},
+            {**base, "entries_filled": True},
+            {**base, "entries_filled": -1},
+            {**base, "realized_pnl_usd": None},
+            {**base, "realized_pnl_usd": True},
+            {**base, "realized_pnl_usd": "NaN"},
+            {**base, "realized_pnl_usd": 1e200, "fees_usd": 0.1},
+            {**base, "realized_pnl_usd": "1." + ("0" * 170) + "1", "fees_usd": "0.1"},
+            {**base, "realized_pnl_usd": "1e1000000000", "fees_usd": "0.1"},
+            {**base, "realized_pnl_usd": {"nested": 1}},
+            {**base, "fees_usd": None},
+            {**base, "fees_usd": False},
+            {**base, "fees_usd": "Infinity"},
+            {**base, "fees_usd": [0.1]},
+        ]
+        for bad_row in bad_rows:
+            self.r["report"]["cycle_ledger"] = {
+                "status": "reconciled_ex_funding",
+                "max_cycle_drawdown_usd": 0.0,
+                "cycles": [bad_row],
+            }
+            res = self.run_case()
+            self.assertTrue(res["cash_complete"])
+            self.assertEqual(res["funding_usdc_bounds"], ["-0.3", "0.7"])
+            self.assertFalse(res["cycle_evidence_complete"])
+            self.assertFalse(res["evidence_complete"])
+            self.assertEqual(res["cycle_reconciliation"]["status"], "unreconciled")
+            self.assertIsNone(res["cycle_reconciliation"]["max_cycle_drawdown_usdc_bounds"])
+        # Multi-cycle Inexact during cumulative drawdown addition must also fail closed cleanly.
+        self.r["report"]["cycle_ledger"] = {
+            "status": "reconciled_ex_funding",
+            "max_cycle_drawdown_usd": 0.0,
+            "cycles": [
+                {**base, "realized_pnl_usd": "1e165", "fees_usd": "0"},
+                {
+                    **base,
+                    "cycle_index": 1,
+                    "open_ms": T,
+                    "first_fill_venue_ms": T,
+                    "close_ms": D - 1000,
+                    "realized_pnl_usd": "0.1",
+                    "fees_usd": "0",
+                },
+            ],
+        }
+        res_multi = self.run_case()
+        self.assertEqual(res_multi["cycle_reconciliation"]["status"], "unreconciled")
+        self.assertFalse(res_multi["evidence_complete"])
+
     def test_health_independent_of_age(self):
         ok = dict(stats_age_ms=7000, clock_refresh=False, disconnected=False, l2_continuous=True, heartbeat_ok=True)
         h = c.health(

@@ -134,16 +134,31 @@ pub(super) struct EpisodeRecorder {
 }
 
 impl EpisodeRecorder {
-    fn observe_fill(&mut self, fill: OpeningFill) {
+    fn update_first_cancel_window(slot: &mut Option<CancelWindowFill>, cancel: CancelWindowFill) {
+        let replace = slot.is_none_or(|prev| {
+            (cancel.venue_ms, cancel.observed_ms) < (prev.venue_ms, prev.observed_ms)
+        });
+        if replace {
+            *slot = Some(cancel);
+        }
+    }
+
+    pub(super) fn observe_fill(&mut self, fill: OpeningFill) {
         let Some(active) = self.active.as_mut() else {
             return;
         };
         let row = &mut active.row;
-        row.first_fill_venue_ms.get_or_insert(fill.venue_ms);
-        row.first_fill_observed_ms.get_or_insert(fill.observed_ms);
+        row.first_fill_venue_ms = Some(
+            row.first_fill_venue_ms
+                .map_or(fill.venue_ms, |prev| prev.min(fill.venue_ms)),
+        );
+        row.first_fill_observed_ms = Some(
+            row.first_fill_observed_ms
+                .map_or(fill.observed_ms, |prev| prev.min(fill.observed_ms)),
+        );
         if let Some(cancel) = fill.cancel_window {
             row.cancel_window_fill_events += 1;
-            row.first_cancel_window_fill.get_or_insert(cancel);
+            Self::update_first_cancel_window(&mut row.first_cancel_window_fill, cancel);
         }
         if fill.primary {
             let entry = row
@@ -158,6 +173,23 @@ impl EpisodeRecorder {
             entry.quote_usd += fill.qty * fill.price;
             entry.fee_usd += fill.fee_usd;
         }
+    }
+
+    pub(super) fn observe_cancel_window_fill(&mut self, cancel: CancelWindowFill) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let row = &mut active.row;
+        row.first_fill_venue_ms = Some(
+            row.first_fill_venue_ms
+                .map_or(cancel.venue_ms, |prev| prev.min(cancel.venue_ms)),
+        );
+        row.first_fill_observed_ms = Some(
+            row.first_fill_observed_ms
+                .map_or(cancel.observed_ms, |prev| prev.min(cancel.observed_ms)),
+        );
+        row.cancel_window_fill_events += 1;
+        Self::update_first_cancel_window(&mut row.first_cancel_window_fill, cancel);
     }
 }
 
@@ -223,7 +255,8 @@ impl same_kernel::SameKernelSession<'_> {
     pub(super) fn record_ioc_entry_fill(
         &mut self,
         order: &SameKernelPendingOrder,
-        at: u64,
+        venue_ms: u64,
+        observed_ms: u64,
         qty: Decimal,
         price: Decimal,
         fee_usd: f64,
@@ -232,8 +265,8 @@ impl same_kernel::SameKernelSession<'_> {
             qty,
             price,
             fee_usd,
-            venue_ms: at,
-            observed_ms: at,
+            venue_ms,
+            observed_ms,
             liquidity: EntryLiquidity::Taker,
             primary: order.leg == SequentialLeg::Entropy,
             cancel_window: None,
@@ -248,6 +281,83 @@ impl same_kernel::SameKernelSession<'_> {
         );
         if let Some(recorder) = &mut self.episodes {
             recorder.observe_fill(fill);
+        }
+    }
+
+    pub(super) fn record_cancel_window_fill(&mut self, cancel: CancelWindowFill) {
+        self.record_cycle_cancel_window_fill(cancel.venue_ms, cancel.observed_ms);
+        if let Some(recorder) = &mut self.episodes {
+            recorder.observe_cancel_window_fill(cancel);
+        }
+    }
+
+    pub(super) fn record_pending_cancel_fill(
+        &mut self,
+        pc: PendingCancel,
+        (venue_ms, observed_ms): (u64, u64),
+        (qty, price, fee_usd): (Decimal, Decimal, f64),
+        before_control: AccountControl,
+    ) {
+        if self.episodes.is_none() && self.cycles.is_none() {
+            return;
+        }
+        let side = if pc.is_buy == (pc.leg == PairedLeg::Primary) {
+            EpisodeSide::BuyPrimary
+        } else {
+            EpisodeSide::SellPrimary
+        };
+        self.ensure_cycle_active_for_pending_cancel(
+            observed_ms,
+            side,
+            pc.was_entry,
+            before_control,
+        );
+        if let Some(trace) = self.episodes.as_mut()
+            && trace.failure.is_none()
+            && trace.active.is_none()
+        {
+            trace.active = Some(ActiveEpisode {
+                before: before_control,
+                row: ReplayEpisode {
+                    decision_ms: pc.sent_ms,
+                    dispatch_ms: pc.sent_ms,
+                    side,
+                    outcome: EpisodeOutcome::Unfilled,
+                    terminal_ms: observed_ms,
+                    terminal_primary_qty: Decimal::ZERO,
+                    terminal_hedge_qty: Decimal::ZERO,
+                    funding_evidence_complete: false,
+                    realized_pnl_usd: 0.0,
+                    fees_usd: 0.0,
+                    realized_funding_usd: 0.0,
+                    gross_turnover_usd: 0.0,
+                    first_fill_venue_ms: None,
+                    first_fill_observed_ms: None,
+                    cancel_window_fill_events: 0,
+                    first_cancel_window_fill: None,
+                    comparable_primary_entry_fill: None,
+                },
+            });
+        }
+        let cancel = CancelWindowFill {
+            cancel_requested_ms: pc.sent_ms,
+            cancel_effective_ms: pc.ack_ms,
+            venue_ms,
+            observed_ms,
+        };
+        if pc.was_entry {
+            self.record_episode_fill(OpeningFill {
+                qty,
+                price,
+                fee_usd,
+                venue_ms,
+                observed_ms,
+                liquidity: EntryLiquidity::Maker,
+                primary: pc.leg == PairedLeg::Primary,
+                cancel_window: Some(cancel),
+            });
+        } else {
+            self.record_cancel_window_fill(cancel);
         }
     }
 

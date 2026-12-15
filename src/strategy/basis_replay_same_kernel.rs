@@ -156,7 +156,7 @@ impl<'a> SameKernelSession<'a> {
             return self.arrive_passive_leg1(frame, order);
         }
         let now_ms = frame.now_ms;
-        let (filled, avg_px, fee_usd, realized_usd, remaining_qty) = {
+        let (filled, avg_px, fee_usd, realized_usd, remaining_qty, fill_venue_ms) = {
             let (paired, raw_book, step_size, fee_bps, leg_pos, leg_cost, gw, market_id) =
                 match order.leg {
                     SequentialLeg::Entropy => (
@@ -181,6 +181,11 @@ impl<'a> SameKernelSession<'a> {
                     ),
                 };
             decision_clock::validate_arrival(self.cfg, &order, raw_book, now_ms)?;
+            let fill_venue_ms = if raw_book.source_ms > 0 {
+                raw_book.source_ms
+            } else {
+                now_ms
+            };
             let (filled, vwap, fee_usd, realized_usd) = if order.time_in_force.is_post_only() {
                 (Decimal::ZERO, Decimal::ZERO, 0.0, 0.0)
             } else {
@@ -208,7 +213,14 @@ impl<'a> SameKernelSession<'a> {
             if remaining_qty > Decimal::ZERO {
                 let _ = gw.cancel_order(market_id, &order.client_id, Some(&order.gw_order_id))?;
             }
-            (filled, vwap, fee_usd, realized_usd, remaining_qty)
+            (
+                filled,
+                vwap,
+                fee_usd,
+                realized_usd,
+                remaining_qty,
+                fill_venue_ms,
+            )
         };
         if remaining_qty > Decimal::ZERO && order.time_in_force.is_post_only() {
             self.record_missed_cancel(now_ms, &order, remaining_qty);
@@ -223,13 +235,15 @@ impl<'a> SameKernelSession<'a> {
         } else {
             "canceled"
         };
-        if self.episodes.is_some()
+        if (self.episodes.is_some() || self.cycles.is_some())
             && filled > Decimal::ZERO
-            && (matches!(order.kind, SameKernelOrderKind::Leg1 { is_entry: true })
-                || order.leg == SequentialLeg::Entropy
-                    && matches!(order.kind, SameKernelOrderKind::Leg2 { is_entry: true, .. }))
+            && matches!(
+                order.kind,
+                SameKernelOrderKind::Leg1 { is_entry: true }
+                    | SameKernelOrderKind::Leg2 { is_entry: true, .. }
+            )
         {
-            self.record_ioc_entry_fill(&order, now_ms, filled, avg_px, fee_usd);
+            self.record_ioc_entry_fill(&order, fill_venue_ms, now_ms, filled, avg_px, fee_usd);
         }
         let vis_primary = self.last_visible_primary.as_ref().unwrap_or(&frame.primary);
         let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);

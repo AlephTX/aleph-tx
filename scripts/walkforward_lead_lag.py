@@ -27,6 +27,9 @@ import lakehouse_grid as lg  # noqa: E402
 import research_lead_lag_quant as ll  # noqa: E402
 
 
+SEALED_HOLDOUT_WINDOWS: frozenset[int] = frozenset({41, 42, 43})
+
+
 def discover_crypto_windows(lakehouse: Path) -> dict[int, str]:
     pat = str(Path(lakehouse) / "parquet/bbo_quotes/collector_region=tokyo/venue=lighter_robinhood/utc_date=*/campaign_id=tokyo-crypto-*")
     out: dict[int, str] = {}
@@ -34,7 +37,10 @@ def discover_crypto_windows(lakehouse: Path) -> dict[int, str]:
         cid = d.rsplit("campaign_id=", 1)[1]
         m = re.search(r"-w(\d+)$", cid)
         if m:
-            out[int(m.group(1))] = cid
+            w = int(m.group(1))
+            if w in SEALED_HOLDOUT_WINDOWS:
+                continue
+            out[w] = cid
     return dict(sorted(out.items()))
 
 
@@ -62,7 +68,7 @@ def main() -> int:
     args = ap.parse_args()
     frozen_doc = json.loads(args.frozen.read_text())
     wanted = [s.strip() for s in args.pairs.split(",") if s.strip()]
-    excl = {int(x) for x in args.exclude.split(",") if x.strip()}
+    excl = {int(x) for x in args.exclude.split(",") if x.strip()} | set(SEALED_HOLDOUT_WINDOWS)
     windows = {w: c for w, c in discover_crypto_windows(args.lakehouse).items() if w not in excl}
     con = lg.connect()
     out = {"schema": "track01_lead_lag_walkforward_v1", "frozen_source": args.frozen.name,

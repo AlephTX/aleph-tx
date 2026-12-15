@@ -6,8 +6,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -359,6 +362,182 @@ class Track03FullUniverseSpeedbumpTests(unittest.TestCase):
         src_text = (SCRIPT_DIR / "research_track03_full_universe_speedbump_mm.py").read_text(encoding="utf-8")
         self.assertNotIn("arg_min(", src_text)
         self.assertIn("ORDER BY available_at_ms ASC, sequence ASC", src_text)
+
+    def test_overdue_ioc_uses_pre_update_book_and_preserves_exact_due_ordering(self) -> None:
+        base_ms = 1_000_000_000_000
+        arm = mm.SpeedbumpArmConfig(
+            name="synthetic_ioc_order",
+            order_delay_ms=200,
+            cancel_delay_ms=200,
+            exit_delay_ms=100,
+            quote_usd=200.0,
+            max_pos_usd=400.0,
+            max_hold_ms=1_000,
+            terminal_flatten_lead_ms=0,
+            keep_queue_ticks=0,
+            queue_ahead_fraction=0.0,
+            maker_fee_bps=1.5,
+            taker_fee_bps=2.5,
+            use_oracle_anchor=False,
+            quiet_regime_only=False,
+            inventory_skew_bps_per_full_limit=0.0,
+            vol_spread_mult=0.0,
+            markout_shield_adverse_threshold_bps=0.0,
+            min_entry_edge_bps=0.0,
+        )
+
+        def make_events(side: str) -> list[dict[str, object]]:
+            def book(off: int, bb: float, ba: float) -> dict[str, object]:
+                return {"ts": base_ms + off, "kind": "book", "bb": bb, "bsz": 10.0, "ba": ba, "asz": 10.0}
+
+            def trade(off: int, tside: str, px: float, qty: float) -> dict[str, object]:
+                return {"ts": base_ms + off, "kind": "trade", "side": tside, "price": px, "size": qty}
+
+            if side == "long":
+                return [
+                    book(-1_000, 100.00, 100.04),
+                    trade(-700, "SELL", 99.99, 0.25),
+                    book(0, 100.02, 100.06),
+                    book(250, 100.02, 100.06),
+                    trade(600, "BUY", 100.07, 5.0),
+                    book(2_000, 110.00, 110.04),
+                ]
+            return [
+                book(-1_000, 100.00, 100.04),
+                trade(-700, "BUY", 100.05, 0.25),
+                book(0, 99.98, 100.02),
+                book(250, 99.98, 100.02),
+                trade(600, "SELL", 99.97, 5.0),
+                book(2_000, 90.00, 90.04),
+            ]
+
+        cmp_keys = ("maker_fills", "taker_exits", "maker_volume_usd", "taker_volume_usd", "net", "terminal_flat")
+        for side in ("long", "short"):
+            jump_ev = make_events(side)
+            jump_res = mm.simulate_arm(jump_ev, 0.01, arm)
+            due_ev = [*jump_ev[:-1], dict(jump_ev[-2], ts=base_ms + 700), jump_ev[-1]]
+            due_res = mm.simulate_arm(due_ev, 0.01, arm)
+            flat_ev = [*jump_ev[:-1], dict(jump_ev[3], ts=jump_ev[-1]["ts"])]
+            flat_res = mm.simulate_arm(flat_ev, 0.01, arm)
+            self.assertLess(jump_res["net"], -0.005)
+            self.assertTrue(jump_res["terminal_flat"])
+            self.assertEqual({k: jump_res[k] for k in cmp_keys}, {k: due_res[k] for k in cmp_keys})
+            self.assertEqual({k: jump_res[k] for k in cmp_keys}, {k: flat_res[k] for k in cmp_keys})
+
+            exact_due_ev = [*jump_ev[:-1], dict(jump_ev[-1], ts=base_ms + 700)]
+            exact_due_res = mm.simulate_arm(exact_due_ev, 0.01, arm)
+            self.assertGreater(exact_due_res["net"], 2.48)
+            self.assertTrue(exact_due_res["terminal_flat"])
+
+    def test_causal_tick_warmup_and_postwarmup_book_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_id = "w19"
+            cid = "tokyo-rwa-20261123T061452Z-w19"
+            for dataset, venue in (("bbo_quotes", "lighter_robinhood"), ("public_trades", "lighter_robinhood")):
+                rel = f"parquet/{dataset}/collector_region=tokyo/venue={venue}/utc_date=2026-11-23/campaign_id={cid}"
+                p = root / rel / "part.parquet"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"PAR1")
+
+            targets = [
+                t
+                for t in mm.build_full_universe_targets()[0]
+                if t.venue == "lighter_robinhood" and t.symbol == "AAPL"
+            ]
+            win_map = {"rwa": {"campaign_id": cid, "utc_date": "2026-11-23"}}
+            raw_mkt = targets[0].raw_market
+
+            def make_bbo_rows(post_count: int) -> list[tuple[str, int, float, float, float, float]]:
+                rows = [(raw_mkt, 0, 100.0, 10.0, 100.05, 10.0), (raw_mkt, 30_000, 100.0, 10.0, 100.05, 10.0)]
+                for i in range(post_count):
+                    # Finer 1e-4 post-warmup price must not mutate tick_inferred (0.01 from warmup ask).
+                    rows.append((raw_mkt, 60_000 + i * 250, 100.0001, 10.0, 100.0501, 10.0))
+                return rows
+
+            def run_case(
+                post_count: int,
+                ref_rows_map: dict[str, list[tuple[str, int, float, float, float, float]]] | None = None,
+            ) -> tuple[list[dict[str, object]], float, float, float, int]:
+                bbo_rows = make_bbo_rows(post_count)
+                trade_rows = [(raw_mkt, 10_000, "SELL", 95.0, 50.0)]
+                ref_rows_map = ref_rows_map or {}
+                for rv in ref_rows_map:
+                    rp = root / f"parquet/bbo_quotes/collector_region=tokyo/venue={rv}/utc_date=2026-11-23/campaign_id={cid}/part.parquet"
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    rp.write_bytes(b"PAR1")
+
+                class _FakeCursor:
+                    def __init__(self, res: object) -> None:
+                        self._res = res
+
+                    def fetchall(self) -> object:
+                        return self._res
+
+                class _FakeConn:
+                    def execute(self, sql: str, params: object = None) -> _FakeCursor:
+                        rows = bbo_rows
+                        for rv, rv_rows in ref_rows_map.items():
+                            if f"venue={rv}/" in sql:
+                                rows = rv_rows
+                                break
+                        if "COALESCE(MAX(available_at_ms - prev_ts), 0)" in sql:
+                            if not rows:
+                                return _FakeCursor([])
+                            span = rows[-1][1] - rows[0][1]
+                            stat = (rows[0][0], len(rows), rows[0][1], rows[-1][1], min(250, span))
+                            return _FakeCursor([stat])
+                        if "FROM read_parquet" in sql and "aggressor_side" not in sql:
+                            return _FakeCursor(rows)
+                        if "aggressor_side" in sql:
+                            return _FakeCursor(trade_rows)
+                        return _FakeCursor([])
+
+                    def close(self) -> None:
+                        return None
+
+                fake_duckdb = types.SimpleNamespace(connect=lambda *_a, **_k: _FakeConn())
+                with mock.patch.dict(sys.modules, {"duckdb": fake_duckdb}):
+                    return mm._eval_single_window(
+                        root,
+                        win_id,
+                        win_map,
+                        targets,
+                        "stage-a",
+                        ((200, 300, 330),),
+                        None,
+                        0.0,
+                        None,
+                    )
+
+            rows_short, *_ = run_case(199)
+            self.assertEqual(len(rows_short), 1)
+            self.assertEqual(rows_short[0]["skipped"], "too_few_post_warmup_books:199")
+
+            rows_pass, *_ = run_case(200)
+            self.assertGreaterEqual(len(rows_pass), 1)
+            self.assertTrue(all("skipped" not in r for r in rows_pass))
+            self.assertEqual(rows_pass[0]["tick_inferred"], 0.01)
+            self.assertEqual(rows_pass[0]["replay_start_ms"], 60_000)
+            self.assertFalse(rows_pass[0]["cont"])
+            self.assertTrue(all(r["maker_fills"] == 0 for r in rows_pass))
+
+            # Ref scoping: 199 in-window + 1 post-declared_end ref row must NOT qualify "arcus" in refs_used.
+            arc_mkt = mm.VENUE_SYMBOL_MAP["arcus"]["AAPL"]
+            last_scored_ts = 60_000 + 199 * 250
+            arc_short = [(arc_mkt, 60_000 + i * 250, 100.0, 10.0, 100.05, 10.0) for i in range(199)] + [
+                (arc_mkt, last_scored_ts + 250, 100.0, 10.0, 100.05, 10.0)
+            ]
+            rows_ref_short, *_ = run_case(200, {"arcus": arc_short})
+            self.assertEqual(rows_ref_short[0]["refs_used"], [])
+            self.assertEqual(rows_ref_short[0]["ref_rows_in_scored_window"], {"arcus": 199, "trade_xyz": 0})
+            self.assertEqual(rows_ref_short[0]["ref_admitted_at_ms"], {})
+
+            arc_valid = [(arc_mkt, 60_000 + i * 250, 100.0, 10.0, 100.05, 10.0) for i in range(200)]
+            rows_ref_valid, *_ = run_case(200, {"arcus": arc_valid})
+            self.assertEqual(rows_ref_valid[0]["refs_used"], ["arcus"])
+            self.assertEqual(rows_ref_valid[0]["ref_rows_in_scored_window"], {"arcus": 200, "trade_xyz": 0})
+            self.assertEqual(rows_ref_valid[0]["ref_admitted_at_ms"], {"arcus": last_scored_ts})
 
 
 if __name__ == "__main__":

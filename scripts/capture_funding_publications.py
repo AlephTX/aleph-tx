@@ -60,25 +60,43 @@ def load_policies(manifest):
     return policies
 
 
+class AttemptFailed(Exception):
+    """A failed observation with a fixed, safe-to-report reason."""
+
+
 def validate_proof(body, policy, slot):
     proof = json.loads(body)
-    if proof.get("policy") != policy:
+    if not isinstance(proof, dict) or proof.get("policy") != policy:
         raise ValueError("native proof used a different policy")
-    publication = proof["publication"]
-    if publication["slot_ms"] != slot:
+    publication = proof.get("publication")
+    if not isinstance(publication, dict) or publication.get("slot_ms") != slot:
         raise ValueError("native proof returned a different publication slot")
-    witnesses = proof["audit"]["witnessed_settlements"]
-    if len(witnesses) > 1 or (witnesses and witnesses[0]["at_ms"] != slot):
+    audit = proof.get("audit")
+    witnesses = audit.get("witnessed_settlements") if isinstance(audit, dict) else None
+    if not isinstance(witnesses, list) or len(witnesses) > 1 or (
+        witnesses and (not isinstance(witnesses[0], dict) or witnesses[0].get("at_ms") != slot)
+    ):
         raise ValueError("native witnesses were not from the observed slot")
     return bool(witnesses)
+
+
+def require_stored_witness(path, policy, slot):
+    if path.is_symlink() or not path.is_file():
+        raise AttemptFailed("stored_proof_invalid")
+    try:
+        with path.open("rb") as proof:
+            body = proof.read(MAX_PROOF_BYTES + 1)
+        if len(body) > MAX_PROOF_BYTES or not validate_proof(body, policy, slot):
+            raise ValueError("stored publication lacks a valid witness")
+    except (ValueError, RecursionError):
+        raise AttemptFailed("stored_proof_invalid") from None
 
 
 def capture_one(binary, root, name, descriptor, slot):
     venue, policy_sha, policy = descriptor
     published = root / f"{name}.{policy_sha}.json"
-    if published.is_file() and not published.is_symlink():
-        if not validate_proof(published.read_bytes(), policy, slot):
-            raise ValueError("existing published file lacks a valid witness")
+    if published.exists() or published.is_symlink():
+        require_stored_witness(published, policy, slot)
         return "previously_verified"
     with tempfile.TemporaryDirectory(dir=root, prefix=".attempt-") as tmp:
         policy_path = Path(tmp) / "policy.json"
@@ -86,15 +104,23 @@ def capture_one(binary, root, name, descriptor, slot):
         proof_path = Path(tmp) / "proof.json"
         with proof_path.open("xb") as out:
             os.fchmod(out.fileno(), 0o600)
-            result = subprocess.run(
-                [binary, "perp-funding-observe", venue, policy_path, str(slot)],
-                stdout=out, stderr=subprocess.DEVNULL, timeout=65, check=False,
-            )
-        size = proof_path.stat().st_size
-        if result.returncode or not 0 < size <= MAX_PROOF_BYTES:
-            return "attempt_failed"
+            try:
+                result = subprocess.run(
+                    [binary, "perp-funding-observe", venue, policy_path, str(slot)],
+                    stdout=out, stderr=subprocess.DEVNULL, timeout=65, check=False,
+                )
+            except OSError:
+                raise AttemptFailed("native_start_failed") from None
+        if result.returncode:
+            raise AttemptFailed("native_nonzero_exit")
+        if not 0 < proof_path.stat().st_size <= MAX_PROOF_BYTES:
+            raise AttemptFailed("native_output_size")
         body = proof_path.read_bytes()
-        if not validate_proof(body, policy, slot):
+        try:
+            witnessed = validate_proof(body, policy, slot)
+        except (ValueError, RecursionError):
+            raise AttemptFailed("native_proof_invalid") from None
+        if not witnessed:
             digest = hashlib.sha256(body).hexdigest()
             destination = root / f"{name}.{policy_sha}.{digest}.unverified.json"
             status = "awaiting_witness"
@@ -104,10 +130,11 @@ def capture_one(binary, root, name, descriptor, slot):
         try:
             os.link(proof_path, destination)
         except FileExistsError:
-            if destination.is_symlink() or (status == "newly_verified"
-                    and not validate_proof(destination.read_bytes(), policy, slot)):
-                raise ValueError("existing publication did not match its contract and slot") from None
-            return "previously_verified" if status == "newly_verified" else status
+            if status == "newly_verified":
+                require_stored_witness(destination, policy, slot)
+                return "previously_verified"
+            if destination.is_symlink() or not destination.is_file():
+                raise AttemptFailed("stored_proof_invalid") from None
         return status
 
 
@@ -121,16 +148,34 @@ def observe_slot(binary, manifest, output, *, at_ms=None):
     root = output / str(slot)
     private_directory(root)
     results = {}
+    failure_reasons = {}
     # Bound concurrent market proofs. Each native proof also bounds its public ledger requests.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        work = [pool.submit(capture_one, binary, root, name, policy, slot) for name, policy in policies.items()]
-        for task in work:
+        work = [
+            (descriptor[0], pool.submit(capture_one, binary, root, name, descriptor, slot))
+            for name, descriptor in policies.items()
+        ]
+        for venue, task in work:
+            reason = None
             try:
                 status = task.result()
-            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            except AttemptFailed as error:
+                reason = str(error)
+            except subprocess.TimeoutExpired:
+                reason = "native_timeout"
+            except OSError:
+                reason = "local_io"
+            if reason is not None:
                 status = "attempt_failed"
+                venue_counts = failure_reasons.setdefault(venue, {})
+                venue_counts[reason] = venue_counts.get(reason, 0) + 1
             results[status] = results.get(status, 0) + 1
-    return {"slot_ms": slot, "total_policies": len(policies), "results": results}
+    return {
+        "slot_ms": slot,
+        "total_policies": len(policies),
+        "results": results,
+        "failure_reasons": failure_reasons,
+    }
 
 
 def main():

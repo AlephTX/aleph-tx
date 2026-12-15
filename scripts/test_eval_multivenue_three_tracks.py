@@ -8,8 +8,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -305,6 +307,71 @@ class MultiVenueThreeTracksTests(unittest.TestCase):
         )
         proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_track3_declared_end_gates_tail_trades_after_last_scored_book(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid = "tokyo-rwa-20261123T061452Z-w19"
+            for dataset, venue in (("bbo_quotes", "arcus"), ("public_trades", "arcus")):
+                rel = f"parquet/{dataset}/collector_region=tokyo/venue={venue}/utc_date=2026-11-23/campaign_id={cid}"
+                p = root / rel / "part.parquet"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"PAR1")
+
+            bbo_rows = [(0, 100.0, 10.0, 100.05, 10.0), (30_000, 100.0, 10.0, 100.05, 10.0)]
+            for i in range(200):
+                bbo_rows.append((60_000 + i * 250, 100.0001, 10.0, 100.0501, 10.0))
+            last_scored_ts = bbo_rows[-1][0]
+
+            def run_case(extra_trade_ts: int | None) -> list[dict[str, object]]:
+                trade_rows = [(10_000, "SELL", 95.0, 50.0)]
+                if extra_trade_ts is not None:
+                    trade_rows.append((extra_trade_ts, "SELL", 99.75, 50.0))
+
+                class _FakeCursor:
+                    def __init__(self, res: object) -> None:
+                        self._res = res
+
+                    def fetchone(self) -> object:
+                        return self._res
+
+                    def fetchall(self) -> object:
+                        return self._res
+
+                class _FakeConn:
+                    def execute(self, sql: str, params: object = None) -> _FakeCursor:
+                        mkt = params[0] if isinstance(params, (list, tuple)) and params else None
+                        if "COALESCE(MAX(available_at_ms - prev_ts), 0)" in sql:
+                            if mkt == "NVDA-USD":
+                                span = bbo_rows[-1][0] - bbo_rows[0][0]
+                                return _FakeCursor((len(bbo_rows), bbo_rows[0][0], bbo_rows[-1][0], min(250, span)))
+                            return _FakeCursor((0, None, None, 0))
+                        if "FROM read_parquet" in sql and "aggressor_side" not in sql:
+                            return _FakeCursor(bbo_rows if mkt == "NVDA-USD" else [])
+                        if "aggressor_side" in sql:
+                            return _FakeCursor(trade_rows if mkt == "NVDA-USD" else [])
+                        return _FakeCursor([])
+
+                    def close(self) -> None:
+                        return None
+
+                fake_duckdb = types.SimpleNamespace(connect=lambda *_a, **_k: _FakeConn())
+                with mock.patch.dict(sys.modules, {"duckdb": fake_duckdb}):
+                    out = ev.run_duckdb_lakehouse_eval(root, split="selection_dev")
+                return [r for r in out["track3_incentive_turnover"] if r["venue"] == "arcus" and r["symbol"] == "NVDA"]
+
+            base = run_case(None)
+            self.assertEqual(len(base), 1)
+            self.assertNotIn("skipped", base[0])
+            self.assertEqual(base[0]["tick_inferred"], 0.01)
+            self.assertEqual(base[0]["replay_start_ms"], 60_000)
+            self.assertTrue(all(a["maker_volume_usd"] == 0.0 for a in base[0]["arms"]))
+
+            beyond = run_case(last_scored_ts + 5_000)
+            self.assertEqual(beyond, base)
+
+            boundary = run_case(last_scored_ts)
+            self.assertGreater(sum(a["maker_volume_usd"] for a in boundary[0]["arms"]), 0.0)
 
 
 if __name__ == "__main__":

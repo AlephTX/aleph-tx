@@ -71,6 +71,8 @@ from research_track03_patient_profit_frontier import (  # noqa: E402
 )
 from track03_sim_kernel import (  # noqa: E402
     activate_resting_arrivals,
+    admit_reference_books,
+    normalize_public_trade,
     process_maker_trade,
     tick_warmup,
     weighted_markout_bps,
@@ -1998,6 +2000,7 @@ def _eval_core4_window(
                   AND tradable = true
                   AND bid_px_f64 > 0
                   AND ask_px_f64 > bid_px_f64
+                  AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             )
             SELECT market,
                    COUNT(*) AS cnt,
@@ -2054,6 +2057,7 @@ def _eval_core4_window(
               AND tradable = true
               AND bid_px_f64 > 0
               AND ask_px_f64 > bid_px_f64
+              AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY market, (available_at_ms // {int(bucket_ms)})
                 ORDER BY available_at_ms ASC, sequence ASC
@@ -2087,6 +2091,8 @@ def _eval_core4_window(
               AND NOT is_zero_price_transfer
               AND price_f64 > 0
               AND size_f64 > 0
+              AND isfinite(price_f64) AND isfinite(size_f64)
+              AND upper(aggressor_side) IN ('BUY','B','BID','SELL','S','ASK')
             ORDER BY market ASC, available_at_ms ASC
             """
         ).fetchall()
@@ -2140,7 +2146,13 @@ def _eval_core4_window(
             },
         )
         frozen = tick_warmup(b_rows)
-        if len(b_rows) < 200 or frozen is None:
+        replay_books = [] if frozen is None else [r for r in b_rows if r[0] >= frozen[1]]
+        if frozen is None or len(replay_books) < 200:
+            skip_reason = f"too_few_post_warmup_books:{len(replay_books)}"
+            if len(b_rows) < 200:
+                skip_reason = f"too_few_books:{len(b_rows)}"
+            elif frozen is None:
+                skip_reason = "no_post_warmup_book"
             rows_out.append(
                 {
                     "win": win_id,
@@ -2153,39 +2165,42 @@ def _eval_core4_window(
                     "account_fee_status": account_fee_status,
                     "cont": False,
                     "continuity": cont,
-                    "skipped": f"too_few_books:{len(b_rows)}" if len(b_rows) < 200 else "no_post_warmup_book",
+                    "skipped": skip_reason,
                 }
             )
             continue
 
         tick, replay_start = frozen
+        declared_end = int(replay_books[-1][0])
         events: list[dict[str, Any]] = [
             {"ts": r[0], "kind": "book", "bb": r[1], "bsz": max(r[2], 1e-9), "ba": r[3], "asz": max(r[4], 1e-9)}
-            for r in b_rows if r[0] >= replay_start
+            for r in replay_books
         ]
-        refs_used: list[str] = []
+        ref_rows_in_scored_window: dict[str, int] = {}
+        ref_admitted_at_ms: dict[str, int] = {}
         for rv in ref_venues:
             if sym not in VENUE_SYMBOL_MAP[rv]:
                 continue
             ref_raw = VENUE_SYMBOL_MAP[rv][sym]
             r_bbo_map, _ = bbo_cache[rv]
             r_rows = r_bbo_map.get(ref_raw, [])
-            if len(r_rows) >= 200:
-                refs_used.append(rv)
-                for rr in r_rows:
-                    if rr[0] < replay_start:
-                        continue
+            count, admitted_refs = admit_reference_books(r_rows, replay_start, declared_end)
+            ref_rows_in_scored_window[rv] = count
+            if admitted_refs:
+                ref_admitted_at_ms[rv] = admitted_refs[0][0]
+                for rr in admitted_refs:
                     events.append({"ts": rr[0], "kind": "ref", "venue": rv, "bid": rr[1], "ask": rr[3]})
 
         for ts_ms, agg_side, px, sz in tr_map.get(raw_mkt, []):
-            if ts_ms < replay_start:
+            if not replay_start <= ts_ms <= declared_end:
                 continue
-            s_up = agg_side.upper()
-            side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
-            events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
+            norm = normalize_public_trade(px, sz, agg_side)
+            if norm is None:
+                continue
+            side_str, px_f, sz_f = norm
+            events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px_f, "size": sz_f})
 
         stream = prepare_replay_stream(events)
-        declared_end = int(b_rows[-1][0])
         del events
 
         for arm_cfg in arms:
@@ -2226,7 +2241,9 @@ def _eval_core4_window(
                     "replay_start_ms": replay_start,
                     "cont": bool(cont["is_continuous_10h"] and declared_end - replay_start >= TEN_HOURS_MS),
                     "continuity": cont,
-                    "refs_used": refs_used,
+                    "refs_used": list(ref_admitted_at_ms),
+                    "ref_rows_in_scored_window": ref_rows_in_scored_window,
+                    "ref_admitted_at_ms": ref_admitted_at_ms,
                     **sim_res,
                 }
             )
@@ -2571,6 +2588,39 @@ def compute_regime_symmetry(
     }
 
 
+def _build_core4_toxic_window_events(
+    replay_books: Sequence[tuple[int, float, float, float, float]],
+    bbo_refs: dict[str, dict[str, list[tuple[int, float, float, float, float]]]],
+    tr_rows: Sequence[tuple[int, str, float, float]],
+    *,
+    sym: str,
+    ref_venues: Sequence[str],
+    replay_start: int,
+    declared_end: int,
+) -> list[dict[str, Any]]:
+    """Build causally scoped book, admitted reference, and trade events on `[replay_start, declared_end]`."""
+    events: list[dict[str, Any]] = [
+        {"ts": r[0], "kind": "book", "bb": r[1], "bsz": max(r[2], 1e-9), "ba": r[3], "asz": max(r[4], 1e-9)}
+        for r in replay_books
+    ]
+    for rv in ref_venues:
+        if sym not in VENUE_SYMBOL_MAP[rv]:
+            continue
+        r_rows = bbo_refs.get(rv, {}).get(VENUE_SYMBOL_MAP[rv][sym], [])
+        _, admitted_refs = admit_reference_books(r_rows, replay_start, declared_end)
+        for rr in admitted_refs:
+            events.append({"ts": rr[0], "kind": "ref", "venue": rv, "bid": rr[1], "ask": rr[3]})
+    for ts_ms, agg_side, px, sz in tr_rows:
+        if not replay_start <= ts_ms <= declared_end:
+            continue
+        norm = normalize_public_trade(px, sz, agg_side)
+        if norm is None:
+            continue
+        side_str, px_f, sz_f = norm
+        events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px_f, "size": sz_f})
+    return events
+
+
 def _eval_qualitative_toxic_window(
     lakehouse_dir: Path,
     win_id: str,
@@ -2611,6 +2661,7 @@ def _eval_qualitative_toxic_window(
               AND tradable = true
               AND bid_px_f64 > 0
               AND ask_px_f64 > bid_px_f64
+              AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY market, (available_at_ms // {int(bucket_ms)})
                 ORDER BY available_at_ms ASC, sequence ASC
@@ -2640,6 +2691,9 @@ def _eval_qualitative_toxic_window(
             SELECT market, available_at_ms, aggressor_side, price_f64, size_f64
             FROM read_parquet({tf_sql})
             WHERE market IN ({tm_sql}) AND price_f64 > 0 AND size_f64 > 0
+              AND NOT is_zero_price_transfer
+              AND isfinite(price_f64) AND isfinite(size_f64)
+              AND upper(aggressor_side) IN ('BUY','B','BID','SELL','S','ASK')
             ORDER BY available_at_ms ASC
             """
         ).fetchall():
@@ -2659,28 +2713,22 @@ def _eval_qualitative_toxic_window(
         raw_mkt = rh_map[sym]
         b_rows = bbo_tgt.get(raw_mkt, [])
         frozen = tick_warmup(b_rows)
-        if len(b_rows) < 200 or frozen is None:
+        replay_books = [] if frozen is None else [r for r in b_rows if r[0] >= frozen[1]]
+        if frozen is None or len(replay_books) < 200:
             continue
         tick, replay_start = frozen
-        events: list[dict[str, Any]] = [
-            {"ts": r[0], "kind": "book", "bb": r[1], "bsz": max(r[2], 1e-9), "ba": r[3], "asz": max(r[4], 1e-9)}
-            for r in b_rows if r[0] >= replay_start
-        ]
-        for rv in ref_venues:
-            if sym in VENUE_SYMBOL_MAP[rv]:
-                for rr in bbo_refs[rv].get(VENUE_SYMBOL_MAP[rv][sym], []):
-                    if rr[0] < replay_start:
-                        continue
-                    events.append({"ts": rr[0], "kind": "ref", "venue": rv, "bid": rr[1], "ask": rr[3]})
-        for ts_ms, agg_side, px, sz in tr_map.get(raw_mkt, []):
-            if ts_ms < replay_start:
-                continue
-            s_up = agg_side.upper()
-            side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
-            events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
+        declared_end = int(replay_books[-1][0])
+        events = _build_core4_toxic_window_events(
+            replay_books,
+            bbo_refs,
+            tr_map.get(raw_mkt, []),
+            sym=sym,
+            ref_venues=ref_venues,
+            replay_start=replay_start,
+            declared_end=declared_end,
+        )
 
         stream = prepare_replay_stream(events)
-        declared_end = int(b_rows[-1][0])
         del events
 
         for sc_id, mode, frac in scenarios:

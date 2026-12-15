@@ -11,11 +11,12 @@ fill-recording ledger callback) owned by the caller.
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 from typing import Any, Callable, Sequence
 
 
 def tick_warmup(books: Sequence[tuple[int, float, float, float, float]]) -> tuple[float, int] | None:
-    """Freeze a bid precision proxy before replay. Rows are ordered by availability.
+    """Freeze a quote precision proxy before replay. Rows are ordered by availability.
 
     A sparse first minute never extends calibration. The first subsequent book
     starts replay, including references and trades. No post-warmup book means
@@ -23,15 +24,54 @@ def tick_warmup(books: Sequence[tuple[int, float, float, float, float]]) -> tupl
     """
     if not books:
         return None
+    if any(earlier[0] > later[0] for earlier, later in pairwise(books)):
+        raise ValueError("tick warmup books must be ordered by availability")
     end = books[0][0] + 60_000
     tick = 1.0
-    for at, bid, *_ in books:
+    for at, bid, _, ask, _ in books:
         if at >= end:
             return tick, at
         if not math.isfinite(bid) or bid <= 0:
             raise ValueError("invalid tick warmup bid")
-        decimals = len(f"{bid:.8f}".rstrip("0").partition(".")[2])
+        if not math.isfinite(ask) or ask <= bid:
+            raise ValueError("invalid tick warmup ask")
+        decimals = max(len(f"{px:.8f}".rstrip("0").partition(".")[2]) for px in (bid, ask))
         tick = min(tick, 10.0 ** -min(decimals, 6))
+    return None
+
+
+def admit_reference_books(
+    books: Sequence[tuple[int, float, float, float, float]],
+    start_ms: int,
+    end_ms: int,
+) -> tuple[int, list[tuple[int, float, float, float, float]]]:
+    """Count valid scored buckets and emit quotes from the 200th valid observation.
+
+    The lakehouse loaders order each market by availability. A later bucket can
+    qualify the venue only from its own availability onward.
+    """
+    scoped = [
+        row for row in books
+        if start_ms <= row[0] <= end_ms
+        and math.isfinite(row[1]) and math.isfinite(row[3]) and 0.0 < row[1] < row[3]
+    ]
+    return len(scoped), scoped[199:]
+
+
+def normalize_public_trade(price: Any, size: Any, side: Any) -> tuple[str, float, float] | None:
+    """Validate finite positive trade price/size and canonical BUY/SELL side."""
+    try:
+        px = float(price)
+        sz = float(size)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and math.isfinite(sz)) or px <= 0.0 or sz <= 0.0:
+        return None
+    s_up = str(side).strip().upper()
+    if s_up in ("BUY", "B", "BID"):
+        return ("BUY", px, sz)
+    if s_up in ("SELL", "S", "ASK"):
+        return ("SELL", px, sz)
     return None
 
 

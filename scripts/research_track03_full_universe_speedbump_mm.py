@@ -52,7 +52,10 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
 from track03_sim_kernel import (  # noqa: E402
     activate_resting_arrivals,
+    admit_reference_books,
+    normalize_public_trade,
     process_maker_trade,
+    tick_warmup,
     weighted_markout_bps,
 )
 from track_fee_evidence import (  # noqa: E402
@@ -561,6 +564,8 @@ def prepare_replay_stream(events: Sequence[dict[str, Any]]) -> PreparedStream:
             if not (math.isfinite(px) and math.isfinite(sz)) or px <= 0.0 or sz <= 0.0:
                 continue
             s_up = str(ev["side"]).upper()
+            if s_up not in ("BUY", "B", "BID", "SELL", "S", "ASK"):
+                continue
             side_norm = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
             has_trade = True
             tuples.append((int(ev["ts"]), 2, side_norm, px, sz, 0.0))
@@ -621,15 +626,6 @@ def prepare_replay_stream(events: Sequence[dict[str, Any]]) -> PreparedStream:
 def _round_tick(px: float, tick: float, *, up: bool) -> float:
     units = px / tick
     return (math.ceil(units - 1e-9) if up else math.floor(units + 1e-9)) * tick
-
-
-def _infer_tick_from_prices(prices: Sequence[float]) -> float:
-    best = 1.0
-    for px in prices[:400]:
-        s = f"{px:.8f}".rstrip("0").rstrip(".")
-        if "." in s:
-            best = min(best, 10.0 ** (-len(s.split(".")[1])))
-    return max(best, 1e-6)
 
 
 def simulate_prepared_arm(
@@ -1429,10 +1425,19 @@ def simulate_prepared_arm(
             )
             if update_before_ioc:
                 prev_fresh_flag = prev_age_ms < max_book_age_ms
+                # An overdue IOC cannot use this newly visible book. Keep
+                # retries out of the second pass, including zero-delay retries.
+                due_at_or_after_update = [ioc for ioc in pending_ioc_exits if ioc[0] >= ts]
+                pending_ioc_exits = [ioc for ioc in pending_ioc_exits if ioc[0] < ts]
+                process_pending_iocs(ts, prev_fresh=prev_fresh_flag)
+                deferred = pending_ioc_exits
+                pending_ioc_exits = due_at_or_after_update
+
                 cur_bb, cur_bsz, cur_ba, cur_asz = c2, c3, c4, c5
                 has_book = True
                 last_book_ts = ts
                 process_pending_iocs(ts, prev_fresh=prev_fresh_flag)
+                pending_ioc_exits.extend(deferred)
             else:
                 process_pending_iocs(ts)
                 cur_bb, cur_bsz, cur_ba, cur_asz = c2, c3, c4, c5
@@ -2227,6 +2232,7 @@ def _eval_single_window(
                   AND tradable = true
                   AND bid_px_f64 > 0
                   AND ask_px_f64 > bid_px_f64
+                  AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             )
             SELECT market,
                    COUNT(*),
@@ -2271,6 +2277,7 @@ def _eval_single_window(
               AND tradable = true
               AND bid_px_f64 > 0
               AND ask_px_f64 > bid_px_f64
+              AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY market, (available_at_ms // {int(bucket_ms)})
                 ORDER BY available_at_ms ASC, sequence ASC
@@ -2311,6 +2318,8 @@ def _eval_single_window(
               AND NOT is_zero_price_transfer
               AND price_f64 > 0
               AND size_f64 > 0
+              AND isfinite(price_f64) AND isfinite(size_f64)
+              AND upper(aggressor_side) IN ('BUY','B','BID','SELL','S','ASK')
             ORDER BY market ASC, available_at_ms ASC, sequence ASC
             """
         ).fetchall()
@@ -2347,7 +2356,14 @@ def _eval_single_window(
             target.raw_market,
             {"raw_events": 0, "duration_ms": 0, "hours": 0.0, "max_gap_ms": 0, "is_continuous_10h": False},
         )
-        if len(b_rows) < 200:
+        frozen = tick_warmup(b_rows)
+        replay_books = [] if frozen is None else [r for r in b_rows if r[0] >= frozen[1]]
+        if frozen is None or len(replay_books) < 200:
+            skip_reason = f"too_few_post_warmup_books:{len(replay_books)}"
+            if len(b_rows) < 200:
+                skip_reason = f"too_few_books:{len(b_rows)}"
+            elif frozen is None:
+                skip_reason = "no_post_warmup_book"
             rows_out.append(
                 {
                     "win": win_id,
@@ -2360,11 +2376,13 @@ def _eval_single_window(
                     "account_fee_status": target.account_fee_status,
                     "cont": False,
                     "continuity": cont,
-                    "skipped": f"too_few_books:{len(b_rows)}",
+                    "skipped": skip_reason,
                 }
             )
             continue
 
+        tick, replay_start = frozen
+        declared_end = int(replay_books[-1][0])
         events: list[dict[str, Any]] = [
             {
                 "ts": r[0],
@@ -2374,29 +2392,35 @@ def _eval_single_window(
                 "ba": r[3],
                 "asz": max(r[4], 1e-9),
             }
-            for r in b_rows
+            for r in replay_books
         ]
-        refs_used: list[str] = []
+        ref_rows_in_scored_window: dict[str, int] = {}
+        ref_admitted_at_ms: dict[str, int] = {}
         for ref_v in target.ref_venues:
             if ref_v not in VENUE_SYMBOL_MAP or target.symbol not in VENUE_SYMBOL_MAP[ref_v]:
                 continue
             ref_raw = VENUE_SYMBOL_MAP[ref_v][target.symbol]
             r_bbo_map, _ = load_venue_bbo_batch(ref_v, c_info, [ref_raw])
             r_rows = r_bbo_map.get(ref_raw, [])
-            if len(r_rows) >= 200:
-                refs_used.append(ref_v)
-                for rr in r_rows:
+            count, admitted_refs = admit_reference_books(r_rows, replay_start, declared_end)
+            ref_rows_in_scored_window[ref_v] = count
+            if admitted_refs:
+                ref_admitted_at_ms[ref_v] = admitted_refs[0][0]
+                for rr in admitted_refs:
                     events.append({"ts": rr[0], "kind": "ref", "venue": ref_v, "bid": rr[1], "ask": rr[3]})
 
         tr_map = load_venue_trades_batch(target.venue, c_info, [target.raw_market])
         for ts_ms, agg_side, px, sz in tr_map.get(target.raw_market, []):
-            s_up = agg_side.upper()
-            side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
-            events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
+            if not replay_start <= ts_ms <= declared_end:
+                continue
+            norm = normalize_public_trade(px, sz, agg_side)
+            if norm is None:
+                continue
+            side_str, px_f, sz_f = norm
+            events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px_f, "size": sz_f})
 
         stream = prepare_replay_stream(events)
         del events
-        tick = _infer_tick_from_prices([r[1] for r in b_rows])
 
         if mode == "stage-a":
             arms = build_stage_a_arms(
@@ -2416,7 +2440,7 @@ def _eval_single_window(
             )
 
         for arm_cfg in arms:
-            sim_res = simulate_prepared_arm(stream, tick, arm_cfg, declared_end_ms=b_rows[-1][0])
+            sim_res = simulate_prepared_arm(stream, tick, arm_cfg, declared_end_ms=declared_end)
             ex_cash = float(sim_res.pop("_exact_cash_ex_fee_usd"))
             ex_real_gross = float(sim_res.pop("_exact_realized_gross_usd"))
             ex_mtm_gross = float(sim_res.pop("_exact_mtm_gross_usd"))
@@ -2443,9 +2467,12 @@ def _eval_single_window(
                     "taker_fee_bps": target.taker_fee_bps,
                     "rebate_bps": rebate_bps,
                     "tick_inferred": tick,
-                    "cont": bool(cont["is_continuous_10h"]),
+                    "replay_start_ms": replay_start,
+                    "cont": bool(cont["is_continuous_10h"] and declared_end - replay_start >= TEN_HOURS_MS),
                     "continuity": cont,
-                    "refs_used": refs_used,
+                    "refs_used": list(ref_admitted_at_ms),
+                    "ref_rows_in_scored_window": ref_rows_in_scored_window,
+                    "ref_admitted_at_ms": ref_admitted_at_ms,
                     **sim_res,
                 }
             )

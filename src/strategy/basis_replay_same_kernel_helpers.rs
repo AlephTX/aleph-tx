@@ -154,6 +154,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 still.push(pc);
                 continue;
             }
+            let before_control = self.episode_control();
             let (raw_book, step_size, fee_bps, leg_pos, leg_cost) = match pc.leg {
                 PairedLeg::Primary => (
                     &frame.primary,
@@ -170,7 +171,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                     &mut self.hedge_cost,
                 ),
             };
-            let (filled, _vwap, _fee_usd, _realized_usd) = execute_leg_with_depletion_vwap(
+            let (filled, vwap, fee_usd, _realized_usd) = execute_leg_with_depletion_vwap(
                 pc.leg,
                 raw_book,
                 self.depletion.as_mut(),
@@ -192,6 +193,12 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 if pc.leg == PairedLeg::Hedge {
                     self.st.hedge_residual_fills += 1;
                 }
+                self.record_pending_cancel_fill(
+                    pc,
+                    (raw_book.source_ms, now_ms),
+                    (filled, vwap, fee_usd),
+                    before_control,
+                );
                 let rem = pc.qty - filled;
                 if rem > self.dust {
                     pc.qty = rem;

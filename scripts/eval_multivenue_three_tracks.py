@@ -23,7 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import sim_queue_priority_mm as sim
-from track03_sim_kernel import tick_warmup  # noqa: E402
+from track03_sim_kernel import normalize_public_trade, tick_warmup  # noqa: E402
 from track_fee_evidence import (
     VENUE_CAPABILITY_SNAPSHOT_VERSION,
     build_fee_provenance,
@@ -542,6 +542,7 @@ def run_duckdb_lakehouse_eval(
                 WHERE market = ?
                   AND tradable = true
                   AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+                  AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             )
             SELECT COUNT(*), MIN(available_at_ms), MAX(available_at_ms), COALESCE(MAX(available_at_ms - prev_ts), 0)
             FROM s
@@ -572,6 +573,7 @@ def run_duckdb_lakehouse_eval(
             WHERE market = ?
               AND tradable = true
               AND bid_px_f64 > 0 AND ask_px_f64 > bid_px_f64
+              AND isfinite(bid_px_f64) AND isfinite(ask_px_f64)
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY (available_at_ms // {int(bucket_ms)})
                 ORDER BY available_at_ms ASC, sequence ASC
@@ -580,7 +582,11 @@ def run_duckdb_lakehouse_eval(
             """,
             [market],
         ).fetchall()
-        return rows, cont
+        norm_rows = [
+            (int(ts_ms), float(bb), float(bsz), float(ba), float(asz))
+            for ts_ms, bb, bsz, ba, asz in rows
+        ]
+        return norm_rows, cont
 
     def fetch_trades(venue: str, market: str, domain: str) -> list[tuple[int, str, float, float]]:
         c_info = campaigns["crypto" if domain == "crypto" else "rwa"]
@@ -597,6 +603,8 @@ def run_duckdb_lakehouse_eval(
             WHERE market = ?
               AND NOT is_zero_price_transfer
               AND price_f64 > 0 AND size_f64 > 0
+              AND isfinite(price_f64) AND isfinite(size_f64)
+              AND upper(aggressor_side) IN ('BUY','B','BID','SELL','S','ASK')
             ORDER BY available_at_ms ASC
             """,
             [market],
@@ -792,7 +800,16 @@ def run_duckdb_lakehouse_eval(
             track3_rows.append({"venue": venue, "symbol": canon, "skipped": reason})
             continue
         tick, replay_start = frozen
-        replay_span = b_rows[-1][0] - replay_start
+        replay_books = [r for r in b_rows if r[0] >= replay_start]
+        if len(replay_books) < 200:
+            track3_rows.append({
+                "venue": venue,
+                "symbol": canon,
+                "skipped": f"too_few_post_warmup_books:{len(replay_books)}",
+            })
+            continue
+        declared_end = int(replay_books[-1][0])
+        replay_span = declared_end - replay_start
         continuous = bool(raw_cont["is_continuous_10h"] and replay_span >= TEN_HOURS_MS)
         vp = resolved_profiles[venue]
         raw_mkt = VENUE_SYMBOL_MAP[venue][canon]
@@ -807,22 +824,24 @@ def run_duckdb_lakehouse_eval(
         )
         events: list[dict[str, Any]] = [
             {"ts": r[0], "kind": "book", "bids": [(r[1], max(r[2], 1e-6))], "asks": [(r[3], max(r[4], 1e-6))]}
-            for r in b_rows if r[0] >= replay_start
+            for r in replay_books
         ]
         if ref_venue in VENUE_SYMBOL_MAP and ref_canon in VENUE_SYMBOL_MAP[ref_venue]:
             r_rows, _ = get_books(ref_venue, ref_canon, domain)
             for rr in r_rows:
-                if rr[0] < replay_start:
+                if not replay_start <= rr[0] <= declared_end:
                     continue
                 events.append({"ts": rr[0], "kind": "ref", "venue": ref_venue, "bid": rr[1], "ask": rr[3]})
 
         if vp["has_trades"]:
             for ts_ms, agg_side, px, sz in fetch_trades(venue, raw_mkt, domain):
-                if ts_ms < replay_start:
+                if not replay_start <= int(ts_ms) <= declared_end:
                     continue
-                s_up = str(agg_side).upper()
-                side_str = "BUY" if s_up in ("BUY", "B", "BID") else "SELL"
-                events.append({"ts": ts_ms, "kind": "trade", "side": side_str, "price": px, "size": sz})
+                norm = normalize_public_trade(px, sz, agg_side)
+                if norm is None:
+                    continue
+                side_str, px_f, sz_f = norm
+                events.append({"ts": int(ts_ms), "kind": "trade", "side": side_str, "price": px_f, "size": sz_f})
 
         events.sort(key=lambda e: e["ts"])
         infer_bd = not vp["has_trades"]
