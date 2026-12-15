@@ -14,6 +14,7 @@ use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 
 /// Classify a BULK order receipt fail-closed: Resting and contradictory fills halt for reconcile.
@@ -146,6 +147,12 @@ impl BulkLivePort {
         };
         let mut spec = spec;
         hydrate_spec_sizing(&mut spec, mkt.size_increment, None);
+        if let Some(min_ntl) = mkt.min_notional.to_f64()
+            && min_ntl.is_finite()
+            && min_ntl > 0.0
+        {
+            spec.min_order_notional_usd = spec.min_order_notional_usd.max(min_ntl);
+        }
         Ok(Self {
             spec,
             info,
