@@ -34,6 +34,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     dust_qty: Decimal,
     seq_counter: u64,
     halted: bool,
+    entry_cooldown_until_ms: u64,
     last_mid_px: f64,
     metrics: PairBasisMetrics,
 }
@@ -72,6 +73,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             dust_qty,
             seq_counter: 0,
             halted: false,
+            entry_cooldown_until_ms: 0,
             last_mid_px: 0.0,
             metrics: PairBasisMetrics::default(),
         })
@@ -402,6 +404,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         reason: "portfolio_notional_cap".to_owned(),
                     });
                 }
+                if now_ms < self.entry_cooldown_until_ms {
+                    self.clear_in_flight_no_fill(now_ms);
+                    self.metrics.cooldown_blocks += 1;
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "orphan_unwind_cooldown".to_owned(),
+                    });
+                }
                 if let Some(block) = fx_entry_blocked_reason {
                     self.clear_in_flight_no_fill(now_ms);
                     self.metrics.fx_blocks += 1;
@@ -596,6 +605,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 ),
             };
 
+        let exec_started = std::time::Instant::now();
         let leg1 = if use_passive_first_leg {
             self.dispatch_passive_leg1_exit(
                 first_leg,
@@ -620,6 +630,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             )
             .await?
         };
+        let post_leg1_ms = now_ms
+            .saturating_add(u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX));
         if leg1.status == VenueOrderStatus::UncertainTimeout {
             self.halted = true;
             self.metrics.uncertain_halts += 1;
@@ -630,7 +642,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
         if leg1.filled_qty <= Decimal::ZERO {
-            self.clear_in_flight_no_fill(now_ms);
+            self.clear_in_flight_no_fill(post_leg1_ms);
             return Ok(PairStepOutcome::Hold {
                 reason: format!("leg1_{}_zero_fill", first_leg.as_str()),
             });
@@ -647,7 +659,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     second_px,
                     OrderTimeInForce::Ioc,
                     reduce_only,
-                    now_ms,
+                    post_leg1_ms,
                 )
                 .await?;
             if leg2.status == VenueOrderStatus::UncertainTimeout {
@@ -665,8 +677,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
         let mut orphan_unwound = Decimal::ZERO;
         if residual > self.dust_qty {
+            let unwind_ms = now_ms.saturating_add(
+                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            let live_first_book = self
+                .fetch_fresh_leg_book_for_unwind(first_leg, unwind_ms)
+                .await;
+            let unwind_book = live_first_book.as_ref().unwrap_or(first_book);
             let unwind_px = protective_unwind_price(
-                first_book,
+                unwind_book,
                 !first_buy,
                 self.cfg.orphan_unwind_slippage_bps,
             )?;
@@ -678,7 +697,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     unwind_px,
                     OrderTimeInForce::Ioc,
                     true,
-                    now_ms,
+                    unwind_ms,
                 )
                 .await?;
             if unwind.status == VenueOrderStatus::UncertainTimeout {
@@ -695,8 +714,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             orphan_unwound = unwind.filled_qty;
             residual = (residual - orphan_unwound).max(Decimal::ZERO);
             self.metrics.orphan_unwinds += 1;
+            if !reduce_only && self.cfg.orphan_unwind_cooldown_ms > 0 {
+                self.entry_cooldown_until_ms = self
+                    .entry_cooldown_until_ms
+                    .max(unwind_ms.saturating_add(self.cfg.orphan_unwind_cooldown_ms));
+            }
         }
 
+        let done_ms = now_ms
+            .saturating_add(u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let net_first = leg1.filled_qty - orphan_unwound;
         let first_signed = if first_buy { net_first } else { -net_first };
         let second_signed = if second_buy {
@@ -713,7 +739,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.core.inv_hedge() + dh,
             primary_book.receipt_ms,
             hedge_book.receipt_ms,
-            now_ms,
+            done_ms,
         );
 
         Ok(PairStepOutcome::PairedExecuted {

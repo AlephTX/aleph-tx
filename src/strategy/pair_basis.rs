@@ -145,6 +145,10 @@ fn default_passive_exit_cancel_edge_floor_bps() -> f64 {
     0.5
 }
 
+fn default_orphan_unwind_cooldown_ms() -> u64 {
+    30_000
+}
+
 /// Pure venue-agnostic TOML/JSON configuration for any two-venue basis pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,6 +208,10 @@ pub struct PairBasisConfig {
     /// Live edge floor cushion (bps below `exit_bp`) before fast-canceling a resting Post-Only exit.
     #[serde(default = "default_passive_exit_cancel_edge_floor_bps")]
     pub passive_exit_cancel_edge_floor_bps: f64,
+    /// Per-slot entry cooldown (ms) armed after an entry experiences an orphan unwind so toxic or
+    /// thin-book symbols do not bleed via immediate repeat re-entries (`0` disables; exits exempt).
+    #[serde(default = "default_orphan_unwind_cooldown_ms")]
+    pub orphan_unwind_cooldown_ms: u64,
 }
 
 impl PairBasisConfig {
@@ -429,6 +437,7 @@ pub struct PairBasisMetrics {
     pub executed_entries: u64,
     pub executed_exits: u64,
     pub orphan_unwinds: u64,
+    pub cooldown_blocks: u64,
     pub uncertain_halts: u64,
     pub best_long_primary_edge_bp: f64,
     pub best_short_primary_edge_bp: f64,

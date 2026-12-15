@@ -67,6 +67,7 @@ fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec, dry_run: bool) -> Pa
         passive_exit_wait_ms: 0,
         passive_exit_improve_inside_spread: false,
         passive_exit_cancel_edge_floor_bps: 0.5,
+        orphan_unwind_cooldown_ms: 0,
     }
 }
 

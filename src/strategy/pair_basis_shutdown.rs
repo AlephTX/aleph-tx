@@ -3,7 +3,7 @@
 
 use super::PairBasisCoordinator;
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
-use crate::strategy::basis_core::quantize_step_qty;
+use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use crate::strategy::pair_basis::protective_unwind_price;
 use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -13,6 +13,25 @@ use rust_decimal::Decimal;
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    /// Read the freshest available live book for `leg` right before pricing an orphan unwind so
+    /// post-ALO or post-Leg-2 unwinds never price behind a moved market using pre-Leg-1 snapshots.
+    pub(super) async fn fetch_fresh_leg_book_for_unwind(
+        &self,
+        leg: LegRole,
+        now_ms: u64,
+    ) -> Option<NormalizedLegBook> {
+        let fast = match leg {
+            LegRole::Primary => self.primary.try_read_fast_book(now_ms),
+            LegRole::Hedge => self.hedge.try_read_fast_book(now_ms),
+        };
+        if fast.is_some() {
+            return fast;
+        }
+        match leg {
+            LegRole::Primary => self.primary.fetch_book(now_ms).await.ok(),
+            LegRole::Hedge => self.hedge.fetch_book(now_ms).await.ok(),
+        }
+    }
     /// Gracefully flatten open non-halted live legs using ONE journaled `reduce_only` IOC order
     /// per leg before [`Self::verify_clean_shutdown`].
     ///
@@ -164,5 +183,147 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PairBasisCoordinator;
+    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+    use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+    use crate::strategy::basis_core::NormalizedLegBook;
+    use crate::strategy::kalman_basis::SessionRegime;
+    use crate::strategy::pair_basis::{PairBasisConfig, PairStepOutcome};
+    use rust_decimal::Decimal;
+
+    fn spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
+        VenueMarketSpec {
+            venue,
+            market: market.to_owned(),
+            asset_class: "equity".to_owned(),
+            tier: "growth_mode".to_owned(),
+            settlement_currency: Some("USDC".to_owned()),
+            maker_fee_bps: 0.30,
+            taker_fee_bps: 0.90,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: Decimal::new(1, 2),
+            min_order_size: Decimal::new(1, 2),
+            min_order_notional_usd: 10.0,
+            shm_exchange_id: None,
+            shm_symbol_id: None,
+        }
+    }
+
+    fn book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(
+            ts,
+            ts,
+            bid.parse().unwrap(),
+            Decimal::new(50, 0),
+            ask.parse().unwrap(),
+            Decimal::new(50, 0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn orphan_unwind_reprices_from_live_book_and_arms_entry_cooldown_while_exempting_exits() {
+        let primary = spec(VenueKind::TradeXyz, "xyz:WDC");
+        let hedge = spec(VenueKind::Entropy, "io:WDC");
+        let cfg = PairBasisConfig {
+            pair_id: "wdc_cooldown".to_owned(),
+            primary: primary.clone(),
+            hedge: hedge.clone(),
+            entry_bp: 10.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: None,
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: false,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: None,
+            passive_exit_wait_ms: 0,
+            passive_exit_improve_inside_spread: false,
+            passive_exit_cancel_edge_floor_bps: 0.5,
+            orphan_unwind_cooldown_ms: 30_000,
+        };
+        let p = SimVenuePort::new(primary, 100.0).unwrap();
+        let h = SimVenuePort::new(hedge, 100.0).unwrap();
+        let t0 = 1_700_000_000_000_u64;
+        p.set_book(book(t0, "99.98", "100.00"));
+        h.set_book(book(t0, "100.20", "100.22"));
+
+        // Leg-1 fills on primary, Leg-2 rejects -> triggers orphan unwind + 30s entry cooldown.
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::Reject("hedge_ioc_miss".to_owned()));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 200.0, 20_000, None).unwrap();
+        let out = coord.step(t0, None, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(
+            out,
+            PairStepOutcome::PairedExecuted {
+                orphan_unwound,
+                ..
+            } if orphan_unwound > Decimal::ZERO
+        ));
+        assert_eq!(coord.metrics().orphan_unwinds, 1);
+
+        // 5 seconds later: repeat entry on the same toxic symbol MUST be blocked by cooldown!
+        let t1 = t0 + 5_000;
+        p.set_book(book(t1, "99.98", "100.00"));
+        h.set_book(book(t1, "100.20", "100.22"));
+        let blocked = coord.step(t1, None, SessionRegime::UsRth).await.unwrap();
+        assert_eq!(
+            blocked,
+            PairStepOutcome::Hold {
+                reason: "orphan_unwind_cooldown".to_owned(),
+            }
+        );
+        assert_eq!(coord.metrics().cooldown_blocks, 1);
+
+        // During cooldown, exits MUST remain 100% exempt: seed an open position & verify exit fires!
+        coord
+            .core
+            .reconcile_positions(Decimal::new(2, 1), Decimal::new(-2, 1), t1, t1, t1);
+        let t2 = t0 + 6_000;
+        p.set_book(book(t2, "100.05", "100.06"));
+        h.set_book(book(t2, "100.00", "100.01"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let exited = coord.step(t2, None, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(
+            exited,
+            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+        ));
+
+        // After 30s cooldown expires, entries resume cleanly.
+        let t3 = t0 + 35_000;
+        p.set_book(book(t3, "99.98", "100.00"));
+        h.set_book(book(t3, "100.20", "100.22"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let resumed = coord.step(t3, None, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(
+            resumed,
+            PairStepOutcome::PairedExecuted { kind: "enter", .. }
+        ));
     }
 }
