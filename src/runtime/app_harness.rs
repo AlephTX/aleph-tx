@@ -125,6 +125,28 @@ impl ShutdownLatch {
             latch.trigger();
         }))
     }
+
+    /// Spawn a background Tokio task waiting for `SIGUSR1` (Unix) to arm graceful drain-to-flat
+    /// mode (block new entries while letting open positions flatten naturally) without forcing
+    /// immediate liquidation. Non-Unix targets return a pending no-op task.
+    pub fn install_usr1_handler(&self) -> Result<tokio::task::JoinHandle<()>> {
+        let latch = self.clone();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigusr1 = signal(SignalKind::user_defined1())?;
+            Ok(tokio::spawn(async move {
+                if sigusr1.recv().await.is_some() {
+                    latch.trigger();
+                }
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = latch;
+            Ok(tokio::spawn(std::future::pending()))
+        }
+    }
 }
 
 /// Future resolving with the OS signal name when `SIGINT` or `SIGTERM` (Unix) or Ctrl-C arrives.

@@ -157,6 +157,35 @@ pub async fn run_guarded_portfolio_loop_with_caps<P, H, F>(
     slots: Vec<(PairBasisConfig, P, H)>,
     opts: &PairBasisRunOptions,
     shutdown: ShutdownLatch,
+    fx_provider: F,
+) -> Result<PortfolioLiveSessionReport>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+{
+    run_guarded_portfolio_loop_with_drain(
+        portfolio_id,
+        caps,
+        slots,
+        opts,
+        shutdown,
+        ShutdownLatch::new(),
+        fx_provider,
+    )
+    .await
+}
+
+/// Exchange-agnostic guarded portfolio loop supporting both immediate `shutdown` (`SIGINT`/`SIGTERM`)
+/// and graceful `drain` (`SIGUSR1`, which blocks all new entries while actively managing open slots
+/// until `open_slots == 0` and then exits cleanly with verified `CleanShutdown`).
+pub async fn run_guarded_portfolio_loop_with_drain<P, H, F>(
+    portfolio_id: &str,
+    caps: PortfolioRiskCaps,
+    slots: Vec<(PairBasisConfig, P, H)>,
+    opts: &PairBasisRunOptions,
+    shutdown: ShutdownLatch,
+    drain: ShutdownLatch,
     mut fx_provider: F,
 ) -> Result<PortfolioLiveSessionReport>
 where
@@ -290,10 +319,26 @@ where
     let mut consecutive_reconcile_err = 0_u32;
     let mut consecutive_step_err = 0_u32;
     let mut slot_retry_after_ms = vec![0_u64; coords.len()];
+    let mut drain_logged = false;
 
     let stop_reason = loop {
         if shutdown.is_triggered() {
             break "shutdown_signal".to_owned();
+        }
+        let draining = drain.is_triggered();
+        if draining && !drain_logged {
+            drain_logged = true;
+            tracing::warn!(
+                portfolio_id,
+                "pair_basis_portfolio_drain_armed: blocking new entries until all open slots flatten naturally"
+            );
+        }
+        if draining
+            && coords
+                .iter()
+                .all(|c| c.core().inv_primary().is_zero() && c.core().inv_hedge().is_zero())
+        {
+            break "drain_flat_complete".to_owned();
         }
         if let Some(max_secs) = opts.max_duration_secs
             && started.elapsed() >= Duration::from_secs(max_secs)
@@ -327,7 +372,8 @@ where
             let h_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, h_venue);
             let slot_cooled = telemetry.venue_in_cooldown(p_venue, now_ms)
                 || telemetry.venue_in_cooldown(h_venue, now_ms);
-            let allow_new_entry = !slot_cooled
+            let allow_new_entry = !draining
+                && !slot_cooled
                 && agg_notional + clip <= portfolio_max_notional_usd + 1e-6
                 && telemetry.venue_allows_entry(
                     p_venue,
@@ -471,6 +517,7 @@ where
             tracing::info!(
                 portfolio_id,
                 pair_count = coords.len(),
+                draining,
                 open_slots,
                 open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
                 equity_usd = (telemetry.total_equity_usd() * 100.0).round() / 100.0,
@@ -688,9 +735,11 @@ pub async fn run_portfolio_live_canary(
     };
     let max_fx_age = cfg.base.cross_stablecoin_max_fx_age_ms;
     let shutdown = ShutdownLatch::new();
+    let drain = ShutdownLatch::new();
     let _panic_guard = LivePanicHookGuard::install("pair_basis_portfolio", shutdown.clone());
     let sig_handle = shutdown.install_signal_handlers()?;
-    let res = run_guarded_portfolio_loop_with_caps(
+    let usr1_handle = drain.install_usr1_handler()?;
+    let res = run_guarded_portfolio_loop_with_drain(
         &cfg.portfolio_id,
         PortfolioRiskCaps {
             portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
@@ -700,6 +749,7 @@ pub async fn run_portfolio_live_canary(
         connected,
         &opts,
         shutdown,
+        drain,
         move |p_ccy, h_ccy, now_ms| {
             let (initial, rx) = peg_rx.as_ref()?;
             let snap = *rx.borrow();
@@ -710,6 +760,7 @@ pub async fn run_portfolio_live_canary(
         },
     )
     .await;
+    usr1_handle.abort();
     sig_handle.abort();
     res
 }

@@ -256,3 +256,99 @@ async fn shutdown_account_failure_records_unverified_and_blocks_restart() {
     assert!(err2.to_string().contains("prior shutdown unverified"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn drain_latch_blocks_new_entries_and_exits_cleanly_once_open_slot_flattens() {
+    use crate::runtime::pair_basis_portfolio::{
+        PortfolioRiskCaps, run_guarded_portfolio_loop_with_drain,
+    };
+    use crate::runtime::venue_port::adapters::SimOrderOutcome;
+
+    let dir = temp_state_dir("drain_flat");
+    let mut cfg_a = bulk_xyz_config(false);
+    cfg_a.pair_id = "drain_slot_a".to_owned();
+    cfg_a.primary.venue = VenueKind::TradeXyz;
+    cfg_a.primary.market = "xyz:MU".to_owned();
+    cfg_a.hedge.venue = VenueKind::Entropy;
+    cfg_a.hedge.market = "io:MU".to_owned();
+    cfg_a.entry_bp = 5.0;
+    cfg_a.exit_bp = 0.0;
+    cfg_a.persist_ms = 0;
+
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.pair_id = "drain_slot_b".to_owned();
+    cfg_b.primary.market = "xyz:NVDA".to_owned();
+    cfg_b.hedge.market = "io:NVDA".to_owned();
+
+    let pa = SimVenuePort::new(cfg_a.primary.clone(), 200.0).expect("pa");
+    let ha = SimVenuePort::new(cfg_a.hedge.clone(), 200.0).expect("ha");
+    let pb = SimVenuePort::new(cfg_b.primary.clone(), 200.0).expect("pb");
+    let hb = SimVenuePort::new(cfg_b.hedge.clone(), 200.0).expect("hb");
+
+    // Slot A starts with a profitable ~50 bp entry opportunity; Slot B starts flat (0 bp).
+    pa.set_book(fresh_book(1000, 1001));
+    ha.set_book(fresh_book(1006, 1007));
+    pb.set_book(fresh_book(1000, 1001));
+    hb.set_book(fresh_book(1000, 1001));
+    pa.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+    ha.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+
+    let drain = ShutdownLatch::new();
+    let drain_bg = drain.clone();
+    let pa_bg = pa.clone();
+    let ha_bg = ha.clone();
+    let pb_bg = pb.clone();
+    let hb_bg = hb.clone();
+    tokio::spawn(async move {
+        // Wait until Slot A has opened its paired position.
+        for _ in 0..100 {
+            if !pa_bg.position().is_zero() && !ha_bg.position().is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Arm drain mode, then offer a huge ~50 bp entry on Slot B (MUST be blocked!).
+        drain_bg.trigger();
+        pb_bg.set_book(fresh_book(1000, 1001));
+        hb_bg.set_book(fresh_book(1006, 1007));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Now converge Slot A so it exits cleanly and triggers drain_flat_complete.
+        pa_bg.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        ha_bg.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        pa_bg.set_book(fresh_book(1003, 1004));
+        ha_bg.set_book(fresh_book(1000, 1001));
+    });
+
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        poll_ms: 5,
+        reconcile_interval_ms: 60_000,
+        max_duration_secs: Some(5),
+        confirm_live_canary: true,
+        ..Default::default()
+    };
+    let rep = run_guarded_portfolio_loop_with_drain(
+        "drain_test_portfolio",
+        PortfolioRiskCaps::from_max_notional(200.0),
+        vec![
+            (cfg_a, pa.clone(), ha.clone()),
+            (cfg_b, pb.clone(), hb.clone()),
+        ],
+        &opts,
+        ShutdownLatch::new(),
+        drain,
+        |_, _, _| None,
+    )
+    .await
+    .expect("drain run must exit cleanly");
+    assert_eq!(rep.stop_reason, "drain_flat_complete");
+    assert!(rep.all_clean_shutdown_verified);
+    assert_eq!(rep.pairs[0].metrics.executed_entries, 1);
+    assert_eq!(rep.pairs[0].metrics.executed_exits, 1);
+    assert_eq!(
+        rep.pairs[1].metrics.executed_entries, 0,
+        "drain mode MUST block new entries on flat slots"
+    );
+    assert!(pb.submitted_orders().is_empty() && hb.submitted_orders().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
