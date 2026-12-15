@@ -205,10 +205,55 @@ pub struct PortfolioLiveSessionReport {
     pub pairs: Vec<PortfolioLiveSlotReport>,
 }
 
+/// Portfolio-wide and per-venue entry risk ceilings for [`run_guarded_portfolio_loop_with_caps`].
+#[derive(Debug, Clone, Copy)]
+pub struct PortfolioRiskCaps {
+    pub portfolio_max_notional_usd: f64,
+    pub max_venue_margin_util: f64,
+    pub max_venue_leverage: f64,
+}
+
+impl PortfolioRiskCaps {
+    #[must_use]
+    pub fn from_max_notional(portfolio_max_notional_usd: f64) -> Self {
+        Self {
+            portfolio_max_notional_usd,
+            max_venue_margin_util: 1.0,
+            max_venue_leverage: 100.0,
+        }
+    }
+}
+
 /// Core exchange-agnostic guarded multi-symbol portfolio loop over arbitrary [`VenuePort`] pairs.
 pub async fn run_guarded_portfolio_loop<P, H, F>(
     portfolio_id: &str,
     portfolio_max_notional_usd: f64,
+    slots: Vec<(PairBasisConfig, P, H)>,
+    opts: &PairBasisRunOptions,
+    shutdown: ShutdownLatch,
+    fx_provider: F,
+) -> Result<PortfolioLiveSessionReport>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+{
+    run_guarded_portfolio_loop_with_caps(
+        portfolio_id,
+        PortfolioRiskCaps::from_max_notional(portfolio_max_notional_usd),
+        slots,
+        opts,
+        shutdown,
+        fx_provider,
+    )
+    .await
+}
+
+/// Exchange-agnostic guarded portfolio loop enforcing both aggregate portfolio notional caps and
+/// dynamic per-venue margin utilization / leverage ceilings across heterogeneous venues.
+pub async fn run_guarded_portfolio_loop_with_caps<P, H, F>(
+    portfolio_id: &str,
+    caps: PortfolioRiskCaps,
     slots: Vec<(PairBasisConfig, P, H)>,
     opts: &PairBasisRunOptions,
     shutdown: ShutdownLatch,
@@ -220,9 +265,20 @@ where
     F: FnMut(&str, &str, u64) -> Option<FxQuote>,
 {
     let safe_portfolio = sanitize_id(portfolio_id)?;
+    let portfolio_max_notional_usd = caps.portfolio_max_notional_usd;
     ensure!(
         portfolio_max_notional_usd.is_finite() && portfolio_max_notional_usd > 0.0,
         "portfolio_max_notional_usd must be finite and > 0"
+    );
+    ensure!(
+        caps.max_venue_margin_util.is_finite()
+            && caps.max_venue_margin_util > 0.0
+            && caps.max_venue_margin_util <= 1.0,
+        "max_venue_margin_util must be in (0, 1]"
+    );
+    ensure!(
+        caps.max_venue_leverage.is_finite() && caps.max_venue_leverage > 0.0,
+        "max_venue_leverage must be finite and > 0"
     );
     ensure!(!slots.is_empty(), "portfolio must have at least 1 slot");
     ensure!(opts.poll_ms > 0, "poll_ms must be > 0");
@@ -348,7 +404,25 @@ where
                 .map(PairBasisCoordinator::open_notional_usd)
                 .sum();
             let clip = coords[idx].config().clip_usd;
-            let allow_new_entry = agg_notional + clip <= portfolio_max_notional_usd + 1e-6;
+            let p_venue = coords[idx].config().primary.venue.as_str();
+            let h_venue = coords[idx].config().hedge.venue.as_str();
+            let p_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, p_venue);
+            let h_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, h_venue);
+            let allow_new_entry = agg_notional + clip <= portfolio_max_notional_usd + 1e-6
+                && telemetry.venue_allows_entry(
+                    p_venue,
+                    p_open,
+                    clip,
+                    caps.max_venue_margin_util,
+                    caps.max_venue_leverage,
+                )
+                && telemetry.venue_allows_entry(
+                    h_venue,
+                    h_open,
+                    clip,
+                    caps.max_venue_margin_util,
+                    caps.max_venue_leverage,
+                );
             let fx = if coords[idx].audit().requires_cross_stablecoin_peg {
                 let p_ccy = coords[idx].audit().primary_settlement.clone();
                 let h_ccy = coords[idx].audit().hedge_settlement.clone();
@@ -525,6 +599,7 @@ pub async fn run_portfolio_preflight(
     let env_map = load_env_files(env_files)?;
     let now_ms = SystemClock.now_unix_ms();
     let mut rows = Vec::with_capacity(expanded.len());
+    let mut venue_equities = std::collections::BTreeMap::new();
     let mut all_ready = true;
     for (pcfg, audit) in expanded {
         let (p_shm, h_shm) = build_shm_ports(&pcfg);
@@ -550,6 +625,22 @@ pub async fn run_portfolio_preflight(
             p_port.fetch_book(now_ms),
             h_port.fetch_book(now_ms),
         )?;
+        venue_equities.insert(
+            pcfg.primary.venue.as_str(),
+            serde_json::json!({
+                "equity_usd": p_acct.equity_usd,
+                "available_margin_usd": p_acct.available_margin_usd,
+                "max_notional_usd": p_acct.equity_usd * cfg.max_venue_leverage,
+            }),
+        );
+        venue_equities.insert(
+            pcfg.hedge.venue.as_str(),
+            serde_json::json!({
+                "equity_usd": h_acct.equity_usd,
+                "available_margin_usd": h_acct.available_margin_usd,
+                "max_notional_usd": h_acct.equity_usd * cfg.max_venue_leverage,
+            }),
+        );
         let ready = p_port.has_signer()
             && h_port.has_signer()
             && p_acct.open_orders_count == 0
@@ -562,6 +653,8 @@ pub async fn run_portfolio_preflight(
             "primary": format!("{}:{}", pcfg.primary.venue, pcfg.primary.market),
             "hedge": format!("{}:{}", pcfg.hedge.venue, pcfg.hedge.market),
             "rt_taker_fee_bps": audit.roundtrip_taker_fee_bps,
+            "primary_step_size": p_port.spec().step_size.to_string(),
+            "hedge_step_size": h_port.spec().step_size.to_string(),
             "primary_equity_usd": p_acct.equity_usd,
             "hedge_equity_usd": h_acct.equity_usd,
             "primary_pos": p_acct.position_qty.to_string(),
@@ -578,6 +671,9 @@ pub async fn run_portfolio_preflight(
         "portfolio_id": cfg.portfolio_id,
         "pair_count": rows.len(),
         "portfolio_max_notional_usd": cfg.portfolio_max_notional_usd,
+        "max_venue_margin_util": cfg.max_venue_margin_util,
+        "max_venue_leverage": cfg.max_venue_leverage,
+        "venue_equities": venue_equities,
         "ready_for_live_execution": all_ready,
         "pairs": rows,
     }))
@@ -632,9 +728,13 @@ pub async fn run_portfolio_live_canary(
     let shutdown = ShutdownLatch::new();
     let _panic_guard = LivePanicHookGuard::install("pair_basis_portfolio", shutdown.clone());
     let sig_handle = shutdown.install_signal_handlers()?;
-    let res = run_guarded_portfolio_loop(
+    let res = run_guarded_portfolio_loop_with_caps(
         &cfg.portfolio_id,
-        cfg.portfolio_max_notional_usd,
+        PortfolioRiskCaps {
+            portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
+            max_venue_margin_util: cfg.max_venue_margin_util,
+            max_venue_leverage: cfg.max_venue_leverage,
+        },
         connected,
         &opts,
         shutdown,

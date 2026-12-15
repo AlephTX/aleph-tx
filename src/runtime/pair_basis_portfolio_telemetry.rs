@@ -60,6 +60,43 @@ impl PortfolioTelemetry {
         self.venue_accounts.values().map(|(_, avail)| *avail).sum()
     }
 
+    /// Exchange-agnostic per-venue entry admission gate enforcing both margin utilization and
+    /// venue-level gross leverage caps dynamically against the latest reconciled venue equity.
+    pub(super) fn venue_allows_entry(
+        &self,
+        venue: &'static str,
+        venue_open_notional_usd: f64,
+        clip_usd: f64,
+        max_venue_margin_util: f64,
+        max_venue_leverage: f64,
+    ) -> bool {
+        let Some(&(equity, avail)) = self.venue_accounts.get(venue) else {
+            return false;
+        };
+        if !equity.is_finite() || equity <= 0.0 || !avail.is_finite() {
+            return false;
+        }
+        let util = ((equity - avail).max(0.0)) / equity;
+        if util >= max_venue_margin_util {
+            return false;
+        }
+        venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
+    }
+
+    pub(super) fn venue_open_notional_usd<P: VenuePort, H: VenuePort>(
+        coords: &[PairBasisCoordinator<P, H>],
+        venue: &'static str,
+    ) -> f64 {
+        coords
+            .iter()
+            .filter(|c| {
+                c.config().primary.venue.as_str() == venue
+                    || c.config().hedge.venue.as_str() == venue
+            })
+            .map(PairBasisCoordinator::open_notional_usd)
+            .sum()
+    }
+
     pub(super) fn record_step_outcome(
         &self,
         pair_id: &str,
@@ -237,5 +274,16 @@ mod tests {
         assert!((tel.total_equity_usd() - 173.88).abs() < 1e-9);
         assert!((tel.total_available_margin_usd() - 144.0).abs() < 1e-9);
         assert!((tel.session_start_equity - 173.88).abs() < 1e-9);
+
+        // Entropy ($22 * 1.5x = $33) admits 1x $20 clip, blocks 2nd $20 clip ($40 > $33).
+        assert!(tel.venue_allows_entry("entropy", 0.0, 20.0, 0.70, 1.5));
+        assert!(!tel.venue_allows_entry("entropy", 20.0, 20.0, 0.70, 1.5));
+        // TradeXYZ ($51 * 1.5x = $76.5) still admits $20 on top of $40 open ($60 <= $76.5).
+        assert!(tel.venue_allows_entry("trade_xyz", 40.0, 20.0, 0.70, 1.5));
+        // High margin util (75% >= 70%) blocks entries even at zero tracked open notional.
+        tel.record_venue_account("entropy", &acct(20.0, 5.0));
+        assert!(!tel.venue_allows_entry("entropy", 0.0, 10.0, 0.70, 1.5));
+        // Unknown venue fails closed.
+        assert!(!tel.venue_allows_entry("bulk", 0.0, 10.0, 0.70, 1.5));
     }
 }

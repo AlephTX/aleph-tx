@@ -127,6 +127,8 @@ fn portfolio_config_expands_and_rejects_duplicates() {
     let cfg = PairPortfolioConfig {
         portfolio_id: "xyz_io_test".to_owned(),
         portfolio_max_notional_usd: 40.0,
+        max_venue_margin_util: 0.70,
+        max_venue_leverage: 1.5,
         base: base_cfg(),
         pairs: vec![
             PairPortfolioSlotOverride {
@@ -164,6 +166,8 @@ fn heterogeneous_multi_venue_portfolio_expands_cleanly_and_blocks_overlapping_le
     let cfg = PairPortfolioConfig {
         portfolio_id: "mixed_multivenue".to_owned(),
         portfolio_max_notional_usd: 60.0,
+        max_venue_margin_util: 0.70,
+        max_venue_leverage: 1.5,
         base,
         pairs: vec![
             // Slot 0: TradeXYZ <-> Entropy (same-currency USDC, no FX peg)
@@ -635,4 +639,132 @@ async fn portfolio_flatten_waits_for_in_flight_sibling_on_book_error() {
     assert_eq!(started.elapsed().as_millis(), 30);
     assert_eq!(before, std::fs::read(&path).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venues() {
+    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+    use crate::strategy::pair_basis::FxQuote;
+
+    let mut base = base_cfg();
+    base.dry_run = false;
+    base.entry_bp = 5.0;
+    base.exit_bp = 50.0;
+    base.clip_usd = 20.0;
+    base.max_notional_usd = 40.0;
+    base.max_order_usd = 20.0;
+    base.max_total_notional_usd = 40.0;
+
+    let mk_slot =
+        |id: &str, pv: VenueKind, pm: &str, hv: VenueKind, hm: &str, peq: f64, heq: f64| {
+            let mut c = base.clone();
+            c.pair_id = id.to_owned();
+            c.primary.venue = pv;
+            c.primary.market = pm.to_owned();
+            c.primary.settlement_currency = Some(pv.default_settlement_currency().to_owned());
+            c.hedge.venue = hv;
+            c.hedge.market = hm.to_owned();
+            c.hedge.settlement_currency = Some(hv.default_settlement_currency().to_owned());
+            let p = SimVenuePort::new(c.primary.clone(), peq).unwrap();
+            let h = SimVenuePort::new(c.hedge.clone(), heq).unwrap();
+            let now = SystemClock.now_unix_ms();
+            let pb = NormalizedLegBook::from_l1(
+                now,
+                now,
+                Decimal::new(9998, 2),
+                Decimal::from(50),
+                Decimal::new(10000, 2),
+                Decimal::from(50),
+            )
+            .unwrap();
+            let hb = NormalizedLegBook::from_l1(
+                now,
+                now,
+                Decimal::new(10025, 2),
+                Decimal::from(50),
+                Decimal::new(10027, 2),
+                Decimal::from(50),
+            )
+            .unwrap();
+            p.set_book(pb);
+            h.set_book(hb);
+            p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+            h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+            // Shutdown flatten outcomes
+            p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+            h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+            (c, p, h)
+        };
+
+    // Entropy ($20 * 1.5x = $30) allows slot 0 ($20) and blocks slot 1 ($40 > $30),
+    // while Arcus ($100) <-> TradeXYZ ($50 * 1.5x = $75) slot 2 STILL opens ($40 <= $75)!
+    let s0 = mk_slot(
+        "xyz_io_mu",
+        VenueKind::TradeXyz,
+        "xyz:MU",
+        VenueKind::Entropy,
+        "io:MU",
+        50.0,
+        20.0,
+    );
+    let s1 = mk_slot(
+        "xyz_io_dram",
+        VenueKind::TradeXyz,
+        "xyz:DRAM",
+        VenueKind::Entropy,
+        "io:DRAM",
+        50.0,
+        20.0,
+    );
+    let s2 = mk_slot(
+        "arc_xyz_rklb",
+        VenueKind::Arcus,
+        "RKLB-USD",
+        VenueKind::TradeXyz,
+        "xyz:RKLB",
+        100.0,
+        50.0,
+    );
+
+    let state_dir = std::env::temp_dir().join(format!("pb-vlev-{}", uuid::Uuid::new_v4()));
+    let opts = PairBasisRunOptions {
+        env_files: Vec::new(),
+        state_dir: state_dir.clone(),
+        confirm_live_canary: true,
+        poll_ms: 5,
+        reconcile_interval_ms: 60_000,
+        max_duration_secs: Some(1),
+    };
+    let latch = ShutdownLatch::new();
+    let latch_c = latch.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        latch_c.trigger();
+    });
+    let rep = run_guarded_portfolio_loop_with_caps(
+        "venue_lev_iso",
+        PortfolioRiskCaps {
+            portfolio_max_notional_usd: 100.0,
+            max_venue_margin_util: 0.70,
+            max_venue_leverage: 1.5,
+        },
+        vec![s0, s1, s2],
+        &opts,
+        latch,
+        |_, _, now_ms| {
+            Some(FxQuote {
+                primary_usd: 1.0,
+                hedge_usd: 1.0,
+                observed_at_ms: now_ms,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep.all_clean_shutdown_verified);
+    assert_eq!(rep.pairs[0].metrics.executed_entries, 1);
+    assert_eq!(rep.pairs[1].metrics.executed_entries, 0);
+    // Slot 2 (Arcus $100 <-> TradeXYZ $50) freely fills both $20 clips ($40; TradeXYZ total $60 <= $75)!
+    assert_eq!(rep.pairs[2].metrics.executed_entries, 2);
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

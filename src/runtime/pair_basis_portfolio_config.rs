@@ -64,12 +64,28 @@ pub struct PairPortfolioSlotOverride {
     pub hedge_min_order_notional_usd: Option<f64>,
 }
 
+fn default_max_venue_margin_util() -> f64 {
+    0.70
+}
+
+fn default_max_venue_leverage() -> f64 {
+    1.5
+}
+
 /// Multi-symbol exchange-agnostic portfolio configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairPortfolioConfig {
     pub portfolio_id: String,
     pub portfolio_max_notional_usd: f64,
+    /// Block new entries on any slot when either leg's venue reports margin utilization at or above
+    /// this fraction (`(equity - available) / equity`, default `0.70`). Exits remain exempt.
+    #[serde(default = "default_max_venue_margin_util")]
+    pub max_venue_margin_util: f64,
+    /// Block new entries on any slot when either leg's venue open notional + `clip_usd` would exceed
+    /// `venue_equity_usd * max_venue_leverage` (default `1.5`). Exits remain exempt.
+    #[serde(default = "default_max_venue_leverage")]
+    pub max_venue_leverage: f64,
     pub base: PairBasisConfig,
     pub pairs: Vec<PairPortfolioSlotOverride>,
 }
@@ -93,6 +109,16 @@ impl PairPortfolioConfig {
         ensure!(
             self.portfolio_max_notional_usd.is_finite() && self.portfolio_max_notional_usd > 0.0,
             "portfolio_max_notional_usd must be finite and > 0"
+        );
+        ensure!(
+            self.max_venue_margin_util.is_finite()
+                && self.max_venue_margin_util > 0.0
+                && self.max_venue_margin_util <= 1.0,
+            "max_venue_margin_util must be in (0, 1]"
+        );
+        ensure!(
+            self.max_venue_leverage.is_finite() && self.max_venue_leverage > 0.0,
+            "max_venue_leverage must be finite and > 0"
         );
         ensure!(
             !self.pairs.is_empty(),

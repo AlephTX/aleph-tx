@@ -13,11 +13,13 @@
 # Live venue step_size & min_order_size are automatically hydrated from exchange metadata on connect.
 
 portfolio_id = "multivenue_zero_lighter_34sym"
-portfolio_max_notional_usd = 120.0
+portfolio_max_notional_usd = 100.0
+max_venue_margin_util = 0.70
+max_venue_leverage = 1.5
 
 [base]
 pair_id = "base"
-entry_bp = 8.0
+entry_bp = 6.0
 exit_bp = 0.0
 max_entry_bp = 80.0
 persist_ms = 250
