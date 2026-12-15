@@ -134,6 +134,7 @@ check_stopped_units() {
   local units=(
     aleph-tx-live.service
     aleph-tx-arcus-xyz.service
+    aleph-tx-pair-basis.service
     aleph-tx-entropy-lighter.service
     aleph-tx-arcus-rh.service
     aleph-tx-arcus-core-mu.service

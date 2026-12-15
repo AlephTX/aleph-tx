@@ -150,7 +150,7 @@ impl PortfolioTelemetry {
             symbol: safe_portfolio.to_owned(),
             market_id: 0,
             account: 0,
-            hedge_account: None,
+            hedge_account: Some("multi_venue".to_owned()),
         });
         Self {
             sink,
@@ -315,6 +315,16 @@ impl PortfolioTelemetry {
             .iter()
             .filter(|c| !c.core().inv_primary().is_zero() || !c.core().inv_hedge().is_zero())
             .count();
+        let abs_net_imbalance: f64 = coords
+            .iter()
+            .map(|c| {
+                (c.core().inv_primary() + c.core().inv_hedge())
+                    .abs()
+                    .to_f64()
+                    .unwrap_or(0.0)
+            })
+            .sum();
+        let any_halted = coords.iter().any(PairBasisCoordinator::is_halted);
         let (executed, unwinds, signals) = coords.iter().fold((0_u64, 0_u64, 0_u64), |acc, c| {
             let m = c.metrics();
             (
@@ -328,11 +338,13 @@ impl PortfolioTelemetry {
             session_start_equity: self.session_start_equity,
             available_balance: avail,
             margin_usage,
+            confirmed_position: abs_net_imbalance,
             pending_exposure: open_notional,
             fill_count: executed,
             orders_placed: signals,
             orders_rejected: unwinds,
             active_orders: u32::try_from(open_slots).unwrap_or(u32::MAX),
+            defense_regime: Some(if any_halted { "halt" } else { "normal" }),
             ..StrategySnapshot::default()
         }
     }

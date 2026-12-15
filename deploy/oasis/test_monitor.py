@@ -600,7 +600,7 @@ class LiveStopScopeTest(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 payload = json.loads(body)
                 live_units = payload["live_units"]
-                self.assertEqual(len(live_units), 4)
+                self.assertEqual(len(live_units), 5)
                 self.assertEqual(
                     [entry["unit"] for entry in live_units],
                     [unit.removesuffix(".service") for unit in monitor.LIVE_UNITS],
@@ -622,7 +622,7 @@ class LiveStopScopeTest(unittest.TestCase):
         self.assertEqual(argv[:3], ["systemctl", "stop", "--no-block"])
         self.assertEqual(argv[3:], list(monitor.LIVE_UNITS))
         self.assertEqual([u["unit"] for u in receipt_units], [u.removesuffix(".service") for u in argv[3:]])
-        self.assertEqual(len(argv[3:]), 4)
+        self.assertEqual(len(argv[3:]), 5)
 
         denied = subprocess.CompletedProcess(["systemctl"], 1, stdout="", stderr="Access denied")
         with mock.patch.object(monitor.subprocess, "run", return_value=denied):

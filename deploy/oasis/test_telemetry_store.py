@@ -1205,6 +1205,45 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             finally:
                 store.db.close()
 
+    def test_pair_basis_portfolio_session_is_isolated_from_legacy_units(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = (
+                {
+                    "type": "session",
+                    "ts_ms": 2_000,
+                    "exchange": "pair_basis_portfolio",
+                    "symbol": "multivenue_38sym",
+                    "hedge_account": "multi_venue",
+                },
+                {
+                    "type": "snapshot",
+                    "ts_ms": 16_000,
+                    "equity": 173.55,
+                    "session_start_equity": 173.50,
+                    "confirmed_position": 0.0,
+                    "defense_regime": "normal",
+                },
+            )
+            (root / "pair-basis-multivenue-2000.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n"
+            )
+            store = TelemetryStore(":memory:", root)
+            try:
+                store.ingest()
+                self.assertIsNone(store.latest_session_for_unit("aleph-tx-live"))
+                self.assertIsNone(store.latest_session_for_unit("aleph-tx-arcus-xyz"))
+                sess = store.latest_session_for_unit("aleph-tx-pair-basis")
+                self.assertIsNotNone(sess)
+                assert sess is not None
+                self.assertEqual(sess["session_id"], "pair-basis-multivenue-2000")
+                summary = store.summary(now_ms=20_000, session_id=sess["session_id"])
+                self.assertAlmostEqual(summary["snapshot"]["equity"], 173.55)
+                self.assertIn("pair_basis_fill_ledger", summary["session"]["valuation"]["missing"])
+                self.assertIsNone(summary["windows"]["today"]["net_pnl"])
+            finally:
+                store.db.close()
+
     def test_prune_telemetry_dir_enforces_age_max_bytes_and_active_grace(self):
         import os
 
@@ -1730,6 +1769,7 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             for unit in (
                 "aleph-tx-live.service",
                 "aleph-tx-arcus-xyz.service",
+                "aleph-tx-pair-basis.service",
                 "aleph-tx-entropy-lighter.service",
                 "aleph-tx-arcus-rh.service",
                 "aleph-tx-arcus-core-mu.service",

@@ -43,6 +43,7 @@ SERVICES = (
     "aleph-tx-monitor",
     "aleph-tx-live",
     "aleph-tx-arcus-xyz",
+    "aleph-tx-pair-basis",
     "aleph-tx-arcus-core-mu",
     "aleph-tx-xyz-lighter",
 )
@@ -137,6 +138,7 @@ PRUNE_INTERVAL = 3600
 LIVE_UNITS = (
     "aleph-tx-live.service",
     "aleph-tx-arcus-xyz.service",
+    "aleph-tx-pair-basis.service",
     "aleph-tx-arcus-core-mu.service",
     "aleph-tx-xyz-lighter.service",
 )
@@ -144,6 +146,7 @@ LIVE_UNITS = (
 LIVE_LABELS = {
     "aleph-tx-live": "实盘策略",
     "aleph-tx-arcus-xyz": "Arcus-XYZ 套利",
+    "aleph-tx-pair-basis": "多所对冲组合",
     "aleph-tx-arcus-core-mu": "Arcus-Core MU 策略",
     "aleph-tx-xyz-lighter": "XYZ-Lighter 套利策略",
 }

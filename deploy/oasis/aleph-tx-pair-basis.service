@@ -1,0 +1,33 @@
+[Unit]
+Description=AlephTX exchange-agnostic multi-venue pair_basis portfolio (manual start)
+Wants=network-online.target
+After=network-online.target
+OnFailure=aleph-tx-alert@%n.service
+ConditionPathExists=/etc/aleph-tx/pair_basis_portfolio.toml
+ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.env
+
+[Service]
+# MiFID II RTS 6 Art. 15(3): Automated trading systems must remain disabled after
+# triggering kill-switch / daily-loss / throttle / reconciliation halts until a
+# human operator investigates and manually clears the lock. Keep auto-restart
+# disabled (manual start only) so a halted session never loops back into live quoting.
+User=aleph-tx-trader
+Group=aleph-tx-trader
+# Decoupled from Feeder (Core 0) and Live (Core 1); override via drop-in on 2-vCPU hosts.
+CPUAffinity=2
+LimitMEMLOCK=infinity
+StateDirectory=aleph-tx-pair-basis
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/aleph-tx-pair-basis
+Environment=LD_LIBRARY_PATH=/opt/aleph-tx/current/lib
+Environment=ALEPH_TELEMETRY_DIR=/var/lib/aleph-tx-telemetry
+ReadWritePaths=/var/lib/aleph-tx-telemetry
+ExecStartPre=/opt/aleph-tx/current/bin/pair_basis --portfolio-check /etc/aleph-tx/pair_basis_portfolio.toml
+ExecStartPre=/opt/aleph-tx/current/bin/pair_basis --portfolio-preflight /etc/aleph-tx/pair_basis_portfolio.toml --env /etc/aleph-tx/arcus_xyz_basis.env --env /etc/aleph-tx/entropy_lighter.env
+ExecStart=/opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/pair_basis_portfolio.toml --env /etc/aleph-tx/arcus_xyz_basis.env --env /etc/aleph-tx/entropy_lighter.env --state-dir /var/lib/aleph-tx-pair-basis --confirm-live-canary
+KillMode=mixed
+TimeoutStopSec=45
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

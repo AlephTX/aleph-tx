@@ -151,6 +151,48 @@ class EvaluateTest(unittest.TestCase):
         }
         self.assertEqual(keys(evaluate(st, unhedged_portfolio, NOW)), ["arcus_hedge_imbalance"])
 
+    def test_pair_basis_portfolio_alerts_track_confirmed_residual_and_unit_failure(self):
+        st_active = {**status(live="inactive"), "services": {
+            **status(live="inactive")["services"],
+            "aleph-tx-pair-basis": {"ActiveState": "active", "Result": "success"},
+        }}
+        hedged = {
+            "unit_sessions": {
+                "aleph-tx-pair-basis": {
+                    "telemetry_status": "ok",
+                    "session": {
+                        "exchange": "pair_basis_portfolio",
+                        "last_ms": NOW - 5_000,
+                        "hedge_account": "multi_venue",
+                    },
+                    "snapshot": {"confirmed_position": 0.0, "defense_regime": "normal"},
+                }
+            }
+        }
+        self.assertEqual(evaluate(st_active, hedged, NOW), [])
+        unhedged = {
+            "unit_sessions": {
+                "aleph-tx-pair-basis": {
+                    "telemetry_status": "ok",
+                    "session": {
+                        "exchange": "pair_basis_portfolio",
+                        "last_ms": NOW - 5_000,
+                        "hedge_account": "multi_venue",
+                    },
+                    "snapshot": {"confirmed_position": 0.15, "defense_regime": "halt"},
+                }
+            }
+        }
+        self.assertEqual(
+            keys(evaluate(st_active, unhedged, NOW)),
+            ["pair_basis_defense_regime", "pair_basis_hedge_imbalance"],
+        )
+        st_failed = {**status(live="inactive"), "services": {
+            **status(live="inactive")["services"],
+            "aleph-tx-pair-basis": {"ActiveState": "failed", "Result": "exit-code"},
+        }}
+        self.assertEqual(keys(evaluate(st_failed, {}, NOW)), ["pair_basis_failed"])
+
     def test_volume_quota_and_defense_regime_alerts(self):
         warn_q = summary()
         warn_q["snapshot"]["volume_quota_remaining"] = 200

@@ -204,9 +204,9 @@ def _evaluate_session_alerts(
                                  f"当日回撤 {drawdown * 100:.2f}%（UTC 日亏熔断 {limit * 100:g}%）"))
 
     if running and snapshot and session.get("hedge_account"):
-        if session.get("exchange") == "arcus_xyz_portfolio":
+        if session.get("exchange") in ("arcus_xyz_portfolio", "pair_basis_portfolio"):
             # Multi-symbol portfolios cannot add heterogeneous share counts across tickers;
-            # build_portfolio_snapshot reports exact sum(inv_arc + inv_xyz) in confirmed_position.
+            # build_portfolio_snapshot reports exact residual in confirmed_position.
             net = snapshot.get("confirmed_position")
             if (isinstance(net, (int, float))
                     and not isinstance(net, bool)
@@ -258,6 +258,7 @@ def evaluate(status, summary, now_ms):
         alerts.append(_alert("arcus_live_failed", CRITICAL,
                              f"Arcus-XYZ 套利策略异常退出 ({arcus.get('Result', 'unknown')})"))
     for unit_name, key, label in (
+        ("aleph-tx-pair-basis", "pair_basis_failed", "PairBasis 多所组合策略"),
         ("aleph-tx-arcus-core-mu", "arcus_core_mu_failed", "Arcus-Core MU 策略"),
         ("aleph-tx-xyz-lighter", "xyz_lighter_failed", "XYZ-Lighter 套利策略"),
     ):
@@ -287,6 +288,8 @@ def evaluate(status, summary, now_ms):
         unit_specs = (
             ("aleph-tx-live", live_active, "", "Lighter", True),
             ("aleph-tx-arcus-xyz", arcus_active, "arcus_", "Arcus", False),
+            ("aleph-tx-pair-basis", services.get("aleph-tx-pair-basis", {}).get("ActiveState") == "active",
+             "pair_basis_", "MultiVenue", False),
             ("aleph-tx-arcus-core-mu", services.get("aleph-tx-arcus-core-mu", {}).get("ActiveState") == "active",
              "arcus_lighter_", "Arcus", False),
             ("aleph-tx-xyz-lighter", services.get("aleph-tx-xyz-lighter", {}).get("ActiveState") == "active",

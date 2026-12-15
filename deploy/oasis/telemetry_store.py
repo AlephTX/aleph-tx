@@ -38,12 +38,14 @@ from typing import Any, overload
 EPS = 1e-12
 MAX_RECORD_BYTES = 16 * 1024 * 1024  # Includes the terminating newline.
 ARCUS_XYZ_EXCHANGES = ("arcus_xyz_basis", "arcus_xyz_portfolio")
+SNAPSHOT_ONLY_BASIS_EXCHANGES = (*ARCUS_XYZ_EXCHANGES, "pair_basis_portfolio")
 UNIT_EXCHANGE_FILTERS = {
     "aleph-tx-live": (
         "(exchange IS NULL OR exchange IN ('lighter', 'lighter_robinhood'))"
         " AND (systemd_unit IS NULL OR systemd_unit IN ('aleph-tx-live', 'aleph-tx-live.service'))"
     ),
     "aleph-tx-arcus-xyz": "exchange IN ('arcus_xyz_basis', 'arcus_xyz_portfolio')",
+    "aleph-tx-pair-basis": "exchange = 'pair_basis_portfolio'",
     "aleph-tx-arcus-core-mu": "exchange = 'arcus_lighter_basis' AND systemd_unit = 'aleph-tx-arcus-core-mu'",
     "aleph-tx-xyz-lighter": "exchange = 'trade_xyz_lighter_basis' AND systemd_unit = 'aleph-tx-xyz-lighter'",
 }
@@ -1114,10 +1116,11 @@ class TelemetryStore:
         every window-shaped PnL report must apply this same test. Callers build
         their own WHERE and parameters; this builds its own.
         """
-        routes = (*ARCUS_XYZ_EXCHANGES, *SEQUENTIAL_PRIMARY)
+        routes = (*SNAPSHOT_ONLY_BASIS_EXCHANGES, *SEQUENTIAL_PRIMARY)
+        snap_in = "('arcus_xyz_basis', 'arcus_xyz_portfolio', 'pair_basis_portfolio')"
         return self.db.execute(
             f"SELECT 1 FROM sessions AS s WHERE exchange IN ({','.join('?' for _ in routes)})"
-            " AND (last_ms>=? OR (exchange NOT IN ('arcus_xyz_basis', 'arcus_xyz_portfolio') AND stopped_ms IS NULL"
+            f" AND (last_ms>=? OR (exchange NOT IN {snap_in} AND stopped_ms IS NULL"
             f" AND NOT EXISTS ({BASIS_SUCCESSOR_BEFORE})))"
             + (" AND session_id=?" if session_id is not None else "") + " LIMIT 1",
             (*routes, since_ms, since_ms) if session_id is None else (*routes, since_ms, since_ms, session_id),
@@ -1276,11 +1279,13 @@ class TelemetryStore:
             missing.append("hedge_fee_source")
         missing.append("funding")
         sequential_primary = SEQUENTIAL_PRIMARY.get(session["exchange"])
-        primary_missing = session["exchange"] in ARCUS_XYZ_EXCHANGES or sequential_primary is not None
+        primary_missing = session["exchange"] in SNAPSHOT_ONLY_BASIS_EXCHANGES or sequential_primary is not None
         if primary_missing:
             has_primary_source = (session["exchange"], "primary") in BASIS_FILL_SOURCES \
                 and session.get("primary_account_id") is not None and session.get("primary_market_id") is not None
-            primary_label = sequential_primary or "arcus"
+            primary_label = sequential_primary or (
+                "pair_basis" if session["exchange"] == "pair_basis_portfolio" else "arcus"
+            )
             missing.append(f"{primary_label}_fill_ledger_incomplete" if has_primary_source
                            else f"{primary_label}_fill_ledger")
             lighter.update(realized="unknown", fees="unknown", unrealized="unknown", quality="unknown")
