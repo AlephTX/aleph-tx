@@ -14,8 +14,8 @@ use super::super::{
     VenueOrderStatus, VenuePort,
 };
 use super::{
-    classify_arcus_order_lookup, env_val, hydrate_spec_sizing, is_arcus_order_open,
-    quantize_price_for_tick, quantize_qty_for_step, terminal_arcus_order_fill,
+    classify_arcus_order_lookup, compute_arcus_order_vwap, env_val, hydrate_spec_sizing,
+    is_arcus_order_open, quantize_price_for_tick, quantize_qty_for_step, terminal_arcus_order_fill,
 };
 use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
@@ -248,6 +248,22 @@ impl ArcusLivePort {
     pub fn has_signer(&self) -> bool {
         self.trading.is_some()
     }
+
+    async fn resolve_fill_vwap(&self, order_id: &str, filled_qty: Decimal) -> Option<Decimal> {
+        if filled_qty <= Decimal::ZERO {
+            return None;
+        }
+        let win = HistoryWindow {
+            limit: Some(100),
+            ..HistoryWindow::default()
+        };
+        let fills = self
+            .info
+            .fills_scoped(&self.account, &win, Some(self.market.market_id))
+            .await
+            .ok()?;
+        compute_arcus_order_vwap(&fills, order_id, self.market.market_id, filled_qty)
+    }
 }
 
 #[async_trait]
@@ -336,12 +352,13 @@ impl VenuePort for ArcusLivePort {
                                 qty,
                                 px,
                             ) {
+                                let avg_fill_price = self.resolve_fill_vwap(oid, filled).await;
                                 return Ok(VenueOrderResult {
                                     client_order_id: req.client_order_id.clone(),
                                     exchange_order_id: Some(oid.to_owned()),
                                     status,
                                     filled_qty: filled,
-                                    avg_fill_price: None,
+                                    avg_fill_price,
                                     reason: receipt.rejection_reason,
                                 });
                             }
@@ -483,7 +500,15 @@ impl VenuePort for ArcusLivePort {
         let Some(ord) = self.info.order(&self.account, oid).await? else {
             return Ok(None);
         };
-        classify_arcus_order_lookup(&ord, client_order_id, Some(oid), self.market.market_id)
+        let mut res =
+            classify_arcus_order_lookup(&ord, client_order_id, Some(oid), self.market.market_id)?;
+        if let Some(ref mut term) = res
+            && term.filled_qty > Decimal::ZERO
+            && term.avg_fill_price.is_none()
+        {
+            term.avg_fill_price = self.resolve_fill_vwap(oid, term.filled_qty).await;
+        }
+        Ok(res)
     }
 }
 
@@ -543,5 +568,35 @@ mod tests {
         assert!(!g.contains_key(&k1));
         assert!(g.contains_key(&k2));
         g.remove(&k2);
+    }
+
+    #[test]
+    fn arcus_order_vwap_deduplicates_trades_and_fails_closed_on_incomplete_fills() {
+        use crate::exchanges::arcus::Fill as ArcusFill;
+        let mk_fill = |tid: &str, oid: &str, mkt: u16, sz: Decimal, px: Decimal| ArcusFill {
+            trade_id: tid.into(),
+            order_id: oid.into(),
+            client_id: Some("pb-1".into()),
+            market_id: mkt,
+            side: ArcusSide::Buy,
+            size: sz,
+            price: px,
+            fee: Decimal::ZERO,
+            role: "taker".into(),
+            created_at: 1_700_000_000_000,
+        };
+        let fills = vec![
+            mk_fill("t1", "oid-1", 46, Decimal::new(1, 1), Decimal::from(100)),
+            mk_fill("t1", "oid-1", 46, Decimal::new(1, 1), Decimal::from(100)), // dup ignored
+            mk_fill("t2", "oid-1", 46, Decimal::new(3, 1), Decimal::from(104)),
+            mk_fill("t3", "oid-other", 46, Decimal::from(1), Decimal::from(200)), // other order
+        ];
+        // Weighted avg: (0.1*100 + 0.3*104) / 0.4 = (10 + 31.2) / 0.4 = 103.0
+        let vwap = compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(4, 1)).unwrap();
+        assert_eq!(vwap, Decimal::from(103));
+        // Incomplete indexing (expected 0.5 != 0.4 indexed) must return None, never partial VWAP.
+        assert!(compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(5, 1)).is_none());
+        // Wrong market returns None.
+        assert!(compute_arcus_order_vwap(&fills, "oid-1", 86, Decimal::new(4, 1)).is_none());
     }
 }

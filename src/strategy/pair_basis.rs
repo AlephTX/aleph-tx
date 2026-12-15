@@ -461,6 +461,10 @@ pub enum PairStepOutcome {
         second_filled: Decimal,
         orphan_unwound: Decimal,
         residual: Decimal,
+        first_avg_px: Option<Decimal>,
+        second_avg_px: Option<Decimal>,
+        realized_edge_bps: Option<f64>,
+        exec_ms: u64,
     },
     SingleLegReduced {
         leg: LegRole,

@@ -143,6 +143,10 @@ impl PortfolioTelemetry {
                 second_filled,
                 orphan_unwound,
                 residual,
+                first_avg_px,
+                second_avg_px,
+                realized_edge_bps,
+                exec_ms,
             } => {
                 tracing::info!(
                     pair_id,
@@ -152,6 +156,10 @@ impl PortfolioTelemetry {
                     second_filled = %second_filled,
                     orphan_unwound = %orphan_unwound,
                     residual = %residual,
+                    first_avg_px = ?first_avg_px.map(|p| p.to_string()),
+                    second_avg_px = ?second_avg_px.map(|p| p.to_string()),
+                    realized_edge_bps = ?realized_edge_bps.map(|v| (v * 100.0).round() / 100.0),
+                    exec_ms,
                     inv_primary = %inv_primary,
                     inv_hedge = %inv_hedge,
                     open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,

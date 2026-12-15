@@ -19,7 +19,7 @@ use super::{
     OrderTimeInForce, VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq,
     VenueOrderResult, VenueOrderStatus, VenuePort,
 };
-use crate::exchanges::arcus::{Order as ArcusOrder, Side as ArcusSide};
+use crate::exchanges::arcus::{Fill as ArcusFill, Order as ArcusOrder, Side as ArcusSide};
 use crate::exchanges::hyperliquid::{
     AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, HlOrderStatusKind,
     OrderLookup as HlOrderLookup, classify_hl_order_status_kind, validate_hex,
@@ -277,6 +277,40 @@ pub(crate) fn classify_arcus_order_lookup(
         }
         other => bail!("Unhandled Arcus order lookup status '{other}'"),
     }
+}
+
+/// Compute exact exchange-reported VWAP for an Arcus order strictly from deduplicated fill rows.
+/// Returns `None` if fills are not yet fully indexed (`sum(size) != expected_filled`) or invalid,
+/// never falling back to order limit prices.
+pub(crate) fn compute_arcus_order_vwap(
+    fills: &[ArcusFill],
+    order_id: &str,
+    market_id: u16,
+    expected_filled: Decimal,
+) -> Option<Decimal> {
+    if order_id.trim().is_empty() || expected_filled <= Decimal::ZERO {
+        return None;
+    }
+    let mut seen_trades = std::collections::HashSet::new();
+    let mut total_qty = Decimal::ZERO;
+    let mut total_notional = Decimal::ZERO;
+    for fill in fills {
+        if fill.order_id != order_id || fill.market_id != market_id {
+            continue;
+        }
+        if fill.trade_id.trim().is_empty() || !seen_trades.insert(fill.trade_id.as_str()) {
+            continue;
+        }
+        if fill.size <= Decimal::ZERO || fill.price <= Decimal::ZERO {
+            return None;
+        }
+        total_qty += fill.size;
+        total_notional += fill.size * fill.price;
+    }
+    if total_qty != expected_filled || total_qty <= Decimal::ZERO {
+        return None;
+    }
+    Some(total_notional / total_qty)
 }
 
 /// Fail-closed parser for Hyperliquid market position rows: malformed or duplicate rows error.

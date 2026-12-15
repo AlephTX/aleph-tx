@@ -668,6 +668,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
         let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
         let mut second_filled = Decimal::ZERO;
+        let mut second_avg_px = None;
         if hedge_qty > Decimal::ZERO {
             let leg2 = self
                 .dispatch_leg(
@@ -690,6 +691,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 });
             }
             second_filled = leg2.filled_qty;
+            second_avg_px = leg2.avg_fill_price;
         }
 
         let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
@@ -739,8 +741,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         }
 
-        let done_ms = now_ms
-            .saturating_add(u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let done_ms = now_ms.saturating_add(exec_ms);
+        let realized_edge_bps = shutdown::compute_realized_pair_edge_bps(
+            first_leg,
+            first_buy,
+            leg1.avg_fill_price,
+            second_avg_px,
+            primary_price_scale,
+        );
         let net_first = leg1.filled_qty - orphan_unwound;
         let first_signed = if first_buy { net_first } else { -net_first };
         let second_signed = if second_buy {
@@ -767,6 +776,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             second_filled,
             orphan_unwound,
             residual,
+            first_avg_px: leg1.avg_fill_price,
+            second_avg_px,
+            realized_edge_bps,
+            exec_ms,
         })
     }
 }

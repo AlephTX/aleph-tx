@@ -9,6 +9,40 @@ use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
 use anyhow::{Result, bail, ensure};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+
+/// Compute FX-adjusted realized gross edge (bps) strictly from exchange-reported average fill
+/// prices on both legs; returns `None` whenever either leg lacks an authoritative fill price.
+pub(super) fn compute_realized_pair_edge_bps(
+    first_leg: LegRole,
+    first_buy: bool,
+    first_avg_px: Option<Decimal>,
+    second_avg_px: Option<Decimal>,
+    primary_price_scale: Decimal,
+) -> Option<f64> {
+    let p1 = first_avg_px?.to_f64()?;
+    let p2 = second_avg_px?.to_f64()?;
+    let scale = primary_price_scale.to_f64()?;
+    if !(p1.is_finite()
+        && p2.is_finite()
+        && scale.is_finite()
+        && p1 > 0.0
+        && p2 > 0.0
+        && scale > 0.0)
+    {
+        return None;
+    }
+    let (e1, e2) = match first_leg {
+        LegRole::Primary => (p1 * scale, p2),
+        LegRole::Hedge => (p1, p2 * scale),
+    };
+    let edge = if first_buy {
+        ((e2 - e1) / e1) * 10_000.0
+    } else {
+        ((e1 - e2) / e2) * 10_000.0
+    };
+    edge.is_finite().then_some(edge)
+}
 
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 
@@ -373,5 +407,44 @@ mod tests {
         let coord = PairBasisCoordinator::new(cfg, p, h, 200.0, 20_000, None).unwrap();
         assert_eq!(coord.config().hedge.step_size, Decimal::new(1, 2));
         assert_eq!(coord.config().hedge.min_order_size, Decimal::new(1, 2));
+    }
+
+    #[test]
+    fn realized_pair_edge_applies_fx_scale_and_returns_none_when_price_missing() {
+        use super::{LegRole, compute_realized_pair_edge_bps};
+        // Bought primary at 100.00, sold hedge at 100.10 (scale=1.0) -> +10.0 bp
+        let bp = compute_realized_pair_edge_bps(
+            LegRole::Primary,
+            true,
+            Some(Decimal::from(100)),
+            Some(Decimal::new(10010, 2)),
+            Decimal::ONE,
+        )
+        .unwrap();
+        assert!((bp - 10.0).abs() < 1e-9);
+
+        // Cross-stablecoin: Hedge first (sold hedge at 100.20 USDC), bought primary at 100.00 USDG
+        // with scale=1.001 (1 USDG = 1.001 USDC -> primary cost = 100.10 USDC) -> ~+9.99 bp.
+        let fx_bp = compute_realized_pair_edge_bps(
+            LegRole::Hedge,
+            false,
+            Some(Decimal::new(10020, 2)),
+            Some(Decimal::from(100)),
+            Decimal::new(1001, 3),
+        )
+        .unwrap();
+        assert!((fx_bp - ((100.20 - 100.10) / 100.10 * 10_000.0)).abs() < 1e-9);
+
+        // Missing leg fill price -> None (never fabricated).
+        assert!(
+            compute_realized_pair_edge_bps(
+                LegRole::Primary,
+                true,
+                Some(Decimal::from(100)),
+                None,
+                Decimal::ONE,
+            )
+            .is_none()
+        );
     }
 }
