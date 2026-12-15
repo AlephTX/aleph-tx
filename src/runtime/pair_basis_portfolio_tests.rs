@@ -769,3 +769,6 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
     assert_eq!(rep.pairs[2].metrics.executed_entries, 2);
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[path = "pair_basis_portfolio_reconcile_tests.rs"]
+mod reconcile_tests;

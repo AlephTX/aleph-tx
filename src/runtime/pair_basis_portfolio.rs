@@ -496,6 +496,7 @@ where
         if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
             last_reconcile = Instant::now();
             let mut rec_err = None;
+            let mut rec_rate_limited = false;
             let rec_now = SystemClock.now_unix_ms();
             for c in &mut coords {
                 let (pv, hv) = (
@@ -510,27 +511,27 @@ where
                         telemetry.record_venue_healthy(hv, rec_now);
                     }
                     Err(err) => {
-                        let msg = format!("{}:{err}", c.config().pair_id);
-                        let _ = telemetry.record_pair_error(pv, hv, &msg, rec_now);
+                        let detail = format!("{err:#}");
+                        rec_rate_limited |= telemetry::looks_like_rate_limit(&detail);
+                        let _ = telemetry.record_pair_error(pv, hv, &detail, rec_now);
                         if rec_err.is_none() {
-                            rec_err = Some(msg);
+                            rec_err = Some(format!("{}:{detail}", c.config().pair_id));
                         }
                     }
                 }
             }
             if let Some(err_str) = rec_err {
                 consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
-                let rl = telemetry::looks_like_rate_limit(&err_str);
                 if !telemetry.any_slot_uncooled(&coords, rec_now) {
                     extra_backoff_ms = extra_backoff_ms.max(telemetry::transient_error_backoff_ms(
                         consecutive_reconcile_err,
-                        rl,
+                        rec_rate_limited,
                     ));
                 }
                 tracing::warn!(
                     portfolio_id,
                     consecutive_reconcile_err,
-                    rate_limited = rl,
+                    rate_limited = rec_rate_limited,
                     backoff_ms = extra_backoff_ms,
                     error = %err_str,
                     "pair_basis_portfolio reconcile error"
