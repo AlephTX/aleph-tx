@@ -1249,27 +1249,29 @@ impl BasisCoreEngine {
             counters: BasisCoreCounters::default(),
         })
     }
-
     pub fn set_constraints(&mut self, constraints: BasisLegConstraints) {
         self.constraints = constraints;
     }
-
     pub fn constraints(&self) -> BasisLegConstraints {
         self.constraints
     }
-
     pub fn config(&self) -> &BasisCoreConfig {
         &self.config
     }
-
+    pub fn entry_open_ms(&self) -> Option<u64> {
+        self.entry_open_ms
+    }
+    pub fn set_exit_bp(&mut self, exit_bp: f64) {
+        if exit_bp.is_finite() {
+            self.config.exit_bp = exit_bp;
+        }
+    }
     pub fn residual_blocked(&self) -> Option<&'static str> {
         self.residual_blocked_reason
     }
-
     pub fn unplanned_residual_since_ms(&self) -> Option<u64> {
         self.unplanned_residual_since_ms
     }
-
     /// Evaluate unplanned paired-leg delta for sub-100ms ADL recovery / 200ms halt escalation.
     pub fn evaluate_adl_delta(&self, now_ms: u64) -> Result<AdlDeltaAction> {
         let gross = self.inv_primary.abs().max(self.inv_hedge.abs());
@@ -1298,7 +1300,6 @@ impl BasisCoreEngine {
     pub fn last_kalman_snapshot(&self) -> Option<KalmanBasisSnapshot> {
         self.last_kalman_snapshot
     }
-
     /// Reconcile authoritative positions from both venues after dispatch or on startup.
     pub fn reconcile_positions(
         &mut self,

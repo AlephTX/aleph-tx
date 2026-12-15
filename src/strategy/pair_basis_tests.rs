@@ -69,6 +69,8 @@ fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec, dry_run: bool) -> Pa
         passive_exit_cancel_edge_floor_bps: 0.5,
         passive_exit_ioc_bypass_edge_bp: None,
         orphan_unwind_cooldown_ms: 0,
+        exit_taper_start_ms: None,
+        exit_taper_floor_bp: None,
     }
 }
 
@@ -653,6 +655,7 @@ async fn edge_bounded_leg1_limit_tightens_entry_and_normal_exit_but_preserves_ti
         direction_primary_buy: false,
         reduce_only: true,
         timed_out: true,
+        effective_exit_bp: cfg.exit_bp,
         eval_primary: &book(T0 + 6_000, "100.00", "100.01"),
         hedge_book: &book(T0 + 6_000, "100.02", "100.03"),
         primary_price_scale: Decimal::ONE,

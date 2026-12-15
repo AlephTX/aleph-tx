@@ -49,6 +49,10 @@ pub struct PairPortfolioSlotOverride {
     #[serde(default)]
     pub passive_exit_ioc_bypass_edge_bp: Option<f64>,
     #[serde(default)]
+    pub exit_taper_start_ms: Option<u64>,
+    #[serde(default)]
+    pub exit_taper_floor_bp: Option<f64>,
+    #[serde(default)]
     pub clip_usd: Option<f64>,
     #[serde(default)]
     pub max_notional_usd: Option<f64>,
@@ -175,6 +179,12 @@ impl PairPortfolioConfig {
             }
             if let Some(v) = slot.passive_exit_ioc_bypass_edge_bp {
                 cfg.passive_exit_ioc_bypass_edge_bp = Some(v);
+            }
+            if let Some(v) = slot.exit_taper_start_ms {
+                cfg.exit_taper_start_ms = Some(v);
+            }
+            if let Some(v) = slot.exit_taper_floor_bp {
+                cfg.exit_taper_floor_bp = Some(v);
             }
             if let Some(v) = slot.clip_usd {
                 cfg.clip_usd = v;

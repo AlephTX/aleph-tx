@@ -33,6 +33,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         first_book: &NormalizedLegBook,
         second_book: &NormalizedLegBook,
         primary_price_scale: Decimal,
+        effective_exit_bp: f64,
         now_ms: u64,
     ) -> Result<VenueOrderResult> {
         let first_ref = if first_buy {
@@ -52,7 +53,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             primary_price_scale,
             tick,
             improve_inside_spread: self.cfg.passive_exit_improve_inside_spread,
-            exit_bp: self.cfg.exit_bp,
+            exit_bp: effective_exit_bp,
         });
         let initial = self
             .dispatch_leg(
@@ -78,7 +79,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             reduce_only,
             primary_price_scale,
             self.cfg.passive_exit_wait_ms,
-            self.cfg.exit_bp,
+            effective_exit_bp,
             self.cfg.passive_exit_cancel_edge_floor_bps,
             now_ms,
         )

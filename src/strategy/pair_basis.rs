@@ -217,6 +217,13 @@ pub struct PairBasisConfig {
     /// thin-book symbols do not bleed via immediate repeat re-entries (`0` disables; exits exempt).
     #[serde(default = "default_orphan_unwind_cooldown_ms")]
     pub orphan_unwind_cooldown_ms: u64,
+    /// Optional hold duration (ms) after which `exit_bp` linearly relaxes toward
+    /// `exit_taper_floor_bp` up to `max_hold_ms` (avoiding cliff-edge forced timeout exits).
+    #[serde(default)]
+    pub exit_taper_start_ms: Option<u64>,
+    /// Optional floor exit edge (bps, `<= exit_bp`) reached at `hold_ms >= max_hold_ms`.
+    #[serde(default)]
+    pub exit_taper_floor_bp: Option<f64>,
 }
 
 impl PairBasisConfig {
@@ -310,7 +317,41 @@ impl PairBasisConfig {
                 "passive_exit_ioc_bypass_edge_bp must be finite and in [-50, 200]"
             );
         }
+        match (self.exit_taper_start_ms, self.exit_taper_floor_bp) {
+            (Some(start_ms), Some(floor_bp)) => {
+                ensure!(
+                    start_ms < self.max_hold_ms,
+                    "exit_taper_start_ms must be < max_hold_ms"
+                );
+                ensure!(
+                    floor_bp.is_finite() && (-100.0..=self.exit_bp).contains(&floor_bp),
+                    "exit_taper_floor_bp must be finite and in [-100, exit_bp]"
+                );
+            }
+            (None, None) => {}
+            _ => anyhow::bail!(
+                "exit_taper_start_ms and exit_taper_floor_bp must both be set or both omitted"
+            ),
+        }
         Ok(audit)
+    }
+
+    /// Compute the effective exit hurdle (bps) for an open position held for `hold_ms`.
+    ///
+    /// Returns `self.exit_bp` unchanged until `exit_taper_start_ms`, then linearly relaxes down
+    /// to `exit_taper_floor_bp` as `hold_ms` approaches `max_hold_ms`.
+    #[must_use]
+    pub fn effective_exit_bp(&self, hold_ms: u64) -> f64 {
+        let (Some(start_ms), Some(floor_bp)) = (self.exit_taper_start_ms, self.exit_taper_floor_bp)
+        else {
+            return self.exit_bp;
+        };
+        if hold_ms <= start_ms || self.max_hold_ms <= start_ms || !floor_bp.is_finite() {
+            return self.exit_bp;
+        }
+        let span = (self.max_hold_ms - start_ms) as f64;
+        let frac = ((hold_ms - start_ms) as f64 / span).clamp(0.0, 1.0);
+        self.exit_bp + frac * (floor_bp - self.exit_bp)
     }
 
     /// Validate and resolve cross-stablecoin FX scale factor (primary -> hedge currency).
@@ -404,7 +445,7 @@ impl PairBasisConfig {
                 first_buy,
                 first_touch,
                 second_touch,
-                self.exit_bp,
+                ctx.effective_exit_bp,
                 fallback_eval,
             )
         } else {
@@ -431,6 +472,7 @@ pub struct PairLimitContext<'a> {
     pub direction_primary_buy: bool,
     pub reduce_only: bool,
     pub timed_out: bool,
+    pub effective_exit_bp: f64,
     pub eval_primary: &'a NormalizedLegBook,
     pub hedge_book: &'a NormalizedLegBook,
     pub primary_price_scale: Decimal,

@@ -495,6 +495,8 @@ mod tests {
             passive_exit_cancel_edge_floor_bps: 0.5,
             passive_exit_ioc_bypass_edge_bp: None,
             orphan_unwind_cooldown_ms: 0,
+            exit_taper_start_ms: None,
+            exit_taper_floor_bp: None,
         };
         let now = SystemClock.now_unix_ms();
         let b = NormalizedLegBook::from_l1(

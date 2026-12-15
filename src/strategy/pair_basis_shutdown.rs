@@ -409,14 +409,16 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn orphan_unwind_reprices_from_live_book_and_arms_entry_cooldown_while_exempting_exits() {
-        let primary = spec(VenueKind::TradeXyz, "xyz:WDC");
-        let hedge = spec(VenueKind::Entropy, "io:WDC");
-        let cfg = PairBasisConfig {
-            pair_id: "wdc_cooldown".to_owned(),
-            primary: primary.clone(),
-            hedge: hedge.clone(),
+    fn mk_test_cfg(
+        pair_id: &str,
+        primary: VenueMarketSpec,
+        hedge: VenueMarketSpec,
+        dry_run: bool,
+    ) -> PairBasisConfig {
+        PairBasisConfig {
+            pair_id: pair_id.to_owned(),
+            primary,
+            hedge,
             entry_bp: 10.0,
             exit_bp: 0.0,
             max_entry_bp: 80.0,
@@ -436,7 +438,7 @@ mod tests {
             dual_taker_required: true,
             cross_stablecoin_max_depeg_bps: 30.0,
             cross_stablecoin_max_fx_age_ms: 60_000,
-            dry_run: false,
+            dry_run,
             shm_bbo_path: None,
             shm_depth_path: None,
             leg1_edge_bounded_min_net_bps: None,
@@ -444,8 +446,18 @@ mod tests {
             passive_exit_improve_inside_spread: false,
             passive_exit_cancel_edge_floor_bps: 0.5,
             passive_exit_ioc_bypass_edge_bp: None,
-            orphan_unwind_cooldown_ms: 30_000,
-        };
+            orphan_unwind_cooldown_ms: 0,
+            exit_taper_start_ms: None,
+            exit_taper_floor_bp: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_unwind_reprices_from_live_book_and_arms_entry_cooldown_while_exempting_exits() {
+        let primary = spec(VenueKind::TradeXyz, "xyz:WDC");
+        let hedge = spec(VenueKind::Entropy, "io:WDC");
+        let mut cfg = mk_test_cfg("wdc_cooldown", primary.clone(), hedge.clone(), false);
+        cfg.orphan_unwind_cooldown_ms = 30_000;
         let p = SimVenuePort::new(primary, 100.0).unwrap();
         let h = SimVenuePort::new(hedge, 100.0).unwrap();
         let t0 = 1_700_000_000_000_u64;
@@ -519,39 +531,7 @@ mod tests {
         let mut live_h = toml_h.clone();
         live_h.step_size = Decimal::new(1, 2); // HL sz_decimals=2 -> 0.01 step
         live_h.min_order_size = Decimal::new(1, 2);
-        let cfg = PairBasisConfig {
-            pair_id: "rklb_sync".to_owned(),
-            primary: toml_p.clone(),
-            hedge: toml_h,
-            entry_bp: 10.0,
-            exit_bp: 0.0,
-            max_entry_bp: 80.0,
-            persist_ms: 0,
-            post_trade_refresh_lock: false,
-            clip_usd: 20.0,
-            max_notional_usd: 40.0,
-            max_order_usd: 20.0,
-            max_total_notional_usd: 40.0,
-            max_hold_ms: 3_600_000,
-            max_book_age_ms: 5_000,
-            max_venue_clock_skew_ms: 5_000,
-            slippage_bps: 8.0,
-            orphan_unwind_slippage_bps: 25.0,
-            daily_loss_limit_pct: 0.05,
-            first_leg_override: None,
-            dual_taker_required: true,
-            cross_stablecoin_max_depeg_bps: 30.0,
-            cross_stablecoin_max_fx_age_ms: 60_000,
-            dry_run: true,
-            shm_bbo_path: None,
-            shm_depth_path: None,
-            leg1_edge_bounded_min_net_bps: None,
-            passive_exit_wait_ms: 0,
-            passive_exit_improve_inside_spread: false,
-            passive_exit_cancel_edge_floor_bps: 0.5,
-            passive_exit_ioc_bypass_edge_bp: None,
-            orphan_unwind_cooldown_ms: 0,
-        };
+        let cfg = mk_test_cfg("rklb_sync", toml_p.clone(), toml_h, true);
         let p = SimVenuePort::new(toml_p, 100.0).unwrap();
         let h = SimVenuePort::new(live_h, 100.0).unwrap();
         let coord = PairBasisCoordinator::new(cfg, p, h, 200.0, 20_000, None).unwrap();
@@ -603,39 +583,13 @@ mod tests {
         use super::{LegRole, OrderTimeInForce, should_use_passive_leg1_exit};
         let primary = spec(VenueKind::TradeXyz, "xyz:MU");
         let hedge = spec(VenueKind::Entropy, "io:MU");
-        let mut cfg = PairBasisConfig {
-            pair_id: "mu_bypass".to_owned(),
-            primary: primary.clone(),
-            hedge: hedge.clone(),
-            entry_bp: 6.0,
-            exit_bp: 0.0,
-            max_entry_bp: 80.0,
-            persist_ms: 0,
-            post_trade_refresh_lock: false,
-            clip_usd: 20.0,
-            max_notional_usd: 40.0,
-            max_order_usd: 20.0,
-            max_total_notional_usd: 40.0,
-            max_hold_ms: 3_600_000,
-            max_book_age_ms: 5_000,
-            max_venue_clock_skew_ms: 5_000,
-            slippage_bps: 8.0,
-            orphan_unwind_slippage_bps: 25.0,
-            daily_loss_limit_pct: 0.05,
-            first_leg_override: None,
-            dual_taker_required: true,
-            cross_stablecoin_max_depeg_bps: 30.0,
-            cross_stablecoin_max_fx_age_ms: 60_000,
-            dry_run: false,
-            shm_bbo_path: None,
-            shm_depth_path: None,
-            leg1_edge_bounded_min_net_bps: Some(1.0),
-            passive_exit_wait_ms: 500,
-            passive_exit_improve_inside_spread: true,
-            passive_exit_cancel_edge_floor_bps: 0.5,
-            passive_exit_ioc_bypass_edge_bp: Some(2.5),
-            orphan_unwind_cooldown_ms: 30_000,
-        };
+        let mut cfg = mk_test_cfg("mu_bypass", primary.clone(), hedge.clone(), false);
+        cfg.entry_bp = 6.0;
+        cfg.leg1_edge_bounded_min_net_bps = Some(1.0);
+        cfg.passive_exit_wait_ms = 500;
+        cfg.passive_exit_improve_inside_spread = true;
+        cfg.passive_exit_ioc_bypass_edge_bp = Some(2.5);
+        cfg.orphan_unwind_cooldown_ms = 30_000;
         let t0 = 1_700_000_000_000_u64;
         // Pure helper check: Hedge first leg closing Long Primary / Short Hedge (first_buy = true):
         // hedge ask = 100.00, eval_primary bid = 100.035 -> +3.5 bp >= 2.5 bp -> IOC bypass (false).
@@ -737,39 +691,8 @@ mod tests {
     async fn dispatch_leg_wraps_submit_error_with_leg_role_and_venue_id() {
         let primary = spec(VenueKind::Arcus, "RKLB-USD");
         let hedge = spec(VenueKind::TradeXyz, "xyz:RKLB");
-        let cfg = PairBasisConfig {
-            pair_id: "rklb_err_ctx".to_owned(),
-            primary: primary.clone(),
-            hedge: hedge.clone(),
-            entry_bp: 10.0,
-            exit_bp: 0.0,
-            max_entry_bp: 80.0,
-            persist_ms: 0,
-            post_trade_refresh_lock: false,
-            clip_usd: 20.0,
-            max_notional_usd: 40.0,
-            max_order_usd: 20.0,
-            max_total_notional_usd: 40.0,
-            max_hold_ms: 3_600_000,
-            max_book_age_ms: 5_000,
-            max_venue_clock_skew_ms: 5_000,
-            slippage_bps: 8.0,
-            orphan_unwind_slippage_bps: 25.0,
-            daily_loss_limit_pct: 0.05,
-            first_leg_override: Some(super::LegRole::Primary),
-            dual_taker_required: true,
-            cross_stablecoin_max_depeg_bps: 30.0,
-            cross_stablecoin_max_fx_age_ms: 60_000,
-            dry_run: false,
-            shm_bbo_path: None,
-            shm_depth_path: None,
-            leg1_edge_bounded_min_net_bps: None,
-            passive_exit_wait_ms: 0,
-            passive_exit_improve_inside_spread: false,
-            passive_exit_cancel_edge_floor_bps: 0.5,
-            passive_exit_ioc_bypass_edge_bp: None,
-            orphan_unwind_cooldown_ms: 0,
-        };
+        let mut cfg = mk_test_cfg("rklb_err_ctx", primary.clone(), hedge.clone(), false);
+        cfg.first_leg_override = Some(super::LegRole::Primary);
         let p = SimVenuePort::new(primary, 100.0).unwrap();
         let h = SimVenuePort::new(hedge, 100.0).unwrap();
         let t0 = 1_700_000_000_000_u64;
@@ -794,5 +717,82 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("HTTP 429"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn hold_time_exit_taper_relaxes_trigger_and_passive_exit_then_resets_when_flat() {
+        use super::OrderTimeInForce;
+        let primary = spec(VenueKind::TradeXyz, "xyz:RKLB");
+        let hedge = spec(VenueKind::Entropy, "io:RKLB");
+        let mut cfg = mk_test_cfg("rklb_taper", primary.clone(), hedge.clone(), false);
+        cfg.max_hold_ms = 4_000_000;
+        cfg.max_order_usd = 40.0;
+        cfg.exit_bp = 0.0;
+        cfg.exit_taper_start_ms = Some(1_000_000);
+        cfg.exit_taper_floor_bp = Some(-3.0);
+        cfg.passive_exit_wait_ms = 200;
+        cfg.passive_exit_improve_inside_spread = true;
+        cfg.passive_exit_ioc_bypass_edge_bp = Some(1.0);
+        cfg.leg1_edge_bounded_min_net_bps = Some(1.0);
+
+        // Validation guards: partial config, start >= max_hold, and floor > exit_bp must fail.
+        assert!(cfg.validate().is_ok());
+        assert!((cfg.effective_exit_bp(500_000) - 0.0).abs() < 1e-9);
+        assert!((cfg.effective_exit_bp(2_500_000) - (-1.5)).abs() < 1e-9);
+        assert!((cfg.effective_exit_bp(4_000_000) - (-3.0)).abs() < 1e-9);
+        let mut bad = cfg.clone();
+        bad.exit_taper_floor_bp = None;
+        assert!(bad.validate().is_err());
+        bad.exit_taper_floor_bp = Some(0.5);
+        assert!(bad.validate().is_err());
+        bad.exit_taper_floor_bp = Some(-3.0);
+        bad.exit_taper_start_ms = Some(4_000_000);
+        assert!(bad.validate().is_err());
+
+        // Seed Long Primary / Short Hedge at t0. At -1.0 bp close edge:
+        // - Early (t0 + 500s < start_ms): effective_exit_bp == 0.0 -> MUST HOLD.
+        // - Mid-hold (t0 + 2500s): effective_exit_bp == -1.5 bp -> triggers passive PostOnly exit!
+        let p = SimVenuePort::new(primary, 100.0).unwrap();
+        let h = SimVenuePort::new(hedge, 100.0).unwrap();
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 200.0, 20_000, None).unwrap();
+        let t0 = 1_700_000_000_000_u64;
+        coord
+            .core
+            .reconcile_positions(Decimal::new(2, 1), Decimal::new(-2, 1), t0, t0, t0);
+
+        // Close edge = (p_bid / h_ask - 1) * 1e4 = (99.99 / 100.00 - 1) * 1e4 = -1.0 bp.
+        let t_early = t0 + 500_000;
+        p.set_book(book(t_early, "99.99", "100.01"));
+        h.set_book(book(t_early, "99.99", "100.00"));
+        let early = coord
+            .step(t_early, None, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(matches!(early, PairStepOutcome::Hold { .. }), "{early:?}");
+
+        let t_taper = t0 + 2_500_000;
+        p.set_book(book(t_taper, "99.99", "100.01"));
+        h.set_book(book(t_taper, "99.99", "100.00"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let exited = coord
+            .step(t_taper, None, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                exited,
+                PairStepOutcome::PairedExecuted {
+                    kind: "exit",
+                    first_leg_passive: true,
+                    ..
+                }
+            ),
+            "{exited:?}"
+        );
+        assert_eq!(p.submitted_orders()[0].tif, OrderTimeInForce::PostOnly);
+        // Once flat, effective_exit_bp resets cleanly back to base exit_bp (0.0).
+        assert!((coord.effective_exit_bp(t_taper + 1_000) - 0.0).abs() < 1e-9);
     }
 }

@@ -120,6 +120,8 @@ fn base_cfg() -> PairBasisConfig {
         passive_exit_cancel_edge_floor_bps: 0.5,
         passive_exit_ioc_bypass_edge_bp: None,
         orphan_unwind_cooldown_ms: 0,
+        exit_taper_start_ms: None,
+        exit_taper_floor_bp: None,
     }
 }
 

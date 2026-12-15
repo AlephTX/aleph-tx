@@ -130,6 +130,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &self.core
     }
 
+    pub fn effective_exit_bp(&self, now_ms: u64) -> f64 {
+        match self.core.entry_open_ms() {
+            Some(open_ms) => self.cfg.effective_exit_bp(now_ms.saturating_sub(open_ms)),
+            None => self.cfg.exit_bp,
+        }
+    }
+
     /// Current gross open notional (USD) on this pair estimated at the latest observed hedge mid.
     pub fn open_notional_usd(&self) -> f64 {
         let max_qty = self
@@ -309,6 +316,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         }
 
+        let effective_exit_bp = self.effective_exit_bp(now_ms);
+        self.core.set_exit_bp(effective_exit_bp);
         let action = self.core.on_books(BasisCoreBooksInput {
             now_ms,
             primary: &eval_primary,
@@ -543,11 +552,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
+        let effective_exit_bp = self.effective_exit_bp(now_ms);
         let (primary_limit_px, hedge_limit_px) = self.cfg.bound_pair_limits(PairLimitContext {
             first_leg,
             direction_primary_buy,
             reduce_only,
             timed_out,
+            effective_exit_bp,
             eval_primary,
             hedge_book,
             primary_price_scale,
@@ -599,6 +610,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 first_book,
                 second_book,
                 primary_price_scale,
+                effective_exit_bp,
                 now_ms,
             )
             .await?
