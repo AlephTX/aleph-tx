@@ -587,13 +587,12 @@ impl VenuePort for HyperliquidLivePort {
             return None;
         }
         let cloid = derive_hl_cloid(client_order_id);
-        let oid = exchange_order_id
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let loc = ws.lookup_order(&cloid, oid)?;
+        let oid = exchange_order_id.map(str::parse::<u64>).transpose().ok()?;
+        let loc = ws.lookup_order(&cloid, oid.unwrap_or(0))?;
         classify_hl_order_lookup(
             client_order_id,
             &self.spec.market,
+            oid,
             HlOrderLookup::Found(loc),
         )
         .ok()
@@ -636,16 +635,20 @@ impl VenuePort for HyperliquidLivePort {
             return Ok(Some(term));
         }
         let cloid = derive_hl_cloid(client_order_id);
+        let oid = exchange_order_id
+            .map(str::parse::<u64>)
+            .transpose()
+            .context("invalid expected Hyperliquid exchange order ID")?;
         let mut lookup = self
             .info
             .order_by_client_id(&self.account_address, &cloid)
             .await?;
         if matches!(lookup, HlOrderLookup::Unknown)
-            && let Some(oid) = exchange_order_id.and_then(|s| s.parse::<u64>().ok())
+            && let Some(oid) = oid
         {
             lookup = self.info.order_by_oid(&self.account_address, oid).await?;
         }
-        classify_hl_order_lookup(client_order_id, &self.spec.market, lookup)
+        classify_hl_order_lookup(client_order_id, &self.spec.market, oid, lookup)
     }
 }
 

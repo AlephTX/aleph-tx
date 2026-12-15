@@ -483,33 +483,52 @@ fn hl_post_only_allows_resting_and_order_lookup_classifies_terminal_states() {
         })
     };
     assert!(
-        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "open", "0.2", "0.2"))
-            .unwrap()
-            .is_none()
-    );
-    let filled = classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "filled", "0", "0.2"))
+        classify_hl_order_lookup(
+            "po-1",
+            "xyz:MU",
+            Some(77),
+            mk_loc("xyz:MU", "open", "0.2", "0.2")
+        )
         .unwrap()
-        .unwrap();
+        .is_none()
+    );
+    let filled = classify_hl_order_lookup(
+        "po-1",
+        "xyz:MU",
+        Some(77),
+        mk_loc("xyz:MU", "filled", "0", "0.2"),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(filled.status, VenueOrderStatus::Filled);
     assert_eq!(filled.filled_qty, qty);
 
-    let partial =
-        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "canceled", "0.1", "0.2"))
-            .unwrap()
-            .unwrap();
+    let partial = classify_hl_order_lookup(
+        "po-1",
+        "xyz:MU",
+        Some(77),
+        mk_loc("xyz:MU", "canceled", "0.1", "0.2"),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(partial.status, VenueOrderStatus::PartialFill);
     assert_eq!(partial.filled_qty, Decimal::new(1, 1));
 
-    let zero =
-        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("xyz:MU", "canceled", "0.2", "0.2"))
-            .unwrap()
-            .unwrap();
+    let zero = classify_hl_order_lookup(
+        "po-1",
+        "xyz:MU",
+        Some(77),
+        mk_loc("xyz:MU", "canceled", "0.2", "0.2"),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(zero.status, VenueOrderStatus::Rejected);
     assert!(zero.filled_qty.is_zero());
 
     let bad_alo = classify_hl_order_lookup(
         "po-1",
         "xyz:MU",
+        Some(77),
         mk_loc("xyz:MU", "badAloPxRejected", "0.2", "0.2"),
     )
     .unwrap()
@@ -523,6 +542,7 @@ fn hl_post_only_allows_resting_and_order_lookup_classifies_terminal_states() {
         classify_hl_order_lookup(
             "po-1",
             "xyz:MU",
+            Some(77),
             mk_loc("xyz:MU", "badAloPxRejected", "0.1", "0.2"),
         )
         .is_err()
@@ -533,12 +553,77 @@ fn hl_post_only_allows_resting_and_order_lookup_classifies_terminal_states() {
         classify_hl_order_lookup(
             "po-1",
             "xyz:MU",
+            Some(77),
             mk_loc("xyz:MU", "unknownFutureStatus", "0.2", "0.2"),
         )
         .is_err()
     );
 
     assert!(
-        classify_hl_order_lookup("po-1", "xyz:MU", mk_loc("io:MU", "filled", "0", "0.2")).is_err()
+        classify_hl_order_lookup(
+            "po-1",
+            "xyz:MU",
+            Some(77),
+            mk_loc("io:MU", "filled", "0", "0.2")
+        )
+        .is_err()
     );
+}
+
+#[test]
+fn hl_terminal_lookup_does_not_reassign_same_market_orders_or_guess_size() {
+    use super::live::{classify_hl_order_lookup, derive_hl_cloid};
+    use crate::exchanges::hyperliquid::{LocatedOrder, OpenOrder, OrderLookup};
+
+    let client = "synthetic-passive-1";
+    let cloid = derive_hl_cloid(client);
+    let receipt = LocatedOrder {
+        order: OpenOrder {
+            coin: "xyz:TEST".into(),
+            side: "B".into(),
+            limit_px: "100".into(),
+            sz: "0.1".into(),
+            oid: 77,
+            timestamp: 1_700_000_000_000,
+            cloid: Some(cloid),
+            original_size: Some("0.2".into()),
+        },
+        status: "canceled".into(),
+        status_timestamp: 1_700_000_000_100,
+    };
+    let finish = |ack_oid, loc| {
+        classify_hl_order_lookup(client, "xyz:TEST", ack_oid, OrderLookup::Found(loc))
+    };
+
+    let mut other_client = receipt.clone();
+    other_client.order.cloid = Some(derive_hl_cloid("synthetic-passive-2"));
+    let mut other_oid = receipt.clone();
+    other_oid.order.oid = 78;
+    let mut no_cloid = receipt.clone();
+    no_cloid.order.cloid = None;
+    let mut negative_remaining = receipt.clone();
+    negative_remaining.order.sz = "-0.1".into();
+    let mut excess_remaining = receipt.clone();
+    excess_remaining.order.sz = "0.3".into();
+    let mut missing_original = receipt.clone();
+    missing_original.order.original_size = None;
+    let mut zero_original = receipt.clone();
+    zero_original.order.original_size = Some("0".into());
+    zero_original.order.sz = "0".into();
+
+    let verified = finish(None, receipt).unwrap().unwrap();
+    assert_eq!(verified.filled_qty, Decimal::new(1, 1));
+    for loc in [
+        other_client,
+        other_oid,
+        negative_remaining,
+        excess_remaining,
+        missing_original,
+        zero_original,
+    ] {
+        assert!(finish(Some(77), loc).is_err());
+    }
+    assert!(finish(None, no_cloid.clone()).is_err());
+    let verified_by_ack = finish(Some(77), no_cloid).unwrap().unwrap();
+    assert_eq!(verified_by_ack.filled_qty, Decimal::new(1, 1));
 }

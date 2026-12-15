@@ -201,10 +201,11 @@ pub(crate) fn classify_hl_exec_status_for_tif(
 /// execution VWAP for marketable IOC orders.
 ///
 /// Returns `Ok(None)` while the order is still open or not yet indexed, and fails closed (`Err`)
-/// on unknown Hyperliquid order statuses or contradictory zero-fill reject payloads.
+/// on unrelated orders, impossible sizes, or unknown Hyperliquid order statuses.
 pub(crate) fn classify_hl_order_lookup(
     client_order_id: &str,
     expected_market: &str,
+    expected_oid: Option<u64>,
     lookup: HlOrderLookup,
 ) -> Result<Option<VenueOrderResult>> {
     let HlOrderLookup::Found(loc) = lookup else {
@@ -215,16 +216,36 @@ pub(crate) fn classify_hl_order_lookup(
         "Hyperliquid order lookup coin mismatch: expected {expected_market}, got {}",
         loc.order.coin
     );
+    ensure!(
+        loc.order.oid != 0 && expected_oid.is_none_or(|oid| oid == loc.order.oid),
+        "Hyperliquid order lookup exchange order ID mismatch"
+    );
+    ensure!(
+        loc.order
+            .cloid
+            .as_deref()
+            .map_or(expected_oid.is_some(), |cloid| {
+                cloid.eq_ignore_ascii_case(&derive_hl_cloid(client_order_id))
+            }),
+        "Hyperliquid order lookup client order ID missing or mismatched"
+    );
     let kind = classify_hl_order_status_kind(&loc.status);
     if kind == HlOrderStatusKind::Open {
         return Ok(None);
     }
-    let rem = Decimal::from_str(&loc.order.sz).context("invalid HL order remaining sz")?;
-    let orig = match loc.order.original_size.as_deref() {
-        Some(s) => Decimal::from_str(s).context("invalid HL order origSz")?,
-        None => rem,
-    };
-    let filled = (orig - rem).max(Decimal::ZERO);
+    let rem = Decimal::from_str_exact(&loc.order.sz).context("invalid HL order remaining sz")?;
+    let orig = Decimal::from_str_exact(
+        loc.order
+            .original_size
+            .as_deref()
+            .context("missing HL order origSz")?,
+    )
+    .context("invalid HL order origSz")?;
+    ensure!(
+        orig > Decimal::ZERO && rem >= Decimal::ZERO && rem <= orig,
+        "Hyperliquid order lookup remaining size outside original quantity"
+    );
+    let filled = orig - rem;
     let maker_limit_px = Decimal::from_str(&loc.order.limit_px)
         .ok()
         .filter(|p| *p > Decimal::ZERO);
