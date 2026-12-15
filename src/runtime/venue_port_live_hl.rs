@@ -550,11 +550,14 @@ impl VenuePort for HyperliquidLivePort {
             })
             .collect();
         let count = cancels.len();
+        // Always invalidate cached account/open-order snapshots before returning so
+        // shutdown `cancel_all() -> fetch_account()` never reuses a pre-shutdown cached zero.
+        invalidate_hl_account_cache(&self.account_address, &self.dex).await;
         if count > 0 {
             let action = CancelAction::new(cancels)?;
+            let res = trading.cancel_orders(&action).await;
             invalidate_hl_account_cache(&self.account_address, &self.dex).await;
-            let _ = trading.cancel_orders(&action).await?;
-            invalidate_hl_account_cache(&self.account_address, &self.dex).await;
+            let _ = res?;
         }
         Ok(count)
     }

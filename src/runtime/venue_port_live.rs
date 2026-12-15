@@ -1,11 +1,14 @@
 //! Live exchange-backed [`VenuePort`] implementations for Arcus, Hyperliquid/TradeXYZ/Entropy,
 //! and BULK behind a unified [`LiveVenuePort`] enum.
 
+#[path = "venue_port_live_arcus.rs"]
+mod arcus;
 #[path = "venue_port_live_bulk.rs"]
 mod bulk;
 #[path = "venue_port_live_hl.rs"]
 mod hl;
 
+pub use arcus::ArcusLivePort;
 pub use bulk::BulkLivePort;
 #[cfg(test)]
 pub(crate) use bulk::classify_bulk_order_receipt;
@@ -16,11 +19,7 @@ use super::{
     OrderTimeInForce, VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq,
     VenueOrderResult, VenueOrderStatus, VenuePort,
 };
-use crate::exchanges::arcus::{
-    Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
-    LimitOrder as ArcusLimitOrder, Market as ArcusMarket, Network as ArcusNetwork,
-    Order as ArcusOrder, Side as ArcusSide, TimeInForce as ArcusTif,
-};
+use crate::exchanges::arcus::{Order as ArcusOrder, Side as ArcusSide};
 use crate::exchanges::hyperliquid::{
     AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, HlOrderStatusKind,
     OrderLookup as HlOrderLookup, classify_hl_order_status_kind, validate_hex,
@@ -28,8 +27,6 @@ use crate::exchanges::hyperliquid::{
 use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use ed25519_dalek::SigningKey;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -368,252 +365,6 @@ pub(crate) fn classify_hl_exec_status(
             avg_fill_price: None,
             reason: Some("hl_empty_or_unexpected_status".to_owned()),
         },
-    }
-}
-
-/// Live [`VenuePort`] backed by Arcus REST/Ed25519 + optional SHM fast book.
-pub struct ArcusLivePort {
-    spec: VenueMarketSpec,
-    info: ArcusInfo,
-    trading: Option<ArcusTrading>,
-    account: ArcusAccount,
-    market: ArcusMarket,
-    shm: Option<ShmBookPort>,
-    max_shm_age_ms: u64,
-}
-
-impl ArcusLivePort {
-    pub async fn connect(
-        spec: VenueMarketSpec,
-        env: &BTreeMap<String, String>,
-        shm: Option<ShmBookPort>,
-        max_shm_age_ms: u64,
-        require_signer: bool,
-    ) -> Result<Self> {
-        spec.validate()?;
-        let addr = env_val(
-            env,
-            &["ARCUS_ACCOUNT_ADDRESS", "ALEPH_MONITOR_ARCUS_ADDRESS"],
-        )
-        .context("missing ARCUS_ACCOUNT_ADDRESS")?;
-        let idx: u8 = env_val(env, &["ARCUS_ACCOUNT_INDEX", "ALEPH_MONITOR_ARCUS_INDEX"])
-            .unwrap_or("0")
-            .parse()
-            .context("invalid ARCUS_ACCOUNT_INDEX")?;
-        let account = ArcusAccount::new(addr, idx)?;
-        let info = ArcusInfo::new(ArcusNetwork::Mainnet)?;
-        let trading = if let Some(key_hex) = env_val(env, &["ARCUS_API_PRIVATE_KEY"]) {
-            let mut key_bytes = [0u8; 32];
-            hex::decode_to_slice(
-                key_hex.strip_prefix("0x").unwrap_or(key_hex),
-                &mut key_bytes,
-            )
-            .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be 32-byte hex"))?;
-            let signer = ArcusSigner::new(SigningKey::from_bytes(&key_bytes), addr, idx)?;
-            Some(ArcusTrading::new(ArcusNetwork::Mainnet, signer)?)
-        } else {
-            ensure!(
-                !require_signer,
-                "missing ARCUS_API_PRIVATE_KEY for live Arcus signing"
-            );
-            None
-        };
-        let markets = info.markets().await?;
-        let market = markets
-            .into_iter()
-            .find(|m| m.market_display_name == spec.market)
-            .with_context(|| format!("Arcus market {} not found", spec.market))?;
-        ensure!(
-            market.status == "ONLINE",
-            "Arcus market {} status is {}",
-            spec.market,
-            market.status
-        );
-        Ok(Self {
-            spec,
-            info,
-            trading,
-            account,
-            market,
-            shm,
-            max_shm_age_ms,
-        })
-    }
-
-    pub fn market_id(&self) -> u16 {
-        self.market.market_id
-    }
-
-    pub fn has_signer(&self) -> bool {
-        self.trading.is_some()
-    }
-}
-
-#[async_trait]
-impl VenuePort for ArcusLivePort {
-    fn spec(&self) -> &VenueMarketSpec {
-        &self.spec
-    }
-
-    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
-        if let Some(shm) = &self.shm
-            && let Ok(book) = shm.try_read_sync()
-            && now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms
-        {
-            return Ok(book);
-        }
-        let book = self.info.bbo(&self.spec.market).await?;
-        let bid = book.best_bid.context("Arcus BBO missing bid")?;
-        let ask = book.best_ask.context("Arcus BBO missing ask")?;
-        let source_ms = if book.timestamp > 10_000_000_000_000 {
-            book.timestamp / 1_000
-        } else {
-            book.timestamp
-        };
-        NormalizedLegBook::from_l1(source_ms, now_ms, bid.price, bid.size, ask.price, ask.size)
-    }
-
-    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
-        let (summary_res, pos_res, orders_res) = tokio::join!(
-            self.info.account(&self.account),
-            self.info.positions(&self.account),
-            self.info
-                .complete_market_open_orders(&self.account, self.market.market_id, 1000),
-        );
-        let summary = summary_res?;
-        let positions = pos_res?;
-        let orders = orders_res?;
-        let pos_qty = positions
-            .get(&self.market.market_id)
-            .map(|p| p.size)
-            .unwrap_or(Decimal::ZERO);
-        Ok(VenueAccountState {
-            equity_usd: summary.equity.to_f64().context("Arcus equity f64")?,
-            available_margin_usd: summary
-                .free_collateral
-                .to_f64()
-                .context("Arcus free_collateral f64")?,
-            position_qty: pos_qty,
-            open_orders_count: orders.len(),
-            observed_at_ms: now_ms,
-            is_authoritative: true,
-        })
-    }
-
-    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
-        let px = quantize_price_for_tick(req.limit_price, self.market.tick_size, req.is_buy);
-        let qty = quantize_qty_for_step(req.qty, self.market.step_size);
-        if qty <= Decimal::ZERO {
-            return Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some("quantized_qty_zero".to_owned()),
-            });
-        }
-        let tif = match req.tif {
-            OrderTimeInForce::Ioc => ArcusTif::Ioc,
-            OrderTimeInForce::PostOnly => ArcusTif::Alo,
-            OrderTimeInForce::Gtc => ArcusTif::Gtt,
-        };
-        let order = ArcusLimitOrder {
-            side: if req.is_buy {
-                ArcusSide::Buy
-            } else {
-                ArcusSide::Sell
-            },
-            quantity: qty,
-            price: px,
-            time_in_force: tif,
-            reduce_only: req.reduce_only,
-            client_id: &req.client_order_id,
-        };
-        match trading.place_limit(&self.market, order).await {
-            Ok(receipt) => {
-                if let Some(oid) = receipt.order_id.as_deref()
-                    && let Ok(Some(ord)) = self.info.order(&self.account, oid).await
-                    && let Some((status, filled)) =
-                        terminal_arcus_order_fill(&ord, req, oid, self.market.market_id, qty, px)
-                {
-                    return Ok(VenueOrderResult {
-                        client_order_id: req.client_order_id.clone(),
-                        exchange_order_id: Some(oid.to_owned()),
-                        status,
-                        filled_qty: filled,
-                        avg_fill_price: None,
-                        reason: receipt.rejection_reason,
-                    });
-                }
-                Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: receipt.order_id,
-                    status: VenueOrderStatus::UncertainTimeout,
-                    filled_qty: Decimal::ZERO,
-                    avg_fill_price: None,
-                    reason: Some("arcus_receipt_requires_reconcile".to_owned()),
-                })
-            }
-            Err(err) => {
-                if let Some(ArcusExecErr::Rejected { message, .. }) =
-                    err.downcast_ref::<ArcusExecErr>()
-                {
-                    return Ok(VenueOrderResult {
-                        client_order_id: req.client_order_id.clone(),
-                        exchange_order_id: None,
-                        status: VenueOrderStatus::Rejected,
-                        filled_qty: Decimal::ZERO,
-                        avg_fill_price: None,
-                        reason: Some(message.clone()),
-                    });
-                }
-                Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: None,
-                    status: VenueOrderStatus::UncertainTimeout,
-                    filled_qty: Decimal::ZERO,
-                    avg_fill_price: None,
-                    reason: Some(err.to_string()),
-                })
-            }
-        }
-    }
-
-    async fn cancel_all(&self) -> Result<usize> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
-        let open = self
-            .info
-            .complete_market_open_orders(&self.account, self.market.market_id, 1000)
-            .await?;
-        let count = open.len();
-        if count > 0 {
-            trading
-                .cancel_all_acknowledged(Some(self.market.market_id))
-                .await?;
-        }
-        Ok(count)
-    }
-
-    fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
-        (self.market.tick_size > Decimal::ZERO).then_some(self.market.tick_size)
-    }
-
-    fn has_fast_book_feed(&self) -> bool {
-        self.shm.is_some()
-    }
-
-    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
-        let shm = self.shm.as_ref()?;
-        let book = shm.try_read_sync().ok()?;
-        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
     }
 }
 

@@ -1,0 +1,462 @@
+//! Live [`VenuePort`] backed by Arcus REST/Ed25519 + optional SHM fast book.
+//!
+//! Mirrors [`super::hl::HyperliquidLivePort`] process-wide sharing invariants:
+//! - Shares ONE [`ArcusTrading`] instance (and its monotonic `last_timestamp: AtomicU64` + TLS
+//!   keep-alive pool) per `(account_address, account_index, signer_key_digest)`.
+//! - Caches `/v1/markets` for `60 s` so `N`-slot portfolio startup calls `/v1/markets` once.
+//! - Caches account summary, positions, and complete open orders for `1.5 s` per
+//!   `(account_address, account_index)` and invalidates before & after every order submission or
+//!   cancel, reducing `N`-slot periodic reconciliation from `3 * N` REST calls to `3`.
+
+use super::super::adapters::ShmBookPort;
+use super::super::{
+    OrderTimeInForce, VenueAccountState, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
+    VenueOrderStatus, VenuePort,
+};
+use super::{env_val, quantize_price_for_tick, quantize_qty_for_step, terminal_arcus_order_fill};
+use crate::exchanges::arcus::{
+    Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
+    HistoryWindow, LimitOrder as ArcusLimitOrder, Market as ArcusMarket, Network as ArcusNetwork,
+    Side as ArcusSide, TimeInForce as ArcusTif,
+};
+use crate::strategy::basis_core::NormalizedLegBook;
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+#[derive(Clone)]
+pub(crate) struct CachedArcusAccountSnap {
+    pub(crate) observed_at: Instant,
+    pub(crate) equity_usd: f64,
+    pub(crate) available_margin_usd: f64,
+    pub(crate) positions_by_market: BTreeMap<u16, Decimal>,
+    pub(crate) open_orders_by_market: BTreeMap<u16, usize>,
+}
+
+type ArcusAccountCacheKey = (String, u8);
+type ArcusTradingCacheKey = (String, u8, String);
+type ArcusMarketsCache = Option<(Instant, Vec<ArcusMarket>)>;
+type ArcusAccountCache = BTreeMap<ArcusAccountCacheKey, CachedArcusAccountSnap>;
+type ArcusTradingCache = BTreeMap<ArcusTradingCacheKey, Arc<ArcusTrading>>;
+
+static SHARED_ARCUS_MARKETS: OnceLock<AsyncMutex<ArcusMarketsCache>> = OnceLock::new();
+static SHARED_ARCUS_ACCOUNT_SNAP: OnceLock<AsyncMutex<ArcusAccountCache>> = OnceLock::new();
+static SHARED_ARCUS_TRADING: OnceLock<StdMutex<ArcusTradingCache>> = OnceLock::new();
+
+const ARCUS_MARKETS_CACHE_TTL: Duration = Duration::from_secs(60);
+const ARCUS_ACCOUNT_SNAP_TTL: Duration = Duration::from_millis(1_500);
+const ARCUS_OPEN_ORDERS_PAGE_LIMIT: u16 = 1_000;
+
+pub(crate) async fn invalidate_arcus_account_cache(key: &ArcusAccountCacheKey) {
+    let mut g = SHARED_ARCUS_ACCOUNT_SNAP
+        .get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+        .lock()
+        .await;
+    g.remove(key);
+}
+
+pub(crate) fn extract_arcus_market_account_state(
+    snap: &CachedArcusAccountSnap,
+    market_id: u16,
+    now_ms: u64,
+) -> VenueAccountState {
+    VenueAccountState {
+        equity_usd: snap.equity_usd,
+        available_margin_usd: snap.available_margin_usd,
+        position_qty: snap
+            .positions_by_market
+            .get(&market_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO),
+        open_orders_count: snap
+            .open_orders_by_market
+            .get(&market_id)
+            .copied()
+            .unwrap_or(0),
+        observed_at_ms: now_ms,
+        is_authoritative: true,
+    }
+}
+
+async fn cached_arcus_markets(info: &ArcusInfo) -> Result<Vec<ArcusMarket>> {
+    let cache = SHARED_ARCUS_MARKETS.get_or_init(|| AsyncMutex::new(None));
+    let mut g = cache.lock().await;
+    if let Some((ts, mkts)) = g.as_ref()
+        && ts.elapsed() < ARCUS_MARKETS_CACHE_TTL
+    {
+        return Ok(mkts.clone());
+    }
+    let mkts = info.markets().await?;
+    *g = Some((Instant::now(), mkts.clone()));
+    Ok(mkts)
+}
+
+async fn cached_arcus_account_snap(
+    info: &ArcusInfo,
+    account: &ArcusAccount,
+    key: &ArcusAccountCacheKey,
+) -> Result<CachedArcusAccountSnap> {
+    let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if let Some(snap) = g.get(key)
+        && snap.observed_at.elapsed() < ARCUS_ACCOUNT_SNAP_TTL
+    {
+        return Ok(snap.clone());
+    }
+    let window = HistoryWindow {
+        limit: Some(ARCUS_OPEN_ORDERS_PAGE_LIMIT),
+        ..HistoryWindow::default()
+    };
+    let (summary_res, pos_res, orders_res) = tokio::join!(
+        info.account(account),
+        info.positions(account),
+        info.open_orders_scoped(account, &window, None),
+    );
+    let summary = summary_res?;
+    let positions = pos_res?;
+    let orders = orders_res?;
+    ensure!(
+        orders.len() < usize::from(ARCUS_OPEN_ORDERS_PAGE_LIMIT),
+        "Arcus open orders page reached its limit; order absence is unverified"
+    );
+    let equity_usd = summary.equity.to_f64().context("Arcus equity f64")?;
+    let available_margin_usd = summary
+        .free_collateral
+        .to_f64()
+        .context("Arcus free_collateral f64")?;
+    let positions_by_market = positions
+        .into_iter()
+        .map(|(mkt, pos)| (mkt, pos.size))
+        .collect();
+    let mut open_orders_by_market = BTreeMap::new();
+    for ord in orders {
+        *open_orders_by_market.entry(ord.market_id).or_insert(0) += 1;
+    }
+    let snap = CachedArcusAccountSnap {
+        observed_at: Instant::now(),
+        equity_usd,
+        available_margin_usd,
+        positions_by_market,
+        open_orders_by_market,
+    };
+    g.insert(key.clone(), snap.clone());
+    Ok(snap)
+}
+
+fn shared_arcus_trading(addr: &str, idx: u8, key_bytes: &[u8; 32]) -> Result<Arc<ArcusTrading>> {
+    let digest = hex::encode(Sha256::digest(key_bytes));
+    let cache_key = (addr.to_ascii_lowercase(), idx, digest);
+    let cache = SHARED_ARCUS_TRADING.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = g.get(&cache_key) {
+        return Ok(Arc::clone(existing));
+    }
+    let signer = ArcusSigner::new(SigningKey::from_bytes(key_bytes), addr, idx)?;
+    let trading = Arc::new(ArcusTrading::new(ArcusNetwork::Mainnet, signer)?);
+    g.insert(cache_key, Arc::clone(&trading));
+    Ok(trading)
+}
+
+/// Live [`VenuePort`] backed by Arcus REST/Ed25519 + optional SHM fast book.
+pub struct ArcusLivePort {
+    spec: VenueMarketSpec,
+    info: ArcusInfo,
+    trading: Option<Arc<ArcusTrading>>,
+    account: ArcusAccount,
+    cache_key: ArcusAccountCacheKey,
+    market: ArcusMarket,
+    shm: Option<ShmBookPort>,
+    max_shm_age_ms: u64,
+}
+
+impl ArcusLivePort {
+    pub async fn connect(
+        spec: VenueMarketSpec,
+        env: &BTreeMap<String, String>,
+        shm: Option<ShmBookPort>,
+        max_shm_age_ms: u64,
+        require_signer: bool,
+    ) -> Result<Self> {
+        spec.validate()?;
+        let addr = env_val(
+            env,
+            &["ARCUS_ACCOUNT_ADDRESS", "ALEPH_MONITOR_ARCUS_ADDRESS"],
+        )
+        .context("missing ARCUS_ACCOUNT_ADDRESS")?;
+        let idx: u8 = env_val(env, &["ARCUS_ACCOUNT_INDEX", "ALEPH_MONITOR_ARCUS_INDEX"])
+            .unwrap_or("0")
+            .parse()
+            .context("invalid ARCUS_ACCOUNT_INDEX")?;
+        let account = ArcusAccount::new(addr, idx)?;
+        let cache_key = (addr.to_ascii_lowercase(), idx);
+        let info = ArcusInfo::new(ArcusNetwork::Mainnet)?;
+        let trading = if let Some(key_hex) = env_val(env, &["ARCUS_API_PRIVATE_KEY"]) {
+            let mut key_bytes = [0u8; 32];
+            hex::decode_to_slice(
+                key_hex.strip_prefix("0x").unwrap_or(key_hex),
+                &mut key_bytes,
+            )
+            .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be 32-byte hex"))?;
+            Some(shared_arcus_trading(addr, idx, &key_bytes)?)
+        } else {
+            ensure!(
+                !require_signer,
+                "missing ARCUS_API_PRIVATE_KEY for live Arcus signing"
+            );
+            None
+        };
+        let markets = cached_arcus_markets(&info).await?;
+        let market = markets
+            .into_iter()
+            .find(|m| m.market_display_name == spec.market)
+            .with_context(|| format!("Arcus market {} not found", spec.market))?;
+        ensure!(
+            market.status == "ONLINE",
+            "Arcus market {} status is {}",
+            spec.market,
+            market.status
+        );
+        Ok(Self {
+            spec,
+            info,
+            trading,
+            account,
+            cache_key,
+            market,
+            shm,
+            max_shm_age_ms,
+        })
+    }
+
+    pub fn market_id(&self) -> u16 {
+        self.market.market_id
+    }
+
+    pub fn has_signer(&self) -> bool {
+        self.trading.is_some()
+    }
+}
+
+#[async_trait]
+impl VenuePort for ArcusLivePort {
+    fn spec(&self) -> &VenueMarketSpec {
+        &self.spec
+    }
+
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        if let Some(shm) = &self.shm
+            && let Ok(book) = shm.try_read_sync()
+            && now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms
+        {
+            return Ok(book);
+        }
+        let book = self.info.bbo(&self.spec.market).await?;
+        let bid = book.best_bid.context("Arcus BBO missing bid")?;
+        let ask = book.best_ask.context("Arcus BBO missing ask")?;
+        let source_ms = if book.timestamp > 10_000_000_000_000 {
+            book.timestamp / 1_000
+        } else {
+            book.timestamp
+        };
+        NormalizedLegBook::from_l1(source_ms, now_ms, bid.price, bid.size, ask.price, ask.size)
+    }
+
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        let snap = cached_arcus_account_snap(&self.info, &self.account, &self.cache_key).await?;
+        Ok(extract_arcus_market_account_state(
+            &snap,
+            self.market.market_id,
+            now_ms,
+        ))
+    }
+
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
+        let px = quantize_price_for_tick(req.limit_price, self.market.tick_size, req.is_buy);
+        let qty = quantize_qty_for_step(req.qty, self.market.step_size);
+        if qty <= Decimal::ZERO {
+            return Ok(VenueOrderResult {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: None,
+                status: VenueOrderStatus::Rejected,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: None,
+                reason: Some("quantized_qty_zero".to_owned()),
+            });
+        }
+        let tif = match req.tif {
+            OrderTimeInForce::Ioc => ArcusTif::Ioc,
+            OrderTimeInForce::PostOnly => ArcusTif::Alo,
+            OrderTimeInForce::Gtc => ArcusTif::Gtt,
+        };
+        let order = ArcusLimitOrder {
+            side: if req.is_buy {
+                ArcusSide::Buy
+            } else {
+                ArcusSide::Sell
+            },
+            quantity: qty,
+            price: px,
+            time_in_force: tif,
+            reduce_only: req.reduce_only,
+            client_id: &req.client_order_id,
+        };
+        invalidate_arcus_account_cache(&self.cache_key).await;
+        let place_res = trading.place_limit(&self.market, order).await;
+        invalidate_arcus_account_cache(&self.cache_key).await;
+        match place_res {
+            Ok(receipt) => {
+                if let Some(oid) = receipt.order_id.as_deref()
+                    && let Ok(Some(ord)) = self.info.order(&self.account, oid).await
+                    && let Some((status, filled)) =
+                        terminal_arcus_order_fill(&ord, req, oid, self.market.market_id, qty, px)
+                {
+                    return Ok(VenueOrderResult {
+                        client_order_id: req.client_order_id.clone(),
+                        exchange_order_id: Some(oid.to_owned()),
+                        status,
+                        filled_qty: filled,
+                        avg_fill_price: None,
+                        reason: receipt.rejection_reason,
+                    });
+                }
+                Ok(VenueOrderResult {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: receipt.order_id,
+                    status: VenueOrderStatus::UncertainTimeout,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: None,
+                    reason: Some("arcus_receipt_requires_reconcile".to_owned()),
+                })
+            }
+            Err(err) => {
+                if let Some(ArcusExecErr::Rejected { message, .. }) =
+                    err.downcast_ref::<ArcusExecErr>()
+                {
+                    return Ok(VenueOrderResult {
+                        client_order_id: req.client_order_id.clone(),
+                        exchange_order_id: None,
+                        status: VenueOrderStatus::Rejected,
+                        filled_qty: Decimal::ZERO,
+                        avg_fill_price: None,
+                        reason: Some(message.clone()),
+                    });
+                }
+                Ok(VenueOrderResult {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: None,
+                    status: VenueOrderStatus::UncertainTimeout,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: None,
+                    reason: Some(err.to_string()),
+                })
+            }
+        }
+    }
+
+    async fn cancel_all(&self) -> Result<usize> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
+        let open = self
+            .info
+            .complete_market_open_orders(&self.account, self.market.market_id, 1000)
+            .await?;
+        let count = open.len();
+        // Always invalidate cached account/open-order snapshots before returning so
+        // shutdown `cancel_all() -> fetch_account()` never reuses a pre-shutdown cached zero.
+        invalidate_arcus_account_cache(&self.cache_key).await;
+        if count > 0 {
+            let res = trading
+                .cancel_all_acknowledged(Some(self.market.market_id))
+                .await;
+            invalidate_arcus_account_cache(&self.cache_key).await;
+            let _ = res?;
+        }
+        Ok(count)
+    }
+
+    fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
+        (self.market.tick_size > Decimal::ZERO).then_some(self.market.tick_size)
+    }
+
+    fn has_fast_book_feed(&self) -> bool {
+        self.shm.is_some()
+    }
+
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        let shm = self.shm.as_ref()?;
+        let book = shm.try_read_sync().ok()?;
+        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_arcus_market_account_state_isolates_positions_and_open_orders_per_market() {
+        let mut positions = BTreeMap::new();
+        positions.insert(46, Decimal::new(-7, 1));
+        positions.insert(86, Decimal::new(13, 2));
+        let mut orders = BTreeMap::new();
+        orders.insert(46, 2);
+        let snap = CachedArcusAccountSnap {
+            observed_at: Instant::now(),
+            equity_usd: 100.88,
+            available_margin_usd: 82.40,
+            positions_by_market: positions,
+            open_orders_by_market: orders,
+        };
+        let rklb = extract_arcus_market_account_state(&snap, 46, 1_700_000_000_000);
+        assert_eq!(rklb.position_qty, Decimal::new(-7, 1));
+        assert_eq!(rklb.open_orders_count, 2);
+        assert!((rklb.equity_usd - 100.88).abs() < 1e-9);
+        assert!(rklb.is_authoritative);
+
+        let nbis = extract_arcus_market_account_state(&snap, 86, 1_700_000_000_000);
+        assert_eq!(nbis.position_qty, Decimal::new(13, 2));
+        assert_eq!(nbis.open_orders_count, 0);
+
+        let flat = extract_arcus_market_account_state(&snap, 99, 1_700_000_000_000);
+        assert!(flat.position_qty.is_zero());
+        assert_eq!(flat.open_orders_count, 0);
+    }
+
+    #[tokio::test]
+    async fn invalidate_arcus_account_cache_clears_only_target_account_key() {
+        let k1 = ("0xaaa_test_cache".to_owned(), 0_u8);
+        let k2 = ("0xbbb_test_cache".to_owned(), 0_u8);
+        let snap = CachedArcusAccountSnap {
+            observed_at: Instant::now(),
+            equity_usd: 100.0,
+            available_margin_usd: 90.0,
+            positions_by_market: BTreeMap::new(),
+            open_orders_by_market: BTreeMap::new(),
+        };
+        {
+            let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+            let mut g = cache.lock().await;
+            g.insert(k1.clone(), snap.clone());
+            g.insert(k2.clone(), snap);
+        }
+        invalidate_arcus_account_cache(&k1).await;
+        let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+        let mut g = cache.lock().await;
+        assert!(!g.contains_key(&k1));
+        assert!(g.contains_key(&k2));
+        g.remove(&k2);
+    }
+}
