@@ -1,6 +1,7 @@
 //! Configuration types and disjoint-leg validation for [`super::PairPortfolioConfig`].
 
 use crate::runtime::venue_port::{LegRole, PairCapabilityAudit, VenueKind, VenueMarketSpec};
+use crate::strategy::basis_core::BasisToxicityGuardConfig;
 use crate::strategy::pair_basis::PairBasisConfig;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -52,6 +53,10 @@ pub struct PairPortfolioSlotOverride {
     pub exit_taper_start_ms: Option<u64>,
     #[serde(default)]
     pub exit_taper_floor_bp: Option<f64>,
+    #[serde(default)]
+    pub spread_cost_entry_coeff: Option<f64>,
+    #[serde(default)]
+    pub toxicity_guard: Option<BasisToxicityGuardConfig>,
     #[serde(default)]
     pub clip_usd: Option<f64>,
     #[serde(default)]
@@ -185,6 +190,12 @@ impl PairPortfolioConfig {
             }
             if let Some(v) = slot.exit_taper_floor_bp {
                 cfg.exit_taper_floor_bp = Some(v);
+            }
+            if let Some(v) = slot.spread_cost_entry_coeff {
+                cfg.spread_cost_entry_coeff = v;
+            }
+            if let Some(v) = slot.toxicity_guard {
+                cfg.toxicity_guard = v;
             }
             if let Some(v) = slot.clip_usd {
                 cfg.clip_usd = v;

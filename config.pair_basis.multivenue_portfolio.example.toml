@@ -19,7 +19,10 @@ max_venue_leverage = 1.5
 
 [base]
 pair_id = "base"
-entry_bp = 6.0
+# BasisCoreEngine adds 4-leg roundtrip taker fees on top of entry_bp, so entry_bp is NET edge:
+#   - TradeXYZ <-> Entropy (3.60 bp RT fee): entry_bp = 2.5 -> 6.10 bp gross hurdle
+#   - Arcus <-> TradeXYZ   (6.30 bp RT fee): entry_bp = 4.2 -> 10.50 bp gross hurdle
+entry_bp = 2.5
 exit_bp = 0.0
 max_entry_bp = 80.0
 persist_ms = 250
@@ -52,6 +55,15 @@ passive_exit_ioc_bypass_edge_bp = 1.0
 orphan_unwind_cooldown_ms = 30_000
 exit_taper_start_ms = 3_600_000
 exit_taper_floor_bp = -2.0
+spread_cost_entry_coeff = 0.25
+
+[base.toxicity_guard]
+enabled = true
+max_entry_primary_age_ms = 2_000
+max_entry_hedge_age_ms = 2_000
+max_entry_combined_spread_bps = 25.0
+jump_window_ms = 3_000
+max_hedge_abs_move_bps = 15.0
 
 [base.primary]
 venue = "trade_xyz"
@@ -165,7 +177,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:RKLB"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1030
 
 [[pairs]]
@@ -179,7 +191,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:WDC"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1033
 
 [[pairs]]
@@ -193,7 +205,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:PLTR"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1029
 
 [[pairs]]
@@ -207,7 +219,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:ORCL"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1024
 
 [[pairs]]
@@ -221,7 +233,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:CRWD"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1034
 
 [[pairs]]
@@ -235,7 +247,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:COIN"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1027
 
 [[pairs]]
@@ -249,7 +261,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:AVGO"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1035
 
 [[pairs]]
@@ -263,7 +275,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:TSLA"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1016
 
 [[pairs]]
@@ -277,7 +289,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:MSFT"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1010
 
 [[pairs]]
@@ -291,7 +303,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:AMZN"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1007
 
 [[pairs]]
@@ -305,7 +317,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:HOOD"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1014
 
 [[pairs]]
@@ -319,7 +331,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:NET"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1028
 
 [[pairs]]
@@ -333,7 +345,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:NFLX"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1036
 
 [[pairs]]
@@ -347,7 +359,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:MRVL"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1025
 
 [[pairs]]
@@ -361,7 +373,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:MRNA"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1026
 
 [[pairs]]
@@ -375,7 +387,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:BABA"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1031
 
 [[pairs]]
@@ -389,7 +401,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:BE"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1032
 
 [[pairs]]
@@ -403,7 +415,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:SPCX"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1013
 
 [[pairs]]
@@ -417,7 +429,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:ANT"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1011
 
 [[pairs]]
@@ -431,7 +443,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:CBRS"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1037
 
 [[pairs]]
@@ -445,7 +457,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:SKHY"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1017
 
 [[pairs]]
@@ -459,7 +471,7 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:GME"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1038
 
 [[pairs]]
@@ -473,5 +485,5 @@ primary_min_order_notional_usd = 5.0
 hedge_venue = "trade_xyz"
 hedge_market = "xyz:CRWV"
 first_leg_override = "hedge"
-entry_bp = 10.5
+entry_bp = 4.2
 shm_symbol_id = 1021

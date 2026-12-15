@@ -444,7 +444,12 @@ impl PortfolioTelemetry {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
+    };
     use super::*;
+    use crate::runtime::venue_port::VenueKind;
+    use aleph_domain::{Clock, SystemClock};
 
     #[test]
     fn venue_equity_is_deduplicated_across_heterogeneous_slots() {
@@ -624,6 +629,8 @@ mod tests {
             orphan_unwind_cooldown_ms: 0,
             exit_taper_start_ms: None,
             exit_taper_floor_bp: None,
+            spread_cost_entry_coeff: 0.0,
+            toxicity_guard: Default::default(),
         };
         let p = SimVenuePort::new(primary, 100.0).unwrap();
         let h = SimVenuePort::new(hedge, 100.0).unwrap();
@@ -640,12 +647,6 @@ mod tests {
 
     #[tokio::test]
     async fn portfolio_prioritizes_open_exits_then_highest_net_edge_across_heterogeneous_venues() {
-        use super::super::{
-            PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
-        };
-        use crate::runtime::venue_port::VenueKind;
-        use aleph_domain::{Clock, SystemClock};
-
         let now = SystemClock.now_unix_ms();
         // Slot 0: Arcus <-> TradeXYZ (6.30 bp RT fee), raw = +11.0 bp -> NET = +4.70 bp
         let s0 = sim_slot(
@@ -732,12 +733,6 @@ mod tests {
 
     #[tokio::test]
     async fn venue_reconcile_fault_cools_faulted_venue_without_stalling_healthy_venues() {
-        use super::super::{
-            PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
-        };
-        use crate::runtime::venue_port::VenueKind;
-        use aleph_domain::{Clock, SystemClock};
-
         let now = SystemClock.now_unix_ms();
         let s_arc = sim_slot(
             "arc_xyz_rklb",

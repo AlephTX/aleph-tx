@@ -81,6 +81,8 @@ fn bulk_xyz_config(dry_run: bool) -> PairBasisConfig {
         orphan_unwind_cooldown_ms: 0,
         exit_taper_start_ms: None,
         exit_taper_floor_bp: None,
+        spread_cost_entry_coeff: 0.0,
+        toxicity_guard: Default::default(),
     }
 }
 

@@ -19,8 +19,8 @@ use crate::runtime::venue_port::{
     LegRole, PairCapabilityAudit, VenueMarketSpec, audit_pair_capabilities, pair_leg_constraints,
 };
 use crate::strategy::basis_core::{
-    BasisCoreConfig, BasisLegConstraints, FundingSettlementConfig, LatencyBudgetConfig,
-    NormalizedLegBook, ResidualRecoveryPolicy,
+    BasisCoreConfig, BasisLegConstraints, BasisToxicityGuardConfig, FundingSettlementConfig,
+    LatencyBudgetConfig, NormalizedLegBook, ResidualRecoveryPolicy,
 };
 use crate::strategy::oneleg::OneLegRecoveryConfig;
 use crate::strategy::tail_risk::AdlDeltaBreakerConfig;
@@ -224,6 +224,13 @@ pub struct PairBasisConfig {
     /// Optional floor exit edge (bps, `<= exit_bp`) reached at `hold_ms >= max_hold_ms`.
     #[serde(default)]
     pub exit_taper_floor_bp: Option<f64>,
+    /// Optional causal entry hurdle surcharge proportional to simultaneous top-of-book spread sum.
+    #[serde(default)]
+    pub spread_cost_entry_coeff: f64,
+    /// Optional causal entry-only freshness, combined spread, and hedge jump velocity guard
+    /// (exits and unplanned residual recovery remain permanently exempt).
+    #[serde(default)]
+    pub toxicity_guard: BasisToxicityGuardConfig,
 }
 
 impl PairBasisConfig {
@@ -256,7 +263,7 @@ impl PairBasisConfig {
             funding_settlement: FundingSettlementConfig::default(),
             multi_oracle: None,
             latency_budget: LatencyBudgetConfig::default(),
-            spread_cost_entry_coeff: 0.0,
+            spread_cost_entry_coeff: self.spread_cost_entry_coeff,
             primary_entry_fee_bps: self.primary.taker_fee_bps,
             primary_exit_fee_bps: self.primary.taker_fee_bps,
             hedge_entry_fee_bps: self.hedge.taker_fee_bps,
@@ -264,7 +271,7 @@ impl PairBasisConfig {
             fee_rebate_bps: 0.0,
             take_fraction: 1.0,
             session_bands: None,
-            toxicity_guard: Default::default(),
+            toxicity_guard: self.toxicity_guard,
         }
     }
 
@@ -333,6 +340,12 @@ impl PairBasisConfig {
                 "exit_taper_start_ms and exit_taper_floor_bp must both be set or both omitted"
             ),
         }
+        ensure!(
+            self.spread_cost_entry_coeff.is_finite()
+                && (0.0..=5.0).contains(&self.spread_cost_entry_coeff),
+            "spread_cost_entry_coeff must be finite and in [0, 5]"
+        );
+        self.toxicity_guard.validate()?;
         Ok(audit)
     }
 
@@ -537,4 +550,139 @@ pub enum PairStepOutcome {
     HaltedRisk {
         reason: String,
     },
+}
+
+#[cfg(test)]
+mod toxicity_wiring_tests {
+    use super::*;
+    use crate::runtime::venue_port::VenueKind;
+    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+    use crate::strategy::kalman_basis::SessionRegime;
+
+    fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
+        VenueMarketSpec {
+            venue,
+            market: market.to_owned(),
+            asset_class: "equity".to_owned(),
+            tier: "growth_mode".to_owned(),
+            settlement_currency: Some("USDC".to_owned()),
+            maker_fee_bps: 0.30,
+            taker_fee_bps: 0.90,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: Decimal::new(1, 3),
+            min_order_size: Decimal::new(1, 3),
+            min_order_notional_usd: 10.0,
+            shm_exchange_id: None,
+            shm_symbol_id: None,
+        }
+    }
+
+    fn mk_book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(
+            ts,
+            ts,
+            bid.parse().unwrap(),
+            Decimal::new(50, 0),
+            ask.parse().unwrap(),
+            Decimal::new(50, 0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn toxicity_guard_and_spread_surcharge_block_toxic_entries_while_exempting_exits() {
+        let primary = mk_spec(VenueKind::TradeXyz, "xyz:NVDA");
+        let hedge = mk_spec(VenueKind::Entropy, "io:NVDA");
+        let cfg = PairBasisConfig {
+            pair_id: "nvda_tox".to_owned(),
+            primary: primary.clone(),
+            hedge: hedge.clone(),
+            entry_bp: 10.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 50.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: None,
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: false,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: None,
+            passive_exit_wait_ms: 0,
+            passive_exit_improve_inside_spread: false,
+            passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: None,
+            orphan_unwind_cooldown_ms: 0,
+            exit_taper_start_ms: None,
+            exit_taper_floor_bp: None,
+            spread_cost_entry_coeff: 0.5,
+            toxicity_guard: BasisToxicityGuardConfig {
+                enabled: true,
+                max_entry_primary_age_ms: 1_000,
+                max_entry_hedge_age_ms: 1_000,
+                max_entry_combined_spread_bps: 20.0,
+                jump_window_ms: 3_000,
+                max_hedge_abs_move_bps: 15.0,
+            },
+        };
+        let p = SimVenuePort::new(primary, 200.0).unwrap();
+        let h = SimVenuePort::new(hedge, 200.0).unwrap();
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400.0, 20_000, None).unwrap();
+        let t0 = 1_700_000_000_000_u64;
+
+        // 1. Combined spread = 24 bp (> 20 bp cap) -> MUST BLOCK entry even with +15 bp edge.
+        p.set_book(mk_book(t0, "99.88", "100.00"));
+        h.set_book(mk_book(t0, "100.15", "100.27"));
+        let wide = coord.step(t0, None, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(wide, PairStepOutcome::Hold { .. }), "{wide:?}");
+
+        // 2. Combined spread = 10 bp -> spread_cost_entry_coeff (0.5) adds +5 bp on top of
+        //    entry_bp (10) + 4-leg RT taker fees (3.6) => req_edge_bp = 18.6 bp.
+        //    +16 bp edge MUST HOLD; +20 bp edge executes cleanly.
+        let t1 = t0 + 4_000;
+        p.set_book(mk_book(t1, "99.95", "100.00"));
+        h.set_book(mk_book(t1, "100.16", "100.21"));
+        let below = coord.step(t1, None, SessionRegime::UsRth).await.unwrap();
+        assert!(matches!(below, PairStepOutcome::Hold { .. }), "{below:?}");
+
+        let t2 = t1 + 4_000;
+        p.set_book(mk_book(t2, "99.95", "100.00"));
+        h.set_book(mk_book(t2, "100.20", "100.25"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let entered = coord.step(t2, None, SessionRegime::UsRth).await.unwrap();
+        assert!(
+            matches!(
+                entered,
+                PairStepOutcome::PairedExecuted { kind: "enter", .. }
+            ),
+            "{entered:?}"
+        );
+
+        // 3. Sudden +30 bp hedge jump & wide spread right after entry: exit MUST remain 100% exempt!
+        let t3 = t2 + 500;
+        p.set_book(mk_book(t3, "100.55", "100.75"));
+        h.set_book(mk_book(t3, "100.30", "100.50"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let exited = coord.step(t3, None, SessionRegime::UsRth).await.unwrap();
+        assert!(
+            matches!(exited, PairStepOutcome::PairedExecuted { kind: "exit", .. }),
+            "{exited:?}"
+        );
+    }
 }
