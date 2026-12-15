@@ -447,7 +447,9 @@ pub struct PairBasisMetrics {
     pub signals_exit: u64,
     pub executed_entries: u64,
     pub executed_exits: u64,
+    pub passive_exit_fills: u64,
     pub passive_exit_ioc_bypasses: u64,
+    pub total_est_fees_usd: f64,
     pub orphan_unwinds: u64,
     pub cooldown_blocks: u64,
     pub uncertain_halts: u64,
@@ -469,6 +471,7 @@ pub enum PairStepOutcome {
     PairedExecuted {
         kind: &'static str,
         first_leg: LegRole,
+        first_leg_passive: bool,
         first_filled: Decimal,
         second_filled: Decimal,
         orphan_unwound: Decimal,
@@ -476,6 +479,8 @@ pub enum PairStepOutcome {
         first_avg_px: Option<Decimal>,
         second_avg_px: Option<Decimal>,
         realized_edge_bps: Option<f64>,
+        est_cycle_fee_bps: f64,
+        est_fee_usd: f64,
         exec_ms: u64,
     },
     SingleLegReduced {

@@ -2,7 +2,9 @@
 //! [`PairBasisCoordinator`].
 
 use super::PairBasisCoordinator;
-use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
+use crate::runtime::venue_port::{
+    LegRole, OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus, VenuePort,
+};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use crate::strategy::pair_basis::{PairBasisConfig, protective_unwind_price};
 use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
@@ -43,6 +45,57 @@ pub(super) fn compute_realized_pair_edge_bps(
         ((e1 - e2) / e2) * 10_000.0
     };
     edge.is_finite().then_some(edge)
+}
+
+/// Estimate 2-leg execution fees (`est_cycle_fee_bps`, `est_fee_usd`) distinguishing passive
+/// `PostOnly` Leg-1 fills (`maker_fee_bps`) from IOC taker fills (`taker_fee_bps`), plus any
+/// taker orphan-unwind leg.
+pub(super) fn estimate_cycle_fees(
+    cfg: &PairBasisConfig,
+    first_leg: LegRole,
+    first_leg_passive: bool,
+    qtys: (Decimal, Decimal, Decimal),
+    pxs: (Option<Decimal>, Option<Decimal>, f64),
+) -> (f64, f64) {
+    let (first_spec, second_spec) = match first_leg {
+        LegRole::Primary => (&cfg.primary, &cfg.hedge),
+        LegRole::Hedge => (&cfg.hedge, &cfg.primary),
+    };
+    let l1_bps = if first_leg_passive {
+        first_spec.maker_fee_bps
+    } else {
+        first_spec.taker_fee_bps
+    };
+    let l2_bps = second_spec.taker_fee_bps;
+    let cycle_bps = l1_bps + l2_bps;
+    let fallback = if pxs.2.is_finite() && pxs.2 > 0.0 {
+        pxs.2
+    } else {
+        0.0
+    };
+    let p1 = pxs
+        .0
+        .and_then(|d| d.to_f64())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(fallback);
+    let p2 = pxs
+        .1
+        .and_then(|d| d.to_f64())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(fallback);
+    let q1 = qtys.0.abs().to_f64().unwrap_or(0.0);
+    let q2 = qtys.1.abs().to_f64().unwrap_or(0.0);
+    let qu = qtys.2.abs().to_f64().unwrap_or(0.0);
+    let fee_usd =
+        (q1 * p1 * l1_bps + q2 * p2 * l2_bps + qu * p1 * first_spec.taker_fee_bps) / 10_000.0;
+    (
+        if cycle_bps.is_finite() {
+            cycle_bps
+        } else {
+            0.0
+        },
+        if fee_usd.is_finite() { fee_usd } else { 0.0 },
+    )
 }
 
 /// Decide whether a paired order should rest a passive `PostOnly` Leg-1 exit quote instead of
@@ -87,6 +140,61 @@ pub(super) fn should_use_passive_leg1_exit(
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub(super) fn journal_pending(
+        &mut self,
+        leg: LegRole,
+        req: &VenueOrderReq,
+        now_ms: u64,
+    ) -> Result<()> {
+        let Some(journal) = &mut self.journal else {
+            return Ok(());
+        };
+        let venue = match leg {
+            LegRole::Primary => self.cfg.primary.venue.as_str(),
+            LegRole::Hedge => self.cfg.hedge.venue.as_str(),
+        };
+        let kind = if req.reduce_only {
+            "reduce_only"
+        } else {
+            "basis"
+        };
+        journal.append(&ExecutionJournalRecord::IntentPendingCreate {
+            client_id: req.client_order_id.clone(),
+            venue: venue.to_owned(),
+            market_id: 0,
+            side: if req.is_buy { "buy" } else { "sell" }.to_owned(),
+            qty: req.qty.to_string(),
+            price: req.limit_price.to_string(),
+            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
+            kind: Some(kind.to_owned()),
+        })
+    }
+
+    pub(in super::super) fn journal_terminal(
+        &mut self,
+        result: &VenueOrderResult,
+        now_ms: u64,
+    ) -> Result<()> {
+        let Some(journal) = &mut self.journal else {
+            return Ok(());
+        };
+        let status = match result.status {
+            VenueOrderStatus::Filled => "filled",
+            VenueOrderStatus::PartialFill => "partial_fill",
+            VenueOrderStatus::Rejected => "rejected",
+            VenueOrderStatus::Resting | VenueOrderStatus::UncertainTimeout => return Ok(()),
+        };
+        journal.append(&ExecutionJournalRecord::IntentTerminal {
+            client_id: result.client_order_id.clone(),
+            order_id: result.exchange_order_id.clone(),
+            status: status.to_owned(),
+            filled_qty: result.filled_qty.to_string(),
+            avg_price: result.avg_fill_price.map(|p| p.to_string()),
+            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
+            positions: None,
+        })
+    }
+
     /// Read the freshest available live book for `leg` right before pricing an orphan unwind so
     /// post-ALO or post-Leg-2 unwinds never price behind a moved market using pre-Leg-1 snapshots.
     pub(super) async fn fetch_fresh_leg_book_for_unwind(
@@ -577,15 +685,22 @@ mod tests {
             .unwrap();
         assert!(matches!(
             exited,
-            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+            PairStepOutcome::PairedExecuted {
+                kind: "exit",
+                first_leg_passive: false,
+                est_cycle_fee_bps,
+                est_fee_usd,
+                ..
+            } if (est_cycle_fee_bps - 1.80).abs() < 1e-9 && est_fee_usd > 0.0
         ));
         assert_eq!(coord.metrics().passive_exit_ioc_bypasses, 1);
+        assert_eq!(coord.metrics().passive_exit_fills, 0);
         let p_orders = p.submitted_orders();
         assert_eq!(p_orders.len(), 1);
         assert_eq!(p_orders[0].tif, OrderTimeInForce::Ioc);
 
         // Seed again and trigger marginal +0.5 bp exit (sell primary @ 100.005, buy hedge @ 100.00):
-        // must rest PostOnly (not bypassed) and NOT increment passive_exit_ioc_bypasses!
+        // must rest PostOnly (not bypassed) and charge maker (0.30) + taker (0.90) = 1.20 bp fee!
         coord.core.reconcile_positions(
             Decimal::new(2, 1),
             Decimal::new(-2, 1),
@@ -603,9 +718,16 @@ mod tests {
             .unwrap();
         assert!(matches!(
             passive_exited,
-            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+            PairStepOutcome::PairedExecuted {
+                kind: "exit",
+                first_leg_passive: true,
+                est_cycle_fee_bps,
+                ..
+            } if (est_cycle_fee_bps - 1.20).abs() < 1e-9
         ));
         assert_eq!(coord.metrics().passive_exit_ioc_bypasses, 1);
+        assert_eq!(coord.metrics().passive_exit_fills, 1);
+        assert!(coord.metrics().total_est_fees_usd > 0.0);
         let p_orders = p.submitted_orders();
         assert_eq!(p_orders.len(), 2);
         assert_eq!(p_orders[1].tif, OrderTimeInForce::PostOnly);

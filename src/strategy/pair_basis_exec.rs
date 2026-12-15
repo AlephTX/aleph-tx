@@ -16,8 +16,7 @@ use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, NormalizedLegBook, quantize_step_qty,
 };
 use crate::strategy::kalman_basis::SessionRegime;
-use aleph_domain::JournalNs;
-use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
+use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -187,56 +186,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .map(ExecutionJournal::session_epoch)
             .unwrap_or(1);
         format!("pb-{epoch:04x}-{}-{:08x}", leg.as_str(), self.seq_counter)
-    }
-
-    fn journal_pending(&mut self, leg: LegRole, req: &VenueOrderReq, now_ms: u64) -> Result<()> {
-        let Some(journal) = &mut self.journal else {
-            return Ok(());
-        };
-        let venue = match leg {
-            LegRole::Primary => self.cfg.primary.venue.as_str(),
-            LegRole::Hedge => self.cfg.hedge.venue.as_str(),
-        };
-        let kind = if req.reduce_only {
-            "reduce_only"
-        } else {
-            "basis"
-        };
-        journal.append(&ExecutionJournalRecord::IntentPendingCreate {
-            client_id: req.client_order_id.clone(),
-            venue: venue.to_owned(),
-            market_id: 0,
-            side: if req.is_buy { "buy" } else { "sell" }.to_owned(),
-            qty: req.qty.to_string(),
-            price: req.limit_price.to_string(),
-            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
-            kind: Some(kind.to_owned()),
-        })
-    }
-
-    pub(super) fn journal_terminal(
-        &mut self,
-        result: &VenueOrderResult,
-        now_ms: u64,
-    ) -> Result<()> {
-        let Some(journal) = &mut self.journal else {
-            return Ok(());
-        };
-        let status = match result.status {
-            VenueOrderStatus::Filled => "filled",
-            VenueOrderStatus::PartialFill => "partial_fill",
-            VenueOrderStatus::Rejected => "rejected",
-            VenueOrderStatus::Resting | VenueOrderStatus::UncertainTimeout => return Ok(()),
-        };
-        journal.append(&ExecutionJournalRecord::IntentTerminal {
-            client_id: result.client_order_id.clone(),
-            order_id: result.exchange_order_id.clone(),
-            status: status.to_owned(),
-            filled_qty: result.filled_qty.to_string(),
-            avg_price: result.avg_fill_price.map(|p| p.to_string()),
-            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
-            positions: None,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -762,6 +711,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             second_avg_px,
             primary_price_scale,
         );
+        let (est_cycle_fee_bps, est_fee_usd) = shutdown::estimate_cycle_fees(
+            &self.cfg,
+            first_leg,
+            use_passive_first_leg,
+            (leg1.filled_qty, second_filled, orphan_unwound),
+            (leg1.avg_fill_price, second_avg_px, self.last_mid_px),
+        );
+        self.metrics.total_est_fees_usd += est_fee_usd;
+        if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {
+            self.metrics.passive_exit_fills += 1;
+        }
         let net_first = leg1.filled_qty - orphan_unwound;
         let first_signed = if first_buy { net_first } else { -net_first };
         let second_signed = if second_buy {
@@ -784,6 +744,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok(PairStepOutcome::PairedExecuted {
             kind,
             first_leg,
+            first_leg_passive: use_passive_first_leg,
             first_filled: leg1.filled_qty,
             second_filled,
             orphan_unwound,
@@ -791,6 +752,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             first_avg_px: leg1.avg_fill_price,
             second_avg_px,
             realized_edge_bps,
+            est_cycle_fee_bps,
+            est_fee_usd,
             exec_ms,
         })
     }

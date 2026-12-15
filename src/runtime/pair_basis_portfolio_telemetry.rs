@@ -285,6 +285,7 @@ impl PortfolioTelemetry {
             PairStepOutcome::PairedExecuted {
                 kind,
                 first_leg,
+                first_leg_passive,
                 first_filled,
                 second_filled,
                 orphan_unwound,
@@ -292,25 +293,25 @@ impl PortfolioTelemetry {
                 first_avg_px,
                 second_avg_px,
                 realized_edge_bps,
+                est_cycle_fee_bps,
+                est_fee_usd,
                 exec_ms,
             } => {
+                let net_edge_bps =
+                    realized_edge_bps.map(|g| ((g - est_cycle_fee_bps) * 100.0).round() / 100.0);
                 tracing::info!(
-                    pair_id,
-                    kind,
-                    first_leg = first_leg.as_str(),
-                    first_filled = %first_filled,
-                    second_filled = %second_filled,
-                    orphan_unwound = %orphan_unwound,
-                    residual = %residual,
+                    pair_id, kind, first_leg = first_leg.as_str(), first_leg_passive,
+                    first_filled = %first_filled, second_filled = %second_filled,
+                    orphan_unwound = %orphan_unwound, residual = %residual,
                     first_avg_px = ?first_avg_px.map(|p| p.to_string()),
                     second_avg_px = ?second_avg_px.map(|p| p.to_string()),
                     realized_edge_bps = ?realized_edge_bps.map(|v| (v * 100.0).round() / 100.0),
-                    exec_ms,
-                    inv_primary = %inv_primary,
-                    inv_hedge = %inv_hedge,
+                    est_cycle_fee_bps = (est_cycle_fee_bps * 100.0).round() / 100.0,
+                    net_edge_bps = ?net_edge_bps,
+                    est_fee_usd = (est_fee_usd * 10_000.0).round() / 10_000.0,
+                    exec_ms, inv_primary = %inv_primary, inv_hedge = %inv_hedge,
                     open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
-                    cooldown_blocks,
-                    "pair_basis_cycle_exec"
+                    cooldown_blocks, "pair_basis_cycle_exec"
                 );
             }
             PairStepOutcome::SingleLegReduced { leg, filled } => {
@@ -389,6 +390,7 @@ impl PortfolioTelemetry {
                 acc.2 + m.signals_enter + m.signals_exit,
             )
         });
+        let total_fees: f64 = coords.iter().map(|c| c.metrics().total_est_fees_usd).sum();
         StrategySnapshot {
             equity,
             session_start_equity: self.session_start_equity,
@@ -396,6 +398,7 @@ impl PortfolioTelemetry {
             margin_usage,
             confirmed_position: abs_net_imbalance,
             pending_exposure: open_notional,
+            total_fees,
             fill_count: executed,
             orders_placed: signals,
             orders_rejected: unwinds,
