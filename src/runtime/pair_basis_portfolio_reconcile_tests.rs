@@ -182,3 +182,147 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
     );
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn reconcile_sweep_deduplicates_failed_shared_venue_without_skipping_healthy_venues() {
+    let mk_cfg = |pair_id: &str, pv: VenueKind, pm: &str, hv: VenueKind, hm: &str| {
+        let mut c = base_cfg();
+        c.pair_id = pair_id.to_owned();
+        c.primary.venue = pv;
+        c.primary.market = pm.to_owned();
+        c.primary.settlement_currency = Some(pv.default_settlement_currency().to_owned());
+        c.hedge.venue = hv;
+        c.hedge.market = hm.to_owned();
+        c.hedge.settlement_currency = Some(hv.default_settlement_currency().to_owned());
+        c
+    };
+    let shared_xyz_calls = Arc::new(AtomicUsize::new(0));
+    let healthy_bulk_calls = Arc::new(AtomicUsize::new(0));
+    let mk_port =
+        |venue: VenueKind, mkt: &str, counter: Arc<AtomicUsize>, fail_on: usize| Reconcile429Port {
+            inner: MockPort::new(venue, mkt, Decimal::new(9999, 2), Decimal::new(10000, 2)),
+            account_calls: counter,
+            fail_on_call: fail_on,
+            unlock_other: None,
+        };
+    // 3 slots share TradeXYZ (1st call fails with 429); 4th slot is healthy Arcus<->BULK.
+    let mut coords = vec![
+        PairBasisCoordinator::new(
+            mk_cfg(
+                "arcus_xyz_rklb",
+                VenueKind::Arcus,
+                "RKLB-USD",
+                VenueKind::TradeXyz,
+                "xyz:RKLB",
+            ),
+            mk_port(
+                VenueKind::Arcus,
+                "RKLB-USD",
+                Arc::new(AtomicUsize::new(0)),
+                0,
+            ),
+            mk_port(
+                VenueKind::TradeXyz,
+                "xyz:RKLB",
+                Arc::clone(&shared_xyz_calls),
+                1,
+            ),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap(),
+        PairBasisCoordinator::new(
+            mk_cfg(
+                "xyz_io_mu",
+                VenueKind::TradeXyz,
+                "xyz:MU",
+                VenueKind::Entropy,
+                "io:MU",
+            ),
+            mk_port(
+                VenueKind::TradeXyz,
+                "xyz:MU",
+                Arc::clone(&shared_xyz_calls),
+                1,
+            ),
+            mk_port(
+                VenueKind::Entropy,
+                "io:MU",
+                Arc::new(AtomicUsize::new(0)),
+                0,
+            ),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap(),
+        PairBasisCoordinator::new(
+            mk_cfg(
+                "arcus_xyz_nbis",
+                VenueKind::Arcus,
+                "NBIS-USD",
+                VenueKind::TradeXyz,
+                "xyz:NBIS",
+            ),
+            mk_port(
+                VenueKind::Arcus,
+                "NBIS-USD",
+                Arc::new(AtomicUsize::new(0)),
+                0,
+            ),
+            mk_port(
+                VenueKind::TradeXyz,
+                "xyz:NBIS",
+                Arc::clone(&shared_xyz_calls),
+                1,
+            ),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap(),
+        PairBasisCoordinator::new(
+            mk_cfg(
+                "arcus_bulk_sol",
+                VenueKind::Arcus,
+                "SOL-USD",
+                VenueKind::Bulk,
+                "SOL-USD",
+            ),
+            mk_port(
+                VenueKind::Arcus,
+                "SOL-USD",
+                Arc::new(AtomicUsize::new(0)),
+                0,
+            ),
+            mk_port(
+                VenueKind::Bulk,
+                "SOL-USD",
+                Arc::clone(&healthy_bulk_calls),
+                0,
+            ),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap(),
+    ];
+    let mut tele = telemetry::PortfolioTelemetry::from_env("sweep_dedup", 1_000);
+    let (rec_err, rec_rl) = flatten::reconcile_portfolio_sweep(&mut coords, &mut tele, 2_000).await;
+    assert!(rec_err.is_some());
+    assert!(rec_rl);
+    assert_eq!(
+        shared_xyz_calls.load(Ordering::SeqCst),
+        1,
+        "shared TradeXYZ venue must be queried AT MOST ONCE in a sweep after 429"
+    );
+    assert_eq!(
+        healthy_bulk_calls.load(Ordering::SeqCst),
+        1,
+        "unrelated healthy Arcus<->BULK slot must still be reconciled in the same sweep"
+    );
+    assert!(tele.venue_in_cooldown("trade_xyz", 2_500));
+    assert!(!tele.venue_in_cooldown("arcus", 2_500));
+    assert!(!tele.venue_in_cooldown("bulk", 2_500));
+}

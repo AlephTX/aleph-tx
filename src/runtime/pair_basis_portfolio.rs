@@ -495,31 +495,9 @@ where
 
         if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
             last_reconcile = Instant::now();
-            let mut rec_err = None;
-            let mut rec_rate_limited = false;
             let rec_now = SystemClock.now_unix_ms();
-            for c in &mut coords {
-                let (pv, hv) = (
-                    c.config().primary.venue.as_str(),
-                    c.config().hedge.venue.as_str(),
-                );
-                match c.reconcile_from_venues(rec_now).await {
-                    Ok((p_acct, h_acct)) => {
-                        telemetry.record_venue_account(pv, &p_acct);
-                        telemetry.record_venue_account(hv, &h_acct);
-                        telemetry.record_venue_healthy(pv, rec_now);
-                        telemetry.record_venue_healthy(hv, rec_now);
-                    }
-                    Err(err) => {
-                        let detail = format!("{err:#}");
-                        rec_rate_limited |= telemetry::looks_like_rate_limit(&detail);
-                        let _ = telemetry.record_pair_error(pv, hv, &detail, rec_now);
-                        if rec_err.is_none() {
-                            rec_err = Some(format!("{}:{detail}", c.config().pair_id));
-                        }
-                    }
-                }
-            }
+            let (rec_err, rec_rate_limited) =
+                flatten::reconcile_portfolio_sweep(&mut coords, &mut telemetry, rec_now).await;
             if let Some(err_str) = rec_err {
                 consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
                 if !telemetry.any_slot_uncooled(&coords, rec_now) {
