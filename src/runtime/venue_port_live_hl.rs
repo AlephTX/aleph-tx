@@ -13,7 +13,7 @@ use super::super::{
 };
 use super::{
     classify_hl_exec_status_for_tif, classify_hl_order_lookup, derive_hl_cloid, env_val,
-    parse_hl_market_position,
+    hydrate_spec_sizing, parse_hl_market_position,
 };
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, CancelAction, CancelByCloidAction, CancelByCloidWire,
@@ -359,6 +359,8 @@ impl HyperliquidLivePort {
         } else {
             None
         };
+        let mut spec = spec;
+        hydrate_spec_sizing(&mut spec, Decimal::new(1, market.asset.sz_decimals), None);
         Ok(Self {
             spec,
             info,

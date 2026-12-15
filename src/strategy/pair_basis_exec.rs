@@ -41,13 +41,31 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub fn new(
-        cfg: PairBasisConfig,
+        mut cfg: PairBasisConfig,
         primary: P,
         hedge: H,
         initial_equity_usd: f64,
         today_utc_day: i32,
         journal: Option<ExecutionJournal>,
     ) -> Result<Self> {
+        // Sync live exchange sizing metadata from connected VenuePorts so coarse TOML defaults
+        // can never generate cross-venue precision-mismatch stubs.
+        for (dst, src) in [
+            (&mut cfg.primary, primary.spec()),
+            (&mut cfg.hedge, hedge.spec()),
+        ] {
+            if src.step_size > Decimal::ZERO {
+                dst.step_size = dst.step_size.max(src.step_size);
+            }
+            if src.min_order_size > Decimal::ZERO {
+                dst.min_order_size = dst.min_order_size.max(src.min_order_size);
+            }
+            dst.min_order_size = dst.min_order_size.max(dst.step_size);
+            if src.min_order_notional_usd.is_finite() && src.min_order_notional_usd > 0.0 {
+                dst.min_order_notional_usd =
+                    dst.min_order_notional_usd.max(src.min_order_notional_usd);
+            }
+        }
         let audit = cfg.validate()?;
         let core_cfg = cfg.to_basis_core_config();
         let constraints = cfg.to_leg_constraints()?;

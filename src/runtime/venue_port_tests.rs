@@ -627,3 +627,125 @@ fn hl_terminal_lookup_does_not_reassign_same_market_orders_or_guess_size() {
     let verified_by_ack = finish(Some(77), no_cloid).unwrap().unwrap();
     assert_eq!(verified_by_ack.filled_qty, Decimal::new(1, 1));
 }
+
+#[test]
+fn arcus_order_lookup_and_spec_sizing_hydration_are_strict() {
+    use super::live::{classify_arcus_order_lookup, hydrate_spec_sizing, is_arcus_order_open};
+    use crate::exchanges::arcus::{Order as ArcusOrder, Side as ArcusSide};
+
+    let mut sp = spec(VenueKind::TradeXyz, "xyz:RKLB", 0.30, 0.90, 0);
+    sp.step_size = Decimal::new(1, 3);
+    sp.min_order_size = Decimal::new(1, 3);
+    hydrate_spec_sizing(&mut sp, Decimal::new(1, 2), None);
+    assert_eq!(sp.step_size, Decimal::new(1, 2));
+    assert_eq!(sp.min_order_size, Decimal::new(1, 2));
+    // Never loosens a stricter operator minimum.
+    hydrate_spec_sizing(&mut sp, Decimal::new(1, 4), Some(Decimal::new(5, 3)));
+    assert_eq!(sp.step_size, Decimal::new(1, 2));
+    assert_eq!(sp.min_order_size, Decimal::new(1, 2));
+
+    let mk_ord = |status: &str, rem: Decimal| ArcusOrder {
+        order_id: "arc-900".into(),
+        client_id: Some("pb-1".into()),
+        market_id: 46,
+        side: ArcusSide::Buy,
+        price: Decimal::new(10005, 2),
+        original_size: Decimal::new(2, 1),
+        remaining_size: rem,
+        status: status.into(),
+        created_at: Some(1_700_000_000_000),
+        updated_at: 1_700_000_000_000,
+    };
+    let req = VenueOrderReq {
+        client_order_id: "pb-1".into(),
+        is_buy: true,
+        qty: Decimal::new(2, 1),
+        limit_price: Decimal::new(10005, 2),
+        tif: OrderTimeInForce::PostOnly,
+        reduce_only: true,
+    };
+    let open = mk_ord("OPEN", Decimal::new(2, 1));
+    assert!(is_arcus_order_open(
+        &open,
+        &req,
+        "arc-900",
+        46,
+        req.qty,
+        req.limit_price
+    ));
+    assert!(
+        classify_arcus_order_lookup(&open, "pb-1", Some("arc-900"), 46)
+            .unwrap()
+            .is_none()
+    );
+    let filled = classify_arcus_order_lookup(
+        &mk_ord("FILLED", Decimal::ZERO),
+        "pb-1",
+        Some("arc-900"),
+        46,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(filled.status, VenueOrderStatus::Filled);
+    assert_eq!(filled.filled_qty, Decimal::new(2, 1));
+
+    let partial = classify_arcus_order_lookup(
+        &mk_ord("CANCELED", Decimal::new(1, 1)),
+        "pb-1",
+        Some("arc-900"),
+        46,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(partial.status, VenueOrderStatus::PartialFill);
+    assert_eq!(partial.filled_qty, Decimal::new(1, 1));
+
+    let rejected = classify_arcus_order_lookup(
+        &mk_ord("REJECTED", Decimal::new(2, 1)),
+        "pb-1",
+        Some("arc-900"),
+        46,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rejected.status, VenueOrderStatus::Rejected);
+    assert!(rejected.filled_qty.is_zero());
+
+    // Fail-closed checks: wrong market, wrong oid, contradictory REJECTED with fill, unknown status.
+    assert!(
+        classify_arcus_order_lookup(
+            &mk_ord("FILLED", Decimal::ZERO),
+            "pb-1",
+            Some("arc-900"),
+            86
+        )
+        .is_err()
+    );
+    assert!(
+        classify_arcus_order_lookup(
+            &mk_ord("FILLED", Decimal::ZERO),
+            "pb-1",
+            Some("arc-999"),
+            46
+        )
+        .is_err()
+    );
+    assert!(
+        classify_arcus_order_lookup(
+            &mk_ord("REJECTED", Decimal::new(1, 1)),
+            "pb-1",
+            Some("arc-900"),
+            46
+        )
+        .is_err()
+    );
+    assert!(
+        classify_arcus_order_lookup(
+            &mk_ord("WEIRD_STATE", Decimal::ZERO),
+            "pb-1",
+            Some("arc-900"),
+            46
+        )
+        .is_err()
+    );
+}

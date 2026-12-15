@@ -1,6 +1,6 @@
 //! Live [`VenuePort`] adapter backed by BULK Exchange (`BulkInfo` + optional signed `BulkTrading`).
 
-use super::{env_val, quantize_price_for_tick, quantize_qty_for_step};
+use super::{env_val, hydrate_spec_sizing, quantize_price_for_tick, quantize_qty_for_step};
 use crate::exchanges::bulk::{
     BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus, BulkSigner,
     BulkTimeInForce, BulkTrading,
@@ -144,6 +144,8 @@ impl BulkLivePort {
             );
             None
         };
+        let mut spec = spec;
+        hydrate_spec_sizing(&mut spec, mkt.size_increment, None);
         Ok(Self {
             spec,
             info,

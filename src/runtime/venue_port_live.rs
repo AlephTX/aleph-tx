@@ -89,6 +89,23 @@ pub(crate) fn quantize_qty_for_step(qty: Decimal, step: Decimal) -> Decimal {
     (units * step).normalize()
 }
 
+/// Tighten static TOML sizing bounds to live exchange metadata without ever loosening stricter caps.
+pub(crate) fn hydrate_spec_sizing(
+    spec: &mut VenueMarketSpec,
+    venue_step: Decimal,
+    venue_min_order_size: Option<Decimal>,
+) {
+    if venue_step > Decimal::ZERO {
+        spec.step_size = spec.step_size.max(venue_step);
+    }
+    if let Some(min_sz) = venue_min_order_size
+        && min_sz > Decimal::ZERO
+    {
+        spec.min_order_size = spec.min_order_size.max(min_sz);
+    }
+    spec.min_order_size = spec.min_order_size.max(spec.step_size);
+}
+
 pub(crate) fn derive_hl_cloid(client_order_id: &str) -> String {
     if validate_hex(client_order_id, 16).is_ok() {
         return client_order_id.to_ascii_lowercase();
@@ -139,6 +156,127 @@ pub(crate) fn terminal_arcus_order_fill(
         _ => return None,
     };
     Some((status, filled))
+}
+
+/// Verify an Arcus direct order lookup proves the intended order is actively resting on the book.
+pub(crate) fn is_arcus_order_open(
+    order: &ArcusOrder,
+    req: &VenueOrderReq,
+    order_id: &str,
+    market_id: u16,
+    qty: Decimal,
+    price: Decimal,
+) -> bool {
+    let side = if req.is_buy {
+        ArcusSide::Buy
+    } else {
+        ArcusSide::Sell
+    };
+    if order.order_id != order_id
+        || order.market_id != market_id
+        || order
+            .client_id
+            .as_ref()
+            .is_some_and(|id| id != &req.client_order_id)
+        || order.side != side
+        || order.original_size != qty
+        || order.price != price
+        || qty <= Decimal::ZERO
+        || order.remaining_size <= Decimal::ZERO
+        || order.remaining_size > qty
+    {
+        return false;
+    }
+    matches!(
+        order.status.to_ascii_uppercase().as_str(),
+        "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED"
+    )
+}
+
+/// Classify a directly queried Arcus order into a terminal [`VenueOrderResult`] (or `Ok(None)`
+/// while still resting), failing closed on identity mismatches, impossible quantities, or unknown
+/// exchange statuses.
+pub(crate) fn classify_arcus_order_lookup(
+    order: &ArcusOrder,
+    client_order_id: &str,
+    expected_order_id: Option<&str>,
+    market_id: u16,
+) -> Result<Option<VenueOrderResult>> {
+    ensure!(
+        order.market_id == market_id,
+        "Arcus order lookup market mismatch: expected {market_id}, got {}",
+        order.market_id
+    );
+    ensure!(
+        !order.order_id.trim().is_empty()
+            && expected_order_id.is_none_or(|oid| order.order_id == oid),
+        "Arcus order lookup exchange order ID mismatch"
+    );
+    ensure!(
+        order
+            .client_id
+            .as_deref()
+            .map_or(expected_order_id.is_some(), |cid| cid == client_order_id),
+        "Arcus order lookup client order ID missing or mismatched"
+    );
+    ensure!(
+        order.original_size > Decimal::ZERO
+            && order.remaining_size >= Decimal::ZERO
+            && order.remaining_size <= order.original_size,
+        "Arcus order lookup remaining size outside original quantity"
+    );
+    let filled = order.original_size - order.remaining_size;
+    let status_upper = order.status.to_ascii_uppercase();
+    match status_upper.as_str() {
+        "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED" => Ok(None),
+        "FILLED" => {
+            ensure!(
+                filled == order.original_size,
+                "Arcus FILLED order has non-zero remaining size {}",
+                order.remaining_size
+            );
+            Ok(Some(VenueOrderResult {
+                client_order_id: client_order_id.to_owned(),
+                exchange_order_id: Some(order.order_id.clone()),
+                status: VenueOrderStatus::Filled,
+                filled_qty: filled,
+                avg_fill_price: None,
+                reason: None,
+            }))
+        }
+        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" => {
+            let status = if filled.is_zero() {
+                VenueOrderStatus::Rejected
+            } else if filled < order.original_size {
+                VenueOrderStatus::PartialFill
+            } else {
+                VenueOrderStatus::Filled
+            };
+            Ok(Some(VenueOrderResult {
+                client_order_id: client_order_id.to_owned(),
+                exchange_order_id: Some(order.order_id.clone()),
+                status,
+                filled_qty: filled,
+                avg_fill_price: None,
+                reason: Some(order.status.clone()),
+            }))
+        }
+        "REJECTED" => {
+            ensure!(
+                filled.is_zero(),
+                "Arcus REJECTED order reported non-zero fill {filled}"
+            );
+            Ok(Some(VenueOrderResult {
+                client_order_id: client_order_id.to_owned(),
+                exchange_order_id: Some(order.order_id.clone()),
+                status: VenueOrderStatus::Rejected,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: None,
+                reason: Some(order.status.clone()),
+            }))
+        }
+        other => bail!("Unhandled Arcus order lookup status '{other}'"),
+    }
 }
 
 /// Fail-closed parser for Hyperliquid market position rows: malformed or duplicate rows error.

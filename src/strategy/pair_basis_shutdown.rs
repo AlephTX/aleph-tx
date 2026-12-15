@@ -326,4 +326,52 @@ mod tests {
             PairStepOutcome::PairedExecuted { kind: "enter", .. }
         ));
     }
+
+    #[test]
+    fn coordinator_syncs_live_port_step_size_tighter_than_toml() {
+        let mut toml_p = spec(VenueKind::Arcus, "RKLB-USD");
+        let mut toml_h = spec(VenueKind::TradeXyz, "xyz:RKLB");
+        toml_p.step_size = Decimal::new(1, 3);
+        toml_h.step_size = Decimal::new(1, 3);
+        let mut live_h = toml_h.clone();
+        live_h.step_size = Decimal::new(1, 2); // HL sz_decimals=2 -> 0.01 step
+        live_h.min_order_size = Decimal::new(1, 2);
+        let cfg = PairBasisConfig {
+            pair_id: "rklb_sync".to_owned(),
+            primary: toml_p.clone(),
+            hedge: toml_h,
+            entry_bp: 10.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: None,
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: true,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: None,
+            passive_exit_wait_ms: 0,
+            passive_exit_improve_inside_spread: false,
+            passive_exit_cancel_edge_floor_bps: 0.5,
+            orphan_unwind_cooldown_ms: 0,
+        };
+        let p = SimVenuePort::new(toml_p, 100.0).unwrap();
+        let h = SimVenuePort::new(live_h, 100.0).unwrap();
+        let coord = PairBasisCoordinator::new(cfg, p, h, 200.0, 20_000, None).unwrap();
+        assert_eq!(coord.config().hedge.step_size, Decimal::new(1, 2));
+        assert_eq!(coord.config().hedge.min_order_size, Decimal::new(1, 2));
+    }
 }

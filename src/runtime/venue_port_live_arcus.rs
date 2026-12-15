@@ -13,7 +13,10 @@ use super::super::{
     OrderTimeInForce, VenueAccountState, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
     VenueOrderStatus, VenuePort,
 };
-use super::{env_val, quantize_price_for_tick, quantize_qty_for_step, terminal_arcus_order_fill};
+use super::{
+    classify_arcus_order_lookup, env_val, hydrate_spec_sizing, is_arcus_order_open,
+    quantize_price_for_tick, quantize_qty_for_step, terminal_arcus_order_fill,
+};
 use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
     HistoryWindow, LimitOrder as ArcusLimitOrder, Market as ArcusMarket, Network as ArcusNetwork,
@@ -53,6 +56,7 @@ static SHARED_ARCUS_TRADING: OnceLock<StdMutex<ArcusTradingCache>> = OnceLock::n
 const ARCUS_MARKETS_CACHE_TTL: Duration = Duration::from_secs(60);
 const ARCUS_ACCOUNT_SNAP_TTL: Duration = Duration::from_millis(1_500);
 const ARCUS_OPEN_ORDERS_PAGE_LIMIT: u16 = 1_000;
+const ARCUS_RECEIPT_POLL_BACKOFF_MS: [u64; 6] = [0, 35, 75, 150, 300, 500];
 
 pub(crate) async fn invalidate_arcus_account_cache(key: &ArcusAccountCacheKey) {
     let mut g = SHARED_ARCUS_ACCOUNT_SNAP
@@ -223,6 +227,8 @@ impl ArcusLivePort {
             spec.market,
             market.status
         );
+        let mut spec = spec;
+        hydrate_spec_sizing(&mut spec, market.step_size, Some(market.min_order_size));
         Ok(Self {
             spec,
             info,
@@ -316,19 +322,50 @@ impl VenuePort for ArcusLivePort {
         invalidate_arcus_account_cache(&self.cache_key).await;
         match place_res {
             Ok(receipt) => {
-                if let Some(oid) = receipt.order_id.as_deref()
-                    && let Ok(Some(ord)) = self.info.order(&self.account, oid).await
-                    && let Some((status, filled)) =
-                        terminal_arcus_order_fill(&ord, req, oid, self.market.market_id, qty, px)
-                {
-                    return Ok(VenueOrderResult {
-                        client_order_id: req.client_order_id.clone(),
-                        exchange_order_id: Some(oid.to_owned()),
-                        status,
-                        filled_qty: filled,
-                        avg_fill_price: None,
-                        reason: receipt.rejection_reason,
-                    });
+                if let Some(oid) = receipt.order_id.as_deref() {
+                    for delay_ms in ARCUS_RECEIPT_POLL_BACKOFF_MS {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        if let Ok(Some(ord)) = self.info.order(&self.account, oid).await {
+                            if let Some((status, filled)) = terminal_arcus_order_fill(
+                                &ord,
+                                req,
+                                oid,
+                                self.market.market_id,
+                                qty,
+                                px,
+                            ) {
+                                return Ok(VenueOrderResult {
+                                    client_order_id: req.client_order_id.clone(),
+                                    exchange_order_id: Some(oid.to_owned()),
+                                    status,
+                                    filled_qty: filled,
+                                    avg_fill_price: None,
+                                    reason: receipt.rejection_reason,
+                                });
+                            }
+                            if req.tif == OrderTimeInForce::PostOnly
+                                && is_arcus_order_open(
+                                    &ord,
+                                    req,
+                                    oid,
+                                    self.market.market_id,
+                                    qty,
+                                    px,
+                                )
+                            {
+                                return Ok(VenueOrderResult {
+                                    client_order_id: req.client_order_id.clone(),
+                                    exchange_order_id: Some(oid.to_owned()),
+                                    status: VenueOrderStatus::Resting,
+                                    filled_qty: Decimal::ZERO,
+                                    avg_fill_price: None,
+                                    reason: None,
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(VenueOrderResult {
                     client_order_id: req.client_order_id.clone(),
@@ -399,6 +436,54 @@ impl VenuePort for ArcusLivePort {
         let shm = self.shm.as_ref()?;
         let book = shm.try_read_sync().ok()?;
         (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+    }
+
+    async fn cancel_order(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<()> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
+        invalidate_arcus_account_cache(&self.cache_key).await;
+        let res = if let Some(oid) = exchange_order_id {
+            trading.cancel_by_order_id(self.market.market_id, oid).await
+        } else {
+            trading
+                .cancel_by_client_id(self.market.market_id, client_order_id)
+                .await
+        };
+        invalidate_arcus_account_cache(&self.cache_key).await;
+        match res {
+            Ok(_) => Ok(()),
+            // Order may have filled or already reached terminal cancel before cancel arrived;
+            // allow caller to proceed directly to authoritative `query_order_terminal`.
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<ArcusExecErr>(),
+                    Some(ArcusExecErr::Rejected { .. })
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn query_order_terminal(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        let oid = exchange_order_id
+            .filter(|s| !s.trim().is_empty())
+            .context("Arcus order terminal lookup requires exchange order ID")?;
+        let Some(ord) = self.info.order(&self.account, oid).await? else {
+            return Ok(None);
+        };
+        classify_arcus_order_lookup(&ord, client_order_id, Some(oid), self.market.market_id)
     }
 }
 
