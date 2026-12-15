@@ -208,3 +208,60 @@ fn hl_classify_lookup_treats_bad_alo_px_rejected_as_terminal_zero_fill() {
     );
     assert!(classify_lookup(&identity, &mk_loc("brandNewUnknownStatus", "0.062")).is_err());
 }
+
+#[test]
+fn should_use_hl_alo_bypasses_passive_wait_on_deep_crossing_exit_edge() {
+    use crate::runtime::runners::arcus_xyz::live_exec_hl_alo::should_use_hl_alo;
+    use std::sync::atomic::AtomicBool;
+
+    let root = std::env::temp_dir().join(format!("seq_alo_bypass_{}", uuid::Uuid::new_v4()));
+    let (mut cfg, handles, journal, gateway, _state, mut v) = setup_test_env(
+        "http://127.0.0.1:1".into(),
+        "http://127.0.0.1:1".into(),
+        &root,
+        d("100.00"),
+        d("100.01"),
+        d("100.015"),
+        d("100.035"),
+    );
+    cfg.exit_bp = 0.0;
+    cfg.oneleg_recovery.hl_leg1_passive_wait_ms = 3_500;
+    cfg.oneleg_recovery.hl_leg1_passive_entry_enabled = false;
+    cfg.oneleg_recovery.hl_leg1_passive_exit_enabled = true;
+    cfg.oneleg_recovery.hl_leg1_passive_exit_ioc_bypass_edge_bps = Some(2.5);
+    assert!(cfg.validate().is_ok());
+
+    let clock = SystemClock;
+    let ctx = LiveStaticCtx {
+        pegs: tokio::sync::watch::channel(Default::default()).1,
+        handles: &handles,
+        cfg: &cfg,
+        journal: &journal,
+        exposure_ledger: default_live_exposure_ledger(),
+        telemetry: None,
+        session_start_equity: 1000.0,
+        gateway: &gateway,
+        clock: &clock,
+        shutdown_done: AtomicBool::new(false),
+    };
+    // Selling HL (hl_is_buy=false) to close Arcus short/HL long:
+    // Marginal IOC crossing edge: HL bid=100.015 vs Arcus ask=100.01 -> +0.5 bp < 2.5 bp => ALO!
+    assert!(should_use_hl_alo(&ctx, &v, false, true, false));
+    // Deep IOC crossing edge: HL bid=100.045 vs Arcus ask=100.01 -> +3.5 bp >= 2.5 bp => IOC bypass!
+    v.hl.bbo.bid = d("100.045");
+    v.hl.bbo.ask = d("100.065");
+    assert!(!should_use_hl_alo(&ctx, &v, false, true, false));
+    // Buying HL (hl_is_buy=true) deep convergence: HL ask=100.00 vs Arcus bid=100.035 -> +3.5 bp => IOC!
+    v.arc.bid_px = d("100.035");
+    v.arc.ask_px = d("100.045");
+    v.hl.bbo.bid = d("99.98");
+    v.hl.bbo.ask = d("100.00");
+    assert!(!should_use_hl_alo(&ctx, &v, true, true, false));
+    // Validation rejects NaN bypass threshold.
+    let mut bad_cfg = cfg.clone();
+    bad_cfg
+        .oneleg_recovery
+        .hl_leg1_passive_exit_ioc_bypass_edge_bps = Some(f64::NAN);
+    assert!(bad_cfg.validate().is_err());
+    let _ = fs::remove_dir_all(&root);
+}

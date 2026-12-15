@@ -47,6 +47,7 @@ leg1_edge_bounded_min_net_bps = 1.0
 passive_exit_wait_ms = 3_500
 passive_exit_improve_inside_spread = true
 passive_exit_cancel_edge_floor_bps = 0.5
+passive_exit_ioc_bypass_edge_bp = 2.5
 orphan_unwind_cooldown_ms = 30_000
 
 [base.primary]

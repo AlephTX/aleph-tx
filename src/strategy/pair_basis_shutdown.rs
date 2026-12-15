@@ -4,7 +4,8 @@
 use super::PairBasisCoordinator;
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
-use crate::strategy::pair_basis::protective_unwind_price;
+use crate::strategy::pair_basis::{PairBasisConfig, protective_unwind_price};
+use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
 use anyhow::{Result, bail, ensure};
@@ -42,6 +43,45 @@ pub(super) fn compute_realized_pair_edge_bps(
         ((e1 - e2) / e2) * 10_000.0
     };
     edge.is_finite().then_some(edge)
+}
+
+/// Decide whether a paired order should rest a passive `PostOnly` Leg-1 exit quote instead of
+/// crossing immediately via IOC.
+///
+/// Always returns `false` for entries, timed-out exits, or when `passive_exit_wait_ms == 0`.
+/// When `passive_exit_ioc_bypass_edge_bp` is configured and the live FX-normalized crossing exit
+/// edge is `>= threshold`, returns `false` so deep convergence exits immediately take IOC to bank
+/// realized cash profit and recycle capital instead of idling passively on the book.
+#[must_use]
+pub(super) fn should_use_passive_leg1_exit(
+    cfg: &PairBasisConfig,
+    first_leg: LegRole,
+    first_buy: bool,
+    reduce_only: bool,
+    timed_out: bool,
+    eval_primary: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+) -> bool {
+    if !reduce_only || timed_out || cfg.passive_exit_wait_ms == 0 {
+        return false;
+    }
+    let Some(bypass_bp) = cfg
+        .passive_exit_ioc_bypass_edge_bp
+        .filter(|v| v.is_finite())
+    else {
+        return true;
+    };
+    let (first_eval, second_eval) = match first_leg {
+        LegRole::Primary => (eval_primary, hedge_book),
+        LegRole::Hedge => (hedge_book, eval_primary),
+    };
+    let crossing_px = if first_buy {
+        first_eval.ask_px
+    } else {
+        first_eval.bid_px
+    };
+    let ioc_edge_bp = passive_leg1_net_edge_bps(first_buy, crossing_px, second_eval, 0.0);
+    !ioc_edge_bp.is_some_and(|edge| edge.is_finite() && edge >= bypass_bp)
 }
 
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
@@ -295,6 +335,7 @@ mod tests {
             passive_exit_wait_ms: 0,
             passive_exit_improve_inside_spread: false,
             passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: None,
             orphan_unwind_cooldown_ms: 30_000,
         };
         let p = SimVenuePort::new(primary, 100.0).unwrap();
@@ -400,6 +441,7 @@ mod tests {
             passive_exit_wait_ms: 0,
             passive_exit_improve_inside_spread: false,
             passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: None,
             orphan_unwind_cooldown_ms: 0,
         };
         let p = SimVenuePort::new(toml_p, 100.0).unwrap();
@@ -446,5 +488,126 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn passive_exit_bypasses_alo_into_ioc_on_deep_convergence_and_rests_on_marginal() {
+        use super::{LegRole, OrderTimeInForce, should_use_passive_leg1_exit};
+        let primary = spec(VenueKind::TradeXyz, "xyz:MU");
+        let hedge = spec(VenueKind::Entropy, "io:MU");
+        let mut cfg = PairBasisConfig {
+            pair_id: "mu_bypass".to_owned(),
+            primary: primary.clone(),
+            hedge: hedge.clone(),
+            entry_bp: 6.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: None,
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: false,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: Some(1.0),
+            passive_exit_wait_ms: 500,
+            passive_exit_improve_inside_spread: true,
+            passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: Some(2.5),
+            orphan_unwind_cooldown_ms: 30_000,
+        };
+        let t0 = 1_700_000_000_000_u64;
+        // Pure helper check: Hedge first leg closing Long Primary / Short Hedge (first_buy = true):
+        // hedge ask = 100.00, eval_primary bid = 100.035 -> +3.5 bp >= 2.5 bp -> IOC bypass (false).
+        let deep_p = book(t0, "100.035", "100.045");
+        let deep_h = book(t0, "99.99", "100.00");
+        assert!(!should_use_passive_leg1_exit(
+            &cfg,
+            LegRole::Hedge,
+            true,
+            true,
+            false,
+            &deep_p,
+            &deep_h,
+        ));
+        // Marginal crossing exit (+0.5 bp < 2.5 bp) -> rests PostOnly (true).
+        let marginal_p = book(t0, "100.005", "100.015");
+        assert!(should_use_passive_leg1_exit(
+            &cfg,
+            LegRole::Hedge,
+            true,
+            true,
+            false,
+            &marginal_p,
+            &deep_h,
+        ));
+        // Validation rejects non-finite bypass threshold.
+        cfg.passive_exit_ioc_bypass_edge_bp = Some(f64::NAN);
+        assert!(cfg.validate().is_err());
+        cfg.passive_exit_ioc_bypass_edge_bp = Some(2.5);
+
+        // End-to-end coordinator check: seed Long Primary / Short Hedge (+0.2 / -0.2), deep +4 bp
+        // exit (sell primary @ 100.04, buy hedge @ 100.00) must bypass PostOnly -> immediate IOC!
+        let p = SimVenuePort::new(primary, 100.0).unwrap();
+        let h = SimVenuePort::new(hedge, 100.0).unwrap();
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 200.0, 20_000, None).unwrap();
+        coord
+            .core
+            .reconcile_positions(Decimal::new(2, 1), Decimal::new(-2, 1), t0, t0, t0);
+        p.set_book(book(t0 + 100, "100.04", "100.05"));
+        h.set_book(book(t0 + 100, "99.99", "100.00"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let exited = coord
+            .step(t0 + 100, None, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(matches!(
+            exited,
+            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+        ));
+        assert_eq!(coord.metrics().passive_exit_ioc_bypasses, 1);
+        let p_orders = p.submitted_orders();
+        assert_eq!(p_orders.len(), 1);
+        assert_eq!(p_orders[0].tif, OrderTimeInForce::Ioc);
+
+        // Seed again and trigger marginal +0.5 bp exit (sell primary @ 100.005, buy hedge @ 100.00):
+        // must rest PostOnly (not bypassed) and NOT increment passive_exit_ioc_bypasses!
+        coord.core.reconcile_positions(
+            Decimal::new(2, 1),
+            Decimal::new(-2, 1),
+            t0 + 200,
+            t0 + 200,
+            t0 + 200,
+        );
+        p.set_book(book(t0 + 300, "100.005", "100.025"));
+        h.set_book(book(t0 + 300, "99.99", "100.00"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let passive_exited = coord
+            .step(t0 + 300, None, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(matches!(
+            passive_exited,
+            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+        ));
+        assert_eq!(coord.metrics().passive_exit_ioc_bypasses, 1);
+        let p_orders = p.submitted_orders();
+        assert_eq!(p_orders.len(), 2);
+        assert_eq!(p_orders[1].tif, OrderTimeInForce::PostOnly);
     }
 }

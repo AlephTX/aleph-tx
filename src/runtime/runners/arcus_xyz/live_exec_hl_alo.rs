@@ -38,15 +38,6 @@ pub(super) struct HlAloResolution {
     pub(super) hl_halted: bool,
 }
 
-/// Passive touch price on Hyperliquid so an ALO order rests on our side without crossing.
-pub(super) fn hl_alo_passive_price(hl_is_buy: bool, v: &Valuation) -> Decimal {
-    if hl_is_buy {
-        v.hl.bbo.bid
-    } else {
-        v.hl.bbo.ask
-    }
-}
-
 /// Compute a strictly non-crossing Hyperliquid ALO price, optionally stepping inside a wide HL
 /// spread up to `1 tick` shy of the opposite HL touch while preserving `target_edge_bp` against
 /// Arcus touch so the resting quote sits at `#1` queue priority without crossing.
@@ -156,11 +147,8 @@ pub(super) fn hl_alo_passive_price_for_asset(
     )
 }
 
-/// Whether `execute_sequential_hl_first` should send an `HlTif::Alo` quote for this action.
-///
-/// For `reduce_only` exits, if the live gross close edge at the passive touch is already below
-/// `cfg.exit_bp` (which happens on `max_hold_ms` / Kalman time-stop forced exits), we fall back
-/// to IOC so urgent exits are never delayed by passive waiting.
+/// Whether `execute_sequential_hl_first` should send an `HlTif::Alo` quote (vs IOC).
+/// Falls back to IOC on timed-out/sub-`exit_bp` exits or deep convergence (`ioc_bypass_edge_bps`).
 pub(super) fn should_use_hl_alo(
     ctx: &LiveStaticCtx<'_>,
     v: &Valuation,
@@ -174,10 +162,18 @@ pub(super) fn should_use_hl_alo(
     if !reduce_only {
         return true;
     }
-    let passive_px = hl_alo_passive_price(hl_is_buy, v);
     let (arc_norm, _) = to_normalized_pair(&v.arc, &v.hl, v.hl_rx);
-    passive_leg1_net_edge_bps(hl_is_buy, passive_px, &arc_norm, 0.0)
-        .is_some_and(|edge| edge >= ctx.cfg.exit_bp)
+    let (p_px, c_px) = if hl_is_buy {
+        (v.hl.bbo.bid, v.hl.bbo.ask)
+    } else {
+        (v.hl.bbo.ask, v.hl.bbo.bid)
+    };
+    let rec = &ctx.cfg.oneleg_recovery;
+    let p_ok = passive_leg1_net_edge_bps(hl_is_buy, p_px, &arc_norm, 0.0)
+        .is_some_and(|e| e >= ctx.cfg.exit_bp);
+    p_ok && !rec.should_bypass_passive_exit_to_ioc(passive_leg1_net_edge_bps(
+        hl_is_buy, c_px, &arc_norm, 0.0,
+    ))
 }
 
 /// Compute volume-weighted average fill price from cached WS fills when they cover `confirmed`.

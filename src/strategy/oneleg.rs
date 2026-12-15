@@ -135,6 +135,10 @@ pub struct OneLegRecoveryConfig {
     /// When `true`, step HL ALO quotes inside wide HL spreads up to `1 tick` shy of the opposite
     /// HL touch (strictly non-crossing and bounded by Arcus hedge edge) for `#1` queue priority.
     pub hl_leg1_passive_improve_inside_spread: bool,
+    /// Optional live crossing exit edge threshold (bps, gross before fees) above which normal
+    /// convergence exits bypass HL ALO waiting and cross immediately via IOC to lock in deep
+    /// convergence profit and recycle capital (`None` keeps pure ALO waiting).
+    pub hl_leg1_passive_exit_ioc_bypass_edge_bps: Option<f64>,
     /// Optional economic profit floor (bps, net after 4-leg roundtrip fees against Leg-2 touch)
     /// for Leg-1 IOC entries. When `Some(min_net_bps)`, dynamically adjusts the Leg-1 IOC limit
     /// to the exact break-even + `min_net_bps` price (capped at 35 bp from touch), capturing
@@ -159,6 +163,19 @@ impl OneLegRecoveryConfig {
             } else {
                 self.hl_leg1_passive_entry_enabled
             }
+    }
+
+    /// Whether a deep live crossing exit edge should bypass passive `PostOnly` waiting and cross
+    /// immediately via IOC to bank realized convergence profit and recycle capital.
+    #[must_use]
+    pub fn should_bypass_passive_exit_to_ioc(&self, ioc_exit_edge_bps: Option<f64>) -> bool {
+        let Some(threshold) = self
+            .hl_leg1_passive_exit_ioc_bypass_edge_bps
+            .filter(|v| v.is_finite())
+        else {
+            return false;
+        };
+        ioc_exit_edge_bps.is_some_and(|edge| edge.is_finite() && edge >= threshold)
     }
 
     /// Compute the economic edge-bounded Leg-1 IOC limit price when `leg1_edge_bounded_min_net_bps`
@@ -266,6 +283,7 @@ impl Default for OneLegRecoveryConfig {
             hl_leg1_passive_exit_enabled: false,
             hl_leg1_passive_cancel_edge_floor_bps: 0.5,
             hl_leg1_passive_improve_inside_spread: false,
+            hl_leg1_passive_exit_ioc_bypass_edge_bps: None,
             leg1_edge_bounded_min_net_bps: None,
         }
     }
@@ -762,5 +780,15 @@ mod tests {
         };
         assert!(!off.use_hl_leg1_passive(false));
         assert!(!off.use_hl_leg1_passive(true));
+        assert!(!off.should_bypass_passive_exit_to_ioc(Some(10.0)));
+        let bypass = OneLegRecoveryConfig {
+            hl_leg1_passive_exit_ioc_bypass_edge_bps: Some(2.5),
+            ..Default::default()
+        };
+        assert!(!bypass.should_bypass_passive_exit_to_ioc(Some(2.49)));
+        assert!(bypass.should_bypass_passive_exit_to_ioc(Some(2.5)));
+        assert!(bypass.should_bypass_passive_exit_to_ioc(Some(3.5)));
+        assert!(!bypass.should_bypass_passive_exit_to_ioc(Some(f64::NAN)));
+        assert!(!bypass.should_bypass_passive_exit_to_ioc(None));
     }
 }

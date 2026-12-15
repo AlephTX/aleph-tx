@@ -208,6 +208,11 @@ pub struct PairBasisConfig {
     /// Live edge floor cushion (bps below `exit_bp`) before fast-canceling a resting Post-Only exit.
     #[serde(default = "default_passive_exit_cancel_edge_floor_bps")]
     pub passive_exit_cancel_edge_floor_bps: f64,
+    /// Optional live crossing exit edge threshold (bps, gross before fees) above which normal
+    /// convergence exits bypass `PostOnly` passive waiting and cross immediately via IOC to lock
+    /// in deep convergence profit and rapidly recycle capital (`None` disables bypass).
+    #[serde(default)]
+    pub passive_exit_ioc_bypass_edge_bp: Option<f64>,
     /// Per-slot entry cooldown (ms) armed after an entry experiences an orphan unwind so toxic or
     /// thin-book symbols do not bleed via immediate repeat re-entries (`0` disables; exits exempt).
     #[serde(default = "default_orphan_unwind_cooldown_ms")]
@@ -299,6 +304,12 @@ impl PairBasisConfig {
                 && (0.0..=50.0).contains(&self.passive_exit_cancel_edge_floor_bps),
             "passive_exit_cancel_edge_floor_bps must be finite and in [0, 50]"
         );
+        if let Some(bypass_bp) = self.passive_exit_ioc_bypass_edge_bp {
+            ensure!(
+                bypass_bp.is_finite() && (-50.0..=200.0).contains(&bypass_bp),
+                "passive_exit_ioc_bypass_edge_bp must be finite and in [-50, 200]"
+            );
+        }
         Ok(audit)
     }
 
@@ -436,6 +447,7 @@ pub struct PairBasisMetrics {
     pub signals_exit: u64,
     pub executed_entries: u64,
     pub executed_exits: u64,
+    pub passive_exit_ioc_bypasses: u64,
     pub orphan_unwinds: u64,
     pub cooldown_blocks: u64,
     pub uncertain_halts: u64,

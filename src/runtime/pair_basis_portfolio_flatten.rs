@@ -493,6 +493,7 @@ mod tests {
             passive_exit_wait_ms: 0,
             passive_exit_improve_inside_spread: false,
             passive_exit_cancel_edge_floor_bps: 0.5,
+            passive_exit_ioc_bypass_edge_bp: None,
             orphan_unwind_cooldown_ms: 0,
         };
         let now = SystemClock.now_unix_ms();

@@ -766,6 +766,15 @@ impl ArcusXyzBasisConfig {
             (1..=ARCUS_MAX_DAILY_DMS_FIRES_HARD).contains(&self.dms_max_daily_fires),
             "dms_max_daily_fires must be in 1..={ARCUS_MAX_DAILY_DMS_FIRES_HARD}"
         );
+        if let Some(bypass_bp) = self
+            .oneleg_recovery
+            .hl_leg1_passive_exit_ioc_bypass_edge_bps
+        {
+            ensure!(
+                bypass_bp.is_finite() && (-50.0..=200.0).contains(&bypass_bp),
+                "hl_leg1_passive_exit_ioc_bypass_edge_bps must be finite and in [-50, 200]"
+            );
+        }
         self.to_basis_core_config().validate()?;
         Ok(())
     }

@@ -600,7 +600,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             primary_native_limit,
             hedge_native_limit,
         });
-        let use_passive_first_leg = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
         let (first_buy, first_px, second_buy, second_px, second_step, first_book, second_book) =
             match first_leg {
                 LegRole::Primary => (
@@ -622,6 +621,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     primary_book,
                 ),
             };
+        let passive_eligible = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
+        let use_passive_first_leg = shutdown::should_use_passive_leg1_exit(
+            &self.cfg,
+            first_leg,
+            first_buy,
+            reduce_only,
+            timed_out,
+            eval_primary,
+            hedge_book,
+        );
+        if passive_eligible && !use_passive_first_leg {
+            self.metrics.passive_exit_ioc_bypasses += 1;
+        }
 
         let exec_started = std::time::Instant::now();
         let leg1 = if use_passive_first_leg {
