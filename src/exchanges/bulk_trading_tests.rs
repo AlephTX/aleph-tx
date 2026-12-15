@@ -108,3 +108,39 @@ fn parse_order_response_classifies_filled_resting_rejected_and_ambiguous() {
     let ambig = parse_order_response(&json!({"status":"ok"}), "pred".to_owned());
     assert_eq!(ambig.status, BulkOrderStatus::Uncertain);
 }
+
+#[test]
+fn http_5xx_408_429_classify_as_uncertain_while_deterministic_4xx_rejects() {
+    use reqwest::StatusCode;
+    let body = json!({"error": "upstream timeout"});
+    for code in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+        StatusCode::REQUEST_TIMEOUT,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let rec = classify_http_error_status(code, "pred".to_owned(), &body);
+        assert_eq!(
+            rec.status,
+            BulkOrderStatus::Uncertain,
+            "HTTP {} must be Uncertain, not Rejected",
+            code.as_u16()
+        );
+    }
+    for code in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    ] {
+        let rec = classify_http_error_status(code, "pred".to_owned(), &body);
+        assert_eq!(
+            rec.status,
+            BulkOrderStatus::Rejected,
+            "HTTP {} should remain Rejected",
+            code.as_u16()
+        );
+    }
+}

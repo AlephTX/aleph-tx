@@ -10,8 +10,9 @@ use super::live_exec_hl_alo::{
 use super::live_exec_pair::PairOrderMeta;
 use super::live_exec_seq_helpers::{
     SeqFinishArgs, SeqFollowupSpec, SeqLeg1Dispatch, SeqLeg1Meta, apply_signed_delta,
-    build_seq_typestate_order, dispatch_seq_leg1, finish_sequential_is, log_seq_abort_flatten,
-    resolve_unwind_from_proof, submit_arcus_ioc_followup, submit_hl_ioc_followup,
+    build_seq_typestate_order, clamp_hl_buy_entry_limit_for_caps, dispatch_seq_leg1,
+    finish_sequential_is, log_seq_abort_flatten, resolve_unwind_from_proof,
+    submit_arcus_ioc_followup, submit_hl_ioc_followup, verify_hl_leg1_caps,
 };
 use super::live_exec_seq_recovery::{
     SequentialRecovery, UnsentFollowupExpired, plan_verified_followup,
@@ -194,6 +195,9 @@ pub(crate) async fn execute_sequential_arcus_first(
                     .await
                     {
                         Err(e) if e.is::<UnsentFollowupExpired>() => {
+                            if !recovery.allow_hedge {
+                                return Err(e);
+                            }
                             recovery.allow_hedge = false;
                             continue;
                         }
@@ -335,13 +339,18 @@ pub(crate) async fn execute_sequential_hl_first(
     let hl_raw_limit_px = if use_hl_alo {
         hl_alo_passive_price_for_asset(ctx, v, hl_is_buy, m.reduce_only)
     } else if !m.reduce_only {
-        ctx.cfg.oneleg_recovery.edge_bounded_leg1_ioc_limit(
+        let bounded = ctx.cfg.oneleg_recovery.edge_bounded_leg1_ioc_limit(
             hl_is_buy,
             m.hl_touch,
             m.arc_touch,
             ctx.cfg.total_roundtrip_fee_bps(),
             m.xyz_limit_px,
-        )
+        );
+        if hl_is_buy {
+            clamp_hl_buy_entry_limit_for_caps(ctx, state, m, bounded)
+        } else {
+            bounded
+        }
     } else if !m.timed_out {
         ctx.cfg.oneleg_recovery.edge_bounded_leg1_exit_ioc_limit(
             hl_is_buy,
@@ -353,20 +362,30 @@ pub(crate) async fn execute_sequential_hl_first(
     } else {
         m.xyz_limit_px
     };
-    let hl_order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
-        is_buy: hl_is_buy,
-        limit_price: hl_raw_limit_px,
-        size: m.q,
-        reduce_only: m.reduce_only,
-        time_in_force: hl_tif,
-        client_order_id: Some(m.hl_cloid.clone()),
-    })?;
-    let wire = OrderWire::new(
-        ctx.handles.hl_market.asset_id,
-        &ctx.handles.hl_market.asset,
-        &hl_order,
-    )?;
-    let hl_action = OrderAction::new(vec![wire])?;
+    let (hl_order, hl_action) = match (|| -> Result<(PerpOrder, OrderAction)> {
+        let order = ctx.handles.hl_market.asset.normalize_order(PerpOrder {
+            is_buy: hl_is_buy,
+            limit_price: hl_raw_limit_px,
+            size: m.q,
+            reduce_only: m.reduce_only,
+            time_in_force: hl_tif,
+            client_order_id: Some(m.hl_cloid.clone()),
+        })?;
+        verify_hl_leg1_caps(ctx, state, m, hl_is_buy, &order)?;
+        let wire = OrderWire::new(
+            ctx.handles.hl_market.asset_id,
+            &ctx.handles.hl_market.asset,
+            &order,
+        )?;
+        let action = OrderAction::new(vec![wire])?;
+        Ok((order, action))
+    })() {
+        Ok(pair) => pair,
+        Err(err) => {
+            state.engine.clear_undispatched_in_flight();
+            return Err(err);
+        }
+    };
     tracing::info!(
         symbol = %ctx.cfg.arcus_symbol,
         hl_is_buy,
@@ -741,8 +760,8 @@ pub(crate) async fn execute_sequential_hl_first(
             sent_at_ms,
             arc_halted,
             hl_halted,
-            record_markout: false,
-            record_budget_halt_in_gate: false,
+            record_markout: true,
+            record_budget_halt_in_gate: true,
         },
     )
     .await

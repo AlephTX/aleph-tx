@@ -14,9 +14,12 @@ mod live_reconcile;
 mod live_shutdown;
 pub(crate) mod pegs;
 mod portfolio_config;
+mod portfolio_dispatch;
 mod portfolio_flatten;
 mod portfolio_live;
 mod portfolio_preflight;
+#[cfg(test)]
+mod portfolio_safety_tests;
 mod portfolio_state;
 mod preflight;
 mod risk;

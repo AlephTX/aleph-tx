@@ -66,7 +66,6 @@ impl ArcusXyzPortfolioConfig {
         }
         if let Some(v) = spec.max_notional_usd {
             cfg.max_notional_usd = v;
-            cfg.canary_max_total_notional_usd = cfg.canary_max_total_notional_usd.max(v);
         }
         cfg
     }
@@ -131,6 +130,12 @@ impl ArcusXyzPortfolioConfig {
 
     pub fn validate_canary_caps(&self) -> Result<()> {
         self.validate()?;
+        ensure!(
+            self.portfolio_max_notional_usd <= self.base.canary_max_total_notional_usd + 1e-9,
+            "portfolio_max_notional_usd ({}) exceeds base.canary_max_total_notional_usd ({})",
+            self.portfolio_max_notional_usd,
+            self.base.canary_max_total_notional_usd
+        );
         for spec in &self.symbols {
             self.symbol_config(spec)
                 .validate_canary_caps()

@@ -42,6 +42,7 @@ async fn filled_ack_hedges_arcus_before_hl_reconcile_and_uses_oid_fallback() {
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -154,6 +155,7 @@ async fn non_timed_out_exit_clamps_hl_limit_while_timed_out_keeps_full_slippage(
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let latch = crate::runtime::app_harness::ShutdownLatch::new();
     let sig = Arc::new(Mutex::new("SIGINT"));

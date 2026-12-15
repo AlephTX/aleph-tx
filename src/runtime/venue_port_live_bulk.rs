@@ -113,7 +113,8 @@ impl BulkLivePort {
         )
         .context("missing BULK_ACCOUNT_PUBKEY / ALEPH_MONITOR_BULK_PUBKEY")?
         .to_owned();
-        let info = BulkInfo::new()?;
+        let api_override = env_val(env, &["BULK_API_URL"]).map(str::to_owned);
+        let info = BulkInfo::with_base(api_override.clone())?;
         let markets = info.markets().await?;
         let mkt = markets
             .into_iter()
@@ -125,7 +126,6 @@ impl BulkLivePort {
             spec.market,
             mkt.status
         );
-        let api_override = env_val(env, &["BULK_API_URL"]).map(str::to_owned);
         let trading = if let Some(priv_key) = env_val(
             env,
             &[
@@ -198,7 +198,7 @@ impl VenuePort for BulkLivePort {
             equity_usd: acct.margin.total_margin,
             available_margin_usd: acct.margin.available_margin,
             position_qty: acct.position_for(&self.spec.market),
-            open_orders_count: acct.open_orders_count,
+            open_orders_count: acct.open_orders_for(&self.spec.market),
             observed_at_ms: now_ms,
             is_authoritative: true,
         })
@@ -209,6 +209,11 @@ impl VenuePort for BulkLivePort {
             .trading
             .as_ref()
             .context("BulkLivePort is read-only (no BULK_PRIVATE_KEY configured)")?;
+        ensure!(
+            req.tif == OrderTimeInForce::Ioc,
+            "BulkLivePort currently supports only IOC orders (cancel_order/query_order_terminal not implemented for {:?})",
+            req.tif
+        );
         let px = quantize_price_for_tick(req.limit_price, self.tick_size, req.is_buy);
         let qty = quantize_qty_for_step(req.qty, self.step_size);
         if qty <= Decimal::ZERO {
@@ -257,11 +262,11 @@ impl VenuePort for BulkLivePort {
             .trading
             .as_ref()
             .context("BulkLivePort is read-only (no BULK_PRIVATE_KEY configured)")?;
-        let before = self.info.full_account(&self.account_pubkey).await?;
+        let before = trading.full_account().await?;
         trading
             .cancel_all(std::slice::from_ref(&self.spec.market))
             .await?;
-        Ok(before.open_orders_count)
+        Ok(before.open_orders_for(&self.spec.market))
     }
 
     fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {

@@ -708,6 +708,7 @@ async fn reduce_only_exit_always_closes_surviving_leg2_even_on_adverse_move() {
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let plan = LegOrderPlan {
         first_leg: BasisVenue::Hyperliquid,

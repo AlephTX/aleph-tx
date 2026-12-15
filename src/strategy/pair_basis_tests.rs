@@ -177,11 +177,7 @@ async fn cross_stablecoin_arcus_xyz_blocks_without_fx_and_executes_with_fresh_fx
     let depeg = coord
         .step(
             T0 + 100,
-            Some(FxQuote {
-                primary_usd: 0.995,
-                hedge_usd: 1.0,
-                observed_at_ms: T0 + 100,
-            }),
+            Some(FxQuote::new(0.995, 1.0, T0 + 100)),
             SessionRegime::UsRth,
         )
         .await
@@ -189,15 +185,28 @@ async fn cross_stablecoin_arcus_xyz_blocks_without_fx_and_executes_with_fresh_fx
     assert!(matches!(depeg, PairStepOutcome::Hold { .. }));
     assert_eq!(coord.metrics().fx_blocks, 2);
 
-    // 3. Fresh healthy FX quote permits entry.
-    let ok = coord
+    // 2b. Healthy median FX accompanied by single-venue worst_depeg_bps > 30 bp ALSO blocks!
+    let single_venue_depeg = coord
         .step(
-            T0 + 200,
+            T0 + 150,
             Some(FxQuote {
                 primary_usd: 0.9999,
                 hedge_usd: 1.0,
                 observed_at_ms: T0 + 150,
+                worst_depeg_bps: Some(35.0),
             }),
+            SessionRegime::UsRth,
+        )
+        .await
+        .expect("step single-venue depeg");
+    assert!(matches!(single_venue_depeg, PairStepOutcome::Hold { .. }));
+    assert_eq!(coord.metrics().fx_blocks, 3);
+
+    // 3. Fresh healthy FX quote permits entry.
+    let ok = coord
+        .step(
+            T0 + 200,
+            Some(FxQuote::new(0.9999, 1.0, T0 + 150)),
             SessionRegime::UsRth,
         )
         .await
@@ -473,12 +482,9 @@ async fn cross_stablecoin_unscales_primary_limit_prices_to_native_currency_and_r
         PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1000.0, utc_day_from_ms(T0), None)
             .expect("coord");
 
-    // 1. Future FX timestamp (> now_ms) MUST block entry cleanly.
-    let future_fx = FxQuote {
-        primary_usd: 0.9980,
-        hedge_usd: 1.0,
-        observed_at_ms: T0 + 1,
-    };
+    // 1. Future FX timestamp beyond max_venue_clock_skew_ms MUST block entry cleanly,
+    // while bounded minor NTP skew (<= max_venue_clock_skew_ms) is accepted.
+    let future_fx = FxQuote::new(0.9980, 1.0, T0 + 5_001);
     let blocked = coord
         .step(T0, Some(future_fx), SessionRegime::UsRth)
         .await
@@ -489,15 +495,12 @@ async fn cross_stablecoin_unscales_primary_limit_prices_to_native_currency_and_r
     ));
     assert_eq!(coord.metrics().fx_blocks, 1);
 
-    // 2. Valid non-unit FX (0.9980) MUST unscale primary buy limit back to native USDG (~100.02 * 1.0008 = 100.100016),
+    // 2. Valid non-unit FX (0.9980) with bounded minor future clock skew (+200ms <= 5000ms) MUST
+    // succeed and unscale primary buy limit back to native USDG (~100.02 * 1.0008 = 100.100016),
     // NOT leave it at the scaled USDC value (~99.90)!
     p.push_outcome(SimOrderOutcome::FillFull);
     h.push_outcome(SimOrderOutcome::FillFull);
-    let fx = FxQuote {
-        primary_usd: 0.9980,
-        hedge_usd: 1.0,
-        observed_at_ms: T0,
-    };
+    let fx = FxQuote::new(0.9980, 1.0, T0 + 200);
     let entered = coord
         .step(T0, Some(fx), SessionRegime::UsRth)
         .await
@@ -523,11 +526,7 @@ async fn cross_stablecoin_unscales_primary_limit_prices_to_native_currency_and_r
     h.set_book(book(T0 + 500, "99.78", "99.80"));
     p.push_outcome(SimOrderOutcome::FillFull);
     h.push_outcome(SimOrderOutcome::FillFull);
-    let fx_exit = FxQuote {
-        primary_usd: 0.9980,
-        hedge_usd: 1.0,
-        observed_at_ms: T0 + 500,
-    };
+    let fx_exit = FxQuote::new(0.9980, 1.0, T0 + 500);
     let exited = coord
         .step(T0 + 500, Some(fx_exit), SessionRegime::UsRth)
         .await

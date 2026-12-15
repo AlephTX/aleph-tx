@@ -164,13 +164,7 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         vec![(c0, s0_p, s0_h), (c1, s1_p, s1_h)],
         &opts,
         latch,
-        |_, _, now_ms| {
-            Some(FxQuote {
-                primary_usd: 1.0,
-                hedge_usd: 1.0,
-                observed_at_ms: now_ms,
-            })
-        },
+        |_, _, now_ms| Some(FxQuote::new(1.0, 1.0, now_ms)),
     )
     .await
     .unwrap();
@@ -369,13 +363,7 @@ fn prioritize_slot_indices_demotes_wide_spread_toxic_slots_and_applies_spread_su
         mk_slot("medium_spread", book(9994, 10000), book(10011, 10017)),
         mk_slot("tight_clean", book(9999, 10000), book(10009, 10010)),
     ];
-    let mut fx = |_: &str, _: &str, ts: u64| {
-        Some(FxQuote {
-            primary_usd: 1.0,
-            hedge_usd: 1.0,
-            observed_at_ms: ts,
-        })
-    };
+    let mut fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
     assert_eq!(
         telemetry::prioritize_slot_indices(&coords, now, &mut fx),
         vec![2, 1, 0]

@@ -9,6 +9,7 @@ fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
         Some(Trade {
             source_ms: at,
             price: px,
+            fair_price: px,
             id,
         }),
         NOW,
@@ -150,6 +151,7 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
         slot.observe(
             Some(Trade {
                 price: 1.0,
+                fair_price: 1.0,
                 source_ms: now,
                 id: 42,
             }),
@@ -169,6 +171,7 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let entry = BasisAction::EnterPairIoc {
         direction_arcus_buy: true,
@@ -376,7 +379,7 @@ fn bitstamp_and_okx_supply_independent_usdg_quorum_when_kraken_is_quiet() {
 }
 
 #[test]
-fn fx_quote_for_enforces_two_source_quorum_and_selects_conservative_price() {
+fn fx_quote_for_enforces_two_source_quorum_uses_median_pricing_and_preserves_worst_depeg() {
     let mut snapshot = PegSnapshot::default();
     // Only 1 USDG source -> quorum not met -> None.
     record(&mut snapshot, 1, NOW, 0.9998, 1);
@@ -388,19 +391,38 @@ fn fx_quote_for_enforces_two_source_quorum_and_selects_conservative_price() {
             .is_none()
     );
 
-    // Add 2nd independent USDG source (OKX) with larger depeg -> conservative price selected.
+    // Add 2nd independent USDG source (OKX): valuation multiplier uses unbiased median
+    // (0.9996 for USDG, 0.99995 for USDC), while worst_depeg_bps preserves full 6.0 bp worst excursion.
     record(&mut snapshot, 4, NOW - 2_000, 0.9994, 1);
     let q = snapshot
         .fx_quote_for("USDG", "USDC", NOW, 60_000, 5_000)
         .expect("quorum met");
-    assert!((q.primary_usd - 0.9994).abs() < 1e-12);
-    assert!((q.hedge_usd - 0.9999).abs() < 1e-12);
+    assert!((q.primary_usd - 0.9996).abs() < 1e-12);
+    assert!((q.hedge_usd - 0.99995).abs() < 1e-12);
+    assert!((q.max_depeg_bps() - 6.0).abs() < 1e-9);
     assert_eq!(q.observed_at_ms, NOW - 2_000);
 
-    // Once OKX quote ages past max_age_ms, quorum drops back to 1 -> None.
+    // Add 3rd USDG source (Kraken @ 0.9999) + wide-BBO Bitstamp ticker (0.9960 / 0.9980 ->
+    // worst 40 bp depeg, fair mid 0.9970): 3-source median stays anchored near Kraken/OKX without
+    // jumping to the extreme 0.9960 bid, while max_depeg_bps() still flags the full 40 bp depeg!
+    record(&mut snapshot, 0, NOW, 0.9999, 1);
+    let bs_wide_but_ok = json!({"timestamp":"1700000000","bid":"0.9960","ask":"0.9980"});
+    let bs_trade = decode_bitstamp_ticker(&bs_wide_but_ok).expect("20bp spread accepted");
+    assert!((bs_trade.price - 0.9960).abs() < 1e-12);
+    assert!((bs_trade.fair_price - 0.9970).abs() < 1e-12);
+    snapshot.slots[1].observe(Some(bs_trade), NOW, 5_000);
+    let q3 = snapshot
+        .fx_quote_for("USDG", "USDC", NOW, 60_000, 5_000)
+        .expect("3-source quorum");
+    // Median of [0.9970, 0.9994, 0.9999] is 0.9994 (immune to the 0.9960 extreme bid!).
+    assert!((q3.primary_usd - 0.9994).abs() < 1e-12);
+    // Conservative depeg alarm still reports full 40.0 bp (> 30 bp reduce-only threshold!).
+    assert!((q3.max_depeg_bps() - 40.0).abs() < 1e-9);
+
+    // Once OKX quote ages past max_age_ms, check 2-source quorum drop when only 1 fresh source remains.
     assert!(
         snapshot
-            .fx_quote_for("USDG", "USDC", NOW + 60_000, 60_000, 5_000)
+            .fx_quote_for("USDG", "USDC", NOW + 61_000, 60_000, 5_000)
             .is_none()
     );
 }

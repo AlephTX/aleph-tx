@@ -12,17 +12,21 @@ use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
 use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::adapters::{SharedShmFeedHandle, ShmBookPort};
-use crate::runtime::venue_port::live::{connect_live_port, load_env_files};
+use crate::runtime::venue_port::live::{
+    connect_live_port, load_env_files, validate_live_ports_hl_safety,
+};
 use crate::runtime::venue_port::{PairCapabilityAudit, VenuePort};
 use crate::shm_book::ShmPairFeedConfig;
 use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::pair_basis::{
     FxQuote, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
 };
+use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
 use aleph_domain::{Clock, JournalNs, SystemClock};
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -200,17 +204,63 @@ where
         JournalNs(start_ms.saturating_mul(1_000_000)),
     )?;
 
-    let mut coord = PairBasisCoordinator::new(
+    let daily_loss_path = opts.state_dir.join(format!("{safe_id}.daily_loss.json"));
+    let mut coord = PairBasisCoordinator::new_with_daily_loss_path(
         cfg.clone(),
         primary,
         hedge,
         initial_equity_usd,
         utc_day_from_ms(start_ms),
         Some(journal),
+        Some(daily_loss_path),
     )?;
+
+    let telemetry_sink = TelemetrySink::from_env(&SessionInfo {
+        session_id: format!("pair-basis-{safe_id}-{start_ms}"),
+        network: "mainnet".to_owned(),
+        exchange: "pair_basis".to_owned(),
+        symbol: safe_id.clone(),
+        market_id: 0,
+        account: 0,
+        hedge_account: Some(cfg.hedge.venue.as_str().to_owned()),
+    });
+    let mut last_equity = initial_equity_usd;
+    let mut last_avail = p_acct.available_margin_usd + h_acct.available_margin_usd;
+    let emit_snap =
+        |sink: &Option<TelemetrySink>, coord: &PairBasisCoordinator<P, H>, eq: f64, avail: f64| {
+            let Some(sink) = sink else {
+                return;
+            };
+            let margin_usage = if eq > 0.0 {
+                ((eq - avail).max(0.0) / eq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let m = coord.metrics();
+            sink.snapshot(StrategySnapshot {
+                equity: eq,
+                session_start_equity: initial_equity_usd,
+                available_balance: avail,
+                margin_usage,
+                confirmed_position: (coord.core().inv_primary() + coord.core().inv_hedge())
+                    .abs()
+                    .to_f64()
+                    .unwrap_or(0.0),
+                pending_exposure: coord.open_notional_usd(),
+                total_fees: m.total_est_fees_usd,
+                fill_count: m.executed_entries + m.executed_exits,
+                orders_placed: m.signals_enter + m.signals_exit,
+                orders_rejected: m.orphan_unwinds,
+                daily_loss: Some(coord.daily_loss_snapshot()),
+                defense_regime: Some(if coord.is_halted() { "halt" } else { "normal" }),
+                ..StrategySnapshot::default()
+            });
+        };
+    emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
 
     let started = Instant::now();
     let mut last_reconcile = started;
+    let mut last_snapshot = started;
     let mut consecutive_reconcile_err: u32 = 0;
     let mut consecutive_step_err: u32 = 0;
 
@@ -234,6 +284,7 @@ where
             Ok(_) => {
                 consecutive_step_err = 0;
                 if coord.is_halted() {
+                    emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
                     break "coordinator_halted".to_owned();
                 }
             }
@@ -245,6 +296,10 @@ where
                     error = %err,
                     "pair_basis tick failed"
                 );
+                if coord.is_halted() {
+                    emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
+                    break format!("coordinator_halted:{err}");
+                }
                 if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
                     break format!("step_error_limit:{err}");
                 }
@@ -254,7 +309,11 @@ where
         if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
             last_reconcile = Instant::now();
             match coord.reconcile_from_venues(now_unix_ms()).await {
-                Ok(_) => consecutive_reconcile_err = 0,
+                Ok((pa, ha)) => {
+                    consecutive_reconcile_err = 0;
+                    last_equity = pa.equity_usd + ha.equity_usd;
+                    last_avail = pa.available_margin_usd + ha.available_margin_usd;
+                }
                 Err(err) => {
                     consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
                     tracing::warn!(
@@ -266,10 +325,16 @@ where
                     if coord.is_halted()
                         || consecutive_reconcile_err >= MAX_CONSECUTIVE_RECONCILE_FAILURES
                     {
+                        emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
                         break format!("reconcile_halt:{err}");
                     }
                 }
             }
+        }
+
+        if last_snapshot.elapsed() >= Duration::from_secs(5) {
+            last_snapshot = Instant::now();
+            emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
         }
 
         tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
@@ -284,6 +349,12 @@ where
         );
     }
     let shutdown_res = coord.verify_clean_shutdown(now_unix_ms()).await;
+    emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
+    if let Some(sink) = &telemetry_sink
+        && let Err(err) = sink.stopped().await
+    {
+        tracing::warn!(pair_id = %cfg.pair_id, error = %err, "pair_basis telemetry stop marker failed");
+    }
     let report = PairBasisSessionReport {
         pair_id: cfg.pair_id,
         dry_run: cfg.dry_run,
@@ -336,6 +407,7 @@ pub async fn run_live_canary(
             require_signer
         ),
     )?;
+    validate_live_ports_hl_safety(&[(&cfg.primary, &p_port), (&cfg.hedge, &h_port)])?;
 
     let peg_rx = if audit.requires_cross_stablecoin_peg {
         let initial = pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock).await?;

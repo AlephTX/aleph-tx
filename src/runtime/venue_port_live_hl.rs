@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
-type HlAbstractionCache = BTreeMap<String, (Instant, Option<String>)>;
+type HlAbstractionCache = BTreeMap<String, (Instant, String)>;
 type HlMarketsCache = BTreeMap<String, (Instant, Vec<HlMarket>)>;
 type HlOnlyIsolatedCache = BTreeMap<String, (Instant, HashSet<String>)>;
 type HlAccountSnapCache = BTreeMap<(String, String), (Instant, HlAccountState, Vec<HlOpenOrder>)>;
@@ -90,18 +90,73 @@ async fn cached_validate_agent(
     Ok(())
 }
 
-async fn cached_user_abstraction(info: &HyperliquidInfo, account_address: &str) -> Option<String> {
+async fn cached_user_abstraction(info: &HyperliquidInfo, account_address: &str) -> Result<String> {
     let key = account_address.to_ascii_lowercase();
     let cache = SHARED_HL_ABSTRACTION.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
     let mut g = cache.lock().await;
     if let Some((ts, val)) = g.get(&key)
         && ts.elapsed() < HL_META_CACHE_TTL
     {
-        return val.clone();
+        return Ok(val.clone());
     }
-    let val = info.user_abstraction(account_address).await.ok();
+    let val = info.user_abstraction(account_address).await?;
     g.insert(key, (Instant::now(), val.clone()));
-    val
+    Ok(val)
+}
+
+/// Fail closed when a live port requests HIP-3 `growth_mode` fees but the live exchange asset
+/// does not report `growthMode == "enabled"` (prevents silent 10x fee exposure).
+pub(crate) fn validate_hl_live_growth_mode(
+    tier: &str,
+    market: &str,
+    live_growth_mode: Option<&str>,
+) -> Result<()> {
+    if tier.eq_ignore_ascii_case("growth_mode") {
+        ensure!(
+            live_growth_mode == Some("enabled"),
+            "Hyperliquid market {market} configured with tier='growth_mode' but live growthMode is {live_growth_mode:?} (refusing 10x standard fee exposure)"
+        );
+    }
+    Ok(())
+}
+
+/// Reject portfolios/pairs that combine `>= 2` distinct Hyperliquid-family venues
+/// (`Hyperliquid`, `TradeXyz`, `Entropy`) on the SAME account unless `userAbstraction` is
+/// explicitly in isolated standard/manual DEX mode (`disabled` / `default` / `standard`),
+/// preventing shared `unifiedAccount` / `portfolioMargin` collateral double-counting.
+pub(crate) fn validate_hl_multi_dex_collateral(
+    ports: &[(VenueKind, Option<&str>, Option<&str>)],
+) -> Result<()> {
+    let mut by_acct: BTreeMap<String, (HashSet<VenueKind>, Vec<Option<&str>>)> = BTreeMap::new();
+    for &(venue, acct_opt, mode_opt) in ports {
+        if !matches!(
+            venue,
+            VenueKind::Hyperliquid | VenueKind::TradeXyz | VenueKind::Entropy
+        ) {
+            continue;
+        }
+        let Some(acct) = acct_opt
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let entry = by_acct.entry(acct).or_default();
+        entry.0.insert(venue);
+        entry.1.push(mode_opt);
+    }
+    for (acct, (venues, modes)) in by_acct {
+        if venues.len() < 2 {
+            continue;
+        }
+        for mode in modes {
+            ensure!(
+                matches!(mode, Some("disabled" | "default" | "standard")),
+                "Hyperliquid account {acct} spans multiple DEXs ({venues:?}) with userAbstraction={mode:?}; multi-DEX portfolios require isolated standard/disabled mode to prevent unifiedAccount/portfolioMargin collateral double-counting"
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn cached_perpetual_markets(info: &HyperliquidInfo, dex: &str) -> Result<Vec<HlMarket>> {
@@ -320,7 +375,15 @@ impl HyperliquidLivePort {
                 );
                 (None, None)
             };
-        let user_abstraction = cached_user_abstraction(&info, &account_address).await;
+        let user_abstraction = if require_signer {
+            Some(
+                cached_user_abstraction(&info, &account_address)
+                    .await
+                    .context("failed to query Hyperliquid userAbstraction for live account")?,
+            )
+        } else {
+            cached_user_abstraction(&info, &account_address).await.ok()
+        };
         let markets = cached_perpetual_markets(&info, dex).await?;
         let market = markets
             .into_iter()
@@ -382,6 +445,10 @@ impl HyperliquidLivePort {
 
     pub fn user_abstraction(&self) -> Option<&str> {
         self.user_abstraction.as_deref()
+    }
+
+    pub fn account_address(&self) -> &str {
+        &self.account_address
     }
 
     pub fn has_signer(&self) -> bool {
@@ -658,85 +725,5 @@ impl VenuePort for HyperliquidLivePort {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::exchanges::hyperliquid::MarginSummary;
-
-    fn acct(val: &str, used: &str) -> HlAccountState {
-        HlAccountState {
-            margin_summary: MarginSummary {
-                account_value: val.into(),
-                total_ntl_pos: "0".into(),
-                total_margin_used: used.into(),
-            },
-            asset_positions: Vec::new(),
-            withdrawable: val.into(),
-            time: 1_700_000_000_000,
-        }
-    }
-
-    #[test]
-    fn manual_mode_isolates_hip3_dex_equity_without_double_counting_core() {
-        let core = acct("18.00", "0.0");
-        let xyz = acct("50.45", "5.0");
-        let io = acct("21.92", "2.0");
-
-        let (xyz_eq, xyz_used) =
-            compute_hl_port_equity_and_margin("xyz", Some("disabled"), &core, &xyz, None).unwrap();
-        let (io_eq, io_used) =
-            compute_hl_port_equity_and_margin("io", Some("disabled"), &core, &io, None).unwrap();
-        assert_eq!(xyz_eq, Decimal::new(5045, 2));
-        assert_eq!(xyz_used, Decimal::new(50, 1));
-        assert_eq!(io_eq, Decimal::new(2192, 2));
-        assert_eq!(io_used, Decimal::new(20, 1));
-
-        // Unified account mode aggregates Spot USDC collateral + unrealized PnL.
-        let spot = SpotClearinghouseState {
-            balances: vec![crate::exchanges::hyperliquid::SpotBalance {
-                coin: "USDC".into(),
-                token: 0,
-                total: "100.00".into(),
-                hold: "0".into(),
-            }],
-        };
-        let (uni_eq, _) = compute_hl_port_equity_and_margin(
-            "xyz",
-            Some("unifiedAccount"),
-            &core,
-            &xyz,
-            Some(&spot),
-        )
-        .unwrap();
-        assert_eq!(uni_eq, Decimal::new(10000, 2));
-    }
-
-    #[test]
-    fn shared_nonce_pool_reuses_same_monotonic_pool_per_signer_address() {
-        let p1 = shared_hl_nonce_pool_for_signer("0xAbCd000000000000000000000000000000000001");
-        let p2 = shared_hl_nonce_pool_for_signer("0xabcd000000000000000000000000000000000001");
-        let n1 = p1.next_nonce_now(1_700_000_000_000).unwrap();
-        let n2 = p2.next_nonce_now(1_700_000_000_000).unwrap();
-        assert!(n2 > n1, "shared pool must strictly advance across ports");
-    }
-
-    #[tokio::test]
-    async fn account_cache_invalidation_evicts_target_dex_only() {
-        let addr = "0xdeadbeef00000000000000000000000000000001";
-        let cache = SHARED_HL_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-        {
-            let mut g = cache.lock().await;
-            g.insert(
-                (addr.to_owned(), "xyz".to_owned()),
-                (Instant::now(), acct("50.0", "0.0"), Vec::new()),
-            );
-            g.insert(
-                (addr.to_owned(), "io".to_owned()),
-                (Instant::now(), acct("22.0", "0.0"), Vec::new()),
-            );
-        }
-        invalidate_hl_account_cache(addr, "xyz").await;
-        let g = cache.lock().await;
-        assert!(!g.contains_key(&(addr.to_owned(), "xyz".to_owned())));
-        assert!(g.contains_key(&(addr.to_owned(), "io".to_owned())));
-    }
-}
+#[path = "venue_port_live_hl_tests.rs"]
+mod tests;

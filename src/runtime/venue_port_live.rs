@@ -13,6 +13,7 @@ pub use bulk::BulkLivePort;
 #[cfg(test)]
 pub(crate) use bulk::classify_bulk_order_receipt;
 pub use hl::HyperliquidLivePort;
+pub(crate) use hl::{validate_hl_live_growth_mode, validate_hl_multi_dex_collateral};
 
 use super::adapters::ShmBookPort;
 use super::{
@@ -555,6 +556,47 @@ impl LiveVenuePort {
             Self::Bulk(p) => p.has_signer(),
         }
     }
+
+    pub fn hl_user_abstraction(&self) -> Option<&str> {
+        match self {
+            Self::Hyperliquid(p) => p.user_abstraction(),
+            Self::Arcus(_) | Self::Bulk(_) => None,
+        }
+    }
+
+    pub fn hl_account_address(&self) -> Option<&str> {
+        match self {
+            Self::Hyperliquid(p) => Some(p.account_address()),
+            Self::Arcus(_) | Self::Bulk(_) => None,
+        }
+    }
+
+    pub fn hl_growth_mode(&self) -> Option<&str> {
+        match self {
+            Self::Hyperliquid(p) => p.growth_mode(),
+            Self::Arcus(_) | Self::Bulk(_) => None,
+        }
+    }
+}
+
+/// Validate Hyperliquid HIP-3 `growthMode` fee tier and multi-DEX `userAbstraction` collateral
+/// isolation across a set of live ports (shared by all preflight and live canary entrypoints).
+pub fn validate_live_ports_hl_safety(ports: &[(&VenueMarketSpec, &LiveVenuePort)]) -> Result<()> {
+    let mut multi_dex_entries = Vec::with_capacity(ports.len());
+    for &(spec, port) in ports {
+        if matches!(
+            spec.venue,
+            VenueKind::Hyperliquid | VenueKind::TradeXyz | VenueKind::Entropy
+        ) {
+            validate_hl_live_growth_mode(&spec.tier, &spec.market, port.hl_growth_mode())?;
+        }
+        multi_dex_entries.push((
+            spec.venue,
+            port.hl_account_address(),
+            port.hl_user_abstraction(),
+        ));
+    }
+    validate_hl_multi_dex_collateral(&multi_dex_entries)
 }
 
 #[async_trait]

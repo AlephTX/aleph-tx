@@ -65,7 +65,10 @@ pub(crate) async fn maintain_cancel_lease(
         )
         .await
         {
-            Ok(()) => state.consecutive_lease_errors = 0,
+            Ok(()) => {
+                state.consecutive_lease_errors = 0;
+                state.arcus_order_rate_limited = false;
+            }
             Err(err) => {
                 let err_msg = format!("{err:#}");
                 if looks_like_rate_limit_error(&err_msg) {
@@ -612,7 +615,7 @@ pub(crate) async fn evaluate_budget_and_risk_gates(
             since_start: Duration::from_nanos(elapsed_ns),
             daily_loss_breached: state.daily_loss.risk_scale() <= 0.0,
             dms_valid: lease_ok,
-            rate_budget_allowed: true,
+            rate_budget_allowed: !state.arcus_order_rate_limited && !state.hl_order_rate_limited,
             reduce_only_active: false,
         },
     );

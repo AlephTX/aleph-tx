@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -103,18 +104,30 @@ impl Snapshot {
     }
 }
 
-pub struct BulkInfo(reqwest::Client);
+pub struct BulkInfo {
+    client: reqwest::Client,
+    api_base: String,
+}
 
 impl BulkInfo {
     pub fn new() -> Result<Self> {
-        Ok(Self(
-            reqwest::Client::builder()
+        Self::with_base(None)
+    }
+
+    pub fn with_base(api_base: Option<String>) -> Result<Self> {
+        let base = api_base
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| API.to_owned());
+        Ok(Self {
+            client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("AlephTX/BULK")
                 .build()?,
-        ))
+            api_base: base,
+        })
     }
 
     pub async fn markets(&self) -> Result<Vec<Market>> {
@@ -139,12 +152,12 @@ impl BulkInfo {
 
     /// Query authoritative unsigned `fullAccount` state (margins, positions, open orders, fee tiers).
     pub async fn full_account(&self, pubkey: &str) -> Result<BulkFullAccount> {
-        fetch_full_account(&self.0, API, pubkey).await
+        fetch_full_account(&self.client, &self.api_base, pubkey).await
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        self.0
-            .get(format!("{API}{path}"))
+        self.client
+            .get(format!("{}{path}", self.api_base))
             .query(query)
             .send()
             .await?
@@ -183,6 +196,11 @@ pub struct BulkFullAccount {
     pub margin: BulkAccountMargin,
     pub positions: Vec<BulkPosition>,
     pub open_orders_count: usize,
+    #[serde(default)]
+    pub open_orders_by_symbol: BTreeMap<String, usize>,
+    /// Fail-closed count of open orders whose symbol/coin field was missing or unrecognized.
+    #[serde(default)]
+    pub unattributed_open_orders: usize,
     pub fee_tier: Option<BulkFeeTier>,
     pub authorized_agent_wallets: Vec<String>,
 }
@@ -194,6 +212,20 @@ impl BulkFullAccount {
             .find(|p| p.symbol == symbol)
             .map(|p| p.size)
             .unwrap_or(Decimal::ZERO)
+    }
+
+    /// Open order count attributed to `symbol` (case-insensitive, matching both exact `"BTC-USD"`
+    /// and bare base-ticker `"BTC"` items), conservatively adding any unattributed open orders.
+    pub fn open_orders_for(&self, symbol: &str) -> usize {
+        let norm = symbol.trim().to_ascii_uppercase();
+        let exact = self.open_orders_by_symbol.get(&norm).copied().unwrap_or(0);
+        let bare = norm
+            .split_once('-')
+            .map(|(base, _)| self.open_orders_by_symbol.get(base).copied().unwrap_or(0))
+            .unwrap_or(0);
+        exact
+            .saturating_add(bare)
+            .saturating_add(self.unattributed_open_orders)
     }
 }
 
@@ -222,10 +254,13 @@ pub(crate) async fn fetch_full_account(
         .json()
         .await
         .context("parsing BULK fullAccount JSON")?;
+    parse_full_account(&raw)
+}
 
-    let entry = match &raw {
+pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
+    let entry = match raw {
         Value::Array(arr) => arr.first().context("empty BULK account response")?,
-        Value::Object(_) => &raw,
+        Value::Object(_) => raw,
         _ => bail!("unexpected BULK account JSON type"),
     };
     let acct = entry.get("fullAccount").unwrap_or(entry);
@@ -247,6 +282,10 @@ pub(crate) async fn fetch_full_account(
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
     };
+    ensure!(
+        margin.total_margin.is_finite() && margin.available_margin.is_finite(),
+        "non-finite margin values in BULK fullAccount"
+    );
     let mut positions = Vec::new();
     if let Some(arr) = acct.get("positions").and_then(Value::as_array) {
         for item in arr {
@@ -272,11 +311,36 @@ pub(crate) async fn fetch_full_account(
             });
         }
     }
-    let open_orders_count = acct
-        .get("openOrders")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
+    let mut open_orders_count = 0usize;
+    let mut open_orders_by_symbol: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unattributed_open_orders = 0usize;
+    if let Some(raw_open) = acct.get("openOrders")
+        && !raw_open.is_null()
+    {
+        let arr = raw_open
+            .as_array()
+            .context("unexpected non-array openOrders in BULK fullAccount")?;
+        open_orders_count = arr.len();
+        for item in arr {
+            let inner = item
+                .get("openOrder")
+                .or_else(|| item.get("order"))
+                .unwrap_or(item);
+            let sym = inner
+                .get("symbol")
+                .or_else(|| inner.get("coin"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(s) = sym {
+                *open_orders_by_symbol
+                    .entry(s.to_ascii_uppercase())
+                    .or_insert(0) += 1;
+            } else {
+                unattributed_open_orders += 1;
+            }
+        }
+    }
     let fee_tier = acct
         .get("feeTiers")
         .and_then(Value::as_array)
@@ -302,6 +366,8 @@ pub(crate) async fn fetch_full_account(
         margin,
         positions,
         open_orders_count,
+        open_orders_by_symbol,
+        unattributed_open_orders,
         fee_tier,
         authorized_agent_wallets,
     })
@@ -335,5 +401,59 @@ mod tests {
                 .bbo("NVDA-USD")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn full_account_attributes_open_orders_per_symbol_and_fails_closed_on_unattributed() {
+        let raw = json!({
+            "fullAccount": {
+                "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "positions": [{ "symbol": "BTC-USD", "size": "0.1" }],
+                "openOrders": [
+                    { "symbol": "BTC-USD", "oid": "1" },
+                    { "coin": "ETH-USD", "oid": "2" },
+                    { "symbol": "BTC-USD", "oid": "3" }
+                ]
+            }
+        });
+        let acct = parse_full_account(&raw).expect("parse account");
+        assert_eq!(acct.open_orders_count, 3);
+        assert_eq!(acct.open_orders_for("BTC-USD"), 2);
+        assert_eq!(acct.open_orders_for("ETH-USD"), 1);
+        assert_eq!(acct.open_orders_for("SOL-USD"), 0);
+
+        // Unattributed open order without symbol/coin fails closed across every market!
+        let unattrib = json!({
+            "fullAccount": {
+                "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "openOrders": [{ "oid": "mystery" }]
+            }
+        });
+        let acct2 = parse_full_account(&unattrib).expect("parse unattrib");
+        assert_eq!(acct2.unattributed_open_orders, 1);
+        assert_eq!(acct2.open_orders_for("SOL-USD"), 1);
+
+        // Non-array openOrders must fail closed (never silently report 0 open orders)!
+        let bad_open = json!({
+            "fullAccount": {
+                "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "openOrders": { "BTC-USD": [{"oid": "1"}] }
+            }
+        });
+        assert!(parse_full_account(&bad_open).is_err());
+
+        // Nested order wrapper, mixed case, and bare base-ticker "coin" must match "BTC-USD"!
+        let wrapped = json!({
+            "fullAccount": {
+                "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "openOrders": [
+                    { "order": { "coin": "btc", "oid": "1" } },
+                    { "openOrder": { "symbol": "btc-usd", "oid": "2" } }
+                ]
+            }
+        });
+        let acct3 = parse_full_account(&wrapped).expect("parse wrapped");
+        assert_eq!(acct3.open_orders_for("BTC-USD"), 2);
+        assert_eq!(acct3.open_orders_for("ETH-USD"), 0);
     }
 }

@@ -44,6 +44,7 @@ async fn zero_fill_hl_leg1_avoids_redundant_reconcile_and_meta_asset_ctxs_weight
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -243,6 +244,7 @@ fn should_use_hl_alo_bypasses_passive_wait_on_deep_crossing_exit_edge() {
         gateway: &gateway,
         clock: &clock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     // Selling HL (hl_is_buy=false) to close Arcus short/HL long:
     // Marginal IOC crossing edge: HL bid=100.015 vs Arcus ask=100.01 -> +0.5 bp < 2.5 bp => ALO!

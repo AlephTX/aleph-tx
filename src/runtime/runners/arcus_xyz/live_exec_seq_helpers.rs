@@ -24,7 +24,7 @@ use crate::strategy::arcus_xyz_basis::{
 use crate::strategy::oneleg::BasisVenue;
 use aleph_domain::{Clock, MonotonicNs, VenueId, VenueMarketId};
 use aleph_exec::{DispatchedOrder, ExecutionIntentKind};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::future::Future;
@@ -400,6 +400,111 @@ pub(super) enum SeqLeg1Dispatch<T> {
         res: T,
         exec_started_ns: u64,
     },
+}
+
+/// Clamp a widened BUY IOC HL Leg-1 limit so `edge_bounded_leg1_ioc_limit` never accidentally
+/// pushes a valid `basis_core` quantity over `clip_usd`, `canary_max_order_usd`, or
+/// `dynamic_max_notional_usd`. Never lowers below `m.xyz_limit_px` when `m.q` fits at `m.xyz_limit_px`.
+pub(super) fn clamp_hl_buy_entry_limit_for_caps(
+    ctx: &LiveStaticCtx<'_>,
+    state: &LiveMutableState,
+    m: &PairOrderMeta,
+    raw_px: Decimal,
+) -> Decimal {
+    if m.reduce_only || m.q <= Decimal::ZERO || raw_px <= Decimal::ZERO {
+        return raw_px;
+    }
+    let order_cap_usd = ctx.cfg.canary_max_order_usd.min(ctx.cfg.clip_usd);
+    let total_cap_usd = ctx
+        .cfg
+        .max_notional_usd
+        .min(ctx.cfg.canary_max_total_notional_usd)
+        .min(state.dynamic_max_notional_usd);
+    if !(order_cap_usd.is_finite()
+        && order_cap_usd > 0.0
+        && total_cap_usd.is_finite()
+        && total_cap_usd > 0.0)
+    {
+        return raw_px;
+    }
+    let max_inv = state
+        .engine
+        .inv_arc()
+        .abs()
+        .max(state.engine.inv_xyz().abs());
+    let denom_total = max_inv + m.q;
+    let Some(order_cap_d) = Decimal::from_f64_retain(order_cap_usd) else {
+        return raw_px;
+    };
+    let Some(total_cap_d) = Decimal::from_f64_retain(total_cap_usd) else {
+        return raw_px;
+    };
+    let max_px_order = order_cap_d / m.q;
+    let max_px_total = if denom_total > Decimal::ZERO {
+        total_cap_d / denom_total
+    } else {
+        max_px_order
+    };
+    let clamped = raw_px.min(max_px_order).min(max_px_total);
+    if let Some(decimals) = ctx.handles.hl_market.asset.price_decimals_at(clamped) {
+        let floored = clamped
+            .round_dp_with_strategy(decimals, rust_decimal::RoundingStrategy::ToNegativeInfinity)
+            .normalize();
+        if floored > Decimal::ZERO {
+            return floored;
+        }
+    }
+    clamped
+}
+
+/// Fail-closed order, position, and dynamic equity cap enforcement for HL-first sequential Leg-1.
+pub(super) fn verify_hl_leg1_caps(
+    ctx: &LiveStaticCtx<'_>,
+    state: &LiveMutableState,
+    m: &PairOrderMeta,
+    hl_is_buy: bool,
+    hl_order: &PerpOrder,
+) -> Result<()> {
+    ensure!(
+        hl_order.size
+            <= ctx.cfg.leg_capacity(
+                hl_order.limit_price.max(m.hl_touch),
+                state.engine.inv_xyz(),
+                hl_is_buy,
+                m.reduce_only,
+            ),
+        "normalized leg1 exceeds Hyperliquid order/position cap"
+    );
+    ensure!(
+        hl_order.size
+            <= ctx.cfg.leg_capacity(
+                m.arc_px.max(m.arc_touch),
+                state.engine.inv_arc(),
+                m.direction_arcus_buy,
+                m.reduce_only,
+            ),
+        "normalized leg1 exceeds Arcus order/position cap"
+    );
+    if !m.reduce_only {
+        let max_inv = state
+            .engine
+            .inv_arc()
+            .abs()
+            .max(state.engine.inv_xyz().abs());
+        let projected_open_usd = conservative_projected_exposure_usd(
+            max_inv,
+            hl_order.size,
+            hl_order.limit_price.max(m.arc_px),
+            m.hl_touch.max(m.arc_touch),
+        );
+        ensure!(
+            state.dynamic_max_notional_usd > 0.0
+                && projected_open_usd <= state.dynamic_max_notional_usd + 1e-6,
+            "normalized entry exceeds dynamic equity cap ({projected_open_usd:.2} > {:.2})",
+            state.dynamic_max_notional_usd
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn dispatch_seq_leg1<T, Fut>(

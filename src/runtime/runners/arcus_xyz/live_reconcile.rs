@@ -53,6 +53,10 @@ pub(crate) struct LiveStaticCtx<'a> {
     pub(crate) pegs: tokio::sync::watch::Receiver<super::pegs::PegSnapshot>,
     pub(crate) clock: &'a SystemClock,
     pub(crate) shutdown_done: AtomicBool,
+    /// When `Some`, [`super::live_shutdown::handle_canary_shutdown`] records the shutdown signal
+    /// here and returns immediately so the outer multi-symbol portfolio coordinator executes
+    /// full-portfolio cancellation, verification, and account-wide DMS disarm across ALL slots.
+    pub(crate) defer_shutdown_to_portfolio: Option<std::sync::Mutex<Option<String>>>,
 }
 
 pub(crate) struct LiveMutableState {

@@ -181,6 +181,7 @@ pub async fn run_canary_live(
         gateway: &gateway,
         clock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     // All local startup checks passed; write SessionStart/binding and arm the live cancel lease.
     journal.append(&BasisJournalEvent::SessionStart {

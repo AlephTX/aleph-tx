@@ -13,7 +13,7 @@ use super::preflight::{
     LiveHandles, ensure_account_time, ensure_preflight_tail_risk, maybe_spawn_hl_private_ws,
     validate_flat_start,
 };
-use super::risk::{account_locks, account_scopes};
+use super::risk::{PersistentHaltGate, account_locks, account_scopes};
 use super::venues::{ARCUS_DMS_TRACK_ID, BudgetVenue, tag_venue_err, venue_from_error};
 use super::{parse_networks, read_env, resolve_hl_trading_account, utc_day_from_clock};
 use crate::exchanges::arcus::{
@@ -630,17 +630,25 @@ pub(super) async fn maintain_portfolio_cancel_lease<C: Clock>(
             Ok(()) => {
                 shared.consecutive_lease_errors = 0;
                 shared.last_lease_recovery_mono_ns = None;
+                shared.arcus_order_rate_limited = false;
             }
             Err(err) => {
                 let err_msg = format!("{err:#}");
                 if looks_like_rate_limit_error(&err_msg) {
                     shared.arcus_order_rate_limited = true;
-                    let _ = record_multi_bucket_rate_limit(
+                    let rl_ms = clock.now_unix_ms();
+                    if record_multi_bucket_rate_limit(
                         BudgetVenue::Arcus,
                         "portfolio_cancel_lease_renew",
-                        clock.now_unix_ms(),
+                        rl_ms,
                         &mut shared.order_budget,
-                    );
+                    ) {
+                        let _ = shared.halt_gate.record_halt(
+                            rl_ms as i64,
+                            PersistentHaltGate::classify_error(&err_msg),
+                        );
+                        bail!("portfolio Arcus cancel_lease_renew rate limit halted");
+                    }
                 }
                 tracing::warn!(
                     error = %err,

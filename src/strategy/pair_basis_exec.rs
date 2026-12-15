@@ -1,25 +1,25 @@
 //! Execution & fail-closed shutdown coordinator for [`super::PairBasisConfig`].
 
+#[path = "pair_basis_metrics.rs"]
+mod metrics;
+#[path = "pair_basis_paired.rs"]
+mod paired;
 #[path = "pair_basis_shutdown.rs"]
 mod shutdown;
 
-use super::{
-    FxQuote, PairBasisConfig, PairBasisMetrics, PairLimitContext, PairStepOutcome,
-    protective_unwind_price, scale_book_prices,
-};
-use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
+use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome, scale_book_prices};
+use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot, utc_day_from_ms};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, PairCapabilityAudit, VenueAccountState, VenueOrderReq,
     VenueOrderResult, VenueOrderStatus, VenuePort,
 };
-use crate::strategy::basis_core::{
-    BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, NormalizedLegBook, quantize_step_qty,
-};
+use crate::strategy::basis_core::{BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine};
 use crate::strategy::kalman_basis::SessionRegime;
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use std::path::PathBuf;
 
 /// Exchange-agnostic paired-venue basis coordinator.
 pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
@@ -27,6 +27,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     audit: PairCapabilityAudit,
     core: BasisCoreEngine,
     daily_loss: DailyLossGuard,
+    portfolio_managed_daily_loss: bool,
     journal: Option<ExecutionJournal>,
     pub(super) primary: P,
     pub(super) hedge: H,
@@ -40,12 +41,79 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub fn new(
+        cfg: PairBasisConfig,
+        primary: P,
+        hedge: H,
+        initial_equity_usd: f64,
+        today_utc_day: i32,
+        journal: Option<ExecutionJournal>,
+    ) -> Result<Self> {
+        Self::new_with_daily_loss_path(
+            cfg,
+            primary,
+            hedge,
+            initial_equity_usd,
+            today_utc_day,
+            journal,
+            None,
+        )
+    }
+
+    pub fn new_with_daily_loss_path(
+        cfg: PairBasisConfig,
+        primary: P,
+        hedge: H,
+        initial_equity_usd: f64,
+        today_utc_day: i32,
+        journal: Option<ExecutionJournal>,
+        daily_loss_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        Self::new_inner(
+            cfg,
+            primary,
+            hedge,
+            initial_equity_usd,
+            today_utc_day,
+            journal,
+            daily_loss_path,
+            false,
+        )
+    }
+
+    /// Construct a slot coordinator managed by a portfolio-level deduplicated [`DailyLossGuard`].
+    ///
+    /// Skips per-slot 2-venue daily-loss halts during `reconcile_from_venues` so cross-venue hedged
+    /// PnL moves on shared venues never false-trip a sibling slot while the net portfolio is healthy.
+    pub fn new_for_portfolio(
+        cfg: PairBasisConfig,
+        primary: P,
+        hedge: H,
+        initial_equity_usd: f64,
+        today_utc_day: i32,
+        journal: Option<ExecutionJournal>,
+    ) -> Result<Self> {
+        Self::new_inner(
+            cfg,
+            primary,
+            hedge,
+            initial_equity_usd,
+            today_utc_day,
+            journal,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
         mut cfg: PairBasisConfig,
         primary: P,
         hedge: H,
         initial_equity_usd: f64,
         today_utc_day: i32,
         journal: Option<ExecutionJournal>,
+        daily_loss_path: Option<PathBuf>,
+        portfolio_managed_daily_loss: bool,
     ) -> Result<Self> {
         // Sync live exchange sizing metadata from connected VenuePorts so coarse TOML defaults
         // can never generate cross-venue precision-mismatch stubs.
@@ -74,7 +142,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             * Decimal::new(5, 1);
         let core = BasisCoreEngine::new(core_cfg, constraints)?;
         let daily_loss = DailyLossGuard::open(
-            None,
+            daily_loss_path,
             cfg.daily_loss_limit_pct,
             initial_equity_usd,
             today_utc_day,
@@ -84,6 +152,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             audit,
             core,
             daily_loss,
+            portfolio_managed_daily_loss,
             journal,
             primary,
             hedge,
@@ -128,6 +197,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     pub fn core(&self) -> &BasisCoreEngine {
         &self.core
+    }
+
+    pub fn daily_loss_snapshot(&self) -> DailyLossSnapshot {
+        self.daily_loss.snapshot()
     }
 
     pub fn effective_exit_bp(&self, now_ms: u64) -> f64 {
@@ -177,10 +250,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, now_ms);
-        let total_eq = p_acct.equity_usd + h_acct.equity_usd;
-        if let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(now_ms)) {
-            self.halted = true;
-            return Err(err);
+        if !self.portfolio_managed_daily_loss {
+            let total_eq = p_acct.equity_usd + h_acct.equity_usd;
+            if let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(now_ms)) {
+                self.halted = true;
+                return Err(err);
+            }
         }
         Ok((p_acct, h_acct))
     }
@@ -469,309 +544,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
     }
 
-    fn clear_in_flight_no_fill(&mut self, now_ms: u64) {
+    pub(super) fn clear_in_flight_no_fill(&mut self, now_ms: u64) {
         self.core
             .reconcile_positions(self.core.inv_primary(), self.core.inv_hedge(), 0, 0, now_ms);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_single_reduce(
-        &mut self,
-        leg: LegRole,
-        is_buy: bool,
-        qty: Decimal,
-        limit_price: Decimal,
-        primary_rx_ms: u64,
-        hedge_rx_ms: u64,
-        now_ms: u64,
-    ) -> Result<PairStepOutcome> {
-        if self.cfg.dry_run {
-            self.clear_in_flight_no_fill(now_ms);
-            return Ok(PairStepOutcome::ShadowSignal {
-                action_kind: match leg {
-                    LegRole::Primary => "emergency_reduce_primary",
-                    LegRole::Hedge => "emergency_reduce_hedge",
-                },
-                raw_edge_bp: None,
-                req_edge_bp: None,
-                qty: Some(qty),
-            });
-        }
-        let res = self
-            .dispatch_leg(
-                leg,
-                is_buy,
-                qty,
-                limit_price,
-                OrderTimeInForce::Ioc,
-                true,
-                now_ms,
-            )
-            .await?;
-        if res.status == VenueOrderStatus::UncertainTimeout {
-            self.halted = true;
-            self.metrics.uncertain_halts += 1;
-            return Ok(PairStepOutcome::HaltedUncertain {
-                client_order_id: res.client_order_id,
-                leg,
-                reason: res.reason.unwrap_or_else(|| "uncertain_timeout".to_owned()),
-            });
-        }
-        let delta = if is_buy {
-            res.filled_qty
-        } else {
-            -res.filled_qty
-        };
-        let (p_inv, h_inv) = match leg {
-            LegRole::Primary => (self.core.inv_primary() + delta, self.core.inv_hedge()),
-            LegRole::Hedge => (self.core.inv_primary(), self.core.inv_hedge() + delta),
-        };
-        self.core
-            .reconcile_positions(p_inv, h_inv, primary_rx_ms, hedge_rx_ms, now_ms);
-        Ok(PairStepOutcome::SingleLegReduced {
-            leg,
-            filled: res.filled_qty,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_paired_order(
-        &mut self,
-        kind: &'static str,
-        direction_primary_buy: bool,
-        qty: Decimal,
-        primary_native_limit: Decimal,
-        hedge_native_limit: Decimal,
-        reduce_only: bool,
-        timed_out: bool,
-        primary_price_scale: Decimal,
-        primary_book: &NormalizedLegBook,
-        eval_primary: &NormalizedLegBook,
-        hedge_book: &NormalizedLegBook,
-        now_ms: u64,
-    ) -> Result<PairStepOutcome> {
-        let first_leg = self.resolved_first_leg();
-        let second_leg = first_leg.other();
-        let effective_exit_bp = self.effective_exit_bp(now_ms);
-        let (primary_limit_px, hedge_limit_px) = self.cfg.bound_pair_limits(PairLimitContext {
-            first_leg,
-            direction_primary_buy,
-            reduce_only,
-            timed_out,
-            effective_exit_bp,
-            eval_primary,
-            hedge_book,
-            primary_price_scale,
-            primary_native_limit,
-            hedge_native_limit,
-        });
-        let (first_buy, first_px, second_buy, second_px, second_step, first_book, second_book) =
-            match first_leg {
-                LegRole::Primary => (
-                    direction_primary_buy,
-                    primary_limit_px,
-                    !direction_primary_buy,
-                    hedge_limit_px,
-                    self.cfg.hedge.step_size,
-                    primary_book,
-                    hedge_book,
-                ),
-                LegRole::Hedge => (
-                    !direction_primary_buy,
-                    hedge_limit_px,
-                    direction_primary_buy,
-                    primary_limit_px,
-                    self.cfg.primary.step_size,
-                    hedge_book,
-                    primary_book,
-                ),
-            };
-        let passive_eligible = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
-        let use_passive_first_leg = shutdown::should_use_passive_leg1_exit(
-            &self.cfg,
-            first_leg,
-            first_buy,
-            reduce_only,
-            timed_out,
-            eval_primary,
-            hedge_book,
-        );
-        if passive_eligible && !use_passive_first_leg {
-            self.metrics.passive_exit_ioc_bypasses += 1;
-        }
-
-        let exec_started = std::time::Instant::now();
-        let leg1 = if use_passive_first_leg {
-            self.dispatch_passive_leg1_exit(
-                first_leg,
-                first_buy,
-                qty,
-                reduce_only,
-                first_book,
-                second_book,
-                primary_price_scale,
-                effective_exit_bp,
-                now_ms,
-            )
-            .await?
-        } else {
-            self.dispatch_leg(
-                first_leg,
-                first_buy,
-                qty,
-                first_px,
-                OrderTimeInForce::Ioc,
-                reduce_only,
-                now_ms,
-            )
-            .await?
-        };
-        let post_leg1_ms = now_ms
-            .saturating_add(u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        if leg1.status == VenueOrderStatus::UncertainTimeout {
-            self.halted = true;
-            self.metrics.uncertain_halts += 1;
-            return Ok(PairStepOutcome::HaltedUncertain {
-                client_order_id: leg1.client_order_id,
-                leg: first_leg,
-                reason: leg1.reason.unwrap_or_else(|| "leg1_uncertain".to_owned()),
-            });
-        }
-        if leg1.filled_qty <= Decimal::ZERO {
-            self.clear_in_flight_no_fill(post_leg1_ms);
-            return Ok(PairStepOutcome::Hold {
-                reason: format!("leg1_{}_zero_fill", first_leg.as_str()),
-            });
-        }
-
-        let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
-        let mut second_filled = Decimal::ZERO;
-        let mut second_avg_px = None;
-        if hedge_qty > Decimal::ZERO {
-            let leg2 = self
-                .dispatch_leg(
-                    second_leg,
-                    second_buy,
-                    hedge_qty,
-                    second_px,
-                    OrderTimeInForce::Ioc,
-                    reduce_only,
-                    post_leg1_ms,
-                )
-                .await?;
-            if leg2.status == VenueOrderStatus::UncertainTimeout {
-                self.halted = true;
-                self.metrics.uncertain_halts += 1;
-                return Ok(PairStepOutcome::HaltedUncertain {
-                    client_order_id: leg2.client_order_id,
-                    leg: second_leg,
-                    reason: leg2.reason.unwrap_or_else(|| "leg2_uncertain".to_owned()),
-                });
-            }
-            second_filled = leg2.filled_qty;
-            second_avg_px = leg2.avg_fill_price;
-        }
-
-        let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
-        let mut orphan_unwound = Decimal::ZERO;
-        if residual > self.dust_qty {
-            let unwind_ms = now_ms.saturating_add(
-                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
-            let live_first_book = self
-                .fetch_fresh_leg_book_for_unwind(first_leg, unwind_ms)
-                .await;
-            let unwind_book = live_first_book.as_ref().unwrap_or(first_book);
-            let unwind_px = protective_unwind_price(
-                unwind_book,
-                !first_buy,
-                self.cfg.orphan_unwind_slippage_bps,
-            )?;
-            let unwind = self
-                .dispatch_leg(
-                    first_leg,
-                    !first_buy,
-                    residual,
-                    unwind_px,
-                    OrderTimeInForce::Ioc,
-                    true,
-                    unwind_ms,
-                )
-                .await?;
-            if unwind.status == VenueOrderStatus::UncertainTimeout {
-                self.halted = true;
-                self.metrics.uncertain_halts += 1;
-                return Ok(PairStepOutcome::HaltedUncertain {
-                    client_order_id: unwind.client_order_id,
-                    leg: first_leg,
-                    reason: unwind
-                        .reason
-                        .unwrap_or_else(|| "unwind_uncertain".to_owned()),
-                });
-            }
-            orphan_unwound = unwind.filled_qty;
-            residual = (residual - orphan_unwound).max(Decimal::ZERO);
-            self.metrics.orphan_unwinds += 1;
-            if !reduce_only && self.cfg.orphan_unwind_cooldown_ms > 0 {
-                self.entry_cooldown_until_ms = self
-                    .entry_cooldown_until_ms
-                    .max(unwind_ms.saturating_add(self.cfg.orphan_unwind_cooldown_ms));
-            }
-        }
-
-        let exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let done_ms = now_ms.saturating_add(exec_ms);
-        let realized_edge_bps = shutdown::compute_realized_pair_edge_bps(
-            first_leg,
-            first_buy,
-            leg1.avg_fill_price,
-            second_avg_px,
-            primary_price_scale,
-        );
-        let (est_cycle_fee_bps, est_fee_usd) = shutdown::estimate_cycle_fees(
-            &self.cfg,
-            first_leg,
-            use_passive_first_leg,
-            (leg1.filled_qty, second_filled, orphan_unwound),
-            (leg1.avg_fill_price, second_avg_px, self.last_mid_px),
-        );
-        self.metrics.total_est_fees_usd += est_fee_usd;
-        if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {
-            self.metrics.passive_exit_fills += 1;
-        }
-        let net_first = leg1.filled_qty - orphan_unwound;
-        let first_signed = if first_buy { net_first } else { -net_first };
-        let second_signed = if second_buy {
-            second_filled
-        } else {
-            -second_filled
-        };
-        let (dp, dh) = match first_leg {
-            LegRole::Primary => (first_signed, second_signed),
-            LegRole::Hedge => (second_signed, first_signed),
-        };
-        self.core.reconcile_positions(
-            self.core.inv_primary() + dp,
-            self.core.inv_hedge() + dh,
-            primary_book.receipt_ms,
-            hedge_book.receipt_ms,
-            done_ms,
-        );
-
-        Ok(PairStepOutcome::PairedExecuted {
-            kind,
-            first_leg,
-            first_leg_passive: use_passive_first_leg,
-            first_filled: leg1.filled_qty,
-            second_filled,
-            orphan_unwound,
-            residual,
-            first_avg_px: leg1.avg_fill_price,
-            second_avg_px,
-            realized_edge_bps,
-            est_cycle_fee_bps,
-            est_fee_usd,
-            exec_ms,
-        })
     }
 }

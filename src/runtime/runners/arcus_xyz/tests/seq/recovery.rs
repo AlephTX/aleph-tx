@@ -36,6 +36,7 @@ async fn confirmed_followup_needs_fresh_books_for_hedging_and_none_for_zero_fill
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let plan = LegOrderPlan {
         first_leg: BasisVenue::Arcus,
@@ -218,6 +219,7 @@ async fn check_hl_first_unwind(block_unwind_signer: bool) {
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -376,6 +378,7 @@ async fn check_arcus_first_unwind(fault: ArcusFirstFault) {
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -503,6 +506,7 @@ async fn expired_hedge_deadline_never_reuses_pre_leg1_quote_without_protection_r
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let plan = LegOrderPlan {
         first_leg: BasisVenue::Hyperliquid,
@@ -583,6 +587,7 @@ async fn seq_and_pair_typestate_exposure_is_unclamped_and_values_at_ref_touch() 
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,

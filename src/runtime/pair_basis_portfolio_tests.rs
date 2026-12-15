@@ -756,13 +756,7 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
         vec![s0, s1, s2],
         &opts,
         latch,
-        |_, _, now_ms| {
-            Some(FxQuote {
-                primary_usd: 1.0,
-                hedge_usd: 1.0,
-                observed_at_ms: now_ms,
-            })
-        },
+        |_, _, now_ms| Some(FxQuote::new(1.0, 1.0, now_ms)),
     )
     .await
     .unwrap();

@@ -565,13 +565,11 @@ impl BulkTrading {
             }
         };
         if !status_code.is_success() {
-            return Ok(BulkOrderReceipt {
-                order_id: predicted_oid,
-                status: BulkOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_price: None,
-                reason: Some(format!("http_{}:{body}", status_code.as_u16())),
-            });
+            return Ok(classify_http_error_status(
+                status_code,
+                predicted_oid,
+                &body,
+            ));
         }
         Ok(parse_order_response(&body, predicted_oid))
     }
@@ -598,6 +596,29 @@ impl BulkTrading {
             bail!("BULK cancelAll failed: {body}");
         }
         Ok(())
+    }
+}
+
+/// Fail-closed HTTP error classification for signed BULK order submission:
+/// `5xx`, `408`, and `429` leave wire execution state unknown (`Uncertain`), whereas deterministic
+/// `4xx` validation/auth errors are `Rejected`.
+pub(crate) fn classify_http_error_status(
+    status_code: reqwest::StatusCode,
+    predicted_oid: String,
+    body: &Value,
+) -> BulkOrderReceipt {
+    let code = status_code.as_u16();
+    let status = if status_code.is_server_error() || code == 408 || code == 429 {
+        BulkOrderStatus::Uncertain
+    } else {
+        BulkOrderStatus::Rejected
+    };
+    BulkOrderReceipt {
+        order_id: predicted_oid,
+        status,
+        filled_qty: Decimal::ZERO,
+        avg_price: None,
+        reason: Some(format!("http_{code}:{body}")),
     }
 }
 

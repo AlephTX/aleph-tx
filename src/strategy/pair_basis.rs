@@ -16,7 +16,8 @@ mod passive;
 mod tests;
 
 use crate::runtime::venue_port::{
-    LegRole, PairCapabilityAudit, VenueMarketSpec, audit_pair_capabilities, pair_leg_constraints,
+    LegRole, PairCapabilityAudit, VenueKind, VenueMarketSpec, audit_pair_capabilities,
+    pair_leg_constraints,
 };
 use crate::strategy::basis_core::{
     BasisCoreConfig, BasisLegConstraints, BasisToxicityGuardConfig, FundingSettlementConfig,
@@ -75,9 +76,23 @@ pub struct FxQuote {
     pub primary_usd: f64,
     pub hedge_usd: f64,
     pub observed_at_ms: u64,
+    /// Optional worst-case single-venue conservative depeg (bps) across fresh peg sources so
+    /// median pricing stays unbiased while depeg circuit breakers remain maximally conservative.
+    #[serde(default)]
+    pub worst_depeg_bps: Option<f64>,
 }
 
 impl FxQuote {
+    #[must_use]
+    pub fn new(primary_usd: f64, hedge_usd: f64, observed_at_ms: u64) -> Self {
+        Self {
+            primary_usd,
+            hedge_usd,
+            observed_at_ms,
+            worst_depeg_bps: None,
+        }
+    }
+
     pub fn ratio_primary_to_hedge(&self) -> Option<f64> {
         if self.primary_usd.is_finite()
             && self.hedge_usd.is_finite()
@@ -93,10 +108,14 @@ impl FxQuote {
     pub fn max_depeg_bps(&self) -> f64 {
         let p = (self.primary_usd - 1.0).abs() * 10_000.0;
         let h = (self.hedge_usd - 1.0).abs() * 10_000.0;
-        if p.is_finite() && h.is_finite() {
-            p.max(h)
-        } else {
-            f64::INFINITY
+        if !(p.is_finite() && h.is_finite()) {
+            return f64::INFINITY;
+        }
+        let base = p.max(h);
+        match self.worst_depeg_bps {
+            Some(w) if w.is_finite() && w >= 0.0 => base.max(w),
+            Some(_) => f64::INFINITY,
+            None => base,
         }
     }
 }
@@ -313,6 +332,17 @@ impl PairBasisConfig {
             self.passive_exit_wait_ms <= 60_000,
             "passive_exit_wait_ms must be <= 60_000 ms"
         );
+        let first_venue = match self
+            .first_leg_override
+            .unwrap_or(audit.recommended_first_leg)
+        {
+            LegRole::Primary => self.primary.venue,
+            LegRole::Hedge => self.hedge.venue,
+        };
+        ensure!(
+            !(self.passive_exit_wait_ms > 0 && first_venue == VenueKind::Bulk),
+            "passive_exit_wait_ms > 0 is unsupported when resolved first leg is BULK (cancel_order/query_order_terminal not implemented)"
+        );
         ensure!(
             self.passive_exit_cancel_edge_floor_bps.is_finite()
                 && (0.0..=50.0).contains(&self.passive_exit_cancel_edge_floor_bps),
@@ -385,7 +415,7 @@ impl PairBasisConfig {
                 Some("missing_cross_stablecoin_fx_quote".to_owned()),
             ));
         };
-        if fx.observed_at_ms > now_ms {
+        if fx.observed_at_ms > now_ms.saturating_add(self.max_venue_clock_skew_ms) {
             return Ok((Decimal::ONE, Some("future_cross_stablecoin_fx".to_owned())));
         }
         let age_ms = now_ms.saturating_sub(fx.observed_at_ms);

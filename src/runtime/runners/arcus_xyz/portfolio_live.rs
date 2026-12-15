@@ -10,14 +10,12 @@ use super::budget::{
     build_multi_bucket_order_budget, flush_due_markouts, record_multi_bucket_rate_limit,
 };
 use super::corporate_actions::{CorporateActionTracker, corporate_action_http_client};
-use super::live_exec::{DispatchLoopStep, ShutdownSignalProbe, dispatch_live_action};
-use super::live_gates::{
-    check_adl_delta_gate, check_hl_policy_gate, check_oracle_gate, check_tail_risk_gate,
-    evaluate_budget_and_risk_gates,
-};
-use super::live_reconcile::{LiveMutableState, LiveStaticCtx};
+use super::live_exec::ShutdownSignalProbe;
 use super::live_shutdown::finish_post_lease_result;
 use super::portfolio_config::ArcusXyzPortfolioConfig;
+use super::portfolio_dispatch::{
+    PortfolioSlotStep, dispatch_chosen_portfolio_slot, sync_portfolio_mtm_equity,
+};
 use super::portfolio_preflight::{
     handle_portfolio_shutdown, load_portfolio_and_preflight, maintain_portfolio_cancel_lease,
 };
@@ -28,14 +26,13 @@ use super::portfolio_state::{
 };
 use super::preflight::LiveHandles;
 use super::risk::{
-    EquityBasis, MtmStopStore, PersistentHaltGate, open_live_daily_loss, persist_mtm_stop,
+    MtmStopStore, PersistentHaltGate, open_live_daily_loss, persist_mtm_stop,
     update_dynamic_equity_cap,
 };
 use super::venues::{
     ARCUS_DMS_TRACK_ID, ShmBookFeed, Valuation, VenueSnapshot, fetch_rest_books, venue_from_error,
 };
 use super::{append_path_suffix, effective_halt_state_path, parse_networks, utc_day_from_clock};
-use crate::daily_loss::DailyLossGuard;
 use crate::execution::PreTradeRiskPipeline;
 use crate::order_budget::looks_like_rate_limit_error;
 use crate::runtime::app_harness::{
@@ -60,7 +57,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -169,6 +166,13 @@ pub async fn run_portfolio_canary(
         if let Some(stop) = stored_mtm.as_ref() {
             engine.restore_mtm_stop(stop.clone());
         }
+        if engine.update_mtm_equity(session_eq) {
+            persist_mtm_stop(&engine, &mut mtm_store)?;
+            let reason = format!("mtm_equity_stop_loss_at_startup: session_eq={session_eq:.4}");
+            halt_gate.record_sticky_breach(init_ms as i64, reason.clone())?;
+            anyhow::bail!("{reason}");
+        }
+        persist_mtm_stop(&engine, &mut mtm_store)?;
         engine.reconcile_positions(Decimal::ZERO, Decimal::ZERO, init_ms, init_ms, init_ms);
         let mut corp_tracker =
             CorporateActionTracker::new(corp_http.clone(), arc_net.base_url(), &rs.cfg);
@@ -513,6 +517,32 @@ async fn run_portfolio_loop(
 
         if let Ok((eq, _, _)) = shared.basis.total_equity(batch.hl_equity, &mids) {
             shared.session_eq = eq;
+            let mtm_breached = sync_portfolio_mtm_equity(
+                slots,
+                &mut shared.mtm_store,
+                &mut shared.halt_gate,
+                eq,
+                eval_now_ms,
+            )?;
+            if mtm_breached {
+                for slot in slots.iter_mut() {
+                    slot.engine.clear_undispatched_in_flight();
+                }
+                let ids = slot_shutdown_ids(slots);
+                let _ = handle_portfolio_shutdown(
+                    "mtm_equity_stop_loss",
+                    p_cfg,
+                    handles,
+                    &ids,
+                    journal,
+                    exposure_ledger,
+                    &mut shared.dms_supervisor,
+                    shutdown_done,
+                    clock,
+                )
+                .await;
+                anyhow::bail!("portfolio MTM equity stop-loss breached: session_eq={eq:.4}");
+            }
             if let Err(err) = shared.daily_loss.check(eq, utc_day_from_clock(clock)) {
                 let _ = shared.halt_gate.record_sticky_breach(
                     eval_now_ms as i64,
@@ -547,210 +577,54 @@ async fn run_portfolio_loop(
                 slot_actions[chosen_idx].take(),
             )
         {
-            let slot_sym = slots[chosen_idx].cfg.arcus_symbol.clone();
-            let slot_mid_id = slots[chosen_idx].arc_market.market_id;
-            let pre_inv_arc = slots[chosen_idx].engine.inv_arc();
-            let pre_inv_xyz = slots[chosen_idx].engine.inv_xyz();
-            let other_arc_pnl = shared.basis.other_arc_pnl_usd(slot_mid_id, &mids)?;
-            let slot_tracker = shared.basis.tracker_clone(slot_mid_id);
-
-            handles.arc_market = slots[chosen_idx].arc_market.clone();
-            handles.hl_market = slots[chosen_idx].hl_market.clone();
-            let slot_cfg = slots[chosen_idx].cfg.clone();
-
-            let slot_ctx = LiveStaticCtx {
+            match dispatch_chosen_portfolio_slot(
+                p_cfg,
                 handles,
-                cfg: &slot_cfg,
+                slots,
+                chosen_idx,
+                shared,
+                val,
+                action,
+                &mids,
+                total_notional_usd,
+                arc_eq_cur,
+                hl_eq_cur,
+                batch.fetched_mono_ns,
+                eval_now_ms,
+                lease_ok,
                 journal,
-                exposure_ledger: Arc::clone(exposure_ledger),
+                exposure_ledger,
                 telemetry,
                 session_start_equity,
                 gateway,
-                pegs: pegs.clone(),
+                pegs,
+                probe,
+                &mut hb_tracker,
                 clock,
-                shutdown_done: AtomicBool::new(false),
-            };
-            let placeholder_engine = ArcusXyzBasisEngine::new(slot_cfg.clone())?;
-            let slot_engine = std::mem::replace(&mut slots[chosen_idx].engine, placeholder_engine);
-            let slot_shm = slots[chosen_idx].shm_feed.take();
-            let slot_markouts = std::mem::take(&mut slots[chosen_idx].pending_markouts);
-            let slot_last_arc = slots[chosen_idx].last_arc_snap.take();
-            let shared_daily_loss = std::mem::replace(
-                &mut shared.daily_loss,
-                DailyLossGuard::open(
-                    None,
-                    base.daily_loss_limit_pct,
-                    shared.session_eq,
-                    utc_day_from_clock(clock),
-                )?,
-            );
-            let shared_halt_gate =
-                std::mem::replace(&mut shared.halt_gate, PersistentHaltGate::open(None)?);
-            let shared_mtm = std::mem::replace(&mut shared.mtm_store, MtmStopStore::open(base));
-            let shared_dms = std::mem::replace(
-                &mut shared.dms_supervisor,
-                build_dms_supervisor(DmsLeaseSpec {
-                    track_id: ARCUS_DMS_TRACK_ID,
-                    venue_id: VenueId::ARCUS,
-                    account_index: handles.arc_account_index,
-                    market_id: None,
-                    policy: base.dms_preset.policy(),
-                    max_daily_fires: base.dms_max_daily_fires,
-                    today_utc_day: utc_day_from_clock(clock),
-                })?,
-            );
-            let shared_budget = std::mem::replace(
-                &mut shared.order_budget,
-                build_multi_bucket_order_budget(base)?,
-            );
-            let shared_pipeline = std::mem::replace(
-                &mut shared.risk_pipeline,
-                PreTradeRiskPipeline::new(p_cfg.portfolio_max_notional_usd)?,
-            );
-
-            let mut tmp_state = LiveMutableState {
-                shm_feed: slot_shm,
-                engine: slot_engine,
-                basis: EquityBasis::for_portfolio_slot(
-                    base.allocated_capital_usd,
-                    base.daily_loss_limit_pct,
-                    shared.basis.initial_hl_equity,
-                    slot_tracker,
-                    other_arc_pnl,
-                ),
-                daily_loss: shared_daily_loss,
-                halt_gate: shared_halt_gate,
-                mtm_store: shared_mtm,
-                dms_supervisor: shared_dms,
-                order_budget: shared_budget,
-                risk_pipeline: shared_pipeline,
-                session_eq: shared.session_eq,
-                dynamic_max_notional_usd: p_cfg.portfolio_max_notional_usd,
-                consecutive_poll_errors: shared.consecutive_poll_errors,
-                consecutive_lease_errors: shared.consecutive_lease_errors,
-                consecutive_residual_rejects: shared.consecutive_residual_rejects,
-                last_arc_snap: slot_last_arc,
-                cached_account: Some((val.account.clone(), batch.fetched_mono_ns)),
-                arcus_order_rate_limited: shared.arcus_order_rate_limited,
-                hl_order_rate_limited: shared.hl_order_rate_limited,
-                pending_markouts: slot_markouts,
-                last_snapshot_mono_ns: None,
-                process_started_mono_ns: shared.process_started_mono_ns,
-                skip_basis_persist: true,
-            };
-
-            let skip_gates = check_tail_risk_gate(
-                &slot_ctx,
-                &mut tmp_state,
-                &val,
-                &action,
-                eval_now_ms,
-                lease_ok,
-                false,
             )
             .await?
-                || check_adl_delta_gate(
-                    &slot_ctx,
-                    &mut tmp_state,
-                    &val,
-                    &action,
-                    eval_now_ms,
-                    lease_ok,
-                )
-                .await?
-                || check_oracle_gate(
-                    &slot_ctx,
-                    &mut tmp_state,
-                    &val,
-                    &action,
-                    eval_now_ms,
-                    lease_ok,
-                    false,
-                )
-                .await?
-                || check_hl_policy_gate(
-                    &slot_ctx,
-                    &mut tmp_state,
-                    &val,
-                    &action,
-                    eval_now_ms,
-                    lease_ok,
-                    false,
-                )
-                .await?;
-            let skip_for_budget = if skip_gates {
-                true
-            } else {
-                evaluate_budget_and_risk_gates(
-                    &slot_ctx,
-                    &mut tmp_state,
-                    &val,
-                    &action,
-                    eval_now_ms,
-                    lease_ok,
-                )
-                .await?
-            };
-            let dispatch_res = if !skip_for_budget {
-                hb_tracker.record_dispatch();
-                tracing::info!(
-                    symbol = %slot_sym,
-                    portfolio_notional_usd = (total_notional_usd * 100.0).round() / 100.0,
-                    "portfolio_dispatch_slot"
-                );
-                Some(
-                    dispatch_live_action(
-                        &slot_ctx,
-                        &mut tmp_state,
-                        &val,
-                        action,
-                        eval_now_ms,
-                        lease_ok,
-                        probe,
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
-
-            // Always restore slot & shared state before propagating any error!
-            slots[chosen_idx].engine = tmp_state.engine;
-            if dispatch_res.is_none() {
-                slots[chosen_idx].engine.clear_undispatched_in_flight();
-            }
-            slots[chosen_idx].shm_feed = tmp_state.shm_feed;
-            slots[chosen_idx].pending_markouts = tmp_state.pending_markouts;
-            slots[chosen_idx].last_arc_snap = tmp_state.last_arc_snap;
-            shared
-                .basis
-                .update_tracker(slot_mid_id, tmp_state.basis.arc);
-            shared.daily_loss = tmp_state.daily_loss;
-            shared.halt_gate = tmp_state.halt_gate;
-            shared.mtm_store = tmp_state.mtm_store;
-            shared.dms_supervisor = tmp_state.dms_supervisor;
-            shared.order_budget = tmp_state.order_budget;
-            shared.risk_pipeline = tmp_state.risk_pipeline;
-            shared.session_eq = tmp_state.session_eq;
-            shared.consecutive_residual_rejects = tmp_state.consecutive_residual_rejects;
-            shared.arcus_order_rate_limited = tmp_state.arcus_order_rate_limited;
-            shared.hl_order_rate_limited = tmp_state.hl_order_rate_limited;
-            if slot_ctx.shutdown_done.load(Ordering::Acquire) {
-                shutdown_done.store(true, Ordering::Release);
-            }
-
-            if let Some(res) = dispatch_res {
-                let step = res?;
-                shared.basis.persist(p_cfg)?;
-                let _ = persist_mtm_stop(&slots[chosen_idx].engine, &mut shared.mtm_store);
-                // Only force an immediate full account batch refresh when a fill changed positions;
-                // zero-fill IOCs keep the 6s refresh cadence to avoid extra /info weight.
-                if slots[chosen_idx].engine.inv_arc() != pre_inv_arc
-                    || slots[chosen_idx].engine.inv_xyz() != pre_inv_xyz
-                {
-                    cached_batch = None;
+            {
+                PortfolioSlotStep::Continue { positions_changed } => {
+                    // Only force an immediate full account batch refresh when a fill changed positions;
+                    // zero-fill IOCs keep the 6s refresh cadence to avoid extra /info weight.
+                    if positions_changed {
+                        cached_batch = None;
+                    }
                 }
-                if matches!(step, DispatchLoopStep::BreakShutdown) {
+                PortfolioSlotStep::Shutdown { signal } => {
+                    let ids = slot_shutdown_ids(slots);
+                    handle_portfolio_shutdown(
+                        &signal,
+                        p_cfg,
+                        handles,
+                        &ids,
+                        journal,
+                        exposure_ledger,
+                        &mut shared.dms_supervisor,
+                        shutdown_done,
+                        clock,
+                    )
+                    .await?;
                     break;
                 }
             }

@@ -1342,6 +1342,160 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
         }
         self.assertIn("missing_arm_field", missing_codes)
 
+    def test_p0_7_pair_basis_unit_stays_dormant_on_arcus_xyz_host_and_catches_portfolio_stp(self) -> None:
+        oasis_dir = Path(__file__).resolve().parent
+        # 1. Verify shipped systemd units include SupplementaryGroups=aleph-tx and needrestart covers all runners.
+        for unit_name in (
+            "aleph-tx-live.service",
+            "aleph-tx-arcus-xyz.service",
+            "aleph-tx-pair-basis.service",
+        ):
+            src = (oasis_dir / unit_name).read_text(encoding="utf-8")
+            self.assertIn("SupplementaryGroups=aleph-tx", src, unit_name)
+        needrestart_src = (oasis_dir / "50-aleph-tx-needrestart.conf").read_text(encoding="utf-8")
+        for token in (
+            "pair-basis",
+            "arcus-core-mu",
+            "xyz-lighter",
+            "entropy-lighter",
+            "arcus-rh",
+            "lighter-queue-mm",
+        ):
+            self.assertIn(token, needrestart_src)
+
+        # 2. On an existing arcus_xyz host with arcus_xyz_basis.env present but NO pair_basis_portfolio.toml,
+        #    the shipped aleph-tx-pair-basis.service MUST be dormant (zero missing_strategy_toml rollback!).
+        with tempfile.TemporaryDirectory() as td:
+            etc, sysd, var_lib = self._build_clean_fixture(Path(td))
+            (etc / "arcus_xyz_basis.env").write_text(
+                "ARCUS_ACCOUNT_ADDRESS=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                "HYPERLIQUID_ACCOUNT_ADDRESS=0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+                encoding="utf-8",
+            )
+            pair_unit_src = (oasis_dir / "aleph-tx-pair-basis.service").read_text(encoding="utf-8")
+            (sysd / "aleph-tx-pair-basis.service").write_text(
+                pair_unit_src.replace("/etc/aleph-tx", str(etc)),
+                encoding="utf-8",
+            )
+            rep_dormant = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib
+            )
+            self.assertTrue(rep_dormant["passed"], rep_dormant["violations"])
+            self.assertIn("aleph-tx-pair-basis.service", rep_dormant["scanned"]["dormant_units"])
+
+            # 3. Once both arcus_xyz_portfolio AND pair_basis_portfolio are active on overlapping
+            #    xyz:NVDA with the same Hyperliquid account, preflight MUST fail with cross_runner_stp_overlap!
+            state_arc = var_lib / "aleph-tx-arcus-xyz"
+            state_arc.mkdir(parents=True, exist_ok=True)
+            (etc / "arcus_xyz_basis.toml").write_text(
+                f"""
+portfolio_max_notional_usd = 100.0
+[base]
+dry_run = false
+hl_dex = "xyz"
+journal_path = "{state_arc}/journal.jsonl"
+[[symbols]]
+arcus_symbol = "NVDA-USD"
+hl_coin = "xyz:NVDA"
+shm_symbol_id = 1001
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (etc / "pair_basis_portfolio.toml").write_text(
+                """
+portfolio_id = "test_multi"
+portfolio_max_notional_usd = 100.0
+[base]
+dry_run = false
+[base.primary]
+venue = "trade_xyz"
+market = "xyz:NVDA"
+[base.hedge]
+venue = "entropy"
+market = "io:NVDA"
+[[pairs]]
+pair_id = "xyz_io_nvda"
+primary_market = "xyz:NVDA"
+hedge_market = "io:NVDA"
+""".lstrip(),
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-arcus-xyz.service").write_text(
+                f"""
+[Unit]
+ConditionPathExists={etc}/arcus_xyz_basis.toml
+[Service]
+ProtectSystem=strict
+StateDirectory=aleph-tx-arcus-xyz
+ExecStart=/opt/aleph-tx/current/bin/arcus_xyz_basis --canary {etc}/arcus_xyz_basis.toml --env {etc}/arcus_xyz_basis.env
+""".lstrip(),
+                encoding="utf-8",
+            )
+            rep_stp = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib
+            )
+            self.assertFalse(rep_stp["passed"])
+            stp_viols = [v for v in rep_stp["violations"] if v["code"] == "cross_runner_stp_overlap"]
+            self.assertTrue(stp_viols, rep_stp["violations"])
+            self.assertEqual(stp_viols[0]["venue"], "tradexyz")
+            self.assertEqual(stp_viols[0]["market"], "NVDA")
+
+            # 3b. When BOTH --env-optional files exist (arcus_xyz_basis.env + pair_basis_portfolio.env),
+            #     later CLI --env-optional must override earlier keys while preserving inherited keys!
+            (etc / "pair_basis_portfolio.env").write_text(
+                "BULK_ACCOUNT_PUBKEY=J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf\n",
+                encoding="utf-8",
+            )
+            rep_inherited = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib
+            )
+            self.assertIn(
+                "cross_runner_stp_overlap",
+                {v["code"] for v in rep_inherited["violations"]},
+                "inherited HYPERLIQUID_ACCOUNT_ADDRESS from earlier --env-optional must still trigger STP",
+            )
+            # Overriding HYPERLIQUID_ACCOUNT_ADDRESS in the later --env-optional separates accounts -> STP clears!
+            (etc / "pair_basis_portfolio.env").write_text(
+                "HYPERLIQUID_ACCOUNT_ADDRESS=0xcccccccccccccccccccccccccccccccccccccccc\n"
+                "BULK_ACCOUNT_PUBKEY=J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf\n",
+                encoding="utf-8",
+            )
+            rep_overridden = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib
+            )
+            self.assertNotIn(
+                "cross_runner_stp_overlap",
+                {v["code"] for v in rep_overridden["violations"]},
+                rep_overridden["violations"],
+            )
+
+        # 4. Verify BULK account identity, --portfolio-canary/--portfolio-shadow, and slot dry_run overrides.
+        self.assertTrue(
+            preflight_node._resolve_venue_account_identity(
+                "bulk", {"BULK_ACCOUNT_PUBKEY": "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf"}
+            )
+        )
+        self.assertFalse(
+            preflight_node._is_non_live_shadow_service(
+                {"exec_starts": ["/opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/p.toml"]}
+            )
+        )
+        self.assertTrue(
+            preflight_node._is_non_live_shadow_service(
+                {"exec_starts": ["/opt/aleph-tx/current/bin/pair_basis --portfolio-shadow /etc/aleph-tx/p.toml"]}
+            )
+        )
+        self.assertTrue(
+            preflight_node._is_live_strategy_cfg(
+                {"base": {"dry_run": True}, "pairs": [{"pair_id": "p1", "dry_run": False}]}
+            )
+        )
+        self.assertFalse(
+            preflight_node._is_live_strategy_cfg(
+                {"base": {"dry_run": True}, "pairs": [{"pair_id": "p1"}]}
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

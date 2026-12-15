@@ -12,7 +12,9 @@ use aleph_tx::runtime::pair_basis_runner::{PairBasisRunOptions, run_live_canary}
 use aleph_tx::runtime::venue_port::adapters::{
     HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
 };
-use aleph_tx::runtime::venue_port::live::{connect_live_port, load_env_files};
+use aleph_tx::runtime::venue_port::live::{
+    connect_live_port, load_env_files, validate_live_ports_hl_safety,
+};
 use aleph_tx::runtime::venue_port::{
     VenueKind, VenueMarketSpec, VenuePort, audit_pair_capabilities,
 };
@@ -31,6 +33,25 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn collect_env_files(args: &[String]) -> Result<Vec<String>> {
+    let mut env_files = Vec::new();
+    for w in args.windows(2) {
+        if w[0] == "--env" {
+            env_files.push(w[1].clone());
+        } else if w[0] == "--env-optional" {
+            match std::fs::metadata(&w[1]) {
+                Ok(_) => env_files.push(w[1].clone()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("checking optional env file {}", w[1]));
+                }
+            }
+        }
+    }
+    Ok(env_files)
 }
 
 fn load_config(path: &str) -> Result<PairBasisConfig> {
@@ -298,11 +319,7 @@ async fn run_shadow(cfg: PairBasisConfig, duration_secs: u64, poll_ms: u64) -> R
         let fx = coord
             .audit()
             .requires_cross_stablecoin_peg
-            .then_some(FxQuote {
-                primary_usd: 1.0,
-                hedge_usd: 1.0,
-                observed_at_ms: now_ms,
-            });
+            .then_some(FxQuote::new(1.0, 1.0, now_ms));
         let _ = coord.step(now_ms, fx, session_regime_at(now_ms)).await?;
         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
     }
@@ -340,6 +357,7 @@ async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Res
             false
         ),
     )?;
+    validate_live_ports_hl_safety(&[(&cfg.primary, &p_port), (&cfg.hedge, &h_port)])?;
     let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
         p_port.fetch_account(now_ms),
         h_port.fetch_account(now_ms),
@@ -439,21 +457,13 @@ async fn main() -> Result<()> {
         }
         "--canary-preflight" => {
             let path = args.get(2).context("missing config path")?;
-            let env_files: Vec<String> = args
-                .windows(2)
-                .filter(|w| w[0] == "--env")
-                .map(|w| w[1].clone())
-                .collect();
+            let env_files = collect_env_files(&args)?;
             let cfg = load_config(path)?;
             run_canary_preflight(cfg, &env_files).await
         }
         "--canary" => {
             let path = args.get(2).context("missing config path")?;
-            let env_files: Vec<String> = args
-                .windows(2)
-                .filter(|w| w[0] == "--env")
-                .map(|w| w[1].clone())
-                .collect();
+            let env_files = collect_env_files(&args)?;
             let state_dir = args
                 .windows(2)
                 .find(|w| w[0] == "--state-dir")
@@ -534,11 +544,7 @@ async fn main() -> Result<()> {
         }
         "--portfolio-preflight" => {
             let path = args.get(2).context("missing portfolio config path")?;
-            let env_files: Vec<String> = args
-                .windows(2)
-                .filter(|w| w[0] == "--env")
-                .map(|w| w[1].clone())
-                .collect();
+            let env_files = collect_env_files(&args)?;
             let cfg = load_portfolio_config(path)?;
             let report = run_portfolio_preflight(&cfg, &env_files).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -546,11 +552,7 @@ async fn main() -> Result<()> {
         }
         "--portfolio-canary" => {
             let path = args.get(2).context("missing portfolio config path")?;
-            let env_files: Vec<String> = args
-                .windows(2)
-                .filter(|w| w[0] == "--env")
-                .map(|w| w[1].clone())
-                .collect();
+            let env_files = collect_env_files(&args)?;
             let state_dir = args
                 .windows(2)
                 .find(|w| w[0] == "--state-dir")
@@ -586,11 +588,7 @@ async fn main() -> Result<()> {
         }
         "--portfolio-flatten-once" => {
             let path = args.get(2).context("missing portfolio config path")?;
-            let env_files: Vec<String> = args
-                .windows(2)
-                .filter(|w| w[0] == "--env")
-                .map(|w| w[1].clone())
-                .collect();
+            let env_files = collect_env_files(&args)?;
             let state_dir = args
                 .windows(2)
                 .find(|w| w[0] == "--state-dir")

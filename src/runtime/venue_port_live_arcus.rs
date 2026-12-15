@@ -393,28 +393,7 @@ impl VenuePort for ArcusLivePort {
                     reason: Some("arcus_receipt_requires_reconcile".to_owned()),
                 })
             }
-            Err(err) => {
-                if let Some(ArcusExecErr::Rejected { message, .. }) =
-                    err.downcast_ref::<ArcusExecErr>()
-                {
-                    return Ok(VenueOrderResult {
-                        client_order_id: req.client_order_id.clone(),
-                        exchange_order_id: None,
-                        status: VenueOrderStatus::Rejected,
-                        filled_qty: Decimal::ZERO,
-                        avg_fill_price: None,
-                        reason: Some(message.clone()),
-                    });
-                }
-                Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: None,
-                    status: VenueOrderStatus::UncertainTimeout,
-                    filled_qty: Decimal::ZERO,
-                    avg_fill_price: None,
-                    reason: Some(err.to_string()),
-                })
-            }
+            Err(err) => Ok(classify_arcus_submit_err(&req.client_order_id, err)),
         }
     }
 
@@ -512,6 +491,33 @@ impl VenuePort for ArcusLivePort {
     }
 }
 
+/// Classify an Arcus order submission error fail-closed: deterministic exchange rejections and
+/// explicit `OrderTransmissionFailed` (guaranteed not delivered to engine) map to `Rejected`;
+/// ambiguous transport/timeout errors map to `UncertainTimeout`.
+fn classify_arcus_submit_err(client_order_id: &str, err: anyhow::Error) -> VenueOrderResult {
+    match err.downcast_ref::<ArcusExecErr>() {
+        Some(
+            ArcusExecErr::Rejected { message, .. }
+            | ArcusExecErr::TransmissionFailed { message, .. },
+        ) => VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: None,
+            status: VenueOrderStatus::Rejected,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            reason: Some(message.clone()),
+        },
+        _ => VenueOrderResult {
+            client_order_id: client_order_id.to_owned(),
+            exchange_order_id: None,
+            status: VenueOrderStatus::UncertainTimeout,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            reason: Some(err.to_string()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +604,38 @@ mod tests {
         assert!(compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(5, 1)).is_none());
         // Wrong market returns None.
         assert!(compute_arcus_order_vwap(&fills, "oid-1", 86, Decimal::new(4, 1)).is_none());
+    }
+
+    #[test]
+    fn arcus_transmission_failed_maps_to_rejected_while_uncertain_halts() {
+        let tx_failed = anyhow::Error::from(ArcusExecErr::TransmissionFailed {
+            path: "/orders",
+            message: "order not delivered to engine".to_owned(),
+        });
+        let res_tx = classify_arcus_submit_err("pb-1", tx_failed);
+        assert_eq!(res_tx.status, VenueOrderStatus::Rejected);
+        assert_eq!(
+            res_tx.reason.as_deref(),
+            Some("order not delivered to engine")
+        );
+
+        let rej = anyhow::Error::from(ArcusExecErr::Rejected {
+            path: "/orders",
+            status: reqwest::StatusCode::BAD_REQUEST,
+            message: "insufficient margin".to_owned(),
+        });
+        assert_eq!(
+            classify_arcus_submit_err("pb-2", rej).status,
+            VenueOrderStatus::Rejected
+        );
+
+        let unc = anyhow::Error::from(ArcusExecErr::Uncertain {
+            path: "/orders",
+            message: "gateway timeout".to_owned(),
+        });
+        assert_eq!(
+            classify_arcus_submit_err("pb-3", unc).status,
+            VenueOrderStatus::UncertainTimeout
+        );
     }
 }

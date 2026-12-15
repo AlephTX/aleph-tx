@@ -90,7 +90,10 @@ const MARKETS: [Market<'static>; 6] = [
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Trade {
+    /// Conservative worst-case price (furthest BBO side from $1.00 for tickers) used for depeg risk.
     price: f64,
+    /// Unbiased mid/trade price used for cross-stablecoin FX valuation multipliers.
+    fair_price: f64,
     source_ms: u64,
     id: u64,
 }
@@ -99,20 +102,37 @@ fn unsigned(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-fn conservative_bbo_peg_price(bid: f64, ask: f64) -> Option<f64> {
+fn bbo_peg_prices(bid: f64, ask: f64) -> Option<(f64, f64)> {
     if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask < bid {
         return None;
     }
     let mid = 0.5 * (bid + ask);
+    if !mid.is_finite() || mid <= 0.0 {
+        return None;
+    }
     let spread_bps = ((ask - bid) / mid) * 10_000.0;
     if !spread_bps.is_finite() || spread_bps > MAX_TICKER_SPREAD_BPS {
         return None;
     }
-    // Use the side further from $1.00 so wide/skewed quotes never understate depeg severity.
-    if (bid - 1.0).abs() >= (ask - 1.0).abs() {
-        Some(bid)
+    // Conservative side furthest from $1.00 for depeg severity; unbiased mid for FX pricing.
+    let worst = if (bid - 1.0).abs() >= (ask - 1.0).abs() {
+        bid
     } else {
-        Some(ask)
+        ask
+    };
+    Some((worst, mid))
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    if n % 2 == 1 {
+        Some(values[n / 2])
+    } else {
+        Some(0.5 * (values[n / 2 - 1] + values[n / 2]))
     }
 }
 
@@ -137,9 +157,10 @@ fn decode_bitstamp_ticker(body: &Value) -> Option<Trade> {
     if source_ms == 0 {
         return None;
     }
-    let price = conservative_bbo_peg_price(bid, ask)?;
+    let (price, fair_price) = bbo_peg_prices(bid, ask)?;
     Some(Trade {
         price,
+        fair_price,
         source_ms,
         id: source_ms,
     })
@@ -152,9 +173,10 @@ fn decode_okx_cross_usd(leg1_body: &Value, leg2_body: &Value) -> Option<Trade> {
     let bid = b1 * b2;
     let ask = a1 * a2;
     let source_ms = ts1.min(ts2);
-    let price = conservative_bbo_peg_price(bid, ask)?;
+    let (price, fair_price) = bbo_peg_prices(bid, ask)?;
     Some(Trade {
         price,
+        fair_price,
         source_ms,
         id: source_ms,
     })
@@ -178,17 +200,23 @@ impl Market<'_> {
                     if !ms.is_finite() || ms < 1.0 || ms >= u64::MAX as f64 {
                         return None;
                     }
+                    let px = row.get(0)?.as_str()?.parse().ok()?;
                     Trade {
                         source_ms: ms as u64,
-                        price: row.get(0)?.as_str()?.parse().ok()?,
+                        price: px,
+                        fair_price: px,
                         id: unsigned(row.get(6)?)?,
                     }
                 }
-                Exchange::Bitstamp => Trade {
-                    source_ms: unsigned(row.get("date")?)?.checked_mul(1000)?,
-                    price: row.get("price")?.as_str()?.parse().ok()?,
-                    id: unsigned(row.get("tid")?)?,
-                },
+                Exchange::Bitstamp => {
+                    let px = row.get("price")?.as_str()?.parse().ok()?;
+                    Trade {
+                        source_ms: unsigned(row.get("date")?)?.checked_mul(1000)?,
+                        price: px,
+                        fair_price: px,
+                        id: unsigned(row.get("tid")?)?,
+                    }
+                }
                 Exchange::OkxCross => return None,
             };
             if trade.source_ms == 0 || !trade.price.is_finite() || trade.price <= 0.0 {
@@ -392,13 +420,14 @@ impl PegSnapshot {
             max_future_skew_ms,
             ..TailRiskConfig::default()
         };
-        let resolve = |asset: &str| -> Option<(f64, u64)> {
+        let resolve = |asset: &str| -> Option<(f64, f64, u64)> {
             let norm = asset.trim().to_ascii_uppercase();
             if norm == "USD" {
-                return Some((1.0, now_ms));
+                return Some((1.0, 0.0, now_ms));
             }
             let mut exchanges = std::collections::BTreeSet::new();
-            let mut worst_px: Option<f64> = None;
+            let mut fair_prices = Vec::new();
+            let mut worst_depeg_bps = 0.0_f64;
             let mut oldest_ms = u64::MAX;
             for (market, slot) in MARKETS.iter().zip(&self.slots) {
                 if market.asset == norm
@@ -407,23 +436,27 @@ impl PegSnapshot {
                 {
                     exchanges.insert(market.exchange.name());
                     oldest_ms = oldest_ms.min(trade.source_ms);
-                    worst_px = Some(match worst_px {
-                        Some(prev) if (prev - 1.0).abs() >= (trade.price - 1.0).abs() => prev,
-                        _ => trade.price,
-                    });
+                    fair_prices.push(trade.fair_price);
+                    let depeg = (trade.price - 1.0).abs() * 10_000.0;
+                    if depeg.is_finite() {
+                        worst_depeg_bps = worst_depeg_bps.max(depeg);
+                    } else {
+                        worst_depeg_bps = f64::INFINITY;
+                    }
                 }
             }
             if exchanges.len() < MIN_CROSS_STABLECOIN_PEG_SOURCES {
                 return None;
             }
-            Some((worst_px?, oldest_ms))
+            Some((median_f64(&mut fair_prices)?, worst_depeg_bps, oldest_ms))
         };
-        let (primary_usd, p_ms) = resolve(primary_asset)?;
-        let (hedge_usd, h_ms) = resolve(hedge_asset)?;
+        let (primary_usd, p_depeg, p_ms) = resolve(primary_asset)?;
+        let (hedge_usd, h_depeg, h_ms) = resolve(hedge_asset)?;
         Some(crate::strategy::pair_basis::FxQuote {
             primary_usd,
             hedge_usd,
             observed_at_ms: p_ms.min(h_ms),
+            worst_depeg_bps: Some(p_depeg.max(h_depeg)),
         })
     }
 

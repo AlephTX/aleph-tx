@@ -1,0 +1,456 @@
+//! Paired two-leg and single-leg emergency execution methods for [`super::PairBasisCoordinator`].
+
+use super::{PairBasisCoordinator, metrics};
+use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
+use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
+use crate::strategy::pair_basis::{PairLimitContext, PairStepOutcome, protective_unwind_price};
+use anyhow::Result;
+use rust_decimal::Decimal;
+
+impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_confirmed_deltas(
+        &mut self,
+        first_leg: LegRole,
+        first_buy: bool,
+        net_first: Decimal,
+        second_buy: bool,
+        second_filled: Decimal,
+        primary_rx_ms: u64,
+        hedge_rx_ms: u64,
+        now_ms: u64,
+    ) {
+        let first_signed = if first_buy { net_first } else { -net_first };
+        let second_signed = if second_buy {
+            second_filled
+        } else {
+            -second_filled
+        };
+        let (dp, dh) = match first_leg {
+            LegRole::Primary => (first_signed, second_signed),
+            LegRole::Hedge => (second_signed, first_signed),
+        };
+        self.core.reconcile_positions(
+            self.core.inv_primary() + dp,
+            self.core.inv_hedge() + dh,
+            primary_rx_ms,
+            hedge_rx_ms,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_single_reduce(
+        &mut self,
+        leg: LegRole,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        primary_rx_ms: u64,
+        hedge_rx_ms: u64,
+        now_ms: u64,
+    ) -> Result<PairStepOutcome> {
+        if self.cfg.dry_run {
+            self.clear_in_flight_no_fill(now_ms);
+            return Ok(PairStepOutcome::ShadowSignal {
+                action_kind: match leg {
+                    LegRole::Primary => "emergency_reduce_primary",
+                    LegRole::Hedge => "emergency_reduce_hedge",
+                },
+                raw_edge_bp: None,
+                req_edge_bp: None,
+                qty: Some(qty),
+            });
+        }
+        let res = match self
+            .dispatch_leg(
+                leg,
+                is_buy,
+                qty,
+                limit_price,
+                OrderTimeInForce::Ioc,
+                true,
+                now_ms,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                self.clear_in_flight_no_fill(now_ms);
+                if self.journal.is_some() {
+                    self.halted = true;
+                    self.metrics.uncertain_halts += 1;
+                }
+                return Err(err);
+            }
+        };
+        if res.status == VenueOrderStatus::UncertainTimeout {
+            self.clear_in_flight_no_fill(now_ms);
+            self.halted = true;
+            self.metrics.uncertain_halts += 1;
+            return Ok(PairStepOutcome::HaltedUncertain {
+                client_order_id: res.client_order_id,
+                leg,
+                reason: res.reason.unwrap_or_else(|| "uncertain_timeout".to_owned()),
+            });
+        }
+        let delta = if is_buy {
+            res.filled_qty
+        } else {
+            -res.filled_qty
+        };
+        let (p_inv, h_inv) = match leg {
+            LegRole::Primary => (self.core.inv_primary() + delta, self.core.inv_hedge()),
+            LegRole::Hedge => (self.core.inv_primary(), self.core.inv_hedge() + delta),
+        };
+        self.core
+            .reconcile_positions(p_inv, h_inv, primary_rx_ms, hedge_rx_ms, now_ms);
+        Ok(PairStepOutcome::SingleLegReduced {
+            leg,
+            filled: res.filled_qty,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_paired_order(
+        &mut self,
+        kind: &'static str,
+        direction_primary_buy: bool,
+        qty: Decimal,
+        primary_native_limit: Decimal,
+        hedge_native_limit: Decimal,
+        reduce_only: bool,
+        timed_out: bool,
+        primary_price_scale: Decimal,
+        primary_book: &NormalizedLegBook,
+        eval_primary: &NormalizedLegBook,
+        hedge_book: &NormalizedLegBook,
+        now_ms: u64,
+    ) -> Result<PairStepOutcome> {
+        let first_leg = self.resolved_first_leg();
+        let second_leg = first_leg.other();
+        let effective_exit_bp = self.effective_exit_bp(now_ms);
+        let (primary_limit_px, hedge_limit_px) = self.cfg.bound_pair_limits(PairLimitContext {
+            first_leg,
+            direction_primary_buy,
+            reduce_only,
+            timed_out,
+            effective_exit_bp,
+            eval_primary,
+            hedge_book,
+            primary_price_scale,
+            primary_native_limit,
+            hedge_native_limit,
+        });
+        let (first_buy, first_px, second_buy, second_px, second_step, first_book, second_book) =
+            match first_leg {
+                LegRole::Primary => (
+                    direction_primary_buy,
+                    primary_limit_px,
+                    !direction_primary_buy,
+                    hedge_limit_px,
+                    self.cfg.hedge.step_size,
+                    primary_book,
+                    hedge_book,
+                ),
+                LegRole::Hedge => (
+                    !direction_primary_buy,
+                    hedge_limit_px,
+                    direction_primary_buy,
+                    primary_limit_px,
+                    self.cfg.primary.step_size,
+                    hedge_book,
+                    primary_book,
+                ),
+            };
+        let passive_eligible = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
+        let use_passive_first_leg = metrics::should_use_passive_leg1_exit(
+            &self.cfg,
+            first_leg,
+            first_buy,
+            reduce_only,
+            timed_out,
+            eval_primary,
+            hedge_book,
+        );
+        if passive_eligible && !use_passive_first_leg {
+            self.metrics.passive_exit_ioc_bypasses += 1;
+        }
+
+        let exec_started = std::time::Instant::now();
+        let leg1_res = if use_passive_first_leg {
+            self.dispatch_passive_leg1_exit(
+                first_leg,
+                first_buy,
+                qty,
+                reduce_only,
+                first_book,
+                second_book,
+                primary_price_scale,
+                effective_exit_bp,
+                now_ms,
+            )
+            .await
+        } else {
+            self.dispatch_leg(
+                first_leg,
+                first_buy,
+                qty,
+                first_px,
+                OrderTimeInForce::Ioc,
+                reduce_only,
+                now_ms,
+            )
+            .await
+        };
+        let post_leg1_ms = now_ms
+            .saturating_add(u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let leg1 = match leg1_res {
+            Ok(res) => res,
+            Err(err) => {
+                self.clear_in_flight_no_fill(post_leg1_ms);
+                if use_passive_first_leg || self.journal.is_some() {
+                    self.halted = true;
+                    self.metrics.uncertain_halts += 1;
+                }
+                return Err(err);
+            }
+        };
+        if leg1.status == VenueOrderStatus::UncertainTimeout {
+            self.clear_in_flight_no_fill(post_leg1_ms);
+            self.halted = true;
+            self.metrics.uncertain_halts += 1;
+            return Ok(PairStepOutcome::HaltedUncertain {
+                client_order_id: leg1.client_order_id,
+                leg: first_leg,
+                reason: leg1.reason.unwrap_or_else(|| "leg1_uncertain".to_owned()),
+            });
+        }
+        if leg1.filled_qty <= Decimal::ZERO {
+            self.clear_in_flight_no_fill(post_leg1_ms);
+            return Ok(PairStepOutcome::Hold {
+                reason: format!("leg1_{}_zero_fill", first_leg.as_str()),
+            });
+        }
+
+        let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
+        let mut second_filled = Decimal::ZERO;
+        let mut second_avg_px = None;
+        if hedge_qty > Decimal::ZERO {
+            let leg2 = match self
+                .dispatch_leg(
+                    second_leg,
+                    second_buy,
+                    hedge_qty,
+                    second_px,
+                    OrderTimeInForce::Ioc,
+                    reduce_only,
+                    post_leg1_ms,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    // Leg-1 has already filled; persist its inventory delta and fail-closed.
+                    self.apply_confirmed_deltas(
+                        first_leg,
+                        first_buy,
+                        leg1.filled_qty,
+                        second_buy,
+                        Decimal::ZERO,
+                        primary_book.receipt_ms,
+                        hedge_book.receipt_ms,
+                        post_leg1_ms,
+                    );
+                    self.halted = true;
+                    self.metrics.uncertain_halts += 1;
+                    return Err(err);
+                }
+            };
+            if leg2.status == VenueOrderStatus::UncertainTimeout {
+                self.apply_confirmed_deltas(
+                    first_leg,
+                    first_buy,
+                    leg1.filled_qty,
+                    second_buy,
+                    Decimal::ZERO,
+                    primary_book.receipt_ms,
+                    hedge_book.receipt_ms,
+                    post_leg1_ms,
+                );
+                self.halted = true;
+                self.metrics.uncertain_halts += 1;
+                return Ok(PairStepOutcome::HaltedUncertain {
+                    client_order_id: leg2.client_order_id,
+                    leg: second_leg,
+                    reason: leg2.reason.unwrap_or_else(|| "leg2_uncertain".to_owned()),
+                });
+            }
+            second_filled = leg2.filled_qty;
+            second_avg_px = leg2.avg_fill_price;
+        }
+
+        let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
+        let mut orphan_unwound = Decimal::ZERO;
+        let mut first_leg_unwound = Decimal::ZERO;
+        if residual > self.dust_qty {
+            let unwind_ms = now_ms.saturating_add(
+                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            // Entry residual: reverse the newly opened `first_leg` (`reduce_only = true`).
+            // Exit residual: `first_leg` is already closed, so close the surviving `second_leg`
+            // in `second_buy` with `reduce_only = true` instead of sending reduce_only to flat Leg-1.
+            let (rec_leg, rec_is_buy, rec_qty, fallback_book) = if reduce_only {
+                let q = quantize_step_qty(residual, second_step).unwrap_or(Decimal::ZERO);
+                (second_leg, second_buy, q, second_book)
+            } else {
+                (first_leg, !first_buy, residual, first_book)
+            };
+            if rec_qty > Decimal::ZERO {
+                let live_rec_book = self
+                    .fetch_fresh_leg_book_for_unwind(rec_leg, unwind_ms)
+                    .await;
+                let unwind_book = live_rec_book.as_ref().unwrap_or(fallback_book);
+                let unwind_px = match protective_unwind_price(
+                    unwind_book,
+                    rec_is_buy,
+                    self.cfg.orphan_unwind_slippage_bps,
+                ) {
+                    Ok(px) => px,
+                    Err(err) => {
+                        self.apply_confirmed_deltas(
+                            first_leg,
+                            first_buy,
+                            leg1.filled_qty,
+                            second_buy,
+                            second_filled,
+                            primary_book.receipt_ms,
+                            hedge_book.receipt_ms,
+                            unwind_ms,
+                        );
+                        self.halted = true;
+                        self.metrics.uncertain_halts += 1;
+                        return Err(err);
+                    }
+                };
+                let unwind = match self
+                    .dispatch_leg(
+                        rec_leg,
+                        rec_is_buy,
+                        rec_qty,
+                        unwind_px,
+                        OrderTimeInForce::Ioc,
+                        true,
+                        unwind_ms,
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.apply_confirmed_deltas(
+                            first_leg,
+                            first_buy,
+                            leg1.filled_qty,
+                            second_buy,
+                            second_filled,
+                            primary_book.receipt_ms,
+                            hedge_book.receipt_ms,
+                            unwind_ms,
+                        );
+                        self.halted = true;
+                        self.metrics.uncertain_halts += 1;
+                        return Err(err);
+                    }
+                };
+                if unwind.status == VenueOrderStatus::UncertainTimeout {
+                    self.apply_confirmed_deltas(
+                        first_leg,
+                        first_buy,
+                        leg1.filled_qty,
+                        second_buy,
+                        second_filled,
+                        primary_book.receipt_ms,
+                        hedge_book.receipt_ms,
+                        unwind_ms,
+                    );
+                    self.halted = true;
+                    self.metrics.uncertain_halts += 1;
+                    return Ok(PairStepOutcome::HaltedUncertain {
+                        client_order_id: unwind.client_order_id,
+                        leg: rec_leg,
+                        reason: unwind
+                            .reason
+                            .unwrap_or_else(|| "unwind_uncertain".to_owned()),
+                    });
+                }
+                orphan_unwound = unwind.filled_qty;
+                if reduce_only {
+                    second_avg_px = metrics::combine_fill_vwap(
+                        second_filled,
+                        second_avg_px,
+                        orphan_unwound,
+                        unwind.avg_fill_price,
+                    );
+                    second_filled += orphan_unwound;
+                } else {
+                    first_leg_unwound = orphan_unwound;
+                }
+                residual = (residual - orphan_unwound).max(Decimal::ZERO);
+                self.metrics.orphan_unwinds += 1;
+                if !reduce_only && self.cfg.orphan_unwind_cooldown_ms > 0 {
+                    self.entry_cooldown_until_ms = self
+                        .entry_cooldown_until_ms
+                        .max(unwind_ms.saturating_add(self.cfg.orphan_unwind_cooldown_ms));
+                }
+            }
+        }
+
+        let exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let done_ms = now_ms.saturating_add(exec_ms);
+        let realized_edge_bps = metrics::compute_realized_pair_edge_bps(
+            first_leg,
+            first_buy,
+            leg1.avg_fill_price,
+            second_avg_px,
+            primary_price_scale,
+        );
+        let (est_cycle_fee_bps, est_fee_usd) = metrics::estimate_cycle_fees(
+            &self.cfg,
+            first_leg,
+            use_passive_first_leg,
+            (leg1.filled_qty, second_filled, first_leg_unwound),
+            (leg1.avg_fill_price, second_avg_px, self.last_mid_px),
+        );
+        self.metrics.total_est_fees_usd += est_fee_usd;
+        if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {
+            self.metrics.passive_exit_fills += 1;
+        }
+        let net_first = leg1.filled_qty - first_leg_unwound;
+        self.apply_confirmed_deltas(
+            first_leg,
+            first_buy,
+            net_first,
+            second_buy,
+            second_filled,
+            primary_book.receipt_ms,
+            hedge_book.receipt_ms,
+            done_ms,
+        );
+
+        Ok(PairStepOutcome::PairedExecuted {
+            kind,
+            first_leg,
+            first_leg_passive: use_passive_first_leg,
+            first_filled: leg1.filled_qty,
+            second_filled,
+            orphan_unwound,
+            residual,
+            first_avg_px: leg1.avg_fill_price,
+            second_avg_px,
+            realized_edge_bps,
+            est_cycle_fee_bps,
+            est_fee_usd,
+            exec_ms,
+        })
+    }
+}

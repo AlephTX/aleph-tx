@@ -356,6 +356,7 @@ async fn hl_alo_resting_fills_via_ws_then_hedges_on_arcus_with_zero_extra_hl_ord
         d("100.1"),
         d("100.2"),
     );
+    cfg.clip_usd = 110.0;
     cfg.live_peg_sources_enabled = false;
     cfg.oneleg_recovery.first_leg_override = Some(BasisVenue::Hyperliquid);
     cfg.oneleg_recovery.hl_leg1_passive_wait_ms = 2_000;
@@ -456,6 +457,7 @@ async fn hl_alo_resting_fills_via_ws_then_hedges_on_arcus_with_zero_extra_hl_ord
         pegs: peg_rx,
         clock: &SystemClock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let latch = ShutdownLatch::new();
     let sig = Arc::new(Mutex::new("SIGINT"));
@@ -518,6 +520,7 @@ async fn hl_alo_ttl_expiry_sends_fast_cancel_and_settles_zero_fill() {
         d("100.1"),
         d("100.2"),
     );
+    cfg.clip_usd = 110.0;
     cfg.live_peg_sources_enabled = false;
     cfg.oneleg_recovery.first_leg_override = Some(BasisVenue::Hyperliquid);
     cfg.oneleg_recovery.hl_leg1_passive_wait_ms = 120;
@@ -534,6 +537,7 @@ async fn hl_alo_ttl_expiry_sends_fast_cancel_and_settles_zero_fill() {
         pegs: peg_rx,
         clock: &SystemClock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let latch = ShutdownLatch::new();
     let sig = Arc::new(Mutex::new("SIGINT"));
@@ -590,6 +594,7 @@ async fn hl_alo_cancel_race_partial_fill_immediately_hedges_exact_qty_on_arcus()
         d("100.1"),
         d("100.2"),
     );
+    cfg.clip_usd = 110.0;
     cfg.live_peg_sources_enabled = false;
     cfg.oneleg_recovery.first_leg_override = Some(BasisVenue::Hyperliquid);
     cfg.oneleg_recovery.hl_leg1_passive_wait_ms = 100;
@@ -607,6 +612,7 @@ async fn hl_alo_cancel_race_partial_fill_immediately_hedges_exact_qty_on_arcus()
         pegs: peg_rx,
         clock: &SystemClock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     let latch = ShutdownLatch::new();
     let sig = Arc::new(Mutex::new("SIGINT"));
@@ -659,6 +665,7 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
         d("100.1"),
         d("100.2"),
     );
+    cfg.clip_usd = 110.0;
     cfg.live_peg_sources_enabled = false;
     cfg.oneleg_recovery.first_leg_override = Some(BasisVenue::Hyperliquid);
     cfg.oneleg_recovery.hl_leg1_passive_wait_ms = 5_000;
@@ -677,6 +684,7 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
         pegs: peg_rx,
         clock: &SystemClock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     // Buy HL at 100.1 vs Sell Arcus at 99.9 = -20 bp < exit_bp(4) -> IOC fallback.
     assert!(!should_use_hl_alo(&ctx, &val, true, true, false));
@@ -699,6 +707,7 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
         pegs: ctx.pegs.clone(),
         clock: ctx.clock,
         shutdown_done: AtomicBool::new(false),
+        defer_shutdown_to_portfolio: None,
     };
     assert!(!should_use_hl_alo(&exit_only_ctx, &val, true, false, false));
     assert!(should_use_hl_alo(&exit_only_ctx, &val, false, true, false));
@@ -754,45 +763,4 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
     arc_task.abort();
     hl_task.abort();
     let _ = fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn shared_hl_private_ws_wildcard_caches_multiple_portfolio_coins() {
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let ws = SharedHlPrivateWs::from_rx_for_test(rx, "*");
-    let mk = |coin: &str, oid: u64, cloid: &str| LocatedOrder {
-        order: OpenOrder {
-            coin: coin.into(),
-            side: "B".into(),
-            limit_px: "100".into(),
-            sz: "0".into(),
-            oid,
-            timestamp: 1_700_000_000_000,
-            original_size: Some("1".into()),
-            cloid: Some(cloid.into()),
-        },
-        status: "filled".into(),
-        status_timestamp: 1_700_000_000_010,
-    };
-    let _ = tx
-        .send(HyperliquidPrivateWsEvent::Ready {
-            connection_epoch: 1,
-        })
-        .await;
-    let _ = tx
-        .send(HyperliquidPrivateWsEvent::OrderUpdate {
-            connection_epoch: 1,
-            is_snapshot: false,
-            orders: vec![mk("xyz:MU", 11, "c-mu"), mk("xyz:NVDA", 22, "c-nvda")],
-        })
-        .await;
-    for _ in 0..50 {
-        if ws.lookup_order("c-nvda", 22).is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(ws.lookup_order("c-mu", 11).unwrap().order.coin, "xyz:MU");
-    let nvda = ws.lookup_order("c-nvda", 22).unwrap();
-    assert_eq!(nvda.order.coin, "xyz:NVDA");
 }

@@ -243,6 +243,39 @@ _SYSTEMD_LIST_DIRECTIVES = frozenset({
 })
 
 
+def _extract_cli_env_refs(cmd: str) -> list[str]:
+    """Extract `.env` paths from an ExecStart/ExecStartPre command preserving CLI order.
+
+    Recognizes explicit `--env <path>`, `--env=<path>`, `--env-optional <path>`,
+    `--env-optional=<path>`, and positional `.env` arguments.
+    """
+    refs: list[str] = []
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--env", "--env-optional") and i + 1 < len(tokens):
+            cand = tokens[i + 1].strip()
+            if cand and Path(cand).name != "monitor.env":
+                refs.append(cand)
+            i += 2
+            continue
+        for prefix in ("--env=", "--env-optional="):
+            if tok.startswith(prefix):
+                cand = tok[len(prefix) :].strip()
+                if cand and Path(cand).name != "monitor.env":
+                    refs.append(cand)
+                break
+        i += 1
+    for match in _ENV_ARG_RE.findall(cmd):
+        if Path(match).name != "monitor.env" and match not in refs:
+            refs.append(match)
+    return refs
+
+
 def parse_systemd_service(path: Path) -> dict[str, Any]:
     """Parse merged `[Unit]`/`[Service]` directives from a unit and `.d/*.conf` drop-ins."""
     unit_attrs: dict[str, list[str]] = {}
@@ -278,16 +311,25 @@ def parse_systemd_service(path: Path) -> dict[str, Any]:
         if cleaned and not cleaned.startswith("!"):
             cond_paths.append(cleaned)
 
-    exec_lines = attrs.get("ExecStartPre", []) + attrs.get("ExecStart", [])
+    exec_pre = attrs.get("ExecStartPre", [])
+    exec_main = attrs.get("ExecStart", [])
     toml_refs: list[str] = []
-    env_refs: list[str] = []
-    for cmd in exec_lines:
+    for cmd in exec_pre + exec_main:
         toml_refs.extend(_TOML_ARG_RE.findall(cmd))
-        env_refs.extend(_ENV_ARG_RE.findall(cmd))
+
+    # Merge env references so ExecStart's CLI order (`--env` / `--env-optional`) takes final
+    # precedence over EnvironmentFile and ExecStartPre, matching `pair_basis::collect_env_files`.
+    env_refs: list[str] = []
     for env_file in attrs.get("EnvironmentFile", []):
         cleaned = env_file.lstrip("-").strip()
         if cleaned.endswith(".env") and Path(cleaned).name != "monitor.env":
             env_refs.append(cleaned)
+    for cmd in exec_pre:
+        env_refs.extend(_extract_cli_env_refs(cmd))
+    for cmd in exec_main:
+        for ref in _extract_cli_env_refs(cmd):
+            env_refs = [existing for existing in env_refs if existing != ref]
+            env_refs.append(ref)
 
     rw_paths: list[str] = []
     for entry in attrs.get("ReadWritePaths", []):
@@ -357,12 +399,14 @@ def _can_write_execute_dir(dir_path: Path, uid_gids: tuple[int, set[int]] | None
 
 def check_mode_coherence(toml_path: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
-    if cfg.get("dry_run") is True and cfg.get("live_enabled") is True:
-        violations.append({
-            "check": "mode_coherence",
-            "code": "contradictory_dry_run_and_live_enabled",
-            "file": toml_path.name,
-        })
+    for scope in (cfg, _as_dict(cfg, "base")):
+        if scope.get("dry_run") is True and scope.get("live_enabled") is True:
+            violations.append({
+                "check": "mode_coherence",
+                "code": "contradictory_dry_run_and_live_enabled",
+                "file": toml_path.name,
+            })
+            break
     return violations
 
 
@@ -722,14 +766,26 @@ def check_writable_paths(
 ) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     targets: list[tuple[str, Path]] = []
-    for key_path in WRITABLE_FILE_KEYS:
-        val = _get_nested(cfg, key_path)
-        if isinstance(val, str) and val.strip():
-            targets.append((".".join(key_path), Path(val.strip()).parent))
-    for key_path in WRITABLE_DIR_KEYS:
-        val = _get_nested(cfg, key_path)
-        if isinstance(val, str) and val.strip():
-            targets.append((".".join(key_path), Path(val.strip())))
+    seen_targets: set[tuple[str, Path]] = set()
+    scopes: list[tuple[str, dict[str, Any]]] = [("", cfg)]
+    base_tbl = _as_dict(cfg, "base")
+    if base_tbl:
+        scopes.append(("base.", base_tbl))
+    for prefix, scope in scopes:
+        for key_path in WRITABLE_FILE_KEYS:
+            val = _get_nested(scope, key_path)
+            if isinstance(val, str) and val.strip():
+                item = (prefix + ".".join(key_path), Path(val.strip()).parent)
+                if item not in seen_targets:
+                    seen_targets.add(item)
+                    targets.append(item)
+        for key_path in WRITABLE_DIR_KEYS:
+            val = _get_nested(scope, key_path)
+            if isinstance(val, str) and val.strip():
+                item = (prefix + ".".join(key_path), Path(val.strip()))
+                if item not in seen_targets:
+                    seen_targets.add(item)
+                    targets.append(item)
 
     eff_user = service_user if service_user is not None else (service_info["user"] if service_info else "")
     uid_gids: tuple[int, set[int]] | None = None
@@ -786,8 +842,22 @@ def check_writable_paths(
 
 
 _READONLY_SHADOW_BINS = frozenset({"track01_track02_shadow"})
-_READONLY_EXEC_FLAGS = frozenset({"--shadow", "--check", "--canary-preflight"})
-_LIVE_EXEC_FLAGS = frozenset({"--live", "--canary", "--testnet", "--flatten-once"})
+_READONLY_EXEC_FLAGS = frozenset({
+    "--shadow",
+    "--check",
+    "--canary-preflight",
+    "--portfolio-shadow",
+    "--portfolio-check",
+    "--portfolio-preflight",
+})
+_LIVE_EXEC_FLAGS = frozenset({
+    "--live",
+    "--canary",
+    "--testnet",
+    "--flatten-once",
+    "--portfolio-canary",
+    "--portfolio-flatten-once",
+})
 
 
 def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
@@ -820,12 +890,25 @@ def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
 
 
 def _is_live_strategy_cfg(cfg: dict[str, Any]) -> bool:
-    """Return True when a strategy config is enabled for live order placement."""
-    if cfg.get("dry_run") is True:
-        return False
-    if cfg.get("live_enabled") is False:
-        return False
-    return True
+    """Return True when a strategy or portfolio config is enabled for live order placement."""
+    base = _as_dict(cfg, "base")
+    base_dry = cfg.get("dry_run") is True or base.get("dry_run") is True
+    base_disabled = cfg.get("live_enabled") is False or base.get("live_enabled") is False
+    if not base_dry and not base_disabled:
+        return True
+    # Respect per-slot live overrides inside portfolio configs (`[[pairs]]` / `[[symbols]]`).
+    for list_key in ("pairs", "symbols"):
+        entries = cfg.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for slot in entries:
+            if not isinstance(slot, dict):
+                continue
+            slot_dry = slot.get("dry_run", base_dry)
+            slot_enabled = slot.get("live_enabled", not base_disabled)
+            if slot_dry is not True and slot_enabled is not False:
+                return True
+    return False
 
 
 def _canonical_int_token(raw: str) -> str:
@@ -961,12 +1044,97 @@ def _resolve_env_for_toml(
     return merged
 
 
+def _normalize_pair_basis_leg(
+    raw_venue: Any,
+    raw_market: Any,
+    feeder_cfg: dict[str, Any] | None = None,
+) -> tuple[str, str] | None:
+    if not isinstance(raw_venue, str) or not isinstance(raw_market, str):
+        return None
+    venue = raw_venue.strip().lower().replace("-", "_")
+    market = raw_market.strip()
+    if not venue or not market:
+        return None
+    if venue == "arcus":
+        canon = _canonicalize_market_key("arcus", market, feeder_cfg)
+        return ("arcus", canon) if canon else None
+    if venue == "hyperliquid":
+        return _normalize_hl_leg(market, "", feeder_cfg)
+    if venue in ("trade_xyz", "tradexyz"):
+        return _normalize_hl_leg(market, "xyz", feeder_cfg)
+    if venue == "entropy":
+        return _normalize_hl_leg(market, "io", feeder_cfg)
+    if venue == "bulk":
+        return ("bulk", market.upper())
+    if venue == "lighter":
+        return ("lighter:core", f"market:{_canonical_int_token(market)}")
+    if venue in ("lighter_robinhood", "lighter_rh"):
+        return ("lighter:robinhood", f"market:{_canonical_int_token(market)}")
+    return None
+
+
 def _extract_stp_legs(
     cfg: dict[str, Any],
     feeder_cfg: dict[str, Any] | None = None,
 ) -> list[tuple[str, str]]:
-    """Extract canonical `(venue_domain, market_key)` trading legs from a strategy TOML."""
+    """Extract canonical `(venue_domain, market_key)` trading legs from a strategy or portfolio TOML."""
     legs: list[tuple[str, str]] = []
+
+    base_tbl = _as_dict(cfg, "base")
+
+    # Multi-symbol `arcus_xyz_portfolio` TOML (`[base]` + `[[symbols]]`).
+    raw_symbols = cfg.get("symbols")
+    if base_tbl and isinstance(raw_symbols, list) and raw_symbols:
+        base_dex = str(base_tbl.get("hl_dex") or "")
+        for slot in raw_symbols:
+            if not isinstance(slot, dict):
+                continue
+            slot_arc = slot.get("arcus_symbol")
+            if isinstance(slot_arc, str) and slot_arc.strip():
+                canon = _canonicalize_market_key("arcus", slot_arc, feeder_cfg)
+                if canon:
+                    legs.append(("arcus", canon))
+            slot_hl = slot.get("hl_coin")
+            if isinstance(slot_hl, str) and slot_hl.strip():
+                hl_leg = _normalize_hl_leg(slot_hl, base_dex, feeder_cfg)
+                if hl_leg is not None:
+                    legs.append(hl_leg)
+
+    # Multi-symbol `pair_basis_portfolio` TOML (`[base]` + `[[pairs]]`).
+    raw_pairs = cfg.get("pairs")
+    if base_tbl and isinstance(raw_pairs, list) and raw_pairs:
+        base_pri = _as_dict(base_tbl, "primary")
+        base_hdg = _as_dict(base_tbl, "hedge")
+        for slot in raw_pairs:
+            if not isinstance(slot, dict):
+                continue
+            p_leg = _normalize_pair_basis_leg(
+                slot.get("primary_venue") or base_pri.get("venue"),
+                slot.get("primary_market") or base_pri.get("market"),
+                feeder_cfg,
+            )
+            if p_leg is not None:
+                legs.append(p_leg)
+            h_leg = _normalize_pair_basis_leg(
+                slot.get("hedge_venue") or base_hdg.get("venue"),
+                slot.get("hedge_market") or base_hdg.get("market"),
+                feeder_cfg,
+            )
+            if h_leg is not None:
+                legs.append(h_leg)
+
+    # Single-pair `pair_basis` TOML (`[primary]` + `[hedge]` at top level).
+    top_pri = _as_dict(cfg, "primary")
+    top_hdg = _as_dict(cfg, "hedge")
+    if top_pri and top_hdg:
+        for spec_tbl in (top_pri, top_hdg):
+            pb_leg = _normalize_pair_basis_leg(
+                spec_tbl.get("venue"),
+                spec_tbl.get("market"),
+                feeder_cfg,
+            )
+            if pb_leg is not None:
+                legs.append(pb_leg)
 
     arc_sym = cfg.get("arcus_symbol")
     if isinstance(arc_sym, str) and arc_sym.strip():
@@ -1109,6 +1277,7 @@ def _resolve_venue_account_identity(venue_domain: str, env_vars: dict[str, str])
         acct = (
             env_vars.get("HYPERLIQUID_VAULT_ADDRESS", "").strip().lower()
             or env_vars.get("HYPERLIQUID_ACCOUNT_ADDRESS", "").strip().lower()
+            or env_vars.get("ALEPH_MONITOR_HL_ADDRESS", "").strip().lower()
         )
         if acct:
             identities.add(f"{venue_domain}:acct:{acct}")
@@ -1120,6 +1289,22 @@ def _resolve_venue_account_identity(venue_domain: str, env_vars: dict[str, str])
         if master_raw:
             master_norm = master_raw[2:] if master_raw.startswith("0x") else master_raw
             identities.add(f"{venue_domain}:master:{master_norm}")
+        return identities
+    if venue_domain == "bulk":
+        pubkey = (
+            env_vars.get("BULK_ACCOUNT_PUBKEY", "").strip()
+            or env_vars.get("BULK_PUBKEY", "").strip()
+            or env_vars.get("ALEPH_MONITOR_BULK_PUBKEY", "").strip()
+        )
+        if pubkey:
+            identities.add(f"bulk:pubkey:{pubkey}")
+        priv = (
+            env_vars.get("BULK_PRIVATE_KEY", "").strip()
+            or env_vars.get("BULK_API_PRIVATE_KEY", "").strip()
+            or env_vars.get("BULK_SIGNER_PRIVATE_KEY", "").strip()
+        )
+        if priv:
+            identities.add(f"bulk:signer:{priv}")
         return identities
     return identities
 

@@ -217,6 +217,22 @@ impl PortfolioEquityBasis {
         Ok((total, hl_delta, arc_total))
     }
 
+    #[cfg(test)]
+    pub(crate) fn fresh_for_test(
+        cfg: &ArcusXyzPortfolioConfig,
+        initial_hl_equity: Decimal,
+    ) -> Self {
+        Self {
+            scope: cfg.sorted_scope_key(),
+            allocated: cfg.base.allocated_capital_usd,
+            limit_pct: cfg.base.daily_loss_limit_pct,
+            initial_hl_equity,
+            arc_trackers: BTreeMap::new(),
+            unattributed_arcus_positions: BTreeMap::new(),
+            verified_recovery_clients: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn persist(&self, cfg: &ArcusXyzPortfolioConfig) -> Result<()> {
         crate::checkpoint::write_private_checkpoint(&Self::path(cfg), &serde_json::to_vec(self)?)
     }
@@ -665,6 +681,7 @@ pub(crate) fn build_portfolio_snapshot(
         .iter()
         .map(|s| {
             (s.engine.inv_arc() + s.engine.inv_xyz())
+                .abs()
                 .to_f64()
                 .unwrap_or(0.0)
         })

@@ -97,6 +97,13 @@ pub(crate) async fn handle_canary_shutdown(
     dms_supervisor: &mut CancelLeaseSupervisor,
 ) -> Result<()> {
     ctx.shutdown_done.store(true, Ordering::Release);
+    if let Some(deferred) = &ctx.defer_shutdown_to_portfolio {
+        let mut guard = deferred.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(sig.to_owned());
+        }
+        return Ok(());
+    }
     let cancel_res = ctx
         .handles
         .arc_trading

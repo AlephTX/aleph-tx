@@ -213,12 +213,16 @@ impl CancelLeaseSupervisor {
             .pending_refresh_at
             .take()
             .ok_or_else(|| anyhow::anyhow!("missing pending refresh_at for '{track_id}'"))?;
-        ensure!(
-            expires
-                .checked_duration_since(now)
-                .is_some_and(|left| left > entry.policy.stop_before_expiry),
-            "DMS renewal confirmed inside stop_before_expiry safety margin"
-        );
+        if !expires
+            .checked_duration_since(now)
+            .is_some_and(|left| left > entry.policy.stop_before_expiry)
+        {
+            entry.faulted = true;
+            entry.confirmed_expires = None;
+            entry.confirmed_refresh_at = None;
+            entry.confirmed_observed_at = None;
+            bail!("DMS renewal confirmed inside stop_before_expiry safety margin");
+        }
         entry.confirmed_observed_at = Some(now);
         entry.confirmed_expires = Some(expires);
         entry.confirmed_refresh_at = Some(refresh_at);
@@ -530,6 +534,47 @@ mod tests {
         assert_eq!(
             sup.status("turnover", t0, today - 1),
             Some(DmsTrackStatus::RequiresReconciliation)
+        );
+    }
+
+    #[test]
+    fn late_confirm_renewal_inside_stop_margin_faults_track_for_reconciliation() {
+        let mut sup = CancelLeaseSupervisor::new(3).unwrap();
+        let today = 739_900;
+        let policy = CancelLeasePolicy::high_safety();
+        sup.register_track(
+            TrackLeaseRegistration {
+                track_id: "arcus".into(),
+                venue_id: VenueId::ARCUS,
+                account_index: 0,
+                market_id: Some(15),
+                policy,
+            },
+            today,
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        // Arm cleanly first so confirmed_expires is valid, then start a second renewal whose
+        // confirmation arrives inside stop_before_expiry: track MUST fault, not remain Armed!
+        sup.begin_renewal("arcus", 1_800_000_000_000_000_000, t0, today)
+            .unwrap();
+        sup.confirm_renewal("arcus", t0).unwrap();
+        assert_eq!(sup.status("arcus", t0, today), Some(DmsTrackStatus::Armed));
+
+        let t1 = t0 + Duration::from_secs(1);
+        sup.begin_renewal("arcus", 1_800_000_001_000_000_000, t1, today)
+            .unwrap();
+        let inside_margin = t1 + policy.lifetime - policy.stop_before_expiry;
+        assert!(sup.confirm_renewal("arcus", inside_margin).is_err());
+        assert_eq!(
+            sup.status("arcus", inside_margin, today),
+            Some(DmsTrackStatus::RequiresReconciliation)
+        );
+        assert!(!sup.allows_new_exposure("arcus", inside_margin, today));
+        assert!(
+            sup.begin_renewal("arcus", 1_800_000_100_000_000_000, inside_margin, today)
+                .is_err()
         );
     }
 }

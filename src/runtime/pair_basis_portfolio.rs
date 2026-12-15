@@ -13,6 +13,8 @@
 mod config;
 #[path = "pair_basis_portfolio_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_portfolio_shadow.rs"]
+mod shadow;
 #[path = "pair_basis_portfolio_telemetry.rs"]
 mod telemetry;
 
@@ -21,15 +23,18 @@ pub use flatten::{
     FlattenLegReport, FlattenSlotReport, PairPortfolioFlattenOptions, PortfolioFlattenReport,
     run_portfolio_flatten_once, run_portfolio_flatten_with_ports,
 };
+pub use shadow::{PortfolioShadowReport, PortfolioShadowSlotReport, run_portfolio_shadow};
 
-use crate::daily_loss::utc_day_from_ms;
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
 use crate::runtime::pair_basis_runner::PairBasisRunOptions;
 use crate::runtime::panic_guard::LivePanicHookGuard;
 use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::VenuePort;
-use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, ShmBookPort};
-use crate::runtime::venue_port::live::{connect_live_port, load_env_files};
+use crate::runtime::venue_port::adapters::{SharedShmFeedHandle, ShmBookPort};
+use crate::runtime::venue_port::live::{
+    connect_live_port, load_env_files, validate_live_ports_hl_safety,
+};
 use crate::shm_book::ShmPairFeedConfig;
 use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::pair_basis::{
@@ -77,111 +82,6 @@ fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBoo
     let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone()).ok();
     let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed).ok();
     (p, h)
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioShadowSlotReport {
-    pub pair_id: String,
-    pub primary: String,
-    pub hedge: String,
-    pub rt_taker_fee_bps: f64,
-    pub best_edge_bp: f64,
-    pub metrics: PairBasisMetrics,
-    pub primary_shm_hits: u64,
-    pub primary_rest_fallbacks: u64,
-    pub hedge_shm_hits: u64,
-    pub hedge_rest_fallbacks: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioShadowReport {
-    pub portfolio_id: String,
-    pub pair_count: usize,
-    pub duration_secs: u64,
-    pub total_signals_enter: u64,
-    pub total_shm_hits: u64,
-    pub total_rest_fallbacks: u64,
-    pub pairs: Vec<PortfolioShadowSlotReport>,
-}
-
-/// Read-only multi-symbol SHM/REST shadow sweep across all configured venue pairs.
-pub async fn run_portfolio_shadow(
-    cfg: &PairPortfolioConfig,
-    duration_secs: u64,
-    poll_ms: u64,
-) -> Result<PortfolioShadowReport> {
-    ensure!(poll_ms > 0, "poll_ms must be > 0");
-    let expanded = cfg.expand_and_validate()?;
-    let start_ms = SystemClock.now_unix_ms();
-    let today = utc_day_from_ms(start_ms);
-    let mut coords = Vec::with_capacity(expanded.len());
-    for (mut pcfg, _audit) in expanded {
-        pcfg.dry_run = true;
-        let (p_shm, h_shm) = build_shm_ports(&pcfg);
-        let p_port = HybridBookPort::new(pcfg.primary.clone(), p_shm, pcfg.max_book_age_ms)?;
-        let h_port = HybridBookPort::new(pcfg.hedge.clone(), h_shm, pcfg.max_book_age_ms)?;
-        coords.push(PairBasisCoordinator::new(
-            pcfg, p_port, h_port, 1_000.0, today, None,
-        )?);
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(duration_secs);
-    while Instant::now() < deadline {
-        let now_ms = SystemClock.now_unix_ms();
-        let regime = session_regime_at(now_ms);
-        for coord in &mut coords {
-            let fx = coord
-                .audit()
-                .requires_cross_stablecoin_peg
-                .then_some(FxQuote {
-                    primary_usd: 1.0,
-                    hedge_usd: 1.0,
-                    observed_at_ms: now_ms,
-                });
-            let _ = coord.step(now_ms, fx, regime).await?;
-        }
-        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
-    }
-
-    let mut pairs = Vec::with_capacity(coords.len());
-    let mut total_signals_enter = 0_u64;
-    let mut total_shm_hits = 0_u64;
-    let mut total_rest_fallbacks = 0_u64;
-    for c in &coords {
-        let m = c.metrics().clone();
-        let p_shm = c.primary_port().shm_hits();
-        let p_rest = c.primary_port().rest_fallbacks();
-        let h_shm = c.hedge_port().shm_hits();
-        let h_rest = c.hedge_port().rest_fallbacks();
-        total_signals_enter += m.signals_enter;
-        total_shm_hits += p_shm + h_shm;
-        total_rest_fallbacks += p_rest + h_rest;
-        let best_edge_bp = m
-            .best_long_primary_edge_bp
-            .max(m.best_short_primary_edge_bp);
-        pairs.push(PortfolioShadowSlotReport {
-            pair_id: c.config().pair_id.clone(),
-            primary: format!("{}:{}", c.config().primary.venue, c.config().primary.market),
-            hedge: format!("{}:{}", c.config().hedge.venue, c.config().hedge.market),
-            rt_taker_fee_bps: c.audit().roundtrip_taker_fee_bps,
-            best_edge_bp,
-            metrics: m,
-            primary_shm_hits: p_shm,
-            primary_rest_fallbacks: p_rest,
-            hedge_shm_hits: h_shm,
-            hedge_rest_fallbacks: h_rest,
-        });
-    }
-    pairs.sort_by(|a, b| b.best_edge_bp.total_cmp(&a.best_edge_bp));
-    Ok(PortfolioShadowReport {
-        portfolio_id: cfg.portfolio_id.clone(),
-        pair_count: pairs.len(),
-        duration_secs,
-        total_signals_enter,
-        total_shm_hits,
-        total_rest_fallbacks,
-        pairs,
-    })
 }
 
 /// Deterministic summary for one slot inside a guarded portfolio session.
@@ -358,7 +258,7 @@ where
             cfg.pair_id.clone(),
             JournalNs(start_ms.saturating_mul(1_000_000)),
         )?;
-        coords.push(PairBasisCoordinator::new(
+        coords.push(PairBasisCoordinator::new_for_portfolio(
             cfg,
             primary,
             hedge,
@@ -368,7 +268,21 @@ where
         )?);
     }
     telemetry.finalize_session_start();
-    telemetry.maybe_emit_snapshot(&coords);
+    let portfolio_dl_limit_pct = coords
+        .iter()
+        .map(|c| c.config().daily_loss_limit_pct)
+        .fold(f64::INFINITY, f64::min);
+    let portfolio_dl_path = opts
+        .state_dir
+        .join(format!("portfolio__{safe_portfolio}.daily_loss.json"));
+    let mut portfolio_daily_loss = DailyLossGuard::open(
+        Some(portfolio_dl_path),
+        portfolio_dl_limit_pct,
+        telemetry.total_equity_usd(),
+        today,
+    )?;
+    telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
+    telemetry.emit_snapshot_now(&coords);
 
     let started = Instant::now();
     let mut last_reconcile = started;
@@ -472,10 +386,18 @@ where
                         error = %err_str,
                         "pair_basis_portfolio slot tick failed"
                     );
+                    if coords[idx].is_halted() {
+                        halted_reason = Some(format!(
+                            "coordinator_halted:{}:{err_str}",
+                            coords[idx].config().pair_id
+                        ));
+                        break;
+                    }
                 }
             }
         }
         if let Some(reason) = halted_reason {
+            telemetry.emit_snapshot_now(&coords);
             break reason;
         }
         let mut extra_backoff_ms = 0_u64;
@@ -521,6 +443,15 @@ where
                 }
             } else {
                 consecutive_reconcile_err = 0;
+                if let Err(err) = portfolio_daily_loss
+                    .check(telemetry.total_equity_usd(), utc_day_from_ms(rec_now))
+                {
+                    telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
+                    telemetry.set_portfolio_halted(true);
+                    telemetry.emit_snapshot_now(&coords);
+                    break format!("portfolio_daily_loss_halt:{err}");
+                }
+                telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
             }
         }
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
@@ -618,6 +549,7 @@ pub async fn run_portfolio_preflight(
     let now_ms = SystemClock.now_unix_ms();
     let mut rows = Vec::with_capacity(expanded.len());
     let mut venue_equities = std::collections::BTreeMap::new();
+    let mut connected_ports = Vec::with_capacity(expanded.len());
     let mut all_ready = true;
     for (pcfg, audit) in expanded {
         let (p_shm, h_shm) = build_shm_ports(&pcfg);
@@ -683,7 +615,13 @@ pub async fn run_portfolio_preflight(
             "hedge_ask": h_book.ask_px.to_string(),
             "ready": ready,
         }));
+        connected_ports.push((pcfg, p_port, h_port));
     }
+    let port_refs: Vec<_> = connected_ports
+        .iter()
+        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
+        .collect();
+    validate_live_ports_hl_safety(&port_refs)?;
     Ok(serde_json::json!({
         "preflight": if all_ready { "OK" } else { "NOT_READY" },
         "portfolio_id": cfg.portfolio_id,
@@ -735,6 +673,11 @@ pub async fn run_portfolio_live_canary(
         )?;
         connected.push((pcfg, p_port, h_port));
     }
+    let port_refs: Vec<_> = connected
+        .iter()
+        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
+        .collect();
+    validate_live_ports_hl_safety(&port_refs)?;
     let peg_rx = if any_cross_peg {
         let initial = pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock).await?;
         let rx = pegs::start_feed(true, PEG_MAX_FUTURE_SKEW_MS, SystemClock)?;
