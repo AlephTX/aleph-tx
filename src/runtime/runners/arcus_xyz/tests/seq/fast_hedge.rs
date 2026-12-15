@@ -122,7 +122,7 @@ async fn non_timed_out_exit_clamps_hl_limit_while_timed_out_keeps_full_slippage(
     )
     .await;
     let root = std::env::temp_dir().join(format!("seq_exit_bound_{}", uuid::Uuid::new_v4()));
-    let (mut cfg, handles, journal, gateway, mut state, v) = setup_test_env(
+    let (mut cfg, handles, journal, gateway, mut state, mut v) = setup_test_env(
         arc_url,
         hl_url,
         &root,
@@ -162,7 +162,7 @@ async fn non_timed_out_exit_clamps_hl_limit_while_timed_out_keeps_full_slippage(
         signal_name: &sig,
         panic_flag: &std::sync::atomic::AtomicBool::new(false),
     };
-    let make_exit_meta = |timed_out: bool, suffix: &str| PairOrderMeta {
+    let make_exit_meta = |timed_out: bool, suffix: &str, eval_now_ms: u64| PairOrderMeta {
         direction_arcus_buy: false,
         reduce_only: true,
         timed_out,
@@ -187,27 +187,40 @@ async fn non_timed_out_exit_clamps_hl_limit_while_timed_out_keeps_full_slippage(
         },
         arcus_fee_rate: 0.000225,
         hl_fee_rate: 0.00009,
-        eval_now_ms: v.sampled_ms,
+        eval_now_ms,
         lease_ok: true,
     };
 
     // 1. Non-timed-out exit: clamped to <= arc_touch * (1 + 2bp) = 86.407..., strictly < 86.47.
-    let meta_bounded = make_exit_meta(false, "normal");
+    refresh_valuation_clock(&mut v);
+    let meta_bounded = make_exit_meta(false, "normal", v.sampled_ms);
     execute_sequential_hl_first(&ctx, &mut state, &v, &meta_bounded, &probe)
         .await
         .unwrap();
-    let bounded_px = mock.lock().unwrap().hl_last_limit_px.unwrap();
+    let bounded_px = mock
+        .lock()
+        .unwrap()
+        .hl_last_limit_px
+        .expect("non-timed-out exit must dispatch HL order");
+    assert_eq!(mock.lock().unwrap().hl_placed.len(), 1);
     assert!(
         bounded_px <= d("86.41") && bounded_px >= d("86.39"),
         "non-timed-out exit must clamp HL buy near arc_touch (got {bounded_px})"
     );
 
     // 2. Timed-out exit: keeps full static 12 bp slippage_bps limit (86.47).
-    let meta_timeout = make_exit_meta(true, "timeout");
+    mock.lock().unwrap().hl_last_limit_px = None;
+    refresh_valuation_clock(&mut v);
+    let meta_timeout = make_exit_meta(true, "timeout", v.sampled_ms);
     execute_sequential_hl_first(&ctx, &mut state, &v, &meta_timeout, &probe)
         .await
         .unwrap();
-    let timeout_px = mock.lock().unwrap().hl_last_limit_px.unwrap();
+    let timeout_px = mock
+        .lock()
+        .unwrap()
+        .hl_last_limit_px
+        .expect("timed-out exit must dispatch HL order");
+    assert_eq!(mock.lock().unwrap().hl_placed.len(), 2);
     assert_eq!(timeout_px, d("86.47"));
 
     arc_srv.abort();

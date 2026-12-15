@@ -385,6 +385,21 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
     (cfg, handles, journal, gateway, state, val)
 }
 
+pub(super) fn refresh_valuation_clock(v: &mut Valuation) {
+    let now_ms = SystemClock.now_unix_ms();
+    v.sampled_mono_ns = SystemClock.now_monotonic_ns().0;
+    v.sampled_ms = now_ms;
+    v.arc.source_ms = now_ms;
+    v.arc.receipt_ms = now_ms;
+    v.hl.bbo.timestamp_ms = now_ms;
+    v.hl_rx = now_ms;
+    v.account.core_time = now_ms;
+    v.account.hl_account_time_ms = now_ms;
+    if v.account.hl_oracle_request_ms.is_some() {
+        v.account.hl_oracle_request_ms = Some(now_ms);
+    }
+}
+
 async fn spawn_test_servers(
     cfg: &ArcusXyzBasisConfig,
     mock: Arc<Mutex<MockVenueState>>,

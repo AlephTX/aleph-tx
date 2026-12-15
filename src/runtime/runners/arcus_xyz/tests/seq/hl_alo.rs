@@ -650,7 +650,7 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
     )
     .await;
 
-    let (mut cfg, handles, journal, gateway, mut state, val) = setup_test_env(
+    let (mut cfg, handles, journal, gateway, mut state, mut val) = setup_test_env(
         arc_url,
         hl_url,
         &root,
@@ -736,6 +736,8 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
 
     // Post-Only immediate reject settles cleanly without orphan.
     mock.lock().unwrap().hl_reject_post_only = true;
+    mock.lock().unwrap().hl_last_tif = None;
+    refresh_valuation_clock(&mut val);
     let latch2 = ShutdownLatch::new();
     let probe2 = ShutdownSignalProbe {
         latch: &latch2,
@@ -746,9 +748,9 @@ async fn hl_alo_shutdown_latch_cancels_early_and_post_only_reject_settles_cleanl
     execute_sequential_hl_first(&ctx, &mut state, &val, &meta2, &probe2)
         .await
         .unwrap();
+    assert_eq!(mock.lock().unwrap().hl_last_tif.as_deref(), Some("Alo"));
     assert!(mock.lock().unwrap().arc_placed.is_empty());
     assert_eq!(journal.unresolved_count(), 0);
-
     arc_task.abort();
     hl_task.abort();
     let _ = fs::remove_dir_all(&root);
@@ -791,8 +793,6 @@ async fn shared_hl_private_ws_wildcard_caches_multiple_portfolio_coins() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(ws.lookup_order("c-mu", 11).unwrap().order.coin, "xyz:MU");
-    assert_eq!(
-        ws.lookup_order("c-nvda", 22).unwrap().order.coin,
-        "xyz:NVDA"
-    );
+    let nvda = ws.lookup_order("c-nvda", 22).unwrap();
+    assert_eq!(nvda.order.coin, "xyz:NVDA");
 }
