@@ -303,3 +303,209 @@ async fn portfolio_loop_enforces_shared_notional_cap_without_in_flight_deadlock(
     assert!(report.pairs[1].metrics.executed_exits >= 1);
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn graceful_shutdown_flattens_open_hedged_positions_and_verifies_clean_restart() {
+    let mut cfg = base_cfg();
+    cfg.pair_id = "graceful_flat_nvda".to_owned();
+    let p = MockPort::new(
+        VenueKind::TradeXyz,
+        "xyz:NVDA",
+        Decimal::new(9999, 2),
+        Decimal::new(10000, 2),
+    );
+    let h = MockPort::new(
+        VenueKind::Entropy,
+        "io:NVDA",
+        Decimal::new(10020, 2),
+        Decimal::new(10021, 2),
+    );
+    let state_dir = std::env::temp_dir().join(format!(
+        "alephtx_pb_graceful_flat_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let opts = PairBasisRunOptions {
+        state_dir: state_dir.clone(),
+        confirm_live_canary: true,
+        poll_ms: 5,
+        reconcile_interval_ms: 500,
+        max_duration_secs: Some(5),
+        ..PairBasisRunOptions::default()
+    };
+    let shutdown = ShutdownLatch::new();
+    let shutdown_trip = shutdown.clone();
+    // Trigger shutdown WHILE slot holds an open hedged position (never converges on its own!).
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        shutdown_trip.trigger();
+    });
+    let report = run_guarded_portfolio_loop(
+        "test_graceful_flat",
+        40.0,
+        vec![(cfg.clone(), p.clone(), h.clone())],
+        &opts,
+        shutdown,
+        |_, _, _| None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.stop_reason, "shutdown_signal");
+    assert!(report.all_clean_shutdown_verified);
+    assert!(report.pairs[0].metrics.executed_entries >= 1);
+    assert_eq!(p.state.lock().unwrap().2, Decimal::ZERO);
+    assert_eq!(h.state.lock().unwrap().2, Decimal::ZERO);
+
+    // Clean restart MUST succeed immediately after graceful shutdown flatten.
+    let latch2 = ShutdownLatch::new();
+    latch2.trigger();
+    let report2 = run_guarded_portfolio_loop(
+        "test_graceful_flat",
+        40.0,
+        vec![(cfg, p, h)],
+        &opts,
+        latch2,
+        |_, _, _| None,
+    )
+    .await
+    .unwrap();
+    assert!(report2.all_clean_shutdown_verified);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn portfolio_flatten_once_recovers_dirty_journal_and_fails_closed_when_residual_remains() {
+    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+
+    let mut cfg = base_cfg();
+    cfg.pair_id = "recover_nvda".to_owned();
+    let state_dir = std::env::temp_dir().join(format!(
+        "alephtx_pb_flatten_once_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let run_opts = PairBasisRunOptions {
+        state_dir: state_dir.clone(),
+        confirm_live_canary: true,
+        poll_ms: 5,
+        reconcile_interval_ms: 5_000,
+        max_duration_secs: Some(5),
+        ..PairBasisRunOptions::default()
+    };
+
+    // 1. Trigger a dirty shutdown via UncertainTimeout on leg 1 so journal blocks restart.
+    let p_sim = SimVenuePort::new(cfg.primary.clone(), 100.0).unwrap();
+    let h_sim = SimVenuePort::new(cfg.hedge.clone(), 100.0).unwrap();
+    let now = SystemClock.now_unix_ms();
+    p_sim.set_book(
+        NormalizedLegBook::from_l1(
+            now,
+            now,
+            Decimal::new(9999, 2),
+            Decimal::TEN,
+            Decimal::new(10000, 2),
+            Decimal::TEN,
+        )
+        .unwrap(),
+    );
+    h_sim.set_book(
+        NormalizedLegBook::from_l1(
+            now,
+            now,
+            Decimal::new(10020, 2),
+            Decimal::TEN,
+            Decimal::new(10021, 2),
+            Decimal::TEN,
+        )
+        .unwrap(),
+    );
+    p_sim.push_outcome(SimOrderOutcome::UncertainTimeout);
+    let dirty_err = run_guarded_portfolio_loop(
+        "test_flatten_once",
+        40.0,
+        vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
+        &run_opts,
+        ShutdownLatch::new(),
+        |_, _, _| None,
+    )
+    .await
+    .expect_err("uncertain halt must leave dirty shutdown");
+    assert!(dirty_err.to_string().contains("shutdown unverified"));
+
+    // 2. Flatten without --confirm-live-canary MUST refuse fail-closed.
+    let no_confirm = PairPortfolioFlattenOptions {
+        state_dir: state_dir.clone(),
+        confirm_live_canary: false,
+        reconcile_journal: true,
+        verify_rounds: 2,
+        verify_delay_ms: 1,
+        ..Default::default()
+    };
+    assert!(
+        run_portfolio_flatten_with_ports(
+            "test_flatten_once",
+            vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
+            &no_confirm,
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Seed an open position + reject flatten -> MUST fail incomplete and keep journal blocked!
+    p_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+    let _ = p_sim
+        .submit_order(&VenueOrderReq {
+            client_order_id: "seed-open".to_owned(),
+            is_buy: true,
+            qty: Decimal::new(2, 1),
+            limit_price: Decimal::new(10010, 2),
+            tif: crate::runtime::venue_port::OrderTimeInForce::Ioc,
+            reduce_only: false,
+        })
+        .await
+        .unwrap();
+    p_sim.push_outcome(SimOrderOutcome::Reject("exchange_halted".to_owned()));
+    let flat_opts = PairPortfolioFlattenOptions {
+        state_dir: state_dir.clone(),
+        confirm_live_canary: true,
+        reconcile_journal: true,
+        verify_rounds: 2,
+        verify_delay_ms: 1,
+        ..Default::default()
+    };
+    let inc_err = run_portfolio_flatten_with_ports(
+        "test_flatten_once",
+        vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
+        &flat_opts,
+    )
+    .await
+    .expect_err("rejected flatten leaving open position must fail incomplete");
+    assert!(inc_err.to_string().contains("flatten incomplete"));
+
+    // 4. Now allow reduce-only flatten fill -> VERIFIED_FLAT + journal reconciled -> restart works!
+    p_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+    let flat_rep = run_portfolio_flatten_with_ports(
+        "test_flatten_once",
+        vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
+        &flat_opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(flat_rep.status, "VERIFIED_FLAT");
+    assert!(flat_rep.all_verified_flat);
+    assert_eq!(flat_rep.journals_reconciled, 1);
+    assert!(flat_rep.slots[0].journal_reconciled);
+
+    let latch_ok = ShutdownLatch::new();
+    latch_ok.trigger();
+    let restart_rep = run_guarded_portfolio_loop(
+        "test_flatten_once",
+        40.0,
+        vec![(cfg, p_sim, h_sim)],
+        &run_opts,
+        latch_ok,
+        |_, _, _| None,
+    )
+    .await
+    .unwrap();
+    assert!(restart_rep.all_clean_shutdown_verified);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

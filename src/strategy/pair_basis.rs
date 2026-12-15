@@ -51,7 +51,7 @@ pub(super) fn scale_book_prices(
     })
 }
 
-pub(super) fn protective_unwind_price(
+pub(crate) fn protective_unwind_price(
     book: &NormalizedLegBook,
     is_buy: bool,
     slip_bps: f64,

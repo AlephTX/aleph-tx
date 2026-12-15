@@ -11,8 +11,14 @@
 
 #[path = "pair_basis_portfolio_config.rs"]
 mod config;
+#[path = "pair_basis_portfolio_flatten.rs"]
+mod flatten;
 
 pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride};
+pub use flatten::{
+    FlattenLegReport, FlattenSlotReport, PairPortfolioFlattenOptions, PortfolioFlattenReport,
+    run_portfolio_flatten_once, run_portfolio_flatten_with_ports,
+};
 
 use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
@@ -438,10 +444,17 @@ where
         tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
     };
 
-    // Mandatory fail-closed shutdown verification across EVERY slot.
+    // Gracefully flatten open non-halted live slots, then enforce fail-closed shutdown verification.
     let mut unverified_errs = Vec::new();
     let mut slot_reports = Vec::with_capacity(coords.len());
     for c in &mut coords {
+        if let Err(err) = c.flatten_for_shutdown(SystemClock.now_unix_ms()).await {
+            tracing::warn!(
+                pair_id = %c.config().pair_id,
+                error = %err,
+                "pair_basis_portfolio shutdown flatten error; proceeding to fail-closed verification"
+            );
+        }
         let res = c.verify_clean_shutdown(SystemClock.now_unix_ms()).await;
         if let Err(err) = &res {
             unverified_errs.push(format!("{}: {err}", c.config().pair_id));

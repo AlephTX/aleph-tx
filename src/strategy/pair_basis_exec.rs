@@ -1,5 +1,8 @@
 //! Execution & fail-closed shutdown coordinator for [`super::PairBasisConfig`].
 
+#[path = "pair_basis_shutdown.rs"]
+mod shutdown;
+
 use super::{
     FxQuote, PairBasisConfig, PairBasisMetrics, PairLimitContext, PairStepOutcome,
     protective_unwind_price, scale_book_prices,
@@ -721,80 +724,5 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             orphan_unwound,
             residual,
         })
-    }
-
-    /// Strict fail-closed shutdown verification across ANY two venues.
-    ///
-    /// Never reuses cached zero state: requires FRESH authoritative account queries from BOTH
-    /// venues proving zero open orders, zero position, and zero unresolved journal intents.
-    pub async fn verify_clean_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        // In dry-run mode zero live orders are ever placed, so skip write-side cancel_all
-        // (allowing read-only credentials) while STILL enforcing fresh authoritative account checks.
-        let (c1, c2) = if self.cfg.dry_run {
-            (Ok(0), Ok(0))
-        } else {
-            tokio::join!(self.primary.cancel_all(), self.hedge.cancel_all())
-        };
-        let (a1, a2) = tokio::join!(
-            self.primary.fetch_account(now_ms),
-            self.hedge.fetch_account(now_ms)
-        );
-
-        let mut failures: Vec<String> = Vec::new();
-        if let Err(err) = c1 {
-            failures.push(format!("primary_cancel_failed:{err}"));
-        }
-        if let Err(err) = c2 {
-            failures.push(format!("hedge_cancel_failed:{err}"));
-        }
-        for (label, acct_res) in [("primary", a1), ("hedge", a2)] {
-            match acct_res {
-                Err(err) => failures.push(format!("{label}_account_query_failed:{err}")),
-                Ok(st) => {
-                    if !st.is_authoritative {
-                        failures.push(format!("{label}_account_non_authoritative"));
-                    }
-                    if st.open_orders_count > 0 {
-                        failures.push(format!("{label}_open_orders:{}", st.open_orders_count));
-                    }
-                    if st.position_qty.abs() > self.dust_qty {
-                        failures.push(format!("{label}_residual_position:{}", st.position_qty));
-                    }
-                }
-            }
-        }
-        let unresolved = self
-            .journal
-            .as_ref()
-            .map(ExecutionJournal::unresolved_count)
-            .unwrap_or(0);
-        if unresolved > 0 {
-            failures.push(format!("unresolved_journal_intents:{unresolved}"));
-        }
-
-        let journal_ns = JournalNs(now_ms.saturating_mul(1_000_000));
-        if !failures.is_empty() {
-            let reason = failures.join("; ");
-            if let Some(journal) = &mut self.journal {
-                let epoch = journal.session_epoch();
-                let _ = journal.append(&ExecutionJournalRecord::ShutdownUnverified {
-                    session_epoch: epoch,
-                    reason: reason.clone(),
-                    unresolved_count: unresolved,
-                    journal_ns,
-                    positions: None,
-                });
-            }
-            bail!("shutdown_unverified: {reason}");
-        }
-
-        if let Some(journal) = &mut self.journal {
-            let epoch = journal.session_epoch();
-            journal.append(&ExecutionJournalRecord::CleanShutdown {
-                session_epoch: epoch,
-                journal_ns,
-            })?;
-        }
-        Ok(())
     }
 }

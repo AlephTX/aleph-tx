@@ -5,7 +5,8 @@
 
 use aleph_tx::daily_loss::utc_day_from_ms;
 use aleph_tx::runtime::pair_basis_portfolio::{
-    PairPortfolioConfig, run_portfolio_live_canary, run_portfolio_preflight, run_portfolio_shadow,
+    PairPortfolioConfig, PairPortfolioFlattenOptions, run_portfolio_flatten_once,
+    run_portfolio_live_canary, run_portfolio_preflight, run_portfolio_shadow,
 };
 use aleph_tx::runtime::pair_basis_runner::{PairBasisRunOptions, run_live_canary};
 use aleph_tx::runtime::venue_port::adapters::{
@@ -383,7 +384,7 @@ async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Res
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-check <portfolio.toml>\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --matrix [--samples N]";
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-check <portfolio.toml>\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] --confirm-live-canary [--reconcile-journal]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
         bail!("{usage}");
     };
@@ -573,6 +574,32 @@ async fn main() -> Result<()> {
                 max_duration_secs,
             };
             let report = run_portfolio_live_canary(&cfg, opts).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "--portfolio-flatten-once" => {
+            let path = args.get(2).context("missing portfolio config path")?;
+            let env_files: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--env")
+                .map(|w| w[1].clone())
+                .collect();
+            let state_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--state-dir")
+                .map(|w| std::path::PathBuf::from(&w[1]))
+                .unwrap_or_else(|| std::path::PathBuf::from(".agent-state/pair_basis_portfolio"));
+            let confirm_live_canary = args.iter().any(|a| a == "--confirm-live-canary");
+            let reconcile_journal = args.iter().any(|a| a == "--reconcile-journal");
+            let cfg = load_portfolio_config(path)?;
+            let opts = PairPortfolioFlattenOptions {
+                env_files,
+                state_dir,
+                confirm_live_canary,
+                reconcile_journal,
+                ..PairPortfolioFlattenOptions::default()
+            };
+            let report = run_portfolio_flatten_once(&cfg, &opts).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

@@ -275,7 +275,14 @@ where
         tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
     };
 
-    // Mandatory fail-closed shutdown verification across BOTH venues.
+    // Gracefully flatten non-halted live legs, then enforce fail-closed shutdown verification.
+    if let Err(err) = coord.flatten_for_shutdown(now_unix_ms()).await {
+        tracing::warn!(
+            pair_id = %cfg.pair_id,
+            error = %err,
+            "pair_basis shutdown flatten error; proceeding to fail-closed verification"
+        );
+    }
     let shutdown_res = coord.verify_clean_shutdown(now_unix_ms()).await;
     let report = PairBasisSessionReport {
         pair_id: cfg.pair_id,
