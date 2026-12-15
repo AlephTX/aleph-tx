@@ -69,6 +69,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             _make_exe(repo / b, "#!/bin/sh\nexit 0\n")
         for b in (
             "arcus_xyz_basis",
+            "pair_basis",
             "entropy_lighter_basis",
             "arcus_lighter_basis",
             "arcus_rh_turnover",
