@@ -26,6 +26,9 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+#[path = "basis_core_exit.rs"]
+pub(crate) mod exit_sizing;
+
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -1376,8 +1379,8 @@ impl BasisCoreEngine {
         let reduce_only_full =
             (is_buy && self.inv_hedge < Decimal::ZERO && self.inv_hedge.abs() >= q_target)
                 || (!is_buy && self.inv_hedge > Decimal::ZERO && self.inv_hedge >= q_target);
-        let target_notional = (q_target * cons_px).to_f64().unwrap_or(0.0);
-        if !reduce_only_full && target_notional < self.constraints.hedge_min_order_notional_usd {
+        let min_h = self.constraints.hedge_min_order_notional_usd;
+        if !self.residual_qty_ok(q_target, self.inv_hedge, reduce_only_full, cons_px, min_h) {
             return "residual_below_hl_min_notional";
         }
         "thin_xyz_hedge_book"
@@ -1430,8 +1433,13 @@ impl BasisCoreEngine {
         if require_reduce_only && !reduce_only_full {
             return None;
         }
-        let target_notional = (q_target * cons_px).to_f64().unwrap_or(0.0);
-        if !reduce_only_full && target_notional < min_order_notional_usd {
+        if !self.residual_qty_ok(
+            q_target,
+            leg_pos,
+            reduce_only_full,
+            cons_px,
+            min_order_notional_usd,
+        ) {
             return None;
         }
 
@@ -1451,8 +1459,9 @@ impl BasisCoreEngine {
         if require_reduce_only && !reduce_only {
             return None;
         }
-        let visible_notional = (qty * cons_px).to_f64().unwrap_or(0.0);
-        if qty < min_order_size || (!reduce_only && visible_notional < min_order_notional_usd) {
+        if qty < min_order_size
+            || !self.residual_qty_ok(qty, leg_pos, reduce_only, cons_px, min_order_notional_usd)
+        {
             return None;
         }
         Some((is_buy, qty, limit_price, reduce_only))
@@ -1758,13 +1767,11 @@ impl BasisCoreEngine {
                 } else {
                     Decimal::ZERO
                 };
-                if max_close <= self.dust_qty
-                    || max_close < self.constraints.primary_min_order_size
-                    || max_close < self.constraints.hedge_min_order_size
+                let lim = (primary_limit_px, hedge_limit_px);
+                if let Err(reason) =
+                    self.validate_exit_qty(max_close, (primary, hedge), direction_primary_buy, lim)
                 {
-                    return BasisCoreAction::Hold {
-                        reason: "thin_exit_book",
-                    };
+                    return BasisCoreAction::Hold { reason };
                 }
                 self.reset_persist();
                 self.in_flight = true;
@@ -2126,13 +2133,8 @@ impl BasisCoreEngine {
                 reason: "thin_entry_book",
             };
         }
-        let p_notional_usd = (qty * p_touch.min(primary_limit_px))
-            .to_f64()
-            .unwrap_or(0.0);
-        let h_notional_usd = (qty * h_touch.min(hedge_limit_px)).to_f64().unwrap_or(0.0);
-        if p_notional_usd < self.constraints.primary_min_order_notional_usd
-            || h_notional_usd < self.constraints.hedge_min_order_notional_usd
-        {
+        let lim = (primary_limit_px, hedge_limit_px);
+        if !self.entry_qty_ok(qty, (primary, hedge), direction_primary_buy, lim) {
             self.reset_persist();
             return BasisCoreAction::Hold {
                 reason: "entry_below_venue_min",

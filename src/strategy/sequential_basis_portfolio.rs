@@ -578,6 +578,7 @@ impl SequentialBasisEngine {
                 | "hedge_px_overflow"
                 | "residual_blocked"
                 | "thin_exit_book"
+                | "exit_below_venue_min"
         ) {
             return None;
         }

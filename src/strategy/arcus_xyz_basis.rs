@@ -1717,12 +1717,27 @@ impl ArcusXyzBasisEngine {
                             min_preserved_margin_bps: self.config.min_protective_close_margin_bps,
                         },
                     ) {
-                        qty = qty.min(sol.executable_qty);
+                        let leg_c = self.constraints.to_basis_leg_constraints();
+                        qty = crate::strategy::basis_core::quantize_shared_step_qty(
+                            qty.min(sol.executable_qty),
+                            leg_c.primary_step_size,
+                            leg_c.hedge_step_size,
+                        )
+                        .unwrap_or(Decimal::ZERO);
                         primary_limit_px = if direction_primary_buy {
                             primary_limit_px.min(sol.protective_limit_px)
                         } else {
                             primary_limit_px.max(sol.protective_limit_px)
                         };
+                        if let Err(reason) = self.core.validate_exit_qty(
+                            qty,
+                            (&p_book, &h_book),
+                            direction_primary_buy,
+                            (primary_limit_px, hedge_limit_px),
+                        ) {
+                            self.core.clear_undispatched_in_flight();
+                            return BasisAction::Hold { reason };
+                        }
                     } else {
                         self.core.reconcile_positions(
                             self.core.inv_primary(),
@@ -1787,7 +1802,12 @@ impl ArcusXyzBasisEngine {
                     )
                     .unwrap_or(Decimal::ZERO);
                     qty = qty.min(max_dyn_qty);
-                    if qty <= Decimal::ZERO {
+                    if !self.core.entry_qty_ok(
+                        qty,
+                        (&p_book, &h_book),
+                        direction_primary_buy,
+                        (primary_limit_px, hedge_limit_px),
+                    ) {
                         self.core.reconcile_positions(
                             self.core.inv_primary(),
                             self.core.inv_hedge(),
