@@ -95,8 +95,17 @@ where
     if !best_raw.is_finite() || best_raw > cfg.max_entry_bp {
         return None;
     }
+    let spread_bps = (((p_ask - p_bid).max(0.0) / (0.5 * (p_bid + p_ask)))
+        + ((h_ask - h_bid).max(0.0) / (0.5 * (h_bid + h_ask))))
+        * 10_000.0;
+    if cfg.toxicity_guard.enabled
+        && cfg.toxicity_guard.max_entry_combined_spread_bps > 0.0
+        && spread_bps > cfg.toxicity_guard.max_entry_combined_spread_bps
+    {
+        return None;
+    }
     let rt_fee_bps = 2.0 * (cfg.primary.taker_fee_bps + cfg.hedge.taker_fee_bps);
-    let net_bp = best_raw - rt_fee_bps;
+    let net_bp = best_raw - rt_fee_bps - cfg.spread_cost_entry_coeff.max(0.0) * spread_bps;
     net_bp.is_finite().then_some(net_bp)
 }
 
@@ -448,7 +457,10 @@ mod tests {
         PairBasisRunOptions, PortfolioRiskCaps, run_guarded_portfolio_loop_with_caps,
     };
     use super::*;
-    use crate::runtime::venue_port::VenueKind;
+    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+    use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+    use crate::strategy::basis_core::NormalizedLegBook;
+    use crate::strategy::pair_basis::PairBasisConfig;
     use aleph_domain::{Clock, SystemClock};
 
     #[test]
@@ -546,13 +558,8 @@ mod tests {
         );
     }
 
-    fn sim_spec(
-        venue: crate::runtime::venue_port::VenueKind,
-        market: &str,
-        ccy: &str,
-        taker_bp: f64,
-    ) -> crate::runtime::venue_port::VenueMarketSpec {
-        crate::runtime::venue_port::VenueMarketSpec {
+    fn sim_spec(venue: VenueKind, market: &str, ccy: &str, taker_bp: f64) -> VenueMarketSpec {
+        VenueMarketSpec {
             venue,
             market: market.to_owned(),
             asset_class: "equity".to_owned(),
@@ -569,9 +576,8 @@ mod tests {
             shm_symbol_id: None,
         }
     }
-
-    fn sim_book(now: u64, bid: i64, ask: i64) -> crate::strategy::basis_core::NormalizedLegBook {
-        crate::strategy::basis_core::NormalizedLegBook::from_l1(
+    fn sim_book(now: u64, bid: i64, ask: i64) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(
             now,
             now,
             Decimal::new(bid, 2),
@@ -581,21 +587,15 @@ mod tests {
         )
         .unwrap()
     }
-
     fn sim_slot(
         id: &str,
-        primary: crate::runtime::venue_port::VenueMarketSpec,
-        hedge: crate::runtime::venue_port::VenueMarketSpec,
+        primary: VenueMarketSpec,
+        hedge: VenueMarketSpec,
         entry_bp: f64,
-        pb: crate::strategy::basis_core::NormalizedLegBook,
-        hb: crate::strategy::basis_core::NormalizedLegBook,
-    ) -> (
-        crate::strategy::pair_basis::PairBasisConfig,
-        crate::runtime::venue_port::adapters::SimVenuePort,
-        crate::runtime::venue_port::adapters::SimVenuePort,
-    ) {
-        use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
-        let cfg = crate::strategy::pair_basis::PairBasisConfig {
+        pb: NormalizedLegBook,
+        hb: NormalizedLegBook,
+    ) -> (PairBasisConfig, SimVenuePort, SimVenuePort) {
+        let cfg = PairBasisConfig {
             pair_id: id.to_owned(),
             primary: primary.clone(),
             hedge: hedge.clone(),

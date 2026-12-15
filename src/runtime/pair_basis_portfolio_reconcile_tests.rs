@@ -326,3 +326,58 @@ async fn reconcile_sweep_deduplicates_failed_shared_venue_without_skipping_healt
     assert!(!tele.venue_in_cooldown("arcus", 2_500));
     assert!(!tele.venue_in_cooldown("bulk", 2_500));
 }
+
+#[test]
+fn prioritize_slot_indices_demotes_wide_spread_toxic_slots_and_applies_spread_surcharge() {
+    use crate::runtime::venue_port::adapters::SimVenuePort;
+    use crate::strategy::basis_core::BasisToxicityGuardConfig;
+
+    let now = 1_700_000_000_000_u64;
+    let mk_slot = |id: &str, pb: NormalizedLegBook, hb: NormalizedLegBook| {
+        let mut c = base_cfg();
+        c.pair_id = id.to_owned();
+        c.spread_cost_entry_coeff = 0.5;
+        c.toxicity_guard = BasisToxicityGuardConfig {
+            enabled: true,
+            max_entry_combined_spread_bps: 20.0,
+            ..Default::default()
+        };
+        let p = SimVenuePort::new(c.primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(c.hedge.clone(), 100.0).unwrap();
+        p.set_fast_book_max_age_ms(Some(5_000));
+        h.set_fast_book_max_age_ms(Some(5_000));
+        p.set_book(pb);
+        h.set_book(hb);
+        PairBasisCoordinator::new(c, p, h, 200.0, 20_000, None).unwrap()
+    };
+    let book = |b: i64, a: i64| {
+        NormalizedLegBook::from_l1(
+            now,
+            now,
+            Decimal::new(b, 2),
+            Decimal::from(100),
+            Decimal::new(a, 2),
+            Decimal::from(100),
+        )
+        .unwrap()
+    };
+    // Slot 0: raw +15 bp, combined spread 24 bp (> 20 bp toxicity cap) -> demoted (None).
+    // Slot 1: raw +11 bp, combined spread 12 bp (surcharge -6 bp -> net +1.4 bp).
+    // Slot 2: raw +9 bp, combined spread 2 bp (surcharge -1 bp -> net +4.4 bp -> WINS!).
+    let coords = vec![
+        mk_slot("wide_toxic", book(9988, 10000), book(10015, 10027)),
+        mk_slot("medium_spread", book(9994, 10000), book(10011, 10017)),
+        mk_slot("tight_clean", book(9999, 10000), book(10009, 10010)),
+    ];
+    let mut fx = |_: &str, _: &str, ts: u64| {
+        Some(FxQuote {
+            primary_usd: 1.0,
+            hedge_usd: 1.0,
+            observed_at_ms: ts,
+        })
+    };
+    assert_eq!(
+        telemetry::prioritize_slot_indices(&coords, now, &mut fx),
+        vec![2, 1, 0]
+    );
+}

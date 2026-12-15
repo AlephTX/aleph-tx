@@ -394,6 +394,11 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
+        if let Some(term) = first_port.try_poll_order_terminal_fast(&req.client_order_id, oid)
+            && term.status != VenueOrderStatus::Resting
+        {
+            return Ok(term);
+        }
         if let Ok(Some(term)) = first_port
             .query_order_terminal(&req.client_order_id, oid)
             .await
