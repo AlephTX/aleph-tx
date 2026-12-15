@@ -380,21 +380,22 @@ def _resolve_user_ids(
     return pw.pw_uid, gids
 
 
+def _dir_mode_allows(st: os.stat_result, uid_gids: tuple[int, set[int]], required: int) -> bool:
+    """Check owner, group or other bits for the service identity, even when auditing as root."""
+    uid, gids = uid_gids
+    if uid == 0:
+        return True
+    shift = 6 if st.st_uid == uid else 3 if st.st_gid in gids else 0
+    return (st.st_mode >> shift) & required == required
+
+
 def _can_write_execute_dir(dir_path: Path, uid_gids: tuple[int, set[int]] | None) -> bool:
     st = os.stat(dir_path)
     if not stat.S_ISDIR(st.st_mode):
         return False
     if uid_gids is None:
         return os.access(dir_path, os.W_OK | os.X_OK)
-    uid, gids = uid_gids
-    if uid == 0:
-        return True
-    mode = stat.S_IMODE(st.st_mode)
-    if st.st_uid == uid:
-        return bool((mode & stat.S_IWUSR) and (mode & stat.S_IXUSR))
-    if st.st_gid in gids:
-        return bool((mode & stat.S_IWGRP) and (mode & stat.S_IXGRP))
-    return bool((mode & stat.S_IWOTH) and (mode & stat.S_IXOTH))
+    return _dir_mode_allows(st, uid_gids, os.W_OK | os.X_OK)
 
 
 def check_mode_coherence(toml_path: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -887,6 +888,52 @@ def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
             continue
         return False
     return True
+
+
+def check_account_locks(service: dict[str, Any], var_lib_root: Path) -> list[dict[str, Any]]:
+    """Audit the shared lock root before either live route enters its systemd namespace."""
+    if _is_non_live_shadow_service(service):
+        return []
+    unit = service["unit"]
+    if unit not in {"aleph-tx-pair-basis.service", "aleph-tx-arcus-xyz.service"}:
+        for cmd in service["exec_starts"]:
+            try:
+                tokens = shlex.split(cmd)
+            except ValueError:
+                continue
+            if tokens and Path(tokens[0].lstrip("-@:+!")).name in {"pair_basis", "arcus_xyz_basis"}:
+                break
+        else:
+            return []
+
+    trader = "aleph-tx-trader"
+    root = var_lib_root / "aleph-tx" / "locks"
+    codes: list[str] = []
+    if service["user"] != trader:
+        codes.append("wrong_account_lock_service_user")
+    if service["protect_system"] == "strict" and "/var/lib/aleph-tx/locks" not in service["read_write_paths"]:
+        codes.append("missing_account_lock_read_write_path")
+    try:
+        parent = root.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode):
+            codes.append("invalid_account_lock_dir")
+        else:
+            entry = root.lstat()
+            if not stat.S_ISDIR(entry.st_mode):
+                codes.append("invalid_account_lock_dir")
+            else:
+                if stat.S_IMODE(entry.st_mode) != 0o700:
+                    codes.append("wrong_account_lock_mode")
+                identity = _resolve_user_ids(trader, service["group"], service["supplementary_groups"])
+                if identity is None or entry.st_uid != identity[0]:
+                    codes.append("wrong_account_lock_owner")
+                elif not _dir_mode_allows(parent, identity, os.X_OK):
+                    codes.append("inaccessible_account_lock_parent")
+    except FileNotFoundError:
+        codes.append("missing_account_lock_dir")
+    except OSError:
+        codes.append("inaccessible_account_lock_dir")
+    return [{"check": "account_locks", "code": code, "unit": unit, "dir": str(root)} for code in codes]
 
 
 def _is_live_strategy_cfg(cfg: dict[str, Any]) -> bool:
@@ -1476,6 +1523,7 @@ def run_preflight_node(
             if cond_paths and all(not Path(p).resolve(strict=False).exists() for p in cond_paths):
                 dormant_units.append(unit_path.name)
                 continue
+            violations.extend(check_account_locks(info, var_lib_root))
             if info["toml_refs"]:
                 scanned_units.append(unit_path.name)
             for ref in info["toml_refs"]:

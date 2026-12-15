@@ -3,6 +3,7 @@
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
+use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::{PairLimitContext, PairStepOutcome, protective_unwind_price};
 use anyhow::Result;
 use rust_decimal::Decimal;
@@ -65,12 +66,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let res = match self
             .dispatch_leg(
                 leg,
+                OrderPurpose::Exit,
                 is_buy,
                 qty,
                 limit_price,
                 OrderTimeInForce::Ioc,
                 true,
                 now_ms,
+                None,
             )
             .await
         {
@@ -126,6 +129,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
         now_ms: u64,
+        entry: Option<super::entry::Guard<'_>>,
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
@@ -200,12 +204,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         } else {
             self.dispatch_leg(
                 first_leg,
+                if reduce_only {
+                    OrderPurpose::Exit
+                } else {
+                    OrderPurpose::Entry
+                },
                 first_buy,
                 qty,
                 first_px,
                 OrderTimeInForce::Ioc,
                 reduce_only,
                 now_ms,
+                entry,
             )
             .await
         };
@@ -214,6 +224,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let leg1 = match leg1_res {
             Ok(res) => res,
             Err(err) => {
+                if let Some(block) = err.downcast_ref::<super::entry::Blocked>() {
+                    self.core.clear_undispatched_in_flight();
+                    return Ok(PairStepOutcome::Hold {
+                        reason: block.reason.clone(),
+                    });
+                }
                 self.clear_in_flight_no_fill(post_leg1_ms);
                 if use_passive_first_leg || self.journal.is_some() {
                     self.halted = true;
@@ -246,12 +262,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let leg2 = match self
                 .dispatch_leg(
                     second_leg,
+                    OrderPurpose::Hedge,
                     second_buy,
                     hedge_qty,
                     second_px,
                     OrderTimeInForce::Ioc,
                     reduce_only,
                     post_leg1_ms,
+                    None,
                 )
                 .await
             {
@@ -342,12 +360,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 let unwind = match self
                     .dispatch_leg(
                         rec_leg,
+                        OrderPurpose::Unwind,
                         rec_is_buy,
                         rec_qty,
                         unwind_px,
                         OrderTimeInForce::Ioc,
                         true,
                         unwind_ms,
+                        None,
                     )
                     .await
                 {

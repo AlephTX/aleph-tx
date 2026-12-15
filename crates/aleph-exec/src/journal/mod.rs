@@ -11,10 +11,12 @@ mod tests;
 
 use aleph_domain::{ArcusClientOrderId, JournalNs};
 use anyhow::{Context, Result, bail, ensure};
-pub use scan::epoch_sidecar_path;
-use scan::{lock_journal_file, read_epoch_sidecar, scan_journal, write_epoch_sidecar};
+pub use scan::{JournalDigest, JournalPendingIntent, JournalRecoverySnapshot, epoch_sidecar_path};
+use scan::{
+    lock_journal_file, read_epoch_sidecar, scan_for_recovery, scan_journal, write_epoch_sidecar,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -143,7 +145,7 @@ pub struct ExecutionJournal {
     file: File,
     session_epoch: u16,
     next_seq: u64,
-    unresolved: HashSet<String>,
+    unresolved: BTreeMap<String, JournalPendingIntent>,
     session_started: bool,
 }
 
@@ -164,20 +166,25 @@ impl ExecutionJournal {
             file,
             session_epoch,
             next_seq: 1,
-            unresolved: HashSet::new(),
+            unresolved: BTreeMap::new(),
             session_started: false,
         }
     }
 
     pub fn check_clean_restart(path: &Path) -> Result<JournalRestartSummary> {
         let scan = scan_journal(path)?;
+        Self::check_clean_scan(path, &scan)?;
+        scan.summary(read_epoch_sidecar(&epoch_sidecar_path(path))?)
+    }
+
+    fn check_clean_scan(path: &Path, scan: &scan::JournalScan) -> Result<()> {
         ensure!(
-            scan.unresolved.is_empty(),
-            "dirty journal {}: unresolved intents {:?}; reconcile venues before restart",
+            scan.recovery.unresolved.is_empty(),
+            "dirty journal {}: unresolved intents ({}); reconcile venues before restart",
             path.display(),
-            scan.unresolved
+            scan.recovery.unresolved.len()
         );
-        if let Some(unclosed) = scan.open_epoch {
+        if let Some(unclosed) = scan.recovery.open_epoch {
             bail!(
                 "dirty journal {}: unpaired SessionStart(epoch={unclosed}) without CleanShutdown; \
                  reconcile venues before restart",
@@ -190,31 +197,81 @@ impl ExecutionJournal {
                 path.display()
             );
         }
-        scan.summary(read_epoch_sidecar(&epoch_sidecar_path(path))?)
+        Ok(())
+    }
+}
+
+/// Bind both the original read and the compare-under-lock read to one digest.
+pub struct JournalRecovery<D>(std::marker::PhantomData<D>);
+
+impl<D: JournalDigest + Default> JournalRecovery<D> {
+    /// Observe the journal before collecting independent venue evidence. This
+    /// does not lock, create, repair or allocate a session.
+    pub fn inspect_recovery(path: &Path) -> Result<JournalRecoverySnapshot> {
+        Ok(scan_for_recovery::<D>(path)?.recovery)
     }
 
+    /// Validate restart eligibility and inspect the same bytes in one pass.
+    /// A writer still has to recheck under the journal lock when opening.
+    pub fn inspect_clean_restart(path: &Path) -> Result<JournalRecoverySnapshot> {
+        let scan = scan_for_recovery::<D>(path)?;
+        ExecutionJournal::check_clean_scan(path, &scan)?;
+        scan.summary(scan.recovery.sidecar_epoch)?;
+        Ok(scan.recovery)
+    }
+
+    /// Reject stale evidence under the same exclusive lock used for the append.
+    /// Only the caller can establish a venue terminal for each covered intent.
+    pub fn record_reconciled_recovery_checked(
+        path: &Path,
+        expected: &JournalRecoverySnapshot,
+        proof: &ReconciledRecovery,
+        journal_ns: JournalNs,
+    ) -> Result<JournalRestartSummary> {
+        let file = File::options().append(true).open(path)?;
+        file.try_lock()
+            .context("execution journal is already locked by another session")?;
+        let scan = scan_for_recovery::<D>(path)?;
+        ensure!(
+            scan.recovery == *expected,
+            "journal changed since evidence collection; reconcile again"
+        );
+        ensure!(
+            !proof.evidence.trim().is_empty()
+                && !proof.venues.iter().any(|venue| venue.trim().is_empty())
+                && proof.resolved_client_ids.len() == scan.recovery.unresolved.len(),
+            "recovery requires unambiguous intents and exact evidence coverage"
+        );
+        // Do not append if restart would already fail due to epoch exhaustion.
+        scan.summary(scan.recovery.sidecar_epoch)?;
+        ExecutionJournal::append_recovery(path, file, &scan, proof, journal_ns)
+    }
+}
+
+impl ExecutionJournal {
     pub fn record_reconciled_recovery(
         path: &Path,
         proof: &ReconciledRecovery,
         journal_ns: JournalNs,
     ) -> Result<JournalRestartSummary> {
-        let mut file = lock_journal_file(path)?;
+        let file = lock_journal_file(path)?;
         let scan = scan_journal(path)?;
-        let dirty_epoch = scan
-            .blocking_unverified
-            .as_ref()
-            .map(|(epoch, _)| *epoch)
-            .or(scan.open_epoch);
-        let dirty_epoch = match dirty_epoch {
-            Some(epoch) => epoch,
-            None if !scan.unresolved.is_empty() => scan
-                .max_epoch
-                .context("unresolved intents without any SessionStart")?,
-            None => bail!(
+        Self::append_recovery(path, file, &scan, proof, journal_ns)
+    }
+
+    fn append_recovery(
+        path: &Path,
+        mut file: File,
+        scan: &scan::JournalScan,
+        proof: &ReconciledRecovery,
+        journal_ns: JournalNs,
+    ) -> Result<JournalRestartSummary> {
+        let dirty_epoch = scan.dirty_epoch()?.with_context(|| {
+            format!(
                 "journal {} is already clean; nothing to recover",
                 path.display()
-            ),
-        };
+            )
+        })?;
         ensure!(
             proof.recovered_epoch == dirty_epoch,
             "recovery epoch {} does not match dirty session epoch {dirty_epoch}",
@@ -224,19 +281,28 @@ impl ExecutionJournal {
             !proof.venues.is_empty(),
             "recovery requires at least one reconciled venue"
         );
+        ensure!(
+            !scan
+                .recovery
+                .unresolved
+                .values()
+                .any(|intent| intent.conflicting),
+            "conflicting order evidence blocks recovery"
+        );
         let covered: HashSet<&str> = proof
             .resolved_client_ids
             .iter()
             .map(String::as_str)
             .collect();
-        let missing: Vec<&String> = scan
+        let missing = scan
+            .recovery
             .unresolved
-            .iter()
+            .keys()
             .filter(|cid| !covered.contains(cid.as_str()))
-            .collect();
+            .count();
         ensure!(
-            missing.is_empty(),
-            "recovery does not cover unresolved intents {missing:?}"
+            missing == 0,
+            "recovery does not cover {missing} unresolved intents"
         );
         let record = ExecutionJournalRecord::RecoveryReconciled {
             recovered_epoch: proof.recovered_epoch,
@@ -246,7 +312,7 @@ impl ExecutionJournal {
             journal_ns,
         };
         let mut encoded = Vec::new();
-        if scan.missing_final_newline {
+        if scan.recovery.missing_final_newline {
             encoded.push(b'\n');
         }
         serde_json::to_writer(&mut encoded, &record)?;
@@ -296,11 +362,11 @@ impl ExecutionJournal {
     }
 
     pub fn unresolved_client_ids(&self) -> impl Iterator<Item = &str> {
-        self.unresolved.iter().map(String::as_str)
+        self.unresolved.keys().map(String::as_str)
     }
 
     pub fn is_unresolved(&self, client_id: &str) -> bool {
-        self.unresolved.contains(client_id)
+        self.unresolved.contains_key(client_id)
     }
 
     pub fn next_arcus_client_order_id(&mut self) -> Result<ArcusClientOrderId> {
@@ -319,6 +385,22 @@ impl ExecutionJournal {
     }
 
     pub fn append(&mut self, record: &ExecutionJournalRecord) -> Result<()> {
+        // Only the recovery APIs verify the blocked epoch and proof coverage
+        // against the durable journal under its exclusive lock.
+        ensure!(
+            !matches!(record, ExecutionJournalRecord::RecoveryReconciled { .. }),
+            "use the reconciled recovery API to record a recovery"
+        );
+        if let ExecutionJournalRecord::SessionStart { session_epoch, .. }
+        | ExecutionJournalRecord::CleanShutdown { session_epoch, .. }
+        | ExecutionJournalRecord::ShutdownUnverified { session_epoch, .. } = record
+        {
+            ensure!(
+                *session_epoch == self.session_epoch,
+                "record epoch {session_epoch} does not match allocated epoch {}",
+                self.session_epoch
+            );
+        }
         if matches!(record, ExecutionJournalRecord::CleanShutdown { .. }) {
             ensure!(
                 self.unresolved.is_empty(),
@@ -326,11 +408,6 @@ impl ExecutionJournal {
             );
         }
         if let ExecutionJournalRecord::SessionStart { session_epoch, .. } = record {
-            ensure!(
-                *session_epoch == self.session_epoch,
-                "SessionStart epoch {session_epoch} does not match allocated epoch {}",
-                self.session_epoch
-            );
             ensure!(
                 !self.session_started,
                 "SessionStart(epoch={session_epoch}) already written in this process"
@@ -342,23 +419,28 @@ impl ExecutionJournal {
         self.file.sync_all()?;
         match record {
             ExecutionJournalRecord::SessionStart { .. } => self.session_started = true,
-            ExecutionJournalRecord::IntentPendingCreate { client_id, .. }
-            | ExecutionJournalRecord::IntentAccepted202 { client_id, .. } => {
-                self.unresolved.insert(client_id.clone());
+            ExecutionJournalRecord::IntentPendingCreate { client_id, .. } => {
+                self.unresolved
+                    .entry(client_id.clone())
+                    .or_default()
+                    .observe_pending(record.clone());
+            }
+            ExecutionJournalRecord::IntentAccepted202 {
+                client_id,
+                order_id,
+                ..
+            } => {
+                self.unresolved
+                    .entry(client_id.clone())
+                    .or_default()
+                    .observe_oid(order_id.as_deref());
             }
             ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
             | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {
-                self.unresolved.remove(client_id);
+                scan::resolve_intent(&mut self.unresolved, client_id);
             }
-            ExecutionJournalRecord::RecoveryReconciled {
-                resolved_client_ids,
-                ..
-            } => {
-                for cid in resolved_client_ids {
-                    self.unresolved.remove(cid);
-                }
-            }
-            ExecutionJournalRecord::CleanShutdown { .. }
+            ExecutionJournalRecord::RecoveryReconciled { .. }
+            | ExecutionJournalRecord::CleanShutdown { .. }
             | ExecutionJournalRecord::ShutdownUnverified { .. } => {}
         }
         Ok(())

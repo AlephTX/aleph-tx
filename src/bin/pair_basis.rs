@@ -1,4 +1,4 @@
-//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--canary-preflight`, `--canary`, `--matrix`).
+//! Exchange-agnostic multi-venue basis CLI (`--check`, `--probe`, `--shadow`, `--canary-preflight`, `--canary`, `--flatten-once`, `--matrix`).
 //!
 //! Operates on ANY `(Primary, Hedge)` venue pair via [`VenuePort`] and [`PairBasisCoordinator`]
 //! without exchange-specific branching.
@@ -7,13 +7,13 @@ use aleph_tx::daily_loss::utc_day_from_ms;
 use aleph_tx::runtime::pair_basis_portfolio::{
     PairPortfolioConfig, PairPortfolioFlattenOptions, run_portfolio_flatten_once,
     run_portfolio_live_canary, run_portfolio_preflight, run_portfolio_shadow,
+    run_single_flatten_once,
 };
-use aleph_tx::runtime::pair_basis_runner::{PairBasisRunOptions, run_live_canary};
+use aleph_tx::runtime::pair_basis_runner::{
+    PairBasisRunOptions, run_canary_preflight, run_live_canary,
+};
 use aleph_tx::runtime::venue_port::adapters::{
     HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
-};
-use aleph_tx::runtime::venue_port::live::{
-    connect_live_port, load_env_files, validate_live_ports_hl_safety,
 };
 use aleph_tx::runtime::venue_port::{
     VenueKind, VenueMarketSpec, VenuePort, audit_pair_capabilities,
@@ -21,10 +21,12 @@ use aleph_tx::runtime::venue_port::{
 use aleph_tx::shm_book::ShmPairFeedConfig;
 use aleph_tx::strategy::basis_core::session_regime_at;
 use aleph_tx::strategy::pair_basis::{FxQuote, PairBasisConfig, PairBasisCoordinator};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
 
@@ -52,6 +54,110 @@ fn collect_env_files(args: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(env_files)
+}
+
+fn required_state_dir(args: &[String]) -> Result<PathBuf> {
+    let mut dir = None;
+    for (i, flag) in args.iter().enumerate().skip(3) {
+        ensure!(!flag.starts_with("--state-dir="), "use --state-dir DIR");
+        if flag == "--state-dir" {
+            ensure!(dir.is_none(), "duplicate --state-dir");
+            let value = args.get(i + 1).context("missing --state-dir value")?;
+            ensure!(
+                !value.is_empty()
+                    && value == value.trim()
+                    && !value.starts_with('-')
+                    && !value.contains(char::is_control),
+                "invalid --state-dir value"
+            );
+            dir = Some(PathBuf::from(value));
+        }
+    }
+    let dir = dir.context("explicit --state-dir DIR required")?;
+    if let Some(root) = std::env::var_os("STATE_DIRECTORY") {
+        ensure!(
+            dir.canonicalize()? == PathBuf::from(root).canonicalize()?,
+            "--state-dir differs from systemd StateDirectory"
+        );
+    }
+    Ok(dir)
+}
+
+fn flatten_options(args: &[String]) -> Result<Option<PairPortfolioFlattenOptions>> {
+    if !matches!(
+        args.get(1).map(String::as_str),
+        Some("--flatten-once" | "--portfolio-flatten-once")
+    ) {
+        ensure!(
+            !args.iter().skip(2).any(|flag| {
+                [
+                    "--flatten-once",
+                    "--portfolio-flatten-once",
+                    "--reconcile-journal",
+                    "--attest",
+                    "--reason",
+                ]
+                .iter()
+                .any(|name| flag.starts_with(name))
+            }),
+            "recovery options require --flatten-once or --portfolio-flatten-once"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        args.get(2)
+            .is_some_and(|path| !path.trim().is_empty() && !path.starts_with('-')),
+        "missing recovery config path"
+    );
+    let mut opts = PairPortfolioFlattenOptions {
+        state_dir: required_state_dir(args)?,
+        ..Default::default()
+    };
+    let mut targets = BTreeSet::new();
+    let mut ticket = None;
+    let mut flags = args.iter().skip(3);
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--confirm-live-canary" => {
+                ensure!(!opts.confirm_live_canary, "duplicate live confirmation");
+                opts.confirm_live_canary = true;
+            }
+            "--reconcile-journal" => {
+                ensure!(!opts.reconcile_journal, "duplicate --reconcile-journal");
+                opts.reconcile_journal = true;
+            }
+            "--env"
+            | "--env-optional"
+            | "--state-dir"
+            | "--attest-unwitnessed-terminal"
+            | "--reason" => {
+                let value = flags
+                    .next()
+                    .with_context(|| format!("missing value for {flag}"))?;
+                ensure!(
+                    !value.trim().is_empty() && !value.starts_with('-'),
+                    "invalid value for {flag}"
+                );
+                if flag == "--reason" {
+                    ensure!(ticket.replace(value.clone()).is_none(), "duplicate ticket");
+                } else if flag == "--attest-unwitnessed-terminal" {
+                    ensure!(targets.insert(value.clone()), "duplicate attestation ID");
+                }
+            }
+            _ => bail!("unexpected recovery argument"),
+        }
+    }
+    ensure!(
+        opts.confirm_live_canary,
+        "recovery requires --confirm-live-canary"
+    );
+    opts.attestation = match (targets.is_empty(), ticket) {
+        (true, None) => None,
+        (false, Some(ticket)) if opts.reconcile_journal => Some((targets, ticket)),
+        _ => bail!("manual attestation requires --reconcile-journal, a client ID and a ticket"),
+    };
+    opts.env_files = collect_env_files(args)?;
+    Ok(Some(opts))
 }
 
 fn load_config(path: &str) -> Result<PairBasisConfig> {
@@ -337,69 +443,6 @@ async fn run_shadow(cfg: PairBasisConfig, duration_secs: u64, poll_ms: u64) -> R
     Ok(())
 }
 
-async fn run_canary_preflight(cfg: PairBasisConfig, env_files: &[String]) -> Result<()> {
-    let audit = cfg.validate()?;
-    let env_map = load_env_files(env_files)?;
-    let now_ms = now_unix_ms();
-    let (p_port, h_port) = tokio::try_join!(
-        connect_live_port(
-            cfg.primary.clone(),
-            &env_map,
-            None,
-            cfg.max_book_age_ms,
-            false
-        ),
-        connect_live_port(
-            cfg.hedge.clone(),
-            &env_map,
-            None,
-            cfg.max_book_age_ms,
-            false
-        ),
-    )?;
-    validate_live_ports_hl_safety(&[(&cfg.primary, &p_port), (&cfg.hedge, &h_port)])?;
-    let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
-        p_port.fetch_account(now_ms),
-        h_port.fetch_account(now_ms),
-        p_port.fetch_book(now_ms),
-        h_port.fetch_book(now_ms),
-    )?;
-    let summary = serde_json::json!({
-        "preflight": "OK",
-        "pair_id": cfg.pair_id,
-        "audit": audit,
-        "primary": {
-            "venue": cfg.primary.venue.as_str(),
-            "market": cfg.primary.market,
-            "signer_ready": p_port.has_signer(),
-            "equity_usd": p_acct.equity_usd,
-            "available_margin_usd": p_acct.available_margin_usd,
-            "position_qty": p_acct.position_qty.to_string(),
-            "open_orders_count": p_acct.open_orders_count,
-            "bid_px": p_book.bid_px.to_string(),
-            "ask_px": p_book.ask_px.to_string(),
-        },
-        "hedge": {
-            "venue": cfg.hedge.venue.as_str(),
-            "market": cfg.hedge.market,
-            "signer_ready": h_port.has_signer(),
-            "equity_usd": h_acct.equity_usd,
-            "available_margin_usd": h_acct.available_margin_usd,
-            "position_qty": h_acct.position_qty.to_string(),
-            "open_orders_count": h_acct.open_orders_count,
-            "bid_px": h_book.bid_px.to_string(),
-            "ask_px": h_book.ask_px.to_string(),
-        },
-        "ready_for_live_execution": p_port.has_signer() && h_port.has_signer()
-            && p_acct.open_orders_count == 0
-            && h_acct.open_orders_count == 0
-            && p_acct.position_qty.is_zero()
-            && h_acct.position_qty.is_zero(),
-    });
-    println!("{}", serde_json::to_string_pretty(&summary)?);
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -409,9 +452,25 @@ async fn main() -> Result<()> {
         )
         .init();
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-check <portfolio.toml>\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR] --confirm-live-canary [--reconcile-journal]\n  pair_basis --matrix [--samples N]";
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --flatten-once <config.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --portfolio-check <portfolio.toml> [--state-dir ORIGINAL_DIR]\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
         bail!("{usage}");
+    };
+    if let Some(opts) = flatten_options(&args)? {
+        let path = &args[2];
+        let report = if cmd == "--flatten-once" {
+            run_single_flatten_once(&load_config(path)?, &opts).await?
+        } else {
+            run_portfolio_flatten_once(&load_portfolio_config(path)?, &opts).await?
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let preflight_dir = || {
+        args.iter()
+            .any(|a| a.starts_with("--state-dir"))
+            .then(|| required_state_dir(&args))
+            .transpose()
     };
     match cmd {
         "--check" => {
@@ -459,16 +518,14 @@ async fn main() -> Result<()> {
             let path = args.get(2).context("missing config path")?;
             let env_files = collect_env_files(&args)?;
             let cfg = load_config(path)?;
-            run_canary_preflight(cfg, &env_files).await
+            let report = run_canary_preflight(cfg, &env_files, preflight_dir()?.as_deref()).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
         "--canary" => {
             let path = args.get(2).context("missing config path")?;
             let env_files = collect_env_files(&args)?;
-            let state_dir = args
-                .windows(2)
-                .find(|w| w[0] == "--state-dir")
-                .map(|w| std::path::PathBuf::from(&w[1]))
-                .unwrap_or_else(|| std::path::PathBuf::from(".agent-state/pair_basis"));
+            let state_dir = required_state_dir(&args)?;
             let poll_ms = args
                 .windows(2)
                 .find(|w| w[0] == "--poll-ms")
@@ -500,6 +557,16 @@ async fn main() -> Result<()> {
         "--portfolio-check" => {
             let path = args.get(2).context("missing portfolio config path")?;
             let cfg = load_portfolio_config(path)?;
+            let verified_legacy_slots = if args.iter().any(|a| a.starts_with("--state-dir")) {
+                Some(
+                    aleph_tx::runtime::pair_basis_portfolio::verify_legacy_cutover(
+                        &cfg,
+                        &required_state_dir(&args)?,
+                    )?,
+                )
+            } else {
+                None
+            };
             let expanded = cfg.expand_and_validate()?;
             let pairs: Vec<_> = expanded
                 .into_iter()
@@ -520,6 +587,7 @@ async fn main() -> Result<()> {
                     "portfolio_id": cfg.portfolio_id,
                     "portfolio_max_notional_usd": cfg.portfolio_max_notional_usd,
                     "pair_count": pairs.len(),
+                    "verified_legacy_slots": verified_legacy_slots,
                     "pairs": pairs,
                 }))?
             );
@@ -546,18 +614,15 @@ async fn main() -> Result<()> {
             let path = args.get(2).context("missing portfolio config path")?;
             let env_files = collect_env_files(&args)?;
             let cfg = load_portfolio_config(path)?;
-            let report = run_portfolio_preflight(&cfg, &env_files).await?;
+            let report =
+                run_portfolio_preflight(&cfg, &env_files, preflight_dir()?.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         "--portfolio-canary" => {
             let path = args.get(2).context("missing portfolio config path")?;
             let env_files = collect_env_files(&args)?;
-            let state_dir = args
-                .windows(2)
-                .find(|w| w[0] == "--state-dir")
-                .map(|w| std::path::PathBuf::from(&w[1]))
-                .unwrap_or_else(|| std::path::PathBuf::from(".agent-state/pair_basis_portfolio"));
+            let state_dir = required_state_dir(&args)?;
             let poll_ms = args
                 .windows(2)
                 .find(|w| w[0] == "--poll-ms")
@@ -586,28 +651,6 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        "--portfolio-flatten-once" => {
-            let path = args.get(2).context("missing portfolio config path")?;
-            let env_files = collect_env_files(&args)?;
-            let state_dir = args
-                .windows(2)
-                .find(|w| w[0] == "--state-dir")
-                .map(|w| std::path::PathBuf::from(&w[1]))
-                .unwrap_or_else(|| std::path::PathBuf::from(".agent-state/pair_basis_portfolio"));
-            let confirm_live_canary = args.iter().any(|a| a == "--confirm-live-canary");
-            let reconcile_journal = args.iter().any(|a| a == "--reconcile-journal");
-            let cfg = load_portfolio_config(path)?;
-            let opts = PairPortfolioFlattenOptions {
-                env_files,
-                state_dir,
-                confirm_live_canary,
-                reconcile_journal,
-                ..PairPortfolioFlattenOptions::default()
-            };
-            let report = run_portfolio_flatten_once(&cfg, &opts).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
-        }
         "--matrix" => {
             let samples = args
                 .windows(2)
@@ -628,3 +671,7 @@ async fn main() -> Result<()> {
         _ => bail!("{usage}"),
     }
 }
+
+#[cfg(test)]
+#[path = "pair_basis/tests.rs"]
+mod tests;

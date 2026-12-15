@@ -5,12 +5,12 @@
 //! supporting `PostOnly` (e.g., `TradeXYZ <-> Entropy`, `Arcus <-> TradeXYZ`, `BULK <-> TradeXYZ`)
 //! can capture spread + maker fees on normal convergence exits while fast-canceling on live
 //! hedge-leg edge degradation and fail-closing if post-cancel terminal state cannot be verified.
-
 use super::{PairBasisCoordinator, scale_book_prices};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus, VenuePort,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 use anyhow::Result;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -58,12 +58,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let initial = self
             .dispatch_leg(
                 first_leg,
+                OrderPurpose::PassiveExit,
                 first_buy,
                 qty,
                 passive_px,
                 OrderTimeInForce::PostOnly,
                 reduce_only,
                 now_ms,
+                None,
             )
             .await?;
         let was_resting = initial.status == VenueOrderStatus::Resting;

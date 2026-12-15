@@ -1,7 +1,9 @@
 use super::*;
+use crate::runtime::app_harness::ProcessLockGuard;
 use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::NormalizedLegBook;
+use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -121,6 +123,26 @@ async fn refuses_live_mode_without_explicit_confirm_flag() {
 }
 
 #[tokio::test]
+async fn substep_position_blocks_single_startup() -> Result<()> {
+    let dir = temp_state_dir("substep");
+    let cfg = bulk_xyz_config(true);
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0)?;
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0)?;
+    h.set_position(-cfg.primary.step_size.min(cfg.hedge.step_size) / Decimal::TEN);
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        max_duration_secs: Some(1),
+        ..Default::default()
+    };
+    let err = run_guarded_pair_loop(cfg, p, h, &opts, ShutdownLatch::new(), |_| None)
+        .await
+        .expect_err("a residual smaller than a lot must block startup");
+    assert!(err.to_string().contains("non-flat startup"));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn refuses_non_flat_startup_and_leaves_journal_clean() {
     let dir = temp_state_dir("non_flat");
     let cfg = bulk_xyz_config(true);
@@ -150,6 +172,112 @@ async fn refuses_non_flat_startup_and_leaves_journal_clean() {
         .expect_err("must refuse non-flat startup");
     assert!(err.to_string().contains("non-flat startup"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn daily_loss_rejection_persists_without_opening_a_session_or_dispatching() -> Result<()> {
+    let dir = temp_state_dir("loss_preflight");
+    std::fs::create_dir(&dir)?;
+    let cfg = bulk_xyz_config(false);
+    let p = SimVenuePort::new(cfg.primary.clone(), 90.0)?;
+    let h = SimVenuePort::new(cfg.hedge.clone(), 90.0)?;
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        max_duration_secs: Some(0),
+        ..Default::default()
+    };
+    let guard_path = dir.join(format!("{}.daily_loss.json", cfg.pair_id));
+    let journal_path = dir.join(format!("{}.journal.jsonl", cfg.pair_id));
+    crate::daily_loss::DailyLossGuard::open(
+        Some(guard_path),
+        cfg.daily_loss_limit_pct,
+        200.0,
+        utc_day_from_ms(now_unix_ms()),
+    )?;
+    for expected in ["daily loss limit breached", "already breached today"] {
+        let err = run_guarded_pair_loop(
+            cfg.clone(),
+            p.clone(),
+            h.clone(),
+            &opts,
+            ShutdownLatch::new(),
+            |_| None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(expected));
+        let summary = ExecutionJournal::check_clean_restart(&journal_path)?;
+        assert_eq!(summary.total_records, 0);
+        assert_eq!(summary.last_completed_epoch, None);
+        for port in [&p, &h] {
+            assert_eq!(port.book_queries(), 0);
+            assert_eq!(port.cancel_calls(), 0);
+            assert!(port.submitted_orders().is_empty());
+            // A subsequent healthy equity observation cannot reset today's persisted stop.
+            port.set_equity(100.0);
+        }
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_recovery_and_startup_refuse_a_clean_portfolio_slot_before_writes() -> Result<()> {
+    use crate::runtime::pair_basis_portfolio::{
+        PairPortfolioFlattenOptions, run_single_flatten_once,
+    };
+    let dir = temp_state_dir("other_route");
+    std::fs::create_dir_all(&dir)?;
+    let mut cfg = bulk_xyz_config(true);
+    let flatten = PairPortfolioFlattenOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        ..Default::default()
+    };
+    let error = run_single_flatten_once(&cfg, &flatten).await.unwrap_err();
+    assert!(error.to_string().contains("dry-run"));
+    cfg.dry_run = false;
+    let p = SimVenuePort::new(cfg.primary.clone(), 100.0)?;
+    let h = SimVenuePort::new(cfg.hedge.clone(), 100.0)?;
+    let path = dir.join(format!("{}.journal.jsonl", cfg.pair_id));
+    let mut journal = ExecutionJournal::open_and_check_restart(&path)?;
+    journal.write_session_start(
+        OrderIdentityScope::portfolio("other")
+            .namespace(&cfg)
+            .session_venue([&p, &h]),
+        OrderIdentityScope::PORTFOLIO_TRACK,
+        &cfg.pair_id,
+        JournalNs(1),
+    )?;
+    journal.write_clean_shutdown(JournalNs(2))?;
+    drop(journal);
+    let before = std::fs::read(&path)?;
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        max_duration_secs: Some(1),
+        ..Default::default()
+    };
+    let err = run_guarded_pair_loop(
+        cfg,
+        p.clone(),
+        h.clone(),
+        &opts,
+        ShutdownLatch::new(),
+        |_| None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("another pair or route"));
+    assert_eq!(p.account_queries() + h.account_queries(), 0);
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(
+        ExecutionJournal::check_clean_restart(&path)?.next_session_epoch,
+        2
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[tokio::test]

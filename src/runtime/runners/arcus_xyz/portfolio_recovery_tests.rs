@@ -1,7 +1,26 @@
 use super::*;
 use crate::exchanges::arcus::{Fill, Order, OrderReceipt};
 use crate::runtime::runners::arcus_xyz::tests::example_cfg;
-use crate::strategy::arcus_xyz_basis::BasisJournalEvent;
+use crate::strategy::arcus_xyz_basis::{BasisJournal, BasisJournalEvent};
+
+#[test]
+fn maintenance_and_portfolio_scopes_preserve_legacy_vault_lock_identity() {
+    use sha2::{Digest, Sha256};
+
+    let (_, account) = resolve_hl_trading_account("Master", Some(" Synthetic-Vault "));
+    let scopes = account_scopes("mainnet", "Synthetic-Arc", 2, &account);
+    assert_eq!(
+        scopes[0],
+        hex::encode(Sha256::digest(b"mainnet/arcus/synthetic-arc/2"))
+    );
+    assert_eq!(
+        scopes[1],
+        hex::encode(Sha256::digest(b"mainnet/hl/synthetic-vault"))
+    );
+    assert_eq!(scopes[1], hl_scope("mainnet", &account));
+    assert_ne!(scopes[1], hl_scope("mainnet", "Master"));
+    assert_ne!(scopes[1], hl_scope("testnet", &account));
+}
 
 #[test]
 fn scan_dirty_journal_state_recovers_unverified_epoch_and_unresolved_intent() {
@@ -39,17 +58,103 @@ fn scan_dirty_journal_state_recovers_unverified_epoch_and_unresolved_intent() {
         .unwrap();
     }
     assert!(BasisJournal::check_clean_restart(&path).is_err());
-    let (epoch, unresolved) = scan_dirty_journal_state(&path).unwrap();
-    assert_eq!(epoch, 1);
-    assert_eq!(unresolved, vec!["pair-1797268801484".to_owned()]);
+    let snapshot = crate::runtime::RecoveryJournal::inspect_recovery(&path).unwrap();
+    assert_eq!(snapshot.dirty_epoch, Some(1));
+    assert_eq!(
+        snapshot
+            .unresolved
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["pair-1797268801484"]
+    );
+    assert!(
+        reconcile_verified_flat_journal(&path, &snapshot, "flat".into(), JournalNs(4)).is_err()
+    );
+    assert_eq!(
+        crate::runtime::RecoveryJournal::inspect_recovery(&path).unwrap(),
+        snapshot
+    );
+    // A separate, independently obtained proof must name the logical intent.
     let proof = ReconciledRecovery {
-        recovered_epoch: epoch,
-        resolved_client_ids: unresolved,
+        recovered_epoch: 1,
+        resolved_client_ids: vec!["pair-1797268801484".to_owned()],
         venues: vec!["arcus".into(), "hyperliquid".into()],
-        evidence: "verified flat".into(),
+        evidence: "synthetic terminal evidence for both legs and flat positions".into(),
     };
-    BasisJournal::record_reconciled_recovery(&path, &proof, JournalNs(4_000_000_000)).unwrap();
+    crate::runtime::RecoveryJournal::record_reconciled_recovery_checked(
+        &path,
+        &snapshot,
+        &proof,
+        JournalNs(4_000_000_000),
+    )
+    .unwrap();
     assert!(BasisJournal::check_clean_restart(&path).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn portfolio_flatten_rejects_a_lone_202_and_a_stale_flat_proof() {
+    let dir = std::env::temp_dir().join(format!("pf_202_{}", uuid::Uuid::new_v4()));
+    let path = dir.join("journal.ndjson");
+    let mut journal = ExecutionJournal::open_and_check_restart(&path).unwrap();
+    journal
+        .write_session_start("arcus", "synthetic", "pair", JournalNs(1))
+        .unwrap();
+    let before = crate::runtime::RecoveryJournal::inspect_recovery(&path).unwrap();
+    journal
+        .append(&aleph_exec::ExecutionJournalRecord::IntentAccepted202 {
+            client_id: "late".into(),
+            order_id: Some("oid".into()),
+            journal_ns: JournalNs(2),
+            http_status: Some(202),
+            status: None,
+        })
+        .unwrap();
+    drop(journal);
+    let current = crate::runtime::RecoveryJournal::inspect_recovery(&path).unwrap();
+    assert_eq!(current.unresolved.len(), 1);
+    for observed in [&before, &current] {
+        assert!(
+            reconcile_verified_flat_journal(&path, observed, "flat".into(), JournalNs(3)).is_err()
+        );
+    }
+    assert_eq!(
+        crate::runtime::RecoveryJournal::inspect_recovery(&path).unwrap(),
+        current
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn portfolio_flatten_reconciles_unverified_shutdown_without_unresolved_orders_once() {
+    let dir = std::env::temp_dir().join(format!("pf_flat_{}", uuid::Uuid::new_v4()));
+    let path = dir.join("journal.ndjson");
+    let mut journal = ExecutionJournal::open_and_check_restart(&path).unwrap();
+    journal
+        .write_session_start("arcus", "synthetic", "pair", JournalNs(1))
+        .unwrap();
+    journal
+        .write_shutdown_unverified("cancel unknown", JournalNs(2))
+        .unwrap();
+    journal
+        .write_shutdown_unverified("residual", JournalNs(3))
+        .unwrap();
+    drop(journal);
+    for expected in [true, false] {
+        let observed = crate::runtime::RecoveryJournal::inspect_recovery(&path).unwrap();
+        assert_eq!(
+            reconcile_verified_flat_journal(
+                &path,
+                &observed,
+                "attributed and flat".into(),
+                JournalNs(4)
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    BasisJournal::check_clean_restart(&path).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 

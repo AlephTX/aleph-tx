@@ -5074,7 +5074,12 @@ mod fault_injection_tests {
         dual.shutdown().await;
 
         // Fault 4b: Dirty ExecutionJournal barrier fails closed on restart until reconciled!
+        let mut engine =
+            SequentialBasisEngine::new(cfg.clone(), SequentialLegConstraints::default(), 1, 1)
+                .unwrap();
         let mut j = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap();
+        j.append(&engine.session_start_journal_record(j.session_epoch(), 900))
+            .unwrap();
         j.append(&ExecutionJournalRecord::IntentPendingCreate {
             client_id: "dirty-cid-1".to_owned(),
             venue: "entropy".to_owned(),
@@ -5087,19 +5092,19 @@ mod fault_injection_tests {
         })
         .unwrap();
         drop(j);
-        assert!(ExecutionJournal::open_and_check_restart(&cfg.journal_path).is_err());
+        let err = ExecutionJournal::open_and_check_restart(&cfg.journal_path).unwrap_err();
+        assert!(err.to_string().contains("unresolved intents"));
 
         // Fault 4c: UnifiedOms duplicate-fill idempotency & Fault 5: 40/60s Lighter rate-limit exemption for exits!
-        let guard = DailyLossGuard::open(
-            Some(cfg.daily_loss_state_path.clone()),
-            cfg.daily_loss_limit_pct,
-            5_000.0,
-            crate::daily_loss::utc_day_now(),
-        )
-        .unwrap();
-        let mut engine =
-            SequentialBasisEngine::new(cfg.clone(), SequentialLegConstraints::default(), 1, 1)
-                .unwrap();
+        let open_guard = |day| {
+            DailyLossGuard::open(
+                Some(cfg.daily_loss_state_path.clone()),
+                cfg.daily_loss_limit_pct,
+                5_000.0,
+                day,
+            )
+        };
+        let guard = open_guard(crate::daily_loss::utc_day_now()).unwrap();
         engine.reconcile_positions(d("0.5"), d("-0.5"), 1_000, 1_000, 1_000);
         let fill = OmsFill {
             trade_id: "dup-trade-1".to_owned(),
@@ -5190,13 +5195,7 @@ mod fault_injection_tests {
         );
         assert_eq!(breached.risk_scale(), 0.0);
         drop(breached);
-        let err = DailyLossGuard::open(
-            Some(cfg.daily_loss_state_path),
-            cfg.daily_loss_limit_pct,
-            5_000.0,
-            day,
-        )
-        .unwrap_err();
+        let err = open_guard(day).unwrap_err();
         assert!(
             err.to_string()
                 .contains("daily loss limit already breached")

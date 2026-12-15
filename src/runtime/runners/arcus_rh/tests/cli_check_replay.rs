@@ -12,6 +12,7 @@ use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
     ArcusRhTurnoverConfig, LIGHTER_RH_JOURNAL_VENUE, OrderSide, TurnoverIntentOpenInput,
     TurnoverReplayEvent, run_deterministic_replay, turnover_intent_open_record,
+    turnover_session_start_record,
 };
 use crate::strategy::tail_risk::{
     AdlRiskLevel, StablecoinPegSample, TailRiskAction, VenueMarginSnapshot,
@@ -82,6 +83,11 @@ fn cli_requires_confirm_live_canary_flag_for_canary() {
 fn journal_rejects_dirty_unresolved_intent_and_unverified_shutdown() {
     let jpath = temp_file("dirty_journal.ndjson", "");
     let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+    j.append(
+        &turnover_session_start_record(&ArcusRhTurnoverConfig::default(), j.session_epoch(), 999)
+            .unwrap(),
+    )
+    .unwrap();
     j.append(
         &turnover_intent_open_record(TurnoverIntentOpenInput {
             intent_id: "i1",

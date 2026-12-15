@@ -7,12 +7,14 @@ mod arcus;
 mod bulk;
 #[path = "venue_port_live_hl.rs"]
 mod hl;
+#[path = "venue_port_live_verification.rs"]
+mod verification;
 
 pub use arcus::ArcusLivePort;
 pub use bulk::BulkLivePort;
 #[cfg(test)]
 pub(crate) use bulk::classify_bulk_order_receipt;
-pub use hl::HyperliquidLivePort;
+pub use hl::{HyperliquidLivePort, validate_hl_entry_leverage};
 pub(crate) use hl::{validate_hl_live_growth_mode, validate_hl_multi_dex_collateral};
 
 use super::adapters::ShmBookPort;
@@ -30,9 +32,8 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::str::FromStr;
+use std::{collections::BTreeMap, path::Path, str::FromStr, time::Instant};
+use verification::VerificationReads;
 
 /// Parse one or more `KEY=VALUE` `.env` files into a merged map without printing secret values.
 pub fn load_env_files(paths: &[String]) -> Result<BTreeMap<String, String>> {
@@ -601,6 +602,24 @@ pub fn validate_live_ports_hl_safety(ports: &[(&VenueMarketSpec, &LiveVenuePort)
 
 #[async_trait]
 impl VenuePort for LiveVenuePort {
+    fn recovery_scope(&self) -> Option<String> {
+        Some(crate::runtime::pair_basis_locks::live_scope(self))
+    }
+
+    async fn recovery_lookup(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+        market_id: u32,
+        intent_ns: aleph_domain::JournalNs,
+    ) -> Result<super::RecoveryLookup> {
+        match self {
+            Self::Arcus(p) => p.lookup_recovery(req, oid, market_id, intent_ns).await,
+            Self::Hyperliquid(p) => p.lookup_recovery(req, oid, market_id).await,
+            Self::Bulk(_) => Ok(super::RecoveryLookup::Unsupported),
+        }
+    }
+
     fn spec(&self) -> &VenueMarketSpec {
         match self {
             Self::Arcus(p) => p.spec(),
@@ -625,6 +644,30 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
+    async fn fetch_account_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: Instant,
+    ) -> Result<VenueAccountState> {
+        match self {
+            Self::Arcus(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
+            Self::Hyperliquid(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
+            Self::Bulk(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
+        }
+    }
+
+    async fn submit_with_journal(
+        &self,
+        req: &VenueOrderReq,
+        before_send: &mut super::BeforeSend<'_>,
+    ) -> Result<VenueOrderResult> {
+        match self {
+            Self::Arcus(p) => p.submit_with_journal(req, before_send).await,
+            Self::Hyperliquid(p) => p.submit_with_journal(req, before_send).await,
+            Self::Bulk(p) => p.submit_with_journal(req, before_send).await,
+        }
+    }
+
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
         match self {
             Self::Arcus(p) => p.submit_order(req).await,
@@ -638,6 +681,14 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.cancel_all().await,
             Self::Hyperliquid(p) => p.cancel_all().await,
             Self::Bulk(p) => p.cancel_all().await,
+        }
+    }
+
+    async fn cancel_all_since(&self, now_ms: u64, min_fresh_at: Instant) -> Result<usize> {
+        match self {
+            Self::Arcus(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
+            Self::Hyperliquid(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
+            Self::Bulk(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
         }
     }
 

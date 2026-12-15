@@ -1,9 +1,11 @@
 //! Live [`VenuePort`] adapter backed by BULK Exchange (`BulkInfo` + optional signed `BulkTrading`).
 
-use super::{env_val, hydrate_spec_sizing, quantize_price_for_tick, quantize_qty_for_step};
+use super::{
+    VerificationReads, env_val, hydrate_spec_sizing, quantize_price_for_tick, quantize_qty_for_step,
+};
 use crate::exchanges::bulk::{
-    BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus, BulkSigner,
-    BulkTimeInForce, BulkTrading,
+    BulkFullAccount, BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus,
+    BulkSigner, BulkTimeInForce, BulkTrading,
 };
 use crate::runtime::venue_port::adapters::ShmBookPort;
 use crate::runtime::venue_port::{
@@ -16,6 +18,9 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
+use std::time::Instant;
+
+static VERIFY_BULK: VerificationReads<String, BulkFullAccount> = VerificationReads::new();
 
 /// Classify a BULK order receipt fail-closed: Resting and contradictory fills halt for reconcile.
 pub(crate) fn classify_bulk_order_receipt(
@@ -32,7 +37,7 @@ pub(crate) fn classify_bulk_order_receipt(
             {
                 return VenueOrderResult {
                     client_order_id: client_order_id.to_owned(),
-                    exchange_order_id: Some(receipt.order_id),
+                    exchange_order_id: receipt.order_id,
                     status: VenueOrderStatus::UncertainTimeout,
                     filled_qty: Decimal::ZERO,
                     avg_fill_price: None,
@@ -46,7 +51,7 @@ pub(crate) fn classify_bulk_order_receipt(
             };
             VenueOrderResult {
                 client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(receipt.order_id),
+                exchange_order_id: receipt.order_id,
                 status,
                 filled_qty: receipt.filled_qty,
                 avg_fill_price: receipt.avg_price,
@@ -55,7 +60,7 @@ pub(crate) fn classify_bulk_order_receipt(
         }
         BulkOrderStatus::Rejected => VenueOrderResult {
             client_order_id: client_order_id.to_owned(),
-            exchange_order_id: Some(receipt.order_id),
+            exchange_order_id: receipt.order_id,
             status: VenueOrderStatus::Rejected,
             filled_qty: Decimal::ZERO,
             avg_fill_price: None,
@@ -63,7 +68,7 @@ pub(crate) fn classify_bulk_order_receipt(
         },
         BulkOrderStatus::Resting => VenueOrderResult {
             client_order_id: client_order_id.to_owned(),
-            exchange_order_id: Some(receipt.order_id),
+            exchange_order_id: receipt.order_id,
             status: VenueOrderStatus::UncertainTimeout,
             filled_qty: Decimal::ZERO,
             avg_fill_price: None,
@@ -73,7 +78,7 @@ pub(crate) fn classify_bulk_order_receipt(
         },
         BulkOrderStatus::Uncertain => VenueOrderResult {
             client_order_id: client_order_id.to_owned(),
-            exchange_order_id: Some(receipt.order_id),
+            exchange_order_id: receipt.order_id,
             status: VenueOrderStatus::UncertainTimeout,
             filled_qty: Decimal::ZERO,
             avg_fill_price: None,
@@ -95,6 +100,28 @@ pub struct BulkLivePort {
 }
 
 impl BulkLivePort {
+    async fn cancel_market(&self, sweep: Option<(u64, Instant)>) -> Result<usize> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("BulkLivePort is read-only (no BULK_PRIVATE_KEY configured)")?;
+        let count = if let Some((now, fence)) = sweep {
+            self.fetch_account_since(now, fence)
+                .await?
+                .open_orders_count
+        } else {
+            trading
+                .full_account()
+                .await?
+                .open_orders_for(&self.spec.market)
+        };
+        // BULK requires its own explicit cancellation ACK even for an empty listing.
+        trading
+            .cancel_all(std::slice::from_ref(&self.spec.market))
+            .await?;
+        Ok(count)
+    }
+
     pub async fn connect(
         spec: VenueMarketSpec,
         env: &BTreeMap<String, String>,
@@ -165,8 +192,29 @@ impl BulkLivePort {
         })
     }
 
+    pub(crate) fn account_pubkey(&self) -> &str {
+        &self.account_pubkey
+    }
     pub fn has_signer(&self) -> bool {
         self.trading.is_some()
+    }
+
+    async fn full_account(&self) -> Result<BulkFullAccount> {
+        match &self.trading {
+            Some(t) => t.full_account().await,
+            None => self.info.full_account(&self.account_pubkey).await,
+        }
+    }
+
+    fn project_account(&self, acct: &BulkFullAccount, now_ms: u64) -> VenueAccountState {
+        VenueAccountState {
+            equity_usd: acct.margin.total_margin,
+            available_margin_usd: acct.margin.available_margin,
+            position_qty: acct.position_for(&self.spec.market),
+            open_orders_count: acct.open_orders_for(&self.spec.market),
+            observed_at_ms: now_ms,
+            is_authoritative: true,
+        }
     }
 }
 
@@ -190,21 +238,34 @@ impl VenuePort for BulkLivePort {
     }
 
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
-        let acct = match &self.trading {
-            Some(t) => t.full_account().await?,
-            None => self.info.full_account(&self.account_pubkey).await?,
-        };
-        Ok(VenueAccountState {
-            equity_usd: acct.margin.total_margin,
-            available_margin_usd: acct.margin.available_margin,
-            position_qty: acct.position_for(&self.spec.market),
-            open_orders_count: acct.open_orders_for(&self.spec.market),
-            observed_at_ms: now_ms,
-            is_authoritative: true,
-        })
+        Ok(self.project_account(&self.full_account().await?, now_ms))
+    }
+
+    async fn fetch_account_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: Instant,
+    ) -> Result<VenueAccountState> {
+        let (ts, account) = VERIFY_BULK
+            .read(
+                self.account_pubkey.clone(),
+                now_ms,
+                min_fresh_at,
+                self.full_account(),
+            )
+            .await
+            .context("BULK account verification")?;
+        Ok(self.project_account(&account, ts))
     }
 
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        self.submit_with_journal(req, &mut |_, _| Ok(())).await
+    }
+    async fn submit_with_journal(
+        &self,
+        req: &VenueOrderReq,
+        before_send: &mut super::super::BeforeSend<'_>,
+    ) -> Result<VenueOrderResult> {
         let trading = self
             .trading
             .as_ref()
@@ -240,6 +301,12 @@ impl VenuePort for BulkLivePort {
             reduce_only: req.reduce_only,
             iso: false,
         };
+        let actual = VenueOrderReq {
+            qty,
+            limit_price: px,
+            ..req.clone()
+        };
+        before_send(&actual, None)?;
         match trading.place_limit_order(&order).await {
             Ok(receipt) => Ok(classify_bulk_order_receipt(
                 &req.client_order_id,
@@ -258,15 +325,11 @@ impl VenuePort for BulkLivePort {
     }
 
     async fn cancel_all(&self) -> Result<usize> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("BulkLivePort is read-only (no BULK_PRIVATE_KEY configured)")?;
-        let before = trading.full_account().await?;
-        trading
-            .cancel_all(std::slice::from_ref(&self.spec.market))
-            .await?;
-        Ok(before.open_orders_for(&self.spec.market))
+        self.cancel_market(None).await
+    }
+
+    async fn cancel_all_since(&self, now_ms: u64, min_fresh_at: Instant) -> Result<usize> {
+        self.cancel_market(Some((now_ms, min_fresh_at))).await
     }
 
     fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
@@ -281,5 +344,121 @@ impl VenuePort for BulkLivePort {
         let shm = self.shm.as_ref()?;
         let book = shm.try_read_sync().ok()?;
         (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{LiveVenuePort, verification::tests::mock_exchange};
+    use super::*;
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn pair_basis_bulk_cancel_sweep_shares_reads_but_requires_each_ack() {
+        let signer = BulkSigner::from_seed_bytes([5; 32], BulkNetwork::Testnet);
+        let account = signer.pubkey_base58().to_owned();
+        let calls = Arc::new(std::sync::Mutex::new((0, 0)));
+        let url = mock_exchange({
+            let calls = calls.clone();
+            move |path, _| {
+                let mut counts = calls.lock().unwrap();
+                match path {
+                    "/account" => {
+                        counts.0 += 1;
+                        json!({"margin":{"totalMargin":10,"availableMargin":5},
+                               "positions":[], "openOrders":[{"symbol":"FIRST-USD"}]})
+                    }
+                    "/order" => {
+                        counts.1 += 1;
+                        if counts.1 == 1 {
+                            json!({"status":"ok"})
+                        } else {
+                            json!({})
+                        }
+                    }
+                    _ => json!(null),
+                }
+            }
+        })
+        .await;
+        let make = |market: &str| {
+            LiveVenuePort::Bulk(BulkLivePort {
+                spec: serde_json::from_value(json!({"venue":"bulk","market":market,
+                "maker_fee_bps":0,"taker_fee_bps":1}))
+                .unwrap(),
+                info: BulkInfo::with_base(Some(url.clone())).unwrap(),
+                account_pubkey: account.clone(),
+                trading: Some(
+                    BulkTrading::new(account.clone(), signer.clone(), Some(url.clone())).unwrap(),
+                ),
+                tick_size: Decimal::ONE,
+                step_size: Decimal::ONE,
+                shm: None,
+                max_shm_age_ms: 0,
+            })
+        };
+        let fence = Instant::now();
+        assert_eq!(
+            make("FIRST-USD").cancel_all_since(1, fence).await.unwrap(),
+            1
+        );
+        assert!(make("SECOND-USD").cancel_all_since(1, fence).await.is_err());
+        assert_eq!(*calls.lock().unwrap(), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn pair_basis_bulk_verification_projects_markets_and_shares_failures() {
+        let account = crate::exchanges::bulk::encode_base58(&[21u8; 32]);
+        let count = Arc::new(AtomicUsize::new(0));
+        let url = mock_exchange({
+            let count = count.clone();
+            let account = account.clone();
+            move |path, body| {
+                assert_eq!(path, "/account");
+                assert!(body["user"] == account && body["type"] == "fullAccount");
+                let round = count.fetch_add(1, Ordering::Relaxed) + 1;
+                if round == 2 {
+                    return json!({"margin":{"totalMargin":10,"availableMargin":5}});
+                }
+                json!({"margin":{"totalMargin":10,"availableMargin":5},
+                    "positions":[{"symbol":"FIRST-USD","size":"2"}],
+                    "openOrders":[{"order":{"coin":"SECOND"}}]})
+            }
+        })
+        .await;
+        let port = |market: &str| {
+            LiveVenuePort::Bulk(BulkLivePort {
+                spec: serde_json::from_value(json!({"venue":"bulk","market":market,
+                "maker_fee_bps":0,"taker_fee_bps":1}))
+                .unwrap(),
+                info: BulkInfo::with_base(Some(url.clone())).unwrap(),
+                account_pubkey: account.clone(),
+                trading: None,
+                tick_size: Decimal::ONE,
+                step_size: Decimal::ONE,
+                shm: None,
+                max_shm_age_ms: 0,
+            })
+        };
+        let (first, second) = (port("FIRST-USD"), port("SECOND-USD"));
+        for round in 1..=3 {
+            let fence = Instant::now();
+            let (a, b) = tokio::join!(
+                first.fetch_account_since(round, fence),
+                second.fetch_account_since(round, fence)
+            );
+            if round == 2 {
+                assert!(a.is_err() && b.is_err());
+            } else {
+                let (a, b) = (a.unwrap(), b.unwrap());
+                assert_eq!((a.position_qty, a.open_orders_count), (Decimal::from(2), 0));
+                assert_eq!((b.position_qty, b.open_orders_count), (Decimal::ZERO, 1));
+            }
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 3);
     }
 }

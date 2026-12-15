@@ -2,23 +2,98 @@
 
 use super::{ExecutionJournalRecord, JournalRestartSummary, TornJournalTail};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// A late acknowledgement can reopen an intent without a matching pending record.
+/// Never infer the missing request or discard a previous known order ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalPendingIntent {
+    pub pending: Option<ExecutionJournalRecord>,
+    pub order_id: Option<String>,
+    pub conflicting: bool,
+}
+
+/// Supplied by the application so the execution core does not own another
+/// crypto dependency. The journal feeds every raw byte, before JSON decoding.
+pub trait JournalDigest {
+    fn update(&mut self, bytes: &[u8]);
+    fn finish(self) -> [u8; 32];
+}
+
+impl JournalPendingIntent {
+    pub(super) fn observe_pending(&mut self, record: ExecutionJournalRecord) {
+        if let Some(first) = &self.pending {
+            self.conflicting |= first != &record;
+        } else {
+            self.pending = Some(record);
+        }
+    }
+
+    pub(super) fn observe_oid(&mut self, oid: Option<&str>) {
+        if let Some(oid) = oid {
+            if let Some(first) = &self.order_id {
+                self.conflicting |= first != oid;
+            } else {
+                self.order_id = Some(oid.to_owned());
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_intent(
+    unresolved: &mut BTreeMap<String, JournalPendingIntent>,
+    client_id: &str,
+) {
+    // Compare ACKs to ACKs. Legacy Lighter ACKs use a transaction hash, but
+    // terminal records written by shutdown can carry a client order index.
+    if unresolved.get(client_id).is_some_and(|i| !i.conflicting) {
+        unresolved.remove(client_id);
+    }
+}
+
+/// Read-only observations, not proof of any exchange outcome. The digest covers
+/// every byte, including duplicate events and whitespace that leave IDs unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalRecoverySnapshot {
+    pub file_exists: bool,
+    pub dirty_epoch: Option<u16>,
+    pub open_epoch: Option<u16>,
+    pub last_session: Option<ExecutionJournalRecord>,
+    /// True only when the last non-blank record is an explicit CleanShutdown.
+    /// Always also check dirty_epoch and unresolved before allowing a cutover.
+    pub last_record_is_clean_shutdown: bool,
+    pub unresolved: BTreeMap<String, JournalPendingIntent>,
+    pub missing_final_newline: bool,
+    pub(super) sidecar_epoch: u16,
+    digest: [u8; 32],
+}
+
 pub(super) struct JournalScan {
-    pub(super) unresolved: HashSet<String>,
+    pub(super) recovery: JournalRecoverySnapshot,
     pub(super) max_epoch: Option<u16>,
-    pub(super) open_epoch: Option<u16>,
     pub(super) blocking_unverified: Option<(u16, String)>,
     pub(super) total_records: usize,
-    pub(super) missing_final_newline: bool,
 }
 
 impl JournalScan {
+    pub(super) fn dirty_epoch(&self) -> Result<Option<u16>> {
+        if let Some((epoch, _)) = self.blocking_unverified {
+            return Ok(Some(epoch));
+        }
+        if self.recovery.open_epoch.is_some() || self.recovery.unresolved.is_empty() {
+            return Ok(self.recovery.open_epoch);
+        }
+        Ok(Some(
+            self.max_epoch
+                .context("unresolved intents without any SessionStart")?,
+        ))
+    }
+
     pub(super) fn summary(&self, sidecar_epoch: u16) -> Result<JournalRestartSummary> {
         let next_session_epoch = self
             .max_epoch
@@ -30,19 +105,29 @@ impl JournalScan {
             next_session_epoch,
             last_completed_epoch: self.max_epoch,
             total_records: self.total_records,
-            missing_final_newline: self.missing_final_newline,
+            missing_final_newline: self.recovery.missing_final_newline,
         })
     }
 }
 
 pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
+    scan_file(path, None)
+}
+
+pub(super) fn scan_for_recovery<D: JournalDigest + Default>(path: &Path) -> Result<JournalScan> {
+    let mut digest = D::default();
+    let mut scan = scan_file(path, Some(&mut digest))?;
+    scan.recovery.digest = digest.finish();
+    scan.recovery.sidecar_epoch = read_epoch_sidecar(&epoch_sidecar_path(path))?;
+    Ok(scan)
+}
+
+fn scan_file(path: &Path, mut digest: Option<&mut dyn JournalDigest>) -> Result<JournalScan> {
     let mut scan = JournalScan {
-        unresolved: HashSet::new(),
+        recovery: JournalRecoverySnapshot::default(),
         max_epoch: None,
-        open_epoch: None,
         blocking_unverified: None,
         total_records: 0,
-        missing_final_newline: false,
     };
     let file = match File::open(path) {
         Ok(f) => f,
@@ -52,6 +137,7 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
         }
     };
 
+    scan.recovery.file_exists = true;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     let mut offset: u64 = 0;
@@ -63,6 +149,9 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
             .with_context(|| format!("read journal {}:{}", path.display(), line_no + 1))?;
         if read == 0 {
             break;
+        }
+        if let Some(hash) = &mut digest {
+            hash.update(&buf);
         }
         line_no = line_no.saturating_add(1);
         let line_offset = offset;
@@ -88,8 +177,10 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
                     .with_context(|| format!("corrupt journal {}:{line_no}", path.display()));
             }
         };
-        scan.missing_final_newline = !terminated;
+        scan.recovery.missing_final_newline = !terminated;
         scan.total_records = scan.total_records.saturating_add(1);
+        scan.recovery.last_record_is_clean_shutdown =
+            matches!(&record, ExecutionJournalRecord::CleanShutdown { .. });
         match record {
             ExecutionJournalRecord::SessionStart { session_epoch, .. } => {
                 ensure!(
@@ -106,31 +197,58 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
                         prev,
                     );
                 }
-                if let Some(unclosed) = scan.open_epoch {
+                if let Some(unclosed) = scan.recovery.open_epoch {
                     bail!(
                         "dirty journal {}: unpaired SessionStart(epoch={unclosed}) before epoch {session_epoch}",
                         path.display()
                     );
                 }
+                ensure!(
+                    scan.blocking_unverified.is_none() && scan.recovery.unresolved.is_empty(),
+                    "session started before previous recovery at line {line_no}"
+                );
+                scan.recovery.last_session = Some(record);
                 scan.max_epoch = Some(session_epoch);
-                scan.open_epoch = Some(session_epoch);
+                scan.recovery.open_epoch = Some(session_epoch);
             }
-            ExecutionJournalRecord::IntentPendingCreate { client_id, .. }
-            | ExecutionJournalRecord::IntentAccepted202 { client_id, .. } => {
-                scan.unresolved.insert(client_id);
+            ExecutionJournalRecord::IntentPendingCreate { ref client_id, .. } => {
+                ensure!(
+                    scan.max_epoch.is_some(),
+                    "pending intent without SessionStart"
+                );
+                scan.recovery
+                    .unresolved
+                    .entry(client_id.clone())
+                    .or_default()
+                    .observe_pending(record);
+            }
+            ExecutionJournalRecord::IntentAccepted202 {
+                client_id,
+                order_id,
+                ..
+            } => {
+                ensure!(
+                    scan.max_epoch.is_some(),
+                    "accepted intent without SessionStart"
+                );
+                scan.recovery
+                    .unresolved
+                    .entry(client_id)
+                    .or_default()
+                    .observe_oid(order_id.as_deref());
             }
             ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
             | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {
-                scan.unresolved.remove(&client_id);
+                resolve_intent(&mut scan.recovery.unresolved, &client_id);
             }
             ExecutionJournalRecord::CleanShutdown { session_epoch, .. } => {
                 ensure!(
-                    scan.open_epoch == Some(session_epoch),
+                    scan.recovery.open_epoch == Some(session_epoch),
                     "dirty journal {}: CleanShutdown(epoch={session_epoch}) does not match active SessionStart({:?})",
                     path.display(),
-                    scan.open_epoch
+                    scan.recovery.open_epoch
                 );
-                scan.open_epoch = None;
+                scan.recovery.open_epoch = None;
                 scan.blocking_unverified = None;
             }
             ExecutionJournalRecord::ShutdownUnverified {
@@ -138,8 +256,18 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
                 reason,
                 ..
             } => {
-                if scan.open_epoch == Some(session_epoch) {
-                    scan.open_epoch = None;
+                // Arcus/XYZ can record several reasons for the same failed
+                // shutdown. Each leaves that exact epoch blocked.
+                ensure!(
+                    scan.recovery.open_epoch == Some(session_epoch)
+                        || scan
+                            .blocking_unverified
+                            .as_ref()
+                            .is_some_and(|(epoch, _)| *epoch == session_epoch),
+                    "ShutdownUnverified does not match active session at line {line_no}"
+                );
+                if scan.recovery.open_epoch == Some(session_epoch) {
+                    scan.recovery.open_epoch = None;
                 }
                 scan.blocking_unverified = Some((session_epoch, reason));
             }
@@ -148,11 +276,15 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
                 resolved_client_ids,
                 ..
             } => {
+                ensure!(
+                    scan.dirty_epoch()? == Some(recovered_epoch),
+                    "RecoveryReconciled does not match dirty session at line {line_no}"
+                );
                 for cid in &resolved_client_ids {
-                    scan.unresolved.remove(cid);
+                    resolve_intent(&mut scan.recovery.unresolved, cid);
                 }
-                if scan.open_epoch == Some(recovered_epoch) {
-                    scan.open_epoch = None;
+                if scan.recovery.open_epoch == Some(recovered_epoch) {
+                    scan.recovery.open_epoch = None;
                 }
                 if scan
                     .blocking_unverified
@@ -164,6 +296,7 @@ pub(super) fn scan_journal(path: &Path) -> Result<JournalScan> {
             }
         }
     }
+    scan.recovery.dirty_epoch = scan.dirty_epoch()?;
     Ok(scan)
 }
 

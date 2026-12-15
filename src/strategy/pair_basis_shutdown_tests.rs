@@ -586,6 +586,30 @@ async fn p0_4_journaled_leg1_submit_error_halts_and_clears_in_flight() {
 }
 
 #[tokio::test]
+async fn substep_residual_blocks_shutdown_without_sending_a_zero_quantity_order() {
+    let primary = spec(VenueKind::TradeXyz, "xyz:NVDA");
+    let hedge = spec(VenueKind::Entropy, "io:NVDA");
+    let cfg = mk_test_cfg("substep_sd", primary.clone(), hedge.clone(), false);
+    let residual = primary.step_size.min(hedge.step_size) / Decimal::TEN;
+    let p = SimVenuePort::new(primary, 100.0).unwrap();
+    let h = SimVenuePort::new(hedge, 100.0).unwrap();
+    p.set_position(residual);
+    let mut coord = PairBasisCoordinator::new(cfg, p.clone(), h, 200.0, 20_000, None).unwrap();
+    let err = coord
+        .flatten_for_shutdown(1_700_000_000_000)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("below reduction step"));
+    assert!(
+        coord
+            .verify_clean_shutdown(1_700_000_000_001)
+            .await
+            .is_err()
+    );
+    assert!(p.submitted_orders().is_empty());
+}
+
+#[tokio::test]
 async fn p0_4_flatten_for_shutdown_flattens_hedge_even_when_primary_uncertain_and_catches_desync() {
     let t0 = 1_700_000_000_000_u64;
     let primary = spec(VenueKind::TradeXyz, "xyz:NVDA");

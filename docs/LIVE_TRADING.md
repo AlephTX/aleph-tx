@@ -208,6 +208,148 @@ separate entry points.
   transaction watermark after fills before issuing or confirming a
   reduce-only IOC. The hedge is unwound after Lighter confirms flat.
 
+### Pair basis portfolio recovery
+
+This section covers single-pair and portfolio recovery. Keep the service stopped during
+recovery. Deployment, cancellation, orders, recovery and restart each require
+explicit authorization. The Lighter recovery procedure above does not apply.
+
+**Upgrade from `295741b3`.** Use the
+[coordinated Oasis upgrade procedure](../deploy/oasis/README.md#pair-basis-and-arcus--xyz-upgrades).
+Never swap just the binary. Before switching, use the candidate's offline
+`--portfolio-check ORIGINAL_CONFIG --state-dir ORIGINAL_DIR` against the
+stopped, original portfolio. Require the original inventory count in both
+`verified_legacy_slots` and `pair_count` (38 of 38 for the reviewed deployment).
+An ordinary config-only check provides no journal evidence. Each original
+file must end in a matching `CleanShutdown` with no unresolved intent.
+Compare the original accounts, market names and configuration independently.
+Legacy journals cannot attest to those bindings. Keep the original inventory
+independently. The check rejects omitted legacy portfolio files that still
+exist on disk, but cannot discover a slot removed from both inputs.
+
+For a single-pair upgrade, the original pair ID, route and ordered venue
+names must match, and the last legacy record must be `CleanShutdown`.
+An emergency journal always requires a versioned session binding when it
+contains a session. A legacy recovery marker cannot replace a clean stop.
+
+If a legacy journal is dirty, stop the cutover before any candidate
+cancellation. Keep the original version and its state available for separately
+authorized recovery. Independently confirm order terminals, positions and
+open orders. A flat balance or a legacy recovery marker alone cannot authorize
+the switch. Escalate unprovable orders for investigation. Do not start a
+trading session solely to manufacture a clean record.
+
+**New HL markets.** For an `onlyIsolated` asset, check the effective trading
+account or vault and DEX-specific coin before enabling entry. If needed, an
+authorized operator must set isolated leverage manually to at most
+`min(2, market maximum)` and verify it in the read-only route preflight.
+The runner never sets leverage on connection or during recovery.
+
+1. Verify that both `pair_basis` and `arcus_xyz` binaries participate in the
+   same host account locks. The Oasis tmpfiles configuration creates
+   `/var/lib/aleph-tx/locks` with mode `0700` for `aleph-tx-trader`. Both
+   service units need write access there. Exclude writers on other hosts and
+   older binaries separately. Never remove a held lock or substitute a private
+   directory.
+2. Match the original pair or portfolio, effective trading accounts, vault, markets
+   and state directory. Supply exactly one explicit `--state-dir` for
+   `--canary`, `--portfolio-canary`, `--flatten-once` and
+   `--portfolio-flatten-once`. Live writes
+   require the existing canonical Oasis root `/var/lib/aleph-tx-pair-basis`,
+   even outside systemd. If the original records live elsewhere, stop and
+   review the migration before upgrading. Never create a fresh root to bypass
+   old records. Use the same directory for `--canary-preflight` or
+   `--portfolio-preflight`. With this option both run the startup journal
+   checks read-only, including epoch sidecars, legacy coverage and effective
+   account bindings. Without a directory the report omits journal checks.
+   Preflight does not reserve the route or its accounts. The pair runner verifies
+   required HL leverage read-only. A change needs separate authorization.
+3. Preserve all `*.journal.jsonl`, including `*.flatten.journal.jsonl`, and
+   their epoch sidecars. A missing pair in the config does not release an old
+   dirty journal. The versioned session venue label binds the portfolio,
+   ordered markets and both account scopes even after every order has closed.
+   Startup and one-shot recovery take the route lock and each distinct
+   `<pair>.lock` in sorted order. All configured main and emergency sessions
+   must match before any cancellation. If a vault environment file was
+   omitted, restore the original inputs and repeat read-only preflight.
+   Never replace the log or change the pair name to clear a mismatch.
+   Older sessions without this binding cannot be auto-reconciled. Stop on
+   a torn record, ambiguous identity or unknown account. Do not delete,
+   rename, reset epochs, reuse an open recovery session or downgrade to a
+   reader that ignores the emergency journal.
+4. Authorized one-shot flatten can cancel scoped orders and submit reduce-only
+   IOC orders. It journals new attempts separately. Verification rounds only
+   read venue state. `FLAT_RECONCILIATION_REQUIRED` blocks restart. Even
+   `VERIFIED_FLAT` requires a fresh route preflight and restart authorization.
+   With `--reconcile-journal`, check independent terminal evidence for every
+   unresolved order. After any failure, re-inspect all files. Appends across
+   journals cannot commit atomically. Both positions must be exactly zero.
+   Even a remainder below the minimum reduction step blocks restart and
+   manual attestation. Preserve the evidence and escalate for a separately
+   authorized resolution. Do not widen the strategy lot to hide a remainder.
+5. An unwitnessed IOC requires separate operator acceptance of residual risk
+   and an audit ticket. Inspect for late fills first. Only when already flat,
+   add `--attest-unwitnessed-terminal CID` once per eligible ID and a single
+   `--reason TICKET` to authorized reconciliation. Use a non-sensitive ticket
+   ID of 1–64 ASCII letters, digits, dots, underscores or hyphens. This mode
+   first checks scoped open orders and completes cancellation, verifies flat
+   state, then waits an additional 60 seconds before both proof rounds. It
+   sends no new IOC. It requires no exchange order ID, at least 60 seconds of recorded
+   age, successful scoped cancellation, two fresh consecutive authoritative
+   flat rounds with zero open orders, and an explicit negative lookup or
+   BULK's unsupported lookup. A transport failure, an incomplete history
+   window or an ambiguous result blocks attestation. Check the separate
+   `operator_unwitnessed_ioc_v1` evidence and `manual_attestations` count.
+   Halt on any contradictory evidence, including a late fill.
+
+#### Choosing the recovery command
+
+Both commands can place live orders. Run only the one covered by the
+operator's authorization. Keep the original environment and state root.
+Use the following forms with the original inputs substituted.
+
+| Original session | Authorized one-shot command |
+|---|---|
+| Single `--canary` | `pair_basis --flatten-once SINGLE_CONFIG --env ENV_FILE --state-dir ORIGINAL_DIR --confirm-live-canary` |
+| Portfolio `--portfolio-canary` | `pair_basis --portfolio-flatten-once PORTFOLIO_CONFIG --env ENV_FILE --state-dir ORIGINAL_DIR --confirm-live-canary` |
+
+Single-pair recovery requires a live configuration and its existing bound
+single-pair journal. It locks the original pair ID, uses the single-pair order
+namespace for both legs and reports that ID in `portfolio_id` with
+`pair_count = 1`. Do not wrap a single pair in a synthetic portfolio.
+Portfolio recovery uses signers even when the base configuration has
+`dry_run = true`. Neither recovery command is an offline rehearsal.
+
+Only with separate authorization to reconcile, append `--reconcile-journal`
+to the matching command. The extra attestation arguments in step 5 are
+required for each unwitnessed IOC. A negative search alone leaves the intent
+unresolved.
+
+#### Arcus order evidence
+
+An existing exchange order ID requires a matching terminal order.
+Without an ID the runner queries [Arcus order history](https://docs.arcus.xyz/api-reference/public/get-order-history.md)
+for the original account, subaccount and market. It uses inclusive
+`updatedAt` microseconds from one minute before the journal intent through
+one minute beyond the lookup clock. The padding tolerates clock skew and
+does not guarantee delivery. Invalid or future intent times cannot establish
+absence.
+
+Each full page needs a follow-up at the oldest timestamp with all boundary
+rows accounted for. The budget is four pages of up to 1,000 rows, with two
+extra seconds in total after the first full page. Arcus documents `total`
+as a page count. If a full page reports a larger count, the distinct orders
+in that window must account for it after de-duplication. A short page must
+match its count when present. Conflicting results, missing overlap or an
+empty page after a full page block verification.
+
+An unrelated order with a null client ID permits a unique matching terminal
+order to serve as evidence. It prevents proving absence. Only a complete
+window with a valid client ID on every row and no match can supply
+`NotFound` for an IOC without an exchange order ID. Hyperliquid applies
+the same IOC and ID restrictions to `unknownOid`. An inconclusive lookup
+cannot be signed off through manual attestation.
+
 ## Shared execution behavior across runners
 
 The basis and turnover runners reuse the shared execution core with

@@ -71,6 +71,30 @@ fn cancel_all_rejects_wildcard_and_serializes_cleanly() {
 }
 
 #[test]
+fn pair_basis_bulk_cancel_requires_explicit_ack_and_redacts_errors() {
+    assert!(confirm_cancel_ack(&json!({"status":"ok"})).is_ok());
+    assert!(confirm_cancel_ack(&json!({"status":"ok","statuses":["success"]})).is_ok());
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"status":0}),
+        json!({"status":"error","response":"sensitive_test_value"}),
+        json!({"status":"ok","error":"sensitive_test_value"}),
+        json!({"status":"ok","statuses":null}),
+        json!({"status":"ok","statuses":[]}),
+        json!({"status":"ok","statuses":[false]}),
+        json!({"status":"ok","statuses":[{"status":"rejected"}]}),
+        json!({"status":"ok","statuses":["success","error"]}),
+        json!({"status":"ok","response":{"data":{"statuses":["unknown"]}}}),
+        json!({"status":"ok","statuses":[{"error":"sensitive_test_value"}]}),
+        json!({"status":"ok","response":{"data":{"statuses":[{"error":"sensitive_test_value"}]}}}),
+    ] {
+        let err = confirm_cancel_ack(&bad).unwrap_err();
+        assert!(!err.to_string().contains("sensitive_test_value"));
+    }
+}
+
+#[test]
 fn bulk_signer_and_trading_debug_never_expose_secret_key() {
     let seed = [0xab_u8; 32];
     let signer = BulkSigner::from_seed_bytes(seed, BulkNetwork::Mainnet);
@@ -88,7 +112,7 @@ fn parse_order_response_classifies_filled_resting_rejected_and_ambiguous() {
         "pred".to_owned(),
     );
     assert_eq!(filled.status, BulkOrderStatus::Filled);
-    assert_eq!(filled.order_id, "abc");
+    assert_eq!(filled.order_id.as_deref(), Some("abc"));
     assert_eq!(filled.filled_qty, Decimal::new(5, 1));
     assert_eq!(filled.avg_price, Some(Decimal::new(1284, 1)));
 
@@ -97,7 +121,7 @@ fn parse_order_response_classifies_filled_resting_rejected_and_ambiguous() {
         "pred".to_owned(),
     );
     assert_eq!(resting.status, BulkOrderStatus::Resting);
-    assert_eq!(resting.order_id, "rest1");
+    assert_eq!(resting.order_id.as_deref(), Some("rest1"));
 
     let rejected = parse_order_response(
         &json!({"status":"ok","response":{"data":{"statuses":[{"error":"insufficient margin"}]}}}),
@@ -107,6 +131,86 @@ fn parse_order_response_classifies_filled_resting_rejected_and_ambiguous() {
 
     let ambig = parse_order_response(&json!({"status":"ok"}), "pred".to_owned());
     assert_eq!(ambig.status, BulkOrderStatus::Uncertain);
+    assert!(ambig.order_id.is_none());
+}
+
+#[test]
+fn pair_basis_bulk_uncertain_ioc_preserves_wire_identity_and_blocks_conflicts() {
+    use crate::runtime::venue_port::{VenueOrderStatus, live::classify_bulk_order_receipt};
+    use reqwest::StatusCode;
+    let parse = |status, body: &Value| {
+        let bytes = serde_json::to_vec(body).unwrap();
+        let receipt = classify_response_bytes(status, "local".into(), Some(&bytes));
+        let result = classify_bulk_order_receipt("client", Decimal::ONE, receipt);
+        assert_eq!(result.status, VenueOrderStatus::UncertainTimeout);
+        result.exchange_order_id
+    };
+    assert!(parse(StatusCode::OK, &json!({"status":"ok"})).is_none());
+    assert!(parse(StatusCode::BAD_GATEWAY, &json!({"error":"timeout"})).is_none());
+    assert_eq!(
+        parse(
+            StatusCode::BAD_GATEWAY,
+            &json!({"statuses":[{"filled":{"totalSz":"1"}}]})
+        )
+        .as_deref(),
+        Some("bulk-local-unverified:local")
+    );
+    for body in [
+        json!({"statuses":[{"resting":{"oid":"wire"}}]}),
+        json!({"statuses":[{"filled":{"oid":"wire","totalSz":"0"}}]}),
+        json!({"statuses":[{"filled":{"oid":"wire","totalSz":"2"}}]}),
+        json!({"response":{"data":{"statuses":[{"new_state":{"oid":"wire"}}]}}}),
+        json!({"oid":"wire"}),
+    ] {
+        assert_eq!(parse(StatusCode::OK, &body).as_deref(), Some("wire"));
+        assert_eq!(
+            parse(StatusCode::BAD_GATEWAY, &body).as_deref(),
+            Some("wire")
+        );
+    }
+    for body in [
+        Value::Null,
+        json!({}),
+        json!({"status":"novel"}),
+        json!({"statuses":[{"filled":{"totalSz":"2"}}]}),
+        json!({"statuses":[{"resting":{"oid":""}}]}),
+        json!({"oid":"x","statuses":[{"filled":{"oid":"y","totalSz":"1"}}]}),
+    ] {
+        assert_eq!(
+            parse(StatusCode::OK, &body).as_deref(),
+            Some("bulk-local-unverified:local")
+        );
+    }
+}
+
+#[test]
+fn pair_basis_bulk_complete_gateway_errors_differ_from_truncated_receipts() {
+    use reqwest::StatusCode;
+    for (status, title) in [
+        (StatusCode::BAD_GATEWAY, "502 Bad Gateway"),
+        (StatusCode::TOO_MANY_REQUESTS, "429 Too Many Requests"),
+    ] {
+        let parse = |bytes| {
+            let receipt = classify_response_bytes(status, "local".into(), bytes);
+            assert_eq!(receipt.status, BulkOrderStatus::Uncertain);
+            receipt.order_id
+        };
+        let page = format!("<html><head><title>{title}</title></head><body>nginx</body></html>");
+        let oid = format!("<html><body>{title} oid=wire</body></html>");
+        assert!(parse(Some(b"")).is_none());
+        assert!(parse(Some(page.as_bytes())).is_none());
+        for failed in [
+            None,
+            Some(oid.as_bytes()),
+            Some(b"{\"oid\":"),
+            Some(b"bad response"),
+        ] {
+            assert_eq!(
+                parse(failed).as_deref(),
+                Some("bulk-local-unverified:local")
+            );
+        }
+    }
 }
 
 #[test]

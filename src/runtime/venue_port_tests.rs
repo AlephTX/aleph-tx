@@ -374,7 +374,7 @@ fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
             "c2",
             expected,
             BulkOrderReceipt {
-                order_id: "b1".into(),
+                order_id: Some("b1".into()),
                 status: BulkOrderStatus::Resting,
                 filled_qty: Decimal::ZERO,
                 avg_price: None,
@@ -389,7 +389,7 @@ fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
             "c2",
             expected,
             BulkOrderReceipt {
-                order_id: "b2".into(),
+                order_id: Some("b2".into()),
                 status: BulkOrderStatus::Filled,
                 filled_qty: Decimal::ZERO,
                 avg_price: None,
@@ -403,7 +403,7 @@ fn hl_and_bulk_classify_resting_and_contradictory_fills_as_uncertain() {
         "c2",
         expected,
         BulkOrderReceipt {
-            order_id: "b3".into(),
+            order_id: Some("b3".into()),
             status: BulkOrderStatus::Filled,
             filled_qty: half,
             avg_price: Some(Decimal::new(101, 0)),

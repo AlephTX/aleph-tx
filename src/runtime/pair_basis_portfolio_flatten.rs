@@ -1,22 +1,24 @@
-//! Explicit operator exchange-agnostic `--portfolio-flatten-once` + fail-closed journal recovery
+//! Single-pair and portfolio flatten with fail-closed journal recovery
 //! across ANY [`VenuePort`] combination (`Arcus`, `TradeXYZ`, `Entropy`, `BULK`, `Hyperliquid`).
 
 use super::config::{PairPortfolioConfig, sanitize_id};
+use super::recovery::{self, Attempt, Prior, Proof};
 use super::telemetry::{PortfolioTelemetry, looks_like_rate_limit};
-use super::{build_shm_ports, connect_live_port, load_env_files};
-use crate::runtime::app_harness::ProcessLockGuard;
-use crate::runtime::venue_port::{OrderTimeInForce, VenueOrderReq, VenueOrderStatus, VenuePort};
+use super::{connect_live_pair, load_env_files};
+use crate::runtime::venue_port::{
+    OrderTimeInForce, VenueAccountState, VenueOrderReq, VenuePort, verification_error,
+};
 use crate::strategy::basis_core::quantize_step_qty;
+use crate::strategy::pair_basis::{OrderIdentityScope, dispatch::submit_journaled};
 use crate::strategy::pair_basis::{PairBasisConfig, PairBasisCoordinator, protective_unwind_price};
-use aleph_domain::{Clock, JournalNs, SystemClock};
-use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord, ReconciledRecovery};
-use anyhow::{Context, Result, bail, ensure};
+use aleph_domain::{Clock, SystemClock};
+use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 const VERIFY_POLL_ROUNDS: usize = 6;
@@ -83,6 +85,7 @@ pub struct PairPortfolioFlattenOptions {
     pub state_dir: PathBuf,
     pub confirm_live_canary: bool,
     pub reconcile_journal: bool,
+    pub attestation: Option<(BTreeSet<String>, String)>,
     pub verify_rounds: usize,
     pub verify_delay_ms: u64,
 }
@@ -94,6 +97,7 @@ impl Default for PairPortfolioFlattenOptions {
             state_dir: PathBuf::from(".agent-state/pair_basis_portfolio"),
             confirm_live_canary: false,
             reconcile_journal: false,
+            attestation: None,
             verify_rounds: VERIFY_POLL_ROUNDS,
             verify_delay_ms: VERIFY_POLL_DELAY_MS,
         }
@@ -130,332 +134,463 @@ pub struct PortfolioFlattenReport {
     pub pair_count: usize,
     pub all_verified_flat: bool,
     pub journals_reconciled: usize,
+    pub manual_attestations: usize,
+    pub pending_journals: usize,
     pub slots: Vec<FlattenSlotReport>,
 }
 
-fn scan_dirty_journal_state(path: &Path) -> Result<Option<(u16, Vec<String>)>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("read dirty journal {}", path.display()))?;
-    let mut max_epoch = 0_u16;
-    let mut open_epoch: Option<u16> = None;
-    let mut blocking_unverified: Option<u16> = None;
-    let mut unresolved: BTreeSet<String> = BTreeSet::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: ExecutionJournalRecord = serde_json::from_str(trimmed)
-            .with_context(|| format!("parse journal record in {}", path.display()))?;
-        match rec {
-            ExecutionJournalRecord::SessionStart { session_epoch, .. } => {
-                max_epoch = max_epoch.max(session_epoch);
-                open_epoch = Some(session_epoch);
-            }
-            ExecutionJournalRecord::IntentPendingCreate { client_id, .. }
-            | ExecutionJournalRecord::IntentAccepted202 { client_id, .. } => {
-                unresolved.insert(client_id);
-            }
-            ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
-            | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {
-                unresolved.remove(&client_id);
-            }
-            ExecutionJournalRecord::CleanShutdown { session_epoch, .. } => {
-                if open_epoch == Some(session_epoch) {
-                    open_epoch = None;
-                }
-            }
-            ExecutionJournalRecord::ShutdownUnverified { session_epoch, .. } => {
-                if open_epoch == Some(session_epoch) {
-                    open_epoch = None;
-                }
-                blocking_unverified = Some(session_epoch);
-            }
-            ExecutionJournalRecord::RecoveryReconciled {
-                recovered_epoch,
-                resolved_client_ids,
-                ..
-            } => {
-                for cid in resolved_client_ids {
-                    unresolved.remove(&cid);
-                }
-                if blocking_unverified == Some(recovered_epoch) {
-                    blocking_unverified = None;
-                }
-                if open_epoch == Some(recovered_epoch) {
-                    open_epoch = None;
-                }
-            }
-        }
-    }
-    let dirty_epoch = blocking_unverified
-        .or(open_epoch)
-        .or((!unresolved.is_empty()).then_some(max_epoch));
-    Ok(dirty_epoch.map(|e| (e, unresolved.into_iter().collect())))
-}
-
-async fn flatten_single_leg<V: VenuePort>(
-    port: &V,
-    pair_id: &str,
+async fn reduce_leg(
+    port: &dyn VenuePort,
+    canceled: usize,
+    init: VenueAccountState,
+    order: Option<(&Attempt, usize)>,
     step_size: Decimal,
-    dust_qty: Decimal,
     slippage_bps: f64,
-    verify_rounds: usize,
-    verify_delay_ms: u64,
 ) -> Result<FlattenLegReport> {
     let spec = port.spec();
-    let canceled = port.cancel_all().await?;
-    let now_ms = SystemClock.now_unix_ms();
-    let init = port.fetch_account(now_ms).await?;
     ensure!(
-        init.is_authoritative,
-        "non-authoritative account on {}:{}",
-        spec.venue,
-        spec.market
+        init.is_authoritative && init.open_orders_count == 0,
+        "initial scoped cancel unverified"
     );
-    let mut attempted = false;
-    let mut order_status = None;
-    let mut filled_qty = Decimal::ZERO;
-    if init.position_qty.abs() > dust_qty {
+    let mut status = None;
+    let mut filled = Decimal::ZERO;
+    if !init.position_qty.is_zero() {
         let qty = quantize_step_qty(init.position_qty.abs(), step_size)?;
-        if qty > Decimal::ZERO {
-            let book = port.fetch_book(now_ms).await?;
-            let is_buy = init.position_qty < Decimal::ZERO;
-            let limit_px =
-                protective_unwind_price(&book, is_buy, slippage_bps.max(MIN_FLATTEN_SLIPPAGE_BPS))?;
-            let cid = format!("pb-flat-{pair_id}-{}-{now_ms}", spec.venue.as_str());
-            let res = port
-                .submit_order(&VenueOrderReq {
-                    client_order_id: cid,
-                    is_buy,
-                    qty,
-                    limit_price: limit_px,
-                    tif: OrderTimeInForce::Ioc,
-                    reduce_only: true,
-                })
-                .await?;
-            attempted = true;
-            filled_qty = res.filled_qty;
-            order_status = Some(format!("{:?}", res.status));
-            // Never double-submit on UncertainTimeout or stale lag: fall directly into read-only polling.
-            if res.status == VenueOrderStatus::UncertainTimeout {
-                tracing::warn!(
-                    pair_id,
-                    venue = %spec.venue,
-                    market = %spec.market,
-                    "flatten order uncertain; switching strictly to read-only verification"
-                );
-            }
-        }
-    }
-
-    let rounds = verify_rounds.max(1);
-    let mut final_acct = init;
-    let mut verified_flat = false;
-    for round in 0..rounds {
-        let _ = port.cancel_all().await;
-        let check = port.fetch_account(SystemClock.now_unix_ms()).await?;
-        let flat = check.is_authoritative
-            && check.open_orders_count == 0
-            && check.position_qty.abs() <= dust_qty;
-        final_acct = check;
-        if flat {
-            verified_flat = true;
-            break;
-        }
-        if round + 1 < rounds && verify_delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(verify_delay_ms)).await;
-        }
+        ensure!(
+            qty > Decimal::ZERO,
+            "{} nonzero residual below reduction step",
+            spec.venue
+        );
+        let (attempt, index) =
+            order.context("pending recovery requires verification before another reduction")?;
+        let now = SystemClock.now_unix_ms();
+        let book = port.fetch_book(now).await?;
+        let is_buy = init.position_qty < Decimal::ZERO;
+        let req = VenueOrderReq {
+            client_order_id: attempt.ids[index].clone(),
+            is_buy,
+            qty,
+            limit_price: protective_unwind_price(
+                &book,
+                is_buy,
+                slippage_bps.max(MIN_FLATTEN_SLIPPAGE_BPS),
+            )?,
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: true,
+        };
+        let result = submit_journaled(port, &req, SystemClock.now_unix_ms(), |record| {
+            attempt.append(record)
+        })
+        .await?;
+        status = Some(format!("{:?}", result.status));
+        filled = result.filled_qty;
     }
     Ok(FlattenLegReport {
         venue: spec.venue.as_str().to_owned(),
         market: spec.market.clone(),
         canceled_open_orders: canceled,
         initial_position: init.position_qty.to_string(),
-        flatten_attempted: attempted,
-        order_status,
-        filled_qty: filled_qty.to_string(),
-        final_position: final_acct.position_qty.to_string(),
-        final_open_orders: final_acct.open_orders_count,
-        verified_flat,
+        flatten_attempted: status.is_some(),
+        order_status: status,
+        filled_qty: filled.to_string(),
+        final_position: init.position_qty.to_string(),
+        final_open_orders: init.open_orders_count,
+        verified_flat: false,
     })
 }
 
-/// Flatten and verify flat across arbitrary [`VenuePort`] slots, reconciling dirty journals ONLY
-/// after EVERY slot proves authoritative zero open orders and zero position on BOTH venues.
+fn verify_leg(report: &mut FlattenLegReport, snap: VenueAccountState) {
+    report.final_position = snap.position_qty.to_string();
+    report.final_open_orders = snap.open_orders_count;
+    report.verified_flat =
+        snap.is_authoritative && snap.open_orders_count == 0 && snap.position_qty.is_zero();
+}
+
+fn check_attestation(opts: &PairPortfolioFlattenOptions, prior: &[[Prior; 2]]) -> Result<()> {
+    if let Some((ids, ticket)) = &opts.attestation {
+        ensure!(
+            opts.reconcile_journal
+                && opts.verify_rounds >= 2
+                && (1..=64).contains(&ticket.len())
+                && ticket
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
+            "manual attestation requires reconciliation, two verification rounds and a ticket ID"
+        );
+        ensure!(!ids.is_empty(), "empty attestation selection");
+        for id in ids {
+            let mut candidates = prior
+                .iter()
+                .flatten()
+                .filter_map(|p| p.scan.unresolved.get(id));
+            let item = candidates.next().context("unknown attestation ID")?;
+            ensure!(
+                candidates.next().is_none() && item.order_id.is_none() && !item.conflicting,
+                "attestation requires a unique unresolved intent without an order ID"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// All market-scoped cancels precede the read barrier. All IOC submissions
+/// precede the first verification round. No venue writes occur in verification.
 pub async fn run_portfolio_flatten_with_ports<P: VenuePort, H: VenuePort>(
     portfolio_id: &str,
     slots: Vec<(PairBasisConfig, P, H)>,
     opts: &PairPortfolioFlattenOptions,
 ) -> Result<PortfolioFlattenReport> {
-    let safe_portfolio = sanitize_id(portfolio_id)?;
-    ensure!(
-        opts.confirm_live_canary,
-        "refusing --portfolio-flatten-once without --confirm-live-canary"
-    );
-    ensure!(!slots.is_empty(), "portfolio must have at least 1 slot");
-    fs::create_dir_all(&opts.state_dir)
-        .with_context(|| format!("creating state_dir {}", opts.state_dir.display()))?;
-    let lock_path = opts.state_dir.join(format!("{safe_portfolio}.lock"));
-    let _lock = ProcessLockGuard::acquire(&lock_path)?;
-
-    let mut reports = Vec::with_capacity(slots.len());
-    let mut slot_errors: Vec<String> = Vec::new();
-    let mut all_verified_flat = true;
-    for (cfg, p_port, h_port) in &slots {
-        let constraints = match cfg.to_leg_constraints() {
-            Ok(c) => c,
-            Err(err) => {
-                all_verified_flat = false;
-                slot_errors.push(format!("constraints failed for {}: {err:#}", cfg.pair_id));
-                continue;
-            }
-        };
-        let primary_step = constraints.primary_step_size.max(p_port.spec().step_size);
-        let hedge_step = constraints.hedge_step_size.max(h_port.spec().step_size);
-        let dust_qty = primary_step.min(hedge_step) * Decimal::new(5, 1);
-        let slip = cfg.orphan_unwind_slippage_bps.max(MIN_FLATTEN_SLIPPAGE_BPS);
-        // A sibling may already have sent its reduce-only order when the other leg fails.
-        // Keep the portfolio lock until both legs have completed verification or errored,
-        // and continue flattening all remaining open slots before failing closed.
-        let (primary, hedge) = tokio::join!(
-            flatten_single_leg(
-                p_port,
-                &cfg.pair_id,
-                primary_step,
-                dust_qty,
-                slip,
-                opts.verify_rounds,
-                opts.verify_delay_ms,
-            ),
-            flatten_single_leg(
-                h_port,
-                &cfg.pair_id,
-                hedge_step,
-                dust_qty,
-                slip,
-                opts.verify_rounds,
-                opts.verify_delay_ms,
-            ),
-        );
-        match (primary, hedge) {
-            (Ok(p_rep), Ok(h_rep)) => {
-                let slot_flat = p_rep.verified_flat && h_rep.verified_flat;
-                all_verified_flat &= slot_flat;
-                reports.push(FlattenSlotReport {
-                    pair_id: cfg.pair_id.clone(),
-                    primary: p_rep,
-                    hedge: h_rep,
-                    verified_flat: slot_flat,
-                    journal_reconciled: false,
-                });
-            }
-            (p_res, h_res) => {
-                all_verified_flat = false;
-                if let Err(err) = p_res {
-                    slot_errors.push(format!(
-                        "primary flatten failed for {}: {err:#}",
-                        cfg.pair_id
-                    ));
-                }
-                if let Err(err) = h_res {
-                    slot_errors.push(format!("hedge flatten failed for {}: {err:#}", cfg.pair_id));
-                }
-            }
-        }
-    }
-    if !slot_errors.is_empty() {
-        bail!(
-            "pair_basis portfolio {} flatten encountered slot errors (journals untouched): {}",
-            safe_portfolio,
-            slot_errors.join("; ")
-        );
-    }
-
-    let mut journals_reconciled = 0_usize;
-    if opts.reconcile_journal && all_verified_flat {
-        let now_ns = JournalNs(SystemClock.now_unix_ms().saturating_mul(1_000_000));
-        for (idx, (cfg, _, _)) in slots.iter().enumerate() {
-            let safe_pair = sanitize_id(&cfg.pair_id)?;
-            let jpath = opts.state_dir.join(format!("{safe_pair}.journal.jsonl"));
-            if let Some((dirty_epoch, unresolved)) = scan_dirty_journal_state(&jpath)? {
-                let proof = ReconciledRecovery {
-                    recovered_epoch: dirty_epoch,
-                    resolved_client_ids: unresolved,
-                    venues: vec![
-                        format!("{}:{}", cfg.primary.venue.as_str(), cfg.primary.market),
-                        format!("{}:{}", cfg.hedge.venue.as_str(), cfg.hedge.market),
-                    ],
-                    evidence: format!(
-                        "pair_basis portfolio_flatten_once verified_flat portfolio={safe_portfolio} pair={safe_pair}"
-                    ),
-                };
-                ExecutionJournal::record_reconciled_recovery(&jpath, &proof, now_ns)?;
-                reports[idx].journal_reconciled = true;
-                journals_reconciled += 1;
-            }
-        }
-    }
-
-    let report = PortfolioFlattenReport {
-        status: if all_verified_flat {
-            "VERIFIED_FLAT".to_owned()
-        } else {
-            "FLATTEN_INCOMPLETE".to_owned()
-        },
-        portfolio_id: safe_portfolio,
-        pair_count: reports.len(),
-        all_verified_flat,
-        journals_reconciled,
-        slots: reports,
-    };
-    if !all_verified_flat {
-        bail!(
-            "pair_basis portfolio {} flatten incomplete (journals untouched): {}",
-            report.portfolio_id,
-            serde_json::to_string(&report).unwrap_or_default()
-        );
-    }
-    Ok(report)
+    run_scoped_flatten(Some(portfolio_id), slots, opts).await
 }
 
+pub(super) async fn run_scoped_flatten<P: VenuePort, H: VenuePort>(
+    portfolio_id: Option<&str>,
+    slots: Vec<(PairBasisConfig, P, H)>,
+    opts: &PairPortfolioFlattenOptions,
+) -> Result<PortfolioFlattenReport> {
+    ensure!(
+        opts.confirm_live_canary,
+        "refusing flatten without --confirm-live-canary"
+    );
+    ensure!(!slots.is_empty(), "portfolio must have at least 1 slot");
+    let (safe_portfolio, scope) = match portfolio_id {
+        Some(id) => (sanitize_id(id)?, OrderIdentityScope::portfolio(id)),
+        None => {
+            ensure!(
+                slots.len() == 1 && !slots[0].0.dry_run,
+                "single recovery needs one live pair"
+            );
+            (
+                sanitize_id(&slots[0].0.pair_id)?,
+                OrderIdentityScope::single(),
+            )
+        }
+    };
+    scope.check_slots(slots.iter().map(|s| &s.0))?;
+    let ids = slots
+        .iter()
+        .map(|s| sanitize_id(&s.0.pair_id))
+        .collect::<Result<Vec<_>>>()?;
+    fs::create_dir_all(&opts.state_dir)?;
+    let _locks = super::lock_journals(
+        &opts.state_dir,
+        &safe_portfolio,
+        ids.iter().map(String::as_str),
+    )?;
+    recovery::check_directory(&opts.state_dir, &ids)?;
+    let mut prior = Vec::new();
+    let mut sizing = Vec::new();
+    let mut prepared = Vec::new();
+    for ((cfg, p, h), id) in slots.iter().zip(&ids) {
+        let constraints = cfg.to_leg_constraints()?;
+        let ps = constraints.primary_step_size.max(p.spec().step_size);
+        let hs = constraints.hedge_step_size.max(h.spec().step_size);
+        sizing.push((ps, hs));
+        for (spec, port) in [(&cfg.primary, p.spec()), (&cfg.hedge, h.spec())] {
+            ensure!(
+                spec.venue == port.venue && spec.market == port.market,
+                "flatten port does not match configured market"
+            );
+        }
+        let main = Prior::inspect(opts.state_dir.join(format!("{id}.journal.jsonl")), false)?;
+        let emergency = Prior::inspect(
+            opts.state_dir.join(format!("{id}.flatten.journal.jsonl")),
+            true,
+        )?;
+        let venue = scope.namespace(cfg).session_venue([p, h]);
+        main.check_scope(cfg, scope, &venue)?;
+        emergency.check_scope(cfg, scope, &venue)?;
+        // Validate once before any cancellation. Never allocate an epoch for a pure check.
+        prepared.push(
+            if emergency.scan.dirty_epoch.is_none() && opts.attestation.is_none() {
+                Some(Attempt::prepare(
+                    emergency.path.clone(),
+                    &cfg.pair_id,
+                    scope.namespace(cfg),
+                    [p, h],
+                )?)
+            } else {
+                None
+            },
+        );
+        prior.push([main, emergency]);
+    }
+    check_attestation(opts, &prior)?;
+    let cancel_fence = Instant::now();
+    let mut cancels = Vec::new();
+    for (_, p, h) in &slots {
+        let now = SystemClock.now_unix_ms();
+        cancels.push(tokio::join!(
+            p.cancel_all_since(now, cancel_fence),
+            h.cancel_all_since(now, cancel_fence)
+        ));
+    }
+    let initial_fence = Instant::now();
+    ensure!(
+        initial_fence > cancel_fence,
+        "post-cancel clock did not advance"
+    );
+    let mut initial = Vec::new();
+    for ((_, p, h), (pc, hc)) in slots.iter().zip(cancels) {
+        let now = SystemClock.now_unix_ms();
+        let (pa, ha) = tokio::join!(
+            p.fetch_account_since(now, initial_fence),
+            h.fetch_account_since(now, initial_fence)
+        );
+        initial.push((
+            pc.and_then(|c| {
+                pa.map(|a| (c, a))
+                    .map_err(|err| anyhow::Error::msg(verification_error(&err)))
+            }),
+            hc.and_then(|c| {
+                ha.map(|a| (c, a))
+                    .map_err(|err| anyhow::Error::msg(verification_error(&err)))
+            }),
+        ));
+    }
+    let mut reports = Vec::new();
+    let mut errors = Vec::new();
+    let mut attempts = Vec::new();
+    let mut pending = Vec::new();
+    for (idx, (((cfg, p, h), (pa, ha)), [main, old])) in
+        slots.iter().zip(initial).zip(prior).enumerate()
+    {
+        let (ps, hs) = sizing[idx];
+        let path = old.path.clone();
+        let namespace = scope.namespace(cfg);
+        let residual = [pa.as_ref().ok(), ha.as_ref().ok()]
+            .into_iter()
+            .flatten()
+            .any(|(_, a)| a.is_authoritative && !a.position_qty.is_zero());
+        let both_checked = [&pa, &ha].iter().all(|r| {
+            r.as_ref()
+                .is_ok_and(|(_, a)| a.is_authoritative && a.open_orders_count == 0)
+        });
+        let mut attempt = prepared[idx].take();
+        if old.scan.dirty_epoch.is_some() {
+            if residual && both_checked && opts.reconcile_journal && opts.attestation.is_none() {
+                // A previous attempt can be complete while the position is not flat.
+                // Close only that attempt, never the main journal, before another epoch.
+                let proof = old.collect(cfg, scope, [p, h], opts, 0).await;
+                match proof
+                    .and_then(Proof::commit)
+                    .and_then(|()| Attempt::prepare(path, &cfg.pair_id, namespace, [p, h]))
+                {
+                    Ok(next) => attempt = Some(next),
+                    Err(err) => errors.push(format!("previous attempt {}: {err:#}", cfg.pair_id)),
+                }
+            } else {
+                pending.push((idx, old));
+            }
+        }
+        if main.scan.dirty_epoch.is_some() {
+            pending.push((idx, main));
+        }
+        let slip = cfg.orphan_unwind_slippage_bps;
+        let (a, b) = tokio::join!(
+            async {
+                let (c, acct) = pa?;
+                reduce_leg(p, c, acct, attempt.as_ref().map(|a| (a, 0)), ps, slip).await
+            },
+            async {
+                let (c, acct) = ha?;
+                reduce_leg(h, c, acct, attempt.as_ref().map(|a| (a, 1)), hs, slip).await
+            }
+        );
+        attempts.push(attempt);
+        match (a, b) {
+            (Ok(primary), Ok(hedge)) => reports.push(Some(FlattenSlotReport {
+                pair_id: cfg.pair_id.clone(),
+                primary,
+                hedge,
+                verified_flat: false,
+                journal_reconciled: false,
+            })),
+            (a, b) => {
+                for err in [a.err(), b.err()].into_iter().flatten() {
+                    errors.push(format!("{}: {err:#}", cfg.pair_id));
+                }
+                reports.push(None);
+            }
+        }
+    }
+    if opts.attestation.is_some() {
+        ensure!(
+            errors.is_empty(),
+            "attestation precheck failed: {}",
+            errors.join("; ")
+        );
+        // Only wait once all scoped cancellations succeeded and every leg was
+        // observed flat. Neither of the required proof rounds may predate this wait.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    let mut consecutive = 0;
+    let required = if opts.attestation.is_some() { 2 } else { 1 };
+    let mut fence = initial_fence;
+    let rounds = opts.verify_rounds.max(1);
+    for round in 0..rounds {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(opts.verify_delay_ms)).await;
+        }
+        let next = Instant::now();
+        ensure!(next > fence, "verification clock did not advance");
+        fence = next;
+        let mut flat = true;
+        for (idx, (_, p, h)) in slots.iter().enumerate() {
+            let Some(r) = &mut reports[idx] else { continue };
+            let now = SystemClock.now_unix_ms();
+            let (pa, ha) = tokio::join!(
+                p.fetch_account_since(now, fence),
+                h.fetch_account_since(now, fence)
+            );
+            match (pa, ha) {
+                (Ok(a), Ok(b)) => {
+                    let (ps, hs) = sizing[idx];
+                    for (leg, snap, step) in [(&mut r.primary, a, ps), (&mut r.hedge, b, hs)] {
+                        if round + 1 == rounds
+                            && snap.is_authoritative
+                            && !snap.position_qty.is_zero()
+                            && snap.position_qty.abs() < step
+                        {
+                            errors.push(format!(
+                                "{} {} nonzero residual below reduction step",
+                                r.pair_id, leg.venue
+                            ));
+                        }
+                        verify_leg(leg, snap);
+                    }
+                    r.verified_flat = r.primary.verified_flat && r.hedge.verified_flat;
+                }
+                (pa, ha) => {
+                    r.verified_flat = false;
+                    for err in [pa.err(), ha.err()].into_iter().flatten() {
+                        let message = format!("{}: {}", r.pair_id, verification_error(&err));
+                        if !errors.contains(&message) {
+                            errors.push(message);
+                        }
+                    }
+                }
+            }
+            flat &= r.verified_flat;
+        }
+        if flat {
+            consecutive += 1;
+        } else {
+            consecutive = 0;
+        }
+        if consecutive >= required {
+            break;
+        }
+    }
+    for (attempt, report) in attempts.iter().zip(&reports) {
+        if let Some(a) = attempt
+            && let Err(e) = a.finish(report.as_ref().is_some_and(|r| r.verified_flat))
+        {
+            errors.push(e.to_string());
+        }
+    }
+    ensure!(
+        errors.is_empty(),
+        "pair_basis portfolio {} flatten encountered slot errors: {}",
+        safe_portfolio,
+        errors.join("; ")
+    );
+    ensure!(
+        consecutive >= required,
+        "pair_basis portfolio {} flatten incomplete",
+        safe_portfolio
+    );
+    let mut reports = reports.into_iter().flatten().collect::<Vec<_>>();
+    let pending_count = pending.len();
+    let mut reconciled = 0;
+    let mut attested = 0;
+    if opts.reconcile_journal {
+        let mut proofs = Vec::new();
+        for (idx, old) in pending {
+            let (cfg, p, h) = &slots[idx];
+            let main = !old.emergency;
+            let proof = old.collect(cfg, scope, [p, h], opts, consecutive).await?;
+            attested += proof.attested;
+            proofs.push((idx, main, proof));
+        }
+        ensure!(
+            attested == opts.attestation.as_ref().map_or(0, |(ids, _)| ids.len()),
+            "operator attestation did not match an eligible outcome"
+        );
+        for (idx, main, proof) in proofs {
+            proof.commit()?;
+            if main {
+                reports[idx].journal_reconciled = true;
+                reconciled += 1;
+            }
+        }
+    }
+    if opts.reconcile_journal || pending_count == 0 {
+        recovery::check_directory(&opts.state_dir, &[])?;
+    }
+    Ok(PortfolioFlattenReport {
+        status: if opts.reconcile_journal || pending_count == 0 {
+            "VERIFIED_FLAT"
+        } else {
+            "FLAT_RECONCILIATION_REQUIRED"
+        }
+        .to_owned(),
+        portfolio_id: safe_portfolio,
+        pair_count: reports.len(),
+        all_verified_flat: true,
+        journals_reconciled: reconciled,
+        slots: reports,
+        manual_attestations: attested,
+        pending_journals: if opts.reconcile_journal {
+            0
+        } else {
+            pending_count
+        },
+    })
+}
 /// Connect live exchange-backed [`VenuePort`]s for a [`PairPortfolioConfig`] and run one-shot
 /// fail-closed flatten + optional journal reconciliation.
 pub async fn run_portfolio_flatten_once(
     cfg: &PairPortfolioConfig,
     opts: &PairPortfolioFlattenOptions,
 ) -> Result<PortfolioFlattenReport> {
+    let configs = cfg.expand_and_validate()?.into_iter().map(|(cfg, _)| cfg);
+    connect_and_flatten(Some(&cfg.portfolio_id), configs, opts).await
+}
+
+/// Recover only a bound single-pair session using its original account and markets.
+pub async fn run_single_flatten_once(
+    cfg: &PairBasisConfig,
+    opts: &PairPortfolioFlattenOptions,
+) -> Result<PortfolioFlattenReport> {
+    ensure!(
+        !cfg.dry_run,
+        "single recovery refuses a dry-run configuration"
+    );
+    cfg.validate()?;
+    sanitize_id(&cfg.pair_id)?;
+    connect_and_flatten(None, std::iter::once(cfg.clone()), opts).await
+}
+
+async fn connect_and_flatten(
+    portfolio_id: Option<&str>,
+    configs: impl ExactSizeIterator<Item = PairBasisConfig>,
+    opts: &PairPortfolioFlattenOptions,
+) -> Result<PortfolioFlattenReport> {
     ensure!(
         opts.confirm_live_canary,
-        "refusing --portfolio-flatten-once without --confirm-live-canary"
+        "refusing flatten without --confirm-live-canary"
     );
-    let expanded = cfg.expand_and_validate()?;
+    crate::runtime::pair_basis_locks::check_live_state_dir(&opts.state_dir)?;
     let env_map = load_env_files(&opts.env_files)?;
-    let mut connected = Vec::with_capacity(expanded.len());
-    for (pcfg, _audit) in expanded {
-        let (p_shm, h_shm) = build_shm_ports(&pcfg);
-        let (p_port, h_port) = tokio::try_join!(
-            connect_live_port(
-                pcfg.primary.clone(),
-                &env_map,
-                p_shm,
-                pcfg.max_book_age_ms,
-                true
-            ),
-            connect_live_port(
-                pcfg.hedge.clone(),
-                &env_map,
-                h_shm,
-                pcfg.max_book_age_ms,
-                true
-            ),
-        )?;
+    let mut connected = Vec::with_capacity(configs.len());
+    for pcfg in configs {
+        let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, true).await?;
         connected.push((pcfg, p_port, h_port));
     }
-    run_portfolio_flatten_with_ports(&cfg.portfolio_id, connected, opts).await
+    let _accounts =
+        crate::runtime::pair_basis_locks::lock_live(connected.iter().flat_map(|(_, p, h)| [p, h]))?;
+    run_scoped_flatten(portfolio_id, connected, opts).await
 }
 
 #[cfg(test)]
@@ -479,7 +614,7 @@ mod tests {
         }
         async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
             if self.fail_book {
-                bail!("slot0 book offline");
+                anyhow::bail!("slot0 book offline");
             }
             self.inner.fetch_book(now_ms).await
         }
@@ -487,7 +622,12 @@ mod tests {
             &self,
             now_ms: u64,
         ) -> Result<crate::runtime::venue_port::VenueAccountState> {
-            self.inner.fetch_account(now_ms).await
+            let mut account = self.inner.fetch_account(now_ms).await?;
+            // A different slot's IOC has completed but is not visible on round one.
+            if self.spec().market == "xyz:NVDA" && self.inner.account_queries() == 2 {
+                account.position_qty = Decimal::new(2, 1);
+            }
+            Ok(account)
         }
         async fn submit_order(
             &self,
@@ -603,7 +743,7 @@ mod tests {
             state_dir: dir.clone(),
             confirm_live_canary: true,
             reconcile_journal: true,
-            verify_rounds: 1,
+            verify_rounds: 3,
             verify_delay_ms: 0,
             ..Default::default()
         };
@@ -615,6 +755,23 @@ mod tests {
         .await
         .expect_err("slot0 error must fail closed overall");
         assert!(err.to_string().contains("slot0 book offline"));
+        assert_eq!(
+            p1.inner.account_queries(),
+            3,
+            "initial read plus two rounds"
+        );
+        assert!(
+            aleph_exec::ExecutionJournal::check_clean_restart(
+                &dir.join("slot1_ok.flatten.journal.jsonl")
+            )
+            .is_ok()
+        );
+        assert!(
+            aleph_exec::ExecutionJournal::check_clean_restart(
+                &dir.join("slot0_err.flatten.journal.jsonl")
+            )
+            .is_err()
+        );
         // Slot 0's healthy hedge leg AND BOTH legs of Slot 1 MUST still have flattened cleanly!
         assert!(h0.fetch_account(now).await.unwrap().position_qty.is_zero());
         assert!(p1.fetch_account(now).await.unwrap().position_qty.is_zero());

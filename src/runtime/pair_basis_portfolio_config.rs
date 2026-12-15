@@ -103,7 +103,7 @@ pub struct PairPortfolioConfig {
     pub pairs: Vec<PairPortfolioSlotOverride>,
 }
 
-pub(super) fn sanitize_id(id: &str) -> Result<String> {
+pub(crate) fn sanitize_id(id: &str) -> Result<String> {
     let trimmed = id.trim();
     ensure!(
         !trimmed.is_empty()
@@ -228,6 +228,8 @@ impl PairPortfolioConfig {
                 .with_context(|| format!("validating portfolio slot {}", cfg.pair_id))?;
             out.push((cfg, audit));
         }
+        crate::strategy::pair_basis::OrderIdentityScope::portfolio(&self.portfolio_id)
+            .check_slots(out.iter().map(|(cfg, _)| cfg))?;
         Ok(out)
     }
 }

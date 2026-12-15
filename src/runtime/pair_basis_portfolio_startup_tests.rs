@@ -1,0 +1,540 @@
+use super::*;
+use crate::runtime::pair_basis_runner::{
+    PairBasisSessionReport, run_canary_preflight, run_guarded_pair_loop,
+};
+use crate::runtime::venue_port::adapters::SimVenuePort;
+use std::path::PathBuf;
+
+struct Fixture {
+    opts: PairBasisRunOptions,
+    slots: Vec<(PairBasisConfig, SimVenuePort, SimVenuePort)>,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let portfolio: PairPortfolioConfig = toml::from_str(include_str!(
+            "../../config.pair_basis.multivenue_portfolio.example.toml"
+        ))?;
+        let mut slots = Vec::new();
+        for (cfg, _) in portfolio.expand_and_validate()?.into_iter().take(18) {
+            let p = SimVenuePort::new(cfg.primary.clone(), 100.0)?;
+            let h = SimVenuePort::new(cfg.hedge.clone(), 100.0)?;
+            slots.push((cfg, p, h));
+        }
+        assert_eq!(slots.len(), 18);
+        let opts = PairBasisRunOptions {
+            state_dir: std::env::temp_dir().join(format!("pb-start-{}", uuid::Uuid::new_v4())),
+            confirm_live_canary: true,
+            max_duration_secs: Some(0),
+            ..Default::default()
+        };
+        std::fs::create_dir(&opts.state_dir)?;
+        Ok(Self { opts, slots })
+    }
+
+    fn path(&self, index: usize) -> PathBuf {
+        self.opts
+            .state_dir
+            .join(format!("{}.journal.jsonl", self.slots[index].0.pair_id))
+    }
+
+    fn coords(&self) -> Result<Vec<PairBasisCoordinator<SimVenuePort, SimVenuePort>>> {
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(index, (cfg, p, h))| {
+                PairBasisCoordinator::new_for_portfolio(
+                    cfg.clone(),
+                    p.clone(),
+                    h.clone(),
+                    200.0,
+                    utc_day_from_ms(SystemClock.now_unix_ms()),
+                    Some(ExecutionJournal::open_and_check_restart(&self.path(index))?),
+                    OrderIdentityScope::portfolio("startup"),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_no_dispatch(&self) {
+        for (_, p, h) in &self.slots {
+            for port in [p, h] {
+                assert!(port.submitted_orders().is_empty());
+                assert_eq!(port.cancel_calls(), 0);
+            }
+        }
+    }
+
+    async fn run(&self, stop: ShutdownLatch) -> Result<PortfolioLiveSessionReport> {
+        run_guarded_portfolio_loop(
+            "startup",
+            100.0,
+            self.slots.clone(),
+            &self.opts,
+            stop,
+            |_, _, _| None,
+        )
+        .await
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.opts.state_dir);
+    }
+}
+
+impl Fixture {
+    fn clean_session(
+        &self,
+        i: usize,
+        scope: OrderIdentityScope<'_>,
+        emergency: bool,
+    ) -> Result<PathBuf> {
+        let (cfg, p, h) = &self.slots[i];
+        let path = if emergency {
+            self.opts
+                .state_dir
+                .join(format!("{}.flatten.journal.jsonl", cfg.pair_id))
+        } else {
+            self.path(i)
+        };
+        let mut j = ExecutionJournal::open_and_check_restart(&path)?;
+        j.write_session_start(
+            scope.namespace(cfg).session_venue([p, h]),
+            if emergency {
+                "pair_basis_flatten"
+            } else {
+                scope.main_track()
+            },
+            &cfg.pair_id,
+            JournalNs(1),
+        )?;
+        j.write_clean_shutdown(JournalNs(2))?;
+        Ok(path)
+    }
+
+    async fn run_single(&self) -> Result<PairBasisSessionReport> {
+        let (cfg, p, h) = self.slots[0].clone();
+        run_guarded_pair_loop(cfg, p, h, &self.opts, ShutdownLatch::new(), |_| None).await
+    }
+}
+
+#[tokio::test]
+async fn preflights_check_local_history_before_reading_credentials() -> Result<()> {
+    let f = Fixture::new()?;
+    let portfolio: PairPortfolioConfig = toml::from_str(include_str!(
+        "../../config.pair_basis.multivenue_portfolio.example.toml"
+    ))?;
+    let cfg = &f.slots[0].0;
+    let root = &f.opts.state_dir;
+    // A nonexistent env file makes contact with any venue impossible.
+    let env = [root.join("missing.env").to_string_lossy().into_owned()];
+    let errors = async |dir: Option<&std::path::Path>| {
+        [
+            run_canary_preflight(cfg.clone(), &env, dir)
+                .await
+                .unwrap_err(),
+            run_portfolio_preflight(&portfolio, &env, dir)
+                .await
+                .unwrap_err(),
+        ]
+    };
+    let path = f.path(0);
+    let epoch = aleph_exec::journal::epoch_sidecar_path(&path);
+    for contents in ["broken", "65535"] {
+        std::fs::write(&epoch, contents)?;
+        for err in errors(Some(root)).await {
+            assert!(err.to_string().contains("epoch"), "{err}");
+        }
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&epoch)?, contents);
+    }
+    std::fs::write(&epoch, "1")?;
+    let mut j = ExecutionJournal::open_and_check_restart(&path)?;
+    j.write_session_start(
+        "wrong",
+        OrderIdentityScope::SINGLE_TRACK,
+        &cfg.pair_id,
+        JournalNs(1),
+    )?;
+    j.write_clean_shutdown(JournalNs(2))?;
+    drop(j);
+    let before = std::fs::read(&path)?;
+    let [single, multi] = errors(Some(root)).await;
+    assert!(single.to_string().contains("legacy"));
+    assert!(multi.to_string().contains("another pair or route"));
+    for err in errors(None).await {
+        assert!(err.to_string().contains("reading env file"));
+    }
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(
+        ExecutionJournal::check_clean_restart(&path)?.next_session_epoch,
+        3
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_pair_lock_blocks_another_portfolio_before_startup_or_cancel() -> Result<()> {
+    let f = Fixture::new()?;
+    let pair = &f.slots[17].0.pair_id;
+    let _other = ProcessLockGuard::acquire(f.opts.state_dir.join(format!("{pair}.lock")))?;
+    let opts = PairPortfolioFlattenOptions {
+        state_dir: f.opts.state_dir.clone(),
+        confirm_live_canary: true,
+        verify_delay_ms: 0,
+        ..Default::default()
+    };
+    for error in [
+        f.run(ShutdownLatch::new()).await.unwrap_err(),
+        run_portfolio_flatten_with_ports("other", f.slots.clone(), &opts)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("already held"));
+    }
+    f.assert_no_dispatch();
+    assert!(!f.path(0).exists());
+    assert_eq!(f.slots[0].1.account_queries(), 0);
+    Ok(())
+}
+
+#[test]
+fn preflight_matches_both_bound_journals_to_the_ordered_markets_and_route() -> Result<()> {
+    let f = Fixture::new()?;
+    let (cfg, p, h) = &f.slots[0];
+    let scope = OrderIdentityScope::portfolio("startup");
+    let other = OrderIdentityScope::portfolio("other");
+    f.clean_session(0, scope, false)?;
+    f.clean_session(0, scope, true)?;
+    let read = || read_history(&f.opts.state_dir, scope, std::iter::once(cfg), false);
+    let history = read()?;
+    let expected = scope.namespace(cfg).session_venue([p, h]);
+    history.check_venue(cfg, &expected)?;
+    let mut renamed = cfg.clone();
+    renamed.hedge.market.push_str("-changed");
+    for changed in [scope.namespace(&renamed), other.namespace(cfg)] {
+        assert!(
+            history
+                .check_venue(cfg, &changed.session_venue([p, h]))
+                .is_err()
+        );
+    }
+    // Two clean journals with different bindings cannot both describe this slot.
+    f.clean_session(0, other, true)?;
+    assert!(read().is_err());
+    f.assert_no_dispatch();
+    Ok(())
+}
+
+#[tokio::test]
+async fn clean_scope_mismatch_at_last_slot_prevents_every_cancellation() -> Result<()> {
+    for emergency in [false, true] {
+        let f = Fixture::new()?;
+        let scope = OrderIdentityScope::portfolio("startup");
+        let path = f.clean_session(17, scope, emergency)?;
+        let before = std::fs::read(&path)?;
+        f.slots[17]
+            .1
+            .set_account_scope("different-effective-account");
+        let opts = PairPortfolioFlattenOptions {
+            state_dir: f.opts.state_dir.clone(),
+            confirm_live_canary: true,
+            verify_delay_ms: 0,
+            ..Default::default()
+        };
+        assert!(
+            run_portfolio_flatten_with_ports("startup", f.slots.clone(), &opts)
+                .await
+                .is_err()
+        );
+        f.assert_no_dispatch();
+        assert_eq!(f.slots[0].1.account_queries(), 0);
+        assert_eq!(std::fs::read(&path)?, before);
+        assert_eq!(
+            ExecutionJournal::check_clean_restart(&path)?.next_session_epoch,
+            2
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clean_scope_mismatch_blocks_portfolio_and_single_before_epoch_allocation() -> Result<()> {
+    for single in [false, true] {
+        for emergency in [false, true] {
+            let f = Fixture::new()?;
+            let scope = if single {
+                OrderIdentityScope::single()
+            } else {
+                OrderIdentityScope::portfolio("startup")
+            };
+            let path = f.clean_session(0, scope, emergency)?;
+            let before = std::fs::read(&path)?;
+            f.slots[0].2.set_account_scope("different-hedge");
+            if single {
+                assert!(f.run_single().await.is_err());
+            } else {
+                assert!(f.run(ShutdownLatch::new()).await.is_err());
+            }
+            f.assert_no_dispatch();
+            assert_eq!(f.slots[0].1.account_queries(), 0);
+            assert_eq!(std::fs::read(&path)?, before);
+            assert_eq!(
+                ExecutionJournal::check_clean_restart(&path)?.next_session_epoch,
+                2
+            );
+            assert!(!f.path(1).exists());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_legacy_requires_original_venues_and_final_clean_shutdown() -> Result<()> {
+    for (matching, clean) in [(false, true), (true, false), (true, true)] {
+        let f = Fixture::new()?;
+        let path = f.path(0);
+        let cfg = &f.slots[0].0;
+        let mut j = ExecutionJournal::open_and_check_restart(&path)?;
+        j.write_session_start(
+            if matching {
+                format!("{}_{}", cfg.primary.venue, cfg.hedge.venue)
+            } else {
+                "other".into()
+            },
+            OrderIdentityScope::SINGLE_TRACK,
+            &cfg.pair_id,
+            JournalNs(1),
+        )?;
+        if clean {
+            j.write_clean_shutdown(JournalNs(2))?;
+        }
+        drop(j);
+        if !clean {
+            ExecutionJournal::record_reconciled_recovery(
+                &path,
+                &aleph_exec::journal::ReconciledRecovery {
+                    recovered_epoch: 1,
+                    resolved_client_ids: vec![],
+                    venues: vec!["synthetic".into()],
+                    evidence: "synthetic".into(),
+                },
+                JournalNs(2),
+            )?;
+        }
+        let before = std::fs::read(&path)?;
+        if matching && clean {
+            assert_eq!(f.run_single().await?.session_epoch, 2);
+        } else {
+            assert!(f.run_single().await.is_err());
+            f.assert_no_dispatch();
+            assert_eq!(std::fs::read(&path)?, before);
+            assert_eq!(
+                ExecutionJournal::check_clean_restart(&path)?.next_session_epoch,
+                2
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_cutover_requires_the_original_complete_clean_portfolio() -> Result<()> {
+    let state = Fixture::new()?;
+    let root = &state.opts.state_dir;
+    let slots = &state.slots;
+    let scope = OrderIdentityScope::portfolio("startup");
+    let verify =
+        || read_history(root, scope, slots.iter().map(|s| &s.0), true).map(|h| h.legacy_slots);
+    assert!(verify().is_err(), "empty state is not cutover evidence");
+    for (i, (cfg, _, _)) in slots.iter().enumerate() {
+        let path = state.path(i);
+        let mut j = ExecutionJournal::open_and_check_restart(&path)?;
+        j.write_session_start(
+            format!(
+                "{}_{}",
+                cfg.primary.venue.as_str(),
+                cfg.hedge.venue.as_str()
+            ),
+            "track02_pair_basis_portfolio",
+            &cfg.pair_id,
+            JournalNs(1),
+        )?;
+        let before = std::fs::read(&path)?;
+        assert!(verify().is_err());
+        assert_eq!(std::fs::read(&path)?, before);
+        j.write_clean_shutdown(JournalNs(2))?;
+        drop(j);
+        if i + 1 != slots.len() {
+            assert!(verify().is_err());
+            assert!(read_history(root, scope, slots.iter().map(|s| &s.0), false).is_err());
+        }
+    }
+    assert_eq!(verify()?, slots.len());
+    for require_legacy in [true, false] {
+        assert!(
+            read_history(
+                root,
+                scope,
+                slots.iter().skip(1).map(|s| &s.0),
+                require_legacy
+            )
+            .is_err(),
+            "removing an original slot cannot shrink the cutover evidence set"
+        );
+    }
+    let mut j = ExecutionJournal::open_and_check_restart(&state.path(0))?;
+    j.write_session_start(
+        "old",
+        "track02_pair_basis_portfolio",
+        "renamed",
+        JournalNs(3),
+    )?;
+    j.write_clean_shutdown(JournalNs(4))?;
+    drop(j);
+    assert!(
+        verify().is_err(),
+        "a clean file for another pair cannot count"
+    );
+    state.assert_no_dispatch();
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_seventeen_preflight_or_portfolio_loss_failure_allocates_no_epoch() -> Result<()> {
+    let f = Fixture::new()?;
+    f.slots[16].1.set_authoritative_account(false);
+    let err = f.run(ShutdownLatch::new()).await.unwrap_err();
+    assert!(err.to_string().contains("non-authoritative"));
+    assert_eq!(f.slots[17].1.account_queries(), 0);
+    f.slots[16].1.set_authoritative_account(true);
+    DailyLossGuard::open(
+        Some(f.opts.state_dir.join("portfolio__startup.daily_loss.json")),
+        0.05,
+        10_000.0,
+        utc_day_from_ms(SystemClock.now_unix_ms()),
+    )?;
+    let err = f.run(ShutdownLatch::new()).await.unwrap_err();
+    assert!(err.to_string().contains("daily loss"));
+    assert_eq!(f.slots[17].1.account_queries(), 1);
+    for index in 0..f.slots.len() {
+        assert!(!f.path(index).exists());
+        assert!(!aleph_exec::journal::epoch_sidecar_path(&f.path(index)).exists());
+    }
+    f.assert_no_dispatch();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_before_session_is_read_only_on_venues_and_creates_no_session() -> Result<()> {
+    let f = Fixture::new()?;
+    let stop = ShutdownLatch::new();
+    stop.trigger();
+    let report = f.run(stop).await?;
+    assert_eq!(report.stop_reason, "shutdown_signal");
+    assert!(report.all_clean_shutdown_verified);
+    for index in 0..f.slots.len() {
+        assert!(!f.path(index).exists());
+    }
+    f.assert_no_dispatch();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failure_after_first_seventeenth_or_last_start_closes_only_synced_prefix() -> Result<()> {
+    for failed in [0, 16, 17] {
+        let f = Fixture::new()?;
+        let mut coords = f.coords()?;
+        let err = commit_sessions(
+            &mut coords,
+            &ShutdownLatch::new(),
+            &ShutdownLatch::new(),
+            |index, journal, record| {
+                journal.append(record)?;
+                // The failed slot's write may have made it to disk. Its outcome is unknown.
+                ensure!(
+                    index != failed,
+                    "injected SessionStart acknowledgment failure"
+                );
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        drop(coords);
+        assert!(err.to_string().contains("startup_aborted_before_dispatch"));
+        for (index, (_, p, h)) in f.slots.iter().enumerate() {
+            let path = f.path(index);
+            if index == failed {
+                assert!(ExecutionJournal::check_clean_restart(&path).is_err());
+                assert_eq!(
+                    crate::runtime::RecoveryJournal::inspect_recovery(&path)?.open_epoch,
+                    Some(1)
+                );
+            } else {
+                let summary = ExecutionJournal::check_clean_restart(&path)?;
+                assert_eq!(summary.total_records, if index < failed { 2 } else { 0 });
+            }
+            assert_eq!(p.account_queries(), usize::from(index < failed));
+            assert_eq!(h.account_queries(), usize::from(index < failed));
+        }
+        f.assert_no_dispatch();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_failure_pending_and_changed_account_each_keep_their_slot_blocked() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut coords = f.coords()?;
+    let err = commit_sessions(
+        &mut coords,
+        &ShutdownLatch::new(),
+        &ShutdownLatch::new(),
+        |index, journal, record| {
+            match record {
+                ExecutionJournalRecord::SessionStart { .. } if index == 16 => {
+                    f.slots[2].1.set_position(Decimal::ONE);
+                    f.slots[3].2.set_open_orders(1);
+                    f.slots[4].1.fail_next_account_queries(1);
+                    bail!("injected startup failure")
+                }
+                ExecutionJournalRecord::CleanShutdown { .. } if index == 0 => {
+                    bail!("injected CleanShutdown failure")
+                }
+                _ => {}
+            }
+            journal.append(record)?;
+            if index == 1 && matches!(record, ExecutionJournalRecord::SessionStart { .. }) {
+                journal.append(&ExecutionJournalRecord::IntentAccepted202 {
+                    client_id: "synthetic".into(),
+                    order_id: None,
+                    journal_ns: JournalNs(1),
+                    http_status: Some(202),
+                    status: None,
+                })?;
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+    drop(coords);
+    assert!(err.to_string().contains("[1, 2, 3, 4, 5]"));
+    for index in 0..16 {
+        assert_eq!(
+            ExecutionJournal::check_clean_restart(&f.path(index)).is_err(),
+            index < 5
+        );
+    }
+    assert_eq!(
+        crate::runtime::RecoveryJournal::inspect_recovery(&f.path(1))?
+            .unresolved
+            .len(),
+        1
+    );
+    f.assert_no_dispatch();
+    Ok(())
+}

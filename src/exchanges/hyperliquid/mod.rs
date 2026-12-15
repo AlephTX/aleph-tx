@@ -45,6 +45,19 @@ pub use ws_exec::{
     cancel_hl_by_cloid_ws_or_rest_traced, submit_hl_orders_ws_or_rest,
 };
 
+/// Return the optional vault passed into signing and the account used for private reads.
+/// Agent authorization remains tied to the master, even when a vault is selected.
+pub(crate) fn resolve_hl_trading_account(
+    master_account: &str,
+    vault_address: Option<&str>,
+) -> (Option<String>, String) {
+    let vault = vault_address.map(str::trim).filter(|v| !v.is_empty());
+    (
+        vault.map(str::to_owned),
+        vault.unwrap_or_else(|| master_account.trim()).to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod fast_cancel_tests;
 #[cfg(test)]

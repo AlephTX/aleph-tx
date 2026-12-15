@@ -28,6 +28,60 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
+pub(crate) fn looks_like_rate_limit(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+}
+
+/// Only a fixed category or validated numeric HTTP status may cross the private
+/// account boundary. Exchange errors can contain credentials, account URLs or bodies.
+pub(crate) fn verification_error(err: &anyhow::Error) -> String {
+    let detail = format!("{err:#}");
+    let http = err.downcast_ref::<reqwest::Error>();
+    if http.and_then(reqwest::Error::status) == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+        || looks_like_rate_limit(&detail)
+    {
+        return "account verification rate limited (HTTP 429)".into();
+    }
+    let status = http
+        .and_then(reqwest::Error::status)
+        .map(|s| s.as_u16())
+        .or_else(|| {
+            detail.split("HTTP ").skip(1).find_map(|tail| {
+                let code = tail.split(|c: char| !c.is_ascii_digit()).next()?;
+                code.parse::<u16>()
+                    .ok()
+                    .filter(|n| code.len() == 3 && (400..600).contains(n))
+            })
+        });
+    if let Some(status) = status {
+        return format!("account verification HTTP {status}");
+    }
+    let lower = detail.to_ascii_lowercase();
+    if http.is_some_and(reqwest::Error::is_timeout)
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+    {
+        "account verification timeout"
+    } else if http.is_some_and(reqwest::Error::is_decode)
+        || err.is::<serde_json::Error>()
+        || lower.contains("json")
+    {
+        "account verification JSON decode failed"
+    } else if http.is_some_and(reqwest::Error::is_connect) || lower.contains("connection failed") {
+        "account verification connection failed"
+    } else if lower.contains("page reached its limit") {
+        "account verification page reached its limit"
+    } else {
+        "account verification read failed"
+    }
+    .into()
+}
+
 /// Neutral role inside any two-leg cross-venue strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,6 +505,20 @@ pub struct VenueAccountState {
     pub is_authoritative: bool,
 }
 
+/// Absence of a terminal is usually inconclusive. Only explicit, typed
+/// negative answers can enter the operator-attestation path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryLookup {
+    Terminal(VenueOrderResult),
+    NotFound,
+    Unsupported,
+    Inconclusive,
+}
+
+/// Called synchronously after local validation, before a venue may transmit.
+/// The arguments are the final quantized order and the numeric market ID, if available.
+pub type BeforeSend<'a> = dyn FnMut(&VenueOrderReq, Option<u32>) -> Result<()> + Send + 'a;
+
 /// Exchange-agnostic async execution & market-data port.
 #[async_trait]
 pub trait VenuePort: Send + Sync {
@@ -460,9 +528,57 @@ pub trait VenuePort: Send + Sync {
 
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState>;
 
+    /// Read for a post-write verification round. All legs in a round must receive the
+    /// same fence, with a strictly later fence after any further write. Cached ports
+    /// must override this and exclude every request started before the fence.
+    async fn fetch_account_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: std::time::Instant,
+    ) -> Result<VenueAccountState> {
+        ensure!(
+            std::time::Instant::now() >= min_fresh_at,
+            "account verification fence is in the future"
+        );
+        self.fetch_account(now_ms).await
+    }
+
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult>;
 
+    async fn submit_with_journal(
+        &self,
+        req: &VenueOrderReq,
+        before_send: &mut BeforeSend<'_>,
+    ) -> Result<VenueOrderResult> {
+        before_send(req, None)?;
+        self.submit_order(req).await
+    }
+
+    fn recovery_scope(&self) -> Option<String> {
+        None
+    }
+
+    async fn recovery_lookup(
+        &self,
+        _req: &VenueOrderReq,
+        _oid: Option<&str>,
+        _market_id: u32,
+        _intent_ns: aleph_domain::JournalNs,
+    ) -> Result<RecoveryLookup> {
+        Ok(RecoveryLookup::Inconclusive)
+    }
+
     async fn cancel_all(&self) -> Result<usize>;
+
+    /// Cancel only this market's orders. Ports sharing an account can use a single
+    /// authoritative listing for the sweep. Verification must use a later fence.
+    async fn cancel_all_since(
+        &self,
+        _now_ms: u64,
+        _min_fresh_at: std::time::Instant,
+    ) -> Result<usize> {
+        self.cancel_all().await
+    }
 
     /// Exchange price tick at `price`, when known from live market metadata (used for strictly
     /// non-crossing inside-spread Post-Only pricing).

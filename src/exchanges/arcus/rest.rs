@@ -536,7 +536,7 @@ impl ArcusTrading {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
     pub order_id: String,
@@ -781,6 +781,21 @@ impl ArcusInfo {
         self.orders_scoped(path, account, window, None, &[]).await
     }
 
+    pub(super) fn scoped_orders_request(
+        &self,
+        path: &str,
+        account: &Account,
+        window: &HistoryWindow,
+        market_id: Option<u16>,
+        statuses: &[&str],
+    ) -> RequestBuilder {
+        apply_list_scope(
+            self.account_get(path, account).query(window),
+            market_id,
+            statuses,
+        )
+    }
+
     async fn orders_scoped(
         &self,
         path: &str,
@@ -793,17 +808,14 @@ impl ArcusInfo {
         struct Response {
             orders: Vec<Order>,
         }
-        Ok(apply_list_scope(
-            self.account_get(path, account).query(window),
-            market_id,
-            statuses,
-        )
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Response>()
-        .await?
-        .orders)
+        Ok(self
+            .scoped_orders_request(path, account, window, market_id, statuses)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Response>()
+            .await?
+            .orders)
     }
 
     pub async fn fills(&self, account: &Account, window: &HistoryWindow) -> Result<Vec<Fill>> {

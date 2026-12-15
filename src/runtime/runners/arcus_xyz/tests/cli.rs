@@ -134,6 +134,15 @@ async fn dispatch_after_slow_book_read_or_journal_delay_rechecks_every_gate() {
     let journal = BasisJournal::open_and_check_restart(path.clone()).unwrap();
     let mut engine = ArcusXyzBasisEngine::new(cfg.clone()).unwrap();
     journal
+        .append(&BasisJournalEvent::SessionStart {
+            network: cfg.network.clone(),
+            arcus_symbol: cfg.arcus_symbol.clone(),
+            hl_coin: cfg.hl_coin.clone(),
+            dry_run: cfg.dry_run,
+            journal_ms: now,
+        })
+        .unwrap();
+    journal
         .append(&BasisJournalEvent::IntentOpen {
             intent_id: "delayed".into(),
             kind: "entry_pair".into(),
@@ -143,6 +152,7 @@ async fn dispatch_after_slow_book_read_or_journal_delay_rechecks_every_gate() {
             journal_ms: now,
         })
         .unwrap();
+    assert!(journal.is_unresolved("delayed"));
     assert!(BasisJournal::check_clean_restart(&path).is_err());
     assert!(
         !v.admit_journaled(
@@ -158,6 +168,10 @@ async fn dispatch_after_slow_book_read_or_journal_delay_rechecks_every_gate() {
         )
         .unwrap()
     );
+    assert!(!journal.is_unresolved("delayed"));
+    journal
+        .append(&BasisJournalEvent::CleanShutdown { journal_ms: now })
+        .unwrap();
     drop(journal);
     assert!(BasisJournal::open_and_check_restart(path.clone()).is_ok());
     fs::remove_file(&path).unwrap();

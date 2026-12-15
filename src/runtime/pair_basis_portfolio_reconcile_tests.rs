@@ -154,6 +154,8 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         latch_c.trigger();
     });
+    // One stable FX observation throughout this test, independent of how often it is read.
+    let fx = FxQuote::new(1.0, 1.0, SystemClock.now_unix_ms());
     let rep = run_guarded_portfolio_loop_with_caps(
         "reconcile_429_iso",
         PortfolioRiskCaps {
@@ -164,7 +166,7 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         vec![(c0, s0_p, s0_h), (c1, s1_p, s1_h)],
         &opts,
         latch,
-        |_, _, now_ms| Some(FxQuote::new(1.0, 1.0, now_ms)),
+        |_, _, _| Some(fx),
     )
     .await
     .unwrap();

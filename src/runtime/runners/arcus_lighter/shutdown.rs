@@ -1,10 +1,8 @@
-#[path = "shutdown_history.rs"]
-mod shutdown_history;
 use super::arcus_exec::ArcusAccountEvidence;
 use super::live_exec::{LiveExecCtx, TrackedReservation, flatten_residual_positions_live};
 use super::venues::{fetch_fresh_books_for_shutdown, parse_arcus_position};
 use super::{FlattenOutcome, ShmBookFeed, can_write_clean_shutdown};
-use crate::exchanges::arcus::{HistoryWindow, Side as ArcusSide};
+use crate::exchanges::arcus::{HistoryWindow, Side as ArcusSide, history};
 use crate::execution::journal::ExecutionJournalRecord;
 use crate::execution::types::JournalNs;
 use crate::order_budget::SharedPortfolioGrossLedger;
@@ -104,7 +102,7 @@ async fn reconcile_pending_reservations(
     });
     let (arc_hist, arc_fills) = if arc_needs && arc_open.is_some() {
         let (h, f) = tokio::join!(
-            shutdown_history::complete_window(
+            history::complete_window(
                 win.clone(),
                 |window| async move {
                     handles
@@ -119,7 +117,7 @@ async fn reconcile_pending_reservations(
                 },
                 |row| row.updated_at
             ),
-            shutdown_history::complete_window(
+            history::complete_window(
                 win,
                 |window| async move {
                     handles

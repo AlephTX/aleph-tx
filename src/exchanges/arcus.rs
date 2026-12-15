@@ -1,5 +1,6 @@
 //! Arcus perpetual-market data, order signing, and REST execution.
 mod cancel_lease;
+pub(crate) mod history;
 pub mod private_ws;
 mod rest;
 mod scheduled_cancel;
@@ -14,7 +15,6 @@ pub use rest::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 pub use scheduled_cancel::ScheduledCancelReceipt;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -73,8 +73,8 @@ impl ArcusInfo {
     pub fn new(network: Network) -> Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .user_agent("AlephTX/Arcus")

@@ -287,58 +287,57 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
         "non-finite margin values in BULK fullAccount"
     );
     let mut positions = Vec::new();
-    if let Some(arr) = acct.get("positions").and_then(Value::as_array) {
-        for item in arr {
-            let sym = item
-                .get("symbol")
-                .and_then(Value::as_str)
-                .context("missing position symbol")?;
-            let size = item
-                .get("size")
-                .and_then(parse_decimal_val)
-                .context("missing position size")?;
-            if size.is_zero() {
-                continue;
-            }
-            positions.push(BulkPosition {
-                symbol: sym.to_owned(),
-                size,
-                entry_price: item.get("entryPrice").and_then(parse_decimal_val),
-                unrealized_pnl: item
-                    .get("unrealizedPnl")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-            });
+    let supplied_positions = acct
+        .get("positions")
+        .and_then(Value::as_array)
+        .context("missing or invalid positions in BULK fullAccount")?;
+    for item in supplied_positions {
+        let sym = item
+            .get("symbol")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .context("missing position symbol")?;
+        let size = item
+            .get("size")
+            .and_then(parse_decimal_val)
+            .context("missing position size")?;
+        if size.is_zero() {
+            continue;
         }
+        positions.push(BulkPosition {
+            symbol: sym.to_owned(),
+            size,
+            entry_price: item.get("entryPrice").and_then(parse_decimal_val),
+            unrealized_pnl: item
+                .get("unrealizedPnl")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        });
     }
-    let mut open_orders_count = 0usize;
+    let orders = acct
+        .get("openOrders")
+        .and_then(Value::as_array)
+        .context("missing or invalid openOrders in BULK fullAccount")?;
+    let open_orders_count = orders.len();
     let mut open_orders_by_symbol: BTreeMap<String, usize> = BTreeMap::new();
     let mut unattributed_open_orders = 0usize;
-    if let Some(raw_open) = acct.get("openOrders")
-        && !raw_open.is_null()
-    {
-        let arr = raw_open
-            .as_array()
-            .context("unexpected non-array openOrders in BULK fullAccount")?;
-        open_orders_count = arr.len();
-        for item in arr {
-            let inner = item
-                .get("openOrder")
-                .or_else(|| item.get("order"))
-                .unwrap_or(item);
-            let sym = inner
-                .get("symbol")
-                .or_else(|| inner.get("coin"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(s) = sym {
-                *open_orders_by_symbol
-                    .entry(s.to_ascii_uppercase())
-                    .or_insert(0) += 1;
-            } else {
-                unattributed_open_orders += 1;
-            }
+    for item in orders {
+        let inner = item
+            .get("openOrder")
+            .or_else(|| item.get("order"))
+            .unwrap_or(item);
+        let sym = inner
+            .get("symbol")
+            .or_else(|| inner.get("coin"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(s) = sym {
+            *open_orders_by_symbol
+                .entry(s.to_ascii_uppercase())
+                .or_insert(0) += 1;
+        } else {
+            unattributed_open_orders += 1;
         }
     }
     let fee_tier = acct
@@ -404,6 +403,25 @@ mod tests {
     }
 
     #[test]
+    fn pair_basis_bulk_flat_requires_both_authoritative_arrays() {
+        let complete = json!({
+            "margin":{"totalMargin":5.0,"availableMargin":4.0},
+            "positions":[], "openOrders":[]
+        });
+        assert!(parse_full_account(&complete).is_ok());
+        assert!(parse_full_account(&json!([{"fullAccount":complete}])).is_ok());
+        for key in ["positions", "openOrders"] {
+            let mut partial = complete.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            assert!(parse_full_account(&partial).is_err());
+            for value in [Value::Null, json!(false), json!({})] {
+                partial[key] = value;
+                assert!(parse_full_account(&partial).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn full_account_attributes_open_orders_per_symbol_and_fails_closed_on_unattributed() {
         let raw = json!({
             "fullAccount": {
@@ -426,6 +444,7 @@ mod tests {
         let unattrib = json!({
             "fullAccount": {
                 "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "positions": [],
                 "openOrders": [{ "oid": "mystery" }]
             }
         });
@@ -437,6 +456,7 @@ mod tests {
         let bad_open = json!({
             "fullAccount": {
                 "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "positions": [],
                 "openOrders": { "BTC-USD": [{"oid": "1"}] }
             }
         });
@@ -446,6 +466,7 @@ mod tests {
         let wrapped = json!({
             "fullAccount": {
                 "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "positions": [],
                 "openOrders": [
                     { "order": { "coin": "btc", "oid": "1" } },
                     { "openOrder": { "symbol": "btc-usd", "oid": "2" } }

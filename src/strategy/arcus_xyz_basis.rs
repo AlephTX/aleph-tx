@@ -3769,15 +3769,14 @@ mod tests {
         assert_eq!(journal.session_epoch(), 1);
         assert!(BasisJournal::open_and_check_restart(path.clone()).is_err());
 
-        journal
-            .append(&BasisJournalEvent::SessionStart {
-                network: "mainnet".into(),
-                arcus_symbol: "ANT-USD".into(),
-                hl_coin: "xyz:ANT".into(),
-                dry_run: true,
-                journal_ms: 900,
-            })
-            .unwrap();
+        let start = |journal_ms| BasisJournalEvent::SessionStart {
+            network: "mainnet".into(),
+            arcus_symbol: "ANT-USD".into(),
+            hl_coin: "xyz:ANT".into(),
+            dry_run: true,
+            journal_ms,
+        };
+        journal.append(&start(900)).unwrap();
         // Unpaired SessionStart blocks restart even before any intent is opened.
         assert!(BasisJournal::check_clean_restart(&path).is_err());
 
@@ -3824,15 +3823,7 @@ mod tests {
         // Next session allocates strictly monotonic epoch 2.
         let journal2 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
         assert_eq!(journal2.session_epoch(), 2);
-        journal2
-            .append(&BasisJournalEvent::SessionStart {
-                network: "mainnet".into(),
-                arcus_symbol: "ANT-USD".into(),
-                hl_coin: "xyz:ANT".into(),
-                dry_run: true,
-                journal_ms: 1_280,
-            })
-            .unwrap();
+        journal2.append(&start(1_280)).unwrap();
 
         // Any ShutdownUnverified (including residual_position) blocks restart until RecoveryReconciled.
         journal2
@@ -3891,6 +3882,7 @@ mod tests {
         // ShutdownUnverified must never clear an unresolved IntentOpen.
         let journal3 = BasisJournal::open_and_check_restart(path.clone()).unwrap();
         assert_eq!(journal3.session_epoch(), 3);
+        journal3.append(&start(1_450)).unwrap();
         journal3
             .append(&BasisJournalEvent::IntentOpen {
                 intent_id: "i-2".into(),
@@ -3912,7 +3904,8 @@ mod tests {
                 journal_ms: 1_550,
             })
             .unwrap();
-        assert!(BasisJournal::check_clean_restart(&path).is_err());
+        let err = BasisJournal::check_clean_restart(&path).unwrap_err();
+        assert!(err.to_string().contains("unresolved intents"));
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

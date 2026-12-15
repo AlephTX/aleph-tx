@@ -520,30 +520,54 @@ pub(crate) fn start_feed<C: Clock + 'static>(
     max_skew: u64,
     clock: C,
 ) -> Result<watch::Receiver<PegSnapshot>> {
-    let (tx, rx) = watch::channel(PegSnapshot::default());
-    if enabled {
-        let client = build_http_client(&HttpRestConfig::default())?;
-        for (index, market) in MARKETS.into_iter().enumerate() {
-            let (tx, client, clock) = (tx.clone(), client.clone(), clock.clone());
-            tokio::spawn(async move {
-                loop {
-                    let trade = tokio::select! {
-                        _ = tx.closed() => break,
-                        trade = market.fetch(&client) => trade.ok(),
-                    };
-                    let received_ms = clock.now_unix_ms();
-                    tx.send_modify(|snapshot| {
-                        snapshot.slots[index].observe(trade, received_ms, max_skew)
-                    });
-                    tokio::select! {
-                        _ = tx.closed() => break,
-                        _ = tokio::time::sleep(POLL_INTERVAL) => {}
-                    }
+    if !enabled {
+        return Ok(watch::channel(PegSnapshot::default()).1);
+    }
+    start_feed_seeded(PegSnapshot::default(), max_skew, clock)
+}
+
+/// Each exchange's first poll updates the probe slot in place, including failures.
+pub(crate) fn start_feed_seeded<C: Clock + 'static>(
+    initial: PegSnapshot,
+    max_skew: u64,
+    clock: C,
+) -> Result<watch::Receiver<PegSnapshot>> {
+    let (tx, rx) = watch::channel(initial);
+    let client = build_http_client(&HttpRestConfig::default())?;
+    for (index, market) in MARKETS.into_iter().enumerate() {
+        let (tx, client, clock) = (tx.clone(), client.clone(), clock.clone());
+        tokio::spawn(async move {
+            loop {
+                let trade = tokio::select! {
+                    _ = tx.closed() => break,
+                    trade = market.fetch(&client) => trade.ok(),
+                };
+                let received_ms = clock.now_unix_ms();
+                tx.send_modify(|snapshot| {
+                    snapshot.slots[index].observe(trade, received_ms, max_skew)
+                });
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
                 }
-            });
-        }
+            }
+        });
     }
     Ok(rx)
+}
+
+/// Pair entries require a running feed and quorum in its latest published state.
+pub(crate) fn current_fx_quote(
+    rx: &watch::Receiver<PegSnapshot>,
+    primary: &str,
+    hedge: &str,
+    now_ms: u64,
+    max_age_ms: u64,
+    max_skew: u64,
+) -> Option<crate::strategy::pair_basis::FxQuote> {
+    rx.has_changed().ok()?;
+    let snapshot = *rx.borrow();
+    snapshot.fx_quote_for(primary, hedge, now_ms, max_age_ms, max_skew)
 }
 
 #[cfg(test)]

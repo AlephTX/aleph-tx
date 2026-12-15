@@ -59,6 +59,10 @@ struct SimInner {
     fail_next_account_queries: usize,
     outcomes: VecDeque<SimOrderOutcome>,
     submitted: Vec<VenueOrderReq>,
+    #[cfg(test)]
+    recovery: Option<super::super::RecoveryLookup>,
+    #[cfg(test)]
+    account_scope: String,
     resting: Option<SimRestingOrder>,
     cancel_calls: usize,
     account_queries: usize,
@@ -91,6 +95,10 @@ impl SimVenuePort {
                 fail_next_account_queries: 0,
                 outcomes: VecDeque::new(),
                 submitted: Vec::new(),
+                #[cfg(test)]
+                recovery: None,
+                #[cfg(test)]
+                account_scope: "synthetic".into(),
                 resting: None,
                 cancel_calls: 0,
                 account_queries: 0,
@@ -111,6 +119,15 @@ impl SimVenuePort {
         self.inner.lock().tick_size = Some(tick);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_account_scope(&self, scope: &str) {
+        self.inner.lock().account_scope = scope.to_owned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recovery_lookup(&self, lookup: super::super::RecoveryLookup) {
+        self.inner.lock().recovery = Some(lookup);
+    }
     pub fn set_position(&self, qty: Decimal) {
         self.inner.lock().position_qty = qty;
     }
@@ -244,6 +261,26 @@ impl SimVenuePort {
 
 #[async_trait]
 impl VenuePort for SimVenuePort {
+    #[cfg(test)]
+    fn recovery_scope(&self) -> Option<String> {
+        Some(self.inner.lock().account_scope.clone())
+    }
+    #[cfg(test)]
+    async fn recovery_lookup(
+        &self,
+        _: &VenueOrderReq,
+        _: Option<&str>,
+        _: u32,
+        _: aleph_domain::JournalNs,
+    ) -> Result<super::super::RecoveryLookup> {
+        Ok(self
+            .inner
+            .lock()
+            .recovery
+            .clone()
+            .unwrap_or(super::super::RecoveryLookup::Inconclusive))
+    }
+
     fn spec(&self) -> &VenueMarketSpec {
         &self.spec
     }

@@ -6,8 +6,12 @@
 //! etc.) with dynamic cross-stablecoin FX/depeg gating, journal-before-wire ordering,
 //! bounded reduce-only orphan unwinds, and strict fail-closed shutdown verification.
 
+#[path = "pair_basis_dispatch.rs"]
+pub(crate) mod dispatch;
 #[path = "pair_basis_exec.rs"]
 mod exec;
+#[path = "pair_basis_ids.rs"]
+pub(crate) mod ids;
 #[path = "pair_basis_passive.rs"]
 mod passive;
 
@@ -31,6 +35,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 pub use exec::PairBasisCoordinator;
+pub use ids::OrderIdentityScope;
 
 pub(super) fn scale_book_prices(
     book: &NormalizedLegBook,

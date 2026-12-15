@@ -428,6 +428,50 @@ fn fx_quote_for_enforces_two_source_quorum_uses_median_pricing_and_preserves_wor
 }
 
 #[test]
+fn pair_feed_loses_seed_votes_and_requires_fresh_recovery() {
+    const MAX_AGE: u64 = 60_000;
+    const SKEW: u64 = 5_000;
+    let mut initial = PegSnapshot::default();
+    for index in 0..4 {
+        record(&mut initial, index, NOW, 1.0, 1);
+    }
+    let (tx, rx) = watch::channel(initial);
+    let quote = |at| current_fx_quote(&rx, "USDG", "USDC", at, MAX_AGE, SKEW);
+    assert_eq!(quote(NOW).expect("initial quorum").observed_at_ms, NOW);
+
+    // The old probe still looks healthy by age, but a failed poll has revoked its vote.
+    tx.send_modify(|s| s.slots[0].observe(None, NOW + 1, SKEW));
+    assert!(
+        initial
+            .fx_quote_for("USDG", "USDC", NOW + 1, MAX_AGE, SKEW)
+            .is_some()
+    );
+    assert!(quote(NOW + 1).is_none());
+    tx.send_modify(|s| record(s, 0, NOW - 1, 1.0, 2));
+    assert!(quote(NOW + 2).is_none(), "regressing trade");
+    tx.send_modify(|s| record(s, 0, NOW + 3, 0.995, 3));
+    assert!(quote(NOW + 3).expect("depeg visible").max_depeg_bps() > 30.0);
+    tx.send_modify(|s| record(s, 0, NOW + 4, 0.9998, 4));
+    let recovered = quote(NOW + 4).expect("new USDG quorum");
+    assert!((recovered.primary_usd - 0.9999).abs() < 1e-12);
+    assert_eq!(recovered.observed_at_ms, NOW);
+    tx.send_modify(|s| record(s, 2, NOW + SKEW + 1, 1.0, 2));
+    assert!(
+        quote(NOW + SKEW + 1).is_none(),
+        "future USDC poll cannot age into a vote"
+    );
+    tx.send_modify(|s| record(s, 2, NOW + 5, 1.0, 3));
+    assert!(quote(NOW + SKEW + 1).is_some());
+    assert!(quote(NOW + MAX_AGE).is_some());
+    assert!(quote(NOW + MAX_AGE + 1).is_none());
+    drop(tx);
+    assert!(
+        quote(NOW + MAX_AGE).is_none(),
+        "closed feed at the same age"
+    );
+}
+
+#[test]
 fn two_of_three_fresh_quorum_tolerates_healthy_quiet_third_exchange_but_retains_depegs() {
     let mut snapshot = PegSnapshot::default();
     // Both USDG (slots 1, 4) and USDC (slots 3, 5) have 2 fresh independent exchanges.

@@ -383,144 +383,6 @@ async fn graceful_shutdown_flattens_open_hedged_positions_and_verifies_clean_res
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
-#[tokio::test]
-async fn portfolio_flatten_once_recovers_dirty_journal_and_fails_closed_when_residual_remains() {
-    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
-
-    let mut cfg = base_cfg();
-    cfg.pair_id = "recover_nvda".to_owned();
-    let state_dir = std::env::temp_dir().join(format!(
-        "alephtx_pb_flatten_once_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let run_opts = PairBasisRunOptions {
-        state_dir: state_dir.clone(),
-        confirm_live_canary: true,
-        poll_ms: 5,
-        reconcile_interval_ms: 5_000,
-        max_duration_secs: Some(5),
-        ..PairBasisRunOptions::default()
-    };
-
-    // 1. Trigger a dirty shutdown via UncertainTimeout on leg 1 so journal blocks restart.
-    let p_sim = SimVenuePort::new(cfg.primary.clone(), 100.0).unwrap();
-    let h_sim = SimVenuePort::new(cfg.hedge.clone(), 100.0).unwrap();
-    let now = SystemClock.now_unix_ms();
-    p_sim.set_book(
-        NormalizedLegBook::from_l1(
-            now,
-            now,
-            Decimal::new(9999, 2),
-            Decimal::TEN,
-            Decimal::new(10000, 2),
-            Decimal::TEN,
-        )
-        .unwrap(),
-    );
-    h_sim.set_book(
-        NormalizedLegBook::from_l1(
-            now,
-            now,
-            Decimal::new(10020, 2),
-            Decimal::TEN,
-            Decimal::new(10021, 2),
-            Decimal::TEN,
-        )
-        .unwrap(),
-    );
-    p_sim.push_outcome(SimOrderOutcome::UncertainTimeout);
-    let dirty_err = run_guarded_portfolio_loop(
-        "test_flatten_once",
-        40.0,
-        vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
-        &run_opts,
-        ShutdownLatch::new(),
-        |_, _, _| None,
-    )
-    .await
-    .expect_err("uncertain halt must leave dirty shutdown");
-    assert!(dirty_err.to_string().contains("shutdown unverified"));
-
-    // 2. Flatten without --confirm-live-canary MUST refuse fail-closed.
-    let no_confirm = PairPortfolioFlattenOptions {
-        state_dir: state_dir.clone(),
-        confirm_live_canary: false,
-        reconcile_journal: true,
-        verify_rounds: 2,
-        verify_delay_ms: 1,
-        ..Default::default()
-    };
-    assert!(
-        run_portfolio_flatten_with_ports(
-            "test_flatten_once",
-            vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
-            &no_confirm,
-        )
-        .await
-        .is_err()
-    );
-
-    // 3. Seed an open position + reject flatten -> MUST fail incomplete and keep journal blocked!
-    p_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-    let _ = p_sim
-        .submit_order(&VenueOrderReq {
-            client_order_id: "seed-open".to_owned(),
-            is_buy: true,
-            qty: Decimal::new(2, 1),
-            limit_price: Decimal::new(10010, 2),
-            tif: crate::runtime::venue_port::OrderTimeInForce::Ioc,
-            reduce_only: false,
-        })
-        .await
-        .unwrap();
-    p_sim.push_outcome(SimOrderOutcome::Reject("exchange_halted".to_owned()));
-    let flat_opts = PairPortfolioFlattenOptions {
-        state_dir: state_dir.clone(),
-        confirm_live_canary: true,
-        reconcile_journal: true,
-        verify_rounds: 2,
-        verify_delay_ms: 1,
-        ..Default::default()
-    };
-    let inc_err = run_portfolio_flatten_with_ports(
-        "test_flatten_once",
-        vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
-        &flat_opts,
-    )
-    .await
-    .expect_err("rejected flatten leaving open position must fail incomplete");
-    assert!(inc_err.to_string().contains("flatten incomplete"));
-
-    // 4. Now allow reduce-only flatten fill -> VERIFIED_FLAT + journal reconciled -> restart works!
-    p_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-    let flat_rep = run_portfolio_flatten_with_ports(
-        "test_flatten_once",
-        vec![(cfg.clone(), p_sim.clone(), h_sim.clone())],
-        &flat_opts,
-    )
-    .await
-    .unwrap();
-    assert_eq!(flat_rep.status, "VERIFIED_FLAT");
-    assert!(flat_rep.all_verified_flat);
-    assert_eq!(flat_rep.journals_reconciled, 1);
-    assert!(flat_rep.slots[0].journal_reconciled);
-
-    let latch_ok = ShutdownLatch::new();
-    latch_ok.trigger();
-    let restart_rep = run_guarded_portfolio_loop(
-        "test_flatten_once",
-        40.0,
-        vec![(cfg, p_sim, h_sim)],
-        &run_opts,
-        latch_ok,
-        |_, _, _| None,
-    )
-    .await
-    .unwrap();
-    assert!(restart_rep.all_clean_shutdown_verified);
-    let _ = std::fs::remove_dir_all(&state_dir);
-}
-
 #[test]
 fn multivenue_zero_lighter_example_portfolio_config_validates_all_34_disjoint_slots() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -618,8 +480,16 @@ async fn portfolio_flatten_waits_for_in_flight_sibling_on_book_error() {
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join(format!("{}.journal.jsonl", cfg.pair_id));
     let mut journal = ExecutionJournal::open_and_check_restart(&path).unwrap();
+    let venue = OrderIdentityScope::portfolio("flatten_error")
+        .namespace(&cfg)
+        .session_venue([&primary, &hedge]);
     journal
-        .write_session_start("mock", "flatten-race", "TEST", JournalNs(1))
+        .write_session_start(
+            venue,
+            "track02_pair_basis_portfolio",
+            &cfg.pair_id,
+            JournalNs(1),
+        )
         .unwrap();
     drop(journal);
     let before = std::fs::read(&path).unwrap();
@@ -748,6 +618,8 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         latch_c.trigger();
     });
+    // One stable FX observation throughout this test, independent of how often it is read.
+    let fx = FxQuote::new(1.0, 1.0, SystemClock.now_unix_ms());
     let rep = run_guarded_portfolio_loop_with_caps(
         "venue_lev_iso",
         PortfolioRiskCaps {
@@ -758,7 +630,7 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
         vec![s0, s1, s2],
         &opts,
         latch,
-        |_, _, now_ms| Some(FxQuote::new(1.0, 1.0, now_ms)),
+        |_, _, _| Some(fx),
     )
     .await
     .unwrap();
@@ -772,3 +644,139 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
 
 #[path = "pair_basis_portfolio_reconcile_tests.rs"]
 mod reconcile_tests;
+
+#[path = "pair_basis_reliability_tests.rs"]
+mod reliability;
+
+#[path = "pair_basis_entry_tests.rs"]
+mod entry_tests;
+
+#[tokio::test]
+async fn single_recovery_requires_original_track_and_both_accounts_before_cancel() -> Result<()> {
+    use reliability::{TestState, simulated_port};
+    let state = TestState::new();
+    let cfg = base_cfg();
+    let p = simulated_port(&cfg.primary, 9999)?;
+    let h = simulated_port(&cfg.hedge, 10025)?;
+    let path = state.0.join("base.journal.jsonl");
+    let scope = OrderIdentityScope::single();
+    let opts = PairPortfolioFlattenOptions {
+        confirm_live_canary: true,
+        reconcile_journal: true,
+        state_dir: state.0.clone(),
+        verify_delay_ms: 0,
+        ..Default::default()
+    };
+    let slots = vec![(cfg.clone(), p.clone(), h.clone())];
+    let recover = || flatten::run_scoped_flatten(None, slots.clone(), &opts);
+    assert!(
+        recover().await.is_err(),
+        "single recovery needs the original journal"
+    );
+    let mut j = ExecutionJournal::open_and_check_restart(&path)?;
+    j.write_session_start(
+        scope.namespace(&cfg).session_venue([&p, &h]),
+        "track02_pair_basis",
+        &cfg.pair_id,
+        JournalNs(1),
+    )?;
+    drop(j);
+    let before = std::fs::read(&path)?;
+    assert!(
+        run_portfolio_flatten_with_ports("base", slots.clone(), &opts)
+            .await
+            .is_err()
+    );
+    for port in [&p, &h] {
+        port.set_account_scope("other");
+        assert!(recover().await.is_err());
+        port.set_account_scope("synthetic");
+    }
+    let mut changed = cfg.clone();
+    changed.hedge.market = "io:OTHER".into();
+    let other = simulated_port(&changed.hedge, 10025)?;
+    assert!(
+        flatten::run_scoped_flatten(None, vec![(changed, p.clone(), other.clone())], &opts)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        p.cancel_calls() + h.cancel_calls() + other.cancel_calls(),
+        0
+    );
+    assert_eq!(std::fs::read(&path)?, before);
+    let report = recover().await?;
+    assert_eq!(report.journals_reconciled, 1);
+    assert_eq!(
+        ExecutionJournal::check_clean_restart(&path)?.next_session_epoch,
+        2
+    );
+    assert!(!state.0.join("base.flatten.journal.jsonl").exists());
+    let committed = std::fs::read(&path)?;
+    assert_eq!(recover().await?.journals_reconciled, 0);
+    assert_eq!(std::fs::read(&path)?, committed);
+    assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_recovery_uses_single_namespace_for_emergency_and_never_replays_unknown()
+-> Result<()> {
+    use crate::runtime::venue_port::{LegRole, RecoveryLookup, adapters::SimOrderOutcome};
+    use reliability::{TestState, simulated_port};
+    let state = TestState::new();
+    let mut cfg = base_cfg();
+    cfg.pair_id = " base ".into();
+    let p = simulated_port(&cfg.primary, 9999)?;
+    let h = simulated_port(&cfg.hedge, 10025)?;
+    let ns = OrderIdentityScope::single().namespace(&cfg);
+    let path = state.0.join("base.journal.jsonl");
+    let mut j = ExecutionJournal::open_and_check_restart(&path)?;
+    j.write_session_start(
+        ns.session_venue([&p, &h]),
+        "track02_pair_basis",
+        &cfg.pair_id,
+        JournalNs(1),
+    )?;
+    drop(j);
+    let opts = PairPortfolioFlattenOptions {
+        state_dir: state.0.clone(),
+        confirm_live_canary: true,
+        reconcile_journal: true,
+        verify_delay_ms: 0,
+        ..Default::default()
+    };
+    p.set_position(Decimal::new(2, 1));
+    p.push_outcome(SimOrderOutcome::UncertainTimeout);
+    let recover =
+        || flatten::run_scoped_flatten(None, vec![(cfg.clone(), p.clone(), h.clone())], &opts);
+    assert!(recover().await.is_err());
+    let req = p.submitted_orders().pop().expect("one recovery IOC");
+    assert!(req.reduce_only);
+    assert_eq!(
+        ns.recover_leg(&req.client_order_id, 1, true)?,
+        LegRole::Primary
+    );
+    assert!(
+        OrderIdentityScope::portfolio("base")
+            .namespace(&cfg)
+            .recover_leg(&req.client_order_id, 1, true)
+            .is_err()
+    );
+    p.set_position(Decimal::ZERO);
+    assert!(recover().await.is_err());
+    let emergency = state.0.join("base.flatten.journal.jsonl");
+    assert!(ExecutionJournal::check_clean_restart(&emergency).is_err());
+    p.set_recovery_lookup(RecoveryLookup::Terminal(VenueOrderResult {
+        client_order_id: req.client_order_id,
+        exchange_order_id: None,
+        status: VenueOrderStatus::Rejected,
+        filled_qty: Decimal::ZERO,
+        avg_fill_price: None,
+        reason: None,
+    }));
+    assert!(recover().await?.all_verified_flat);
+    assert_eq!(p.submitted_orders().len(), 1);
+    recovery::check_directory(&state.0, &[])?;
+    Ok(())
+}

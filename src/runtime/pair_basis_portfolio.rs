@@ -3,7 +3,7 @@
 //!
 //! Runs `N` cross-venue symbol pairs (e.g., `TradeXYZ <-> Entropy`, `Arcus <-> Entropy`,
 //! `BULK <-> TradeXYZ`, `Arcus <-> TradeXYZ`) in a single process sharing:
-//! - One [`ProcessLockGuard`] and per-pair fail-closed `ExecutionJournal`s
+//! - Route and pair locks plus per-pair fail-closed `ExecutionJournal`s
 //! - One shared `portfolio_max_notional_usd` capital ceiling (prioritizing exits over entries
 //!   and clearing `in_flight` on cap-blocked entries to prevent slot deadlocks)
 //! - Process-wide shared [`HyperliquidLivePort`] nonce pools & WS execution sessions per signer
@@ -13,15 +13,19 @@
 mod config;
 #[path = "pair_basis_portfolio_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_recovery.rs"]
+pub(crate) mod recovery;
 #[path = "pair_basis_portfolio_shadow.rs"]
 mod shadow;
+#[path = "pair_basis_portfolio_startup.rs"]
+mod startup;
 #[path = "pair_basis_portfolio_telemetry.rs"]
 mod telemetry;
 
 pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride};
 pub use flatten::{
     FlattenLegReport, FlattenSlotReport, PairPortfolioFlattenOptions, PortfolioFlattenReport,
-    run_portfolio_flatten_once, run_portfolio_flatten_with_ports,
+    run_portfolio_flatten_once, run_portfolio_flatten_with_ports, run_single_flatten_once,
 };
 pub use shadow::{PortfolioShadowReport, PortfolioShadowSlotReport, run_portfolio_shadow};
 
@@ -33,17 +37,17 @@ use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::VenuePort;
 use crate::runtime::venue_port::adapters::{SharedShmFeedHandle, ShmBookPort};
 use crate::runtime::venue_port::live::{
-    connect_live_port, load_env_files, validate_live_ports_hl_safety,
+    LiveVenuePort, connect_live_port, load_env_files, validate_live_ports_hl_safety,
 };
 use crate::shm_book::ShmPairFeedConfig;
-use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::pair_basis::{
-    FxQuote, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
+    FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
 };
 use aleph_domain::{Clock, JournalNs, SystemClock};
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
-use config::sanitize_id;
+pub(crate) use config::sanitize_id;
+#[cfg(test)]
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -82,6 +86,19 @@ fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBoo
     let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone()).ok();
     let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed).ok();
     (p, h)
+}
+
+pub(crate) async fn connect_live_pair(
+    cfg: &PairBasisConfig,
+    env: &std::collections::BTreeMap<String, String>,
+    require_signer: bool,
+) -> Result<(LiveVenuePort, LiveVenuePort)> {
+    let (p, h) = build_shm_ports(cfg);
+    let age = cfg.max_book_age_ms;
+    tokio::try_join!(
+        connect_live_port(cfg.primary.clone(), env, p, age, require_signer),
+        connect_live_port(cfg.hedge.clone(), env, h, age, require_signer),
+    )
 }
 
 /// Deterministic summary for one slot inside a guarded portfolio session.
@@ -124,6 +141,26 @@ impl PortfolioRiskCaps {
     }
 }
 
+/// Main and emergency journals share the pair name across portfolios, even
+/// with different accounts. Hold the single-pair lock for each slot as well.
+pub(crate) fn lock_journals<'a>(
+    root: &std::path::Path,
+    route: &str,
+    pairs: impl Iterator<Item = &'a str>,
+) -> Result<Vec<ProcessLockGuard>> {
+    let mut ids = std::collections::BTreeSet::from([sanitize_id(route)?]);
+    for pair in pairs {
+        ids.insert(sanitize_id(pair)?);
+    }
+    ids.into_iter()
+        .map(|id| {
+            let path = root.join(format!("{id}.lock"));
+            ensure!(!path.is_symlink(), "symlinked pair lock");
+            ProcessLockGuard::acquire(path)
+        })
+        .collect()
+}
+
 /// Core exchange-agnostic guarded multi-symbol portfolio loop over arbitrary [`VenuePort`] pairs.
 pub async fn run_guarded_portfolio_loop<P, H, F>(
     portfolio_id: &str,
@@ -136,7 +173,7 @@ pub async fn run_guarded_portfolio_loop<P, H, F>(
 where
     P: VenuePort,
     H: VenuePort,
-    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
 {
     run_guarded_portfolio_loop_with_caps(
         portfolio_id,
@@ -162,7 +199,7 @@ pub async fn run_guarded_portfolio_loop_with_caps<P, H, F>(
 where
     P: VenuePort,
     H: VenuePort,
-    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
 {
     run_guarded_portfolio_loop_with_drain(
         portfolio_id,
@@ -191,7 +228,7 @@ pub async fn run_guarded_portfolio_loop_with_drain<P, H, F>(
 where
     P: VenuePort,
     H: VenuePort,
-    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
 {
     let safe_portfolio = sanitize_id(portfolio_id)?;
     let portfolio_max_notional_usd = caps.portfolio_max_notional_usd;
@@ -216,6 +253,8 @@ where
         "reconcile_interval_ms must be > 0"
     );
 
+    let scope = OrderIdentityScope::portfolio(&safe_portfolio);
+    scope.check_slots(slots.iter().map(|(cfg, _, _)| cfg))?;
     let any_live = slots.iter().any(|(c, _, _)| !c.dry_run);
     if any_live {
         ensure!(
@@ -226,81 +265,34 @@ where
 
     std::fs::create_dir_all(&opts.state_dir)
         .with_context(|| format!("creating state_dir {}", opts.state_dir.display()))?;
-    let lock_path = opts.state_dir.join(format!("{safe_portfolio}.lock"));
-    let _lock = ProcessLockGuard::acquire(&lock_path)?;
+    let _locks = lock_journals(
+        &opts.state_dir,
+        &safe_portfolio,
+        slots.iter().map(|s| s.0.pair_id.as_str()),
+    )?;
+    let history = startup::read_history(&opts.state_dir, scope, slots.iter().map(|s| &s.0), false)?;
+    for (cfg, p, h) in &slots {
+        history.check_venue(cfg, &scope.namespace(cfg).session_venue([p, h]))?;
+    }
 
     let start_ms = SystemClock.now_unix_ms();
     let today = utc_day_from_ms(start_ms);
     let mut telemetry = telemetry::PortfolioTelemetry::from_env(&safe_portfolio, start_ms);
-    let mut coords = Vec::with_capacity(slots.len());
+    let mut ready = Vec::with_capacity(slots.len());
+    let mut portfolio_dl_limit_pct = f64::INFINITY;
+    let account_fence = Instant::now();
     for (cfg, primary, hedge) in slots {
-        let _audit = cfg.validate()?;
+        cfg.validate()?;
         let safe_pair = sanitize_id(&cfg.pair_id)?;
         let journal_path = opts.state_dir.join(format!("{safe_pair}.journal.jsonl"));
-        let mut journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
-
-        let (p_acct, h_acct) = tokio::try_join!(
-            primary.fetch_account(start_ms),
-            hedge.fetch_account(start_ms),
-        )
-        .with_context(|| format!("initial account preflight failed for {}", cfg.pair_id))?;
-        ensure!(
-            p_acct.is_authoritative && h_acct.is_authoritative,
-            "non-authoritative startup account for {}",
-            cfg.pair_id
-        );
-        let constraints = cfg.to_leg_constraints()?;
-        let dust_qty = constraints
-            .primary_step_size
-            .min(constraints.hedge_step_size)
-            * Decimal::new(5, 1);
-        ensure!(
-            p_acct.open_orders_count == 0 && h_acct.open_orders_count == 0,
-            "refusing startup with open orders on {}: primary={}, hedge={}",
-            cfg.pair_id,
-            p_acct.open_orders_count,
-            h_acct.open_orders_count
-        );
-        ensure!(
-            p_acct.position_qty.abs() <= dust_qty && h_acct.position_qty.abs() <= dust_qty,
-            "refusing non-flat startup on {}: primary={}, hedge={}",
-            cfg.pair_id,
-            p_acct.position_qty,
-            h_acct.position_qty
-        );
-        let init_eq = p_acct.equity_usd + h_acct.equity_usd;
-        ensure!(
-            init_eq.is_finite() && init_eq > 0.0,
-            "initial equity must be > 0 for {}, got {init_eq}",
-            cfg.pair_id
-        );
+        let (p_acct, h_acct) =
+            startup::flat_accounts(&cfg, &primary, &hedge, account_fence).await?;
         telemetry.record_venue_account(cfg.primary.venue.as_str(), &p_acct);
         telemetry.record_venue_account(cfg.hedge.venue.as_str(), &h_acct);
-
-        journal.write_session_start(
-            format!(
-                "{}_{}",
-                cfg.primary.venue.as_str(),
-                cfg.hedge.venue.as_str()
-            ),
-            "track02_pair_basis_portfolio",
-            cfg.pair_id.clone(),
-            JournalNs(start_ms.saturating_mul(1_000_000)),
-        )?;
-        coords.push(PairBasisCoordinator::new_for_portfolio(
-            cfg,
-            primary,
-            hedge,
-            init_eq,
-            today,
-            Some(journal),
-        )?);
+        portfolio_dl_limit_pct = portfolio_dl_limit_pct.min(cfg.daily_loss_limit_pct);
+        ready.push((cfg, primary, hedge, p_acct, h_acct, journal_path));
     }
     telemetry.finalize_session_start();
-    let portfolio_dl_limit_pct = coords
-        .iter()
-        .map(|c| c.config().daily_loss_limit_pct)
-        .fold(f64::INFINITY, f64::min);
     let portfolio_dl_path = opts
         .state_dir
         .join(format!("portfolio__{safe_portfolio}.daily_loss.json"));
@@ -310,6 +302,50 @@ where
         telemetry.total_equity_usd(),
         today,
     )?;
+    if shutdown.is_triggered() || drain.is_triggered() {
+        let pairs: Vec<_> = ready
+            .into_iter()
+            .map(|(cfg, _, _, p, h, _)| PortfolioLiveSlotReport {
+                pair_id: cfg.pair_id,
+                final_primary_position: p.position_qty.to_string(),
+                final_hedge_position: h.position_qty.to_string(),
+                clean_shutdown_verified: true,
+                metrics: PairBasisMetrics::default(),
+            })
+            .collect();
+        return Ok(PortfolioLiveSessionReport {
+            portfolio_id: portfolio_id.to_owned(),
+            dry_run: !any_live,
+            pair_count: pairs.len(),
+            portfolio_max_notional_usd,
+            stop_reason: if shutdown.is_triggered() {
+                "shutdown_signal"
+            } else {
+                "drain_flat_complete"
+            }
+            .to_owned(),
+            all_clean_shutdown_verified: true,
+            pairs,
+        });
+    }
+    // A later lock or coordinator construction error must leave no open session.
+    let mut coords = Vec::with_capacity(ready.len());
+    for (cfg, primary, hedge, p, h, journal_path) in ready {
+        let journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
+        coords.push(PairBasisCoordinator::new_for_portfolio(
+            cfg,
+            primary,
+            hedge,
+            p.equity_usd + h.equity_usd,
+            today,
+            Some(journal),
+            scope,
+        )?);
+    }
+    for coord in &coords {
+        history.check_venue(coord.config(), &coord.session_venue())?;
+    }
+    startup::start_sessions(&mut coords, &shutdown, &drain).await?;
     telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
     telemetry.emit_snapshot_now(&coords);
 
@@ -346,7 +382,6 @@ where
             break "max_duration_elapsed".to_owned();
         }
         let now_ms = SystemClock.now_unix_ms();
-        let regime = session_regime_at(now_ms);
 
         // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
         let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
@@ -356,6 +391,7 @@ where
         let mut tick_rate_limited = false;
         let mut halted_reason: Option<String> = None;
         for idx in order {
+            let now_ms = SystemClock.now_unix_ms();
             if now_ms < slot_retry_after_ms[idx] {
                 continue;
             }
@@ -370,34 +406,48 @@ where
             );
             let p_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, p_venue);
             let h_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, h_venue);
-            let slot_cooled = telemetry.venue_in_cooldown(p_venue, now_ms)
-                || telemetry.venue_in_cooldown(h_venue, now_ms);
-            let allow_new_entry = !draining
-                && !slot_cooled
-                && agg_notional + clip <= portfolio_max_notional_usd + 1e-6
-                && telemetry.venue_allows_entry(
-                    p_venue,
-                    p_open,
-                    clip,
-                    caps.max_venue_margin_util,
-                    caps.max_venue_leverage,
-                )
-                && telemetry.venue_allows_entry(
-                    h_venue,
-                    h_open,
-                    clip,
-                    caps.max_venue_margin_util,
-                    caps.max_venue_leverage,
-                );
-            let fx = if coords[idx].audit().requires_cross_stablecoin_peg {
-                let p_ccy = coords[idx].audit().primary_settlement.clone();
-                let h_ccy = coords[idx].audit().hedge_settlement.clone();
-                fx_provider(&p_ccy, &h_ccy, now_ms)
-            } else {
-                None
+            // Sibling positions and account snapshots cannot change while this slot
+            // has the loop. Sample the latches and time-dependent limits at each gate.
+            let cooled = |ts| {
+                telemetry.venue_in_cooldown(p_venue, ts) || telemetry.venue_in_cooldown(h_venue, ts)
+            };
+            let blocked = |ts| {
+                if shutdown.is_triggered() {
+                    return Some("shutdown_signal");
+                }
+                if drain.is_triggered() {
+                    return Some("drain_signal");
+                }
+                if opts
+                    .max_duration_secs
+                    .is_some_and(|s| started.elapsed() >= Duration::from_secs(s))
+                {
+                    return Some("max_duration_elapsed");
+                }
+                if cooled(ts) {
+                    return Some("venue_cooldown");
+                }
+                if portfolio_daily_loss
+                    .would_breach(telemetry.total_equity_usd(), utc_day_from_ms(ts))
+                {
+                    return Some("portfolio_daily_loss_halt");
+                }
+                let allowed = |venue, open| {
+                    telemetry.venue_allows_entry(
+                        venue,
+                        open,
+                        clip,
+                        caps.max_venue_margin_util,
+                        caps.max_venue_leverage,
+                    )
+                };
+                (!(agg_notional + clip <= portfolio_max_notional_usd + 1e-6
+                    && allowed(p_venue, p_open)
+                    && allowed(h_venue, h_open)))
+                .then_some("portfolio_notional_cap")
             };
             match coords[idx]
-                .step_with_entry_gate(now_ms, fx, regime, allow_new_entry)
+                .step_live(&SystemClock, &mut fx_provider, blocked)
                 .await
             {
                 Ok(outcome) => {
@@ -419,7 +469,8 @@ where
                 }
                 Err(err) => {
                     tick_had_err = true;
-                    if !slot_cooled {
+                    let now_ms = SystemClock.now_unix_ms();
+                    if !cooled(now_ms) {
                         tick_systemic_err = true;
                     }
                     let err_str = format!("{err:#}");
@@ -447,7 +498,7 @@ where
             break reason;
         }
         let mut extra_backoff_ms = 0_u64;
-        let all_cooled = !telemetry.any_slot_uncooled(&coords, now_ms);
+        let all_cooled = !telemetry.any_slot_uncooled(&coords, SystemClock.now_unix_ms());
         if tick_systemic_err || (tick_had_err && all_cooled) {
             consecutive_step_err = consecutive_step_err.saturating_add(1);
             if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
@@ -587,101 +638,8 @@ where
     Ok(report)
 }
 
-/// Live preflight across all slots in a [`PairPortfolioConfig`] (read-only).
-pub async fn run_portfolio_preflight(
-    cfg: &PairPortfolioConfig,
-    env_files: &[String],
-) -> Result<serde_json::Value> {
-    let expanded = cfg.expand_and_validate()?;
-    let env_map = load_env_files(env_files)?;
-    let now_ms = SystemClock.now_unix_ms();
-    let mut rows = Vec::with_capacity(expanded.len());
-    let mut venue_equities = std::collections::BTreeMap::new();
-    let mut connected_ports = Vec::with_capacity(expanded.len());
-    let mut all_ready = true;
-    for (pcfg, audit) in expanded {
-        let (p_shm, h_shm) = build_shm_ports(&pcfg);
-        let (p_port, h_port) = tokio::try_join!(
-            connect_live_port(
-                pcfg.primary.clone(),
-                &env_map,
-                p_shm,
-                pcfg.max_book_age_ms,
-                false
-            ),
-            connect_live_port(
-                pcfg.hedge.clone(),
-                &env_map,
-                h_shm,
-                pcfg.max_book_age_ms,
-                false
-            ),
-        )?;
-        let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
-            p_port.fetch_account(now_ms),
-            h_port.fetch_account(now_ms),
-            p_port.fetch_book(now_ms),
-            h_port.fetch_book(now_ms),
-        )?;
-        venue_equities.insert(
-            pcfg.primary.venue.as_str(),
-            serde_json::json!({
-                "equity_usd": p_acct.equity_usd,
-                "available_margin_usd": p_acct.available_margin_usd,
-                "max_notional_usd": p_acct.equity_usd * cfg.max_venue_leverage,
-            }),
-        );
-        venue_equities.insert(
-            pcfg.hedge.venue.as_str(),
-            serde_json::json!({
-                "equity_usd": h_acct.equity_usd,
-                "available_margin_usd": h_acct.available_margin_usd,
-                "max_notional_usd": h_acct.equity_usd * cfg.max_venue_leverage,
-            }),
-        );
-        let ready = p_port.has_signer()
-            && h_port.has_signer()
-            && p_acct.open_orders_count == 0
-            && h_acct.open_orders_count == 0
-            && p_acct.position_qty.is_zero()
-            && h_acct.position_qty.is_zero();
-        all_ready &= ready;
-        rows.push(serde_json::json!({
-            "pair_id": pcfg.pair_id,
-            "primary": format!("{}:{}", pcfg.primary.venue, pcfg.primary.market),
-            "hedge": format!("{}:{}", pcfg.hedge.venue, pcfg.hedge.market),
-            "rt_taker_fee_bps": audit.roundtrip_taker_fee_bps,
-            "primary_step_size": p_port.spec().step_size.to_string(),
-            "hedge_step_size": h_port.spec().step_size.to_string(),
-            "primary_equity_usd": p_acct.equity_usd,
-            "hedge_equity_usd": h_acct.equity_usd,
-            "primary_pos": p_acct.position_qty.to_string(),
-            "hedge_pos": h_acct.position_qty.to_string(),
-            "primary_bid": p_book.bid_px.to_string(),
-            "primary_ask": p_book.ask_px.to_string(),
-            "hedge_bid": h_book.bid_px.to_string(),
-            "hedge_ask": h_book.ask_px.to_string(),
-            "ready": ready,
-        }));
-        connected_ports.push((pcfg, p_port, h_port));
-    }
-    let port_refs: Vec<_> = connected_ports
-        .iter()
-        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
-        .collect();
-    validate_live_ports_hl_safety(&port_refs)?;
-    Ok(serde_json::json!({
-        "preflight": if all_ready { "OK" } else { "NOT_READY" },
-        "portfolio_id": cfg.portfolio_id,
-        "pair_count": rows.len(),
-        "portfolio_max_notional_usd": cfg.portfolio_max_notional_usd,
-        "max_venue_margin_util": cfg.max_venue_margin_util,
-        "max_venue_leverage": cfg.max_venue_leverage,
-        "venue_equities": venue_equities,
-        "ready_for_live_execution": all_ready,
-        "pairs": rows,
-    }))
-}
+pub(crate) use startup::read_history;
+pub use startup::{check_pair_state_dir, run_portfolio_preflight, verify_legacy_cutover};
 
 /// Connect live exchange-backed [`VenuePort`] pairs and run the guarded portfolio canary loop.
 pub async fn run_portfolio_live_canary(
@@ -695,6 +653,7 @@ pub async fn run_portfolio_live_canary(
             opts.confirm_live_canary,
             "refusing live portfolio canary without --confirm-live-canary"
         );
+        crate::runtime::pair_basis_locks::check_live_state_dir(&opts.state_dir)?;
     }
     let env_map = load_env_files(&opts.env_files)?;
     let any_cross_peg = expanded
@@ -702,23 +661,7 @@ pub async fn run_portfolio_live_canary(
         .any(|(_, a)| a.requires_cross_stablecoin_peg);
     let mut connected = Vec::with_capacity(expanded.len());
     for (pcfg, _audit) in expanded {
-        let (p_shm, h_shm) = build_shm_ports(&pcfg);
-        let (p_port, h_port) = tokio::try_join!(
-            connect_live_port(
-                pcfg.primary.clone(),
-                &env_map,
-                p_shm,
-                pcfg.max_book_age_ms,
-                require_signer
-            ),
-            connect_live_port(
-                pcfg.hedge.clone(),
-                &env_map,
-                h_shm,
-                pcfg.max_book_age_ms,
-                require_signer
-            ),
-        )?;
+        let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, require_signer).await?;
         connected.push((pcfg, p_port, h_port));
     }
     let port_refs: Vec<_> = connected
@@ -726,10 +669,21 @@ pub async fn run_portfolio_live_canary(
         .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
         .collect();
     validate_live_ports_hl_safety(&port_refs)?;
+    let _accounts = if require_signer {
+        let guards =
+            crate::runtime::pair_basis_locks::lock_live(port_refs.iter().map(|(_, p)| *p))?;
+        crate::runtime::venue_port::live::validate_hl_entry_leverage(&port_refs).await?;
+        Some(guards)
+    } else {
+        None
+    };
     let peg_rx = if any_cross_peg {
         let initial = pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock).await?;
-        let rx = pegs::start_feed(true, PEG_MAX_FUTURE_SKEW_MS, SystemClock)?;
-        Some((initial, rx))
+        Some(pegs::start_feed_seeded(
+            initial,
+            PEG_MAX_FUTURE_SKEW_MS,
+            SystemClock,
+        )?)
     } else {
         None
     };
@@ -751,12 +705,14 @@ pub async fn run_portfolio_live_canary(
         shutdown,
         drain,
         move |p_ccy, h_ccy, now_ms| {
-            let (initial, rx) = peg_rx.as_ref()?;
-            let snap = *rx.borrow();
-            snap.fx_quote_for(p_ccy, h_ccy, now_ms, max_fx_age, PEG_MAX_FUTURE_SKEW_MS)
-                .or_else(|| {
-                    initial.fx_quote_for(p_ccy, h_ccy, now_ms, max_fx_age, PEG_MAX_FUTURE_SKEW_MS)
-                })
+            pegs::current_fx_quote(
+                peg_rx.as_ref()?,
+                p_ccy,
+                h_ccy,
+                now_ms,
+                max_fx_age,
+                PEG_MAX_FUTURE_SKEW_MS,
+            )
         },
     )
     .await;

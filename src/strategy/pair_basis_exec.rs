@@ -1,5 +1,7 @@
 //! Execution & fail-closed shutdown coordinator for [`super::PairBasisConfig`].
 
+#[path = "pair_basis_entry.rs"]
+mod entry;
 #[path = "pair_basis_metrics.rs"]
 mod metrics;
 #[path = "pair_basis_paired.rs"]
@@ -7,11 +9,12 @@ mod paired;
 #[path = "pair_basis_shutdown.rs"]
 mod shutdown;
 
+use super::ids::{OrderIdentityScope, OrderNamespace, OrderPurpose};
 use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome, scale_book_prices};
 use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot, utc_day_from_ms};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, PairCapabilityAudit, VenueAccountState, VenueOrderReq,
-    VenueOrderResult, VenueOrderStatus, VenuePort,
+    VenueOrderResult, VenuePort,
 };
 use crate::strategy::basis_core::{BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine};
 use crate::strategy::kalman_basis::SessionRegime;
@@ -32,6 +35,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) primary: P,
     pub(super) hedge: H,
     dust_qty: Decimal,
+    namespace: OrderNamespace,
     seq_counter: u64,
     halted: bool,
     entry_cooldown_until_ms: u64,
@@ -76,7 +80,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             today_utc_day,
             journal,
             daily_loss_path,
-            false,
+            None,
         )
     }
 
@@ -91,6 +95,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         initial_equity_usd: f64,
         today_utc_day: i32,
         journal: Option<ExecutionJournal>,
+        scope: OrderIdentityScope<'_>,
     ) -> Result<Self> {
         Self::new_inner(
             cfg,
@@ -100,7 +105,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             today_utc_day,
             journal,
             None,
-            true,
+            Some(scope),
         )
     }
 
@@ -113,7 +118,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         today_utc_day: i32,
         journal: Option<ExecutionJournal>,
         daily_loss_path: Option<PathBuf>,
-        portfolio_managed_daily_loss: bool,
+        portfolio: Option<OrderIdentityScope<'_>>,
     ) -> Result<Self> {
         // Sync live exchange sizing metadata from connected VenuePorts so coarse TOML defaults
         // can never generate cross-venue precision-mismatch stubs.
@@ -148,11 +153,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             today_utc_day,
         )?;
         Ok(Self {
+            namespace: portfolio
+                .unwrap_or_else(OrderIdentityScope::single)
+                .namespace(&cfg),
             cfg,
             audit,
             core,
             daily_loss,
-            portfolio_managed_daily_loss,
+            portfolio_managed_daily_loss: portfolio.is_some(),
             journal,
             primary,
             hedge,
@@ -167,6 +175,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     pub fn config(&self) -> &PairBasisConfig {
         &self.cfg
+    }
+
+    pub(crate) fn session_venue(&self) -> String {
+        self.namespace.session_venue([&self.primary, &self.hedge])
+    }
+
+    /// Startup may only touch the journal before the first order ID is allocated.
+    pub(crate) fn undispatched_journal(
+        &mut self,
+    ) -> Result<(&PairBasisConfig, &mut ExecutionJournal)> {
+        ensure!(self.seq_counter == 0, "pair has already dispatched");
+        let journal = self.journal.as_mut().context("missing pair journal")?;
+        ensure!(journal.unresolved_count() == 0, "pending pair intents");
+        Ok((&self.cfg, journal))
     }
 
     pub fn audit(&self) -> &PairCapabilityAudit {
@@ -260,56 +282,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok((p_acct, h_acct))
     }
 
-    fn next_client_id(&mut self, leg: LegRole) -> String {
-        self.seq_counter = self.seq_counter.saturating_add(1);
-        let epoch = self
-            .journal
-            .as_ref()
-            .map(ExecutionJournal::session_epoch)
-            .unwrap_or(1);
-        format!("pb-{epoch:04x}-{}-{:08x}", leg.as_str(), self.seq_counter)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn dispatch_leg(
-        &mut self,
-        leg: LegRole,
-        is_buy: bool,
-        qty: Decimal,
-        limit_price: Decimal,
-        tif: OrderTimeInForce,
-        reduce_only: bool,
-        now_ms: u64,
-    ) -> Result<VenueOrderResult> {
-        let client_order_id = self.next_client_id(leg);
-        let req = VenueOrderReq {
-            client_order_id,
-            is_buy,
-            qty,
-            limit_price,
-            tif,
-            reduce_only,
-        };
-        // Journal-before-wire: refuse dispatch if durable write fails.
-        self.journal_pending(leg, &req, now_ms)?;
-        let venue_id = match leg {
-            LegRole::Primary => self.cfg.primary.venue.as_str(),
-            LegRole::Hedge => self.cfg.hedge.venue.as_str(),
-        };
-        let res = match leg {
-            LegRole::Primary => self.primary.submit_order(&req).await,
-            LegRole::Hedge => self.hedge.submit_order(&req).await,
-        }
-        .with_context(|| format!("{} venue ({venue_id}) submit_order failed", leg.as_str()))?;
-        if !matches!(
-            res.status,
-            VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
-        ) {
-            self.journal_terminal(&res, now_ms)?;
-        }
-        Ok(res)
-    }
-
     /// Execute one decision tick using fresh books from both exchange-agnostic ports.
     pub async fn step(
         &mut self,
@@ -330,6 +302,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         regime: SessionRegime,
         allow_new_entry: bool,
     ) -> Result<PairStepOutcome> {
+        self.step_sampled(now_ms, &mut |_| entry::Inputs {
+            now_ms,
+            regime,
+            fx: fx_quote,
+            blocked: (!allow_new_entry).then_some("portfolio_notional_cap"),
+        })
+        .await
+    }
+
+    async fn step_sampled(
+        &mut self,
+        fetch_ms: u64,
+        refresh: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
+    ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
         if self.halted {
             return Ok(PairStepOutcome::HaltedRisk {
@@ -338,8 +324,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
 
         let (p_book_res, h_book_res) = tokio::join!(
-            self.primary.fetch_book(now_ms),
-            self.hedge.fetch_book(now_ms)
+            self.primary.fetch_book(fetch_ms),
+            self.hedge.fetch_book(fetch_ms)
         );
         let raw_primary = match p_book_res {
             Ok(book) => book,
@@ -360,6 +346,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         };
 
+        let decision = refresh(&self.audit);
+        let entry::Inputs {
+            now_ms,
+            regime,
+            fx: fx_quote,
+            blocked,
+        } = decision;
         let (primary_price_scale, fx_entry_blocked_reason) = self.cfg.resolve_fx_scale(
             self.audit.requires_cross_stablecoin_peg,
             fx_quote,
@@ -454,27 +447,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 req_edge_bp,
                 ..
             } => {
-                if !allow_new_entry {
-                    self.clear_in_flight_no_fill(now_ms);
+                if let Some(reason) = blocked {
+                    self.core.clear_undispatched_in_flight();
                     return Ok(PairStepOutcome::Hold {
-                        reason: "portfolio_notional_cap".to_owned(),
+                        reason: reason.to_owned(),
                     });
                 }
                 if now_ms < self.entry_cooldown_until_ms {
-                    self.clear_in_flight_no_fill(now_ms);
+                    self.core.clear_undispatched_in_flight();
                     self.metrics.cooldown_blocks += 1;
                     return Ok(PairStepOutcome::Hold {
                         reason: "orphan_unwind_cooldown".to_owned(),
                     });
                 }
                 if let Some(block) = fx_entry_blocked_reason {
-                    self.clear_in_flight_no_fill(now_ms);
+                    self.core.clear_undispatched_in_flight();
                     self.metrics.fx_blocks += 1;
                     return Ok(PairStepOutcome::Hold { reason: block });
                 }
                 self.metrics.signals_enter += 1;
                 if self.cfg.dry_run {
-                    self.clear_in_flight_no_fill(now_ms);
+                    self.core.clear_undispatched_in_flight();
                     return Ok(PairStepOutcome::ShadowSignal {
                         action_kind: "enter_pair_ioc",
                         raw_edge_bp: Some(raw_edge_bp),
@@ -496,6 +489,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &eval_primary,
                         &hedge_book,
                         now_ms,
+                        Some(entry::Guard {
+                            decision,
+                            refresh,
+                            primary: &eval_primary,
+                            hedge: &hedge_book,
+                        }),
                     )
                     .await?;
                 if matches!(out, PairStepOutcome::PairedExecuted { .. }) {
@@ -568,6 +567,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &eval_primary,
                         &hedge_book,
                         now_ms,
+                        None,
                     )
                     .await?;
                 if matches!(out, PairStepOutcome::PairedExecuted { .. }) {

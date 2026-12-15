@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import preflight_node  # noqa: E402
@@ -150,6 +151,115 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis \\
             serialized = json.dumps(rep)
             self.assertNotIn("999001", serialized)
             self.assertNotIn("SECRET_", serialized)
+
+    def test_account_locks_require_private_trader_directory_without_creating_or_changing_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            etc, sysd, var_lib = (root / name for name in ("etc", "systemd", "var_lib"))
+            for d in (etc, sysd, var_lib):
+                d.mkdir()
+            (etc / "feeder.toml").touch()
+            unit = sysd / "aleph-tx-pair-basis.service"
+            unit.write_text(
+                "[Service]\nUser=aleph-tx-trader\nProtectSystem=strict\n"
+                "ReadWritePaths=/var/lib/aleph-tx/locks\nExecStart=/bin/pair_basis --portfolio-canary\n",
+                encoding="utf-8",
+            )
+            locks = var_lib / "aleph-tx" / "locks"
+
+            def codes(uid: int = os.getuid()) -> set[str]:
+                with patch.object(preflight_node, "_resolve_user_ids", return_value=(uid, {os.getgid()})):
+                    report = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+                return {v["code"] for v in report["violations"]}
+
+            self.assertEqual(codes(), {"missing_account_lock_dir"})
+            self.assertFalse(locks.parent.exists())
+            locks.mkdir(mode=0o700, parents=True)
+            self.assertEqual(codes(), set())
+            self.assertEqual(codes(os.getuid() + 1), {"wrong_account_lock_owner"})
+            for mode in (0o750, 0o777, 0o500, 0o1700):
+                locks.chmod(mode)
+                self.assertEqual(codes(), {"wrong_account_lock_mode"})
+                self.assertEqual(stat.S_IMODE(locks.stat().st_mode), mode)
+            locks.chmod(0o700)
+            self.assertEqual(list(locks.iterdir()), [])
+
+            target = root / "elsewhere"
+            locks.rename(target)
+            locks.symlink_to(target)
+            self.assertEqual(codes(), {"invalid_account_lock_dir"})
+            locks.unlink()
+            locks.touch(mode=0o700)
+            self.assertEqual(codes(), {"invalid_account_lock_dir"})
+            locks.unlink()
+            locks.parent.rmdir()
+            (target / "locks").mkdir(mode=0o700)
+            locks.parent.symlink_to(target)
+            self.assertEqual(codes(), {"invalid_account_lock_dir"})
+
+    def test_account_locks_require_trader_search_permission_on_parent(self) -> None:
+        service = {
+            "unit": "aleph-tx-pair-basis.service",
+            "exec_starts": ["/bin/pair_basis --portfolio-canary"],
+            "user": "aleph-tx-trader",
+            "group": "trader",
+            "supplementary_groups": ["shared"],
+            "protect_system": "strict",
+            "read_write_paths": ["/var/lib/aleph-tx/locks"],
+        }
+
+        def directory(mode: int, uid: int, gid: int) -> os.stat_result:
+            return os.stat_result((stat.S_IFDIR | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+        locks = directory(0o700, 101, 101)
+        for uid, gid, mode, allowed in [
+            (0, 0, 0o700, False),
+            (0, 0, 0o755, True),
+            (0, 202, 0o710, True),   # supplementary group, search without write
+            (0, 202, 0o701, False),  # group bits take precedence over other
+            (101, 202, 0o077, False),  # owner bits take precedence over group
+            (101, 101, 0o700, True),
+        ]:
+            with (
+                self.subTest(uid=uid, gid=gid, mode=oct(mode)),
+                patch.object(Path, "lstat", side_effect=[directory(mode, uid, gid), locks]),
+                patch.object(preflight_node, "_resolve_user_ids", return_value=(101, {101, 202})) as ids,
+            ):
+                findings = preflight_node.check_account_locks(service, Path("/var/lib"))
+                self.assertEqual(
+                    {v["code"] for v in findings},
+                    set() if allowed else {"inaccessible_account_lock_parent"},
+                )
+                ids.assert_called_once_with("aleph-tx-trader", "trader", ["shared"])
+
+    def test_account_locks_follow_live_units_and_merged_read_write_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            etc, sysd, var_lib = (root / name for name in ("etc", "systemd", "var_lib"))
+            etc.mkdir()
+            sysd.mkdir()
+            (etc / "feeder.toml").touch()
+            unit = sysd / "aleph-tx-custom.service"
+
+            def codes() -> set[str]:
+                with patch.object(preflight_node, "_resolve_user_ids", return_value=(os.getuid(), {os.getgid()})):
+                    report = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+                return {v["code"] for v in report["violations"]}
+
+            service = "[Service]\nUser=aleph-tx-trader\nProtectSystem=strict\n"
+            unit.write_text(service + "ExecStart=/bin/arcus_xyz_basis --shadow\n", encoding="utf-8")
+            self.assertEqual(codes(), set())
+            (var_lib / "aleph-tx" / "locks").mkdir(mode=0o700, parents=True)
+            unit.write_text(service + "ExecStart=/bin/arcus_xyz_basis --canary\n", encoding="utf-8")
+            self.assertEqual(codes(), {"missing_account_lock_read_write_path"})
+            dropin = sysd / f"{unit.name}.d" / "override.conf"
+            dropin.parent.mkdir()
+            dropin.write_text("[Service]\nReadWritePaths=/var/lib/aleph-tx/locks\n", encoding="utf-8")
+            self.assertEqual(codes(), set())
+            dropin.write_text("[Service]\nReadWritePaths=\n", encoding="utf-8")
+            self.assertEqual(codes(), {"missing_account_lock_read_write_path"})
+            dropin.write_text("[Service]\nReadWritePaths=/var/lib/aleph-tx/locks\nUser=aleph-tx\n", encoding="utf-8")
+            self.assertEqual(codes(), {"wrong_account_lock_service_user"})
 
     def test_cross_file_slot_collision_caught_and_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as td:

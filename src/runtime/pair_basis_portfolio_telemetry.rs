@@ -8,6 +8,7 @@
 
 use crate::daily_loss::DailyLossSnapshot;
 use crate::runtime::app_harness::ShutdownLatch;
+pub(super) use crate::runtime::venue_port::looks_like_rate_limit;
 use crate::runtime::venue_port::{VenueAccountState, VenuePort};
 use crate::strategy::pair_basis::{FxQuote, PairBasisCoordinator, PairStepOutcome};
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
@@ -18,15 +19,6 @@ use std::time::{Duration, Instant};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_BACKOFF_MS: u64 = 15_000;
-
-/// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
-pub(super) fn looks_like_rate_limit(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("too many requests")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-}
 
 /// Exponential backoff matching live `arcus_xyz` (`2s -> 4s -> 8s -> 15s` on 429;
 /// `250ms -> 500ms -> 1s -> ... -> 15s` on generic transient network/502 errors).

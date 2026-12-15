@@ -2,8 +2,8 @@
 
 use super::{HyperliquidInfo, HyperliquidTrading, SubmissionError};
 use anyhow::{Result, bail, ensure};
-use serde::Serialize;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HyperliquidAbstractionMode {
@@ -109,6 +109,87 @@ impl UpdateIsolatedMarginAction {
 }
 
 impl HyperliquidInfo {
+    /// Read the configured leverage even for a flat account. HIP-3 coins include the DEX prefix.
+    pub(crate) async fn isolated_leverage(&self, account: &str, coin: &str) -> Result<u32> {
+        #[derive(Deserialize)]
+        struct ActiveAssetData {
+            user: String,
+            coin: String,
+            leverage: Leverage,
+        }
+        #[derive(Deserialize)]
+        struct Leverage {
+            #[serde(rename = "type")]
+            mode: String,
+            value: u32,
+        }
+
+        super::validate_hex(account, 20)?;
+        let data: ActiveAssetData = self
+            .info(serde_json::json!({"type": "activeAssetData", "user": account, "coin": coin}))
+            .await
+            .map_err(|_| anyhow::anyhow!("Hyperliquid activeAssetData unavailable or invalid"))?;
+        ensure!(
+            data.user.eq_ignore_ascii_case(account) && data.coin == coin,
+            "Hyperliquid activeAssetData account or market mismatch"
+        );
+        ensure!(
+            data.leverage.mode == "isolated" && data.leverage.value > 0,
+            "Hyperliquid activeAssetData does not confirm positive isolated leverage"
+        );
+        Ok(data.leverage.value)
+    }
+
+    /// Entry checks need positive evidence that the requested market exists, even
+    /// when no markets in a DEX require isolated margin. Keep the legacy set API
+    /// below independent of these stricter requirements.
+    pub(crate) async fn perp_margin_limits(
+        &self,
+        dex: &str,
+    ) -> Result<BTreeMap<String, (u32, bool)>> {
+        #[derive(Default, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum MarginMode {
+            #[default]
+            Normal,
+            NoCross,
+            StrictIsolated,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Asset {
+            name: String,
+            max_leverage: u32,
+            // The native DEX omits these two fields on ordinary cross-capable assets.
+            #[serde(default)]
+            only_isolated: bool,
+            #[serde(default)]
+            margin_mode: MarginMode,
+        }
+        #[derive(Deserialize)]
+        struct Meta {
+            universe: Vec<Asset>,
+        }
+
+        let meta: Meta = self
+            .info(serde_json::json!({"type": "meta", "dex": dex}))
+            .await
+            .map_err(|_| anyhow::anyhow!("Hyperliquid margin metadata unavailable or invalid"))?;
+        let mut limits = BTreeMap::new();
+        for asset in meta.universe {
+            let isolated = asset.only_isolated || !matches!(asset.margin_mode, MarginMode::Normal);
+            ensure!(
+                !asset.name.is_empty()
+                    && asset.max_leverage > 0
+                    && limits
+                        .insert(asset.name, (asset.max_leverage, isolated))
+                        .is_none(),
+                "invalid or duplicate Hyperliquid margin metadata"
+            );
+        }
+        Ok(limits)
+    }
+
     /// Returns the set of coin names on `dex` whose metadata marks them `onlyIsolated` / `noCross`.
     pub async fn only_isolated_coins(&self, dex: Option<&str>) -> Result<HashSet<String>> {
         let dex = dex.unwrap_or("");

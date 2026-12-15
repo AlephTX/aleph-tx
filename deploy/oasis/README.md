@@ -104,6 +104,37 @@ ALEPH_MONITOR_BULK_PUBKEY=<BULK Solana Base58 pubkey>
 
 The monitor polls these public read-only endpoints (`Lighter`, `LighterRH`, `Hyperliquid`, `TradeXYZ`, `Entropy`, `Arcus`, `BULK`) about every 20 seconds without private keys, leaving trading latency and rate limits untouched. Apply changes with `sudo systemctl restart aleph-tx-monitor.service`.
 
+## Pair basis and Arcus × XYZ upgrades
+
+The first release with shared account locks requires a coordinated upgrade.
+Replacing just the binaries can leave the services without their shared
+directory or without access to it. Obtain separate approval for deployment
+and for any live action. Follow the [pair recovery runbook](../../docs/LIVE_TRADING.md#pair-basis-portfolio-recovery)
+before switching versions.
+
+1. Confirm that both routes and any manual writers are stopped. Check every
+   old journal with the original version. Block the switch if any slot is
+   dirty, any order remains unresolved, or the original state is unavailable.
+2. Use the release installer. It installs `aleph-tx-telemetry.conf` and runs
+   `systemd-tmpfiles --create /etc/tmpfiles.d/aleph-tx-telemetry.conf` before
+   activation. Verify that `/var/lib/aleph-tx/locks` is a real directory
+   owned by `aleph-tx-trader` with mode `0700`. Check that the service user
+   can traverse `/var/lib/aleph-tx` even when preflight runs as root.
+   Keep the route state and journal directories separate. Never remove a
+   held lock.
+3. Install the matching `aleph-tx-pair-basis.service` and
+   `aleph-tx-arcus-xyz.service` units together. Both must grant
+   `ReadWritePaths=/var/lib/aleph-tx/locks` alongside telemetry. Check that
+   drop-ins preserve this grant. The installer runs `preflight_node.py --check`
+   after installing the units and before reloading systemd. Keep this check
+   enabled. Repeat it after enabling a previously dormant configuration,
+   before starting a live unit. A passing check does not authorize a start.
+
+Linux always uses the fixed shared lock path. Non-Linux development requires
+an explicit `ALEPH_ACCOUNT_LOCK_DIR` pointing to one existing absolute,
+canonical private directory shared by all local writers. The account lock
+does not coordinate different hosts.
+
 ## Operations
 
 - `systemctl status aleph-tx-feeder aleph-tx-monitor aleph-tx-live aleph-tx-arcus-xyz aleph-tx-arcus-core-mu aleph-tx-xyz-lighter`

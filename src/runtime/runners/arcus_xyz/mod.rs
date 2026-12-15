@@ -31,7 +31,7 @@ mod venues;
 
 use crate::daily_loss::utc_day_from_ms;
 use crate::exchanges::arcus::Network as ArcusNetwork;
-use crate::exchanges::hyperliquid::Network as HlNetwork;
+use crate::exchanges::hyperliquid::{Network as HlNetwork, resolve_hl_trading_account};
 use crate::runtime::app_harness::load_credential_env_map;
 use crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig;
 use crate::telemetry_sink::HedgeFillRecord;
@@ -392,19 +392,6 @@ pub(crate) fn effective_halt_state_path(cfg: &ArcusXyzBasisConfig) -> PathBuf {
     cfg.halt_state_path
         .clone()
         .unwrap_or_else(|| append_path_suffix(&cfg.daily_loss_state_path, ".halt.json"))
-}
-
-pub(crate) fn resolve_hl_trading_account(
-    master_account: &str,
-    vault_address: Option<&str>,
-) -> (Option<String>, String) {
-    let master = master_account.trim().to_owned();
-    let vault = vault_address
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    let trading = vault.clone().unwrap_or_else(|| master.clone());
-    (vault, trading)
 }
 
 pub(crate) async fn retry_with_backoff<T, F, Fut>(

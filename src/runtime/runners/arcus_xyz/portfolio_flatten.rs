@@ -16,13 +16,14 @@ use crate::exchanges::hyperliquid::{
     CancelAction, CancelWire, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, OrderAction,
     OrderWire, PerpMarket, PerpOrder, SharedNoncePool, TimeInForce as HlTif,
 };
+use crate::runtime::pair_basis_locks::hl_scope;
 use crate::strategy::arcus_xyz_basis::{
-    ArcusLegIntent, ArcusLegPnlTracker, ArcusSubmitOutcome, BasisJournal, VerifiedLegTerminal,
+    ArcusLegIntent, ArcusLegPnlTracker, ArcusSubmitOutcome, VerifiedLegTerminal,
     classify_arcus_submit, parse_hl_market_position, quantize_arcus_limit_price,
     verify_arcus_leg_terminal,
 };
 use aleph_domain::{Clock, JournalNs};
-use aleph_exec::{ExecutionJournalRecord, ReconciledRecovery};
+use aleph_exec::journal::{ExecutionJournal, JournalRecoverySnapshot, ReconciledRecovery};
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 use rust_decimal::Decimal;
@@ -44,66 +45,33 @@ struct FlattenSlot {
     slippage_bps: f64,
 }
 
-fn scan_dirty_journal_state(path: &Path) -> Result<(u16, Vec<String>)> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("read dirty journal {}", path.display()))?;
-    let mut max_epoch = 0_u16;
-    let mut open_epoch: Option<u16> = None;
-    let mut blocking_unverified: Option<u16> = None;
-    let mut unresolved: BTreeSet<String> = BTreeSet::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: ExecutionJournalRecord = serde_json::from_str(trimmed)
-            .with_context(|| format!("parse journal record in {}", path.display()))?;
-        match rec {
-            ExecutionJournalRecord::SessionStart { session_epoch, .. } => {
-                max_epoch = max_epoch.max(session_epoch);
-                open_epoch = Some(session_epoch);
-            }
-            ExecutionJournalRecord::IntentPendingCreate { client_id, .. } => {
-                unresolved.insert(client_id);
-            }
-            ExecutionJournalRecord::IntentCancelledLocally { client_id, .. }
-            | ExecutionJournalRecord::IntentTerminal { client_id, .. } => {
-                unresolved.remove(&client_id);
-            }
-            ExecutionJournalRecord::CleanShutdown { session_epoch, .. } => {
-                if open_epoch == Some(session_epoch) {
-                    open_epoch = None;
-                }
-            }
-            ExecutionJournalRecord::ShutdownUnverified { session_epoch, .. } => {
-                if open_epoch == Some(session_epoch) {
-                    open_epoch = None;
-                }
-                blocking_unverified = Some(session_epoch);
-            }
-            ExecutionJournalRecord::RecoveryReconciled {
-                recovered_epoch,
-                resolved_client_ids,
-                ..
-            } => {
-                for cid in resolved_client_ids {
-                    unresolved.remove(&cid);
-                }
-                if blocking_unverified == Some(recovered_epoch) {
-                    blocking_unverified = None;
-                }
-                if open_epoch == Some(recovered_epoch) {
-                    open_epoch = None;
-                }
-            }
-            ExecutionJournalRecord::IntentAccepted202 { .. } => {}
-        }
-    }
-    let dirty_epoch = blocking_unverified
-        .or(open_epoch)
-        .or((!unresolved.is_empty()).then_some(max_epoch))
-        .context("journal has no dirty epoch to reconcile")?;
-    Ok((dirty_epoch, unresolved.into_iter().collect()))
+/// Verified flat balances and close fills establish portfolio state, but do not
+/// bind an earlier logical pair intent to the two original exchange orders.
+fn reconcile_verified_flat_journal(
+    path: &Path,
+    observed: &JournalRecoverySnapshot,
+    evidence: String,
+    journal_ns: JournalNs,
+) -> Result<bool> {
+    let Some(dirty_epoch) = observed.dirty_epoch else {
+        ExecutionJournal::check_clean_restart(path)?;
+        return Ok(false);
+    };
+    ensure!(
+        observed.unresolved.is_empty(),
+        "portfolio flat but {} prior intents still require independent terminal evidence",
+        observed.unresolved.len()
+    );
+    let proof = ReconciledRecovery {
+        recovered_epoch: dirty_epoch,
+        resolved_client_ids: Vec::new(),
+        venues: vec!["arcus".into(), "hyperliquid".into()],
+        evidence,
+    };
+    crate::runtime::RecoveryJournal::record_reconciled_recovery_checked(
+        path, observed, &proof, journal_ns,
+    )?;
+    Ok(true)
 }
 
 fn slippage_factor(is_buy: bool, slippage_bps: f64) -> Decimal {
@@ -166,6 +134,10 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
     let arc_account = ArcusAccount::new(arc_addr, arc_idx)?;
     let scopes = account_scopes(&base.network, arc_addr, arc_idx, &hl_account);
     let _locks = account_locks(&scopes)?;
+    // Capture before gathering evidence, but keep emergency reductions available
+    // if inspection fails. No recovery append is allowed in that case.
+    let observed = reconcile_journal
+        .then(|| crate::runtime::RecoveryJournal::inspect_recovery(&base.journal_path));
 
     let arc_info = ArcusInfo::new(arc_net)?;
     let arc_trading = ArcusTrading::new(
@@ -411,7 +383,8 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
 
     let mut journal_reconciled = false;
     let mut recovery_outcome = FlatRecoveryOutcome::default();
-    if reconcile_journal {
+    if let Some(observed) = observed {
+        let observed = observed?;
         let mut verified_arc_fills: BTreeMap<u16, VerifiedArcusCloseFill> = BTreeMap::new();
         for (mid, quote_asset, intent, submit) in &submitted_arc_flattens {
             let oid = match submit {
@@ -463,27 +436,18 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
             &verified_markets,
             &verified_arc_fills,
         )?;
-        if recovery_outcome.unattributed_markets.is_empty()
-            && BasisJournal::check_clean_restart(&base.journal_path).is_err()
-        {
-            let (dirty_epoch, resolved_client_ids) = scan_dirty_journal_state(&base.journal_path)?;
-            let proof = ReconciledRecovery {
-                recovered_epoch: dirty_epoch,
-                resolved_client_ids,
-                venues: vec!["arcus".into(), "hyperliquid".into()],
-                evidence: format!(
+        if recovery_outcome.unattributed_markets.is_empty() {
+            journal_reconciled = reconcile_verified_flat_journal(
+                &base.journal_path,
+                &observed,
+                format!(
                     "portfolio_flatten_once verified all {} slots flat (0/0) with 0 open orders (arc_eq={}, hl_dex_eq={})",
                     slots.len(),
                     final_arc_eq,
                     final_hl_eq
                 ),
-            };
-            BasisJournal::record_reconciled_recovery(
-                &base.journal_path,
-                &proof,
                 JournalNs(clock.now_unix_ns()),
             )?;
-            journal_reconciled = true;
         }
     }
 
@@ -535,6 +499,9 @@ pub async fn run_portfolio_sync_leverage(
     let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
         .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
     let (_, hl_net) = parse_networks(&base.network)?;
+    // This maintenance path only writes to HL. Hold both shared and legacy
+    // account locks from the first observation through the final re-read.
+    let _locks = account_locks(&[hl_scope(&base.network, &hl_account)])?;
     let hl_info = HyperliquidInfo::new(hl_net)?;
     hl_info.validate_agent(&hl_signer, &hl_master).await?;
     let hl_trading = HyperliquidTrading::with_shared_nonce(

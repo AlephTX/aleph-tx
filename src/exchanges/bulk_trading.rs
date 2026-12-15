@@ -426,7 +426,9 @@ pub enum BulkOrderStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BulkOrderReceipt {
-    pub order_id: String,
+    /// Exchange-reported ID, or an explicitly prefixed local recovery blocker.
+    /// A locally predicted hash by itself is never an exchange acknowledgement.
+    pub order_id: Option<String>,
     pub status: BulkOrderStatus,
     pub filled_qty: Decimal,
     pub avg_price: Option<Decimal>,
@@ -538,40 +540,15 @@ impl BulkTrading {
             .await
         {
             Ok(r) => r,
-            Err(err) => {
-                return Ok(BulkOrderReceipt {
-                    order_id: predicted_oid,
-                    status: BulkOrderStatus::Uncertain,
-                    filled_qty: Decimal::ZERO,
-                    avg_price: None,
-                    reason: Some(format!("transport_uncertain:{err}")),
-                });
-            }
+            Err(_) => return Ok(uncertain(None, "transport_uncertain")),
         };
         let status_code = resp.status();
-        let body: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(err) => {
-                return Ok(BulkOrderReceipt {
-                    order_id: predicted_oid,
-                    status: BulkOrderStatus::Uncertain,
-                    filled_qty: Decimal::ZERO,
-                    avg_price: None,
-                    reason: Some(format!(
-                        "http_{}_parse_uncertain:{err}",
-                        status_code.as_u16()
-                    )),
-                });
-            }
-        };
-        if !status_code.is_success() {
-            return Ok(classify_http_error_status(
-                status_code,
-                predicted_oid,
-                &body,
-            ));
-        }
-        Ok(parse_order_response(&body, predicted_oid))
+        let bytes = resp.bytes().await.ok();
+        Ok(classify_response_bytes(
+            status_code,
+            predicted_oid,
+            bytes.as_deref(),
+        ))
     }
 
     pub async fn cancel_all(&self, symbols: &[String]) -> Result<()> {
@@ -590,103 +567,219 @@ impl BulkTrading {
             .json()
             .await
             .context("parsing BULK cancelAll response")?;
-        if let Some(st) = body.get("status").and_then(Value::as_str)
-            && st != "ok"
-        {
-            bail!("BULK cancelAll failed: {body}");
-        }
-        Ok(())
+        confirm_cancel_ack(&body)
     }
 }
 
-/// Fail-closed HTTP error classification for signed BULK order submission:
-/// `5xx`, `408`, and `429` leave wire execution state unknown (`Uncertain`), whereas deterministic
-/// `4xx` validation/auth errors are `Rejected`.
+/// An explicit gateway ACK is necessary. Only a later account read can establish
+/// that the selected market has no open orders.
+fn confirm_cancel_ack(body: &Value) -> Result<()> {
+    ensure!(
+        body.get("status").and_then(Value::as_str) == Some("ok")
+            && body.get("error").is_none()
+            && body.pointer("/response/error").is_none(),
+        "BULK cancelAll lacks a successful acknowledgement"
+    );
+    // As with order responses, action errors may be nested inside an OK envelope.
+    for statuses in [
+        body.pointer("/response/data/statuses"),
+        body.get("statuses"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            statuses
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()
+                    && rows.iter().all(|row| row.as_str() == Some("success"))),
+            "BULK cancelAll contains a missing or rejected action"
+        );
+    }
+    Ok(())
+}
+
+/// Keep the exchange identity even if the status itself is unknown. A malformed
+/// or conflicting identity cannot be treated as an IOC with no observed OID.
+fn response_oid(body: &Value) -> Result<Option<String>, ()> {
+    fn visit(value: &Value, found: &mut Option<String>) -> Result<(), ()> {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if matches!(key.as_str(), "oid" | "orderId" | "order_id") {
+                        let id = child
+                            .as_str()
+                            .filter(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 128
+                                    && id
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                            })
+                            .ok_or(())?;
+                        if found.as_deref().is_some_and(|prior| prior != id) {
+                            return Err(());
+                        }
+                        *found = Some(id.to_owned());
+                    } else {
+                        visit(child, found)?;
+                    }
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    visit(row, found)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    let mut found = None;
+    visit(body, &mut found)?;
+    Ok(found)
+}
+
+fn local_blocker(prediction: &str) -> String {
+    // Not Base58. A contradictory response must never be eligible for a no-OID attestation.
+    format!("bulk-local-unverified:{prediction}")
+}
+
+fn classify_response_bytes(
+    status: reqwest::StatusCode,
+    prediction: String,
+    bytes: Option<&[u8]>,
+) -> BulkOrderReceipt {
+    // A failed body read can conceal an OID. Only a complete empty response or
+    // a recognizable proxy error page is evidence that no OID was returned.
+    if let Some(raw) = bytes {
+        if let Ok(body) = serde_json::from_slice(raw) {
+            return if status.is_success() {
+                parse_order_response(&body, prediction)
+            } else {
+                classify_http_error_status(status, prediction, &body)
+            };
+        }
+        if matches!(status.as_u16(), 502 | 429)
+            && let Ok(text) = std::str::from_utf8(raw)
+        {
+            let page = text.trim().to_ascii_lowercase();
+            let title = status.to_string().to_ascii_lowercase();
+            if page.is_empty()
+                || ((page.starts_with("<html>") || page.starts_with("<!doctype html>"))
+                    && page.ends_with("</html>")
+                    && page.contains(&title)
+                    && !["oid", "order", "filled", "resting", "{", "<script"]
+                        .iter()
+                        .any(|s| page.contains(s)))
+            {
+                return uncertain(None, "bulk_gateway_no_receipt");
+            }
+        }
+    }
+    uncertain(Some(local_blocker(&prediction)), "bulk_response_unreadable")
+}
+
+fn uncertain(order_id: Option<String>, reason: &str) -> BulkOrderReceipt {
+    BulkOrderReceipt {
+        order_id,
+        status: BulkOrderStatus::Uncertain,
+        filled_qty: Decimal::ZERO,
+        avg_price: None,
+        reason: Some(reason.to_owned()),
+    }
+}
+
+/// Only deterministic client failures can be rejected without reconciliation.
 pub(crate) fn classify_http_error_status(
     status_code: reqwest::StatusCode,
     predicted_oid: String,
     body: &Value,
 ) -> BulkOrderReceipt {
     let code = status_code.as_u16();
-    let status = if status_code.is_server_error() || code == 408 || code == 429 {
-        BulkOrderStatus::Uncertain
-    } else {
-        BulkOrderStatus::Rejected
+    let oid = match response_oid(body) {
+        Ok(None)
+            if body.get("statuses").is_some()
+                || body.pointer("/response/data/statuses").is_some()
+                || body.get("filled").is_some()
+                || body.get("resting").is_some() =>
+        {
+            Some(local_blocker(&predicted_oid))
+        }
+        Ok(id) => id,
+        Err(()) => Some(local_blocker(&predicted_oid)),
     };
-    BulkOrderReceipt {
-        order_id: predicted_oid,
-        status,
-        filled_qty: Decimal::ZERO,
-        avg_price: None,
-        reason: Some(format!("http_{code}:{body}")),
+    let mut receipt = uncertain(oid, &format!("http_{code}"));
+    if status_code.is_client_error() && !matches!(code, 408 | 429) && receipt.order_id.is_none() {
+        receipt.status = BulkOrderStatus::Rejected;
     }
+    receipt
 }
 
 fn parse_order_response(body: &Value, predicted_oid: String) -> BulkOrderReceipt {
-    let first_status = body
-        .pointer("/response/data/statuses/0")
-        .or_else(|| body.pointer("/statuses/0"));
-    let Some(st) = first_status else {
-        if body.get("status").and_then(Value::as_str) == Some("ok") {
-            return BulkOrderReceipt {
-                order_id: predicted_oid,
-                status: BulkOrderStatus::Uncertain,
-                filled_qty: Decimal::ZERO,
-                avg_price: None,
-                reason: Some("ok_without_status_detail".to_owned()),
-            };
-        }
-        return BulkOrderReceipt {
-            order_id: predicted_oid,
-            status: BulkOrderStatus::Rejected,
-            filled_qty: Decimal::ZERO,
-            avg_price: None,
-            reason: Some(body.to_string()),
-        };
+    let Ok(oid) = response_oid(body) else {
+        return uncertain(Some(local_blocker(&predicted_oid)), "conflicting_bulk_oid");
     };
-
-    if let Some(err) = st.get("error").and_then(Value::as_str) {
+    let nested = body.pointer("/response/data/statuses");
+    let direct = body.get("statuses");
+    if body == &json!({"status":"ok"}) {
+        return uncertain(oid, "ok_without_status_detail");
+    }
+    let blocked = || {
+        uncertain(
+            oid.clone().or_else(|| Some(local_blocker(&predicted_oid))),
+            "unverified_bulk_response",
+        )
+    };
+    let Some([st]) = nested
+        .or(direct)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return blocked();
+    };
+    if nested.is_some() && direct.is_some()
+        || body.get("status").is_some_and(|s| s != "ok")
+        || !st.as_object().is_some_and(|row| row.len() == 1)
+    {
+        return blocked();
+    }
+    if st
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && oid.is_none()
+    {
         return BulkOrderReceipt {
-            order_id: predicted_oid,
+            order_id: None,
             status: BulkOrderStatus::Rejected,
             filled_qty: Decimal::ZERO,
             avg_price: None,
-            reason: Some(err.to_owned()),
+            reason: Some("bulk_action_rejected".into()),
         };
     }
     if let Some(filled) = st.get("filled") {
-        let oid = filled
-            .get("oid")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or(predicted_oid);
         let qty = filled
             .get("totalSz")
             .or_else(|| filled.get("sz"))
             .and_then(parse_decimal_val)
             .unwrap_or(Decimal::ZERO);
-        let avg_px = filled
+        let avg_price = filled
             .get("avgPx")
             .or_else(|| filled.get("px"))
             .and_then(parse_decimal_val);
+        if qty <= Decimal::ZERO || filled.get("oid").is_none() {
+            return blocked();
+        }
         return BulkOrderReceipt {
             order_id: oid,
-            status: if qty > Decimal::ZERO {
-                BulkOrderStatus::Filled
-            } else {
-                BulkOrderStatus::Uncertain
-            },
+            status: BulkOrderStatus::Filled,
             filled_qty: qty,
-            avg_price: avg_px,
+            avg_price,
             reason: None,
         };
     }
-    if let Some(resting) = st.get("resting") {
-        let oid = resting
-            .get("oid")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or(predicted_oid);
+    if st.get("resting").and_then(|r| r.get("oid")).is_some() {
         return BulkOrderReceipt {
             order_id: oid,
             status: BulkOrderStatus::Resting,
@@ -695,11 +788,5 @@ fn parse_order_response(body: &Value, predicted_oid: String) -> BulkOrderReceipt
             reason: None,
         };
     }
-    BulkOrderReceipt {
-        order_id: predicted_oid,
-        status: BulkOrderStatus::Uncertain,
-        filled_qty: Decimal::ZERO,
-        avg_price: None,
-        reason: Some(format!("unrecognized_status:{st}")),
-    }
+    blocked()
 }

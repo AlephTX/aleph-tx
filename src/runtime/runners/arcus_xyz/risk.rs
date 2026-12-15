@@ -21,11 +21,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn account_scopes(network: &str, arc: &str, index: u8, hl: &str) -> [String; 2] {
-    [
-        format!("{network}/arcus/{}/{index}", arc.to_ascii_lowercase()),
-        format!("{network}/hl/{}", hl.to_ascii_lowercase()),
-    ]
-    .map(|s| hex::encode(Sha256::digest(s.as_bytes())))
+    use crate::runtime::pair_basis_locks::{arcus_scope, hl_scope};
+    [arcus_scope(network, arc, index), hl_scope(network, hl)]
 }
 
 fn account_state_root() -> Result<PathBuf> {
@@ -37,12 +34,17 @@ fn account_state_root() -> Result<PathBuf> {
     Ok(root)
 }
 
-pub(crate) fn account_locks(scopes: &[String; 2]) -> Result<Vec<ProcessLockGuard>> {
+pub(crate) fn account_locks(scopes: &[String]) -> Result<Vec<ProcessLockGuard>> {
+    // Also take the old route lock until all old binaries have drained.
+    let mut locks = crate::runtime::pair_basis_locks::lock_scopes(scopes.iter().cloned())?;
     let root = account_state_root()?;
-    scopes
-        .iter()
-        .map(|scope| ProcessLockGuard::acquire(root.join("locks").join(scope)))
-        .collect()
+    locks.extend(
+        scopes
+            .iter()
+            .map(|scope| ProcessLockGuard::acquire(root.join("locks").join(scope)))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    Ok(locks)
 }
 
 /// Retain the location of the private risk evidence across sessions. The

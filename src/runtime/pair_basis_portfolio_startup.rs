@@ -1,0 +1,326 @@
+//! No slot is eligible to dispatch until every SessionStart has been synced.
+
+use super::*;
+use crate::runtime::venue_port::VenueAccountState;
+use aleph_exec::ExecutionJournalRecord;
+use std::{collections::BTreeMap, path::Path};
+
+pub(super) async fn flat_accounts<P: VenuePort, H: VenuePort>(
+    cfg: &PairBasisConfig,
+    primary: &P,
+    hedge: &H,
+    fence: Instant,
+) -> Result<(VenueAccountState, VenueAccountState)> {
+    let now_ms = SystemClock.now_unix_ms();
+    let (p, h) = tokio::try_join!(
+        primary.fetch_account_since(now_ms, fence),
+        hedge.fetch_account_since(now_ms, fence)
+    )
+    .with_context(|| format!("initial account preflight failed for {}", cfg.pair_id))?;
+    ensure!(
+        p.is_authoritative && h.is_authoritative,
+        "non-authoritative startup account for {}",
+        cfg.pair_id
+    );
+    ensure!(
+        p.open_orders_count == 0 && h.open_orders_count == 0,
+        "refusing startup with open orders on {}",
+        cfg.pair_id
+    );
+    ensure!(
+        p.position_qty.is_zero() && h.position_qty.is_zero(),
+        "refusing non-flat startup on {}",
+        cfg.pair_id
+    );
+    let equity = p.equity_usd + h.equity_usd;
+    ensure!(
+        equity.is_finite()
+            && equity > 0.0
+            && p.available_margin_usd.is_finite()
+            && h.available_margin_usd.is_finite(),
+        "invalid initial equity or margin for {}",
+        cfg.pair_id
+    );
+    Ok((p, h))
+}
+
+pub(super) async fn start_sessions<P: VenuePort, H: VenuePort>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    shutdown: &ShutdownLatch,
+    drain: &ShutdownLatch,
+) -> Result<()> {
+    commit_sessions(coords, shutdown, drain, |_, journal, record| {
+        journal.append(record)
+    })
+    .await
+}
+
+async fn commit_sessions<P: VenuePort, H: VenuePort>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    shutdown: &ShutdownLatch,
+    drain: &ShutdownLatch,
+    mut append: impl FnMut(usize, &mut ExecutionJournal, &ExecutionJournalRecord) -> Result<()>,
+) -> Result<()> {
+    for (index, coord) in coords.iter_mut().enumerate() {
+        let venue = coord.session_venue();
+        let result = coord.undispatched_journal().and_then(|(cfg, journal)| {
+            ensure!(
+                !shutdown.is_triggered() && !drain.is_triggered(),
+                "stop signal during portfolio startup"
+            );
+            let start = ExecutionJournalRecord::SessionStart {
+                session_epoch: journal.session_epoch(),
+                venue,
+                track: OrderIdentityScope::PORTFOLIO_TRACK.to_owned(),
+                symbol: cfg.pair_id.clone(),
+                journal_ns: JournalNs(SystemClock.now_unix_ns()),
+                context: None,
+            };
+            append(index, journal, &start)
+        });
+        let Err(err) = result else { continue };
+
+        // Only the successful prefix is known to be durable. The failed write
+        // may have reached disk, so never append to it or truncate any bytes.
+        let mut blocked = Vec::new();
+        let failed_at = Instant::now();
+        for (prior, slot) in coords[..index].iter_mut().enumerate() {
+            // verify_clean_shutdown also cancels orders. There is no authority
+            // to trade or cancel while aborting a never-dispatched session.
+            let result = flat_accounts(
+                slot.config(),
+                slot.primary_port(),
+                slot.hedge_port(),
+                failed_at,
+            )
+            .await
+            .and_then(|_| slot.undispatched_journal())
+            .and_then(|(_, journal)| {
+                let end = ExecutionJournalRecord::CleanShutdown {
+                    session_epoch: journal.session_epoch(),
+                    journal_ns: JournalNs(SystemClock.now_unix_ns()),
+                };
+                append(prior, journal, &end)
+            });
+            if result.is_err() {
+                blocked.push(prior + 1);
+            }
+        }
+        let failed_slot = index + 1;
+        tracing::warn!(failed_slot, ?blocked, "startup_aborted_before_dispatch");
+        return Err(err.context(format!(
+            "startup_aborted_before_dispatch at slot {failed_slot}; unverified earlier slots {blocked:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Check the entire state root without creating files or allocating a session.
+pub fn check_pair_state_dir(root: &std::path::Path) -> Result<()> {
+    recovery::check_directory(root, &[])
+}
+
+/// With the original config, require positive evidence for every legacy slot.
+/// A fresh installation may start empty, but it cannot pass this upgrade check.
+pub fn verify_legacy_cutover(cfg: &PairPortfolioConfig, root: &std::path::Path) -> Result<usize> {
+    let slots = cfg.expand_and_validate()?;
+    Ok(read_history(
+        root,
+        OrderIdentityScope::portfolio(&cfg.portfolio_id),
+        slots.iter().map(|s| &s.0),
+        true,
+    )?
+    .legacy_slots)
+}
+
+/// Check the local inventory before making any preflight network request.
+/// Compare the stored fingerprints to the effective accounts once connected.
+#[must_use]
+pub(crate) struct StartupHistory {
+    bindings: BTreeMap<String, String>,
+    legacy_slots: usize,
+}
+
+impl StartupHistory {
+    pub(crate) fn check_venue(&self, cfg: &PairBasisConfig, expected: &str) -> Result<()> {
+        if let Some(venue) = self.bindings.get(&cfg.pair_id) {
+            ensure!(
+                venue == expected,
+                "journal account or market mismatch for {}",
+                cfg.pair_id
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn read_history<'a>(
+    root: &Path,
+    scope: OrderIdentityScope<'_>,
+    slots: impl Iterator<Item = &'a PairBasisConfig>,
+    require_legacy: bool,
+) -> Result<StartupHistory> {
+    use recovery::{Binding, Prior};
+    let mut configured = BTreeMap::new();
+    for cfg in slots {
+        ensure!(
+            configured.insert(sanitize_id(&cfg.pair_id)?, cfg).is_none(),
+            "duplicate journal name"
+        );
+    }
+    let expected = configured.len();
+    let mut legacy = 0;
+    let mut bound_main = 0;
+    let mut bindings = BTreeMap::new();
+    // Count from disk as well as the config. Deleting a slot in TOML must
+    // never shrink the evidence required for an in-place legacy upgrade.
+    for base in recovery::journal_bases(root)? {
+        let pair = base.strip_suffix(".flatten");
+        let path = root.join(format!("{base}.journal.jsonl"));
+        let scan = crate::runtime::RecoveryJournal::inspect_clean_restart(&path)?;
+        let Some(cfg) = configured.get(pair.unwrap_or(&base)) else {
+            if pair.is_none()
+                && scope.main_track() == OrderIdentityScope::PORTFOLIO_TRACK
+                && let Some(ExecutionJournalRecord::SessionStart { venue, track, .. }) =
+                    scan.last_session
+            {
+                ensure!(
+                    track != scope.main_track() || (!require_legacy && venue.contains("@v1-")),
+                    "portfolio slot omitted, verify the original config and state directory"
+                );
+            }
+            continue;
+        };
+        let emergency = pair.is_some();
+        let prior = Prior {
+            path,
+            scan,
+            emergency,
+        };
+        match prior.binding(cfg, scope)? {
+            Binding::Absent => {}
+            Binding::Legacy => legacy += 1,
+            Binding::Bound(venue) => {
+                bound_main += usize::from(!emergency);
+                let previous = bindings.insert(cfg.pair_id.clone(), venue.to_owned());
+                ensure!(
+                    previous.is_none_or(|v| v == venue),
+                    "main and flatten journals disagree on account or market"
+                );
+            }
+        }
+    }
+    ensure!(
+        if require_legacy {
+            legacy == expected && expected > 0 && bindings.is_empty()
+        } else {
+            legacy == 0 || legacy + bound_main == expected
+        },
+        "incomplete legacy cutover ({legacy}/{expected} clean legacy slots), verify the original config and state directory"
+    );
+    Ok(StartupHistory {
+        bindings,
+        legacy_slots: legacy,
+    })
+}
+
+/// Live preflight across all slots in a [`PairPortfolioConfig`] (read-only).
+pub async fn run_portfolio_preflight(
+    cfg: &PairPortfolioConfig,
+    env_files: &[String],
+    state_dir: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let expanded = cfg.expand_and_validate()?;
+    let scope = OrderIdentityScope::portfolio(&cfg.portfolio_id);
+    let history = state_dir
+        .map(|root| read_history(root, scope, expanded.iter().map(|s| &s.0), false))
+        .transpose()?;
+    let env_map = load_env_files(env_files)?;
+    let now_ms = SystemClock.now_unix_ms();
+    let mut rows = Vec::with_capacity(expanded.len());
+    let mut venue_equities = std::collections::BTreeMap::new();
+    let mut connected_ports = Vec::with_capacity(expanded.len());
+    let mut all_ready = true;
+    for (pcfg, audit) in expanded {
+        let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, false).await?;
+        if let Some(history) = &history {
+            history.check_venue(
+                &pcfg,
+                &scope.namespace(&pcfg).session_venue([&p_port, &h_port]),
+            )?;
+        }
+        let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
+            p_port.fetch_account(now_ms),
+            h_port.fetch_account(now_ms),
+            p_port.fetch_book(now_ms),
+            h_port.fetch_book(now_ms),
+        )?;
+        venue_equities.insert(
+            pcfg.primary.venue.as_str(),
+            serde_json::json!({
+                "equity_usd": p_acct.equity_usd,
+                "available_margin_usd": p_acct.available_margin_usd,
+                "max_notional_usd": p_acct.equity_usd * cfg.max_venue_leverage,
+            }),
+        );
+        venue_equities.insert(
+            pcfg.hedge.venue.as_str(),
+            serde_json::json!({
+                "equity_usd": h_acct.equity_usd,
+                "available_margin_usd": h_acct.available_margin_usd,
+                "max_notional_usd": h_acct.equity_usd * cfg.max_venue_leverage,
+            }),
+        );
+        let ready = p_port.has_signer()
+            && h_port.has_signer()
+            && p_acct.open_orders_count == 0
+            && h_acct.open_orders_count == 0
+            && p_acct.position_qty.is_zero()
+            && h_acct.position_qty.is_zero();
+        all_ready &= ready;
+        rows.push(serde_json::json!({
+            "pair_id": pcfg.pair_id,
+            "primary": format!("{}:{}", pcfg.primary.venue, pcfg.primary.market),
+            "hedge": format!("{}:{}", pcfg.hedge.venue, pcfg.hedge.market),
+            "rt_taker_fee_bps": audit.roundtrip_taker_fee_bps,
+            "primary_step_size": p_port.spec().step_size.to_string(),
+            "hedge_step_size": h_port.spec().step_size.to_string(),
+            "primary_equity_usd": p_acct.equity_usd,
+            "hedge_equity_usd": h_acct.equity_usd,
+            "primary_pos": p_acct.position_qty.to_string(),
+            "hedge_pos": h_acct.position_qty.to_string(),
+            "primary_bid": p_book.bid_px.to_string(),
+            "primary_ask": p_book.ask_px.to_string(),
+            "hedge_bid": h_book.bid_px.to_string(),
+            "hedge_ask": h_book.ask_px.to_string(),
+            "ready": ready,
+        }));
+        connected_ports.push((pcfg, p_port, h_port));
+    }
+    let port_refs: Vec<_> = connected_ports
+        .iter()
+        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
+        .collect();
+    validate_live_ports_hl_safety(&port_refs)?;
+    let leverage_error = crate::runtime::venue_port::live::validate_hl_entry_leverage(&port_refs)
+        .await
+        .err()
+        .map(|_| "HL entry leverage unverified");
+    all_ready &= leverage_error.is_none();
+    Ok(serde_json::json!({
+        "hl_entry_leverage_error": leverage_error,
+        "preflight": if all_ready { "OK" } else { "NOT_READY" },
+        "portfolio_id": cfg.portfolio_id,
+        "pair_count": rows.len(),
+        "portfolio_max_notional_usd": cfg.portfolio_max_notional_usd,
+        "max_venue_margin_util": cfg.max_venue_margin_util,
+        "max_venue_leverage": cfg.max_venue_leverage,
+        "venue_equities": venue_equities,
+        "ready_for_live_execution": all_ready,
+        "pairs": rows,
+    }))
+}
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_startup_tests.rs"]
+mod tests;

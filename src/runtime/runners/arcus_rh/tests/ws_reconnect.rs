@@ -299,7 +299,12 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
     let restart_err = ExecutionJournal::check_clean_restart(&cfg.journal_path)
         .expect_err("a missing maker terminal must leave the journal dirty")
         .to_string();
-    assert!(restart_err.contains("unresolved intents"), "{restart_err}");
+    let pending = crate::runtime::RecoveryJournal::inspect_recovery(&cfg.journal_path)
+        .unwrap()
+        .unresolved;
+    assert!(!pending.is_empty());
+    assert!(restart_err.contains(&format!("unresolved intents ({})", pending.len())));
+    assert!(pending.keys().all(|id| !restart_err.contains(id)));
     // The live loop and shutdown verification both consume reconciliation rounds.
     // Which one reaches its limit first depends on when the socket reconnects.
     let reason = missing_terminal.to_string();
@@ -314,8 +319,8 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
             )
         );
         assert!(
-            restart_err.contains(&format!("\"{client_id}\"")),
-            "the unresolved order must still block restart: {restart_err}"
+            pending.contains_key(client_id),
+            "missing unresolved maker intent"
         );
     } else {
         assert_eq!(

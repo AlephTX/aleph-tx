@@ -3,9 +3,10 @@
 
 use super::PairBasisCoordinator;
 use crate::runtime::venue_port::{
-    LegRole, OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus, VenuePort,
+    LegRole, OrderTimeInForce, VenueOrderResult, VenueOrderStatus, VenuePort,
 };
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
+use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::protective_unwind_price;
 use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -18,7 +19,6 @@ async fn prep_leg_for_shutdown<V: VenuePort>(
     port: &V,
     leg: LegRole,
     local_open: bool,
-    dust_qty: Decimal,
     now_ms: u64,
 ) -> Result<Decimal> {
     if local_open {
@@ -45,7 +45,7 @@ async fn prep_leg_for_shutdown<V: VenuePort>(
         "non-authoritative {} account during shutdown flatten",
         leg.as_str()
     );
-    if a0.position_qty.abs() <= dust_qty && a0.open_orders_count == 0 {
+    if a0.position_qty.is_zero() && a0.open_orders_count == 0 {
         return Ok(Decimal::ZERO);
     }
     port.cancel_all()
@@ -64,36 +64,6 @@ async fn prep_leg_for_shutdown<V: VenuePort>(
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
-    pub(super) fn journal_pending(
-        &mut self,
-        leg: LegRole,
-        req: &VenueOrderReq,
-        now_ms: u64,
-    ) -> Result<()> {
-        let Some(journal) = &mut self.journal else {
-            return Ok(());
-        };
-        let venue = match leg {
-            LegRole::Primary => self.cfg.primary.venue.as_str(),
-            LegRole::Hedge => self.cfg.hedge.venue.as_str(),
-        };
-        let kind = if req.reduce_only {
-            "reduce_only"
-        } else {
-            "basis"
-        };
-        journal.append(&ExecutionJournalRecord::IntentPendingCreate {
-            client_id: req.client_order_id.clone(),
-            venue: venue.to_owned(),
-            market_id: 0,
-            side: if req.is_buy { "buy" } else { "sell" }.to_owned(),
-            qty: req.qty.to_string(),
-            price: req.limit_price.to_string(),
-            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
-            kind: Some(kind.to_owned()),
-        })
-    }
-
     pub(in super::super) fn journal_terminal(
         &mut self,
         result: &VenueOrderResult,
@@ -102,21 +72,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let Some(journal) = &mut self.journal else {
             return Ok(());
         };
-        let status = match result.status {
-            VenueOrderStatus::Filled => "filled",
-            VenueOrderStatus::PartialFill => "partial_fill",
-            VenueOrderStatus::Rejected => "rejected",
-            VenueOrderStatus::Resting | VenueOrderStatus::UncertainTimeout => return Ok(()),
-        };
-        journal.append(&ExecutionJournalRecord::IntentTerminal {
-            client_id: result.client_order_id.clone(),
-            order_id: result.exchange_order_id.clone(),
-            status: status.to_owned(),
-            filled_qty: result.filled_qty.to_string(),
-            avg_price: result.avg_fill_price.map(|p| p.to_string()),
-            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
-            positions: None,
-        })
+        if let Some(record) = super::super::dispatch::result_record(result, now_ms) {
+            journal.append(&record)?;
+        }
+        Ok(())
     }
 
     /// Read the freshest available live book for `leg` right before pricing an orphan unwind so
@@ -150,23 +109,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if self.cfg.dry_run || self.halted {
             return Ok(());
         }
-        let p_local_open = self.core.inv_primary().abs() > self.dust_qty;
-        let h_local_open = self.core.inv_hedge().abs() > self.dust_qty;
+        let p_local_open = !self.core.inv_primary().is_zero();
+        let h_local_open = !self.core.inv_hedge().is_zero();
         let (p_prep, h_prep) = tokio::join!(
-            prep_leg_for_shutdown(
-                &self.primary,
-                LegRole::Primary,
-                p_local_open,
-                self.dust_qty,
-                now_ms
-            ),
-            prep_leg_for_shutdown(
-                &self.hedge,
-                LegRole::Hedge,
-                h_local_open,
-                self.dust_qty,
-                now_ms
-            ),
+            prep_leg_for_shutdown(&self.primary, LegRole::Primary, p_local_open, now_ms),
+            prep_leg_for_shutdown(&self.hedge, LegRole::Hedge, h_local_open, now_ms),
         );
         let mut first_err: Option<anyhow::Error> = None;
         let mut p_inv = match p_prep {
@@ -198,7 +145,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let Some(pos) = pos_opt else {
                 continue;
             };
-            if pos.abs() <= self.dust_qty {
+            if pos.is_zero() {
+                continue;
+            }
+            if pos.abs() < step {
+                first_err.get_or_insert_with(|| {
+                    anyhow::anyhow!("{} nonzero residual below reduction step", leg.as_str())
+                });
                 continue;
             }
             let book = match leg {
@@ -239,12 +192,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let res = match self
                 .dispatch_leg(
                     leg,
+                    OrderPurpose::Shutdown,
                     is_buy,
                     qty,
                     limit_px,
                     OrderTimeInForce::Ioc,
                     true,
                     now_ms,
+                    None,
                 )
                 .await
             {
@@ -325,7 +280,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     if st.open_orders_count > 0 {
                         failures.push(format!("{label}_open_orders:{}", st.open_orders_count));
                     }
-                    if st.position_qty.abs() > self.dust_qty {
+                    if !st.position_qty.is_zero() {
                         failures.push(format!("{label}_residual_position:{}", st.position_qty));
                     }
                 }

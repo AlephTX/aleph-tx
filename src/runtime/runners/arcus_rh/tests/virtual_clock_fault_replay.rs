@@ -509,12 +509,11 @@ async fn replay_compound_wave3_incident(seed: u64) -> CompoundReplayOutcome {
     let journal_text = String::from_utf8(journal_bytes.clone()).unwrap();
     assert!(journal_text.contains("\"event\":\"shutdown_unverified\""));
     assert!(journal_text.contains("\"open_orders_arcus\":0"));
-    assert!(
-        ExecutionJournal::check_clean_restart(&cfg.journal_path)
-            .unwrap_err()
-            .to_string()
-            .contains("dirty journal")
-    );
+    ExecutionJournal::check_clean_restart(&cfg.journal_path).unwrap_err();
+    let scan = crate::runtime::RecoveryJournal::inspect_recovery(&cfg.journal_path).unwrap();
+    assert_eq!(scan.unresolved.len(), 2);
+    let pending = [BUY_CID_TICK2, "a-0001-000000000004"];
+    assert!(pending.iter().all(|id| scan.unresolved.contains_key(*id)));
 
     let prior_req_count = server.state.lock().await.seen_paths.len();
     let final_clock_ms = clock.now_unix_ms();
@@ -535,8 +534,8 @@ async fn replay_compound_wave3_incident(seed: u64) -> CompoundReplayOutcome {
     .expect_err("dirty journal must block restart even across UTC day rollover")
     .to_string();
     let restart_barrier_blocked = raw_restart_err.contains("dirty journal")
-        && raw_restart_err.contains(BUY_CID_TICK2)
-        && raw_restart_err.contains("a-0001-000000000004");
+        && raw_restart_err.contains("unresolved intents (2)")
+        && pending.iter().all(|id| !raw_restart_err.contains(id));
     assert!(restart_barrier_blocked, "raw_restart_err={raw_restart_err}");
     assert_eq!(server.state.lock().await.seen_paths.len(), prior_req_count);
     assert_eq!(fs::read(&cfg.journal_path).unwrap(), journal_bytes);
