@@ -32,6 +32,10 @@ pub use shadow::{
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
 };
 
+#[cfg(test)]
+pub(crate) use telemetry::portfolio_open_valuation_window;
+pub(crate) use telemetry::{SiblingBudgetSnapshot, portfolio_notional_entry_block_reason};
+
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
 use crate::runtime::pair_basis_runner::PairBasisRunOptions;
@@ -226,46 +230,6 @@ where
     .await
 }
 
-/// Compute the intersection of valid open-position valuation windows across all portfolio slots.
-/// Returns `None` if any open slot lacks a valid hedge-mid valuation or if windows do not overlap.
-pub(crate) fn portfolio_open_valuation_window<P: VenuePort, H: VenuePort>(
-    coords: &[PairBasisCoordinator<P, H>],
-) -> Option<(u64, u64)> {
-    let mut lo = 0_u64;
-    let mut hi = u64::MAX;
-    for c in coords {
-        let (c_lo, c_hi) = c.open_valuation_valid_window()?;
-        lo = lo.max(c_lo);
-        hi = hi.min(c_hi);
-        if lo > hi {
-            return None;
-        }
-    }
-    Some((lo, hi))
-}
-
-/// Evaluate portfolio-wide open-position valuation freshness and aggregate/venue notional caps
-/// for a candidate entry clip. Fails closed with `stale_open_position_valuation` whenever any
-/// open slot's valuation has expired or is missing at `ts_ms`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn portfolio_notional_entry_block_reason(
-    open_valuation_window: Option<(u64, u64)>,
-    ts_ms: u64,
-    agg_notional: f64,
-    clip: f64,
-    portfolio_max_notional_usd: f64,
-    p_allowed: bool,
-    h_allowed: bool,
-) -> Option<&'static str> {
-    if ts_ms == 0 || !open_valuation_window.is_some_and(|(lo, hi)| ts_ms >= lo && ts_ms <= hi) {
-        return Some("stale_open_position_valuation");
-    }
-    if !(agg_notional + clip <= portfolio_max_notional_usd + 1e-6 && p_allowed && h_allowed) {
-        return Some("portfolio_notional_cap");
-    }
-    None
-}
-
 /// Exchange-agnostic guarded portfolio loop supporting both immediate `shutdown` (`SIGINT`/`SIGTERM`)
 /// and graceful `drain` (`SIGUSR1`, which blocks all new entries while actively managing open slots
 /// until `open_slots == 0` and then exits cleanly with verified `CleanShutdown`).
@@ -448,24 +412,18 @@ where
             if now_ms < slot_retry_after_ms[idx] {
                 continue;
             }
-            let open_valuation_window = portfolio_open_valuation_window(&coords);
-            let agg_notional: f64 = coords
-                .iter()
-                .map(PairBasisCoordinator::open_notional_usd)
-                .sum();
             let clip = coords[idx].config().clip_usd;
             let (p_venue, h_venue) = (
                 coords[idx].config().primary.venue.as_str(),
                 coords[idx].config().hedge.venue.as_str(),
             );
-            let p_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, p_venue);
-            let h_open = telemetry::PortfolioTelemetry::venue_open_notional_usd(&coords, h_venue);
+            let siblings = SiblingBudgetSnapshot::capture(&coords, idx, p_venue, h_venue);
             // Sibling positions and account snapshots cannot change while this slot
-            // has the loop. Sample the latches and time-dependent limits at each gate.
+            // has the loop. Fold the active slot's post-book valuation into each gate check.
             let cooled = |ts| {
                 telemetry.venue_in_cooldown(p_venue, ts) || telemetry.venue_in_cooldown(h_venue, ts)
             };
-            let blocked = |ts| {
+            let blocked = |ts, slot_val| {
                 if shutdown.is_triggered() {
                     return Some("shutdown_signal");
                 }
@@ -486,6 +444,8 @@ where
                 {
                     return Some("portfolio_daily_loss_halt");
                 }
+                let (open_valuation_window, agg_notional, p_open, h_open) =
+                    siblings.with_slot(slot_val);
                 let allowed = |venue, open| {
                     telemetry.venue_allows_entry(
                         venue,
@@ -506,7 +466,7 @@ where
                 )
             };
             match coords[idx]
-                .step_live(&SystemClock, &mut fx_provider, blocked)
+                .step_live_with_valuation(&SystemClock, &mut fx_provider, blocked)
                 .await
             {
                 Ok(outcome) => {

@@ -136,6 +136,126 @@ where
     keys.into_iter().map(|(_, _, idx)| idx).collect()
 }
 
+/// Sibling-only (excluding `slot_idx`) notional and valuation-window snapshot so the active slot
+/// can fold in its freshly sampled post-book valuation at both decision time and pre-send guard time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SiblingBudgetSnapshot {
+    pub(crate) valuation_window: Option<(u64, u64)>,
+    pub(crate) agg_notional: f64,
+    pub(crate) primary_venue_open: f64,
+    pub(crate) hedge_venue_open: f64,
+}
+
+impl SiblingBudgetSnapshot {
+    pub(crate) fn capture<P: VenuePort, H: VenuePort>(
+        coords: &[PairBasisCoordinator<P, H>],
+        slot_idx: usize,
+        primary_venue: &'static str,
+        hedge_venue: &'static str,
+    ) -> Self {
+        let mut lo = 0_u64;
+        let mut hi = u64::MAX;
+        let mut window_ok = true;
+        let mut agg = 0.0_f64;
+        let mut p_open = 0.0_f64;
+        let mut h_open = 0.0_f64;
+        for (j, c) in coords.iter().enumerate() {
+            if j == slot_idx {
+                continue;
+            }
+            if window_ok {
+                match c.open_valuation_valid_window() {
+                    Some((c_lo, c_hi)) => {
+                        lo = lo.max(c_lo);
+                        hi = hi.min(c_hi);
+                        if lo > hi {
+                            window_ok = false;
+                        }
+                    }
+                    None => window_ok = false,
+                }
+            }
+            let n = c.open_notional_usd();
+            agg += n;
+            let cp = c.config().primary.venue.as_str();
+            let ch = c.config().hedge.venue.as_str();
+            if cp == primary_venue || ch == primary_venue {
+                p_open += n;
+            }
+            if cp == hedge_venue || ch == hedge_venue {
+                h_open += n;
+            }
+        }
+        Self {
+            valuation_window: window_ok.then_some((lo, hi)),
+            agg_notional: agg,
+            primary_venue_open: p_open,
+            hedge_venue_open: h_open,
+        }
+    }
+
+    pub(crate) fn with_slot(
+        self,
+        slot_val: crate::strategy::pair_basis::SlotValuation,
+    ) -> (Option<(u64, u64)>, f64, f64, f64) {
+        let combined_win = match (self.valuation_window, slot_val.valid_window) {
+            (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => {
+                let lo = a_lo.max(b_lo);
+                let hi = a_hi.min(b_hi);
+                (lo <= hi).then_some((lo, hi))
+            }
+            _ => None,
+        };
+        (
+            combined_win,
+            self.agg_notional + slot_val.open_notional_usd,
+            self.primary_venue_open + slot_val.open_notional_usd,
+            self.hedge_venue_open + slot_val.open_notional_usd,
+        )
+    }
+}
+
+/// Compute the intersection of valid open-position valuation windows across all portfolio slots.
+/// Returns `None` if any open slot lacks a valid hedge-mid valuation or if windows do not overlap.
+#[cfg(test)]
+pub(crate) fn portfolio_open_valuation_window<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+) -> Option<(u64, u64)> {
+    let mut lo = 0_u64;
+    let mut hi = u64::MAX;
+    for c in coords {
+        let (c_lo, c_hi) = c.open_valuation_valid_window()?;
+        lo = lo.max(c_lo);
+        hi = hi.min(c_hi);
+        if lo > hi {
+            return None;
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Evaluate portfolio-wide open-position valuation freshness and aggregate/venue notional caps
+/// for a candidate entry clip. Fails closed with `stale_open_position_valuation` whenever any
+/// open slot's valuation has expired or is missing at `ts_ms`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn portfolio_notional_entry_block_reason(
+    open_valuation_window: Option<(u64, u64)>,
+    ts_ms: u64,
+    agg_notional: f64,
+    clip: f64,
+    portfolio_max_notional_usd: f64,
+    p_allowed: bool,
+    h_allowed: bool,
+) -> Option<&'static str> {
+    if ts_ms == 0 || !open_valuation_window.is_some_and(|(lo, hi)| ts_ms >= lo && ts_ms <= hi) {
+        return Some("stale_open_position_valuation");
+    }
+    if !(agg_notional + clip <= portfolio_max_notional_usd + 1e-6 && p_allowed && h_allowed) {
+        return Some("portfolio_notional_cap");
+    }
+    None
+}
+
 pub(super) struct PortfolioTelemetry {
     sink: Option<TelemetrySink>,
     venue_accounts: BTreeMap<&'static str, (f64, f64)>,
@@ -270,20 +390,6 @@ impl PortfolioTelemetry {
             return false;
         }
         venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
-    }
-
-    pub(super) fn venue_open_notional_usd<P: VenuePort, H: VenuePort>(
-        coords: &[PairBasisCoordinator<P, H>],
-        venue: &'static str,
-    ) -> f64 {
-        coords
-            .iter()
-            .filter(|c| {
-                c.config().primary.venue.as_str() == venue
-                    || c.config().hedge.venue.as_str() == venue
-            })
-            .map(PairBasisCoordinator::open_notional_usd)
-            .sum()
     }
 
     pub(super) fn record_step_outcome(

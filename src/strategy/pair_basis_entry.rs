@@ -6,19 +6,27 @@ use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook, session_re
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlotValuation {
+    pub(crate) open_notional_usd: f64,
+    pub(crate) valid_window: Option<(u64, u64)>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Inputs {
     pub now_ms: u64,
     pub regime: SessionRegime,
     pub fx: Option<FxQuote>,
-    pub blocked: Option<&'static str>,
 }
 
-pub(super) type Refresh<'a> = dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
+pub(super) type Sample<'a> = dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
+pub(super) type BlockCheck<'a> = dyn FnMut(u64, SlotValuation) -> Option<&'static str> + Send + 'a;
 
 pub(in super::super) struct Guard<'a> {
     pub(super) decision: Inputs,
-    pub(super) refresh: &'a mut Refresh<'a>,
+    pub(super) slot_valuation: SlotValuation,
+    pub(super) sample: &'a mut Sample<'a>,
+    pub(super) check_blocked: &'a mut BlockCheck<'a>,
     pub(super) primary: &'a NormalizedLegBook,
     pub(super) hedge: &'a NormalizedLegBook,
 }
@@ -39,13 +47,13 @@ impl Guard<'_> {
         risk_scale: f64,
         cooldown_until_ms: u64,
     ) -> Result<(), Blocked> {
-        let current = (self.refresh)(audit);
+        let current = (self.sample)(audit);
         let now_ms = current.now_ms;
         let deny = |reason: &str| Blocked {
             reason: reason.to_owned(),
             now_ms,
         };
-        if let Some(reason) = current.blocked {
+        if let Some(reason) = (self.check_blocked)(now_ms, self.slot_valuation) {
             return Err(deny(reason));
         }
         if now_ms < self.decision.now_ms || current.regime != self.decision.regime {
@@ -99,22 +107,35 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub(crate) async fn step_live(
         &mut self,
         clock: &impl Clock,
-        mut fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+        fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
         mut blocked: impl FnMut(u64) -> Option<&'static str> + Send,
     ) -> Result<PairStepOutcome> {
-        self.step_sampled(clock.now_unix_ms(), &mut |audit| {
-            let now_ms = clock.now_unix_ms();
-            Inputs {
-                now_ms,
-                regime: session_regime_at(now_ms),
-                fx: if audit.requires_cross_stablecoin_peg {
-                    fx(&audit.primary_settlement, &audit.hedge_settlement, now_ms)
-                } else {
-                    None
-                },
-                blocked: blocked(now_ms),
-            }
-        })
+        self.step_live_with_valuation(clock, fx, move |ts, _| blocked(ts))
+            .await
+    }
+
+    pub(crate) async fn step_live_with_valuation(
+        &mut self,
+        clock: &impl Clock,
+        mut fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+        mut blocked: impl FnMut(u64, SlotValuation) -> Option<&'static str> + Send,
+    ) -> Result<PairStepOutcome> {
+        self.step_sampled(
+            clock.now_unix_ms(),
+            &mut |audit| {
+                let now_ms = clock.now_unix_ms();
+                Inputs {
+                    now_ms,
+                    regime: session_regime_at(now_ms),
+                    fx: if audit.requires_cross_stablecoin_peg {
+                        fx(&audit.primary_settlement, &audit.hedge_settlement, now_ms)
+                    } else {
+                        None
+                    },
+                }
+            },
+            &mut blocked,
+        )
         .await
     }
 

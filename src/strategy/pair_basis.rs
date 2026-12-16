@@ -10,6 +10,7 @@
 pub(crate) mod dispatch;
 #[path = "pair_basis_exec.rs"]
 mod exec;
+pub(crate) use exec::entry::SlotValuation;
 #[path = "pair_basis_ids.rs"]
 pub(crate) mod ids;
 #[path = "pair_basis_passive.rs"]

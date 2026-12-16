@@ -1,7 +1,7 @@
 //! Execution & fail-closed shutdown coordinator for [`super::PairBasisConfig`].
 
 #[path = "pair_basis_entry.rs"]
-mod entry;
+pub(crate) mod entry;
 #[path = "pair_basis_metrics.rs"]
 mod metrics;
 #[path = "pair_basis_paired.rs"]
@@ -254,6 +254,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
     }
 
+    pub(crate) fn slot_valuation(&self) -> entry::SlotValuation {
+        entry::SlotValuation {
+            open_notional_usd: self.open_notional_usd(),
+            valid_window: self.open_valuation_valid_window(),
+        }
+    }
+
     /// Current gross open notional (USD) on this pair estimated at the latest trusted hedge mid.
     pub fn open_notional_usd(&self) -> f64 {
         let max_qty = self
@@ -324,19 +331,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         regime: SessionRegime,
         allow_new_entry: bool,
     ) -> Result<PairStepOutcome> {
-        self.step_sampled(now_ms, &mut |_| entry::Inputs {
+        self.step_sampled(
             now_ms,
-            regime,
-            fx: fx_quote,
-            blocked: (!allow_new_entry).then_some("portfolio_notional_cap"),
-        })
+            &mut |_| entry::Inputs {
+                now_ms,
+                regime,
+                fx: fx_quote,
+            },
+            &mut |_, _| (!allow_new_entry).then_some("portfolio_notional_cap"),
+        )
         .await
     }
 
     async fn step_sampled(
         &mut self,
         fetch_ms: u64,
-        refresh: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
+        sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
+        check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
     ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
         if self.halted {
@@ -370,12 +381,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         };
 
-        let decision = refresh(&self.audit);
+        let decision = sample(&self.audit);
         let entry::Inputs {
             now_ms,
             regime,
             fx: fx_quote,
-            blocked,
         } = decision;
         let (primary_price_scale, fx_entry_blocked_reason) = self.cfg.resolve_fx_scale(
             self.audit.requires_cross_stablecoin_peg,
@@ -397,6 +407,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &mut self.last_mid,
             &mut self.metrics,
         );
+        let slot_valuation = self.slot_valuation();
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);
@@ -425,7 +436,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     reason: FX_ENTRY_HOLD_REASON
                 }
         ) {
-            if let Some(reason) = blocked {
+            if let Some(reason) = check_blocked(now_ms, slot_valuation) {
                 self.core.clear_undispatched_in_flight();
                 return Ok(PairStepOutcome::Hold {
                     reason: reason.to_owned(),
@@ -525,7 +536,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         now_ms,
                         Some(entry::Guard {
                             decision,
-                            refresh,
+                            slot_valuation,
+                            sample,
+                            check_blocked,
                             primary: &eval_primary,
                             hedge: &hedge_book,
                         }),

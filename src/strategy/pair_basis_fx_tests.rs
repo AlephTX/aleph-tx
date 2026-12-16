@@ -570,3 +570,137 @@ async fn rejected_books_never_prove_readiness_corrupt_valuation_or_bypass_portfo
         Some("portfolio_notional_cap")
     );
 }
+
+#[tokio::test]
+async fn same_slot_revaluation_refreshes_portfolio_and_both_venue_caps_before_entry() {
+    use crate::runtime::pair_basis_portfolio::{
+        SiblingBudgetSnapshot, portfolio_notional_entry_block_reason,
+    };
+    use aleph_domain::VirtualClock;
+
+    const T0: u64 = 1_780_000_000_000;
+    for (label, portfolio_cap, p_venue_cap, h_venue_cap) in [
+        ("portfolio_cap_breached_by_revaluation", 41.0, 100.0, 100.0),
+        (
+            "primary_venue_cap_breached_by_revaluation",
+            100.0,
+            41.0,
+            100.0,
+        ),
+        (
+            "hedge_venue_cap_breached_by_revaluation",
+            100.0,
+            100.0,
+            41.0,
+        ),
+    ] {
+        let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+        let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+        let mut cfg = mk_cfg(arcus.clone(), xyz.clone(), false);
+        cfg.max_notional_usd = 60.0;
+        cfg.max_total_notional_usd = 60.0;
+        let p = SimVenuePort::new(arcus, 500.0).unwrap();
+        let h = SimVenuePort::new(xyz, 500.0).unwrap();
+        p.set_book(book(T0, "99.98", "100.00"));
+        h.set_book(book(T0, "100.20", "100.22"));
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1000.0, utc_day_from_ms(T0), None)
+                .unwrap();
+        let fx = |now| Some(FxQuote::new(1.0, 1.0, now));
+        let opened = coord.step(T0, fx(T0), SessionRegime::UsRth).await.unwrap();
+        assert!(
+            matches!(
+                opened,
+                PairStepOutcome::PairedExecuted { kind: "enter", .. }
+            ),
+            "{label}: {opened:?}"
+        );
+
+        let at = T0 + 100;
+        let old_open = coord.open_notional_usd();
+        let siblings = SiblingBudgetSnapshot::capture(
+            std::slice::from_ref(&coord),
+            0,
+            coord.config().primary.venue.as_str(),
+            coord.config().hedge.venue.as_str(),
+        );
+        // Price rallies +10%: old valuation ($19.9418) + $20 <= $41, refreshed ($21.9318) + $20 > $41.
+        assert!(old_open + 20.0 <= 41.0, "{label}: old_open={old_open}");
+        p.set_book(book(at, "109.98", "110.00"));
+        h.set_book(book(at, "110.20", "110.22"));
+        let before = p.submitted_orders().len() + h.submitted_orders().len();
+        let outcome = coord
+            .step_live_with_valuation(
+                &VirtualClock::new(at),
+                |_, _, now| fx(now),
+                |now, slot_val| {
+                    let (win, agg, p_open, h_open) = siblings.with_slot(slot_val);
+                    portfolio_notional_entry_block_reason(
+                        win,
+                        now,
+                        agg,
+                        20.0,
+                        portfolio_cap,
+                        p_open + 20.0 <= p_venue_cap + 1e-6,
+                        h_open + 20.0 <= h_venue_cap + 1e-6,
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            PairStepOutcome::Hold {
+                reason: "portfolio_notional_cap".to_owned()
+            },
+            "{label}: refreshed same-slot valuation must block over-cap scale-in"
+        );
+        assert_eq!(
+            p.submitted_orders().len() + h.submitted_orders().len(),
+            before,
+            "{label}: zero orders may be submitted"
+        );
+        assert!(
+            coord.open_notional_usd() > 21.0 && coord.open_notional_usd() < 23.0,
+            "{label}: open_notional_usd should reflect refreshed mid without added exposure: {}",
+            coord.open_notional_usd()
+        );
+
+        // Open-position paired exit at the higher price still executes cleanly even under tight cap.
+        let t_exit = at + 100;
+        p.set_book(book(t_exit, "110.15", "110.17"));
+        h.set_book(book(t_exit, "110.00", "110.02"));
+        let exited = coord
+            .step_live_with_valuation(
+                &VirtualClock::new(t_exit),
+                |_, _, now| fx(now),
+                |now, slot_val| {
+                    let (win, agg, p_open, h_open) = siblings.with_slot(slot_val);
+                    portfolio_notional_entry_block_reason(
+                        win,
+                        now,
+                        agg,
+                        20.0,
+                        portfolio_cap,
+                        p_open + 20.0 <= p_venue_cap + 1e-6,
+                        h_open + 20.0 <= h_venue_cap + 1e-6,
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(exited, PairStepOutcome::PairedExecuted { kind: "exit", .. }),
+            "{label}: open-position exit must remain unblocked: {exited:?}"
+        );
+        assert!(
+            p.position() < Decimal::new(199, 3),
+            "{label}: position should reduce"
+        );
+        assert_eq!(
+            p.position() + h.position(),
+            Decimal::ZERO,
+            "{label}: legs remain delta-neutral"
+        );
+    }
+}
