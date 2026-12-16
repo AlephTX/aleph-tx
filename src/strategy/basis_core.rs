@@ -872,6 +872,13 @@ pub struct BasisMarketContext<'a> {
     pub session_regime_override: Option<SessionRegime>,
     /// External entry gate that clears entry persistence while leaving risk reductions available.
     pub entry_block_reason: Option<&'static str>,
+    /// Quote-admission gate (e.g. time regression, same-ms conflict, or duplicate original-receipt
+    /// expiry) that short-circuits new entries and non-timeout refresh checks while preserving
+    /// Priority 0/1 emergency reductions and timeout exits.
+    pub quote_block_reason: Option<&'static str>,
+    /// True when the hedge quote alone failed order/freshness validation so `hedge_mid_history`
+    /// must not ingest it (primary-only blocks keep valid hedge samples flowing).
+    pub hedge_quote_blocked: bool,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1286,13 +1293,50 @@ impl BasisCoreEngine {
         }
     }
 
-    fn dual_refresh_ok(&self, primary_rx_ms: u64, hedge_rx_ms: u64) -> bool {
+    /// Record a validated hedge mid price into the toxicity jump-velocity history window.
+    pub fn record_hedge_mid_sample(&mut self, now_ms: u64, hm: f64) {
+        if !self.config.toxicity_guard.enabled
+            || self.config.toxicity_guard.jump_window_ms == 0
+            || self.config.toxicity_guard.max_hedge_abs_move_bps <= 0.0
+            || !hm.is_finite()
+            || hm <= 0.0
+        {
+            return;
+        }
+        let cutoff = now_ms.saturating_sub(self.config.toxicity_guard.jump_window_ms);
+        while let Some(&(ts, _)) = self.hedge_mid_history.front() {
+            if ts < cutoff {
+                self.hedge_mid_history.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self
+            .hedge_mid_history
+            .back()
+            .is_some_and(|&(ts, _)| ts > now_ms)
+        {
+            self.hedge_mid_history.clear();
+        }
+        if self
+            .hedge_mid_history
+            .back()
+            .is_some_and(|&(ts, _)| ts == now_ms)
+        {
+            self.hedge_mid_history.pop_back();
+        }
+        self.hedge_mid_history.push_back((now_ms, hm));
+    }
+
+    fn dual_refresh_ok(&self, primary_rx_ms: u64, hedge_rx_ms: u64, quotes_ordered: bool) -> bool {
         if !self.config.post_trade_refresh_lock
             || (self.last_trade_primary_rx_ms == 0 && self.last_trade_hedge_rx_ms == 0)
         {
             return true;
         }
-        primary_rx_ms > self.last_trade_primary_rx_ms && hedge_rx_ms > self.last_trade_hedge_rx_ms
+        quotes_ordered
+            && primary_rx_ms > self.last_trade_primary_rx_ms
+            && hedge_rx_ms > self.last_trade_hedge_rx_ms
     }
 
     fn ladder_add_penalty_bp(&self, abs_pos_usd: f64) -> f64 {
@@ -1437,7 +1481,7 @@ impl BasisCoreEngine {
             reference_oracle_px,
             regime,
         } = inp;
-        if ctx.entry_block_reason.is_some() {
+        if ctx.entry_block_reason.is_some() || ctx.quote_block_reason.is_some() {
             self.reset_persist();
         }
         if self.in_flight {
@@ -1445,7 +1489,23 @@ impl BasisCoreEngine {
                 reason: "in_flight",
             };
         }
+        let hedge_mid_trusted = !ctx.hedge_quote_blocked
+            && !matches!(
+                ctx.quote_block_reason,
+                Some(
+                    "hedge_book_time_regressed"
+                        | "hedge_book_same_ms_conflict"
+                        | "stale_hedge_book"
+                )
+            );
         if let Some(reason) = self.config.book_problem(now_ms, primary, hedge) {
+            if hedge_mid_trusted
+                && self.config.hedge_book_problem(now_ms, hedge).is_none()
+                && let (Some(hb), Some(ha)) = (hedge.bid_px.to_f64(), hedge.ask_px.to_f64())
+                && ha > 0.0
+            {
+                self.record_hedge_mid_sample(now_ms, 0.5 * (hb + ha));
+            }
             self.reset_persist();
             return BasisCoreAction::Hold { reason };
         }
@@ -1589,35 +1649,13 @@ impl BasisCoreEngine {
         }
 
         let combined_spread_bps = (((pa - pb) / pm + (ha - hb) / hm) * 1e4).max(0.0);
-        if self.config.toxicity_guard.enabled
-            && self.config.toxicity_guard.jump_window_ms > 0
-            && self.config.toxicity_guard.max_hedge_abs_move_bps > 0.0
-        {
-            let cutoff = now_ms.saturating_sub(self.config.toxicity_guard.jump_window_ms);
-            while let Some(&(ts, _)) = self.hedge_mid_history.front() {
-                if ts < cutoff {
-                    self.hedge_mid_history.pop_front();
-                } else {
-                    break;
-                }
-            }
-            if self
-                .hedge_mid_history
-                .back()
-                .is_some_and(|&(ts, _)| ts > now_ms)
-            {
-                self.hedge_mid_history.clear();
-            }
-            if self
-                .hedge_mid_history
-                .back()
-                .is_some_and(|&(ts, _)| ts == now_ms)
-            {
-                self.hedge_mid_history.pop_back();
-            }
-            self.hedge_mid_history.push_back((now_ms, hm));
+        if hedge_mid_trusted {
+            self.record_hedge_mid_sample(now_ms, hm);
         }
-        let kalman_snap = if let Some(kalman) = self.kalman.as_mut() {
+        let kalman_snap = if ctx.quote_block_reason.is_none()
+            && ctx.entry_block_reason.is_none()
+            && let Some(kalman) = self.kalman.as_mut()
+        {
             let basis_bps = (pm / hm - 1.0) * 1e4;
             let snap = kalman.observe(now_ms, basis_bps, combined_spread_bps, regime);
             self.last_kalman_snapshot = Some(snap);
@@ -1628,7 +1666,11 @@ impl BasisCoreEngine {
 
         let edge_pos_bp = (hb / pa - 1.0) * 1e4;
         let edge_neg_bp = (pb / ha - 1.0) * 1e4;
-        let refresh_ok = self.dual_refresh_ok(primary.receipt_ms, hedge.receipt_ms);
+        let refresh_ok = self.dual_refresh_ok(
+            primary.receipt_ms,
+            hedge.receipt_ms,
+            ctx.quote_block_reason.is_none(),
+        );
 
         // Priority 1: Paired exit (NEVER blocked by oracle divergence).
         if self.inv_primary.abs() > self.dust_qty {
@@ -1742,6 +1784,10 @@ impl BasisCoreEngine {
         }
 
         // Priority 2: Paired entry under strict drawdown, oracle, lease, refresh, and cap gates.
+        if let Some(reason) = ctx.quote_block_reason {
+            self.reset_persist();
+            return BasisCoreAction::Hold { reason };
+        }
         let brake_scale = daily_loss.risk_scale();
         if brake_scale <= 0.0 {
             self.reset_persist();

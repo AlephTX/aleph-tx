@@ -67,6 +67,21 @@ fn leg_source_problem(
     None
 }
 
+fn single_leg_book_problem(
+    now_ms: u64,
+    book: &NormalizedLegBook,
+    max_age_ms: u64,
+    skew_ms: u64,
+    errs: &LegBookErrors,
+) -> Option<&'static str> {
+    if now_ms == 0 {
+        return Some("invalid_eval_time");
+    }
+    leg_quote_problem(book, errs)
+        .or_else(|| leg_receipt_problem(now_ms, book, max_age_ms, errs))
+        .or_else(|| leg_source_problem(now_ms, book, max_age_ms, skew_ms, errs))
+}
+
 impl BasisCoreConfig {
     /// Validate primary and hedge books sharing field-level predicates with
     /// [`BasisCoreConfig::hedge_book_problem`] while preserving multi-error priority order
@@ -119,6 +134,22 @@ impl BasisCoreConfig {
             })
     }
 
+    /// Validate primary-leg price/size/receipt/source freshness using the shared field-level
+    /// predicates from [`BasisCoreConfig::book_problem`] independently of hedge-leg status.
+    pub fn primary_book_problem(
+        &self,
+        now_ms: u64,
+        primary: &NormalizedLegBook,
+    ) -> Option<&'static str> {
+        single_leg_book_problem(
+            now_ms,
+            primary,
+            self.max_primary_book_age_ms,
+            self.max_venue_clock_skew_ms,
+            &PRIMARY_BOOK_ERRORS,
+        )
+    }
+
     /// Validate hedge-leg price/size/receipt/source freshness using the shared field-level
     /// predicates from [`BasisCoreConfig::book_problem`] so open-position valuation rejects
     /// stale/invalid books independently of primary-leg or cross-stablecoin FX outages.
@@ -127,27 +158,13 @@ impl BasisCoreConfig {
         now_ms: u64,
         hedge: &NormalizedLegBook,
     ) -> Option<&'static str> {
-        if now_ms == 0 {
-            return Some("invalid_eval_time");
-        }
-        leg_quote_problem(hedge, &HEDGE_BOOK_ERRORS)
-            .or_else(|| {
-                leg_receipt_problem(
-                    now_ms,
-                    hedge,
-                    self.max_hedge_book_age_ms,
-                    &HEDGE_BOOK_ERRORS,
-                )
-            })
-            .or_else(|| {
-                leg_source_problem(
-                    now_ms,
-                    hedge,
-                    self.max_hedge_book_age_ms,
-                    self.max_venue_clock_skew_ms,
-                    &HEDGE_BOOK_ERRORS,
-                )
-            })
+        single_leg_book_problem(
+            now_ms,
+            hedge,
+            self.max_hedge_book_age_ms,
+            self.max_venue_clock_skew_ms,
+            &HEDGE_BOOK_ERRORS,
+        )
     }
 }
 

@@ -512,7 +512,11 @@ def campaign_parquet_files(
         if camp_dir is None:
             continue
         with os.scandir(camp_dir) as shard_it:
-            shard_names = sorted(e.name for e in shard_it if e.name.endswith(".parquet"))
+            shard_names = sorted(
+                e.name
+                for e in shard_it
+                if not e.name.startswith(".") and e.name.endswith(".parquet")
+            )
         for shard_name in shard_names:
             fp_path = camp_dir / shard_name
             fp = str(fp_path)
@@ -537,6 +541,7 @@ def campaign_parquet_files(
                 or rel.parts[3] != expected_venue_dir
                 or rel.parts[4] not in allowed_date_parts
                 or rel.parts[5] != expected_campaign_dir
+                or rel.parts[6].startswith(".")
                 or not rel.parts[6].endswith(".parquet")
             ):
                 raise ValueError(

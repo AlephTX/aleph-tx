@@ -43,7 +43,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     seq_counter: u64,
     halted: bool,
     entry_cooldown_until_ms: u64,
-    last_mid: metrics::TrustedMidQuote,
+    book_order: metrics::BookOrderState,
     metrics: PairBasisMetrics,
 }
 
@@ -172,7 +172,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             seq_counter: 0,
             halted: false,
             entry_cooldown_until_ms: 0,
-            last_mid: metrics::TrustedMidQuote::default(),
+            book_order: metrics::BookOrderState::default(),
             metrics: PairBasisMetrics::default(),
         })
     }
@@ -244,7 +244,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if !self.has_open_position() {
             return Some((0, u64::MAX));
         }
-        self.last_mid.valid_window(self.core.config())
+        self.book_order.last_mid.valid_window(self.core.config())
     }
 
     pub fn open_valuation_fresh_at(&self, now_ms: u64) -> bool {
@@ -270,8 +270,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .max(self.core.inv_hedge().abs())
             .to_f64()
             .unwrap_or(0.0);
-        if max_qty > 0.0 && self.last_mid.mid_px.is_finite() && self.last_mid.mid_px > 0.0 {
-            max_qty * self.last_mid.mid_px
+        if max_qty > 0.0
+            && self.book_order.last_mid.mid_px.is_finite()
+            && self.book_order.last_mid.mid_px > 0.0
+        {
+            max_qty * self.book_order.last_mid.mid_px
         } else {
             0.0
         }
@@ -356,42 +359,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
-        let fetch_ms = decision_now();
-        let (p_book_res, h_book_res) = tokio::join!(
-            self.primary.fetch_book(fetch_ms),
-            self.hedge.fetch_book(fetch_ms)
-        );
-        let raw_primary = match p_book_res {
-            Ok(book) => book,
-            Err(err) => {
-                // Even when primary fetch fails, validate any successfully fetched hedge book
-                // against the post-fetch decision clock so sibling slots never act on stale
-                // cross-slot valuation. Never count as a valid two-leg observation.
-                if let Ok(hedge_book) = h_book_res {
-                    metrics::record_trusted_hedge_valuation(
-                        self.core.config(),
-                        decision_now(),
-                        &hedge_book,
-                        &mut self.last_mid,
-                    );
-                }
-                self.core.reset_persist();
-                self.metrics.book_errors += 1;
-                return Ok(PairStepOutcome::Hold {
-                    reason: format!("primary_book_error:{err}"),
-                });
-            }
-        };
-        let hedge_book = match h_book_res {
-            Ok(book) => book,
-            Err(err) => {
-                self.core.reset_persist();
-                self.metrics.book_errors += 1;
-                return Ok(PairStepOutcome::Hold {
-                    reason: format!("hedge_book_error:{err}"),
-                });
-            }
-        };
+        let (mut raw_primary, mut hedge_book) =
+            match self.fetch_both_books_or_hold(&decision_now).await {
+                Ok(books) => books,
+                Err(reason) => return Ok(PairStepOutcome::Hold { reason }),
+            };
 
         let decision = sample(&self.audit);
         let entry::Inputs {
@@ -399,6 +371,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             regime,
             fx: fx_quote,
         } = decision;
+        let admission = metrics::admit_raw_books(
+            self.core.config(),
+            now_ms,
+            &raw_primary,
+            &hedge_book,
+            &mut self.book_order,
+        );
+        if let Some(eff_rx) = admission.primary_effective_receipt_ms {
+            raw_primary.receipt_ms = eff_rx;
+        }
+        if let Some(eff_rx) = admission.hedge_effective_receipt_ms {
+            hedge_book.receipt_ms = eff_rx;
+        }
         let (primary_price_scale, fx_entry_blocked_reason) = self.cfg.resolve_fx_scale(
             self.audit.requires_cross_stablecoin_peg,
             fx_quote,
@@ -415,11 +400,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             now_ms,
             &eval_primary,
             &hedge_book,
+            admission.entry_block_reason.is_none(),
             fx_entry_blocked_reason.is_none(),
-            &mut self.last_mid,
             &mut self.metrics,
         );
         let slot_valuation = self.slot_valuation();
+        let fx_block_reason = fx_entry_blocked_reason
+            .as_ref()
+            .map(|_| FX_ENTRY_HOLD_REASON);
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);
@@ -434,9 +422,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 regime,
             },
             BasisMarketContext {
-                entry_block_reason: fx_entry_blocked_reason
-                    .as_ref()
-                    .map(|_| FX_ENTRY_HOLD_REASON),
+                entry_block_reason: fx_block_reason,
+                quote_block_reason: admission.entry_block_reason,
+                hedge_quote_blocked: admission.hedge_quote_blocked,
                 ..BasisMarketContext::default()
             },
         );
@@ -553,6 +541,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             check_blocked,
                             primary: &eval_primary,
                             hedge: &hedge_book,
+                            primary_effective_receipt_ms: admission
+                                .primary_effective_receipt_ms
+                                .unwrap_or(0),
+                            hedge_effective_receipt_ms: admission
+                                .hedge_effective_receipt_ms
+                                .unwrap_or(0),
                         }),
                     )
                     .await?;

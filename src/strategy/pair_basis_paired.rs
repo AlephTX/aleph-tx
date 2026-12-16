@@ -31,11 +31,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => (first_signed, second_signed),
             LegRole::Hedge => (second_signed, first_signed),
         };
+        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.valid_receipt_ms);
+        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.valid_receipt_ms);
         self.core.reconcile_positions(
             self.core.inv_primary() + dp,
             self.core.inv_hedge() + dh,
-            primary_rx_ms,
-            hedge_rx_ms,
+            p_rx,
+            h_rx,
             now_ms,
         );
     }
@@ -106,8 +108,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => (self.core.inv_primary() + delta, self.core.inv_hedge()),
             LegRole::Hedge => (self.core.inv_primary(), self.core.inv_hedge() + delta),
         };
+        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.valid_receipt_ms);
+        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.valid_receipt_ms);
         self.core
-            .reconcile_positions(p_inv, h_inv, primary_rx_ms, hedge_rx_ms, now_ms);
+            .reconcile_positions(p_inv, h_inv, p_rx, h_rx, now_ms);
         Ok(PairStepOutcome::SingleLegReduced {
             leg,
             filled: res.filled_qty,
@@ -445,7 +449,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             first_leg,
             use_passive_first_leg,
             (leg1.filled_qty, second_filled, first_leg_unwound),
-            (leg1.avg_fill_price, second_avg_px, self.last_mid.mid_px),
+            (
+                leg1.avg_fill_price,
+                second_avg_px,
+                self.book_order.last_mid.mid_px,
+            ),
         );
         self.metrics.total_est_fees_usd += est_fee_usd;
         if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {

@@ -1767,6 +1767,81 @@ sys.exit(0)
                 self.assertFalse((pc["systemd_dir"] / "aleph-tx-pair-basis.service").exists())
                 self.assertEqual(os.readlink(pc["runtime_systemd_dir"] / "aleph-tx-pair-basis.service"), "/dev/null")
 
+    def test_first_install_crash_after_verified_and_staging_removal_recovers_on_same_release_only(
+        self,
+    ) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+
+            r1 = "20261203-bbbbbbbbbbbb"
+            r2 = "20261204-cccccccccccc"
+            self.assertEqual(self._install(p, env, r1, sha="a").returncode, 0)
+            dir1 = p["opt_root"] / "releases" / r1
+            self.assertTrue((dir1 / ".verified").is_file())
+            self.assertFalse((dir1 / ".staging").exists())
+            self.assertFalse((p["opt_root"] / ".pending_install").exists())
+
+            # Simulate crash right after writing .verified & removing .staging, leaving .pending_install behind.
+            (p["opt_root"] / ".pending_install").write_text(r1 + "\n", encoding="utf-8")
+
+            # 1) Different release MUST stay blocked and preserve .pending_install.
+            diff_rel = self._install(p, env, r2, sha="b")
+            self.assertNotEqual(diff_rel.returncode, 0)
+            self.assertIn("Incomplete first install", diff_rel.stderr)
+            self.assertTrue((p["opt_root"] / ".pending_install").is_file())
+
+            # 2) Same release with mismatched metadata MUST fail and preserve .pending_install.
+            bad_meta = self._install(p, env, r1, sha="f")
+            self.assertNotEqual(bad_meta.returncode, 0)
+            self.assertTrue((p["opt_root"] / ".pending_install").is_file())
+
+            # 3) Same release while service status is stale MUST fail and preserve .pending_install.
+            mode_file.write_text("stale_release_id", encoding="utf-8")
+            bad_health = self._install(p, env, r1, sha="a")
+            self.assertNotEqual(bad_health.returncode, 0)
+            self.assertTrue((p["opt_root"] / ".pending_install").is_file())
+            mode_file.write_text("ok", encoding="utf-8")
+
+            # 4) Same release with corrupt archived unit MUST fail and preserve .pending_install.
+            pb_unit = dir1 / "systemd" / "aleph-tx-pair-basis.service"
+            orig_pb = pb_unit.read_bytes()
+            pb_unit.unlink()
+            bad_arch = self._install(p, env, r1, sha="a")
+            self.assertNotEqual(bad_arch.returncode, 0)
+            self.assertTrue((p["opt_root"] / ".pending_install").is_file())
+            pb_unit.write_bytes(orig_pb)
+
+            # 5) Same release with intact artifacts & healthy service completes cleanup and unlocks upgrades!
+            rec = self._install(p, env, r1, sha="a")
+            self.assertEqual(rec.returncode, 0, rec.stderr)
+            self.assertFalse((p["opt_root"] / ".pending_install").exists())
+            up = self._install(p, env, r2, sha="b")
+            self.assertEqual(up.returncode, 0, up.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r2)
+
+            # 6) Genuine incomplete first install without .staging or .verified/current STILL fails closed!
+            with exec_safe_tempdir() as tmp2:
+                p2 = self._prepare_fixture(Path(tmp2))
+                m2 = Path(tmp2) / "mode.txt"
+                m2.write_text("ok", encoding="utf-8")
+                env2 = self._base_env(p2, m2)
+                env2["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+                d_inc = p2["opt_root"] / "releases" / r1
+                d_inc.mkdir(parents=True)
+                (d_inc / "release.json").write_text(
+                    json.dumps({"id": r1, "source_sha256": "a" * 64, "base_commit": "c" * 12}) + "\n",
+                    encoding="utf-8",
+                )
+                (p2["opt_root"] / ".pending_install").write_text(r1 + "\n", encoding="utf-8")
+                inc_res = self._install(p2, env2, r1, sha="a")
+                self.assertNotEqual(inc_res.returncode, 0)
+                self.assertIn("cannot be resumed", inc_res.stderr)
+                self.assertTrue((p2["opt_root"] / ".pending_install").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

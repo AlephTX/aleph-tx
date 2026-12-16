@@ -29,6 +29,8 @@ pub(in super::super) struct Guard<'a> {
     pub(super) check_blocked: &'a mut BlockCheck<'a>,
     pub(super) primary: &'a NormalizedLegBook,
     pub(super) hedge: &'a NormalizedLegBook,
+    pub(super) primary_effective_receipt_ms: u64,
+    pub(super) hedge_effective_receipt_ms: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,21 +70,40 @@ impl Guard<'_> {
         if let Some(reason) = core.book_problem(now_ms, self.primary, self.hedge) {
             return Err(deny(reason));
         }
+        for (eff_receipt_ms, max_age_ms, reason) in [
+            (
+                self.primary_effective_receipt_ms,
+                core.max_primary_book_age_ms,
+                "stale_primary_book",
+            ),
+            (
+                self.hedge_effective_receipt_ms,
+                core.max_hedge_book_age_ms,
+                "stale_hedge_book",
+            ),
+        ] {
+            if eff_receipt_ms == 0
+                || eff_receipt_ms > now_ms
+                || now_ms.saturating_sub(eff_receipt_ms) > max_age_ms
+            {
+                return Err(deny(reason));
+            }
+        }
         let limits = &cfg.toxicity_guard;
         if limits.enabled {
-            for (limit, book, reason) in [
+            for (limit, eff_receipt_ms, reason) in [
                 (
                     limits.max_entry_primary_age_ms,
-                    self.primary,
+                    self.primary_effective_receipt_ms,
                     "toxicity_stale_entry_primary",
                 ),
                 (
                     limits.max_entry_hedge_age_ms,
-                    self.hedge,
+                    self.hedge_effective_receipt_ms,
                     "toxicity_stale_entry_hedge",
                 ),
             ] {
-                if limit > 0 && now_ms.saturating_sub(book.receipt_ms) > limit {
+                if limit > 0 && now_ms.saturating_sub(eff_receipt_ms) > limit {
                     return Err(deny(reason));
                 }
             }
@@ -104,6 +125,51 @@ impl Guard<'_> {
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub(super) async fn fetch_both_books_or_hold(
+        &mut self,
+        decision_now: &impl Fn() -> u64,
+    ) -> std::result::Result<(NormalizedLegBook, NormalizedLegBook), String> {
+        let fetch_ms = decision_now();
+        let (p_book_res, h_book_res) = tokio::join!(
+            self.primary.fetch_book(fetch_ms),
+            self.hedge.fetch_book(fetch_ms)
+        );
+        let raw_primary = match p_book_res {
+            Ok(book) => book,
+            Err(err) => {
+                if let Ok(hedge_book) = h_book_res {
+                    let h_now = decision_now();
+                    if let Some(hm) = metrics::record_surviving_hedge_quote(
+                        self.core.config(),
+                        h_now,
+                        &hedge_book,
+                        &mut self.book_order,
+                    ) {
+                        self.core.record_hedge_mid_sample(h_now, hm);
+                    }
+                }
+                self.core.reset_persist();
+                self.metrics.book_errors += 1;
+                return Err(format!("primary_book_error:{err}"));
+            }
+        };
+        let hedge_book = match h_book_res {
+            Ok(book) => book,
+            Err(err) => {
+                metrics::record_primary_quote(
+                    self.core.config(),
+                    decision_now(),
+                    &raw_primary,
+                    &mut self.book_order.primary_quote,
+                );
+                self.core.reset_persist();
+                self.metrics.book_errors += 1;
+                return Err(format!("hedge_book_error:{err}"));
+            }
+        };
+        Ok((raw_primary, hedge_book))
+    }
+
     pub(crate) async fn step_live(
         &mut self,
         clock: &impl Clock,

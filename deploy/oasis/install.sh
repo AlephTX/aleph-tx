@@ -241,7 +241,7 @@ activate_release() {
     rollback_on_failure "systemctl restart exited $?"
   check_active_release "$release" || rollback_on_failure "active services or release identity"
   write_release_marker "$dest/.verified" "$release"
-  run_priv rm -f "$dest/.staging" "$root/.pending_rollback" "$root/.pending_install"
+  run_priv rm -f "$root/.pending_rollback" "$root/.pending_install" "$dest/.staging"
   printf 'Verified release %s.\n' "$release"
 }
 
@@ -284,6 +284,17 @@ if [[ -f "$root/.pending_install" ]]; then
   fi
   if [[ -f "$dest/.staging" && $(cat "$dest/.staging") == "$release" ]] && has_unit_archive "$dest"; then
     activate_release
+    exit 0
+  fi
+  if [[ ! -e "$dest/.staging" && -L "$root/current" ]] &&
+     [[ "$(readlink -f "$root/current")" == "$(readlink -f "$dest")" ]] &&
+     has_verified_release_markers "$release"; then
+    verify_release_sha256sums "$dest" || exit 1
+    verify_release_ldd "$dest" || exit 1
+    validate_unit_archive "$dest" "$systemd_dir" || exit 1
+    check_active_release "$release" || exit 1
+    run_priv rm -f "$root/.pending_install"
+    printf 'Verified current release %s.\n' "$release"
     exit 0
   fi
   printf 'Incomplete first install %s cannot be resumed (missing staged unit archive).\n' "$release" >&2

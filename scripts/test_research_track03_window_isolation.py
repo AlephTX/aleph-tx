@@ -1093,6 +1093,70 @@ class Track03WindowIsolationTests(unittest.TestCase):
                 self.assertEqual(m_isf.call_count, 0)
                 self.assertEqual(m_open.call_count, 0)
 
+    def test_campaign_parquet_files_excludes_hidden_dotfiles_and_appledouble_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lakehouse"
+            cid = "tokyo-crypto-20261122T200004Z-w18"
+            camp = _mk_campaign(root, "lighter", "2026-11-22", cid)
+            good = camp / "p.parquet"
+            dot_copy = camp / ".p-copy.parquet"
+            apple_double = camp / "._p.parquet"
+            good.write_bytes(b"ok")
+            dot_copy.write_bytes(b"hidden")
+            apple_double.write_bytes(b"mac")
+
+            got = lg.campaign_parquet_files(
+                root, "bbo_quotes", "lighter", "2026-11-22", cid, expected_window="w18"
+            )
+            self.assertEqual(got, [str(good.resolve())])
+            self.assertFalse(any(Path(p).name.startswith(".") for p in got))
+
+            # Visible symlink pointing to a hidden dotfile inside the same partition MUST also be rejected!
+            sneaky = camp / "visible_alias.parquet"
+            sneaky.symlink_to(dot_copy)
+            try:
+                with self.assertRaises(ValueError):
+                    lg.campaign_parquet_files(
+                        root, "bbo_quotes", "lighter", "2026-11-22", cid, expected_window="w18"
+                    )
+            finally:
+                sneaky.unlink()
+
+            # End-to-end multivenue read_parquet SQL query check via fake duckdb module
+            queries: list[str] = []
+
+            class _FakeCursor:
+                def fetchall(self) -> list[object]:
+                    return []
+
+                def fetchone(self) -> tuple[int, None, None, int]:
+                    return (0, None, None, 0)
+
+            class _FakeConn:
+                def execute(self, sql: str, *_args: object) -> _FakeCursor:
+                    queries.append(sql)
+                    return _FakeCursor()
+
+                def close(self) -> None:
+                    pass
+
+            fake_duckdb = mock.MagicMock()
+            fake_duckdb.connect.return_value = _FakeConn()
+            with mock.patch.dict(sys.modules, {"duckdb": fake_duckdb}):
+                mv.run_duckdb_multivenue_eval(
+                    root,
+                    split="selection_dev",
+                    window_ids=["w18"],
+                    domains=("crypto",),
+                    symbols=("BTC",),
+                )
+            parquet_queries = [q for q in queries if "read_parquet" in q]
+            self.assertGreater(len(parquet_queries), 0)
+            joined = "\n".join(parquet_queries)
+            self.assertIn("p.parquet", joined)
+            self.assertNotIn(".p-copy.parquet", joined)
+            self.assertNotIn("._p.parquet", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
