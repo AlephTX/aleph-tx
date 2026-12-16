@@ -70,9 +70,20 @@ write_release_marker() {
     run_priv mv -f "$1.tmp" "$1"
 }
 
+is_masked_unit() {
+  local path=$1 target
+  [[ -L "$path" ]] || return 1
+  target=$(readlink "$path" 2>/dev/null || true)
+  [[ "$target" == "/dev/null" ]] && return 0
+  [[ "$(readlink -f "$path" 2>/dev/null || true)" == "/dev/null" ]]
+}
+
 restore_unit_archive() {
   local target=$1 outgoing=$2 unit
   for unit in "${managed_units[@]}"; do
+    if is_masked_unit "$systemd_dir/$unit"; then
+      continue
+    fi
     if [[ -f "$target/systemd/$unit" ]]; then
       run_priv install -m 0644 "$target/systemd/$unit" "$systemd_dir/" || return 1
     elif [[ -n "$outgoing" && -f "$outgoing/systemd/$unit" && -f "$systemd_dir/$unit" ]] &&

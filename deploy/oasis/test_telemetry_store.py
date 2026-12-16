@@ -1467,8 +1467,14 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             fake.chmod(0o700)
             for rc, props, allowed in [
                 (0, "LoadState=loaded\nActiveState=inactive", True),
+                (0, "LoadState=loaded\nActiveState=failed", True),
+                (0, "LoadState=masked\nActiveState=inactive", True),
+                (0, "LoadState=masked\nActiveState=failed", True),
                 (4, "LoadState=not-found\nActiveState=inactive", True),
                 (0, "ActiveState=active\nLoadState=loaded", False),
+                (0, "LoadState=masked\nActiveState=active", False),
+                (0, "LoadState=masked\nActiveState=deactivating", False),
+                (1, "LoadState=masked\nActiveState=inactive", False),
                 (1, "", False), (0, "", False),
                 (1, "LoadState=loaded\nActiveState=inactive", False),
             ]:
@@ -1477,6 +1483,97 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 result = subprocess.run(["bash", str(Path(__file__).with_name("check-stopped-units.sh")), "synthetic"],
                                         env=env, capture_output=True)
                 self.assertEqual(result.returncode == 0, allowed, (rc,props))
+
+    def test_restore_unit_archive_preserves_masked_units_and_updates_active_units(self):
+        import os
+        import shutil
+        import subprocess
+        import sys
+
+        oasis_dir = Path(__file__).resolve().parent
+        with _exec_safe_tempdir() as tmp:
+            root = Path(tmp)
+            sysd = root / "systemd"
+            sysd.mkdir()
+            rel_old = root / "releases" / "20261215-aaaaaaaaaaaa"
+            rel_new = root / "releases" / "20261216-bbbbbbbbbbbb"
+            (rel_old / "systemd").mkdir(parents=True)
+            (rel_new / "systemd").mkdir(parents=True)
+
+            # Retired units are masked to /dev/null; pair-basis + core units are regular files.
+            (sysd / "aleph-tx-live.service").symlink_to("/dev/null")
+            (sysd / "aleph-tx-arcus-xyz.service").symlink_to("/dev/null")
+            (sysd / "aleph-tx-pair-basis.service").write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+            (sysd / "aleph-tx-feeder.service").write_text("[Unit]\nDescription=old-feeder\n", encoding="utf-8")
+            (sysd / "aleph-tx-monitor.service").write_text("[Unit]\nDescription=old-monitor\n", encoding="utf-8")
+
+            for rel, tag in ((rel_old, "old"), (rel_new, "new")):
+                for unit in (
+                    "aleph-tx-live.service",
+                    "aleph-tx-arcus-xyz.service",
+                    "aleph-tx-pair-basis.service",
+                    "aleph-tx-feeder.service",
+                    "aleph-tx-monitor.service",
+                ):
+                    (rel / "systemd" / unit).write_text(f"[Unit]\nDescription={tag}-{unit}\n", encoding="utf-8")
+
+            # Remove arcus-xyz from rel_old to also exercise the rollback elif removal branch against a mask.
+            (rel_old / "systemd" / "aleph-tx-arcus-xyz.service").unlink()
+
+            cmd = (
+                f'set -euo pipefail; '
+                f'systemd_dir="{sysd}"; '
+                f'run_priv() {{ "$@"; }}; '
+                f'source "{oasis_dir / "release-state.sh"}"; '
+                f'restore_unit_archive "{rel_new}" "{rel_old}"; '
+                f'restore_unit_archive "{rel_old}" "{rel_new}"'
+            )
+            subprocess.run(["bash", "-c", cmd], check=True)
+
+            # Masked retired units must remain symlinks to /dev/null and never be unmasked or deleted.
+            for retired in ("aleph-tx-live.service", "aleph-tx-arcus-xyz.service"):
+                unit_path = sysd / retired
+                self.assertTrue(unit_path.is_symlink(), f"{retired} was unmasked!")
+                self.assertEqual(os.readlink(unit_path), "/dev/null")
+
+            # Active unmasked units must be updated by restore_unit_archive.
+            self.assertIn("old-aleph-tx-pair-basis.service", (sysd / "aleph-tx-pair-basis.service").read_text())
+            self.assertIn("old-aleph-tx-feeder.service", (sysd / "aleph-tx-feeder.service").read_text())
+
+            # Verify rollback.sh fallback check (without sibling check-stopped-units.sh) also handles masked states.
+            standalone_dir = root / "standalone"
+            standalone_dir.mkdir()
+            shutil.copy2(oasis_dir / "rollback.sh", standalone_dir / "rollback.sh")
+            shutil.copy2(oasis_dir / "release-state.sh", standalone_dir / "release-state.sh")
+            (rel_old / ".verified").write_text(f"{rel_old.name}\n", encoding="utf-8")
+            (rel_old / "release.json").write_text(json.dumps({"id": rel_old.name}), encoding="utf-8")
+            (root / "current").symlink_to(rel_new)
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_ctl = fake_bin / "systemctl"
+            fake_ctl.write_text('#!/bin/sh\nprintf "%s\\n" "$PROPERTY_REPLY"\nexit "$PROPERTY_RC"\n', encoding="utf-8")
+            fake_ctl.chmod(0o700)
+
+            for props, ok in [
+                ("LoadState=masked\nActiveState=inactive", True),
+                ("LoadState=masked\nActiveState=active", False),
+            ]:
+                env = {
+                    **os.environ,
+                    "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+                    "ALEPH_ROOT": str(root),
+                    "ALEPH_PYTHON_BIN": sys.executable,
+                    "PROPERTY_RC": "0",
+                    "PROPERTY_REPLY": props,
+                }
+                proc = subprocess.run(
+                    ["bash", str(standalone_dir / "rollback.sh"), "--dry-run"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode == 0, ok, (props, proc.stdout, proc.stderr))
 
     def test_prune_telemetry_dir_verifies_ingest_offsets_before_unlink(self):
         import os

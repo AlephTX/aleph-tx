@@ -300,6 +300,9 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
     if [[ ! -e "$prev_release/systemd" ]]; then
       archive=$(run_priv mktemp -d "$prev_release/.systemd.XXXXXXXX")
       for unit in "${managed_units[@]}"; do
+        if is_masked_unit "$systemd_dir/$unit"; then
+          continue
+        fi
         if [[ -f "$systemd_dir/$unit" ]]; then
           run_priv install -m 0644 "$systemd_dir/$unit" "$archive/"
         fi
@@ -311,6 +314,9 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
     fi
     has_unit_archive "$prev_release" || { printf 'Incomplete legacy unit archive.\n' >&2; exit 1; }
     for unit in "${managed_units[@]}"; do
+      if is_masked_unit "$systemd_dir/$unit"; then
+        continue
+      fi
       if [[ -e "$systemd_dir/$unit" || -e "$prev_release/systemd/$unit" ]]; then
         cmp -s "$systemd_dir/$unit" "$prev_release/systemd/$unit" ||
           { printf 'Legacy unit archive differs from installed %s.\n' "$unit" >&2; exit 1; }

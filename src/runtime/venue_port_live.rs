@@ -293,26 +293,26 @@ pub(crate) fn compute_arcus_order_vwap(
     if order_id.trim().is_empty() || expected_filled <= Decimal::ZERO {
         return None;
     }
-    let mut seen_trades = std::collections::HashSet::new();
-    let mut total_qty = Decimal::ZERO;
-    let mut total_notional = Decimal::ZERO;
-    for fill in fills {
-        if fill.order_id != order_id || fill.market_id != market_id {
-            continue;
-        }
-        if fill.trade_id.trim().is_empty() || !seen_trades.insert(fill.trade_id.as_str()) {
-            continue;
-        }
-        if fill.size <= Decimal::ZERO || fill.price <= Decimal::ZERO {
+    let mut seen = std::collections::HashMap::new();
+    let (mut side, mut qty, mut notional) = (None, Decimal::ZERO, Decimal::ZERO);
+    for fill in fills
+        .iter()
+        .filter(|f| f.order_id == order_id && f.market_id == market_id)
+    {
+        let same = !fill.trade_id.trim().is_empty() && fill.side == *side.get_or_insert(fill.side);
+        if !same || fill.size <= Decimal::ZERO || fill.price <= Decimal::ZERO {
             return None;
         }
-        total_qty += fill.size;
-        total_notional += fill.size * fill.price;
+        if let Some(prev) = seen.insert(fill.trade_id.as_str(), fill) {
+            if (prev.size, prev.price) != (fill.size, fill.price) {
+                return None;
+            }
+            continue;
+        }
+        qty = qty.checked_add(fill.size)?;
+        notional = notional.checked_add(fill.size.checked_mul(fill.price)?)?;
     }
-    if total_qty != expected_filled || total_qty <= Decimal::ZERO {
-        return None;
-    }
-    Some(total_notional / total_qty)
+    (qty == expected_filled).then(|| notional.checked_div(qty))?
 }
 
 /// Fail-closed parser for Hyperliquid market position rows: malformed or duplicate rows error.

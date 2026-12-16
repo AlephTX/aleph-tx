@@ -454,3 +454,43 @@ mod recovery {
         ));
     }
 }
+
+#[test]
+fn arcus_order_vwap_is_order_independent_even_with_conflicting_evidence() {
+    use crate::exchanges::arcus::Fill;
+    use ArcusSide::{Buy, Sell};
+    let fill = |id: &str, size: Decimal, price: Decimal, side| Fill {
+        trade_id: id.into(),
+        order_id: "o".into(),
+        client_id: None,
+        market_id: 42,
+        side,
+        size,
+        price,
+        fee: Decimal::ZERO,
+        role: "taker".into(),
+        created_at: 1,
+    };
+    let d = Decimal::from;
+    for (other, qty, expected) in [
+        (fill("a", d(1), d(100), Buy), d(1), Some(d(100))),
+        (fill("b", d(1), d(104), Buy), d(2), Some(d(102))),
+        (fill("b", d(1), d(104), Buy), d(3), None),
+        (fill("a", d(1), d(104), Buy), d(1), None),
+        (fill("a", d(2), d(100), Buy), d(1), None),
+        (fill("a", d(1), d(100), Sell), d(1), None),
+        (fill("b", d(1), d(104), Sell), d(2), None),
+        (fill(" ", d(1), d(100), Buy), d(1), None),
+        (fill("b", Decimal::MAX, d(2), Buy), Decimal::MAX, None),
+    ] {
+        let mut rows = [fill("a", d(1), d(100), Buy), other];
+        for _ in 0..2 {
+            assert_eq!(
+                compute_arcus_order_vwap(&rows, "o", 42, qty),
+                expected,
+                "failed order independence for {rows:?}"
+            );
+            rows.reverse();
+        }
+    }
+}
