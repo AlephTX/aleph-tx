@@ -1695,7 +1695,9 @@ impl BasisCoreEngine {
                 .as_ref()
                 .zip(kalman_snap.as_ref())
                 .is_some_and(|(k, s)| k.should_time_stop(s, hold_ms));
-            let timed_out = hold_ms >= self.config.max_hold_ms || kalman_time_stop;
+            let kalman_cfg = self.config.kalman_basis;
+            let cap_ms = kalman_cfg.map_or(u64::MAX, |c| c.max_hold_ms_cap);
+            let timed_out = hold_ms >= self.config.max_hold_ms.min(cap_ms) || kalman_time_stop;
             let close_edge_bp = if pos_sign > 0 {
                 edge_neg_bp
             } else {

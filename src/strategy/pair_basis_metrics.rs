@@ -6,6 +6,8 @@ use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
 use crate::strategy::pair_basis::{PairBasisConfig, PairBasisMetrics};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 /// Last validated hedge-leg mid price and original freshness timestamps used for open-position valuation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,7 +63,6 @@ impl BookContentSnapshot {
 
 #[derive(Debug, Clone)]
 struct TradedSourcePin {
-    source_ms: u64,
     valid_receipt_ms: u64,
     max_receipt_ms: u64,
     content: BookContentSnapshot,
@@ -72,9 +73,10 @@ struct TradedSourcePin {
 ///
 /// Strictly separates `valid_receipt_ms` (first local receipt time for `source_ms`, governing
 /// freshness expiry) from `max_receipt_ms` (highest local receipt time seen across accepted frames,
-/// governing receipt-order monotonicity). Also holds an optional `traded_pin` for an unwind book
-/// that priced a live order while its `source_ms` was future-skewed (untrusted for `self.source_ms`
-/// until it enters skew tolerance, yet pinned to its original unwind receipt & content if re-polled).
+/// governing receipt-order monotonicity). Also retains `traded_pins` keyed by future-skewed
+/// `source_ms` for unwind books that priced live orders (untrusted for `self.source_ms` until they
+/// enter skew tolerance, yet pinned to their original unwind receipt & content if re-polled, and
+/// pruned once `self.source_ms` advances past them).
 #[derive(Debug, Clone, Default)]
 pub(super) struct LegQuoteState {
     pub(super) source_ms: u64,
@@ -82,7 +84,7 @@ pub(super) struct LegQuoteState {
     pub(super) max_receipt_ms: u64,
     content: Option<BookContentSnapshot>,
     same_source_conflicted: bool,
-    traded_pin: Option<TradedSourcePin>,
+    traded_pins: BTreeMap<u64, TradedSourcePin>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +111,10 @@ impl LegQuoteState {
     /// is re-polled, [`Self::observe`] promotes the pin using its original unwind `receipt_ms` and
     /// snapshot content so duplicates/conflicts cannot bypass refresh or freshness expiry checks.
     pub(super) fn pin_traded_unwind_book(&mut self, book: &NormalizedLegBook) {
-        if book.source_ms == 0 || (self.source_ms > 0 && book.source_ms < self.source_ms) {
+        if book.source_ms == 0
+            || book.receipt_ms == 0
+            || (self.source_ms > 0 && book.source_ms < self.source_ms)
+        {
             return;
         }
         let snap = BookContentSnapshot::from_book(book);
@@ -122,18 +127,17 @@ impl LegQuoteState {
             }
             return;
         }
-        match &mut self.traded_pin {
-            Some(pin) if pin.source_ms == book.source_ms => {
-                if book.receipt_ms >= pin.max_receipt_ms {
-                    pin.max_receipt_ms = book.receipt_ms;
-                    if pin.content != snap {
-                        pin.conflicted = true;
-                    }
+        match self.traded_pins.entry(book.source_ms) {
+            Entry::Occupied(mut entry) => {
+                let pin = entry.get_mut();
+                if pin.content != snap {
+                    pin.conflicted = true;
                 }
+                pin.valid_receipt_ms = pin.valid_receipt_ms.min(book.receipt_ms);
+                pin.max_receipt_ms = pin.max_receipt_ms.max(book.receipt_ms);
             }
-            slot => {
-                *slot = Some(TradedSourcePin {
-                    source_ms: book.source_ms,
+            Entry::Vacant(entry) => {
+                entry.insert(TradedSourcePin {
                     valid_receipt_ms: book.receipt_ms,
                     max_receipt_ms: book.receipt_ms,
                     content: snap,
@@ -151,22 +155,23 @@ impl LegQuoteState {
         if has_prior && (book.source_ms < self.source_ms || book.receipt_ms < self.max_receipt_ms) {
             return LegQuoteOrder::TimeRegressed;
         }
-        if let Some(pin) = self
-            .traded_pin
-            .as_ref()
-            .filter(|p| p.source_ms == book.source_ms)
-        {
+        if let Some(pin) = self.traded_pins.get(&book.source_ms) {
             if book.receipt_ms < pin.max_receipt_ms {
                 return LegQuoteOrder::TimeRegressed;
             }
-            let pin = self.traded_pin.take().expect("checked traded_pin");
+            let pin = self
+                .traded_pins
+                .remove(&book.source_ms)
+                .expect("checked traded_pins entry");
             let snap = BookContentSnapshot::from_book(book);
-            self.source_ms = pin.source_ms;
+            self.source_ms = book.source_ms;
             self.valid_receipt_ms = pin.valid_receipt_ms;
             self.max_receipt_ms = self
                 .max_receipt_ms
                 .max(pin.max_receipt_ms)
                 .max(book.receipt_ms);
+            self.traded_pins
+                .retain(|&src_ms, _| src_ms > self.source_ms);
             let same = !pin.conflicted && pin.content == snap;
             self.content = Some(pin.content);
             self.same_source_conflicted = !same;
@@ -179,16 +184,11 @@ impl LegQuoteState {
             };
         }
         if !has_prior || book.source_ms > self.source_ms {
-            if self
-                .traded_pin
-                .as_ref()
-                .is_some_and(|p| book.source_ms > p.source_ms)
-            {
-                self.traded_pin = None;
-            }
             self.source_ms = book.source_ms;
             self.valid_receipt_ms = book.receipt_ms;
             self.max_receipt_ms = book.receipt_ms;
+            self.traded_pins
+                .retain(|&src_ms, _| src_ms > self.source_ms);
             self.content = Some(BookContentSnapshot::from_book(book));
             self.same_source_conflicted = false;
             return LegQuoteOrder::Fresh {

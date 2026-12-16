@@ -317,3 +317,128 @@ fn traded_unwind_pin_preserves_original_receipt_without_poisoning_lower_clean_so
         LegQuoteOrder::SameSourceConflict
     );
 }
+
+#[test]
+fn multiple_traded_unwind_pins_preserve_all_future_sources_and_prune_on_advance() {
+    let cfg = test_core_cfg();
+    let mut state = LegQuoteState::default();
+    let mut last = TrustedMidQuote::default();
+
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_400,
+            &mk_book(10_400, 10_400, 10000, 10002),
+            &mut state,
+            &mut last,
+        ),
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms: 10_400
+        }
+    );
+
+    // Zero receipt/source pins are ignored cleanly.
+    let mut zero_rx = mk_book(11_300, 10_500, 10001, 10003);
+    zero_rx.receipt_ms = 0;
+    let mut zero_src = mk_book(11_300, 10_500, 10001, 10003);
+    zero_src.source_ms = 0;
+    state.pin_traded_unwind_book(&zero_rx);
+    state.pin_traded_unwind_book(&zero_src);
+    assert!(state.traded_pins.is_empty());
+
+    // Pin two ascending future-skewed unwind books (11_300 then 11_700) plus an out-of-order
+    // middle pin (11_500): NONE may overwrite another.
+    state.pin_traded_unwind_book(&mk_book(11_300, 10_500, 10010, 10012));
+    state.pin_traded_unwind_book(&mk_book(11_700, 11_050, 10020, 10022));
+    state.pin_traded_unwind_book(&mk_book(11_500, 11_100, 10015, 10017));
+    assert_eq!(state.traded_pins.len(), 3);
+
+    // Promoting the earliest pin (11_300) preserves original effective_receipt_ms=10_500
+    // and keeps higher pins (11_500, 11_700) intact.
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_500,
+            &mk_book(11_300, 11_500, 10010, 10012),
+            &mut state,
+            &mut last,
+        ),
+        LegQuoteOrder::SameSourceDuplicate {
+            effective_receipt_ms: 10_500
+        }
+    );
+    assert_eq!(state.source_ms, 11_300);
+    assert_eq!(state.traded_pins.len(), 2);
+
+    // Advancing via a clean quote (11_600) prunes passed pin (11_500) while keeping 11_700.
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_600,
+            &mk_book(11_600, 11_600, 10018, 10020),
+            &mut state,
+            &mut last,
+        ),
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms: 11_600
+        }
+    );
+    assert_eq!(state.traded_pins.len(), 1);
+    assert!(state.traded_pins.contains_key(&11_700));
+    // Re-polling pruned 11_500 is now rejected as TimeRegressed (< 11_600).
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_650,
+            &mk_book(11_500, 11_650, 10015, 10017),
+            &mut state,
+            &mut last,
+        ),
+        LegQuoteOrder::TimeRegressed
+    );
+
+    // Re-polling surviving 11_700 still hits its original pin (effective_receipt_ms=11_050)
+    // and leaves traded_pins empty afterward.
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_750,
+            &mk_book(11_700, 11_750, 10020, 10022),
+            &mut state,
+            &mut last,
+        ),
+        LegQuoteOrder::SameSourceDuplicate {
+            effective_receipt_ms: 11_050
+        }
+    );
+    assert!(state.traded_pins.is_empty());
+
+    // Duplicate-source unwind with conflicting content marks the pin conflicted while preserving
+    // the earliest valid_receipt_ms and highest max_receipt_ms.
+    let mut s_dup = LegQuoteState::default();
+    let mut l_dup = TrustedMidQuote::default();
+    s_dup.pin_traded_unwind_book(&mk_book(12_000, 11_200, 10010, 10012));
+    s_dup.pin_traded_unwind_book(&mk_book(12_000, 11_100, 10030, 10032));
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_900,
+            &mk_book(12_000, 11_199, 10010, 10012),
+            &mut s_dup,
+            &mut l_dup,
+        ),
+        LegQuoteOrder::TimeRegressed
+    );
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_900,
+            &mk_book(12_000, 11_900, 10010, 10012),
+            &mut s_dup,
+            &mut l_dup,
+        ),
+        LegQuoteOrder::SameSourceConflict
+    );
+    assert_eq!(s_dup.valid_receipt_ms, 11_100);
+    assert!(s_dup.traded_pins.is_empty());
+}
