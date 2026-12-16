@@ -340,12 +340,32 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 let live_rec_book = self
                     .fetch_fresh_leg_book_for_unwind(rec_leg, unwind_ms)
                     .await;
-                if let Some(ref b) = live_rec_book
-                    && b.receipt_ms <= unwind_ms
-                {
-                    match rec_leg {
-                        LegRole::Primary => rec_primary_rx = rec_primary_rx.max(b.receipt_ms),
-                        LegRole::Hedge => rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms),
+                if let Some(ref b) = live_rec_book {
+                    let order = match rec_leg {
+                        LegRole::Primary => metrics::record_primary_quote(
+                            self.core.config(),
+                            unwind_ms,
+                            b,
+                            &mut self.book_order.primary_quote,
+                        ),
+                        LegRole::Hedge => {
+                            let (order, hm) = metrics::record_surviving_hedge_quote(
+                                self.core.config(),
+                                unwind_ms,
+                                b,
+                                &mut self.book_order,
+                            );
+                            if let Some(hm) = hm {
+                                self.core.record_hedge_mid_sample(unwind_ms, hm);
+                            }
+                            order
+                        }
+                    };
+                    if order != metrics::LegQuoteOrder::InvalidBook {
+                        match rec_leg {
+                            LegRole::Primary => rec_primary_rx = rec_primary_rx.max(b.receipt_ms),
+                            LegRole::Hedge => rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms),
+                        }
                     }
                 }
                 let unwind_book = live_rec_book.as_ref().unwrap_or(fallback_book);

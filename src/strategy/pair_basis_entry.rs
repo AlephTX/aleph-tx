@@ -139,7 +139,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             Err(err) => {
                 if let Ok(hedge_book) = h_book_res {
                     let h_now = decision_now();
-                    if let Some(hm) = metrics::record_surviving_hedge_quote(
+                    if let (_, Some(hm)) = metrics::record_surviving_hedge_quote(
                         self.core.config(),
                         h_now,
                         &hedge_book,

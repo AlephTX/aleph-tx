@@ -267,14 +267,15 @@ fn effective_receipt_ms(order: LegQuoteOrder) -> Option<u64> {
     }
 }
 
-/// Record a surviving hedge book during a primary-leg fetch error and return its mid price when
-/// the hedge quote is valid and ordered for jump-velocity tracking.
+/// Record a single-leg hedge book (during a primary-leg fetch error or hedge orphan unwind) and
+/// return `(order, trusted_mid)` where `trusted_mid` is `Some(hm)` iff the hedge quote is ordered
+/// and fresh within `max_hedge_book_age_ms` for jump-velocity tracking.
 pub(super) fn record_surviving_hedge_quote(
     core_cfg: &BasisCoreConfig,
     now_ms: u64,
     hedge_book: &NormalizedLegBook,
     state: &mut BookOrderState,
-) -> Option<f64> {
+) -> (LegQuoteOrder, Option<f64>) {
     let h_order = record_trusted_hedge_quote(
         core_cfg,
         now_ms,
@@ -282,16 +283,19 @@ pub(super) fn record_surviving_hedge_quote(
         &mut state.hedge_quote,
         &mut state.last_mid,
     );
-    check_leg_entry_admission(
+    let hm = check_leg_entry_admission(
         h_order,
         now_ms,
         core_cfg.max_hedge_book_age_ms,
         &HEDGE_ADMISSION_REASONS,
     )
-    .ok()?;
-    let (hb, ha) = (hedge_book.bid_px.to_f64()?, hedge_book.ask_px.to_f64()?);
-    let hm = 0.5 * (hb + ha);
-    (hb.is_finite() && ha.is_finite() && ha > 0.0 && hm.is_finite() && hm > 0.0).then_some(hm)
+    .ok()
+    .and_then(|_| {
+        let (hb, ha) = (hedge_book.bid_px.to_f64()?, hedge_book.ask_px.to_f64()?);
+        let hm = 0.5 * (hb + ha);
+        (hb.is_finite() && ha.is_finite() && ha > 0.0 && hm.is_finite() && hm > 0.0).then_some(hm)
+    });
+    (h_order, hm)
 }
 
 /// Evaluate raw primary and hedge books for monotonic order, update hedge valuation, and return
