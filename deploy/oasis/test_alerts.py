@@ -13,19 +13,36 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-import monitor
-from alerts import (
-    CRITICAL,
-    WARNING,
-    Alerter,
-    DeadManHeartbeat,
-    evaluate,
-    notify_unit_failure,
-    parse_heartbeat_interval,
-    redact_url_origin,
-)
-from alerts import main as alerts_main
-from telemetry_store import TelemetryStore
+if __package__:
+    from . import alerts as alerts_mod
+    from . import monitor
+    from .alerts import (
+        CRITICAL,
+        WARNING,
+        Alerter,
+        DeadManHeartbeat,
+        evaluate,
+        notify_unit_failure,
+        parse_heartbeat_interval,
+        redact_url_origin,
+    )
+    from .alerts import main as alerts_main
+    from .telemetry_store import TelemetryStore
+else:
+    import alerts as alerts_mod
+    import monitor
+    from alerts import (
+        CRITICAL,
+        WARNING,
+        Alerter,
+        DeadManHeartbeat,
+        evaluate,
+        notify_unit_failure,
+        parse_heartbeat_interval,
+        redact_url_origin,
+    )
+    from alerts import main as alerts_main
+    from telemetry_store import TelemetryStore
 
 DAY_MS = 86_400_000
 DAY_START = 20_000 * DAY_MS
@@ -875,7 +892,7 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
 
     def test_heartbeat_rejects_non_http_schemes_and_clears_inflight_in_finally(self):
         for bad_url in ("file:///etc/hosts", "ftp://example.com/ping", "javascript://secret-token"):
-            with mock.patch("alerts.urlopen") as mock_urlopen:
+            with mock.patch.object(alerts_mod, "urlopen") as mock_urlopen:
                 with self.assertRaisesRegex(ValueError, "unsupported heartbeat scheme"):
                     DeadManHeartbeat._send(bad_url, 1.0)
                 mock_urlopen.assert_not_called()

@@ -6,7 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from telemetry_store import SCHEMA, SESSION_MIGRATIONS, TelemetryStore
+if __package__:
+    from .telemetry_store import SCHEMA, SESSION_MIGRATIONS, TelemetryStore
+else:
+    from telemetry_store import SCHEMA, SESSION_MIGRATIONS, TelemetryStore
 
 
 class BasisFillIntegrityTest(unittest.TestCase):

@@ -716,6 +716,19 @@ ref_exchange_ids = [2]
             self.assertTrue(rep_masked["passed"], rep_masked["violations"])
             self.assertIn("aleph-tx-masked.service", rep_masked["scanned"]["dormant_units"])
 
+            # Zero-byte regular file mask (systemd.unit(5)) with leftover drop-in must also stay dormant.
+            zero_masked = sysd / "aleph-tx-zero-masked.service"
+            zero_masked.write_bytes(b"")
+            zero_dropin = sysd / "aleph-tx-zero-masked.service.d"
+            zero_dropin.mkdir(parents=True, exist_ok=True)
+            (zero_dropin / "99-override.conf").write_text(
+                f"[Service]\nExecStart=/opt/aleph-tx/current/bin/x --canary {etc}/missing.toml\n",
+                encoding="utf-8",
+            )
+            rep_zero = preflight_node.run_preflight_node(etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib)
+            self.assertTrue(rep_zero["passed"], rep_zero["violations"])
+            self.assertIn("aleph-tx-zero-masked.service", rep_zero["scanned"]["dormant_units"])
+
             # Dangling unit symlink reports structured violation rather than crashing.
             dangling = sysd / "aleph-tx-dangling.service"
             dangling.symlink_to(Path(td) / "nonexistent.service")

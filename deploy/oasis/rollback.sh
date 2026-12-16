@@ -119,13 +119,6 @@ if ! is_verified_release "$release"; then
   exit 1
 fi
 
-unit_count=0
-for unit in "${managed_units[@]}"; do
-  if [[ -f "$target/systemd/$unit" ]]; then
-    unit_count=$((unit_count+1))
-  fi
-done
-
 check_stopped_units() {
   if [[ -x "$script_dir/check-stopped-units.sh" || -f "$script_dir/check-stopped-units.sh" ]]; then
     bash "$script_dir/check-stopped-units.sh"
@@ -154,6 +147,16 @@ check_stopped_units() {
 }
 
 check_stopped_units
+verify_unit_mask_guards
+
+unit_count=0
+for unit in "${managed_units[@]}"; do
+  guard_rc=0
+  unit_mask_guard "$unit" || guard_rc=$?
+  if [[ "$guard_rc" -eq 1 && -f "$target/systemd/$unit" ]]; then
+    unit_count=$((unit_count+1))
+  fi
+done
 
 if [[ "$dry_run" -eq 1 ]]; then
   printf '[dry-run] target=%s\n' "$target"

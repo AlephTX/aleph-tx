@@ -1,6 +1,8 @@
 use super::*;
-use crate::runtime::pair_basis_portfolio::build_shm_ports;
-use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+use crate::runtime::pair_basis_portfolio::{build_hybrid_book_ports, build_shm_ports};
+use crate::runtime::venue_port::adapters::{
+    HybridBookPort, PublicRestBookPort, SimOrderOutcome, SimVenuePort,
+};
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_domain::MonotonicNs;
@@ -192,6 +194,13 @@ async fn shadow_and_live_fx_parity_across_fresh_loss_stale_depeg_and_recovery() 
     assert_eq!(single_shadow.metrics().signals_enter, 0);
     assert_eq!(port_shadow.metrics().signals_enter, 0);
     assert_eq!(live_ref.metrics().signals_enter, 0);
+    // Invalid FX tick must NOT record valid observations or pollute best_long_primary_edge_bp with unscaled 20bp.
+    assert_eq!(single_shadow.metrics().valid_observations, 0);
+    assert_eq!(port_shadow.metrics().valid_observations, 0);
+    assert_eq!(live_ref.metrics().valid_observations, 0);
+    assert_eq!(single_shadow.metrics().best_long_primary_edge_bp, 0.0);
+    assert_eq!(port_shadow.metrics().best_long_primary_edge_bp, 0.0);
+    assert_eq!(live_ref.metrics().best_long_primary_edge_bp, 0.0);
     assert_eq!(s_last.as_deref(), Some("missing_cross_stablecoin_fx_quote"));
     assert_eq!(p_last.as_deref(), Some("missing_cross_stablecoin_fx_quote"));
 
@@ -255,17 +264,24 @@ async fn shadow_and_live_fx_parity_across_fresh_loss_stale_depeg_and_recovery() 
         out_l,
         PairStepOutcome::PairedExecuted { kind: "enter", .. }
     ));
+    let expected_scaled_edge_bp = ((100.0 - 99.85) / 99.85) * 10_000.0; // ~15.0225 bp
+    assert_eq!(single_shadow.metrics().valid_observations, 1);
+    assert_eq!(port_shadow.metrics().valid_observations, 1);
+    assert_eq!(live_ref.metrics().valid_observations, 1);
     assert!(
-        (single_shadow.metrics().best_long_primary_edge_bp
-            - live_ref.metrics().best_long_primary_edge_bp)
-            .abs()
-            < 1e-9
+        (single_shadow.metrics().best_long_primary_edge_bp - expected_scaled_edge_bp).abs() < 1e-4,
+        "single={}",
+        single_shadow.metrics().best_long_primary_edge_bp
     );
     assert!(
-        (port_shadow.metrics().best_long_primary_edge_bp
-            - live_ref.metrics().best_long_primary_edge_bp)
-            .abs()
-            < 1e-9
+        (port_shadow.metrics().best_long_primary_edge_bp - expected_scaled_edge_bp).abs() < 1e-4,
+        "port={}",
+        port_shadow.metrics().best_long_primary_edge_bp
+    );
+    assert!(
+        (live_ref.metrics().best_long_primary_edge_bp - expected_scaled_edge_bp).abs() < 1e-4,
+        "live={}",
+        live_ref.metrics().best_long_primary_edge_bp
     );
     assert!(s_last.is_none() && p_last.is_none());
 
@@ -524,13 +540,14 @@ async fn shadow_same_stablecoin_skips_peg_feed_and_assume_parity_excludes_readin
     ));
     assert!(reasons.is_empty() && last.is_none());
 
+    // Zero-observation shadow run cannot claim readiness even without --assume-fx-parity.
     let same_cfg = mk_pair_cfg(
         "same_ccy",
         mk_spec(VenueKind::TradeXyz, "xyz:NVDA", Some("USDC")),
         mk_spec(VenueKind::Entropy, "io:NVDA", Some("USDC")),
         true,
     );
-    let r_ok = run_single_shadow_with_options(
+    let r_zero = run_single_shadow_with_options(
         same_cfg.clone(),
         ShadowOptions {
             duration_secs: 0,
@@ -540,9 +557,10 @@ async fn shadow_same_stablecoin_skips_peg_feed_and_assume_parity_excludes_readin
     )
     .await
     .unwrap();
-    assert_eq!(r_ok.fx_source, "not_required");
-    assert!(!r_ok.assume_fx_parity);
-    assert!(r_ok.readiness_eligible);
+    assert_eq!(r_zero.fx_source, "not_required");
+    assert_eq!(r_zero.valid_observations, 0);
+    assert!(!r_zero.assume_fx_parity);
+    assert!(!r_zero.readiness_eligible);
 
     let r_diag = run_single_shadow_with_options(
         same_cfg,
@@ -556,6 +574,68 @@ async fn shadow_same_stablecoin_skips_peg_feed_and_assume_parity_excludes_readin
     .unwrap();
     assert!(r_diag.assume_fx_parity);
     assert!(!r_diag.readiness_eligible);
+
+    // Portfolio report ranks slots with valid observations ahead of unobserved slots and
+    // requires valid_observations > 0 on every slot + !assume_fx_parity for readiness_eligible.
+    let unobserved_slot = PortfolioShadowSlotReport {
+        pair_id: "unobserved_high_raw".into(),
+        primary: "arcus:NVDA-USD".into(),
+        hedge: "tradexyz:xyz:NVDA".into(),
+        rt_taker_fee_bps: 3.15,
+        best_edge_bp: 0.0,
+        fx_block_reasons: BTreeMap::from([("missing_cross_stablecoin_fx_quote".into(), 1)]),
+        last_fx_block_reason: Some("missing_cross_stablecoin_fx_quote".into()),
+        metrics: PairBasisMetrics {
+            ticks: 1,
+            valid_observations: 0,
+            fx_blocks: 1,
+            ..Default::default()
+        },
+        primary_shm_hits: 0,
+        primary_rest_fallbacks: 0,
+        hedge_shm_hits: 0,
+        hedge_rest_fallbacks: 0,
+    };
+    let observed_slot = PortfolioShadowSlotReport {
+        pair_id: "observed_valid".into(),
+        primary: "tradexyz:xyz:NVDA".into(),
+        hedge: "entropy:io:NVDA".into(),
+        rt_taker_fee_bps: 1.80,
+        best_edge_bp: -2.0,
+        fx_block_reasons: BTreeMap::new(),
+        last_fx_block_reason: None,
+        metrics: PairBasisMetrics {
+            ticks: 1,
+            valid_observations: 1,
+            ..Default::default()
+        },
+        primary_shm_hits: 1,
+        primary_rest_fallbacks: 0,
+        hedge_shm_hits: 1,
+        hedge_rest_fallbacks: 0,
+    };
+    let partial = build_portfolio_shadow_report(
+        "p1",
+        5,
+        "public_peg_quorum",
+        false,
+        vec![unobserved_slot, observed_slot.clone()],
+    );
+    assert_eq!(partial.pairs[0].pair_id, "observed_valid");
+    assert_eq!(partial.total_valid_observations, 1);
+    assert!(!partial.readiness_eligible);
+
+    let ready = build_portfolio_shadow_report(
+        "p2",
+        5,
+        "public_peg_quorum",
+        false,
+        vec![observed_slot.clone()],
+    );
+    assert!(ready.readiness_eligible);
+    let parity =
+        build_portfolio_shadow_report("p3", 5, "assumed_parity_1_to_1", true, vec![observed_slot]);
+    assert!(!parity.readiness_eligible);
 }
 
 #[tokio::test]
@@ -637,6 +717,47 @@ async fn shared_shm_initializer_preserves_overrides_missing_paths_and_single_leg
     assert_eq!(book.bid_px, Decimal::from(100));
     assert_eq!(p_hyb.shm_hits(), 1);
     assert_eq!(p_hyb.rest_fallbacks(), 0);
+
+    // Exercise actual loopback REST fallback on an unpopulated hedge SHM slot and verify counters.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rest_hits = Arc::new(AtomicU64::new(0));
+    let rest_hits_srv = rest_hits.clone();
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            rest_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = format!(
+                r#"{{"symbol":"NVDA-USD","updateType":"snapshot","timestamp":{now_ms},"levels":[[{{"px":"100.2","sz":"6.0"}}],[{{"px":"100.4","sz":"5.0"}}]]}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let bulk_spec = mk_spec(VenueKind::Bulk, "NVDA-USD", Some("USDC"));
+    let mut bulk_cfg = cfg.clone();
+    bulk_cfg.hedge = bulk_spec.clone();
+    let (_, bulk_h_shm) = build_shm_ports(&bulk_cfg);
+    let bulk_rest =
+        PublicRestBookPort::new_bulk_with_base(bulk_spec.clone(), format!("http://{addr}"))
+            .unwrap();
+    let bulk_h_hyb =
+        HybridBookPort::with_rest(bulk_spec, bulk_h_shm, bulk_rest, cfg.max_book_age_ms);
+    let fb_book = bulk_h_hyb
+        .fetch_book(now_ms)
+        .await
+        .expect("hedge loopback REST fallback");
+    assert_eq!(fb_book.bid_px, Decimal::from_str("100.2").unwrap());
+    assert_eq!(bulk_h_hyb.shm_hits(), 0);
+    assert_eq!(bulk_h_hyb.rest_fallbacks(), 1);
+    assert_eq!(rest_hits.load(Ordering::SeqCst), 1);
+    let _ = srv.await;
 
     let mut bad_hedge = cfg.clone();
     bad_hedge.hedge.market.clear();

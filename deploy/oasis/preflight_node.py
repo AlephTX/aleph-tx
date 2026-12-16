@@ -1518,6 +1518,9 @@ def run_preflight_node(
                     continue
             if not unit_path.is_file():
                 continue
+            if unit_path.stat().st_size == 0:
+                dormant_units.append(unit_path.name)
+                continue
             info = parse_systemd_service(unit_path)
             cond_paths: list[str] = info["condition_paths"]
             if cond_paths and all(not Path(p).resolve(strict=False).exists() for p in cond_paths):

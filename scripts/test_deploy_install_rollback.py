@@ -102,6 +102,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
         opt_root = tmp_root / "opt" / "aleph-tx"
         etc_dir = tmp_root / "etc" / "aleph-tx"
         systemd_dir = tmp_root / "etc" / "systemd" / "system"
+        runtime_systemd_dir = tmp_root / "run" / "systemd" / "system"
         tmpfiles_dir = tmp_root / "etc" / "tmpfiles.d"
         polkit_dir = tmp_root / "etc" / "polkit-1" / "rules.d"
         needrestart_dir = tmp_root / "etc" / "needrestart" / "conf.d"
@@ -110,6 +111,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             opt_root / "releases",
             etc_dir / "prereg",
             systemd_dir,
+            runtime_systemd_dir,
             tmpfiles_dir,
             polkit_dir,
             needrestart_dir,
@@ -123,6 +125,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "opt_root": opt_root,
             "etc_dir": etc_dir,
             "systemd_dir": systemd_dir,
+            "runtime_systemd_dir": runtime_systemd_dir,
             "tmpfiles_dir": tmpfiles_dir,
             "polkit_dir": polkit_dir,
             "needrestart_dir": needrestart_dir,
@@ -136,6 +139,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
         env["ALEPH_ETC_DIR"] = str(p["etc_dir"])
         env["ALEPH_PREREG_DIR"] = str(p["etc_dir"] / "prereg")
         env["ALEPH_SYSTEMD_DIR"] = str(p["systemd_dir"])
+        env["ALEPH_RUNTIME_SYSTEMD_DIR"] = str(p["runtime_systemd_dir"])
         env["ALEPH_TMPFILES_DIR"] = str(p["tmpfiles_dir"])
         env["ALEPH_POLKIT_DIR"] = str(p["polkit_dir"])
         env["ALEPH_NEEDRESTART_DIR"] = str(p["needrestart_dir"])
@@ -679,6 +683,117 @@ sys.exit(0)
             self.assertIn("not found", bad_proc.stderr)
             self.assertEqual((p["opt_root"] / "current").resolve(), good_dir.resolve())
             self.assertFalse((p["opt_root"] / "releases" / bad_rel / ".verified").exists())
+
+    def test_install_auto_rollback_and_standalone_rollback_preserve_all_mask_forms(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+
+            # Replace fake systemctl with a state-aware implementation covering all mask types and unknown masks.
+            _make_exe(
+                p["fake_bin"] / "systemctl",
+                f"""#!{sys.executable}
+import os, pathlib, sys
+args = sys.argv[1:]
+mode = pathlib.Path(os.environ["FAKE_MODE_FILE"]).read_text().strip()
+current = pathlib.Path(os.environ["ALEPH_OPT_ROOT"]) / "current"
+if args[:1] == ["show"]:
+    unit = args[-1]
+    if "@." in unit:
+        sys.exit(1)
+    if mode == "unknown_mask" and unit == "aleph-tx-live.service":
+        print("LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked")
+        sys.exit(0)
+    if mode == "masked_active" and unit == "aleph-tx-live.service":
+        print("LoadState=masked\\nActiveState=active\\nUnitFileState=masked")
+        sys.exit(0)
+    etc_dir = pathlib.Path(os.environ["ALEPH_SYSTEMD_DIR"])
+    run_dir = pathlib.Path(os.environ["ALEPH_RUNTIME_SYSTEMD_DIR"])
+    lookup = unit.replace("@aleph-mask-probe.", "@.")
+    ep, rp = etc_dir / lookup, run_dir / lookup
+    def is_mask(pth: pathlib.Path) -> bool:
+        if pth.is_symlink():
+            return os.readlink(pth) == "/dev/null" or str(pth.resolve(strict=False)) == "/dev/null"
+        return pth.is_file() and pth.stat().st_size == 0
+    if is_mask(ep):
+        print("LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked")
+    elif not ep.exists() and not ep.is_symlink() and is_mask(rp):
+        print("LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked-runtime")
+    else:
+        print("LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled")
+    sys.exit(0)
+if args[:1] == ["restart"]:
+    target_name = current.resolve().name if current.exists() else ""
+    if mode == "restart_fail_42" and target_name == "20261203-bbbbbbbbbbbb":
+        sys.exit(42)
+sys.exit(0)
+""",
+            )
+
+            sysd = p["systemd_dir"]
+            run_sysd = p["runtime_systemd_dir"]
+            (sysd / "aleph-tx-live.service").symlink_to("/dev/null")
+            (sysd / "aleph-tx-arcus-xyz.service").write_bytes(b"")
+            (run_sysd / "aleph-tx-flywheel.service").symlink_to("/dev/null")
+
+            def assert_masks_intact() -> None:
+                self.assertTrue((sysd / "aleph-tx-live.service").is_symlink())
+                self.assertEqual(os.readlink(sysd / "aleph-tx-live.service"), "/dev/null")
+                arcus = sysd / "aleph-tx-arcus-xyz.service"
+                self.assertTrue(arcus.is_file() and not arcus.is_symlink())
+                self.assertEqual(arcus.stat().st_size, 0)
+                self.assertFalse(
+                    (sysd / "aleph-tx-flywheel.service").exists()
+                    or (sysd / "aleph-tx-flywheel.service").is_symlink()
+                )
+                self.assertTrue((run_sysd / "aleph-tx-flywheel.service").is_symlink())
+
+            # 1) Initial install preserves all 3 mask forms.
+            r1 = "20261202-aaaaaaaaaaaa"
+            p1 = self._install(p, env, r1, sha="a")
+            self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+            assert_masks_intact()
+
+            # 2) Failed upgrade triggering auto-rollback preserves all 3 mask forms.
+            r2 = "20261203-bbbbbbbbbbbb"
+            mode_file.write_text("restart_fail_42", encoding="utf-8")
+            p2 = self._install(p, env, r2, sha="b")
+            self.assertNotEqual(p2.returncode, 0)
+            self.assertIn(f"Auto-rolling back to {r1}", p2.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            assert_masks_intact()
+
+            # 3) Successful upgrade + standalone rollback preserves all 3 mask forms.
+            r3 = "20261204-cccccccccccc"
+            mode_file.write_text("ok", encoding="utf-8")
+            p3 = self._install(p, env, r3, sha="c")
+            self.assertEqual(p3.returncode, 0, msg=p3.stderr)
+            assert_masks_intact()
+
+            rb = subprocess.run(
+                ["bash", str(p["opt_root"] / "current" / "rollback.sh"), r1],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb.returncode, 0, msg=rb.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            assert_masks_intact()
+
+            # 4) Unknown mask source (removing /etc symlink while systemd still reports masked) MUST fail closed
+            # BEFORE flipping current symlink!
+            (sysd / "aleph-tx-live.service").unlink()
+            mode_file.write_text("unknown_mask", encoding="utf-8")
+            r4 = "20261205-dddddddddddd"
+            p4 = self._install(p, env, r4, sha="d")
+            self.assertNotEqual(p4.returncode, 0)
+            self.assertIn("unverified mask source", p4.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertFalse((sysd / "aleph-tx-live.service").exists())
 
 
 if __name__ == "__main__":

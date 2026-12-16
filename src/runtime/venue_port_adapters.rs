@@ -115,7 +115,8 @@ impl ShmBookPort {
         })
     }
 
-    pub fn exchange_id(&self) -> u8 {
+    #[cfg(test)]
+    pub(crate) fn exchange_id(&self) -> u8 {
         self.exchange_id
     }
 
@@ -189,6 +190,16 @@ impl PublicRestBookPort {
             }
         };
         Ok(Self { spec, backend })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_bulk_with_base(spec: VenueMarketSpec, base_url: String) -> Result<Self> {
+        spec.validate()?;
+        ensure!(spec.venue == VenueKind::Bulk, "expected VenueKind::Bulk");
+        Ok(Self {
+            spec,
+            backend: RestBackend::Bulk(BulkInfo::with_base(Some(base_url))?),
+        })
     }
 
     async fn fetch_lighter_rest(
@@ -412,7 +423,25 @@ impl HybridBookPort {
         })
     }
 
-    pub fn shm_exchange_id(&self) -> Option<u8> {
+    #[cfg(test)]
+    pub(crate) fn with_rest(
+        spec: VenueMarketSpec,
+        shm: Option<ShmBookPort>,
+        rest: PublicRestBookPort,
+        max_shm_age_ms: u64,
+    ) -> Self {
+        Self {
+            spec,
+            shm,
+            rest,
+            max_shm_age_ms,
+            shm_hits: AtomicU64::new(0),
+            rest_fallbacks: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shm_exchange_id(&self) -> Option<u8> {
         self.shm.as_ref().map(ShmBookPort::exchange_id)
     }
 

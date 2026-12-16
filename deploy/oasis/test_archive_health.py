@@ -4,8 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from alerts import Alerter, evaluate
-from archive_health import archive_progress
+if __package__:
+    from .alerts import Alerter, evaluate
+    from .archive_health import archive_progress
+else:
+    from alerts import Alerter, evaluate
+    from archive_health import archive_progress
 
 NOW = 1_797_000_000
 CAPTURE = "tokyo-crypto-20000101T010203Z-w58.ndjson.gz"

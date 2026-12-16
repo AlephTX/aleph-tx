@@ -50,7 +50,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
     def test_default_dev_and_holdout_splits_are_disjoint_and_w21_is_holdout_only(self) -> None:
         self.assertNotIn("w21", mv.MULTIVENUE_SPLIT_WINDOWS["selection_dev"])
         self.assertEqual(mv.MULTIVENUE_SPLIT_WINDOWS["selection_dev"], ("w18", "w19", "w20"))
-        self.assertNotIn("w21", mv.CANONICAL_WINDOWS["selection_dev"])
+        self.assertFalse(hasattr(mv, "CANONICAL_WINDOWS"))
         self.assertIn("w21", mv.MULTIVENUE_SPLIT_WINDOWS["holdout"])
         self.assertTrue(
             set(mv.MULTIVENUE_SPLIT_WINDOWS["selection_dev"]).isdisjoint(mv.MULTIVENUE_SPLIT_WINDOWS["holdout"])
@@ -155,6 +155,16 @@ class Track03WindowIsolationTests(unittest.TestCase):
     def test_regime_threshold_import_validation_rejects_w21_and_allows_secondary_reexport(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "thr.json"
+            dev_prov = {
+                "source_schema": "track03_multivenue_turnover_v2",
+                "training_split": "selection_dev",
+                "training_windows": ["w18", "w20"],
+                "training_campaigns": [
+                    "tokyo-crypto-20261122T200004Z-w18",
+                    "tokyo-crypto-20261123T163004Z-w20",
+                ],
+                "config_source": "opt01_v2:arcus_fee_tier=level_0",
+            }
             valid_dev = {
                 "schema": "track03_multivenue_turnover_v2",
                 "venue_capability_snapshot_version": "opt01_v2",
@@ -164,6 +174,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
                     "w20": {"crypto": {"campaign_id": "tokyo-crypto-20261123T163004Z-w20", "utc_date": "2026-11-23"}},
                 },
                 "regime_thresholds": {"crypto|BTC": [0.85, 1.25]},
+                "regime_thresholds_provenance": dev_prov,
             }
             p.write_text(json.dumps(valid_dev), encoding="utf-8")
             thr, prov = mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w21", "w25"])
@@ -183,33 +194,78 @@ class Track03WindowIsolationTests(unittest.TestCase):
             self.assertEqual(thr2, thr)
             self.assertEqual(prov2, prov)
 
-            # Reject legacy W18-W21 artifact containing W21!
-            bad_w21 = dict(valid_dev)
-            bad_w21["windows"] = {
-                **valid_dev["windows"],
-                "w21": {"crypto": {"campaign_id": "tokyo-crypto-20261124T024504Z-w21", "utc_date": "2026-11-24"}},
-            }
-            p.write_text(json.dumps(bad_w21), encoding="utf-8")
+            # Reject legacy v2 artifact WITHOUT explicit regime_thresholds_provenance (prevents W21->W18 laundering)!
+            legacy_no_prov = {k: v for k, v in valid_dev.items() if k != "regime_thresholds_provenance"}
+            p.write_text(json.dumps(legacy_no_prov), encoding="utf-8")
             with self.assertRaises(ValueError):
-                mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w22", "w23"])
+                mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w21"])
 
-            # Reject wrong schema, holdout-trained source, unordered/NaN bounds, and sealed provenance
+            # Reject W21 contamination, campaign/window mismatch, split/window mismatch, bad bounds, sealed tokens!
             for mutated in (
                 {**valid_dev, "schema": "legacy_v1"},
-                {**valid_dev, "split": "holdout"},
-                {**valid_dev, "split": "all"},
+                {**valid_dev, "regime_thresholds_provenance": {**dev_prov, "training_split": "holdout"}},
+                {**valid_dev, "regime_thresholds_provenance": {**dev_prov, "training_split": "all"}},
+                {
+                    **valid_dev,
+                    "regime_thresholds_provenance": {
+                        **dev_prov,
+                        "training_windows": ["w18", "w21"],
+                        "training_campaigns": [
+                            "tokyo-crypto-20261122T200004Z-w18",
+                            "tokyo-crypto-20261124T024504Z-w21",
+                        ],
+                    },
+                },
+                # Declared w18 only, but campaign is w20 -> MUST FAIL!
+                {
+                    **valid_dev,
+                    "regime_thresholds_provenance": {
+                        **dev_prov,
+                        "training_windows": ["w18"],
+                        "training_campaigns": ["tokyo-crypto-20261123T163004Z-w20"],
+                    },
+                },
+                # Declared w18+w20, but campaign only covers w18 -> MUST FAIL!
+                {
+                    **valid_dev,
+                    "regime_thresholds_provenance": {
+                        **dev_prov,
+                        "training_windows": ["w18", "w20"],
+                        "training_campaigns": ["tokyo-crypto-20261122T200004Z-w18"],
+                    },
+                },
+                # Declared training_split=selection_dev (w18-w20) with w01 -> MUST FAIL!
+                {
+                    **valid_dev,
+                    "regime_thresholds_provenance": {
+                        **dev_prov,
+                        "training_split": "selection_dev",
+                        "training_windows": ["w01"],
+                        "training_campaigns": ["tokyo-crypto-20261115T000000Z-w01"],
+                    },
+                },
                 {**valid_dev, "regime_thresholds": {"crypto|BTC": [1.5, 1.2]}},
                 {**valid_dev, "regime_thresholds": {"crypto|BTC": [-0.1, 1.2]}},
                 {**valid_dev, "regime_thresholds": {"crypto|BTC": [float("nan"), 1.2]}},
-                {**valid_dev, "venue_capability_snapshot_version": "opt01_w041"},
+                {**valid_dev, "regime_thresholds_provenance": {**dev_prov, "config_source": "opt01_w041"}},
             ):
                 p.write_text(json.dumps(mutated), encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w21"])
+                with self.assertRaises(ValueError, msg=repr(mutated)):
+                    mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w22"])
 
     def test_top_tier_import_validation_and_chained_reexport(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "top_tier.json"
+            stage_a_prov = {
+                "source_schema": "track03_full_universe_speedbump_v1",
+                "training_split": "selection_dev",
+                "training_windows": ["w01", "w20"],
+                "training_campaigns": [
+                    "tokyo-rwa-20261115T000000Z-w01",
+                    "tokyo-rwa-20261123T162953Z-w20",
+                ],
+                "config_source": "opt01_v2:mode=stage-a",
+            }
             stage_a = {
                 "schema": "track03_full_universe_speedbump_v1",
                 "mode": "stage-a",
@@ -225,6 +281,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
                         "selected_symbols": ["AAPL", "META"],
                     }
                 },
+                "top_tier_provenance": stage_a_prov,
             }
             p.write_text(json.dumps(stage_a), encoding="utf-8")
             tt, prov = fu.load_validated_top_tier_universe(p, eval_split="holdout", eval_windows=["w21", "w25"])
@@ -245,8 +302,9 @@ class Track03WindowIsolationTests(unittest.TestCase):
             self.assertEqual(tt2, tt)
             self.assertEqual(prov2, prov)
 
-            # Reject bad rule bounds, unknown venue/symbol, empty symbols, or missing provenance
+            # Reject missing provenance, bad rule bounds, unknown venue/symbol, empty symbols, campaign mismatch
             for bad in (
+                {k: v for k, v in stage_a.items() if k != "top_tier_provenance"},
                 {
                     **stage_a,
                     "top_tier_discovery": {
@@ -262,11 +320,80 @@ class Track03WindowIsolationTests(unittest.TestCase):
                 {**stage_a, "top_tier_discovery": {"unknown_venue": {"selected_symbols": ["AAPL"]}}},
                 {**stage_a, "top_tier_discovery": {"lighter_robinhood": {"selected_symbols": ["FAKE_SYM"]}}},
                 {**stage_a, "top_tier_discovery": {"lighter_robinhood": {"selected_symbols": []}}},
-                {**stage_a, "windows": {}},
+                {
+                    **stage_a,
+                    "top_tier_provenance": {
+                        **stage_a_prov,
+                        "training_windows": ["w01"],
+                        "training_campaigns": ["tokyo-rwa-20261123T162953Z-w20"],
+                    },
+                },
             ):
                 p.write_text(json.dumps(bad), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     fu.load_validated_top_tier_universe(p, eval_split="holdout", eval_windows=["w21"])
+
+    def test_direct_python_eval_rejects_unattributed_or_leaked_external_inputs_before_glob(self) -> None:
+        root = Path("/nonexistent-synthetic-lakehouse")
+        w21_bad_prov = {
+            "source_schema": "track03_multivenue_turnover_v2",
+            "training_split": "selection_dev",
+            "training_windows": ["w21"],
+            "training_campaigns": ["tokyo-crypto-20261124T024504Z-w21"],
+            "config_source": "opt01_v2",
+        }
+        with mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob:
+            # Bare external thresholds / top-tier without provenance cannot run independent holdout!
+            with self.assertRaises(ValueError):
+                mv.run_duckdb_multivenue_eval(root, split="holdout", regime_thresholds={"crypto|BTC": (1.0, 19.0)})
+            with self.assertRaises(ValueError):
+                mv.run_duckdb_multivenue_eval(
+                    root,
+                    split="holdout",
+                    window_ids=["w21"],
+                    regime_thresholds={"crypto|BTC": (1.0, 19.0)},
+                    regime_thresholds_provenance=w21_bad_prov,
+                )
+            with self.assertRaises(ValueError):
+                fu.run_duckdb_eval(root, split="holdout", top_tier_by_venue={"lighter_robinhood": ["AAPL"]})
+            with self.assertRaises(ValueError):
+                fu.run_duckdb_eval(root, split="selection_dev", top_tier_provenance={"source_schema": "x"})
+            self.assertEqual(m_glob.call_count, 0)
+
+    def test_sealed_input_paths_and_sealed_parquet_shards_rejected_with_zero_reads(self) -> None:
+        # 1. Sealed JSON paths must never even invoke Path.read_text!
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read_text must not be called")) as m_read:
+            for sealed_path in (
+                Path("/tmp/synthetic_w41_thresholds.json"),
+                Path("/tmp/holdout_W042_artifact/report.json"),
+            ):
+                with self.assertRaises(ValueError):
+                    mv.load_validated_regime_thresholds(sealed_path, eval_split="holdout", eval_windows=["w21"])
+                with self.assertRaises(ValueError):
+                    fu.load_validated_top_tier_universe(sealed_path, eval_split="holdout", eval_windows=["w21"])
+            self.assertEqual(m_read.call_count, 0)
+
+        # 2. Synthetic W18 directory containing a sealed-token parquet shard fails closed BEFORE DuckDB!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid = "tokyo-crypto-20261122T200004Z-w18"
+            d1 = _mk_campaign(root, "lighter", "2026-11-22", cid)
+            d2 = _mk_campaign(root, "lighter", "2026-11-23", cid)
+            (d1 / "part_000.parquet").write_bytes(b"")
+            (d2 / "part_001.parquet").write_bytes(b"")
+            ok_files = mv._campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-22", cid, expected_window="w18")
+            self.assertEqual(len(ok_files), 2)
+            self.assertEqual(ok_files, fu._campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-22", cid))
+
+            # Inject a sealed-token shard inside legitimate w18 partition -> MUST fail entire batch (never skip!)
+            (d1 / "leak_w41_shard.parquet").write_bytes(b"")
+            with self.assertRaises(ValueError):
+                mv._campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-22", cid, expected_window="w18")
+            with self.assertRaises(ValueError):
+                fu._campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-22", cid)
+            # Also reject mismatched expected_window!
+            with self.assertRaises(ValueError):
+                lg.campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-22", cid, expected_window="w19")
 
     def test_cli_main_validates_windows_before_loading_thresholds_or_lakehouse(self) -> None:
         # Passing invalid --windows alongside a non-existent threshold file must fail on window validation FIRST!
@@ -278,6 +405,45 @@ class Track03WindowIsolationTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 main_fn(["--lakehouse", "/no/such/lakehouse", *extra])
+
+    def test_stage_a_refit_replaces_stale_incoming_top_tier_provenance(self) -> None:
+        stale_prov = {
+            "source_schema": "track03_full_universe_speedbump_v1",
+            "training_split": "selection_dev",
+            "training_windows": ["w01"],
+            "training_campaigns": ["tokyo-rwa-20261115T000000Z-w01"],
+            "config_source": "opt01_stale",
+        }
+        selected = {
+            "w18": {"rwa": {"campaign_id": "tokyo-rwa-20261122T200004Z-w18", "utc_date": "2026-11-22"}},
+        }
+        with (
+            mock.patch.object(fu, "discover_campaigns", return_value=selected),
+            mock.patch.object(fu, "_eval_single_window", return_value=([], 0.0, 0.0, 0.0, 0)),
+            mock.patch.object(
+                fu,
+                "derive_top_tier_universe_from_dev",
+                return_value={
+                    "lighter_robinhood": {
+                        "rule": {"max_cost_usd_per_m": 10.0, "min_windows": 1},
+                        "selected_symbols": ["NVDA"],
+                    }
+                },
+            ),
+        ):
+            report = fu.run_duckdb_eval(
+                Path("/nonexistent-synthetic-lakehouse"),
+                split="selection_dev",
+                window_ids=["w18"],
+                mode="stage-a",
+                top_tier_by_venue={"lighter_robinhood": ["AAPL"]},
+                top_tier_provenance=stale_prov,
+            )
+        self.assertEqual(report["evaluation_class"], "diagnostic_in_sample")
+        self.assertEqual(report["top_tier_used"], {"lighter_robinhood": ["NVDA"]})
+        self.assertEqual(report["top_tier_provenance"]["training_windows"], ["w18"])
+        self.assertEqual(report["top_tier_provenance"]["training_campaigns"], ["tokyo-rwa-20261122T200004Z-w18"])
+        self.assertNotIn("w01", report["top_tier_provenance"]["training_windows"])
 
     def test_evaluation_class_marks_dev_and_all_as_diagnostic(self) -> None:
         self.assertEqual(lg.classify_track03_evaluation("selection_dev", dev_splits=("selection_dev",)), "diagnostic_in_sample")

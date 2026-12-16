@@ -41,6 +41,7 @@ pub struct SingleShadowReport {
     pub duration_secs: u64,
     pub fx_source: String,
     pub assume_fx_parity: bool,
+    pub valid_observations: u64,
     pub readiness_eligible: bool,
     pub fx_block_reasons: BTreeMap<String, u64>,
     pub last_fx_block_reason: Option<String>,
@@ -75,6 +76,7 @@ pub struct PortfolioShadowReport {
     pub duration_secs: u64,
     pub fx_source: String,
     pub assume_fx_parity: bool,
+    pub total_valid_observations: u64,
     pub readiness_eligible: bool,
     pub total_signals_enter: u64,
     pub total_fx_blocks: u64,
@@ -229,6 +231,7 @@ pub async fn run_single_shadow_with_options(
         tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
     }
 
+    let m = coord.metrics().clone();
     Ok(SingleShadowReport {
         pair_id: coord.config().pair_id.clone(),
         primary: format!(
@@ -244,11 +247,12 @@ pub async fn run_single_shadow_with_options(
         duration_secs: opts.duration_secs,
         fx_source: fx_source.to_owned(),
         assume_fx_parity: opts.assume_fx_parity,
-        readiness_eligible: !opts.assume_fx_parity,
+        valid_observations: m.valid_observations,
+        readiness_eligible: !opts.assume_fx_parity && m.valid_observations > 0,
         fx_block_reasons,
         last_fx_block_reason,
         audit: coord.audit().clone(),
-        metrics: coord.metrics().clone(),
+        metrics: m,
         primary_shm_hits: coord.primary_port().shm_hits(),
         primary_rest_fallbacks: coord.primary_port().rest_fallbacks(),
         hedge_shm_hits: coord.hedge_port().shm_hits(),
@@ -271,6 +275,53 @@ pub async fn run_portfolio_shadow(
         },
     )
     .await
+}
+
+fn build_portfolio_shadow_report(
+    portfolio_id: &str,
+    duration_secs: u64,
+    fx_source: &str,
+    assume_fx_parity: bool,
+    mut pairs: Vec<PortfolioShadowSlotReport>,
+) -> PortfolioShadowReport {
+    let mut total_signals_enter = 0_u64;
+    let mut total_valid_observations = 0_u64;
+    let mut total_fx_blocks = 0_u64;
+    let mut total_fx_block_reasons = BTreeMap::<String, u64>::new();
+    let mut total_shm_hits = 0_u64;
+    let mut total_rest_fallbacks = 0_u64;
+    for slot in &pairs {
+        total_signals_enter += slot.metrics.signals_enter;
+        total_valid_observations += slot.metrics.valid_observations;
+        total_fx_blocks += slot.metrics.fx_blocks;
+        for (reason, count) in &slot.fx_block_reasons {
+            *total_fx_block_reasons.entry(reason.clone()).or_insert(0) += *count;
+        }
+        total_shm_hits += slot.primary_shm_hits + slot.hedge_shm_hits;
+        total_rest_fallbacks += slot.primary_rest_fallbacks + slot.hedge_rest_fallbacks;
+    }
+    let all_slots_observed =
+        !pairs.is_empty() && pairs.iter().all(|s| s.metrics.valid_observations > 0);
+    pairs.sort_by(|a, b| {
+        (b.metrics.valid_observations > 0)
+            .cmp(&(a.metrics.valid_observations > 0))
+            .then_with(|| b.best_edge_bp.total_cmp(&a.best_edge_bp))
+    });
+    PortfolioShadowReport {
+        portfolio_id: portfolio_id.to_owned(),
+        pair_count: pairs.len(),
+        duration_secs,
+        fx_source: fx_source.to_owned(),
+        assume_fx_parity,
+        total_valid_observations,
+        readiness_eligible: !assume_fx_parity && all_slots_observed,
+        total_signals_enter,
+        total_fx_blocks,
+        fx_block_reasons: total_fx_block_reasons,
+        total_shm_hits,
+        total_rest_fallbacks,
+        pairs,
+    }
 }
 
 /// Read-only multi-symbol SHM/REST shadow sweep with one shared public FX peg feed.
@@ -315,27 +366,14 @@ pub async fn run_portfolio_shadow_with_options(
     }
 
     let mut pairs = Vec::with_capacity(coords.len());
-    let mut total_signals_enter = 0_u64;
-    let mut total_fx_blocks = 0_u64;
-    let mut total_fx_block_reasons = BTreeMap::<String, u64>::new();
-    let mut total_shm_hits = 0_u64;
-    let mut total_rest_fallbacks = 0_u64;
     for (idx, c) in coords.iter().enumerate() {
         let m = c.metrics().clone();
-        let p_shm = c.primary_port().shm_hits();
-        let p_rest = c.primary_port().rest_fallbacks();
-        let h_shm = c.hedge_port().shm_hits();
-        let h_rest = c.hedge_port().rest_fallbacks();
-        total_signals_enter += m.signals_enter;
-        total_fx_blocks += m.fx_blocks;
-        for (reason, count) in &slot_fx_blocks[idx] {
-            *total_fx_block_reasons.entry(reason.clone()).or_insert(0) += *count;
-        }
-        total_shm_hits += p_shm + h_shm;
-        total_rest_fallbacks += p_rest + h_rest;
-        let best_edge_bp = m
-            .best_long_primary_edge_bp
-            .max(m.best_short_primary_edge_bp);
+        let best_edge_bp = if m.valid_observations > 0 {
+            m.best_long_primary_edge_bp
+                .max(m.best_short_primary_edge_bp)
+        } else {
+            0.0
+        };
         pairs.push(PortfolioShadowSlotReport {
             pair_id: c.config().pair_id.clone(),
             primary: format!("{}:{}", c.config().primary.venue, c.config().primary.market),
@@ -345,27 +383,19 @@ pub async fn run_portfolio_shadow_with_options(
             fx_block_reasons: slot_fx_blocks[idx].clone(),
             last_fx_block_reason: slot_last_fx_block[idx].clone(),
             metrics: m,
-            primary_shm_hits: p_shm,
-            primary_rest_fallbacks: p_rest,
-            hedge_shm_hits: h_shm,
-            hedge_rest_fallbacks: h_rest,
+            primary_shm_hits: c.primary_port().shm_hits(),
+            primary_rest_fallbacks: c.primary_port().rest_fallbacks(),
+            hedge_shm_hits: c.hedge_port().shm_hits(),
+            hedge_rest_fallbacks: c.hedge_port().rest_fallbacks(),
         });
     }
-    pairs.sort_by(|a, b| b.best_edge_bp.total_cmp(&a.best_edge_bp));
-    Ok(PortfolioShadowReport {
-        portfolio_id: cfg.portfolio_id.clone(),
-        pair_count: pairs.len(),
-        duration_secs: opts.duration_secs,
-        fx_source: fx_source.to_owned(),
-        assume_fx_parity: opts.assume_fx_parity,
-        readiness_eligible: !opts.assume_fx_parity,
-        total_signals_enter,
-        total_fx_blocks,
-        fx_block_reasons: total_fx_block_reasons,
-        total_shm_hits,
-        total_rest_fallbacks,
+    Ok(build_portfolio_shadow_report(
+        &cfg.portfolio_id,
+        opts.duration_secs,
+        fx_source,
+        opts.assume_fx_parity,
         pairs,
-    })
+    ))
 }
 
 #[cfg(test)]

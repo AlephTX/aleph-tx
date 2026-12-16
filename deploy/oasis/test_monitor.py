@@ -14,9 +14,14 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-import monitor
-from alerts import Alerter, evaluate
-from telemetry_store import TelemetryStore
+if __package__:
+    from . import monitor
+    from .alerts import QUOTE_STALE_MS, Alerter, evaluate
+    from .telemetry_store import TelemetryStore
+else:
+    import monitor
+    from alerts import QUOTE_STALE_MS, Alerter, evaluate
+    from telemetry_store import TelemetryStore
 
 SAMPLE_CHRONYC_FAST = """\
 Reference ID    : A9FEA97B (169.254.169.123)
@@ -1411,9 +1416,40 @@ class ResearchCoverageEndpointTest(unittest.TestCase):
 
 
 class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
-    def test_read_quote_and_read_depth_reuse_quote_stale_ms_boundaries(self) -> None:
-        from alerts import QUOTE_STALE_MS
+    def test_package_and_script_import_modes_both_work(self) -> None:
+        import sys
 
+        oasis_dir = Path(__file__).resolve().parent
+        repo_root = oasis_dir.parents[1]
+        pkg_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import deploy.oasis.monitor as m, deploy.oasis.alerts as a; "
+                "assert m.QUOTE_STALE_MS == a.QUOTE_STALE_MS == 15_000",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(pkg_proc.returncode, 0, pkg_proc.stderr)
+        script_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import monitor as m, alerts as a; assert m.QUOTE_STALE_MS == a.QUOTE_STALE_MS == 15_000",
+            ],
+            cwd=str(oasis_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(script_proc.returncode, 0, script_proc.stderr)
+
+    def test_read_quote_and_read_depth_reuse_quote_stale_ms_boundaries(self) -> None:
         self.assertEqual(monitor.QUOTE_STALE_MS, QUOTE_STALE_MS)
         self.assertEqual(QUOTE_STALE_MS, 15_000)
         now_ns = 1_700_000_000_000 * 1_000_000

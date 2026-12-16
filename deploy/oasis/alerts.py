@@ -17,7 +17,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-from archive_health import stalled_archive_alerts
+if __package__:
+    from .archive_health import stalled_archive_alerts
+else:
+    from archive_health import stalled_archive_alerts
 
 CRITICAL, WARNING = "critical", "warning"
 HEARTBEAT_DEFAULT_INTERVAL_SEC = 60.0

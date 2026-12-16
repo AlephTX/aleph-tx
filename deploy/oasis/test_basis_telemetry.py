@@ -4,8 +4,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from alerts import evaluate
-from telemetry_store import TelemetryStore
+if __package__:
+    from .alerts import evaluate
+    from .monitor import Handler
+    from .telemetry_store import TelemetryStore
+else:
+    from alerts import evaluate
+    from monitor import Handler
+    from telemetry_store import TelemetryStore
 
 
 class BasisTelemetryTest(unittest.TestCase):
@@ -59,7 +65,6 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertIn("lighter_hedge_fill_ledger_incomplete", summary["session"]["valuation"]["missing"])
             self.assertIsNone(summary["windows"]["all"]["volume"])
             self.assertIsNone(summary["session"]["combined_pnl"])
-            from monitor import Handler
             handler = object.__new__(Handler)
             handler.server = Mock(store=store)
             self.assertEqual(handler.api("/api/basis_fills", {"session": sid, "limit": "2"}), first)

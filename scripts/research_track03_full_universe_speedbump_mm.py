@@ -27,7 +27,6 @@ import bisect
 import concurrent.futures
 import dataclasses
 import gc
-import glob
 import hashlib
 import json
 import math
@@ -36,7 +35,6 @@ import re
 import sys
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -52,12 +50,15 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
 )
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
 from lakehouse_grid import (  # noqa: E402
+    campaign_parquet_files,
     classify_track03_evaluation,
     collect_campaign_ids,
     discover_track03_campaigns,
     parse_cli_windows_arg,
     resolve_track03_windows,
     validate_imported_track03_artifact,
+    validate_track03_external_input_provenance,
+    validate_track03_input_path,
     window_range,
 )
 from track03_sim_kernel import (  # noqa: E402
@@ -1843,11 +1844,13 @@ def load_validated_top_tier_universe(
     eval_windows: Sequence[str],
 ) -> tuple[dict[str, list[str]], dict[str, Any]]:
     """Load and validate Stage A (or re-exported Stage B) top-tier universe selection & provenance."""
-    src = json.loads(path.read_text(encoding="utf-8"))
+    safe_path = validate_track03_input_path(path, field="top_tier_from")
+    src = json.loads(safe_path.read_text(encoding="utf-8"))
     provenance = validate_imported_track03_artifact(
         src,
         expected_schema="track03_full_universe_speedbump_v1",
         dev_splits=FULL_UNIVERSE_DEV_SPLITS,
+        dev_split_windows={k: FULL_UNIVERSE_SPLIT_WINDOWS[k] for k in FULL_UNIVERSE_DEV_SPLITS},
         allowed_dev_windows=FULL_UNIVERSE_DEV_WINDOWS,
         eval_split=eval_split,
         eval_windows=eval_windows,
@@ -1865,26 +1868,18 @@ def _campaign_parquet_files(
     venue: str,
     utc_date: str,
     campaign_id: str,
+    *,
+    expected_window: str | None = None,
 ) -> list[str]:
-    """Glob Hive parquet files across `utc_date` and `utc_date + 1 day` for cross-midnight runs."""
-    date_dirs = [utc_date]
-    try:
-        date_dirs.append((date.fromisoformat(utc_date) + timedelta(days=1)).isoformat())
-    except ValueError:
-        pass
-    files: list[str] = []
-    for d in date_dirs:
-        base = (
-            lakehouse_dir
-            / "parquet"
-            / dataset
-            / "collector_region=tokyo"
-            / f"venue={venue}"
-            / f"utc_date={d}"
-            / f"campaign_id={campaign_id}"
-        )
-        files.extend(glob.glob(str(base / "*.parquet")))
-    return sorted(set(files))
+    """Delegate cross-midnight parquet discovery & sealed/membership checks to `lakehouse_grid`."""
+    return campaign_parquet_files(
+        lakehouse_dir,
+        dataset,
+        venue,
+        utc_date,
+        campaign_id,
+        expected_window=expected_window,
+    )
 
 
 def aggregate_rows_bucket(grp: Sequence[dict[str, Any]], *, include_symbol: bool = False) -> dict[str, Any]:
@@ -2256,7 +2251,7 @@ def _eval_single_window(
         if ckey in bbo_cache:
             return bbo_cache[ckey]
         files = _campaign_parquet_files(
-            lakehouse_dir, "bbo_quotes", venue, c_info["utc_date"], c_info["campaign_id"]
+            lakehouse_dir, "bbo_quotes", venue, c_info["utc_date"], c_info["campaign_id"], expected_window=win_id
         )
         if not files or not markets:
             bbo_cache[ckey] = ({}, {})
@@ -2346,7 +2341,7 @@ def _eval_single_window(
         if ckey in trade_cache:
             return trade_cache[ckey]
         files = _campaign_parquet_files(
-            lakehouse_dir, "public_trades", venue, c_info["utc_date"], c_info["campaign_id"]
+            lakehouse_dir, "public_trades", venue, c_info["utc_date"], c_info["campaign_id"], expected_window=win_id
         )
         if not files or not markets:
             trade_cache[ckey] = {}
@@ -2559,6 +2554,17 @@ def run_duckdb_eval(
     )
     if top_tier_by_venue is not None:
         top_tier_by_venue = _validate_top_tier_map(top_tier_by_venue)
+    validated_top_tier_prov = validate_track03_external_input_provenance(
+        has_external_input=top_tier_by_venue is not None,
+        provenance=top_tier_provenance,
+        expected_schema="track03_full_universe_speedbump_v1",
+        dev_splits=FULL_UNIVERSE_DEV_SPLITS,
+        dev_split_windows={k: FULL_UNIVERSE_SPLIT_WINDOWS[k] for k in FULL_UNIVERSE_DEV_SPLITS},
+        allowed_dev_windows=FULL_UNIVERSE_DEV_WINDOWS,
+        eval_split=split,
+        eval_windows=requested_windows,
+        artifact_label="top_tier_by_venue",
+    )
 
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
     if not selected_windows:
@@ -2651,15 +2657,16 @@ def run_duckdb_eval(
                 )
 
     campaigns = collect_campaign_ids(selected_windows)
-    eff_top_tier_prov = top_tier_provenance
-    if eff_top_tier_prov is None and top_tier_discovery is not None:
-        eff_top_tier_prov = {
+    if top_tier_discovery is not None:
+        eff_top_tier_prov: dict[str, Any] | None = {
             "source_schema": "track03_full_universe_speedbump_v1",
             "training_split": split,
             "training_windows": list(selected_windows.keys()),
             "training_campaigns": campaigns,
             "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:mode={mode}",
         }
+    else:
+        eff_top_tier_prov = validated_top_tier_prov
 
     return {
         "schema": "track03_full_universe_speedbump_v1",

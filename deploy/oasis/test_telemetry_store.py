@@ -11,8 +11,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import telemetry_store
-from telemetry_store import TelemetryStore, apply_fill
+if __package__:
+    from . import alerts, monitor, telemetry_store
+    from .telemetry_store import TelemetryStore, apply_fill, prune_telemetry_dir
+else:
+    import alerts
+    import monitor
+    import telemetry_store
+    from telemetry_store import TelemetryStore, apply_fill, prune_telemetry_dir
 
 
 def _exec_safe_tempdir():
@@ -106,7 +112,7 @@ class StoreTest(unittest.TestCase):
         for event in ("fill", "markout", "session_summary"):
             path = self.dir / f"queue_{event}.jsonl"
             path.write_text(json.dumps({"event": event, "ts_ms": 2000}) + "\n")
-        with self.assertLogs("telemetry_store") as logs:
+        with self.assertLogs(telemetry_store.__name__) as logs:
             self.assertEqual(self.store.ingest(), 1)
         self.assertEqual(len(logs.output), 3)
         latest = self.store.latest_session()
@@ -293,7 +299,7 @@ class StoreTest(unittest.TestCase):
         self.write({"type": "session", "ts_ms": 1000})
         prefix = self.file.stat().st_size
         self.write({"event": "fill", "ts_ms": 2000}, {"type": "stopped", "ts_ms": 3000})
-        with self.assertLogs("telemetry_store"):
+        with self.assertLogs(telemetry_store.__name__):
             self.assertEqual(self.store.ingest(), 1)
         offsets = self.store.ingested_offsets()
         self.assertEqual(offsets[self.file.name][1], prefix)
@@ -369,7 +375,7 @@ class StoreTest(unittest.TestCase):
         self.write({"type": "snapshot", "padding": "sensitive-row-body" * 15})
         self.assertEqual(self.store.ingest(max_bytes=first_end), 1)
         (self.dir / "s2.jsonl").write_bytes(b'{"type":"session"}\n')
-        with patch.object(telemetry_store, "MAX_RECORD_BYTES", 64), self.assertLogs("telemetry_store") as logs:
+        with patch.object(telemetry_store, "MAX_RECORD_BYTES", 64), self.assertLogs(telemetry_store.__name__) as logs:
             self.assertEqual(self.store.ingest(max_bytes=1024), 1)
         self.assertIn("s1.jsonl", logs.output[0])
         self.assertIn(str(first_end), logs.output[0])
@@ -1070,8 +1076,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
     def test_monitor_markets_reads_binance_lighter_hyperliquid_shm_slots(self):
         import os
 
-        import monitor
-
         self.assertIn(("Binance", "ETH", 6, 1002), monitor.MARKETS)
         self.assertIn(("Binance", "BTC", 6, 1001), monitor.MARKETS)
         self.assertIn(("Lighter", "BTC", 2, 1001), monitor.MARKETS)
@@ -1247,8 +1251,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
     def test_prune_telemetry_dir_enforces_age_max_bytes_and_active_grace(self):
         import os
 
-        from telemetry_store import prune_telemetry_dir
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             now_secs = 2_000_000.0
@@ -1276,8 +1278,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
 
     def test_monitor_multivenue_parsers_accounts_and_disk_status(self):
         import unittest.mock
-
-        import monitor
 
         hl_addr = "0x1111111111111111111111111111111111111111"
         arc_addr = "0x2222222222222222222222222222222222222222"
@@ -1493,32 +1493,95 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         oasis_dir = Path(__file__).resolve().parent
         with _exec_safe_tempdir() as tmp:
             root = Path(tmp)
-            sysd = root / "systemd"
+            sysd = root / "etc_systemd"
+            run_sysd = root / "run_systemd"
             sysd.mkdir()
+            run_sysd.mkdir()
             rel_old = root / "releases" / "20261215-aaaaaaaaaaaa"
             rel_new = root / "releases" / "20261216-bbbbbbbbbbbb"
             (rel_old / "systemd").mkdir(parents=True)
             (rel_new / "systemd").mkdir(parents=True)
 
-            # Retired units are masked to /dev/null; pair-basis + core units are regular files.
+            # Exercise ALL systemd.unit(5) mask forms simultaneously:
+            # 1) persistent /dev/null symlink in /etc/systemd/system
+            # 2) persistent 0-byte regular file in /etc/systemd/system
+            # 3) runtime /dev/null symlink in /run/systemd/system (no /etc file)
+            # 4) runtime 0-byte regular file in /run/systemd/system (no /etc file)
             (sysd / "aleph-tx-live.service").symlink_to("/dev/null")
-            (sysd / "aleph-tx-arcus-xyz.service").symlink_to("/dev/null")
+            (sysd / "aleph-tx-arcus-xyz.service").write_bytes(b"")
+            (run_sysd / "aleph-tx-flywheel.service").symlink_to("/dev/null")
+            (run_sysd / "aleph-tx-flywheel.timer").write_bytes(b"")
+
             (sysd / "aleph-tx-pair-basis.service").write_text("[Unit]\nDescription=old\n", encoding="utf-8")
             (sysd / "aleph-tx-feeder.service").write_text("[Unit]\nDescription=old-feeder\n", encoding="utf-8")
             (sysd / "aleph-tx-monitor.service").write_text("[Unit]\nDescription=old-monitor\n", encoding="utf-8")
+            (sysd / "aleph-tx-alert@.service").write_text("[Unit]\nDescription=old-alert\n", encoding="utf-8")
 
             for rel, tag in ((rel_old, "old"), (rel_new, "new")):
                 for unit in (
                     "aleph-tx-live.service",
                     "aleph-tx-arcus-xyz.service",
+                    "aleph-tx-flywheel.service",
+                    "aleph-tx-flywheel.timer",
                     "aleph-tx-pair-basis.service",
                     "aleph-tx-feeder.service",
                     "aleph-tx-monitor.service",
+                    "aleph-tx-alert@.service",
                 ):
                     (rel / "systemd" / unit).write_text(f"[Unit]\nDescription={tag}-{unit}\n", encoding="utf-8")
 
-            # Remove arcus-xyz from rel_old to also exercise the rollback elif removal branch against a mask.
+            # Remove arcus-xyz + flywheel.service from rel_old to exercise the rollback removal branch against masks.
             (rel_old / "systemd" / "aleph-tx-arcus-xyz.service").unlink()
+            (rel_old / "systemd" / "aleph-tx-flywheel.service").unlink()
+
+            # Smart mock systemctl that mirrors real systemd.unit(5) precedence, rejects raw template queries,
+            # and supports injecting unknown mask sources or masked/active faults via FAKE_UNIT_OVERRIDES.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            calls_log = root / "systemctl_show_calls.log"
+            fake_ctl = fake_bin / "systemctl"
+            fake_ctl.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "unit = args[-1] if args else ''\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(unit + '\\n')\n"
+                "if '@.' in unit:\n"
+                "    sys.stderr.write(f'Unit name {unit} is neither a valid invocation ID nor unit name.\\n')\n"
+                "    sys.exit(1)\n"
+                "overrides = json.loads(os.environ.get('FAKE_UNIT_OVERRIDES', '{}'))\n"
+                "if unit in overrides:\n"
+                "    ov = overrides[unit]\n"
+                "    if ov.get('props'):\n"
+                "        print(ov['props'])\n"
+                "    sys.exit(int(ov.get('rc', 0)))\n"
+                "etc_dir = pathlib.Path(os.environ['ALEPH_SYSTEMD_DIR'])\n"
+                "run_dir = pathlib.Path(os.environ['ALEPH_RUNTIME_SYSTEMD_DIR'])\n"
+                "def is_mask(p: pathlib.Path) -> bool:\n"
+                "    if p.is_symlink():\n"
+                "        return os.readlink(p) == '/dev/null' or str(p.resolve(strict=False)) == '/dev/null'\n"
+                "    return p.is_file() and p.stat().st_size == 0\n"
+                "lookup = unit.replace('@aleph-mask-probe.', '@.')\n"
+                "ep, rp = etc_dir / lookup, run_dir / lookup\n"
+                "if is_mask(ep):\n"
+                "    print('LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked')\n"
+                "elif not ep.exists() and not ep.is_symlink() and is_mask(rp):\n"
+                "    print('LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked-runtime')\n"
+                "elif ep.is_file():\n"
+                "    print('LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled')\n"
+                "else:\n"
+                "    print('LoadState=not-found\\nActiveState=inactive\\nUnitFileState=')\n",
+                encoding="utf-8",
+            )
+            fake_ctl.chmod(0o700)
+
+            base_env = {
+                **os.environ,
+                "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+                "ALEPH_SYSTEMD_DIR": str(sysd),
+                "ALEPH_RUNTIME_SYSTEMD_DIR": str(run_sysd),
+            }
 
             cmd = (
                 f'set -euo pipefail; '
@@ -1528,19 +1591,76 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 f'restore_unit_archive "{rel_new}" "{rel_old}"; '
                 f'restore_unit_archive "{rel_old}" "{rel_new}"'
             )
-            subprocess.run(["bash", "-c", cmd], check=True)
+            subprocess.run(["bash", "-c", cmd], env=base_env, check=True)
 
-            # Masked retired units must remain symlinks to /dev/null and never be unmasked or deleted.
-            for retired in ("aleph-tx-live.service", "aleph-tx-arcus-xyz.service"):
-                unit_path = sysd / retired
-                self.assertTrue(unit_path.is_symlink(), f"{retired} was unmasked!")
-                self.assertEqual(os.readlink(unit_path), "/dev/null")
+            # Template unit must have been queried via instantiated probe, never raw `@.`.
+            queried = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("aleph-tx-alert@aleph-mask-probe.service", queried)
+            self.assertNotIn("aleph-tx-alert@.service", queried)
 
-            # Active unmasked units must be updated by restore_unit_archive.
+            # 1) Persistent /dev/null symlink preserved.
+            live_path = sysd / "aleph-tx-live.service"
+            self.assertTrue(live_path.is_symlink(), "aleph-tx-live.service was unmasked!")
+            self.assertEqual(os.readlink(live_path), "/dev/null")
+
+            # 2) Persistent 0-byte regular file mask preserved (still regular, still 0 bytes, never replaced/deleted!).
+            arcus_path = sysd / "aleph-tx-arcus-xyz.service"
+            self.assertTrue(arcus_path.is_file() and not arcus_path.is_symlink(), "0-byte mask altered!")
+            self.assertEqual(arcus_path.stat().st_size, 0, "0-byte mask was overwritten with unit content!")
+
+            # 3 & 4) Runtime masks preserved AND NOT shadowed by creating units in /etc/systemd/system!
+            for runtime_unit in ("aleph-tx-flywheel.service", "aleph-tx-flywheel.timer"):
+                etc_unit = sysd / runtime_unit
+                self.assertFalse(etc_unit.exists() or etc_unit.is_symlink(), f"{runtime_unit} was shadowed!")
+            self.assertTrue((run_sysd / "aleph-tx-flywheel.service").is_symlink())
+            self.assertEqual((run_sysd / "aleph-tx-flywheel.timer").stat().st_size, 0)
+
+            # Active unmasked units (including template unit) must be updated by restore_unit_archive.
             self.assertIn("old-aleph-tx-pair-basis.service", (sysd / "aleph-tx-pair-basis.service").read_text())
             self.assertIn("old-aleph-tx-feeder.service", (sysd / "aleph-tx-feeder.service").read_text())
+            self.assertIn("old-aleph-tx-alert@.service", (sysd / "aleph-tx-alert@.service").read_text())
 
-            # Verify rollback.sh fallback check (without sibling check-stopped-units.sh) also handles masked states.
+            # Fail-closed #1: unknown mask source (systemd reports masked, but neither /etc nor /run has a mask)
+            # AND Fail-closed #2: masked unit with ActiveState=active -> MUST abort BEFORE mutating ANY unit!
+            before_feeder = (sysd / "aleph-tx-feeder.service").read_text(encoding="utf-8")
+            for label, overrides in (
+                (
+                    "unknown_mask_source",
+                    {
+                        "aleph-perp-capture-bulk.service": {
+                            "rc": 0,
+                            "props": "LoadState=masked\nActiveState=inactive\nUnitFileState=masked",
+                        }
+                    },
+                ),
+                (
+                    "masked_active",
+                    {
+                        "aleph-tx-live.service": {
+                            "rc": 0,
+                            "props": "LoadState=masked\nActiveState=active\nUnitFileState=masked",
+                        }
+                    },
+                ),
+            ):
+                fail_cmd = (
+                    f'set -euo pipefail; '
+                    f'systemd_dir="{sysd}"; '
+                    f'run_priv() {{ "$@"; }}; '
+                    f'source "{oasis_dir / "release-state.sh"}"; '
+                    f'restore_unit_archive "{rel_new}" "{rel_old}"'
+                )
+                fail_proc = subprocess.run(
+                    ["bash", "-c", fail_cmd],
+                    env={**base_env, "FAKE_UNIT_OVERRIDES": json.dumps(overrides)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_proc.returncode, 0, f"{label} should have failed closed!")
+                # Two-pass atomicity: feeder unit must NOT have been partially updated to rel_new!
+                self.assertEqual((sysd / "aleph-tx-feeder.service").read_text(encoding="utf-8"), before_feeder, label)
+
+            # Verify standalone rollback.sh (without sibling check-stopped-units.sh) honors all masks and fails closed.
             standalone_dir = root / "standalone"
             standalone_dir.mkdir()
             shutil.copy2(oasis_dir / "rollback.sh", standalone_dir / "rollback.sh")
@@ -1549,23 +1669,32 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             (rel_old / "release.json").write_text(json.dumps({"id": rel_old.name}), encoding="utf-8")
             (root / "current").symlink_to(rel_new)
 
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            fake_ctl = fake_bin / "systemctl"
-            fake_ctl.write_text('#!/bin/sh\nprintf "%s\\n" "$PROPERTY_REPLY"\nexit "$PROPERTY_RC"\n', encoding="utf-8")
-            fake_ctl.chmod(0o700)
-
-            for props, ok in [
-                ("LoadState=masked\nActiveState=inactive", True),
-                ("LoadState=masked\nActiveState=active", False),
+            for overrides, ok in [
+                ({}, True),
+                (
+                    {
+                        "aleph-tx-live.service": {
+                            "rc": 0,
+                            "props": "LoadState=masked\nActiveState=active\nUnitFileState=masked",
+                        }
+                    },
+                    False,
+                ),
+                (
+                    {
+                        "aleph-perp-capture-bulk.service": {
+                            "rc": 0,
+                            "props": "LoadState=masked\nActiveState=inactive\nUnitFileState=masked",
+                        }
+                    },
+                    False,
+                ),
             ]:
                 env = {
-                    **os.environ,
-                    "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+                    **base_env,
                     "ALEPH_ROOT": str(root),
                     "ALEPH_PYTHON_BIN": sys.executable,
-                    "PROPERTY_RC": "0",
-                    "PROPERTY_REPLY": props,
+                    "FAKE_UNIT_OVERRIDES": json.dumps(overrides),
                 }
                 proc = subprocess.run(
                     ["bash", str(standalone_dir / "rollback.sh"), "--dry-run"],
@@ -1573,14 +1702,12 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                self.assertEqual(proc.returncode == 0, ok, (props, proc.stdout, proc.stderr))
+                self.assertEqual(proc.returncode == 0, ok, (overrides, proc.stdout, proc.stderr))
 
     def test_prune_telemetry_dir_verifies_ingest_offsets_before_unlink(self):
         import os
         import subprocess
         import sys
-
-        from telemetry_store import prune_telemetry_dir
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1634,8 +1761,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 store.db.close()
 
     def test_parse_retention_days_handles_invalid_env_gracefully(self):
-        import monitor
-
         self.assertEqual(monitor.parse_retention_days("14"), 14.0)
         self.assertEqual(monitor.parse_retention_days("0"), 0.0)
         self.assertEqual(monitor.parse_retention_days("not-a-number"), 14.0)
@@ -1644,8 +1769,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
         self.assertEqual(monitor.parse_retention_days(""), 14.0)
 
     def test_unit_summaries_reports_no_session_for_managed_basis_units(self):
-        import alerts
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db_path = root / "telemetry.sqlite3"

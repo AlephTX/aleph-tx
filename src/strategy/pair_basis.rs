@@ -537,6 +537,7 @@ pub struct PairLimitContext<'a> {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct PairBasisMetrics {
     pub ticks: u64,
+    pub valid_observations: u64,
     pub book_errors: u64,
     pub fx_blocks: u64,
     pub signals_enter: u64,

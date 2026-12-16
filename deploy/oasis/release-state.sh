@@ -70,20 +70,111 @@ write_release_marker() {
     run_priv mv -f "$1.tmp" "$1"
 }
 
-is_masked_unit() {
+is_mask_file() {
   local path=$1 target
-  [[ -L "$path" ]] || return 1
-  target=$(readlink "$path" 2>/dev/null || true)
-  [[ "$target" == "/dev/null" ]] && return 0
-  [[ "$(readlink -f "$path" 2>/dev/null || true)" == "/dev/null" ]]
+  if [[ -L "$path" ]]; then
+    target=$(readlink "$path" 2>/dev/null || true)
+    [[ "$target" == "/dev/null" ]] && return 0
+    [[ "$(readlink -f "$path" 2>/dev/null || true)" == "/dev/null" ]] && return 0
+    return 1
+  fi
+  # Per systemd.unit(5), an empty (0-byte) regular file in /etc or /run masks the unit.
+  [[ -f "$path" && ! -s "$path" ]]
+}
+
+# Verify a unit's effective mask status across $systemd_dir, $ALEPH_RUNTIME_SYSTEMD_DIR, and systemd.
+# Returns:
+#   0 = verified masked and inactive/failed (must NOT write, overwrite, shadow, or delete $systemd_dir/$unit)
+#   1 = verified unmasked (safe to install/restore/compare $systemd_dir/$unit)
+#   2 = fail closed (systemctl unavailable/error, masked while active/deactivating, or unknown mask source)
+unit_mask_guard() {
+  local unit=$1
+  local etc_path="$systemd_dir/$unit"
+  local runtime_dir="${ALEPH_RUNTIME_SYSTEMD_DIR:-/run/systemd/system}"
+  local run_path="$runtime_dir/$unit"
+  local etc_masked=0 run_masked=0 etc_exists=0
+  if is_mask_file "$etc_path"; then
+    etc_masked=1
+  fi
+  if [[ -e "$etc_path" || -L "$etc_path" ]]; then
+    etc_exists=1
+  fi
+  if [[ "$etc_exists" -eq 0 ]] && is_mask_file "$run_path"; then
+    run_masked=1
+  fi
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    printf 'Cannot verify systemd mask state for %s (systemctl not found).\n' "$unit" >&2
+    return 2
+  fi
+
+  local query_unit="$unit"
+  if [[ "$unit" == *@.* ]]; then
+    # systemctl show requires an instantiated unit name for templates (e.g. aleph-tx-alert@.service).
+    query_unit="${unit/@./@aleph-mask-probe.}"
+  fi
+
+  local rc=0 properties="" load="" active="" file_state=""
+  properties=$(systemctl show -p LoadState -p ActiveState -p UnitFileState "$query_unit") || rc=$?
+  load=$(sed -n 's/^LoadState=//p' <<< "$properties")
+  active=$(sed -n 's/^ActiveState=//p' <<< "$properties")
+  file_state=$(sed -n 's/^UnitFileState=//p' <<< "$properties")
+
+  if [[ ( "$rc" -ne 0 && "$rc" -ne 4 ) || -z "$load" || -z "$active" ]]; then
+    printf 'Cannot verify systemd mask state for %s (rc=%s load=%s active=%s file_state=%s).\n' \
+      "$unit" "$rc" "${load:-missing}" "${active:-missing}" "${file_state:-missing}" >&2
+    return 2
+  fi
+
+  local systemd_masked=0
+  if [[ "$load" == "masked" || "$file_state" == "masked" || "$file_state" == "masked-runtime" ]]; then
+    systemd_masked=1
+  fi
+
+  if [[ "$systemd_masked" -eq 1 || "$etc_masked" -eq 1 || "$run_masked" -eq 1 ]]; then
+    if [[ "$active" != "inactive" && "$active" != "failed" ]]; then
+      printf 'Refusing to modify masked unit %s with unexpected ActiveState=%s (LoadState=%s UnitFileState=%s).\n' \
+        "$unit" "$active" "$load" "${file_state:-unknown}" >&2
+      return 2
+    fi
+    if [[ "$etc_masked" -eq 1 || "$run_masked" -eq 1 ]]; then
+      return 0
+    fi
+    printf 'Unit %s is masked (LoadState=%s UnitFileState=%s) via an unverified mask source outside %s and %s; refusing to overwrite or shadow.\n' \
+      "$unit" "$load" "${file_state:-unknown}" "$systemd_dir" "$runtime_dir" >&2
+    return 2
+  fi
+
+  return 1
+}
+
+verify_unit_mask_guards() {
+  local unit guard_rc
+  for unit in "${managed_units[@]}"; do
+    guard_rc=0
+    unit_mask_guard "$unit" || guard_rc=$?
+    if [[ "$guard_rc" -ne 0 && "$guard_rc" -ne 1 ]]; then
+      return 1
+    fi
+  done
 }
 
 restore_unit_archive() {
-  local target=$1 outgoing=$2 unit
+  local target=$1 outgoing=$2 unit guard_rc
+  local -a unmasked_units=()
+  # Two-pass update: verify every managed unit's mask state BEFORE mutating any file in $systemd_dir.
   for unit in "${managed_units[@]}"; do
-    if is_masked_unit "$systemd_dir/$unit"; then
+    guard_rc=0
+    unit_mask_guard "$unit" || guard_rc=$?
+    if [[ "$guard_rc" -eq 0 ]]; then
       continue
+    elif [[ "$guard_rc" -eq 1 ]]; then
+      unmasked_units+=("$unit")
+    else
+      return 1
     fi
+  done
+  for unit in "${unmasked_units[@]}"; do
     if [[ -f "$target/systemd/$unit" ]]; then
       run_priv install -m 0644 "$target/systemd/$unit" "$systemd_dir/" || return 1
     elif [[ -n "$outgoing" && -f "$outgoing/systemd/$unit" && -f "$systemd_dir/$unit" ]] &&

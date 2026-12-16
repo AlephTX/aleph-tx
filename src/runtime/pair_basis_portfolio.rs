@@ -59,7 +59,7 @@ const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 
-pub fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
+pub(crate) fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
     let (Some(bbo), Some(depth), Some(sym)) = (
         cfg.shm_bbo_path.as_deref(),
         cfg.shm_depth_path.as_deref(),
@@ -92,7 +92,9 @@ pub fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<Sh
 }
 
 /// Build SHM-first + public-REST fallback book ports using the single shared SHM initializer.
-pub fn build_hybrid_book_ports(cfg: &PairBasisConfig) -> Result<(HybridBookPort, HybridBookPort)> {
+pub(crate) fn build_hybrid_book_ports(
+    cfg: &PairBasisConfig,
+) -> Result<(HybridBookPort, HybridBookPort)> {
     let (p_shm, h_shm) = build_shm_ports(cfg);
     let p_port = HybridBookPort::new(cfg.primary.clone(), p_shm, cfg.max_book_age_ms)?;
     let h_port = HybridBookPort::new(cfg.hedge.clone(), h_shm, cfg.max_book_age_ms)?;

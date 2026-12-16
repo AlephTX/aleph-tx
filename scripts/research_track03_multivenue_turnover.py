@@ -31,7 +31,6 @@ import argparse
 import bisect
 import dataclasses
 import gc
-import glob
 import hashlib
 import heapq
 import json
@@ -40,7 +39,7 @@ import os
 import re
 import sys
 from collections import defaultdict, deque
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import repeat
 from pathlib import Path
 from typing import Any, Sequence
@@ -51,12 +50,15 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
 from lakehouse_grid import (  # noqa: E402
+    campaign_parquet_files,
     classify_track03_evaluation,
     collect_campaign_ids,
     discover_track03_campaigns,
     parse_cli_windows_arg,
     resolve_track03_windows,
     validate_imported_track03_artifact,
+    validate_track03_external_input_provenance,
+    validate_track03_input_path,
     window_range,
 )
 from track03_sim_kernel import (  # noqa: E402
@@ -98,53 +100,6 @@ MULTIVENUE_SPLIT_WINDOWS: dict[str, tuple[str, ...]] = {
 }
 MULTIVENUE_DEV_SPLITS: tuple[str, ...] = ("selection_dev", "full_dev")
 MULTIVENUE_DEV_WINDOWS: tuple[str, ...] = window_range(1, 20)
-
-# Canonical fallback map for offline/test lookups; live runs use dynamic `discover_campaigns()`.
-CANONICAL_WINDOWS: dict[str, dict[str, dict[str, dict[str, str]]]] = {
-    "selection_dev": {
-        "w18": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261122T200004Z-w18", "utc_date": "2026-11-22"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261122T195951Z-w18", "utc_date": "2026-11-22"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261122T195948Z-w18", "utc_date": "2026-11-22"},
-        },
-        "w19": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261123T061504Z-w19", "utc_date": "2026-11-23"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261123T061452Z-w19", "utc_date": "2026-11-23"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261123T061449Z-w19", "utc_date": "2026-11-23"},
-        },
-        "w20": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261123T163004Z-w20", "utc_date": "2026-11-23"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261123T162953Z-w20", "utc_date": "2026-11-23"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261123T162949Z-w20", "utc_date": "2026-11-23"},
-        },
-    },
-    "holdout": {
-        "w21": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261124T024504Z-w21", "utc_date": "2026-11-24"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261124T024453Z-w21", "utc_date": "2026-11-24"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261124T024449Z-w21", "utc_date": "2026-11-24"},
-        },
-        "w22": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261124T130005Z-w22", "utc_date": "2026-11-24"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261124T125949Z-w22", "utc_date": "2026-11-24"},
-        },
-        "w23": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261124T231506Z-w23", "utc_date": "2026-11-24"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261124T231453Z-w23", "utc_date": "2026-11-24"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261124T231449Z-w23", "utc_date": "2026-11-24"},
-        },
-        "w24": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261125T093007Z-w24", "utc_date": "2026-11-25"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261125T092953Z-w24", "utc_date": "2026-11-25"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261125T092949Z-w24", "utc_date": "2026-11-25"},
-        },
-        "w25": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261125T194507Z-w25", "utc_date": "2026-11-25"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261125T194453Z-w25", "utc_date": "2026-11-25"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261125T194449Z-w25", "utc_date": "2026-11-25"},
-        },
-    },
-}
 
 VENUE_SYMBOL_MAP: dict[str, dict[str, str]] = {
     "lighter": {
@@ -1468,11 +1423,13 @@ def load_validated_regime_thresholds(
     eval_windows: Sequence[str],
 ) -> tuple[dict[str, tuple[float, float]], dict[str, Any]]:
     """Load and validate frozen dev regime thresholds & provenance before applying to evaluation."""
-    src = json.loads(path.read_text(encoding="utf-8"))
+    safe_path = validate_track03_input_path(path, field="regime_thresholds_from")
+    src = json.loads(safe_path.read_text(encoding="utf-8"))
     provenance = validate_imported_track03_artifact(
         src,
         expected_schema="track03_multivenue_turnover_v2",
         dev_splits=MULTIVENUE_DEV_SPLITS,
+        dev_split_windows={k: MULTIVENUE_SPLIT_WINDOWS[k] for k in MULTIVENUE_DEV_SPLITS},
         allowed_dev_windows=MULTIVENUE_DEV_WINDOWS,
         eval_split=eval_split,
         eval_windows=eval_windows,
@@ -1489,26 +1446,18 @@ def _campaign_parquet_files(
     venue: str,
     utc_date: str,
     campaign_id: str,
+    *,
+    expected_window: str | None = None,
 ) -> list[str]:
-    """Glob Hive parquet files across `utc_date` and `utc_date + 1 day` for cross-midnight runs."""
-    date_dirs = [utc_date]
-    try:
-        date_dirs.append((date.fromisoformat(utc_date) + timedelta(days=1)).isoformat())
-    except ValueError:
-        pass
-    files: list[str] = []
-    for d in date_dirs:
-        base = (
-            lakehouse_dir
-            / "parquet"
-            / dataset
-            / "collector_region=tokyo"
-            / f"venue={venue}"
-            / f"utc_date={d}"
-            / f"campaign_id={campaign_id}"
-        )
-        files.extend(glob.glob(str(base / "*.parquet")))
-    return sorted(set(files))
+    """Delegate cross-midnight parquet discovery & sealed/membership checks to `lakehouse_grid`."""
+    return campaign_parquet_files(
+        lakehouse_dir,
+        dataset,
+        venue,
+        utc_date,
+        campaign_id,
+        expected_window=expected_window,
+    )
 
 
 def compute_regime_thresholds_from_rows(rows: Sequence[dict[str, Any]]) -> dict[str, tuple[float, float]]:
@@ -1814,6 +1763,17 @@ def run_duckdb_multivenue_eval(
     )
     if regime_thresholds is not None:
         regime_thresholds = _validate_regime_thresholds_values(regime_thresholds)
+    validated_thresholds_prov = validate_track03_external_input_provenance(
+        has_external_input=regime_thresholds is not None,
+        provenance=regime_thresholds_provenance,
+        expected_schema="track03_multivenue_turnover_v2",
+        dev_splits=MULTIVENUE_DEV_SPLITS,
+        dev_split_windows={k: MULTIVENUE_SPLIT_WINDOWS[k] for k in MULTIVENUE_DEV_SPLITS},
+        allowed_dev_windows=MULTIVENUE_DEV_WINDOWS,
+        eval_split=split,
+        eval_windows=requested_windows,
+        artifact_label="regime_thresholds",
+    )
 
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
     if not selected_windows:
@@ -1863,7 +1823,7 @@ def run_duckdb_multivenue_eval(
             if ckey in bucket_cache:
                 return bucket_cache[ckey]
             files = _campaign_parquet_files(
-                lakehouse_dir, "bbo_quotes", venue, c_info["utc_date"], c_info["campaign_id"]
+                lakehouse_dir, "bbo_quotes", venue, c_info["utc_date"], c_info["campaign_id"], expected_window=win_id
             )
             if not files:
                 empty = {"raw_events": 0, "duration_ms": 0, "hours": 0.0, "max_gap_ms": 0, "is_continuous_10h": False}
@@ -1929,7 +1889,7 @@ def run_duckdb_multivenue_eval(
 
         def fetch_trades(venue: str, c_info: dict[str, str], market: str) -> list[tuple[int, str, float, float]]:
             files = _campaign_parquet_files(
-                lakehouse_dir, "public_trades", venue, c_info["utc_date"], c_info["campaign_id"]
+                lakehouse_dir, "public_trades", venue, c_info["utc_date"], c_info["campaign_id"], expected_window=win_id
             )
             if not files:
                 return []
@@ -2088,21 +2048,23 @@ def run_duckdb_multivenue_eval(
 
     con.close()
 
+    fitted_in_run = regime_thresholds is None and split in MULTIVENUE_DEV_SPLITS
     eff_thresholds = (
         regime_thresholds
         if regime_thresholds is not None
-        else (compute_regime_thresholds_from_rows(rows_out) if split in MULTIVENUE_DEV_SPLITS else None)
+        else (compute_regime_thresholds_from_rows(rows_out) if fitted_in_run else None)
     )
     campaigns = collect_campaign_ids(selected_windows)
-    eff_thresholds_prov = regime_thresholds_provenance
-    if eff_thresholds_prov is None and eff_thresholds is not None and split in MULTIVENUE_DEV_SPLITS:
-        eff_thresholds_prov = {
+    if fitted_in_run and eff_thresholds is not None:
+        eff_thresholds_prov: dict[str, Any] | None = {
             "source_schema": "track03_multivenue_turnover_v2",
             "training_split": split,
             "training_windows": list(selected_windows.keys()),
             "training_campaigns": campaigns,
             "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:arcus_fee_tier={arcus_fee_tier}",
         }
+    else:
+        eff_thresholds_prov = validated_thresholds_prov
     summary = annotate_and_aggregate_turnover(rows_out, regime_thresholds=eff_thresholds)
 
     return {

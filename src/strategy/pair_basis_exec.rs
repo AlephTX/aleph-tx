@@ -16,13 +16,17 @@ use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, PairCapabilityAudit, VenueAccountState, VenueOrderReq,
     VenueOrderResult, VenuePort,
 };
-use crate::strategy::basis_core::{BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine};
+use crate::strategy::basis_core::{
+    BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, BasisMarketContext,
+};
 use crate::strategy::kalman_basis::SessionRegime;
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::path::PathBuf;
+
+const FX_ENTRY_HOLD_REASON: &str = "cross_stablecoin_fx_blocked";
 
 /// Exchange-agnostic paired-venue basis coordinator.
 pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
@@ -372,31 +376,72 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         ) && p_ask > 0.0
             && h_ask > 0.0
         {
-            let first_valid_book = self.last_mid_px <= 0.0;
             self.last_mid_px = 0.5 * (h_bid + h_ask);
-            let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
-            let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
-            if first_valid_book || long_p_short_h > self.metrics.best_long_primary_edge_bp {
-                self.metrics.best_long_primary_edge_bp = long_p_short_h;
-            }
-            if first_valid_book || short_p_long_h > self.metrics.best_short_primary_edge_bp {
-                self.metrics.best_short_primary_edge_bp = short_p_long_h;
+            if fx_entry_blocked_reason.is_none() {
+                let first_valid_obs = self.metrics.valid_observations == 0;
+                self.metrics.valid_observations += 1;
+                let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
+                let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
+                if first_valid_obs || long_p_short_h > self.metrics.best_long_primary_edge_bp {
+                    self.metrics.best_long_primary_edge_bp = long_p_short_h;
+                }
+                if first_valid_obs || short_p_long_h > self.metrics.best_short_primary_edge_bp {
+                    self.metrics.best_short_primary_edge_bp = short_p_long_h;
+                }
             }
         }
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);
-        let action = self.core.on_books(BasisCoreBooksInput {
-            now_ms,
-            primary: &eval_primary,
-            hedge: &hedge_book,
-            daily_loss: &self.daily_loss,
-            primary_lease_ok: true,
-            reference_oracle_px: None,
-            regime,
-        });
+        let action = self.core.on_books_with_context(
+            BasisCoreBooksInput {
+                now_ms,
+                primary: &eval_primary,
+                hedge: &hedge_book,
+                daily_loss: &self.daily_loss,
+                primary_lease_ok: true,
+                reference_oracle_px: None,
+                regime,
+            },
+            BasisMarketContext {
+                entry_block_reason: fx_entry_blocked_reason
+                    .as_ref()
+                    .map(|_| FX_ENTRY_HOLD_REASON),
+                ..BasisMarketContext::default()
+            },
+        );
 
+        if matches!(
+            action,
+            BasisCoreAction::EnterPairIoc { .. }
+                | BasisCoreAction::Hold {
+                    reason: FX_ENTRY_HOLD_REASON
+                }
+        ) {
+            if let Some(reason) = blocked {
+                self.core.clear_undispatched_in_flight();
+                return Ok(PairStepOutcome::Hold {
+                    reason: reason.to_owned(),
+                });
+            }
+            if now_ms < self.entry_cooldown_until_ms {
+                self.core.clear_undispatched_in_flight();
+                self.metrics.cooldown_blocks += 1;
+                return Ok(PairStepOutcome::Hold {
+                    reason: "orphan_unwind_cooldown".to_owned(),
+                });
+            }
+        }
         match action {
+            BasisCoreAction::Hold {
+                reason: FX_ENTRY_HOLD_REASON,
+            } => {
+                self.metrics.fx_blocks += 1;
+                Ok(PairStepOutcome::Hold {
+                    reason: fx_entry_blocked_reason
+                        .unwrap_or_else(|| FX_ENTRY_HOLD_REASON.to_owned()),
+                })
+            }
             BasisCoreAction::Hold { reason } => Ok(PairStepOutcome::Hold {
                 reason: reason.to_owned(),
             }),
@@ -447,24 +492,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 req_edge_bp,
                 ..
             } => {
-                if let Some(reason) = blocked {
-                    self.core.clear_undispatched_in_flight();
-                    return Ok(PairStepOutcome::Hold {
-                        reason: reason.to_owned(),
-                    });
-                }
-                if now_ms < self.entry_cooldown_until_ms {
-                    self.core.clear_undispatched_in_flight();
-                    self.metrics.cooldown_blocks += 1;
-                    return Ok(PairStepOutcome::Hold {
-                        reason: "orphan_unwind_cooldown".to_owned(),
-                    });
-                }
-                if let Some(block) = fx_entry_blocked_reason {
-                    self.core.clear_undispatched_in_flight();
-                    self.metrics.fx_blocks += 1;
-                    return Ok(PairStepOutcome::Hold { reason: block });
-                }
                 self.metrics.signals_enter += 1;
                 if self.cfg.dry_run {
                     self.core.clear_undispatched_in_flight();

@@ -84,6 +84,10 @@ var binanceFuzzSeeds = [][]byte{
 }
 
 var lighterBookFuzzSeeds = [][]byte{
+	// Valid production snapshot + contiguous delta frames exercising full book updates.
+	[]byte(`{"type":"subscribed/order_book","channel":"order_book:0","timestamp":1794712726856,"order_book":{"begin_nonce":0,"nonce":10,"offset":10,"last_updated_at":1794712726856000,"bids":[{"price":"95000","size":"1.5"}],"asks":[{"price":"95001","size":"2.0"}]}}`),
+	[]byte(`{"type":"update/order_book","channel":"order_book:0","timestamp":1794712726900,"order_book":{"begin_nonce":10,"nonce":11,"offset":11,"last_updated_at":1794712726900000,"bids":[{"price":"95000","size":"0"},{"price":"94999","size":"3.0"}],"asks":[{"price":"95002","size":"1.0"}]}}`),
+	// Negative frame-type seeds preserved alongside standalone book objects.
 	[]byte(`{"type":"subscribed/order_book:0","channel":"order_book:0","timestamp":1794712726856,"order_book":{"offset":10,"nonce":10,"last_updated_at":1794712726856000,"bids":[{"price":"95000","size":"1.5"}],"asks":[{"price":"95001","size":"2.0"}]}}`),
 	[]byte(`{"type":"update/order_book:0","channel":"order_book:0","timestamp":1794712726900,"order_book":{"begin_nonce":10,"nonce":11,"offset":11,"bids":[{"price":"95000","size":"0"}],"asks":[{"price":"95002","size":"1.0"}]}}`),
 	[]byte(`{"type":"ping"}`),
@@ -179,6 +183,11 @@ func FuzzLighterOrderBookFrame(f *testing.F) {
 		scratch := newLighterFrameScratch()
 		_, _ = l.processOrderBookFrame(data, nowMs, nil, books, &scratch)
 
+		// Also fuzz against an already-initialized book so fuzzed deltas reach real book updates.
+		initBooks := map[int]*lighterBook{0: {}, 1: {}}
+		_, _ = l.processOrderBookFrame(lighterBookFuzzSeeds[0], nowMs, nil, initBooks, &scratch)
+		_, _ = l.processOrderBookFrame(data, nowMs, nil, initBooks, &scratch)
+
 		var standalone lighterBook
 		standaloneScratch := newLighterFrameScratch()
 		if err := parseLighterBookJSON(data, &standaloneScratch); err == nil {
@@ -186,6 +195,25 @@ func FuzzLighterOrderBookFrame(f *testing.F) {
 			_, _ = standalone.applyParsed(&standaloneScratch.parsed, false)
 		}
 	})
+}
+
+func TestLighterFuzzSeedsExerciseRealBookUpdates(t *testing.T) {
+	nowMs := int64(1_794_712_727_000)
+	l := newFuzzLighter()
+	books := map[int]*lighterBook{0: {}, 1: {}}
+	scratch := newLighterFrameScratch()
+	if _, err := l.processOrderBookFrame(lighterBookFuzzSeeds[0], nowMs, nil, books, &scratch); err != nil {
+		t.Fatalf("valid snapshot seed failed: %v", err)
+	}
+	if !books[0].initialized || books[0].nonce != 10 {
+		t.Fatalf("snapshot seed did not initialize book: initialized=%v nonce=%d", books[0].initialized, books[0].nonce)
+	}
+	if _, err := l.processOrderBookFrame(lighterBookFuzzSeeds[1], nowMs, nil, books, &scratch); err != nil {
+		t.Fatalf("valid delta seed failed: %v", err)
+	}
+	if books[0].nonce != 11 {
+		t.Fatalf("delta seed did not advance nonce: got %d want 11", books[0].nonce)
+	}
 }
 
 func FuzzLighterPrivateTradeAndOrder(f *testing.F) {

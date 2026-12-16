@@ -31,9 +31,14 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
-from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
-from archive_health import archive_progress
-from telemetry_store import TelemetryStore
+if __package__:
+    from .alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
+    from .archive_health import archive_progress
+    from .telemetry_store import TelemetryStore
+else:
+    from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
+    from archive_health import archive_progress
+    from telemetry_store import TelemetryStore
 
 ROOT = Path(__file__).resolve().parent
 MATRIX = "/run/aleph-tx-market/aleph-matrix"

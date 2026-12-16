@@ -20,6 +20,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
 from pathlib import Path
@@ -314,59 +315,137 @@ def collect_campaign_ids(windows_map: Mapping[str, Mapping[str, Mapping[str, str
     return sorted(cids)
 
 
-def validate_imported_track03_artifact(
-    src: Any,
+def validate_track03_input_path(path: Path | str, *, field: str = "input_path") -> Path:
+    """Validate raw and resolved input paths against sealed holdout W41-W43 BEFORE any file read."""
+    p = Path(path)
+    assert_no_sealed_reference(str(p), field=field)
+    assert_no_sealed_reference(str(p.resolve(strict=False)), field=f"{field}.resolved")
+    return p
+
+
+def campaign_parquet_files(
+    lakehouse_dir: Path | str,
+    dataset: str,
+    venue: str,
+    utc_date: str,
+    campaign_id: str,
+    *,
+    expected_window: str | None = None,
+    allowed_windows: Collection[str] | None = None,
+) -> list[str]:
+    """Glob cross-midnight Hive parquet files and fail-closed on ANY sealed or mismatched shard."""
+    root = validate_track03_input_path(lakehouse_dir, field="lakehouse_dir")
+    for name, val in (
+        ("dataset", dataset),
+        ("venue", venue),
+        ("utc_date", utc_date),
+        ("campaign_id", campaign_id),
+    ):
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{name} must be a non-empty string, got {val!r}")
+        assert_no_sealed_reference(val, field=name)
+    win_m = _WINDOW_SUFFIX_RE.search(campaign_id)
+    if not win_m:
+        raise ValueError(f"campaign_id {campaign_id!r} lacks canonical window suffix")
+    cid_win = parse_strict_window_id(win_m.group(1), field="campaign_id")
+    if expected_window is not None:
+        norm_exp = parse_strict_window_id(expected_window, field="expected_window")
+        if cid_win != norm_exp:
+            raise ValueError(f"campaign_id {campaign_id!r} window {cid_win!r} != expected_window {norm_exp!r}")
+    if allowed_windows is not None:
+        allowed_set = {parse_strict_window_id(w, field="allowed_windows") for w in allowed_windows}
+        if cid_win not in allowed_set:
+            raise ValueError(f"campaign_id {campaign_id!r} window {cid_win!r} is outside allowed_windows")
+
+    date_dirs = [utc_date]
+    try:
+        date_dirs.append((date.fromisoformat(utc_date) + timedelta(days=1)).isoformat())
+    except ValueError:
+        pass
+
+    root_resolved = root.resolve(strict=False)
+    root_exists = root.exists()
+    expected_campaign_dir = f"campaign_id={campaign_id}"
+    expected_venue_dir = f"venue={venue}"
+    validated: list[str] = []
+    for d in date_dirs:
+        base = (
+            root
+            / "parquet"
+            / dataset
+            / "collector_region=tokyo"
+            / expected_venue_dir
+            / f"utc_date={d}"
+            / expected_campaign_dir
+        )
+        matched = glob.glob(str(base / "*.parquet"))
+        for fp in matched:
+            assert_no_sealed_reference(fp, field="parquet_shard")
+            fp_path = Path(fp)
+            fp_resolved = fp_path.resolve(strict=False)
+            assert_no_sealed_reference(str(fp_resolved), field="parquet_shard.resolved")
+            if fp_path.parent.name != expected_campaign_dir:
+                raise ValueError(
+                    f"Parquet shard {fp!r} does not belong to {expected_campaign_dir!r}"
+                )
+            if root_exists and fp_path.exists():
+                try:
+                    fp_resolved.relative_to(root_resolved)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Parquet shard {fp!r} resolves outside lakehouse_dir ({fp_resolved})"
+                    ) from exc
+            validated.append(fp)
+    return sorted(set(validated))
+
+
+def validate_track03_training_provenance(
+    provenance: Any,
     *,
     expected_schema: str,
     dev_splits: Collection[str],
+    dev_split_windows: Mapping[str, Collection[str]] | None,
     allowed_dev_windows: Collection[str],
     eval_split: str,
     eval_windows: Sequence[str],
-    provenance_key: str,
     artifact_label: str,
 ) -> dict[str, Any]:
-    """Validate version, dev-only training provenance, non-leakage, and re-exportability of an imported artifact."""
-    if not isinstance(src, Mapping):
-        raise ValueError(f"{artifact_label} must be a JSON object")
-    assert_no_sealed_reference(src, field=artifact_label)
-    schema = src.get("schema")
-    if schema != expected_schema:
-        raise ValueError(f"{artifact_label} schema mismatch: got {schema!r}, expected {expected_schema!r}")
-
-    embedded = src.get(provenance_key)
-    if embedded is not None:
-        if not isinstance(embedded, Mapping):
-            raise ValueError(f"{artifact_label}.{provenance_key} must be an object")
-        prov_schema = embedded.get("source_schema")
-        if prov_schema != expected_schema:
-            raise ValueError(
-                f"{artifact_label}.{provenance_key}.source_schema mismatch: "
-                f"got {prov_schema!r}, expected {expected_schema!r}"
-            )
-        train_split = embedded.get("training_split")
-        raw_train_windows = embedded.get("training_windows")
-        raw_train_campaigns = embedded.get("training_campaigns")
-        config_source = embedded.get("config_source")
-    else:
-        train_split = src.get("split")
-        win_obj = src.get("windows")
-        if not isinstance(win_obj, Mapping) or not win_obj:
-            raise ValueError(f"{artifact_label} missing non-empty source 'windows' metadata")
-        raw_train_windows = list(win_obj.keys())
-        raw_train_campaigns = src.get("campaigns")
-        if raw_train_campaigns is None:
-            raw_train_campaigns = collect_campaign_ids(win_obj)
-        config_source = src.get("config_source") or src.get("venue_capability_snapshot_version")
+    """Validate explicit dev-only training provenance, campaign-window bijectivity, and non-leakage."""
+    if not isinstance(provenance, Mapping):
+        raise ValueError(f"{artifact_label} missing explicit training provenance object")
+    assert_no_sealed_reference(provenance, field=artifact_label)
+    prov_schema = provenance.get("source_schema")
+    if prov_schema != expected_schema:
+        raise ValueError(
+            f"{artifact_label}.source_schema mismatch: got {prov_schema!r}, expected {expected_schema!r}"
+        )
+    train_split = provenance.get("training_split")
+    raw_train_windows = provenance.get("training_windows")
+    raw_train_campaigns = provenance.get("training_campaigns")
+    config_source = provenance.get("config_source")
 
     if not isinstance(train_split, str) or train_split not in dev_splits:
         raise ValueError(
             f"{artifact_label} training_split {train_split!r} is not an eligible dev split "
             f"(expected one of {sorted(dev_splits)})"
         )
-    if not isinstance(raw_train_windows, Sequence) or isinstance(raw_train_windows, (str, bytes)) or not raw_train_windows:
+    if (
+        not isinstance(raw_train_windows, Sequence)
+        or isinstance(raw_train_windows, (str, bytes))
+        or not raw_train_windows
+    ):
         raise ValueError(f"{artifact_label} training_windows must be a non-empty list")
 
     allowed_dev_set = {parse_strict_window_id(w, field="allowed_dev_windows") for w in allowed_dev_windows}
+    split_allowed_set: set[str] | None = None
+    if dev_split_windows is not None:
+        if train_split not in dev_split_windows:
+            raise ValueError(f"{artifact_label} training_split {train_split!r} missing from dev_split_windows")
+        split_allowed_set = {
+            parse_strict_window_id(w, field=f"dev_split_windows[{train_split!r}]")
+            for w in dev_split_windows[train_split]
+        }
+
     train_windows: list[str] = []
     seen_tw: set[str] = set()
     for raw_w in raw_train_windows:
@@ -377,6 +456,10 @@ def validate_imported_track03_artifact(
             raise ValueError(
                 f"{artifact_label} training window {norm_w!r} is outside allowed dev windows "
                 f"(legacy W21 or OOS contamination is disallowed for independent evaluation)"
+            )
+        if split_allowed_set is not None and norm_w not in split_allowed_set:
+            raise ValueError(
+                f"{artifact_label} training window {norm_w!r} is outside declared training_split {train_split!r}"
             )
         seen_tw.add(norm_w)
         train_windows.append(norm_w)
@@ -389,6 +472,7 @@ def validate_imported_track03_artifact(
     ):
         raise ValueError(f"{artifact_label} missing non-empty training_campaigns provenance")
     train_campaigns: list[str] = []
+    campaign_windows: set[str] = set()
     for cid in raw_train_campaigns:
         if not isinstance(cid, str) or not cid.strip():
             raise ValueError(f"{artifact_label} contains invalid campaign ID: {cid!r}")
@@ -399,7 +483,17 @@ def validate_imported_track03_artifact(
         cid_win = parse_strict_window_id(win_m.group(1), field=f"{artifact_label}.training_campaigns")
         if cid_win not in allowed_dev_set:
             raise ValueError(f"{artifact_label} campaign {cid!r} belongs to non-dev window {cid_win!r}")
+        if cid_win not in seen_tw:
+            raise ValueError(
+                f"{artifact_label} campaign {cid!r} window {cid_win!r} is not listed in training_windows {train_windows}"
+            )
+        campaign_windows.add(cid_win)
         train_campaigns.append(cid)
+    missing_camp_wins = sorted(seen_tw - campaign_windows, key=window_number)
+    if missing_camp_wins:
+        raise ValueError(
+            f"{artifact_label} training_windows {missing_camp_wins} have no matching training_campaigns"
+        )
     train_campaigns = sorted(set(train_campaigns))
 
     if not isinstance(config_source, str) or not config_source.strip():
@@ -429,6 +523,81 @@ def validate_imported_track03_artifact(
         "training_campaigns": train_campaigns,
         "config_source": config_source,
     }
+
+
+def validate_track03_external_input_provenance(
+    *,
+    has_external_input: bool,
+    provenance: Any,
+    expected_schema: str,
+    dev_splits: Collection[str],
+    dev_split_windows: Mapping[str, Collection[str]] | None,
+    allowed_dev_windows: Collection[str],
+    eval_split: str,
+    eval_windows: Sequence[str],
+    artifact_label: str,
+) -> dict[str, Any] | None:
+    """Enforce verified training provenance at shared Python/CLI evaluation entrypoints BEFORE data access."""
+    if not has_external_input:
+        if provenance is not None:
+            raise ValueError(f"{artifact_label} provenance supplied without external input")
+        return None
+    if provenance is None:
+        eval_class = classify_track03_evaluation(eval_split, dev_splits=dev_splits)
+        if eval_class == "independent_evaluation":
+            raise ValueError(
+                f"External {artifact_label} without verified training provenance cannot be used for "
+                f"independent evaluation (split={eval_split!r}); provide validated provenance or run diagnostically"
+            )
+        return None
+    return validate_track03_training_provenance(
+        provenance,
+        expected_schema=expected_schema,
+        dev_splits=dev_splits,
+        dev_split_windows=dev_split_windows,
+        allowed_dev_windows=allowed_dev_windows,
+        eval_split=eval_split,
+        eval_windows=eval_windows,
+        artifact_label=artifact_label,
+    )
+
+
+def validate_imported_track03_artifact(
+    src: Any,
+    *,
+    expected_schema: str,
+    dev_splits: Collection[str],
+    allowed_dev_windows: Collection[str],
+    eval_split: str,
+    eval_windows: Sequence[str],
+    provenance_key: str,
+    artifact_label: str,
+    dev_split_windows: Mapping[str, Collection[str]] | None = None,
+) -> dict[str, Any]:
+    """Validate version and explicit dev-only training provenance; never infer training windows from eval windows."""
+    if not isinstance(src, Mapping):
+        raise ValueError(f"{artifact_label} must be a JSON object")
+    assert_no_sealed_reference(src, field=artifact_label)
+    schema = src.get("schema")
+    if schema != expected_schema:
+        raise ValueError(f"{artifact_label} schema mismatch: got {schema!r}, expected {expected_schema!r}")
+
+    embedded = src.get(provenance_key)
+    if embedded is None:
+        raise ValueError(
+            f"{artifact_label} missing explicit '{provenance_key}'; legacy or unattributed artifacts "
+            f"cannot be imported as verified training provenance"
+        )
+    return validate_track03_training_provenance(
+        embedded,
+        expected_schema=expected_schema,
+        dev_splits=dev_splits,
+        dev_split_windows=dev_split_windows,
+        allowed_dev_windows=allowed_dev_windows,
+        eval_split=eval_split,
+        eval_windows=eval_windows,
+        artifact_label=f"{artifact_label}.{provenance_key}",
+    )
 
 
 def discover_campaigns(

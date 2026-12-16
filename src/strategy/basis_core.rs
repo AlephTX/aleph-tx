@@ -26,6 +26,9 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+#[path = "basis_core_entry.rs"]
+mod entry_persistence;
+
 #[path = "basis_core_exit.rs"]
 pub(crate) mod exit_sizing;
 
@@ -859,7 +862,7 @@ impl BasisToxicityGuardConfig {
     }
 }
 
-/// Optional real-time funding, multi-source oracle, and latency context for [`BasisCoreEngine`].
+/// Optional real-time funding, oracle, latency, and entry eligibility context for [`BasisCoreEngine`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BasisMarketContext<'a> {
     pub funding_clock: Option<FundingClockSample>,
@@ -867,6 +870,8 @@ pub struct BasisMarketContext<'a> {
     pub hedge_rtt_ms: Option<f64>,
     pub realized_vol_bps_per_sqrt_s: Option<f64>,
     pub session_regime_override: Option<SessionRegime>,
+    /// External entry gate that clears entry persistence while leaving risk reductions available.
+    pub entry_block_reason: Option<&'static str>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1486,6 +1491,9 @@ impl BasisCoreEngine {
             reference_oracle_px,
             regime,
         } = inp;
+        if ctx.entry_block_reason.is_some() {
+            self.reset_persist();
+        }
         if self.in_flight {
             return BasisCoreAction::Hold {
                 reason: "in_flight",
@@ -2038,22 +2046,10 @@ impl BasisCoreEngine {
             };
         }
 
-        if eff_persist_ms > 0 {
-            if self.armed_dir != Some(best_dir) {
-                if self.armed_dir.is_some() {
-                    self.counters.persist_reset_count += 1;
-                }
-                self.armed_dir = Some(best_dir);
-                self.armed_since_ms = now_ms;
-                return BasisCoreAction::Hold {
-                    reason: "persistence_arming",
-                };
-            }
-            if now_ms.saturating_sub(self.armed_since_ms) < eff_persist_ms {
-                return BasisCoreAction::Hold {
-                    reason: "persistence_waiting",
-                };
-            }
+        if let Err(reason) =
+            self.check_entry_persistence(now_ms, best_dir, eff_persist_ms, ctx.entry_block_reason)
+        {
+            return BasisCoreAction::Hold { reason };
         }
 
         let eff_clip_usd = (self.config.clip_usd * brake_scale * rtt_clip_scale).min(remaining_usd);
