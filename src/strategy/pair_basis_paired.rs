@@ -133,6 +133,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
         now_ms: u64,
+        decision_now: &impl Fn() -> u64,
         entry: Option<super::entry::Guard<'_>>,
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
@@ -192,6 +193,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
 
         let exec_started = std::time::Instant::now();
+        let sample_now = || {
+            let elapsed = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            decision_now().max(now_ms.saturating_add(elapsed))
+        };
         let leg1_res = if use_passive_first_leg {
             self.dispatch_passive_leg1_exit(
                 first_leg,
@@ -223,8 +228,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             )
             .await
         };
-        let post_leg1_ms = now_ms
-            .saturating_add(u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let post_leg1_ms = sample_now();
+        let mut latest_ms = post_leg1_ms;
         let leg1 = match leg1_res {
             Ok(res) => res,
             Err(err) => {
@@ -324,9 +329,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut orphan_unwound = Decimal::ZERO;
         let mut first_leg_unwound = Decimal::ZERO;
         if residual > self.dust_qty {
-            let unwind_ms = now_ms.saturating_add(
-                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
+            let fetch_ms = sample_now().max(latest_ms);
             // Entry residual: reverse the newly opened `first_leg` (`reduce_only = true`).
             // Exit residual: `first_leg` is already closed, so close the surviving `second_leg`
             // in `second_buy` with `reduce_only = true` instead of sending reduce_only to flat Leg-1.
@@ -338,8 +341,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             };
             if rec_qty > Decimal::ZERO {
                 let live_rec_book = self
-                    .fetch_fresh_leg_book_for_unwind(rec_leg, unwind_ms)
+                    .fetch_fresh_leg_book_for_unwind(rec_leg, fetch_ms)
                     .await;
+                let unwind_ms = sample_now().max(fetch_ms);
+                latest_ms = latest_ms.max(unwind_ms);
+                let mut unwind_quote_order = None;
                 if let Some(ref b) = live_rec_book {
                     let order = match rec_leg {
                         LegRole::Primary => metrics::record_primary_quote(
@@ -361,12 +367,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             order
                         }
                     };
-                    if order != metrics::LegQuoteOrder::InvalidBook {
-                        match rec_leg {
-                            LegRole::Primary => rec_primary_rx = rec_primary_rx.max(b.receipt_ms),
-                            LegRole::Hedge => rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms),
-                        }
-                    }
+                    unwind_quote_order = Some(order);
                 }
                 let unwind_book = live_rec_book.as_ref().unwrap_or(fallback_book);
                 let unwind_px = match protective_unwind_price(
@@ -391,6 +392,31 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         return Err(err);
                     }
                 };
+                // Advance the post-trade refresh watermark for any actually-used unwind book
+                // whose local receipt timestamp is trusted (<= post-fetch clock), and pin
+                // untrusted `source_ms` snapshots without advancing `self.source_ms` so a later
+                // re-poll cannot reset `valid_receipt_ms` or bypass `post_trade_refresh_lock`.
+                if let Some(ref b) = live_rec_book
+                    && b.receipt_ms > 0
+                    && b.receipt_ms <= unwind_ms
+                {
+                    let pin_invalid =
+                        unwind_quote_order == Some(metrics::LegQuoteOrder::InvalidBook);
+                    match rec_leg {
+                        LegRole::Primary => {
+                            rec_primary_rx = rec_primary_rx.max(b.receipt_ms);
+                            if pin_invalid {
+                                self.book_order.primary_quote.pin_traded_unwind_book(b);
+                            }
+                        }
+                        LegRole::Hedge => {
+                            rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms);
+                            if pin_invalid {
+                                self.book_order.hedge_quote.pin_traded_unwind_book(b);
+                            }
+                        }
+                    }
+                }
                 let unwind = match self
                     .dispatch_leg(
                         rec_leg,
@@ -466,7 +492,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
 
         let exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let done_ms = now_ms.saturating_add(exec_ms);
+        let done_ms = sample_now().max(latest_ms);
         let realized_edge_bps = metrics::compute_realized_pair_edge_bps(
             first_leg,
             first_buy,

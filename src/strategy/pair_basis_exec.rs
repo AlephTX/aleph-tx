@@ -529,6 +529,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &eval_primary,
                         &hedge_book,
                         now_ms,
+                        &decision_now,
                         Some(entry::Guard {
                             decision,
                             slot_valuation,
@@ -615,6 +616,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &eval_primary,
                         &hedge_book,
                         now_ms,
+                        &decision_now,
                         None,
                     )
                     .await?;

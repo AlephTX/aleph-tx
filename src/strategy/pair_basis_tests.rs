@@ -783,5 +783,7 @@ mod fx;
 mod quote_guard;
 #[path = "pair_basis_quote_order_tests.rs"]
 mod quote_order;
+#[path = "pair_basis_unwind_clock_tests.rs"]
+mod unwind_clock;
 #[path = "pair_basis_unwind_quote_tests.rs"]
 mod unwind_quote;

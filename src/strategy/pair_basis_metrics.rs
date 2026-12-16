@@ -59,11 +59,22 @@ impl BookContentSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TradedSourcePin {
+    source_ms: u64,
+    valid_receipt_ms: u64,
+    max_receipt_ms: u64,
+    content: BookContentSnapshot,
+    conflicted: bool,
+}
+
 /// Per-leg quote-order and original-freshness watermark.
 ///
 /// Strictly separates `valid_receipt_ms` (first local receipt time for `source_ms`, governing
 /// freshness expiry) from `max_receipt_ms` (highest local receipt time seen across accepted frames,
-/// governing receipt-order monotonicity).
+/// governing receipt-order monotonicity). Also holds an optional `traded_pin` for an unwind book
+/// that priced a live order while its `source_ms` was future-skewed (untrusted for `self.source_ms`
+/// until it enters skew tolerance, yet pinned to its original unwind receipt & content if re-polled).
 #[derive(Debug, Clone, Default)]
 pub(super) struct LegQuoteState {
     pub(super) source_ms: u64,
@@ -71,6 +82,7 @@ pub(super) struct LegQuoteState {
     pub(super) max_receipt_ms: u64,
     content: Option<BookContentSnapshot>,
     same_source_conflicted: bool,
+    traded_pin: Option<TradedSourcePin>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,25 +101,91 @@ pub(super) enum LegQuoteOrder {
 }
 
 impl LegQuoteState {
+    /// Pin an unwind book that priced a live order with trusted local `receipt_ms` even though
+    /// full quote validation returned `InvalidBook` (e.g. future-skewed `source_ms`).
+    ///
+    /// Never advances `self.source_ms`, so a bogus far-future `source_ms` cannot reject subsequent
+    /// clean frames as `TimeRegressed`; if the exact `source_ms` later enters skew tolerance and
+    /// is re-polled, [`Self::observe`] promotes the pin using its original unwind `receipt_ms` and
+    /// snapshot content so duplicates/conflicts cannot bypass refresh or freshness expiry checks.
+    pub(super) fn pin_traded_unwind_book(&mut self, book: &NormalizedLegBook) {
+        if book.source_ms == 0 || (self.source_ms > 0 && book.source_ms < self.source_ms) {
+            return;
+        }
+        let snap = BookContentSnapshot::from_book(book);
+        if self.source_ms > 0 && book.source_ms == self.source_ms {
+            if book.receipt_ms >= self.max_receipt_ms {
+                self.max_receipt_ms = book.receipt_ms;
+                if self.content.as_ref() != Some(&snap) {
+                    self.same_source_conflicted = true;
+                }
+            }
+            return;
+        }
+        match &mut self.traded_pin {
+            Some(pin) if pin.source_ms == book.source_ms => {
+                if book.receipt_ms >= pin.max_receipt_ms {
+                    pin.max_receipt_ms = book.receipt_ms;
+                    if pin.content != snap {
+                        pin.conflicted = true;
+                    }
+                }
+            }
+            slot => {
+                *slot = Some(TradedSourcePin {
+                    source_ms: book.source_ms,
+                    valid_receipt_ms: book.receipt_ms,
+                    max_receipt_ms: book.receipt_ms,
+                    content: snap,
+                    conflicted: false,
+                });
+            }
+        }
+    }
+
     pub(super) fn observe(&mut self, abs_valid: bool, book: &NormalizedLegBook) -> LegQuoteOrder {
         if !abs_valid {
             return LegQuoteOrder::InvalidBook;
         }
         let has_prior = self.source_ms > 0 && self.valid_receipt_ms > 0 && self.max_receipt_ms > 0;
-        if !has_prior {
-            self.source_ms = book.source_ms;
-            self.valid_receipt_ms = book.receipt_ms;
-            self.max_receipt_ms = book.receipt_ms;
-            self.content = Some(BookContentSnapshot::from_book(book));
-            self.same_source_conflicted = false;
-            return LegQuoteOrder::Fresh {
-                effective_receipt_ms: self.valid_receipt_ms,
-            };
-        }
-        if book.source_ms < self.source_ms || book.receipt_ms < self.max_receipt_ms {
+        if has_prior && (book.source_ms < self.source_ms || book.receipt_ms < self.max_receipt_ms) {
             return LegQuoteOrder::TimeRegressed;
         }
-        if book.source_ms > self.source_ms {
+        if let Some(pin) = self
+            .traded_pin
+            .as_ref()
+            .filter(|p| p.source_ms == book.source_ms)
+        {
+            if book.receipt_ms < pin.max_receipt_ms {
+                return LegQuoteOrder::TimeRegressed;
+            }
+            let pin = self.traded_pin.take().expect("checked traded_pin");
+            let snap = BookContentSnapshot::from_book(book);
+            self.source_ms = pin.source_ms;
+            self.valid_receipt_ms = pin.valid_receipt_ms;
+            self.max_receipt_ms = self
+                .max_receipt_ms
+                .max(pin.max_receipt_ms)
+                .max(book.receipt_ms);
+            let same = !pin.conflicted && pin.content == snap;
+            self.content = Some(pin.content);
+            self.same_source_conflicted = !same;
+            return if same {
+                LegQuoteOrder::SameSourceDuplicate {
+                    effective_receipt_ms: self.valid_receipt_ms,
+                }
+            } else {
+                LegQuoteOrder::SameSourceConflict
+            };
+        }
+        if !has_prior || book.source_ms > self.source_ms {
+            if self
+                .traded_pin
+                .as_ref()
+                .is_some_and(|p| book.source_ms > p.source_ms)
+            {
+                self.traded_pin = None;
+            }
             self.source_ms = book.source_ms;
             self.valid_receipt_ms = book.receipt_ms;
             self.max_receipt_ms = book.receipt_ms;
@@ -186,6 +264,8 @@ pub(super) fn record_trusted_hedge_quote(
                     || last_mid.mid_px <= 0.0
                     || last_mid.receipt_ms == 0
                     || last_mid.source_ms == 0
+                    || (hedge_book.source_ms > last_mid.source_ms
+                        && effective_receipt_ms >= last_mid.receipt_ms)
                 {
                     last_mid.mid_px = new_mid;
                     last_mid.receipt_ms = effective_receipt_ms;
@@ -568,202 +648,5 @@ pub(super) fn should_use_passive_leg1_exit(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_book(
-        source_ms: u64,
-        receipt_ms: u64,
-        bid_cents: i64,
-        ask_cents: i64,
-    ) -> NormalizedLegBook {
-        NormalizedLegBook::from_l1(
-            source_ms,
-            receipt_ms,
-            Decimal::new(bid_cents, 2),
-            Decimal::TEN,
-            Decimal::new(ask_cents, 2),
-            Decimal::TEN,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn trusted_hedge_valuation_enforces_monotonic_timestamps_and_conservative_same_ms() {
-        let cfg = BasisCoreConfig {
-            primary_venue_id: "tradexyz".to_owned(),
-            hedge_venue_id: "entropy".to_owned(),
-            entry_bp: 5.0,
-            exit_bp: 0.0,
-            max_entry_bp: 80.0,
-            persist_ms: 0,
-            post_trade_refresh_lock: false,
-            clip_usd: 20.0,
-            max_notional_usd: 20.0,
-            max_order_usd: 20.0,
-            max_total_notional_usd: 20.0,
-            ladder_floor_frac: 1.0,
-            ladder_scale_bps: 0.0,
-            ladder_convex_power: 1.0,
-            max_hold_ms: 60_000,
-            max_primary_book_age_ms: 5_000,
-            max_hedge_book_age_ms: 5_000,
-            max_venue_clock_skew_ms: 250,
-            slippage_bps: 10.0,
-            max_oracle_divergence_bps: 0.0,
-            require_reference_oracle_for_entry: false,
-            residual_policy: Default::default(),
-            adl_delta_breaker: Default::default(),
-            kalman_basis: None,
-            funding_settlement: Default::default(),
-            multi_oracle: None,
-            latency_budget: Default::default(),
-            spread_cost_entry_coeff: 0.0,
-            primary_entry_fee_bps: 0.0,
-            primary_exit_fee_bps: 0.0,
-            hedge_entry_fee_bps: 0.0,
-            hedge_exit_fee_bps: 0.0,
-            fee_rebate_bps: 0.0,
-            take_fraction: 0.5,
-            session_bands: None,
-            toxicity_guard: Default::default(),
-        };
-        let mut state = LegQuoteState::default();
-        let mut last = TrustedMidQuote::default();
-
-        // 1) Initial trusted quote sets mid and both freshness/order watermarks.
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_000,
-                &mk_book(10_000, 10_000, 10020, 10022),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::Fresh {
-                effective_receipt_ms: 10_000
-            }
-        );
-        assert!((last.mid_px - 100.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-        assert_eq!(state.max_receipt_ms, 10_000);
-
-        // 2) Regressed source_ms (lower OR higher price) is ignored and never renews receipt_ms or max_receipt_ms.
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_500,
-                &mk_book(9_000, 10_500, 8000, 8002),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::TimeRegressed
-        );
-        assert!((last.mid_px - 100.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-        assert_eq!(state.max_receipt_ms, 10_000);
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_500,
-                &mk_book(9_500, 10_500, 12000, 12002),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::TimeRegressed
-        );
-        assert!((last.mid_px - 100.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-
-        // 3) Regressed receipt_ms is ignored even if source_ms advanced.
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_500,
-                &mk_book(10_200, 9_999, 8000, 8002),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::TimeRegressed
-        );
-        assert!((last.mid_px - 100.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-
-        // 4) Same source_ms with identical content advances max_receipt_ms without extending valid receipt_ms.
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_550,
-                &mk_book(10_000, 10_550, 10020, 10022),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::SameSourceDuplicate {
-                effective_receipt_ms: 10_000
-            }
-        );
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-        assert_eq!(state.max_receipt_ms, 10_550);
-
-        // 5) Same source_ms with conflicting price keeps max(mid), advances max_receipt_ms, does NOT extend valid receipt_ms,
-        //    and blocks any subsequent frame whose receipt_ms < max_receipt_ms (even with newer source_ms = 10_001!).
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_600,
-                &mk_book(10_000, 10_600, 8000, 8002),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::SameSourceConflict
-        );
-        assert!((last.mid_px - 100.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-        assert_eq!(state.max_receipt_ms, 10_600);
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_700,
-                &mk_book(10_000, 10_700, 11020, 11022),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::SameSourceConflict
-        );
-        assert!((last.mid_px - 110.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-        assert_eq!(state.max_receipt_ms, 10_700);
-        // Frame C (Codex P1-2): source_ms = 10_001 > 10_000, receipt_ms = 10_650 < max_receipt_ms (10_700) -> REJECTED!
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                10_800,
-                &mk_book(10_001, 10_650, 8000, 8002),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::TimeRegressed
-        );
-        assert!((last.mid_px - 110.21).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
-        assert_eq!(state.max_receipt_ms, 10_700);
-
-        // 6) Strictly newer source_ms with receipt_ms >= max_receipt_ms accepts legitimate drops and
-        //    updates freshness window (including recovery after prior quote expires).
-        assert_eq!(
-            record_trusted_hedge_quote(
-                &cfg,
-                16_000,
-                &mk_book(16_000, 16_000, 8000, 8002),
-                &mut state,
-                &mut last,
-            ),
-            LegQuoteOrder::Fresh {
-                effective_receipt_ms: 16_000
-            }
-        );
-        assert!((last.mid_px - 80.01).abs() < 1e-9);
-        assert_eq!((last.source_ms, last.receipt_ms), (16_000, 16_000));
-        assert_eq!(state.max_receipt_ms, 16_000);
-    }
-}
+#[path = "pair_basis_metrics_tests.rs"]
+mod tests;

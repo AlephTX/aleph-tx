@@ -1323,14 +1323,17 @@ impl BasisCoreEngine {
         {
             self.hedge_mid_history.clear();
         }
-        if self
-            .hedge_mid_history
-            .back()
-            .is_some_and(|&(ts, _)| ts == now_ms)
-        {
-            self.hedge_mid_history.pop_back();
+        let (mut lo, mut hi) = (hm, hm);
+        let hist = &mut self.hedge_mid_history;
+        while hist.back().is_some_and(|&(t, _)| t == now_ms) {
+            if let Some((_, prev)) = hist.pop_back() {
+                (lo, hi) = (lo.min(prev), hi.max(prev));
+            }
         }
-        self.hedge_mid_history.push_back((now_ms, hm));
+        hist.push_back((now_ms, lo));
+        if hi > lo {
+            hist.push_back((now_ms, hi));
+        }
     }
 
     fn dual_refresh_ok(&self, primary_rx_ms: u64, hedge_rx_ms: u64, quotes_ordered: bool) -> bool {
