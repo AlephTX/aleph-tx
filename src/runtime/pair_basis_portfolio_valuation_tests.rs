@@ -165,7 +165,9 @@ async fn cross_slot_valuation_refreshes_on_primary_book_error_and_enforces_portf
         let h1 = SimVenuePort::new(c1.hedge.clone(), h_equity).unwrap();
 
         p0.set_book(fresh_book(9998, 10000));
-        h0.set_book(fresh_book(10020, 10022));
+        let entry_h0 = fresh_book(10020, 10022);
+        let entry_h0_ts = entry_h0.source_ms;
+        h0.set_book(entry_h0);
         p1.set_book(fresh_book(9998, 10000));
         h1.set_book(fresh_book(9998, 10000));
 
@@ -204,9 +206,18 @@ async fn cross_slot_valuation_refreshes_on_primary_book_error_and_enforces_portf
                     h0d.set_book(fresh_book(11020, 11022));
                 }
                 Scenario::MissingPrimaryValuationDropAllowsEntry => {
-                    // Slot0 open notional drops from ~$19.94 to ~$15.92 (15.92 + 20 = 35.92 <= 38).
+                    // Slot0 open notional drops from ~$19.94 to ~$15.92 (15.92 + 20 = 35.92 <= 38)
+                    // on a strictly newer exchange quote.
                     p0d.clear_book();
-                    h0d.set_book(fresh_book(8000, 8002));
+                    let mut drop = fresh_book(8000, 8002);
+                    let min_ts = entry_h0_ts + 1;
+                    if drop.source_ms < min_ts {
+                        drop.source_ms = min_ts;
+                    }
+                    if drop.receipt_ms < min_ts {
+                        drop.receipt_ms = min_ts;
+                    }
+                    h0d.set_book(drop);
                 }
             }
             // Wait until slot0 has processed at least one fresh hedge book fetch before opening
@@ -397,6 +408,294 @@ async fn expired_or_unusable_hedge_valuation_blocks_sibling_entry_without_blocki
     assert_eq!(
         slot1_orders, 0,
         "expired/unusable hedge valuation must fail closed on sibling new entries"
+    );
+    assert!(rep.all_clean_shutdown_verified);
+    assert!(rep.pairs[0].metrics.executed_exits >= 1);
+    assert_eq!(p0.position(), Decimal::ZERO);
+}
+
+/// Real portfolio loop regression covering Codex `review-c3327bbb` P1-1:
+/// Delayed or reordered lower-price hedge quotes (`source_ms` regressed, both timestamps
+/// regressed, `receipt_ms` regressed, or same-ms lower quote) MUST NEVER overwrite a newer
+/// open-slot valuation to free portfolio notional cap, while a genuinely newer lower quote
+/// DOES unlock sibling capacity and open-position exit recovers once newer quotes arrive.
+#[tokio::test]
+async fn regressed_or_same_ms_lower_hedge_quote_never_undervalues_open_slot() {
+    #[derive(Clone, Copy)]
+    enum RegressCase {
+        FreshDrop,
+        ExpiredDrop,
+        SourceRegressed1s,
+        SourceRegressed1sPrimaryMissing,
+        BothRegressed1s,
+        ReceiptRegressedNewerSource,
+        SameMsLowerQuote,
+    }
+
+    let cases = [
+        ("fresh_drop", RegressCase::FreshDrop, true),
+        ("expired_drop", RegressCase::ExpiredDrop, false),
+        ("source_regressed_1s", RegressCase::SourceRegressed1s, false),
+        (
+            "source_regressed_1s_primary_missing",
+            RegressCase::SourceRegressed1sPrimaryMissing,
+            false,
+        ),
+        ("both_regressed_1s", RegressCase::BothRegressed1s, false),
+        (
+            "receipt_regressed_newer_source",
+            RegressCase::ReceiptRegressedNewerSource,
+            false,
+        ),
+        ("same_ms_lower_quote", RegressCase::SameMsLowerQuote, false),
+    ];
+
+    for (label, case, expect_slot1_entry) in cases {
+        let c0 = mk_cfg("NVDA", 5_000);
+        let c1 = mk_cfg("NBIS", 5_000);
+        let p0 = SimVenuePort::new(c0.primary.clone(), 500.0).unwrap();
+        let h0 = SimVenuePort::new(c0.hedge.clone(), 500.0).unwrap();
+        let p1 = SimVenuePort::new(c1.primary.clone(), 500.0).unwrap();
+        let h1 = SimVenuePort::new(c1.hedge.clone(), 500.0).unwrap();
+
+        let entry_p0 = fresh_book(9998, 10000);
+        let entry_h0 = fresh_book(10020, 10022);
+        let entry_ts = entry_h0.source_ms;
+        p0.set_book(entry_p0);
+        h0.set_book(entry_h0);
+        p1.set_book(fresh_book(9998, 10000));
+        h1.set_book(fresh_book(9998, 10000));
+
+        let state_dir =
+            std::env::temp_dir().join(format!("aleph-val-mono-{label}-{}", uuid::Uuid::new_v4()));
+        let opts = PairBasisRunOptions {
+            state_dir: state_dir.clone(),
+            confirm_live_canary: true,
+            poll_ms: 5,
+            reconcile_interval_ms: 500,
+            max_duration_secs: Some(5),
+            ..Default::default()
+        };
+        let stop = ShutdownLatch::new();
+        let latch = stop.clone();
+        let (p0d, h0d, p1d, h1d) = (p0.clone(), h0.clone(), p1.clone(), h1.clone());
+
+        let driver = tokio::spawn(async move {
+            wait_until(|| p0d.position() != Decimal::ZERO, label).await;
+            let q0_before = h0d.book_queries();
+            let now = SystemClock.now_unix_ms();
+            let mk_drop = |source_ms: u64, receipt_ms: u64| {
+                NormalizedLegBook::from_l1(
+                    source_ms,
+                    receipt_ms,
+                    Decimal::new(8000, 2),
+                    Decimal::TEN,
+                    Decimal::new(8002, 2),
+                    Decimal::TEN,
+                )
+                .unwrap()
+            };
+            match case {
+                RegressCase::FreshDrop => {
+                    let ts = now.max(entry_ts + 1);
+                    p0d.clear_book();
+                    h0d.set_book(mk_drop(ts, ts));
+                }
+                RegressCase::ExpiredDrop => {
+                    p0d.clear_book();
+                    h0d.set_book(mk_drop(now.saturating_sub(60_000), now));
+                }
+                RegressCase::SourceRegressed1s => {
+                    // Primary intact at fresh ts; hedge delivers delayed quote from 1s earlier.
+                    p0d.set_book(fresh_book(8000, 8002));
+                    h0d.set_book(mk_drop(entry_ts.saturating_sub(1_000), now.max(entry_ts)));
+                }
+                RegressCase::SourceRegressed1sPrimaryMissing => {
+                    p0d.clear_book();
+                    h0d.set_book(mk_drop(entry_ts.saturating_sub(1_000), now.max(entry_ts)));
+                }
+                RegressCase::BothRegressed1s => {
+                    p0d.clear_book();
+                    let old = entry_ts.saturating_sub(1_000);
+                    h0d.set_book(mk_drop(old, old));
+                }
+                RegressCase::ReceiptRegressedNewerSource => {
+                    p0d.clear_book();
+                    h0d.set_book(mk_drop(entry_ts + 10, entry_ts.saturating_sub(1)));
+                }
+                RegressCase::SameMsLowerQuote => {
+                    p0d.clear_book();
+                    h0d.set_book(mk_drop(entry_ts, now.max(entry_ts)));
+                }
+            }
+            wait_until(|| h0d.book_queries() >= q0_before + 3, label).await;
+
+            let q1_before = p1d.book_queries();
+            h1d.set_book(fresh_book(10020, 10022));
+            if expect_slot1_entry {
+                wait_until(|| p1d.position() != Decimal::ZERO, label).await;
+            } else {
+                wait_until(|| p1d.book_queries() >= q1_before + 6, label).await;
+            }
+            let slot1_orders = p1d.submitted_orders().len() + h1d.submitted_orders().len();
+
+            // Restore strictly newer exit books so open positions close cleanly.
+            let exit_ts = SystemClock.now_unix_ms().max(entry_ts + 20);
+            let mk_exit = |b: i64, a: i64| {
+                NormalizedLegBook::from_l1(
+                    exit_ts,
+                    exit_ts,
+                    Decimal::new(b, 2),
+                    Decimal::TEN,
+                    Decimal::new(a, 2),
+                    Decimal::TEN,
+                )
+                .unwrap()
+            };
+            p0d.set_book(mk_exit(10005, 10006));
+            h0d.set_book(mk_exit(10000, 10001));
+            p1d.set_book(mk_exit(10005, 10006));
+            h1d.set_book(mk_exit(10000, 10001));
+            wait_until(
+                || p0d.position() == Decimal::ZERO && p1d.position() == Decimal::ZERO,
+                label,
+            )
+            .await;
+            latch.trigger();
+            slot1_orders
+        });
+
+        let rep = run_guarded_portfolio_loop_with_caps(
+            label,
+            PortfolioRiskCaps::from_max_notional(38.0),
+            vec![(c0, p0.clone(), h0.clone()), (c1, p1.clone(), h1.clone())],
+            &opts,
+            stop,
+            |_, _, _| None,
+        )
+        .await
+        .unwrap();
+        let slot1_orders = driver.await.unwrap();
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        assert!(rep.all_clean_shutdown_verified, "{label}: clean shutdown");
+        if expect_slot1_entry {
+            assert_eq!(slot1_orders, 2, "{label}: fresh drop unlocks slot1");
+        } else {
+            assert_eq!(
+                slot1_orders, 0,
+                "{label}: regressed/expired/same-ms lower quote must NOT free cap"
+            );
+        }
+        assert_eq!(p0.position(), Decimal::ZERO, "{label}: slot0 flat");
+        assert_eq!(h0.position(), Decimal::ZERO, "{label}: slot0 hedge flat");
+    }
+}
+
+/// Regressed or same-ms repeated hedge quotes MUST NOT renew valuation expiry: once the original
+/// trusted quote ages past `max_hedge_book_age_ms`, sibling entries fail closed even if delayed
+/// quotes keep arriving within `max_hedge_book_age_ms` of wall clock.
+#[tokio::test]
+async fn regressed_hedge_quote_does_not_renew_valuation_expiry() {
+    let c0 = mk_cfg("NVDA", 250);
+    let c1 = mk_cfg("NBIS", 5_000);
+    let p0 = SimVenuePort::new(c0.primary.clone(), 500.0).unwrap();
+    let h0 = SimVenuePort::new(c0.hedge.clone(), 500.0).unwrap();
+    let p1 = SimVenuePort::new(c1.primary.clone(), 500.0).unwrap();
+    let h1 = SimVenuePort::new(c1.hedge.clone(), 500.0).unwrap();
+
+    p0.set_book(fresh_book(9998, 10000));
+    let entry_h0 = fresh_book(10020, 10022);
+    let mut entry_ts = entry_h0.source_ms;
+    h0.set_book(entry_h0);
+    p1.set_book(fresh_book(9998, 10000));
+    h1.set_book(fresh_book(9998, 10000));
+
+    let state_dir =
+        std::env::temp_dir().join(format!("aleph-val-mono-expiry-{}", uuid::Uuid::new_v4()));
+    let opts = PairBasisRunOptions {
+        state_dir: state_dir.clone(),
+        confirm_live_canary: true,
+        poll_ms: 5,
+        reconcile_interval_ms: 500,
+        max_duration_secs: Some(5),
+        ..Default::default()
+    };
+    let stop = ShutdownLatch::new();
+    let latch = stop.clone();
+    let (p0d, h0d, p1d, h1d) = (p0.clone(), h0.clone(), p1.clone(), h1.clone());
+
+    let driver = tokio::spawn(async move {
+        wait_until(
+            || {
+                if p0d.position() != Decimal::ZERO {
+                    return true;
+                }
+                let hb = fresh_book(10020, 10022);
+                entry_ts = hb.source_ms;
+                p0d.set_book(fresh_book(9998, 10000));
+                h0d.set_book(hb);
+                false
+            },
+            "slot0_enter",
+        )
+        .await;
+        p0d.clear_book();
+        // Repeatedly feed a regressed-source quote with fresh receipt_ms while original quote ages
+        // past its 250ms expiry window.
+        let deadline = std::time::Instant::now() + Duration::from_millis(320);
+        while std::time::Instant::now() < deadline {
+            let now = SystemClock.now_unix_ms();
+            let regressed = NormalizedLegBook::from_l1(
+                entry_ts.saturating_sub(10),
+                now,
+                Decimal::new(8000, 2),
+                Decimal::TEN,
+                Decimal::new(8002, 2),
+                Decimal::TEN,
+            )
+            .unwrap();
+            h0d.set_book(regressed);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let q1_before = p1d.book_queries();
+        h1d.set_book(fresh_book(10020, 10022));
+        wait_until(|| p1d.book_queries() >= q1_before + 6, "slot1_blocked").await;
+        let slot1_orders = p1d.submitted_orders().len() + h1d.submitted_orders().len();
+
+        h1d.set_book(fresh_book(9998, 10000));
+        wait_until(
+            || {
+                if p0d.position() == Decimal::ZERO {
+                    return true;
+                }
+                p0d.set_book(fresh_book(10010, 10011));
+                h0d.set_book(fresh_book(10000, 10001));
+                false
+            },
+            "slot0_exit",
+        )
+        .await;
+        latch.trigger();
+        slot1_orders
+    });
+
+    let rep = run_guarded_portfolio_loop_with_caps(
+        "regressed_does_not_renew_expiry",
+        PortfolioRiskCaps::from_max_notional(500.0),
+        vec![(c0, p0.clone(), h0.clone()), (c1, p1.clone(), h1.clone())],
+        &opts,
+        stop,
+        |_, _, _| None,
+    )
+    .await
+    .unwrap();
+    let slot1_orders = driver.await.unwrap();
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    assert_eq!(
+        slot1_orders, 0,
+        "regressed quote must not renew valuation expiry under $500 cap"
     );
     assert!(rep.all_clean_shutdown_verified);
     assert!(rep.pairs[0].metrics.executed_exits >= 1);

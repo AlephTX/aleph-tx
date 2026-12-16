@@ -37,8 +37,9 @@ impl TrustedMidQuote {
 }
 
 /// Validate a fetched hedge-leg book independently of primary-leg or FX status and refresh
-/// `last_mid` only when the hedge book passes `hedge_book_problem`. Returns whether the hedge
-/// book passed validation.
+/// `last_mid` only when the hedge book passes `hedge_book_problem` AND does not regress in
+/// exchange (`source_ms`) or local receipt (`receipt_ms`) time relative to the last trusted
+/// valuation. Returns whether the hedge book passed `hedge_book_problem`.
 pub(super) fn record_trusted_hedge_valuation(
     core_cfg: &BasisCoreConfig,
     now_ms: u64,
@@ -52,9 +53,25 @@ pub(super) fn record_trusted_hedge_valuation(
         && h_ask.is_finite()
         && h_ask > 0.0
     {
-        last_mid.mid_px = 0.5 * (h_bid + h_ask);
-        last_mid.receipt_ms = hedge_book.receipt_ms;
-        last_mid.source_ms = hedge_book.source_ms;
+        let new_mid = 0.5 * (h_bid + h_ask);
+        let has_prior = last_mid.mid_px.is_finite()
+            && last_mid.mid_px > 0.0
+            && last_mid.receipt_ms > 0
+            && last_mid.source_ms > 0;
+        if !has_prior
+            || (hedge_book.source_ms > last_mid.source_ms
+                && hedge_book.receipt_ms >= last_mid.receipt_ms)
+        {
+            last_mid.mid_px = new_mid;
+            last_mid.receipt_ms = hedge_book.receipt_ms;
+            last_mid.source_ms = hedge_book.source_ms;
+        } else if hedge_book.source_ms == last_mid.source_ms
+            && hedge_book.receipt_ms >= last_mid.receipt_ms
+        {
+            // Ordering within the same millisecond is unprovable: keep the conservative upper
+            // price bound and never extend `receipt_ms` so repeated frozen timestamps expire.
+            last_mid.mid_px = last_mid.mid_px.max(new_mid);
+        }
     }
     hedge_ok
 }
@@ -290,4 +307,136 @@ pub(super) fn should_use_passive_leg1_exit(
         return true;
     };
     !l2_crossing_exit_edge_bps(eval).is_some_and(|edge| edge >= bypass_bp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_book(
+        source_ms: u64,
+        receipt_ms: u64,
+        bid_cents: i64,
+        ask_cents: i64,
+    ) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(
+            source_ms,
+            receipt_ms,
+            Decimal::new(bid_cents, 2),
+            Decimal::TEN,
+            Decimal::new(ask_cents, 2),
+            Decimal::TEN,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn trusted_hedge_valuation_enforces_monotonic_timestamps_and_conservative_same_ms() {
+        let cfg = BasisCoreConfig {
+            primary_venue_id: "tradexyz".to_owned(),
+            hedge_venue_id: "entropy".to_owned(),
+            entry_bp: 5.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 20.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 20.0,
+            ladder_floor_frac: 1.0,
+            ladder_scale_bps: 0.0,
+            ladder_convex_power: 1.0,
+            max_hold_ms: 60_000,
+            max_primary_book_age_ms: 5_000,
+            max_hedge_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 250,
+            slippage_bps: 10.0,
+            max_oracle_divergence_bps: 0.0,
+            require_reference_oracle_for_entry: false,
+            residual_policy: Default::default(),
+            adl_delta_breaker: Default::default(),
+            kalman_basis: None,
+            funding_settlement: Default::default(),
+            multi_oracle: None,
+            latency_budget: Default::default(),
+            spread_cost_entry_coeff: 0.0,
+            primary_entry_fee_bps: 0.0,
+            primary_exit_fee_bps: 0.0,
+            hedge_entry_fee_bps: 0.0,
+            hedge_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            take_fraction: 0.5,
+            session_bands: None,
+            toxicity_guard: Default::default(),
+        };
+        let mut last = TrustedMidQuote::default();
+
+        // 1) Initial trusted quote sets mid and timestamps.
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            10_000,
+            &mk_book(10_000, 10_000, 10020, 10022),
+            &mut last,
+        ));
+        assert!((last.mid_px - 100.21).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
+
+        // 2) Regressed source_ms (lower OR higher price) is ignored and never renews receipt_ms.
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            10_500,
+            &mk_book(9_000, 10_500, 8000, 8002),
+            &mut last,
+        ));
+        assert!((last.mid_px - 100.21).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            10_500,
+            &mk_book(9_500, 10_500, 12000, 12002),
+            &mut last,
+        ));
+        assert!((last.mid_px - 100.21).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
+
+        // 3) Regressed receipt_ms is ignored even if source_ms advanced.
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            10_500,
+            &mk_book(10_200, 9_999, 8000, 8002),
+            &mut last,
+        ));
+        assert!((last.mid_px - 100.21).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
+
+        // 4) Same source_ms with non-regressing receipt_ms keeps max(mid) and does NOT extend receipt_ms.
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            10_600,
+            &mk_book(10_000, 10_600, 8000, 8002),
+            &mut last,
+        ));
+        assert!((last.mid_px - 100.21).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            10_600,
+            &mk_book(10_000, 10_600, 11020, 11022),
+            &mut last,
+        ));
+        assert!((last.mid_px - 110.21).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (10_000, 10_000));
+
+        // 5) Strictly newer source_ms with non-regressing receipt_ms accepts legitimate drops and
+        //    updates freshness window (including recovery after prior quote expires).
+        assert!(record_trusted_hedge_valuation(
+            &cfg,
+            16_000,
+            &mk_book(16_000, 16_000, 8000, 8002),
+            &mut last,
+        ));
+        assert!((last.mid_px - 80.01).abs() < 1e-9);
+        assert_eq!((last.source_ms, last.receipt_ms), (16_000, 16_000));
+    }
 }

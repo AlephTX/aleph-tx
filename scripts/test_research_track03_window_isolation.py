@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -32,7 +33,10 @@ class Track03WindowIsolationTests(unittest.TestCase):
     def test_mixed_illegal_window_request_rejected_with_zero_fs_or_duckdb_calls(self) -> None:
         """B1 counterexample: selection_dev + [w18, w23, w33] must fail before ANY glob/discovery/read."""
         root = Path("/nonexistent-synthetic-lakehouse")
-        with mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob:
+        with (
+            mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+            mock.patch.object(os, "scandir", side_effect=AssertionError("scandir must not be called")) as m_scan,
+        ):
             for fn in (
                 lambda: mv.discover_campaigns(root, "selection_dev", ["w18", "w23", "w33"]),
                 lambda: fu.discover_campaigns(root, "selection_dev", ["w18", "w23", "w33"]),
@@ -46,6 +50,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fn()
             self.assertEqual(m_glob.call_count, 0)
+            self.assertEqual(m_scan.call_count, 0)
 
     def test_default_dev_and_holdout_splits_are_disjoint_and_w21_is_holdout_only(self) -> None:
         self.assertNotIn("w21", mv.MULTIVENUE_SPLIT_WINDOWS["selection_dev"])
@@ -139,18 +144,24 @@ class Track03WindowIsolationTests(unittest.TestCase):
             rwa_only = pf.discover_campaigns_w27(root, "selection_dev", required_streams=("rwa",))
             self.assertEqual(list(rwa_only.keys()), ["w18", "w20"])
 
-            # Verify globbing is narrowed strictly to requested window suffix (never scans w28/w33)
-            seen_patterns: list[str] = []
-            real_glob = glob.glob
+            # Verify Hive walk validates ONLY requested window campaign directories (never touches w28/w33)
+            seen_campaigns: list[str] = []
+            real_validate = lg._validate_hive_dir
 
-            def _spy_glob(pattern: str, *args: object, **kwargs: object) -> list[str]:
-                seen_patterns.append(pattern)
-                return real_glob(pattern)
+            def _spy_validate(path: Path, **kwargs: object) -> Path | None:
+                if kwargs.get("field") == "campaign_path":
+                    seen_campaigns.append(path.name)
+                return real_validate(path, **kwargs)
 
-            with mock.patch.object(glob, "glob", side_effect=_spy_glob):
+            with (
+                mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+                mock.patch.object(lg, "_validate_hive_dir", side_effect=_spy_validate),
+            ):
                 got = pf.discover_campaigns_w27(root, "w27_oos", ["w27"])
             self.assertEqual(list(got.keys()), ["w27"])
-            self.assertTrue(all(p.endswith("-w27") for p in seen_patterns), seen_patterns)
+            self.assertEqual(m_glob.call_count, 0)
+            self.assertGreater(len(seen_campaigns), 0)
+            self.assertTrue(all(name.endswith("-w27") for name in seen_campaigns), seen_campaigns)
 
     def test_regime_threshold_import_validation_rejects_w21_and_allows_secondary_reexport(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,7 +378,10 @@ class Track03WindowIsolationTests(unittest.TestCase):
             "training_campaigns": ["tokyo-crypto-20261124T024504Z-w21"],
             "config_source": "opt01_v2",
         }
-        with mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob:
+        with (
+            mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+            mock.patch.object(os, "scandir", side_effect=AssertionError("scandir must not be called")) as m_scan,
+        ):
             # Bare external thresholds / top-tier without provenance cannot run independent holdout!
             with self.assertRaises(ValueError):
                 mv.run_duckdb_multivenue_eval(root, split="holdout", regime_thresholds={"crypto|BTC": (1.0, 19.0)})
@@ -384,6 +398,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fu.run_duckdb_eval(root, split="selection_dev", top_tier_provenance={"source_schema": "x"})
             self.assertEqual(m_glob.call_count, 0)
+            self.assertEqual(m_scan.call_count, 0)
 
     def test_sealed_input_paths_and_sealed_parquet_shards_rejected_with_zero_reads(self) -> None:
         # 1. Sealed JSON paths must never even invoke Path.read_text!
@@ -492,6 +507,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
             with (
                 mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes must not be called")) as m_rb,
                 mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+                mock.patch.object(os, "scandir", side_effect=AssertionError("scandir must not be called")) as m_scan,
             ):
                 for bad_fee in (
                     Path("/tmp/synthetic_w041_fee_evidence.json"),
@@ -510,6 +526,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
                         c4.run_core4_hold_ablation(root, split="selection_dev", window_ids=["w18"], fee_evidence_path=bad_fee)
                 self.assertEqual(m_rb.call_count, 0)
                 self.assertEqual(m_glob.call_count, 0)
+                self.assertEqual(m_scan.call_count, 0)
 
     def test_cli_main_validates_windows_before_loading_thresholds_or_lakehouse(self) -> None:
         # Passing invalid --windows alongside a non-existent threshold file must fail on window validation FIRST!
@@ -534,19 +551,33 @@ class Track03WindowIsolationTests(unittest.TestCase):
         selected = {
             "w18": {"rwa": {"campaign_id": "tokyo-rwa-20261122T200004Z-w18", "utc_date": "2026-11-22"}},
         }
+        rwa_row = {
+            "win": "w18",
+            "campaign_id": "tokyo-rwa-20261122T200004Z-w18",
+            "domain": "rwa",
+            "venue": "lighter_robinhood",
+            "symbol": "AAPL",
+            "arm": "G5_microprice_tfi",
+            "latency_label": "o200_c300_e330",
+        }
         with (
             mock.patch.object(fu, "discover_campaigns", return_value=selected),
-            mock.patch.object(fu, "_eval_single_window", return_value=([], 0.0, 0.0, 0.0, 0)),
+            mock.patch.object(fu, "_eval_single_window", return_value=([rwa_row], 0.0, 0.0, 0.0, 0)),
             mock.patch.object(
                 fu,
-                "derive_top_tier_universe_from_dev",
-                return_value={
-                    "lighter_robinhood": {
-                        "rule": {"max_cost_usd_per_m": 10.0, "min_windows": 1},
-                        "selected_symbols": ["NVDA"],
-                    }
-                },
+                "derive_top_tier_universe_with_scope",
+                return_value=(
+                    {
+                        "lighter_robinhood": {
+                            "rule": {"max_cost_usd_per_m": 10.0, "min_windows": 1},
+                            "selected_symbols": ["NVDA"],
+                        }
+                    },
+                    ["w18"],
+                    ["tokyo-rwa-20261122T200004Z-w18"],
+                ),
             ),
+            mock.patch.object(fu, "summarize_cohorts", return_value={}),
         ):
             report = fu.run_duckdb_eval(
                 Path("/nonexistent-synthetic-lakehouse"),
@@ -561,6 +592,8 @@ class Track03WindowIsolationTests(unittest.TestCase):
         self.assertEqual(report["top_tier_provenance"]["provenance_version"], lg.TRACK03_PROVENANCE_VERSION)
         self.assertEqual(report["top_tier_provenance"]["training_windows"], ["w18"])
         self.assertEqual(report["top_tier_provenance"]["training_campaigns"], ["tokyo-rwa-20261122T200004Z-w18"])
+        self.assertEqual(report["top_tier_provenance"]["discovered_windows"], ["w18"])
+        self.assertEqual(report["top_tier_provenance"]["fit_scope_precision"], "contributing_rows")
         self.assertNotIn("w01", report["top_tier_provenance"]["training_windows"])
 
     def test_evaluation_class_marks_dev_and_all_as_diagnostic(self) -> None:
@@ -580,7 +613,10 @@ class Track03WindowIsolationTests(unittest.TestCase):
             sealed_target.mkdir()
             benign_root = t / "clean_root"
             benign_root.symlink_to(sealed_target)
-            with mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob:
+            with (
+                mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+                mock.patch.object(os, "scandir", side_effect=AssertionError("scandir must not be called")) as m_scan,
+            ):
                 for fn in (
                     lambda: mv.discover_campaigns(benign_root, "selection_dev", ["w18"]),
                     lambda: fu.discover_campaigns(benign_root, "selection_dev", ["w18"]),
@@ -590,8 +626,9 @@ class Track03WindowIsolationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         fn()
                 self.assertEqual(m_glob.call_count, 0)
+                self.assertEqual(m_scan.call_count, 0)
 
-            # 2) Sealed --shadow-config (raw AND symlinked) aborts with ZERO is_file/open/glob on BOTH
+            # 2) Sealed --shadow-config (raw AND symlinked) aborts with ZERO is_file/open/glob/scandir on BOTH
             #    standalone prereg AND accompanying evaluation prereg paths!
             real_open = builtins.open
             shadow_link = t / "benign_shadow.toml"
@@ -600,6 +637,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
             existing_lh.mkdir()
             with (
                 mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+                mock.patch.object(os, "scandir", side_effect=AssertionError("scandir must not be called")) as m_scan,
                 mock.patch.object(Path, "is_file", side_effect=AssertionError("is_file must not be called")) as m_isf,
                 mock.patch.object(builtins, "open", side_effect=AssertionError("open must not be called")) as m_open,
             ):
@@ -621,6 +659,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
                             "--shadow-config", str(bad_shadow),
                         ])
                 self.assertEqual(m_glob.call_count, 0)
+                self.assertEqual(m_scan.call_count, 0)
                 self.assertEqual(m_isf.call_count, 0)
                 self.assertEqual(m_open.call_count, 0)
             _ = real_open
@@ -662,8 +701,6 @@ class Track03WindowIsolationTests(unittest.TestCase):
             self.assertEqual(plan1["plan_sha256"], plan2["plan_sha256"])
 
     def test_parquet_shard_canonical_dedup_and_hardlink_rejection(self) -> None:
-        import os
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "lakehouse"
             cid_w18 = "tokyo-crypto-20261122T200004Z-w18"
@@ -831,6 +868,230 @@ class Track03WindowIsolationTests(unittest.TestCase):
                     mv.discover_campaigns(root, "selection_dev", ["w18"])
             finally:
                 ext_link.unlink()
+
+    def test_intermediate_hive_symlink_never_enumerates_outside_lakehouse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            root = t / "lakehouse"
+            root_resolved = root.resolve()
+            cid_w18 = "tokyo-crypto-20261122T200004Z-w18"
+            # Valid sibling venue so discovery succeeds cleanly without the bad symlink
+            _mk_campaign(root, "arcus", "2026-11-22", cid_w18)
+
+            # External directory with BOTH a matching campaign AND an empty external dir variant
+            ext_match = t / "outside_with_match"
+            (ext_match / "utc_date=2026-11-22" / f"campaign_id={cid_w18}").mkdir(parents=True)
+            ext_empty = t / "outside_empty"
+            ext_empty.mkdir(parents=True)
+
+            collector = root / "parquet" / "bbo_quotes" / "collector_region=tokyo"
+            bad_venue = collector / "venue=lighter"
+            real_scandir = os.scandir
+
+            for label, target in (("outside_with_match", ext_match), ("outside_empty", ext_empty)):
+                bad_venue.symlink_to(target)
+                scanned_outside: list[str] = []
+
+                def _spy_scandir(
+                    path: os.PathLike[str] | str = ".",
+                    _bucket: list[str] = scanned_outside,
+                ):
+                    p_res = Path(os.fsdecode(path)).resolve(strict=False)
+                    try:
+                        p_res.relative_to(root_resolved)
+                    except ValueError:
+                        _bucket.append(str(p_res))
+                    return real_scandir(path)
+
+                try:
+                    with mock.patch.object(os, "scandir", side_effect=_spy_scandir):
+                        for entry in (
+                            lambda: mv.discover_campaigns(root, "selection_dev", ["w18"]),
+                            lambda: fu.discover_campaigns(root, "selection_dev", ["w18"]),
+                            lambda: pf.discover_campaigns_w27(root, "selection_dev", ["w18"]),
+                            lambda: lg.campaign_parquet_files(
+                                root, "bbo_quotes", "lighter", "2026-11-22", cid_w18, expected_window="w18"
+                            ),
+                        ):
+                            with self.assertRaises(ValueError, msg=label):
+                                entry()
+                    self.assertEqual(scanned_outside, [], f"{label}: enumerated outside lakehouse!")
+                finally:
+                    bad_venue.unlink()
+
+            # Also verify utc_date-level symlink escape fails BEFORE scanning the target directory!
+            valid_venue = collector / "venue=lighter"
+            valid_venue.mkdir(parents=True)
+            bad_date = valid_venue / "utc_date=2026-11-22"
+            bad_date.symlink_to(ext_empty)
+            scanned_outside_date: list[str] = []
+
+            def _spy_scandir_date(path: os.PathLike[str] | str = "."):
+                p_res = Path(os.fsdecode(path)).resolve(strict=False)
+                try:
+                    p_res.relative_to(root_resolved)
+                except ValueError:
+                    scanned_outside_date.append(str(p_res))
+                return real_scandir(path)
+
+            try:
+                with mock.patch.object(os, "scandir", side_effect=_spy_scandir_date):
+                    with self.assertRaises(ValueError):
+                        mv.discover_campaigns(root, "selection_dev", ["w18"])
+                    with self.assertRaises(ValueError):
+                        lg.campaign_parquet_files(
+                            root, "bbo_quotes", "lighter", "2026-11-22", cid_w18, expected_window="w18"
+                        )
+                self.assertEqual(scanned_outside_date, [])
+            finally:
+                bad_date.unlink()
+
+    def test_full_universe_stage_a_fit_scope_excludes_crypto_only_window_and_tags_legacy_v2(self) -> None:
+        # 10 RWA windows (w01..w10) + 1 crypto-only window (w11) -> top-tier fit uses ONLY w01..w10!
+        def _mk_row(win: str, domain: str, symbol: str, cid: str) -> dict[str, object]:
+            return {
+                "win": win,
+                "campaign_id": cid,
+                "domain": domain,
+                "venue": "lighter_robinhood" if domain == "rwa" else "lighter",
+                "symbol": symbol,
+                "arm": "G5_microprice_tfi",
+                "latency_label": "o200_c300_e330",
+                "order_delay_ms": 200,
+                "cancel_delay_ms": 300,
+                "exit_delay_ms": 330,
+                "settlement": "USDC",
+                "account_fee_status": "verified",
+                "maker_fee_bps": 0.0,
+                "taker_fee_bps": 0.0,
+                "rebate_bps": 0.0,
+                "cont": True,
+                "continuity": {"hours": 10.0},
+                "cyc": 10,
+                "fills": 20,
+                "maker_fills": 15,
+                "taker_exits": 5,
+                "spr": 1.0,
+                "drft": 0.0,
+                "pex": 0.0,
+                "tslp": 0.0,
+                "gross_usd": 1.0,
+                "unrealized_mtm_usd": 0.0,
+                "mtm_gross_usd": 1.0,
+                "fee_usd": 0.0,
+                "realized_net_usd": 1.0,
+                "mtm_net_usd": 1.0,
+                "ntl": 100_000.0,
+                "maker_volume_usd": 75_000.0,
+                "taker_volume_usd": 25_000.0,
+                "terminal_residual_notional_usd": 0.0,
+                "depth_clipped_exits": 0,
+                "stale_book_cancels": 0,
+                "stale_exit_blocks": 0,
+                "toxicity_pauses": 0,
+                "avg_hold_ms": 1000.0,
+                "max_hold_observed_ms": 2000,
+            }
+
+        selected: dict[str, dict[str, dict[str, str]]] = {}
+        rows_by_win: dict[str, list[dict[str, object]]] = {}
+        for i in range(1, 11):
+            w = f"w{i:02d}"
+            cid_rwa = f"tokyo-rwa-202611{i:02d}T000000Z-{w}"
+            selected[w] = {"rwa": {"campaign_id": cid_rwa, "utc_date": f"2026-11-{i:02d}"}}
+            rows_by_win[w] = [_mk_row(w, "rwa", "AAPL", cid_rwa)]
+        cid_c11 = "tokyo-crypto-20261111T000000Z-w11"
+        selected["w11"] = {"crypto": {"campaign_id": cid_c11, "utc_date": "2026-11-11"}}
+        rows_by_win["w11"] = [_mk_row("w11", "crypto", "BTC", cid_c11)]
+
+        def _fake_eval(_lh, win_id, *_args, **_kwargs):
+            return rows_by_win[win_id], 0.0, 0.0, 0.0, 0
+
+        with (
+            mock.patch.object(fu, "discover_campaigns", return_value=selected),
+            mock.patch.object(fu, "_eval_single_window", side_effect=_fake_eval),
+        ):
+            report = fu.run_duckdb_eval(
+                Path("/nonexistent-synthetic-lakehouse"),
+                split="selection_dev",
+                window_ids=[f"w{i:02d}" for i in range(1, 12)],
+                mode="stage-a",
+                max_workers=1,
+            )
+
+        prov = report["top_tier_provenance"]
+        self.assertIsNotNone(prov)
+        self.assertEqual(prov["training_windows"], [f"w{i:02d}" for i in range(1, 11)])
+        self.assertNotIn("w11", prov["training_windows"])
+        self.assertNotIn(cid_c11, prov["training_campaigns"])
+        self.assertEqual(prov["discovered_windows"], [f"w{i:02d}" for i in range(1, 12)])
+        self.assertIn(cid_c11, prov["discovered_campaigns"])
+        self.assertEqual(prov["fit_scope_precision"], "contributing_rows")
+        self.assertEqual(report["discovered_windows"], [f"w{i:02d}" for i in range(1, 12)])
+
+        # Legacy 40002c31 v2 provenance omitting discovered_* is tagged discovered_or_legacy_unspecified!
+        legacy_v2 = {
+            "provenance_version": lg.TRACK03_PROVENANCE_VERSION,
+            "source_schema": "track03_full_universe_speedbump_v1",
+            "training_split": "selection_dev",
+            "training_windows": ["w01", "w02"],
+            "training_campaigns": [
+                "tokyo-rwa-20261101T000000Z-w01",
+                "tokyo-rwa-20261102T000000Z-w02",
+            ],
+            "config_source": "opt01_v2:mode=stage-a",
+        }
+        validated_legacy = lg.validate_track03_training_provenance(
+            legacy_v2,
+            expected_schema="track03_full_universe_speedbump_v1",
+            dev_splits=("selection_dev",),
+            dev_split_windows={"selection_dev": [f"w{i:02d}" for i in range(1, 21)]},
+            allowed_dev_windows=[f"w{i:02d}" for i in range(1, 21)],
+            eval_split="holdout",
+            eval_windows=["w21"],
+            artifact_label="top_tier_provenance",
+        )
+        self.assertEqual(validated_legacy["fit_scope_precision"], "discovered_or_legacy_unspecified")
+        # Claiming fit_scope_precision='contributing_rows' without discovered_* MUST fail closed!
+        with self.assertRaises(ValueError):
+            lg.validate_track03_training_provenance(
+                {**legacy_v2, "fit_scope_precision": "contributing_rows"},
+                expected_schema="track03_full_universe_speedbump_v1",
+                dev_splits=("selection_dev",),
+                dev_split_windows={"selection_dev": [f"w{i:02d}" for i in range(1, 21)]},
+                allowed_dev_windows=[f"w{i:02d}" for i in range(1, 21)],
+                eval_split="holdout",
+                eval_windows=["w21"],
+                artifact_label="top_tier_provenance",
+            )
+
+    def test_core4_rejects_illegal_eval_request_before_touching_valid_shadow_config(self) -> None:
+        import builtins
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            existing_lh = t / "existing_lakehouse"
+            existing_lh.mkdir()
+            valid_shadow = t / "valid_shadow.toml"
+            valid_shadow.write_text("max_inventory_hold_ms = 600000\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(Path, "is_file", side_effect=AssertionError("is_file must not be called")) as m_isf,
+                mock.patch.object(builtins, "open", side_effect=AssertionError("open must not be called")) as m_open,
+            ):
+                # Illegal evaluation request (selection_dev + w21) with valid --shadow-config
+                # MUST fail on window validation BEFORE opening or stat'ing shadow_config!
+                with self.assertRaises(ValueError):
+                    c4.main([
+                        "--lakehouse", str(existing_lh),
+                        "--split", "selection_dev",
+                        "--windows", "w21",
+                        "--output", str(t / "eval.json"),
+                        "--prereg-output", str(t / "prereg.json"),
+                        "--shadow-config", str(valid_shadow),
+                    ])
+                self.assertEqual(m_isf.call_count, 0)
+                self.assertEqual(m_open.call_count, 0)
 
 
 if __name__ == "__main__":

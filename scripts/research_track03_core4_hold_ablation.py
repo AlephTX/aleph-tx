@@ -3395,11 +3395,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_track03_input_path(args.fee_evidence, field="fee_evidence_path")
     if args.shadow_config is not None:
         validate_track03_input_path(args.shadow_config, field="shadow_config")
-    prereg_shadow_path, prereg_shadow_sha = (
-        _resolve_prereg_shadow_config(args.shadow_config)
-        if args.prereg_output is not None
-        else (DEFAULT_PREREG_SHADOW_CONFIG_PATH, None)
-    )
 
     if (
         args.prereg_output
@@ -3408,6 +3403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         and not args.qualitative_audit_output
         and not args.lakehouse.exists()
     ):
+        prereg_shadow_path, prereg_shadow_sha = _resolve_prereg_shadow_config(args.shadow_config)
         _write_prereg_plan(
             args,
             shadow_config_path=prereg_shadow_path,
@@ -3425,6 +3421,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         split_windows=FRONTIER_SPLIT_WINDOWS,
         max_window_num=27,
         forbidden_window_nums=(28,),
+    )
+    prereg_shadow_path, prereg_shadow_sha = (
+        _resolve_prereg_shadow_config(args.shadow_config)
+        if args.prereg_output is not None
+        else (DEFAULT_PREREG_SHADOW_CONFIG_PATH, None)
     )
     arm_list = [a.strip() for a in args.arms.split(",") if a.strip()] if args.arms else None
 

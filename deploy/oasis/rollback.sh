@@ -66,18 +66,22 @@ if [[ -L "$root/current" ]]; then
 fi
 
 intent="$root/.pending_rollback"
+had_pending_rollback=0
 pending_target=""
+pending_from=""
 if [[ -f "$intent" ]]; then
+  had_pending_rollback=1
   {
-    IFS= read -r pending_target
-    IFS= read -r pending_from
+    IFS= read -r pending_target || true
+    IFS= read -r pending_from || true
   } < "$intent"
-  if [[ -z "$release" || "$release" == "$pending_target" ]]; then
+  if [[ -z "$release" ]]; then
     release=$pending_target
-    if [[ "$pending_from" =~ ^[0-9]{8}-[a-z0-9]{12}$ ]]; then
-      current_name=$pending_from
-      current_target="$root/releases/$pending_from"
-    fi
+  fi
+  if [[ "$pending_from" =~ ^[0-9]{8}-[a-z0-9]{12}$ ]] &&
+     [[ "$release" == "$pending_target" || "$pending_from" != "$release" ]]; then
+    current_name=$pending_from
+    current_target="$root/releases/$pending_from"
   fi
 fi
 
@@ -114,7 +118,7 @@ if [[ ! -d "$target" || ! -d "$target/systemd" ]]; then
   printf 'Missing release or archived systemd directory: %s/systemd\n' "$target" >&2
   exit 1
 fi
-if ! is_verified_release "$release"; then
+if ! has_verified_release_markers "$release"; then
   printf 'Refusing rollback to unverified release (missing or mismatched %s/.verified).\n' "$target" >&2
   exit 1
 fi
@@ -128,7 +132,7 @@ check_stopped_units() {
 }
 
 check_stopped_units
-validate_unit_archive "$target"
+validate_unit_archive "$target" "$systemd_dir"
 plan_unit_archive
 
 unit_count=0
@@ -149,14 +153,19 @@ if [[ "$dry_run" -eq 1 ]]; then
 fi
 
 wrote_new_intent=0
-if [[ "$release" != "$pending_target" ]]; then
+if [[ "$had_pending_rollback" -eq 0 || "$release" != "$pending_target" ]]; then
   printf '%s\n%s\n' "$release" "$current_name" | run_priv tee "$intent.tmp" >/dev/null
   run_priv mv -f "$intent.tmp" "$intent"
   wrote_new_intent=1
 fi
 if ! apply_planned_unit_archive "$target" "$current_target"; then
   if [[ "$wrote_new_intent" -eq 1 && "$unit_archive_mutated" -eq 0 ]]; then
-    run_priv rm -f "$intent"
+    if [[ "$had_pending_rollback" -eq 1 ]]; then
+      printf '%s\n%s\n' "$pending_target" "$pending_from" | run_priv tee "$intent.tmp" >/dev/null
+      run_priv mv -f "$intent.tmp" "$intent"
+    else
+      run_priv rm -f "$intent"
+    fi
   fi
   exit 1
 fi

@@ -2088,6 +2088,7 @@ def run_duckdb_multivenue_eval(
                 "training_campaigns": fit_campaigns,
                 "discovered_windows": discovered_windows,
                 "discovered_campaigns": campaigns,
+                "fit_scope_precision": "contributing_rows",
                 "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:arcus_fee_tier={arcus_fee_tier}",
             }
         else:

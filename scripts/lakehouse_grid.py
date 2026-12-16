@@ -226,6 +226,51 @@ def resolve_track03_windows(
     return tuple(sorted(requested, key=window_number))
 
 
+def _validate_hive_dir(
+    path: Path,
+    *,
+    root_resolved: Path,
+    expected_parts: tuple[str, ...],
+    field: str,
+) -> Path | None:
+    """Validate one Hive directory level BEFORE calling os.scandir/glob on it.
+
+    Returns the canonical directory Path when ``path`` exists as a valid in-partition directory,
+    ``None`` when it does not exist (or is a regular non-directory inside the partition), and
+    raises ``ValueError`` on ANY sealed reference, symlink escape, or foreign partition alias.
+    """
+    assert_no_sealed_reference(str(path), field=field)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"Hive directory {str(path)!r} could not be stat'd") from exc
+    resolved = path.resolve(strict=False)
+    assert_no_sealed_reference(str(resolved), field=f"{field}.resolved")
+    try:
+        rel = resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(
+            f"Hive directory {str(path)!r} resolves outside lakehouse_dir ({resolved})"
+        ) from exc
+    if rel.parts != expected_parts:
+        raise ValueError(
+            f"Hive directory {str(path)!r} resolves outside its declared partition "
+            f"{'/'.join(expected_parts)!r} ({resolved})"
+        )
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError(f"Hive directory {str(path)!r} could not be stat'd ({resolved})") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return resolved
+
+
 def discover_track03_campaigns(
     lakehouse_dir: Path,
     split: str,
@@ -237,7 +282,7 @@ def discover_track03_campaigns(
     forbidden_window_nums: Collection[int] = (),
     required_streams: Collection[str] = (),
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Validate split/window bounds first, then narrow Hive globbing strictly to allowed windows."""
+    """Validate split/window bounds and every Hive directory level BEFORE any os.scandir."""
     allowed = resolve_track03_windows(
         split,
         window_ids,
@@ -250,56 +295,86 @@ def discover_track03_campaigns(
     allowed_set = set(allowed)
     forbidden = frozenset(forbidden_window_nums) | SEALED_WINDOW_NUMS
 
-    root = root_base / "parquet" / "bbo_quotes" / "collector_region=tokyo"
-    discovered: dict[str, dict[str, dict[str, str]]] = {}
+    target_suffixes: dict[str, tuple[str, int]] = {}
     for target_win in allowed:
         target_num = window_number(target_win)
-        suffixes = (target_win,) if target_win == f"w{target_num}" else (target_win, f"w{target_num}")
-        for suffix in suffixes:
-            pattern = str(root / "venue=*" / "utc_date=*" / f"campaign_id=tokyo-*-{suffix}")
-            for d_str in sorted(glob.glob(pattern)):
-                p = validate_track03_input_path(d_str, field="campaign_path")
-                cid = p.name.split("campaign_id=", 1)[-1]
-                assert_no_sealed_reference(cid, field="campaign_id")
-                utc_date = p.parent.name.split("utc_date=", 1)[-1]
-                p_resolved = p.resolve(strict=False)
-                try:
-                    rel = p_resolved.relative_to(root_resolved)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"Discovered campaign path {d_str!r} resolves outside lakehouse_dir ({p_resolved})"
-                    ) from exc
-                if (
-                    len(rel.parts) != 6
-                    or rel.parts
-                    != (
-                        "parquet",
-                        "bbo_quotes",
-                        "collector_region=tokyo",
-                        p.parent.parent.name,
-                        p.parent.name,
-                        p.name,
-                    )
-                    or not p.parent.parent.name.startswith("venue=")
-                    or not p.parent.name.startswith("utc_date=")
-                ):
-                    raise ValueError(
-                        f"Discovered campaign path {d_str!r} resolves outside its declared partition ({p_resolved})"
-                    )
-                m = campaign_re.match(cid)
-                if not m:
+        target_suffixes[target_win] = (target_win, target_num)
+        short_suffix = f"w{target_num}"
+        if short_suffix != target_win:
+            target_suffixes[short_suffix] = (target_win, target_num)
+
+    prefix_parts = ("parquet", "bbo_quotes", "collector_region=tokyo")
+    cur_dir: Path | None = root_base
+    for idx, part in enumerate(prefix_parts):
+        assert cur_dir is not None
+        cur_dir = _validate_hive_dir(
+            cur_dir / part,
+            root_resolved=root_resolved,
+            expected_parts=prefix_parts[: idx + 1],
+            field="hive_dir",
+        )
+        if cur_dir is None:
+            break
+
+    discovered: dict[str, dict[str, dict[str, str]]] = {}
+    if cur_dir is not None:
+        with os.scandir(cur_dir) as venue_it:
+            venue_names = sorted(e.name for e in venue_it if e.name.startswith("venue="))
+        for venue_name in venue_names:
+            venue_dir = _validate_hive_dir(
+                cur_dir / venue_name,
+                root_resolved=root_resolved,
+                expected_parts=(*prefix_parts, venue_name),
+                field="venue_dir",
+            )
+            if venue_dir is None:
+                continue
+            with os.scandir(venue_dir) as date_it:
+                date_names = sorted(e.name for e in date_it if e.name.startswith("utc_date="))
+            for date_name in date_names:
+                date_dir = _validate_hive_dir(
+                    venue_dir / date_name,
+                    root_resolved=root_resolved,
+                    expected_parts=(*prefix_parts, venue_name, date_name),
+                    field="utc_date_dir",
+                )
+                if date_dir is None:
                     continue
-                stream_kind, win_num_str = m.group(1), m.group(2)
-                win_num = int(win_num_str)
-                if win_num != target_num or win_num < 1 or win_num > max_window_num or win_num in forbidden:
-                    raise ValueError(f"Discovered campaign {cid!r} violated window bounds for {target_win!r}")
-                win_id = f"w{win_num:02d}"
-                if win_id not in allowed_set:
-                    raise ValueError(f"Discovered window {win_id!r} outside allowed set for split={split!r}")
-                win_bucket = discovered.setdefault(win_id, {})
-                entry = win_bucket.get(stream_kind)
-                if entry is None or utc_date < entry["utc_date"]:
-                    win_bucket[stream_kind] = {"campaign_id": cid, "utc_date": utc_date}
+                utc_date = date_name.split("utc_date=", 1)[-1]
+                with os.scandir(date_dir) as camp_it:
+                    camp_names = sorted(e.name for e in camp_it if e.name.startswith("campaign_id=tokyo-"))
+                for camp_name in camp_names:
+                    suffix = camp_name.rsplit("-", 1)[-1]
+                    target_info = target_suffixes.get(suffix)
+                    if target_info is None:
+                        continue
+                    target_win, target_num = target_info
+                    camp_path = date_dir / camp_name
+                    validate_track03_input_path(camp_path, field="campaign_path")
+                    validated_camp = _validate_hive_dir(
+                        camp_path,
+                        root_resolved=root_resolved,
+                        expected_parts=(*prefix_parts, venue_name, date_name, camp_name),
+                        field="campaign_path",
+                    )
+                    if validated_camp is None:
+                        continue
+                    cid = camp_name.split("campaign_id=", 1)[-1]
+                    assert_no_sealed_reference(cid, field="campaign_id")
+                    m = campaign_re.match(cid)
+                    if not m:
+                        continue
+                    stream_kind, win_num_str = m.group(1), m.group(2)
+                    win_num = int(win_num_str)
+                    if win_num != target_num or win_num < 1 or win_num > max_window_num or win_num in forbidden:
+                        raise ValueError(f"Discovered campaign {cid!r} violated window bounds for {target_win!r}")
+                    win_id = f"w{win_num:02d}"
+                    if win_id not in allowed_set:
+                        raise ValueError(f"Discovered window {win_id!r} outside allowed set for split={split!r}")
+                    win_bucket = discovered.setdefault(win_id, {})
+                    entry = win_bucket.get(stream_kind)
+                    if entry is None or utc_date < entry["utc_date"]:
+                        win_bucket[stream_kind] = {"campaign_id": cid, "utc_date": utc_date}
 
     out: dict[str, dict[str, dict[str, str]]] = {}
     for win_id in allowed:
@@ -402,22 +477,46 @@ def campaign_parquet_files(
     root_exists = root.exists()
     expected_campaign_dir = f"campaign_id={campaign_id}"
     expected_venue_dir = f"venue={venue}"
+    prefix_parts = ("parquet", dataset, "collector_region=tokyo", expected_venue_dir)
+    venue_dir: Path | None = root
+    for idx, part in enumerate(prefix_parts):
+        assert venue_dir is not None
+        venue_dir = _validate_hive_dir(
+            venue_dir / part,
+            root_resolved=root_resolved,
+            expected_parts=prefix_parts[: idx + 1],
+            field="hive_dir",
+        )
+        if venue_dir is None:
+            return []
+    assert venue_dir is not None
+
     validated: list[str] = []
     seen_inodes: dict[tuple[int, int], str] = {}
     for d in date_dirs:
-        base = (
-            root
-            / "parquet"
-            / dataset
-            / "collector_region=tokyo"
-            / expected_venue_dir
-            / f"utc_date={d}"
-            / expected_campaign_dir
+        date_part = f"utc_date={d}"
+        date_dir = _validate_hive_dir(
+            venue_dir / date_part,
+            root_resolved=root_resolved,
+            expected_parts=(*prefix_parts, date_part),
+            field="utc_date_dir",
         )
-        matched = glob.glob(str(base / "*.parquet"))
-        for fp in matched:
+        if date_dir is None:
+            continue
+        camp_dir = _validate_hive_dir(
+            date_dir / expected_campaign_dir,
+            root_resolved=root_resolved,
+            expected_parts=(*prefix_parts, date_part, expected_campaign_dir),
+            field="campaign_dir",
+        )
+        if camp_dir is None:
+            continue
+        with os.scandir(camp_dir) as shard_it:
+            shard_names = sorted(e.name for e in shard_it if e.name.endswith(".parquet"))
+        for shard_name in shard_names:
+            fp_path = camp_dir / shard_name
+            fp = str(fp_path)
             assert_no_sealed_reference(fp, field="parquet_shard")
-            fp_path = Path(fp)
             fp_resolved = fp_path.resolve(strict=False)
             assert_no_sealed_reference(str(fp_resolved), field="parquet_shard.resolved")
             if fp_path.parent.name != expected_campaign_dir:
@@ -676,6 +775,24 @@ def validate_track03_training_provenance(
                     f"{artifact_label} discovered_windows {missing_disc_wins} have no matching discovered_campaigns"
                 )
         result["discovered_campaigns"] = disc_campaigns_sorted
+
+    has_explicit_discovered = "discovered_windows" in result and "discovered_campaigns" in result
+    raw_precision = provenance.get("fit_scope_precision")
+    if raw_precision is not None:
+        if raw_precision not in ("contributing_rows", "discovered_or_legacy_unspecified"):
+            raise ValueError(
+                f"{artifact_label} has invalid fit_scope_precision {raw_precision!r}"
+            )
+        if raw_precision == "contributing_rows" and not has_explicit_discovered:
+            raise ValueError(
+                f"{artifact_label} declares fit_scope_precision='contributing_rows' without "
+                f"discovered_windows and discovered_campaigns"
+            )
+        result["fit_scope_precision"] = raw_precision
+    else:
+        result["fit_scope_precision"] = (
+            "contributing_rows" if has_explicit_discovered else "discovered_or_legacy_unspecified"
+        )
     return result
 
 

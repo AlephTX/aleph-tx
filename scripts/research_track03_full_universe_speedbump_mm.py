@@ -56,10 +56,12 @@ from lakehouse_grid import (  # noqa: E402
     collect_campaign_ids,
     discover_track03_campaigns,
     parse_cli_windows_arg,
+    parse_strict_window_id,
     resolve_track03_windows,
     validate_imported_track03_artifact,
     validate_track03_external_input_provenance,
     validate_track03_input_path,
+    window_number,
     window_range,
 )
 from track03_sim_kernel import (  # noqa: E402
@@ -2062,15 +2064,16 @@ def aggregate_rows_bucket(grp: Sequence[dict[str, Any]], *, include_symbol: bool
     return out
 
 
-def derive_top_tier_universe_from_dev(
+def derive_top_tier_universe_with_scope(
     rows: Sequence[dict[str, Any]],
     *,
     latency_label: str = "o200_c300_e330",
     max_cost_usd_per_m: float = 10.0,
     min_windows: int = 10,
     exclude_symbols: Sequence[str] = ("NVDA",),
-) -> dict[str, dict[str, Any]]:
-    """Freeze causal Top-Tier Low-Cost Universe strictly on `selection_dev` Stage A rows.
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    """Freeze causal Top-Tier Low-Cost Universe strictly on `selection_dev` Stage A rows and
+    return `(top_tier_discovery, contributing_windows, contributing_campaigns)`.
 
     Rule: per venue, select RWA symbols covered in `>= min_windows` (excluding persistently toxic
     vetoed names such as `NVDA` if specified) whose `selection_dev` `G5` `mtm_incl_residual_usd_per_m <= max_cost_usd_per_m`.
@@ -2083,9 +2086,17 @@ def derive_top_tier_universe_from_dev(
         and r.get("latency_label") == latency_label
         and r.get("domain") == "rwa"
     ]
+    contributing_windows: set[str] = set()
+    contributing_campaigns: set[str] = set()
     by_vs: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in active:
         by_vs[(str(r["venue"]), str(r["symbol"]))].append(r)
+        win_raw = r.get("win")
+        if isinstance(win_raw, str) and win_raw.strip():
+            contributing_windows.add(parse_strict_window_id(win_raw, field="row.win"))
+        cid_raw = r.get("campaign_id")
+        if isinstance(cid_raw, str) and cid_raw.strip():
+            contributing_campaigns.add(cid_raw)
 
     excl = set(exclude_symbols)
     out: dict[str, dict[str, Any]] = {}
@@ -2116,6 +2127,25 @@ def derive_top_tier_universe_from_dev(
             "selected_symbols": sorted(selected),
             "league_table": league,
         }
+    return out, sorted(contributing_windows, key=window_number), sorted(contributing_campaigns)
+
+
+def derive_top_tier_universe_from_dev(
+    rows: Sequence[dict[str, Any]],
+    *,
+    latency_label: str = "o200_c300_e330",
+    max_cost_usd_per_m: float = 10.0,
+    min_windows: int = 10,
+    exclude_symbols: Sequence[str] = ("NVDA",),
+) -> dict[str, dict[str, Any]]:
+    """Freeze causal Top-Tier Low-Cost Universe strictly on `selection_dev` Stage A rows."""
+    out, _, _ = derive_top_tier_universe_with_scope(
+        rows,
+        latency_label=latency_label,
+        max_cost_usd_per_m=max_cost_usd_per_m,
+        min_windows=min_windows,
+        exclude_symbols=exclude_symbols,
+    )
     return out
 
 
@@ -2634,9 +2664,12 @@ def run_duckdb_eval(
             )
         )
 
-    top_tier_discovery = (
-        derive_top_tier_universe_from_dev(rows_out) if (mode == "stage-a" and split == "selection_dev") else None
-    )
+    fit_windows: list[str] = []
+    fit_campaigns: list[str] = []
+    if mode == "stage-a" and split == "selection_dev":
+        top_tier_discovery, fit_windows, fit_campaigns = derive_top_tier_universe_with_scope(rows_out)
+    else:
+        top_tier_discovery = None
     eff_top_tier = (
         {v: spec["selected_symbols"] for v, spec in top_tier_discovery.items()}
         if top_tier_discovery is not None
@@ -2661,15 +2694,22 @@ def run_duckdb_eval(
                 )
 
     campaigns = collect_campaign_ids(selected_windows)
+    discovered_windows = list(selected_windows.keys())
     if top_tier_discovery is not None:
-        eff_top_tier_prov: dict[str, Any] | None = {
-            "provenance_version": TRACK03_PROVENANCE_VERSION,
-            "source_schema": "track03_full_universe_speedbump_v1",
-            "training_split": split,
-            "training_windows": list(selected_windows.keys()),
-            "training_campaigns": campaigns,
-            "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:mode={mode}",
-        }
+        if top_tier_discovery and fit_windows and fit_campaigns:
+            eff_top_tier_prov: dict[str, Any] | None = {
+                "provenance_version": TRACK03_PROVENANCE_VERSION,
+                "source_schema": "track03_full_universe_speedbump_v1",
+                "training_split": split,
+                "training_windows": fit_windows,
+                "training_campaigns": fit_campaigns,
+                "discovered_windows": discovered_windows,
+                "discovered_campaigns": campaigns,
+                "fit_scope_precision": "contributing_rows",
+                "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:mode={mode}",
+            }
+        else:
+            eff_top_tier_prov = None
     else:
         eff_top_tier_prov = validated_top_tier_prov
 
@@ -2688,6 +2728,7 @@ def run_duckdb_eval(
         "latency_triples": [list(t) for t in latency_triples],
         "frozen_stage_b_params": FROZEN_STAGE_B_PARAMS if mode == "stage-b" else None,
         "windows": selected_windows,
+        "discovered_windows": discovered_windows,
         "campaigns": campaigns,
         "invariants": {
             "non_flat_count": non_flat_count,

@@ -180,25 +180,37 @@ rollback_on_failure() {
 }
 
 activate_release() {
+  if [[ -n "$prev_name" ]]; then
+    has_verified_release_markers "$prev_name" || {
+      printf 'Previous release %s is unverified.\n' "$prev_name" >&2
+      exit 1
+    }
+    validate_unit_archive "$prev_release" "$systemd_dir" "$dest/systemd" || {
+      printf 'Previous release %s failed rollback-candidate archive verification.\n' "$prev_name" >&2
+      exit 1
+    }
+  fi
   verify_release_sha256sums "$dest" || exit 1
   verify_release_ldd "$dest" || exit 1
-  validate_unit_archive "$dest" || exit 1
+  validate_unit_archive "$dest" "$systemd_dir" || exit 1
   # Re-verify all trading units under lock_release_tree and validate every managed unit
   # (including ensuring required core units are unmasked) BEFORE any filesystem or pointer mutation.
   verify_stopped_trading_units || exit 1
   plan_unit_archive || exit 1
+  local created_pending_install=0
   if [[ -n "$prev_name" ]]; then
     write_release_marker "$root/.previous_verified_release" "$prev_name"
     printf '%s\n%s\n' "$prev_name" "$release" | run_priv tee "$root/.pending_rollback.tmp" >/dev/null
     run_priv mv -f "$root/.pending_rollback.tmp" "$root/.pending_rollback"
-  else
+  elif [[ "$had_pending_install" -eq 0 ]]; then
     write_release_marker "$root/.pending_install" "$release"
+    created_pending_install=1
   fi
   if ! apply_planned_unit_archive "$dest" "$prev_release"; then
     if [[ "$unit_archive_mutated" -eq 0 ]]; then
       if [[ -n "$prev_name" ]]; then
         run_priv rm -f "$root/.pending_rollback"
-      else
+      elif [[ "$created_pending_install" -eq 1 ]]; then
         run_priv rm -f "$root/.pending_install"
       fi
       exit 1
@@ -257,7 +269,9 @@ if [[ -f "$root/.pending_rollback" ]]; then
 fi
 prev_release=""
 prev_name=""
+had_pending_install=0
 if [[ -f "$root/.pending_install" ]]; then
+  had_pending_install=1
   pending_install_rel=$(cat "$root/.pending_install")
   if [[ "$pending_install_rel" != "$release" ]]; then
     printf 'Incomplete first install for %s left partial system units; retry %s with matching metadata or clean up before installing %s.\n' \
@@ -304,7 +318,8 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
       activate_release
       exit 0
     fi
-    if is_verified_release "$release"; then
+    if has_verified_release_markers "$release"; then
+      validate_unit_archive "$dest" "$systemd_dir" || exit 1
       check_active_release "$release"
       printf 'Verified current release %s.\n' "$release"
       exit 0
@@ -353,11 +368,53 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
     generate_systemd_sha256sums "$prev_release"
     write_release_marker "$prev_release/.verified" "$prev_name"
   fi
-  is_verified_release "$prev_name" || { printf 'Current release is unverified.\n' >&2; exit 1; }
+  has_verified_release_markers "$prev_name" || { printf 'Current release is unverified.\n' >&2; exit 1; }
   if [[ "$prev_name" == "$release" ]]; then
+    validate_unit_archive "$prev_release" "$systemd_dir" || {
+      printf 'Current release %s failed archive verification.\n' "$prev_name" >&2
+      exit 1
+    }
     printf 'Verified current release %s.\n' "$release"
     exit 0
   fi
+  # For verified manifestless historical releases (e.g. pre-295741b3 releases without
+  # systemd-SHA256SUMS), if every unmasked managed unit in $systemd_dir matches
+  # $prev_release/systemd exactly, backfill systemd-SHA256SUMS so auto-rollback can
+  # cleanly remove newly introduced wrapped units (such as aleph-tx-pair-basis.service).
+  expect_rc=0
+  release_expects_systemd_manifest "$prev_release" || expect_rc=$?
+  if [[ "$expect_rc" -eq 1 ]]; then
+    all_units_match=1
+    for unit in "${managed_units[@]}"; do
+      guard_rc=0
+      unit_mask_guard "$unit" || guard_rc=$?
+      if [[ "$guard_rc" -eq 0 ]]; then
+        continue
+      elif [[ "$guard_rc" -ne 1 ]]; then
+        exit 1
+      fi
+      if [[ -e "$systemd_dir/$unit" || -e "$prev_release/systemd/$unit" ]]; then
+        if [[ ! -f "$systemd_dir/$unit" || -L "$systemd_dir/$unit" ||
+              ! -f "$prev_release/systemd/$unit" || -L "$prev_release/systemd/$unit" ]] ||
+           ! cmp -s "$systemd_dir/$unit" "$prev_release/systemd/$unit"; then
+          all_units_match=0
+          break
+        fi
+      fi
+    done
+    if [[ "$all_units_match" -eq 1 ]]; then
+      generate_systemd_sha256sums "$prev_release" || exit 1
+    fi
+  elif [[ "$expect_rc" -ne 0 ]]; then
+    printf 'Current release %s has invalid release.json.\n' "$prev_name" >&2
+    exit 1
+  fi
+  # Validate $prev_release against BOTH installed units and incoming $script_dir units
+  # BEFORE staging $dest or writing any /etc/* host configuration!
+  validate_unit_archive "$prev_release" "$systemd_dir" "$script_dir" || {
+    printf 'Current release %s failed rollback-candidate archive verification.\n' "$prev_name" >&2
+    exit 1
+  }
 fi
 
 if [[ -e "$dest" || -L "$dest" ]]; then
@@ -376,7 +433,7 @@ if [[ -e "$dest" || -L "$dest" ]]; then
 fi
 stage=$(run_priv mktemp -d "$root/releases/.stage-$release.XXXXXXXX")
 run_priv touch "$stage/.staging"
-printf '{"id":"%s","source_sha256":"%s","base_commit":"%s","systemd_manifest":"systemd-SHA256SUMS"}\n' "$release" "$source_sha" "$commit" |
+printf '{"id":"%s","source_sha256":"%s","base_commit":"%s","systemd_manifest":"systemd-SHA256SUMS","systemd_manifest_version":2}\n' "$release" "$source_sha" "$commit" |
   run_priv tee "$stage/release.json" >/dev/null
 run_priv chmod 0755 "$stage"
 run_priv mv "$stage" "$dest"
@@ -426,7 +483,9 @@ fi
 verify_release_ldd "$dest"
 
 # Check the staged entry points with imports limited to the release and standard library.
-bash -n "$dest/release-lock-exec.sh" "$dest/release-state.sh" "$dest/rollback.sh"
+for staged_sh in "$dest/release-lock-exec.sh" "$dest/release-state.sh" "$dest/rollback.sh"; do
+  bash -n "$staged_sh"
+done
 "$python_bin" -E -S -B "$dest/scripts/perp_rolling_runner.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null

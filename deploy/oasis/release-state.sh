@@ -111,7 +111,7 @@ sys.exit(1)
 generate_systemd_sha256sums() {
   local rel_dir=$1 content
   content=$("$python_bin" -E -S -B -c '
-import hashlib, os, pathlib, stat, sys
+import hashlib, os, pathlib, stat, subprocess, sys
 rel = pathlib.Path(sys.argv[1])
 managed = set(sys.argv[2].split())
 required = set(sys.argv[3].split())
@@ -122,9 +122,20 @@ except OSError:
     sys.exit(f"Invalid release systemd directory in {rel}")
 if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
     sys.exit(f"Invalid release systemd directory in {rel}")
+
+def references_release_lock(path: pathlib.Path) -> bool:
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if "release-lock-exec.sh" in stripped:
+            return True
+    return False
+
 entries = sorted(os.listdir(sdir))
 seen = set()
 lines = []
+needs_wrapper = False
 for name in entries:
     if name not in managed:
         sys.exit(f"Unexpected file in release systemd archive: {sdir / name}")
@@ -133,11 +144,32 @@ for name in entries:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
         sys.exit(f"Invalid archived unit file: {p}")
     seen.add(name)
+    if references_release_lock(p):
+        needs_wrapper = True
     digest = hashlib.sha256(p.read_bytes()).hexdigest()
     lines.append(f"{digest}  systemd/{name}")
 missing = sorted(required - seen)
 if missing:
     sys.exit(f"Missing required core unit(s) {missing} in {sdir}")
+if needs_wrapper:
+    wrapper = rel / "release-lock-exec.sh"
+    try:
+        wst = os.lstat(wrapper)
+    except OSError:
+        sys.exit(f"Missing, symlinked, or non-executable release-lock-exec.sh in {rel}")
+    if (
+        stat.S_ISLNK(wst.st_mode)
+        or not stat.S_ISREG(wst.st_mode)
+        or wst.st_size <= 0
+        or (stat.S_IMODE(wst.st_mode) & 0o555) != 0o555
+    ):
+        sys.exit(f"Missing, symlinked, or non-executable release-lock-exec.sh in {rel}")
+    proc = subprocess.run(["bash", "-n", str(wrapper)], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        sys.exit(f"Invalid bash syntax in {wrapper}: {err}")
+    w_digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
+    lines.append(f"{w_digest}  release-lock-exec.sh")
 print("\n".join(lines))
 ' "$rel_dir" "${managed_units[*]}" "${required_core_units[*]}") || return 1
   printf '%s\n' "$content" | run_priv tee "$rel_dir/systemd-SHA256SUMS" >/dev/null
@@ -146,15 +178,21 @@ print("\n".join(lines))
 
 target_has_verified_unit_manifest=0
 
-# Validate a target release archived systemd directory BEFORE any mutation (shared by dry-run and execution).
+# Validate a target release archived systemd directory (and release-lock-exec.sh whenever referenced)
+# BEFORE any mutation (shared by install pre-checks, dry-run, and rollback execution).
 validate_unit_archive() {
-  local rel_dir=$1 out rc=0
+  local rel_dir=$1 installed_dir=${2:-${systemd_dir:-}} incoming_dir=${3:-} expected_id=${4:-} out rc=0
+  local runtime_dir="${ALEPH_RUNTIME_SYSTEMD_DIR:-/run/systemd/system}"
   target_has_verified_unit_manifest=0
   out=$("$python_bin" -E -S -B -c '
-import hashlib, json, os, pathlib, re, stat, sys
+import hashlib, json, os, pathlib, re, stat, subprocess, sys
 rel = pathlib.Path(sys.argv[1])
 managed = set(sys.argv[2].split())
 required = set(sys.argv[3].split())
+installed_dir = sys.argv[4]
+incoming_dir = sys.argv[5]
+expected_id = sys.argv[6]
+runtime_dir = sys.argv[7]
 sdir = rel / "systemd"
 try:
     st_dir = os.lstat(sdir)
@@ -177,11 +215,41 @@ except Exception as exc:
     sys.exit(f"Malformed release.json in {rel}: {exc}")
 if not isinstance(rel_meta, dict):
     sys.exit(f"Invalid release.json object in {rel}")
+if expected_id and rel_meta.get("id") != expected_id:
+    sys.exit(f"Release manifest id mismatch in {rel}: expected {expected_id}")
 expects_manifest = (
     sums_path.exists()
     or sums_path.is_symlink()
     or bool(rel_meta.get("systemd_manifest"))
 )
+
+def references_release_lock(path: pathlib.Path) -> bool:
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if "release-lock-exec.sh" in stripped:
+            return True
+    return False
+
+def verify_wrapper() -> pathlib.Path:
+    wrapper = rel / "release-lock-exec.sh"
+    try:
+        wst = os.lstat(wrapper)
+    except OSError:
+        sys.exit(f"Missing, symlinked, or non-executable release-lock-exec.sh in {rel}")
+    if (
+        stat.S_ISLNK(wst.st_mode)
+        or not stat.S_ISREG(wst.st_mode)
+        or wst.st_size <= 0
+        or (stat.S_IMODE(wst.st_mode) & 0o555) != 0o555
+    ):
+        sys.exit(f"Missing, symlinked, or non-executable release-lock-exec.sh in {rel}")
+    proc = subprocess.run(["bash", "-n", str(wrapper)], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        sys.exit(f"Invalid bash syntax in {wrapper}: {err}")
+    return wrapper
 
 for core in sorted(required):
     cp = sdir / core
@@ -193,6 +261,8 @@ for core in sorted(required):
         sys.exit(f"Missing, symlinked, or empty required archived unit {core} in {sdir}")
 
 actual = []
+archived_names = set()
+needs_wrapper = False
 for name in sorted(os.listdir(sdir)):
     p = sdir / name
     st = os.lstat(p)
@@ -200,12 +270,76 @@ for name in sorted(os.listdir(sdir)):
         sys.exit(f"Invalid archived unit file: {p}")
     if name in managed:
         actual.append(f"systemd/{name}")
+        archived_names.add(name)
+        if references_release_lock(p):
+            needs_wrapper = True
     elif expects_manifest:
         sys.exit(f"Unexpected file in archived systemd directory: {p}")
 
 if not expects_manifest:
+    def is_mask_path(path: pathlib.Path) -> bool:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                raw_target = os.readlink(path)
+            except OSError:
+                raw_target = ""
+            if raw_target == "/dev/null":
+                return True
+            try:
+                return str(path.resolve(strict=False)) == "/dev/null"
+            except OSError:
+                return False
+        return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+    def is_host_masked(unit_name: str) -> bool:
+        if installed_dir:
+            ep = pathlib.Path(installed_dir) / unit_name
+            if is_mask_path(ep):
+                return True
+            if ep.exists() or ep.is_symlink():
+                return False
+        if runtime_dir:
+            rp = pathlib.Path(runtime_dir) / unit_name
+            if is_mask_path(rp):
+                return True
+        return False
+
+    for name in sorted(managed - archived_names):
+        if is_host_masked(name):
+            continue
+        for extra_arg in (installed_dir, incoming_dir):
+            if not extra_arg:
+                continue
+            extra_path = pathlib.Path(extra_arg)
+            if not extra_path.is_dir():
+                continue
+            candidate = extra_path / name
+            try:
+                cst = os.lstat(candidate)
+            except OSError:
+                continue
+            if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode) or cst.st_size <= 0:
+                continue
+            if references_release_lock(candidate):
+                needs_wrapper = True
+                break
+        if needs_wrapper:
+            break
+    if needs_wrapper:
+        verify_wrapper()
     print("verified_manifest=0")
     sys.exit(0)
+
+if needs_wrapper:
+    verify_wrapper()
+
+manifest_version = rel_meta.get("systemd_manifest_version", 1)
+if isinstance(manifest_version, bool) or not isinstance(manifest_version, int) or manifest_version < 1:
+    sys.exit(f"Invalid systemd_manifest_version in {rel_json}: {manifest_version!r}")
 
 try:
     mst = os.lstat(sums_path)
@@ -214,19 +348,29 @@ except OSError:
 if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode) or mst.st_size <= 0:
     sys.exit(f"Missing, symlinked, or empty systemd-SHA256SUMS in {rel}")
 
-line_re = re.compile(r"^([0-9a-f]{64})  (systemd/[A-Za-z0-9@._-]+)$")
+line_re = re.compile(r"^([0-9a-f]{64})  (systemd/[A-Za-z0-9@._-]+|release-lock-exec\.sh)$")
 listed = {}
 for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
     m = line_re.match(raw_line)
     if not m:
         sys.exit(f"systemd-SHA256SUMS verification failed: invalid entry format in {sums_path}")
     digest, fname = m.group(1), m.group(2)
-    unit_name = fname[len("systemd/"):]
-    if ".." in fname or unit_name not in managed or fname in listed:
+    if ".." in fname or fname in listed:
         sys.exit(f"systemd-SHA256SUMS verification failed: invalid or duplicate entry {fname} in {sums_path}")
+    if fname.startswith("systemd/"):
+        unit_name = fname[len("systemd/"):]
+        if unit_name not in managed:
+            sys.exit(f"systemd-SHA256SUMS verification failed: invalid or duplicate entry {fname} in {sums_path}")
     listed[fname] = digest
 
-if sorted(listed.keys()) != sorted(actual):
+if "release-lock-exec.sh" in listed:
+    verify_wrapper()
+
+expected_files = list(actual)
+if (needs_wrapper and manifest_version >= 2) or "release-lock-exec.sh" in listed:
+    expected_files.append("release-lock-exec.sh")
+
+if sorted(listed.keys()) != sorted(expected_files):
     sys.exit(f"systemd-SHA256SUMS verification failed: unit archive manifest mismatch in {rel}")
 for core in sorted(required):
     if f"systemd/{core}" not in listed:
@@ -236,7 +380,7 @@ for fname, expected in sorted(listed.items()):
     if got != expected:
         sys.exit(f"systemd-SHA256SUMS verification failed: digest mismatch for {fname} in {rel}")
 print("verified_manifest=1")
-' "$rel_dir" "${managed_units[*]}" "${required_core_units[*]}") || rc=$?
+' "$rel_dir" "${managed_units[*]}" "${required_core_units[*]}" "$installed_dir" "$incoming_dir" "$expected_id" "$runtime_dir") || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     return 1
   fi
@@ -258,12 +402,23 @@ has_unit_archive() {
   fi
 }
 
+has_verified_release_markers() {
+  local name=$1 cand="$root/releases/$1"
+  [[ "$name" =~ ^[0-9]{8}-[a-z0-9]{12}$ &&
+     -d "$cand" && ! -L "$cand" && ! -e "$cand/.staging" && -f "$cand/.verified" &&
+     -d "$cand/systemd" && ! -L "$cand/systemd" &&
+     ! -L "$cand/systemd/aleph-tx-feeder.service" && -f "$cand/systemd/aleph-tx-feeder.service" && -s "$cand/systemd/aleph-tx-feeder.service" &&
+     ! -L "$cand/systemd/aleph-tx-monitor.service" && -f "$cand/systemd/aleph-tx-monitor.service" && -s "$cand/systemd/aleph-tx-monitor.service" &&
+     $(cat "$cand/.verified") == "$name" ]] &&
+    [[ $(release_manifest_id "$cand") == "$name" ]]
+}
+
 is_verified_release() {
   local name=$1 cand="$root/releases/$1"
   [[ "$name" =~ ^[0-9]{8}-[a-z0-9]{12}$ &&
-     -d "$cand" && ! -L "$cand" && ! -e "$cand/.staging" && -f "$cand/.verified" ]] &&
-    has_unit_archive "$cand" && [[ $(cat "$cand/.verified") == "$name" ]] &&
-    [[ $(release_manifest_id "$cand") == "$name" ]]
+     -d "$cand" && ! -L "$cand" && ! -e "$cand/.staging" && -f "$cand/.verified" &&
+     $(cat "$cand/.verified") == "$name" ]] &&
+    (validate_unit_archive "$cand" "${systemd_dir:-}" "" "$name" >/dev/null 2>&1)
 }
 
 active_release_id() {
@@ -477,7 +632,7 @@ apply_planned_unit_archive() {
 
 restore_unit_archive() {
   local target=$1 outgoing=$2
-  validate_unit_archive "$target" || return 1
+  validate_unit_archive "$target" "${systemd_dir:-}" || return 1
   plan_unit_archive || return 1
   apply_planned_unit_archive "$target" "$outgoing"
 }
