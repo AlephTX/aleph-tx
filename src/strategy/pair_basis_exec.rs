@@ -359,11 +359,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
-        let (mut raw_primary, mut hedge_book) =
-            match self.fetch_both_books_or_hold(&decision_now).await {
-                Ok(books) => books,
-                Err(reason) => return Ok(PairStepOutcome::Hold { reason }),
-            };
+        let (raw_primary, hedge_book) = match self.fetch_both_books_or_hold(&decision_now).await {
+            Ok(books) => books,
+            Err(reason) => return Ok(PairStepOutcome::Hold { reason }),
+        };
 
         let decision = sample(&self.audit);
         let entry::Inputs {
@@ -378,12 +377,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &hedge_book,
             &mut self.book_order,
         );
-        if let Some(eff_rx) = admission.primary_effective_receipt_ms {
-            raw_primary.receipt_ms = eff_rx;
-        }
-        if let Some(eff_rx) = admission.hedge_effective_receipt_ms {
-            hedge_book.receipt_ms = eff_rx;
-        }
         let (primary_price_scale, fx_entry_blocked_reason) = self.cfg.resolve_fx_scale(
             self.audit.requires_cross_stablecoin_peg,
             fx_quote,
@@ -425,6 +418,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 entry_block_reason: fx_block_reason,
                 quote_block_reason: admission.entry_block_reason,
                 hedge_quote_blocked: admission.hedge_quote_blocked,
+                primary_entry_receipt_ms: admission.primary_effective_receipt_ms,
+                hedge_entry_receipt_ms: admission.hedge_effective_receipt_ms,
                 ..BasisMarketContext::default()
             },
         );

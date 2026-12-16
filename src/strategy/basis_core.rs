@@ -879,6 +879,11 @@ pub struct BasisMarketContext<'a> {
     /// True when the hedge quote alone failed order/freshness validation so `hedge_mid_history`
     /// must not ingest it (primary-only blocks keep valid hedge samples flowing).
     pub hedge_quote_blocked: bool,
+    /// Candidate original receipt times (first local receipt for an unchanged `source_ms`
+    /// snapshot) used for post-trade candidate refresh and entry toxicity-age checks, keeping raw
+    /// `book.receipt_ms` intact for generic safety / risk-exit gates and trade watermarks.
+    pub primary_entry_receipt_ms: Option<u64>,
+    pub hedge_entry_receipt_ms: Option<u64>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1666,9 +1671,11 @@ impl BasisCoreEngine {
 
         let edge_pos_bp = (hb / pa - 1.0) * 1e4;
         let edge_neg_bp = (pb / ha - 1.0) * 1e4;
+        let primary_entry_rx = ctx.primary_entry_receipt_ms.unwrap_or(primary.receipt_ms);
+        let hedge_entry_rx = ctx.hedge_entry_receipt_ms.unwrap_or(hedge.receipt_ms);
         let refresh_ok = self.dual_refresh_ok(
-            primary.receipt_ms,
-            hedge.receipt_ms,
+            primary_entry_rx,
+            hedge_entry_rx,
             ctx.quote_block_reason.is_none(),
         );
 
@@ -1809,11 +1816,11 @@ impl BasisCoreEngine {
         if self.config.toxicity_guard.enabled {
             let tg = &self.config.toxicity_guard;
             let tox_reason = if tg.max_entry_primary_age_ms > 0
-                && now_ms.saturating_sub(primary.receipt_ms) > tg.max_entry_primary_age_ms
+                && now_ms.saturating_sub(primary_entry_rx) > tg.max_entry_primary_age_ms
             {
                 Some("toxicity_stale_entry_primary")
             } else if tg.max_entry_hedge_age_ms > 0
-                && now_ms.saturating_sub(hedge.receipt_ms) > tg.max_entry_hedge_age_ms
+                && now_ms.saturating_sub(hedge_entry_rx) > tg.max_entry_hedge_age_ms
             {
                 Some("toxicity_stale_entry_hedge")
             } else if tg.max_entry_combined_spread_bps > 0.0

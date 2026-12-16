@@ -31,8 +31,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => (first_signed, second_signed),
             LegRole::Hedge => (second_signed, first_signed),
         };
-        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.valid_receipt_ms);
-        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.valid_receipt_ms);
+        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.max_receipt_ms);
+        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.max_receipt_ms);
         self.core.reconcile_positions(
             self.core.inv_primary() + dp,
             self.core.inv_hedge() + dh,
@@ -108,8 +108,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => (self.core.inv_primary() + delta, self.core.inv_hedge()),
             LegRole::Hedge => (self.core.inv_primary(), self.core.inv_hedge() + delta),
         };
-        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.valid_receipt_ms);
-        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.valid_receipt_ms);
+        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.max_receipt_ms);
+        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.max_receipt_ms);
         self.core
             .reconcile_positions(p_inv, h_inv, p_rx, h_rx, now_ms);
         Ok(PairStepOutcome::SingleLegReduced {
@@ -318,6 +318,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             second_avg_px = leg2.avg_fill_price;
         }
 
+        let mut rec_primary_rx = primary_book.receipt_ms;
+        let mut rec_hedge_rx = hedge_book.receipt_ms;
         let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
         let mut orphan_unwound = Decimal::ZERO;
         let mut first_leg_unwound = Decimal::ZERO;
@@ -338,6 +340,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 let live_rec_book = self
                     .fetch_fresh_leg_book_for_unwind(rec_leg, unwind_ms)
                     .await;
+                if let Some(ref b) = live_rec_book
+                    && b.receipt_ms <= unwind_ms
+                {
+                    match rec_leg {
+                        LegRole::Primary => rec_primary_rx = rec_primary_rx.max(b.receipt_ms),
+                        LegRole::Hedge => rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms),
+                    }
+                }
                 let unwind_book = live_rec_book.as_ref().unwrap_or(fallback_book);
                 let unwind_px = match protective_unwind_price(
                     unwind_book,
@@ -352,8 +362,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             leg1.filled_qty,
                             second_buy,
                             second_filled,
-                            primary_book.receipt_ms,
-                            hedge_book.receipt_ms,
+                            rec_primary_rx,
+                            rec_hedge_rx,
                             unwind_ms,
                         );
                         self.halted = true;
@@ -383,8 +393,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             leg1.filled_qty,
                             second_buy,
                             second_filled,
-                            primary_book.receipt_ms,
-                            hedge_book.receipt_ms,
+                            rec_primary_rx,
+                            rec_hedge_rx,
                             unwind_ms,
                         );
                         self.halted = true;
@@ -399,8 +409,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         leg1.filled_qty,
                         second_buy,
                         second_filled,
-                        primary_book.receipt_ms,
-                        hedge_book.receipt_ms,
+                        rec_primary_rx,
+                        rec_hedge_rx,
                         unwind_ms,
                     );
                     self.halted = true;
@@ -466,8 +476,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             net_first,
             second_buy,
             second_filled,
-            primary_book.receipt_ms,
-            hedge_book.receipt_ms,
+            rec_primary_rx,
+            rec_hedge_rx,
             done_ms,
         );
 
