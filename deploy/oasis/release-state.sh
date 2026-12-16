@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Shared by the source installer and the self-contained rollback command.
+python_bin="${python_bin:-${ALEPH_PYTHON_BIN:-python3}}"
 managed_units=(
   aleph-tx-feeder.service aleph-tx-monitor.service aleph-tx-live.service
   aleph-tx-arcus-xyz.service aleph-tx-pair-basis.service
@@ -45,9 +46,216 @@ with open(sys.argv[1]) as f: m = json.load(f)
 sys.exit((m.get("id"), m.get("source_sha256"), m.get("base_commit")) != tuple(sys.argv[2:]))' "$1/release.json" "$2" "$3" "$4"
 }
 
+sha256_gen() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$@"
+  else
+    printf 'Neither sha256sum nor shasum found.\n' >&2
+    return 1
+  fi
+}
+
+sha256_check() {
+  local sums_file=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$sums_file" >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c "$sums_file" >/dev/null
+  else
+    printf 'Neither sha256sum nor shasum found.\n' >&2
+    return 1
+  fi
+}
+
+is_managed_unit() {
+  local cand=$1 u
+  for u in "${managed_units[@]}"; do
+    [[ "$u" == "$cand" ]] && return 0
+  done
+  return 1
+}
+
+# Determine whether a release expects a verified systemd-SHA256SUMS manifest.
+# Returns:
+#   0 = expects systemd-SHA256SUMS (file/symlink present, or release.json declares systemd_manifest)
+#   1 = legacy pre-manifest release (valid non-symlink release.json object without systemd_manifest)
+#   2 = fail closed (missing, symlinked, or malformed release.json)
+release_expects_systemd_manifest() {
+  local rel_dir=$1 rc=0
+  "$python_bin" -E -S -B -c '
+import json, os, pathlib, stat, sys
+rel = pathlib.Path(sys.argv[1])
+sums = rel / "systemd-SHA256SUMS"
+rj = rel / "release.json"
+try:
+    st = os.lstat(rj)
+except OSError:
+    sys.exit(2)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit(2)
+try:
+    data = json.loads(rj.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+if sums.exists() or sums.is_symlink() or bool(data.get("systemd_manifest")):
+    sys.exit(0)
+sys.exit(1)
+' "$rel_dir" || rc=$?
+  return "$rc"
+}
+
+generate_systemd_sha256sums() {
+  local rel_dir=$1 content
+  content=$("$python_bin" -E -S -B -c '
+import hashlib, os, pathlib, stat, sys
+rel = pathlib.Path(sys.argv[1])
+managed = set(sys.argv[2].split())
+required = set(sys.argv[3].split())
+sdir = rel / "systemd"
+try:
+    st_dir = os.lstat(sdir)
+except OSError:
+    sys.exit(f"Invalid release systemd directory in {rel}")
+if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+    sys.exit(f"Invalid release systemd directory in {rel}")
+entries = sorted(os.listdir(sdir))
+seen = set()
+lines = []
+for name in entries:
+    if name not in managed:
+        sys.exit(f"Unexpected file in release systemd archive: {sdir / name}")
+    p = sdir / name
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        sys.exit(f"Invalid archived unit file: {p}")
+    seen.add(name)
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    lines.append(f"{digest}  systemd/{name}")
+missing = sorted(required - seen)
+if missing:
+    sys.exit(f"Missing required core unit(s) {missing} in {sdir}")
+print("\n".join(lines))
+' "$rel_dir" "${managed_units[*]}" "${required_core_units[*]}") || return 1
+  printf '%s\n' "$content" | run_priv tee "$rel_dir/systemd-SHA256SUMS" >/dev/null
+  run_priv chmod 0644 "$rel_dir/systemd-SHA256SUMS"
+}
+
+target_has_verified_unit_manifest=0
+
+# Validate a target release archived systemd directory BEFORE any mutation (shared by dry-run and execution).
+validate_unit_archive() {
+  local rel_dir=$1 out rc=0
+  target_has_verified_unit_manifest=0
+  out=$("$python_bin" -E -S -B -c '
+import hashlib, json, os, pathlib, re, stat, sys
+rel = pathlib.Path(sys.argv[1])
+managed = set(sys.argv[2].split())
+required = set(sys.argv[3].split())
+sdir = rel / "systemd"
+try:
+    st_dir = os.lstat(sdir)
+except OSError:
+    sys.exit(f"Missing or symlinked archived systemd directory: {sdir}")
+if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+    sys.exit(f"Missing or symlinked archived systemd directory: {sdir}")
+
+sums_path = rel / "systemd-SHA256SUMS"
+rel_json = rel / "release.json"
+try:
+    rj_st = os.lstat(rel_json)
+except OSError:
+    sys.exit(f"Missing release.json in {rel}")
+if stat.S_ISLNK(rj_st.st_mode) or not stat.S_ISREG(rj_st.st_mode):
+    sys.exit(f"Symlinked or non-regular release.json in {rel}")
+try:
+    rel_meta = json.loads(rel_json.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"Malformed release.json in {rel}: {exc}")
+if not isinstance(rel_meta, dict):
+    sys.exit(f"Invalid release.json object in {rel}")
+expects_manifest = (
+    sums_path.exists()
+    or sums_path.is_symlink()
+    or bool(rel_meta.get("systemd_manifest"))
+)
+
+for core in sorted(required):
+    cp = sdir / core
+    try:
+        cst = os.lstat(cp)
+    except OSError:
+        sys.exit(f"Missing, symlinked, or empty required archived unit {core} in {sdir}")
+    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode) or cst.st_size <= 0:
+        sys.exit(f"Missing, symlinked, or empty required archived unit {core} in {sdir}")
+
+actual = []
+for name in sorted(os.listdir(sdir)):
+    p = sdir / name
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        sys.exit(f"Invalid archived unit file: {p}")
+    if name in managed:
+        actual.append(f"systemd/{name}")
+    elif expects_manifest:
+        sys.exit(f"Unexpected file in archived systemd directory: {p}")
+
+if not expects_manifest:
+    print("verified_manifest=0")
+    sys.exit(0)
+
+try:
+    mst = os.lstat(sums_path)
+except OSError:
+    sys.exit(f"Missing, symlinked, or empty systemd-SHA256SUMS in {rel}")
+if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode) or mst.st_size <= 0:
+    sys.exit(f"Missing, symlinked, or empty systemd-SHA256SUMS in {rel}")
+
+line_re = re.compile(r"^([0-9a-f]{64})  (systemd/[A-Za-z0-9@._-]+)$")
+listed = {}
+for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+    m = line_re.match(raw_line)
+    if not m:
+        sys.exit(f"systemd-SHA256SUMS verification failed: invalid entry format in {sums_path}")
+    digest, fname = m.group(1), m.group(2)
+    unit_name = fname[len("systemd/"):]
+    if ".." in fname or unit_name not in managed or fname in listed:
+        sys.exit(f"systemd-SHA256SUMS verification failed: invalid or duplicate entry {fname} in {sums_path}")
+    listed[fname] = digest
+
+if sorted(listed.keys()) != sorted(actual):
+    sys.exit(f"systemd-SHA256SUMS verification failed: unit archive manifest mismatch in {rel}")
+for core in sorted(required):
+    if f"systemd/{core}" not in listed:
+        sys.exit(f"systemd-SHA256SUMS verification failed: missing required unit {core} in {rel}")
+for fname, expected in sorted(listed.items()):
+    got = hashlib.sha256((rel / fname).read_bytes()).hexdigest()
+    if got != expected:
+        sys.exit(f"systemd-SHA256SUMS verification failed: digest mismatch for {fname} in {rel}")
+print("verified_manifest=1")
+' "$rel_dir" "${managed_units[*]}" "${required_core_units[*]}") || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    return 1
+  fi
+  if [[ "$out" == "verified_manifest=1" ]]; then
+    target_has_verified_unit_manifest=1
+  fi
+}
+
 has_unit_archive() {
-  [[ -d "$1/systemd" && ! -L "$1/systemd" &&
-     -s "$1/systemd/aleph-tx-feeder.service" && -s "$1/systemd/aleph-tx-monitor.service" ]]
+  local rel_dir=$1 expect_rc=0
+  [[ -d "$rel_dir/systemd" && ! -L "$rel_dir/systemd" &&
+     ! -L "$rel_dir/systemd/aleph-tx-feeder.service" && -f "$rel_dir/systemd/aleph-tx-feeder.service" && -s "$rel_dir/systemd/aleph-tx-feeder.service" &&
+     ! -L "$rel_dir/systemd/aleph-tx-monitor.service" && -f "$rel_dir/systemd/aleph-tx-monitor.service" && -s "$rel_dir/systemd/aleph-tx-monitor.service" ]] || return 1
+  release_expects_systemd_manifest "$rel_dir" || expect_rc=$?
+  if [[ "$expect_rc" -eq 0 ]]; then
+    [[ ! -L "$rel_dir/systemd-SHA256SUMS" && -f "$rel_dir/systemd-SHA256SUMS" && -s "$rel_dir/systemd-SHA256SUMS" ]] || return 1
+  elif [[ "$expect_rc" -ne 1 ]]; then
+    return 1
+  fi
 }
 
 is_verified_release() {
@@ -228,10 +436,6 @@ plan_unit_archive() {
   done
 }
 
-verify_unit_mask_guards() {
-  plan_unit_archive
-}
-
 apply_planned_unit_archive() {
   local target=$1 outgoing=$2 unit guard_rc
   local runtime_dir="${ALEPH_RUNTIME_SYSTEMD_DIR:-/run/systemd/system}"
@@ -260,6 +464,11 @@ apply_planned_unit_archive() {
       run_priv install -m 0644 "$target/systemd/$unit" "$systemd_dir/" || return 1
     elif [[ -n "$outgoing" && -f "$outgoing/systemd/$unit" && -f "$systemd_dir/$unit" ]] &&
          cmp -s "$outgoing/systemd/$unit" "$systemd_dir/$unit"; then
+      if [[ "$target_has_verified_unit_manifest" -ne 1 ]]; then
+        printf 'Refusing to auto-delete %s without verified systemd-SHA256SUMS manifest in %s; keeping installed unit.\n' \
+          "$unit" "$target" >&2
+        continue
+      fi
       unit_archive_mutated=1
       run_priv rm -f "$systemd_dir/$unit" || return 1
     fi
@@ -268,6 +477,7 @@ apply_planned_unit_archive() {
 
 restore_unit_archive() {
   local target=$1 outgoing=$2
+  validate_unit_archive "$target" || return 1
   plan_unit_archive || return 1
   apply_planned_unit_archive "$target" "$outgoing"
 }

@@ -32,8 +32,6 @@ pub use shadow::{
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
 };
 
-#[cfg(test)]
-pub(crate) use telemetry::portfolio_open_valuation_window;
 pub(crate) use telemetry::{SiblingBudgetSnapshot, portfolio_notional_entry_block_reason};
 
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
@@ -743,3 +741,6 @@ pub async fn run_portfolio_live_canary(
 #[cfg(test)]
 #[path = "pair_basis_portfolio_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "pair_basis_portfolio_valuation_tests.rs"]
+mod valuation_tests;

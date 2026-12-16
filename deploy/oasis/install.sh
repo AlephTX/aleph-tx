@@ -29,29 +29,6 @@ run_priv() {
 
 source "$script_dir/release-state.sh"
 
-sha256_gen() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@"
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$@"
-  else
-    printf 'Neither sha256sum nor shasum found.\n' >&2
-    return 1
-  fi
-}
-
-sha256_check() {
-  local sums_file=$1
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c "$sums_file" >/dev/null
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 -c "$sums_file" >/dev/null
-  else
-    printf 'Neither sha256sum nor shasum found.\n' >&2
-    return 1
-  fi
-}
-
 generate_release_sha256sums() {
   local rel_dir=$1
   local -a targets=()
@@ -205,6 +182,7 @@ rollback_on_failure() {
 activate_release() {
   verify_release_sha256sums "$dest" || exit 1
   verify_release_ldd "$dest" || exit 1
+  validate_unit_archive "$dest" || exit 1
   # Re-verify all trading units under lock_release_tree and validate every managed unit
   # (including ensuring required core units are unmasked) BEFORE any filesystem or pointer mutation.
   verify_stopped_trading_units || exit 1
@@ -213,15 +191,25 @@ activate_release() {
     write_release_marker "$root/.previous_verified_release" "$prev_name"
     printf '%s\n%s\n' "$prev_name" "$release" | run_priv tee "$root/.pending_rollback.tmp" >/dev/null
     run_priv mv -f "$root/.pending_rollback.tmp" "$root/.pending_rollback"
+  else
+    write_release_marker "$root/.pending_install" "$release"
   fi
   if ! apply_planned_unit_archive "$dest" "$prev_release"; then
     if [[ "$unit_archive_mutated" -eq 0 ]]; then
       if [[ -n "$prev_name" ]]; then
         run_priv rm -f "$root/.pending_rollback"
+      else
+        run_priv rm -f "$root/.pending_install"
       fi
       exit 1
     fi
     rollback_on_failure "install systemd units"
+  fi
+  # Re-verify all trading units right before flipping current or touching systemd so a
+  # late-starting trading service never runs concurrently with release cutover.
+  if ! verify_stopped_trading_units; then
+    printf 'Trading unit became active before switching current to %s; aborting switch and keeping recovery marker.\n' "$release" >&2
+    exit 1
   fi
   run_priv ln -sfn "$dest" "$root/.current-$release"
   run_priv mv -Tf "$root/.current-$release" "$root/current"
@@ -241,7 +229,7 @@ activate_release() {
     rollback_on_failure "systemctl restart exited $?"
   check_active_release "$release" || rollback_on_failure "active services or release identity"
   write_release_marker "$dest/.verified" "$release"
-  run_priv rm -f "$dest/.staging" "$root/.pending_rollback"
+  run_priv rm -f "$dest/.staging" "$root/.pending_rollback" "$root/.pending_install"
   printf 'Verified release %s.\n' "$release"
 }
 
@@ -269,6 +257,24 @@ if [[ -f "$root/.pending_rollback" ]]; then
 fi
 prev_release=""
 prev_name=""
+if [[ -f "$root/.pending_install" ]]; then
+  pending_install_rel=$(cat "$root/.pending_install")
+  if [[ "$pending_install_rel" != "$release" ]]; then
+    printf 'Incomplete first install for %s left partial system units; retry %s with matching metadata or clean up before installing %s.\n' \
+      "$pending_install_rel" "$pending_install_rel" "$release" >&2
+    exit 1
+  fi
+  if [[ ! -d "$dest" || -L "$dest" ]] || ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
+    printf 'Incomplete first install %s does not match source metadata.\n' "$release" >&2
+    exit 1
+  fi
+  if [[ -f "$dest/.staging" && $(cat "$dest/.staging") == "$release" ]] && has_unit_archive "$dest"; then
+    activate_release
+    exit 0
+  fi
+  printf 'Incomplete first install %s cannot be resumed (missing staged unit archive).\n' "$release" >&2
+  exit 1
+fi
 if [[ -e "$root/current" || -L "$root/current" ]]; then
   releases_dir=$(readlink -f "$root/releases")
   prev_release=$(readlink -f "$root/current")
@@ -344,6 +350,7 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
           { printf 'Legacy unit archive differs from installed %s.\n' "$unit" >&2; exit 1; }
       fi
     done
+    generate_systemd_sha256sums "$prev_release"
     write_release_marker "$prev_release/.verified" "$prev_name"
   fi
   is_verified_release "$prev_name" || { printf 'Current release is unverified.\n' >&2; exit 1; }
@@ -369,7 +376,7 @@ if [[ -e "$dest" || -L "$dest" ]]; then
 fi
 stage=$(run_priv mktemp -d "$root/releases/.stage-$release.XXXXXXXX")
 run_priv touch "$stage/.staging"
-printf '{"id":"%s","source_sha256":"%s","base_commit":"%s"}\n' "$release" "$source_sha" "$commit" |
+printf '{"id":"%s","source_sha256":"%s","base_commit":"%s","systemd_manifest":"systemd-SHA256SUMS"}\n' "$release" "$source_sha" "$commit" |
   run_priv tee "$stage/release.json" >/dev/null
 run_priv chmod 0755 "$stage"
 run_priv mv "$stage" "$dest"
@@ -390,6 +397,7 @@ verify_release_sha256sums "$dest"
 run_priv install -m 0644 examples/{crypto_funding_paper,equity_basis_paper}.json "$dest/examples/"
 run_priv install -m 0644 deploy/oasis/{monitor,telemetry_store,alerts,archive_health,sync_monitor_env,preflight_node}.py "$dest/"
 run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
+run_priv install -m 0755 deploy/oasis/release-lock-exec.sh "$dest/release-lock-exec.sh"
 run_priv install -m 0644 deploy/oasis/release-state.sh "$dest/"
 run_priv install -m 0755 \
   scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness,aleph_sealed_eval_gateway,dead_hypothesis_gate}.py \
@@ -397,6 +405,7 @@ run_priv install -m 0755 \
 for unit in "${managed_units[@]}"; do
   run_priv install -m 0644 "deploy/oasis/$unit" "$dest/systemd/"
 done
+generate_systemd_sha256sums "$dest"
 run_priv cp -R --no-preserve=ownership dashboard/dist/. "$dest/dashboard/"
 run_priv chmod -R u=rwX,go=rX "$dest/dashboard"
 
@@ -416,7 +425,8 @@ fi
 
 verify_release_ldd "$dest"
 
-# Check the staged Python entry points with imports limited to the release and standard library.
+# Check the staged entry points with imports limited to the release and standard library.
+bash -n "$dest/release-lock-exec.sh" "$dest/release-state.sh" "$dest/rollback.sh"
 "$python_bin" -E -S -B "$dest/scripts/perp_rolling_runner.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/flywheel_sync.py" ship-public --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null

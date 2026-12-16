@@ -332,7 +332,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         allow_new_entry: bool,
     ) -> Result<PairStepOutcome> {
         self.step_sampled(
-            now_ms,
+            || now_ms,
             &mut |_| entry::Inputs {
                 now_ms,
                 regime,
@@ -345,7 +345,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     async fn step_sampled(
         &mut self,
-        fetch_ms: u64,
+        decision_now: impl Fn() -> u64,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
         check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
     ) -> Result<PairStepOutcome> {
@@ -356,6 +356,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
+        let fetch_ms = decision_now();
         let (p_book_res, h_book_res) = tokio::join!(
             self.primary.fetch_book(fetch_ms),
             self.hedge.fetch_book(fetch_ms)
@@ -363,6 +364,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let raw_primary = match p_book_res {
             Ok(book) => book,
             Err(err) => {
+                // Even when primary fetch fails, validate any successfully fetched hedge book
+                // against the post-fetch decision clock so sibling slots never act on stale
+                // cross-slot valuation. Never count as a valid two-leg observation.
+                if let Ok(hedge_book) = h_book_res {
+                    metrics::record_trusted_hedge_valuation(
+                        self.core.config(),
+                        decision_now(),
+                        &hedge_book,
+                        &mut self.last_mid,
+                    );
+                }
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
                 return Ok(PairStepOutcome::Hold {

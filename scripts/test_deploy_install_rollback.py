@@ -35,6 +35,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
         for sh in (
             "install.sh",
             "rollback.sh",
+            "release-lock-exec.sh",
             "release-state.sh",
             "check-stopped-units.sh",
             "monitor.py",
@@ -972,6 +973,372 @@ sys.exit(0)
             self.assertEqual(rb_rec.returncode, 0, rb_rec.stderr)
             self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
             self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+
+    def test_release_lock_exec_mutex_and_late_active_trading_cutover_guard(self) -> None:
+        import fcntl
+        import time
+
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+            state_file = Path(tmp) / "ctl_state.json"
+            actions_log = Path(tmp) / "ctl_actions.log"
+            state_file.write_text("{}", encoding="utf-8")
+
+            _make_exe(
+                p["fake_bin"] / "systemctl",
+                f"""#!{sys.executable}
+import json, os, pathlib, sys
+args = sys.argv[1:]
+mode = pathlib.Path(os.environ["FAKE_MODE_FILE"]).read_text().strip()
+state_p = pathlib.Path({str(state_file)!r})
+counts = json.loads(state_p.read_text(encoding="utf-8"))
+if args[:1] in (["enable"], ["restart"], ["daemon-reload"]):
+    with open({str(actions_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+if args[:1] == ["show"]:
+    unit = args[-1]
+    counts[unit] = counts.get(unit, 0) + 1
+    state_p.write_text(json.dumps(counts), encoding="utf-8")
+    if "@." in unit:
+        sys.exit(1)
+    if mode == "active_before_check" and unit == "aleph-tx-pair-basis.service":
+        print("LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled")
+        sys.exit(0)
+    # Late activation AFTER pair-basis's own per-unit write check completes (triggered on flywheel).
+    if mode == "late_active_after_unit_write":
+        if unit == "aleph-tx-flywheel.service" and counts[unit] >= 2:
+            counts["late_armed"] = 1
+            state_p.write_text(json.dumps(counts), encoding="utf-8")
+        if unit == "aleph-tx-pair-basis.service" and counts.get("late_armed"):
+            print("LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled")
+            sys.exit(0)
+    print("LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled")
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+
+            r1 = "20261202-aaaaaaaaaaaa"
+            r2 = "20261203-bbbbbbbbbbbb"
+            self.assertEqual(self._install(p, env, r1, sha="a").returncode, 0)
+            self.assertEqual(self._install(p, env, r2, sha="b").returncode, 0)
+            lock_exec = p["opt_root"] / "current" / "release-lock-exec.sh"
+            self.assertTrue(lock_exec.is_file())
+
+            # 1) Real kernel flock mutual exclusion: while LOCK_EX is held, release-lock-exec.sh refuses to start.
+            releases = p["opt_root"] / "releases"
+            ex_fd = os.open(releases, os.O_RDONLY)
+            try:
+                fcntl.flock(ex_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                blocked_start = subprocess.run(
+                    ["bash", str(lock_exec), sys.executable, "-c", "print('SHOULD_NOT_RUN')"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(blocked_start.returncode, 0)
+                self.assertNotIn("SHOULD_NOT_RUN", blocked_start.stdout)
+            finally:
+                os.close(ex_fd)
+
+            # 2) While two wrapped trading processes hold LOCK_SH, they coexist AND block install.sh & rollback.sh!
+            ready1 = Path(tmp) / "ready1"
+            ready2 = Path(tmp) / "ready2"
+            hold_code = (
+                "import os, pathlib, sys, time; "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
+                "time.sleep(15)"
+            )
+            child1 = subprocess.Popen(["bash", str(lock_exec), sys.executable, "-c", hold_code, str(ready1)], env=env)
+            child2 = subprocess.Popen(["bash", str(lock_exec), sys.executable, "-c", hold_code, str(ready2)], env=env)
+            try:
+                for rf in (ready1, ready2):
+                    for _ in range(100):
+                        if rf.exists():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(rf.exists(), f"{rf} failed to start under LOCK_SH")
+                # exec preserves MainPID (target python process IS the Popen PID).
+                self.assertEqual(int(ready1.read_text(encoding="utf-8")), child1.pid)
+                self.assertEqual(int(ready2.read_text(encoding="utf-8")), child2.pid)
+                # Both install.sh and rollback.sh must immediately fail on LOCK_EX contention.
+                ins_blocked = self._install(p, env, "20261204-cccccccccccc", sha="c")
+                self.assertNotEqual(ins_blocked.returncode, 0)
+                self.assertIn("already in progress", ins_blocked.stderr)
+                rb_blocked = subprocess.run(
+                    ["bash", str(p["opt_root"] / "current" / "rollback.sh"), r1],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(rb_blocked.returncode, 0)
+                self.assertIn("already in progress", rb_blocked.stderr)
+            finally:
+                child1.terminate()
+                child2.terminate()
+                child1.wait(timeout=5)
+                child2.wait(timeout=5)
+
+            # 3) Timing 1 (active before initial check): blocked cleanly with zero mutations.
+            state_file.write_text("{}", encoding="utf-8")
+            actions_log.write_text("", encoding="utf-8")
+            mode_file.write_text("active_before_check", encoding="utf-8")
+            p_pre = self._install(p, env, "20261204-cccccccccccc", sha="c")
+            self.assertNotEqual(p_pre.returncode, 0)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r2)
+            self.assertEqual(actions_log.read_text(encoding="utf-8").strip(), "")
+
+            # 4) Timing 3 (late active AFTER pair-basis write check, before current flip):
+            #    install.sh aborts BEFORE flipping current or calling daemon-reload/restart,
+            #    preserving .pending_rollback for clean recovery once stopped.
+            state_file.write_text("{}", encoding="utf-8")
+            actions_log.write_text("", encoding="utf-8")
+            mode_file.write_text("late_active_after_unit_write", encoding="utf-8")
+            r3 = "20261205-dddddddddddd"
+            p_late = self._install(p, env, r3, sha="d")
+            self.assertNotEqual(p_late.returncode, 0)
+            self.assertIn("aborting switch", p_late.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r2)
+            self.assertEqual(actions_log.read_text(encoding="utf-8").strip(), "")
+            self.assertTrue((p["opt_root"] / ".pending_rollback").is_file())
+            # Standalone rollback under the SAME late-active timing ALSO aborts before flipping current!
+            state_file.write_text("{}", encoding="utf-8")
+            actions_log.write_text("", encoding="utf-8")
+            rb_late = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_late.returncode, 0)
+            self.assertIn("aborting rollback switch", rb_late.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r2)
+            self.assertEqual(actions_log.read_text(encoding="utf-8").strip(), "")
+            self.assertTrue((p["opt_root"] / ".pending_rollback").is_file())
+            # Once trading unit is stopped, rollback completes cleanly and clears .pending_rollback.
+            state_file.write_text("{}", encoding="utf-8")
+            mode_file.write_text("ok", encoding="utf-8")
+            rb_ok = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+            self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r2)
+
+    def test_rollback_archive_integrity_blocks_corrupt_archive_and_preserves_legitimate_add_remove(
+        self,
+    ) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+
+            r_a = "20261202-aaaaaaaaaaaa"
+            r_b = "20261203-bbbbbbbbbbbb"
+            self.assertEqual(self._install(p, env, r_a, sha="a").returncode, 0)
+            # Tag release B feeder & pair-basis so any unintended write during failed rollback is detectable.
+            (p["repo"] / "deploy" / "oasis" / "aleph-tx-feeder.service").write_text(
+                (p["repo"] / "deploy" / "oasis" / "aleph-tx-feeder.service").read_text(encoding="utf-8")
+                + "# marker-B\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._install(p, env, r_b, sha="b").returncode, 0)
+
+            dir_a = p["opt_root"] / "releases" / r_a
+            sysd = p["systemd_dir"]
+            orig_a_pb = (dir_a / "systemd" / "aleph-tx-pair-basis.service").read_bytes()
+            orig_a_sums = (dir_a / "systemd-SHA256SUMS").read_bytes()
+            feeder_b = (sysd / "aleph-tx-feeder.service").read_bytes()
+            pb_b = (sysd / "aleph-tx-pair-basis.service").read_bytes()
+            self.assertIn(b"# marker-B", feeder_b)
+
+            def assert_corrupt_rejected(label: str) -> None:
+                dry = subprocess.run(
+                    ["bash", str(p["opt_root"] / "current" / "rollback.sh"), "--dry-run", r_a],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(dry.returncode, 0, f"{label}: dry-run should fail")
+                self.assertNotIn("[dry-run]", dry.stdout, f"{label}: dry-run leaked plan")
+                run = subprocess.run(
+                    ["bash", str(p["opt_root"] / "current" / "rollback.sh"), r_a],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(run.returncode, 0, f"{label}: rollback should fail")
+                self.assertEqual((p["opt_root"] / "current").resolve().name, r_b, label)
+                self.assertEqual((sysd / "aleph-tx-feeder.service").read_bytes(), feeder_b, f"{label}: feeder mutated")
+                self.assertTrue((sysd / "aleph-tx-pair-basis.service").is_file(), f"{label}: pair-basis deleted!")
+                self.assertEqual((sysd / "aleph-tx-pair-basis.service").read_bytes(), pb_b, label)
+                self.assertFalse((p["opt_root"] / ".pending_rollback").exists(), label)
+
+            pb_a = dir_a / "systemd" / "aleph-tx-pair-basis.service"
+            # 1) Deleted archived unit
+            pb_a.unlink()
+            assert_corrupt_rejected("deleted_unit")
+            # 2) Truncated (0-byte) archived unit
+            pb_a.write_bytes(b"")
+            assert_corrupt_rejected("truncated_unit")
+            # 3) Symlinked archived unit
+            ext = Path(tmp) / "ext.service"
+            ext.write_text("[Unit]\nDescription=ext\n", encoding="utf-8")
+            pb_a.unlink()
+            pb_a.symlink_to(ext)
+            assert_corrupt_rejected("symlink_unit")
+            # 4) Missing systemd-SHA256SUMS on modern release
+            pb_a.unlink()
+            pb_a.write_bytes(orig_a_pb)
+            (dir_a / "systemd-SHA256SUMS").unlink()
+            assert_corrupt_rejected("deleted_manifest")
+
+            # Restore A manifest -> rollback succeeds cleanly!
+            (dir_a / "systemd-SHA256SUMS").write_bytes(orig_a_sums)
+            rb_ok = subprocess.run(
+                ["bash", str(p["opt_root"] / "current" / "rollback.sh"), r_a],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r_a)
+            self.assertNotIn(b"# marker-B", (sysd / "aleph-tx-feeder.service").read_bytes())
+
+            # 5) Pre-manifest 7f86e997..40002c31 release WITH binary SHA256SUMS (no systemd-SHA256SUMS)
+            #    must support BOTH rollback TO it (without auto-deleting missing units) AND upgrade FROM it!
+            r_leg = "20261201-000000000000"
+            dir_leg = p["opt_root"] / "releases" / r_leg
+            (dir_leg / "systemd").mkdir(parents=True)
+            (dir_leg / "systemd" / "aleph-tx-feeder.service").write_text("# legacy feeder\n", encoding="utf-8")
+            (dir_leg / "systemd" / "aleph-tx-monitor.service").write_text("# legacy monitor\n", encoding="utf-8")
+            (dir_leg / "SHA256SUMS").write_text(("0" * 64) + "  bin/feeder-app\n", encoding="utf-8")
+            (dir_leg / "release.json").write_text(json.dumps({"id": r_leg}) + "\n", encoding="utf-8")
+            (dir_leg / ".verified").write_text(r_leg + "\n", encoding="utf-8")
+            rb_leg = subprocess.run(
+                ["bash", str(p["opt_root"] / "current" / "rollback.sh"), r_leg],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_leg.returncode, 0, rb_leg.stderr)
+            self.assertIn("Refusing to auto-delete aleph-tx-pair-basis.service", rb_leg.stderr)
+            self.assertTrue((sysd / "aleph-tx-pair-basis.service").is_file())
+            # Upgrading FROM that pre-manifest release WITH SHA256SUMS must NOT be bricked!
+            r_next = "20261209-999999999999"
+            up_from_leg = self._install(p, env, r_next, sha="9")
+            self.assertEqual(up_from_leg.returncode, 0, up_from_leg.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r_next)
+
+            # 6) Corrupt (malformed JSON) or symlinked release.json must fail closed with zero writes!
+            orig_a_rj = (dir_a / "release.json").read_bytes()
+            feeder_next = (sysd / "aleph-tx-feeder.service").read_bytes()
+            (dir_a / "release.json").write_text("{corrupt json", encoding="utf-8")
+            for args in (["--dry-run", r_a], [r_a]):
+                bad_rj = subprocess.run(
+                    ["bash", str(p["opt_root"] / "current" / "rollback.sh"), *args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(bad_rj.returncode, 0)
+                self.assertNotIn("[dry-run]", bad_rj.stdout)
+            ext_rj = Path(tmp) / "ext_release.json"
+            ext_rj.write_text(json.dumps({"id": r_a}) + "\n", encoding="utf-8")
+            (dir_a / "release.json").unlink()
+            (dir_a / "release.json").symlink_to(ext_rj)
+            for args in (["--dry-run", r_a], [r_a]):
+                sym_rj = subprocess.run(
+                    ["bash", str(p["opt_root"] / "current" / "rollback.sh"), *args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(sym_rj.returncode, 0)
+                self.assertNotIn("[dry-run]", sym_rj.stdout)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r_next)
+            self.assertEqual((sysd / "aleph-tx-feeder.service").read_bytes(), feeder_next)
+            (dir_a / "release.json").unlink()
+            (dir_a / "release.json").write_bytes(orig_a_rj)
+
+    def test_first_install_mid_unit_failure_writes_pending_install_and_blocks_different_release(
+        self,
+    ) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("monitor_fail_second", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+            state_file = Path(tmp) / "ctl_state.json"
+            state_file.write_text("{}", encoding="utf-8")
+
+            _make_exe(
+                p["fake_bin"] / "systemctl",
+                f"""#!{sys.executable}
+import json, os, pathlib, sys
+args = sys.argv[1:]
+mode = pathlib.Path(os.environ["FAKE_MODE_FILE"]).read_text().strip()
+state_p = pathlib.Path({str(state_file)!r})
+counts = json.loads(state_p.read_text(encoding="utf-8"))
+if args[:1] == ["show"]:
+    unit = args[-1]
+    counts[unit] = counts.get(unit, 0) + 1
+    state_p.write_text(json.dumps(counts), encoding="utf-8")
+    if mode == "monitor_fail_second" and unit == "aleph-tx-monitor.service" and counts[unit] >= 2:
+        sys.exit(7)
+    print("LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled")
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+
+            r1 = "20261203-bbbbbbbbbbbb"
+            r2 = "20261204-cccccccccccc"
+            first = self._install(p, env, r1, sha="b")
+            self.assertNotEqual(first.returncode, 0)
+            self.assertFalse((p["opt_root"] / "current").exists())
+            self.assertTrue((p["systemd_dir"] / "aleph-tx-feeder.service").is_file())
+            self.assertTrue((p["opt_root"] / ".pending_install").is_file())
+            self.assertEqual((p["opt_root"] / ".pending_install").read_text(encoding="utf-8").strip(), r1)
+
+            # Switching to a different release ID MUST be blocked until the incomplete first install is resolved.
+            state_file.write_text("{}", encoding="utf-8")
+            mode_file.write_text("ok", encoding="utf-8")
+            other = self._install(p, env, r2, sha="c")
+            self.assertNotEqual(other.returncode, 0)
+            self.assertIn("Incomplete first install", other.stderr)
+            self.assertFalse((p["opt_root"] / "releases" / r2).exists())
+
+            # Retrying the same release with mismatched metadata is blocked.
+            wrong_meta = self._install(p, env, r1, sha="f")
+            self.assertNotEqual(wrong_meta.returncode, 0)
+
+            # Retrying the same release with matching metadata completes cleanly and clears .pending_install.
+            resumed = self._install(p, env, r1, sha="b")
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertFalse((p["opt_root"] / ".pending_install").exists())
+            self.assertEqual((p["opt_root"] / "releases" / r1 / ".verified").read_text(encoding="utf-8").strip(), r1)
 
 
 if __name__ == "__main__":

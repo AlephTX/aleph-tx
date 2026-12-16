@@ -22,9 +22,9 @@ WorkingDirectory=/var/lib/aleph-tx-pair-basis
 Environment=LD_LIBRARY_PATH=/opt/aleph-tx/current/lib
 Environment=ALEPH_TELEMETRY_DIR=/var/lib/aleph-tx-telemetry
 ReadWritePaths=/var/lib/aleph-tx-telemetry /var/lib/aleph-tx/locks
-ExecStartPre=/opt/aleph-tx/current/bin/pair_basis --portfolio-check /etc/aleph-tx/pair_basis_portfolio.toml
-ExecStartPre=/opt/aleph-tx/current/bin/pair_basis --portfolio-preflight /etc/aleph-tx/pair_basis_portfolio.toml --state-dir /var/lib/aleph-tx-pair-basis --env-optional /etc/aleph-tx/arcus_xyz_basis.env --env-optional /etc/aleph-tx/entropy_lighter.env --env-optional /etc/aleph-tx/pair_basis_portfolio.env
-ExecStart=/opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/pair_basis_portfolio.toml --env-optional /etc/aleph-tx/arcus_xyz_basis.env --env-optional /etc/aleph-tx/entropy_lighter.env --env-optional /etc/aleph-tx/pair_basis_portfolio.env --state-dir /var/lib/aleph-tx-pair-basis --confirm-live-canary
+ExecStartPre=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/pair_basis --portfolio-check /etc/aleph-tx/pair_basis_portfolio.toml
+ExecStartPre=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/pair_basis --portfolio-preflight /etc/aleph-tx/pair_basis_portfolio.toml --state-dir /var/lib/aleph-tx-pair-basis --env-optional /etc/aleph-tx/arcus_xyz_basis.env --env-optional /etc/aleph-tx/entropy_lighter.env --env-optional /etc/aleph-tx/pair_basis_portfolio.env
+ExecStart=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/pair_basis_portfolio.toml --env-optional /etc/aleph-tx/arcus_xyz_basis.env --env-optional /etc/aleph-tx/entropy_lighter.env --env-optional /etc/aleph-tx/pair_basis_portfolio.env --state-dir /var/lib/aleph-tx-pair-basis --confirm-live-canary
 KillMode=mixed
 TimeoutStopSec=45
 NoNewPrivileges=true

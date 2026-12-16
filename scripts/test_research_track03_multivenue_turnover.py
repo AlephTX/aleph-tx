@@ -90,7 +90,7 @@ class ResearchTrack03MultivenueTurnoverTests(unittest.TestCase):
             for f in (f0, f1, f2):
                 f.write_bytes(b"PAR1")
             found = t3._campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-24", cid)
-            self.assertEqual(found, sorted([str(f0), str(f1)]))
+            self.assertEqual(found, sorted([str(f0.resolve()), str(f1.resolve())]))
 
     def test_targets_settlements_and_utc_session_boundaries(self) -> None:
         targets = t3.build_default_targets(include_bulk_diagnostic=True)

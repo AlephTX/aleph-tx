@@ -1501,6 +1501,8 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             rel_new = root / "releases" / "20261216-bbbbbbbbbbbb"
             (rel_old / "systemd").mkdir(parents=True)
             (rel_new / "systemd").mkdir(parents=True)
+            (rel_old / "release.json").write_text(json.dumps({"id": rel_old.name}), encoding="utf-8")
+            (rel_new / "release.json").write_text(json.dumps({"id": rel_new.name}), encoding="utf-8")
 
             # Exercise ALL systemd.unit(5) mask forms simultaneously:
             # 1) persistent /dev/null symlink in /etc/systemd/system

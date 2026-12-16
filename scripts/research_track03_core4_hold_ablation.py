@@ -3110,12 +3110,46 @@ def run_core4_qualitative_audit(
     }
 
 
+DEFAULT_PREREG_SHADOW_CONFIG_PATH = "examples/track03_core4_patient_shadow.toml"
+
+
+def _resolve_prereg_shadow_config(shadow_config: Path | None) -> tuple[str, str | None]:
+    """Validate `--shadow-config` before any stat/read and bind its real path to its SHA-256."""
+    if shadow_config is None:
+        return DEFAULT_PREREG_SHADOW_CONFIG_PATH, None
+    validated = validate_track03_input_path(shadow_config, field="shadow_config")
+    if not validated.is_file():
+        raise ValueError(f"--shadow-config does not exist or is not a regular file: {validated}")
+    return str(validated), sha256_file(validated)
+
+
+def _write_prereg_plan(
+    args: argparse.Namespace,
+    *,
+    shadow_config_path: str,
+    shadow_config_sha256: str | None,
+) -> dict[str, Any]:
+    plan = build_w28plus_prereg_plan(
+        candidate_arm=args.prereg_candidate_arm,
+        status=args.prereg_status,
+        shadow_config_path=shadow_config_path,
+        shadow_config_sha256=shadow_config_sha256,
+        max_inventory_hold_ms=args.prereg_hold_ms,
+        reduce_only_penny_ticks=args.prereg_penny_ticks,
+        inventory_skew_bps_per_full_limit=args.prereg_skew_bps,
+    )
+    args.prereg_output.parent.mkdir(parents=True, exist_ok=True)
+    args.prereg_output.write_text(json.dumps(plan, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps({"prereg_output": str(args.prereg_output), "plan_sha256": plan["plan_sha256"]}))
+    return plan
+
+
 def build_w28plus_prereg_plan(
     *,
     baseline_commit: str = "9c9eaf2",
     candidate_arm: str = "S4_hold600s_only",
     status: str = "PRE_REGISTERED_FROZEN_HOLD",
-    shadow_config_path: str = "examples/track03_core4_patient_shadow.toml",
+    shadow_config_path: str = DEFAULT_PREREG_SHADOW_CONFIG_PATH,
     shadow_config_sha256: str | None = None,
     fee_evidence_sha256: str = EXPECTED_FEE_EVIDENCE_SHA256,
     max_inventory_hold_ms: int = 600_000,
@@ -3124,6 +3158,7 @@ def build_w28plus_prereg_plan(
     min_w28plus_windows: int = 10,
 ) -> dict[str, Any]:
     """Build deterministic canonical W28+ pre-registered experiment manifest with Roadmap §4 & §5 + qualitative gates."""
+    validate_track03_input_path(shadow_config_path, field="shadow_config_path")
     candidate_spec = CORE4_ABLATION_ARMS_SPEC[candidate_arm]
     baseline_spec = CORE4_ABLATION_ARMS_SPEC["S4_speedbump_combined"]
     plan_core: dict[str, Any] = {
@@ -3355,6 +3390,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(rendered)
         return 0
 
+    validate_track03_input_path(args.lakehouse, field="lakehouse_dir")
+    if args.fee_evidence is not None:
+        validate_track03_input_path(args.fee_evidence, field="fee_evidence_path")
+    if args.shadow_config is not None:
+        validate_track03_input_path(args.shadow_config, field="shadow_config")
+    prereg_shadow_path, prereg_shadow_sha = (
+        _resolve_prereg_shadow_config(args.shadow_config)
+        if args.prereg_output is not None
+        else (DEFAULT_PREREG_SHADOW_CONFIG_PATH, None)
+    )
+
     if (
         args.prereg_output
         and args.windows is None
@@ -3362,18 +3408,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         and not args.qualitative_audit_output
         and not args.lakehouse.exists()
     ):
-        sh_sha = sha256_file(args.shadow_config) if (args.shadow_config and args.shadow_config.is_file()) else None
-        plan = build_w28plus_prereg_plan(
-            candidate_arm=args.prereg_candidate_arm,
-            status=args.prereg_status,
-            max_inventory_hold_ms=args.prereg_hold_ms,
-            reduce_only_penny_ticks=args.prereg_penny_ticks,
-            inventory_skew_bps_per_full_limit=args.prereg_skew_bps,
-            shadow_config_sha256=sh_sha,
+        _write_prereg_plan(
+            args,
+            shadow_config_path=prereg_shadow_path,
+            shadow_config_sha256=prereg_shadow_sha,
         )
-        args.prereg_output.parent.mkdir(parents=True, exist_ok=True)
-        args.prereg_output.write_text(json.dumps(plan, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-        print(json.dumps({"prereg_output": str(args.prereg_output), "plan_sha256": plan["plan_sha256"]}))
         return 0
 
     if args.rebate_bps < 0.0 or not math.isfinite(args.rebate_bps):
@@ -3442,18 +3481,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(rendered)
 
     if args.prereg_output:
-        sh_sha = sha256_file(args.shadow_config) if (args.shadow_config and args.shadow_config.is_file()) else None
-        plan = build_w28plus_prereg_plan(
-            candidate_arm=args.prereg_candidate_arm,
-            status=args.prereg_status,
-            max_inventory_hold_ms=args.prereg_hold_ms,
-            reduce_only_penny_ticks=args.prereg_penny_ticks,
-            inventory_skew_bps_per_full_limit=args.prereg_skew_bps,
-            shadow_config_sha256=sh_sha,
+        _write_prereg_plan(
+            args,
+            shadow_config_path=prereg_shadow_path,
+            shadow_config_sha256=prereg_shadow_sha,
         )
-        args.prereg_output.parent.mkdir(parents=True, exist_ok=True)
-        args.prereg_output.write_text(json.dumps(plan, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-        print(json.dumps({"prereg_output": str(args.prereg_output), "plan_sha256": plan["plan_sha256"]}))
 
     return 0
 

@@ -1,10 +1,127 @@
 use super::{BasisCoreConfig, BasisCoreEngine, NormalizedLegBook};
 use rust_decimal::Decimal;
 
+struct LegBookErrors {
+    invalid_book: &'static str,
+    invalid_receipt_time: &'static str,
+    stale_book: &'static str,
+    invalid_source_time: &'static str,
+    stale_source_book: &'static str,
+}
+
+const PRIMARY_BOOK_ERRORS: LegBookErrors = LegBookErrors {
+    invalid_book: "invalid_primary_book",
+    invalid_receipt_time: "invalid_primary_receipt_time",
+    stale_book: "stale_primary_book",
+    invalid_source_time: "invalid_primary_source_time",
+    stale_source_book: "stale_primary_source_book",
+};
+
+const HEDGE_BOOK_ERRORS: LegBookErrors = LegBookErrors {
+    invalid_book: "invalid_hedge_book",
+    invalid_receipt_time: "invalid_hedge_receipt_time",
+    stale_book: "stale_hedge_book",
+    invalid_source_time: "invalid_hedge_source_time",
+    stale_source_book: "stale_hedge_source_book",
+};
+
+fn leg_quote_problem(book: &NormalizedLegBook, errs: &LegBookErrors) -> Option<&'static str> {
+    if book.bid_px <= Decimal::ZERO
+        || book.ask_px <= book.bid_px
+        || book.bid_sz <= Decimal::ZERO
+        || book.ask_sz <= Decimal::ZERO
+    {
+        return Some(errs.invalid_book);
+    }
+    None
+}
+
+fn leg_receipt_problem(
+    now_ms: u64,
+    book: &NormalizedLegBook,
+    max_age_ms: u64,
+    errs: &LegBookErrors,
+) -> Option<&'static str> {
+    if book.receipt_ms == 0 || book.receipt_ms > now_ms {
+        return Some(errs.invalid_receipt_time);
+    }
+    if now_ms.saturating_sub(book.receipt_ms) > max_age_ms {
+        return Some(errs.stale_book);
+    }
+    None
+}
+
+fn leg_source_problem(
+    now_ms: u64,
+    book: &NormalizedLegBook,
+    max_age_ms: u64,
+    skew_ms: u64,
+    errs: &LegBookErrors,
+) -> Option<&'static str> {
+    if book.source_ms == 0 || book.source_ms > now_ms.saturating_add(skew_ms) {
+        return Some(errs.invalid_source_time);
+    }
+    if now_ms.saturating_sub(book.source_ms) > max_age_ms.saturating_add(skew_ms) {
+        return Some(errs.stale_source_book);
+    }
+    None
+}
+
 impl BasisCoreConfig {
-    /// Validate hedge-leg price/size/receipt/source freshness using the exact predicates from
-    /// [`BasisCoreConfig::book_problem`] so open-position valuation rejects stale/invalid books
-    /// independently of primary-leg or cross-stablecoin FX outages.
+    /// Validate primary and hedge books sharing field-level predicates with
+    /// [`BasisCoreConfig::hedge_book_problem`] while preserving multi-error priority order
+    /// (eval time -> primary/hedge quotes -> primary/hedge receipt -> primary/hedge source).
+    pub fn book_problem(
+        &self,
+        now_ms: u64,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+    ) -> Option<&'static str> {
+        if now_ms == 0 {
+            return Some("invalid_eval_time");
+        }
+        let skew = self.max_venue_clock_skew_ms;
+        leg_quote_problem(primary, &PRIMARY_BOOK_ERRORS)
+            .or_else(|| leg_quote_problem(hedge, &HEDGE_BOOK_ERRORS))
+            .or_else(|| {
+                leg_receipt_problem(
+                    now_ms,
+                    primary,
+                    self.max_primary_book_age_ms,
+                    &PRIMARY_BOOK_ERRORS,
+                )
+            })
+            .or_else(|| {
+                leg_receipt_problem(
+                    now_ms,
+                    hedge,
+                    self.max_hedge_book_age_ms,
+                    &HEDGE_BOOK_ERRORS,
+                )
+            })
+            .or_else(|| {
+                leg_source_problem(
+                    now_ms,
+                    primary,
+                    self.max_primary_book_age_ms,
+                    skew,
+                    &PRIMARY_BOOK_ERRORS,
+                )
+            })
+            .or_else(|| {
+                leg_source_problem(
+                    now_ms,
+                    hedge,
+                    self.max_hedge_book_age_ms,
+                    skew,
+                    &HEDGE_BOOK_ERRORS,
+                )
+            })
+    }
+
+    /// Validate hedge-leg price/size/receipt/source freshness using the shared field-level
+    /// predicates from [`BasisCoreConfig::book_problem`] so open-position valuation rejects
+    /// stale/invalid books independently of primary-leg or cross-stablecoin FX outages.
     pub fn hedge_book_problem(
         &self,
         now_ms: u64,
@@ -13,28 +130,24 @@ impl BasisCoreConfig {
         if now_ms == 0 {
             return Some("invalid_eval_time");
         }
-        if hedge.bid_px <= Decimal::ZERO
-            || hedge.ask_px <= hedge.bid_px
-            || hedge.bid_sz <= Decimal::ZERO
-            || hedge.ask_sz <= Decimal::ZERO
-        {
-            return Some("invalid_hedge_book");
-        }
-        if hedge.receipt_ms == 0 || hedge.receipt_ms > now_ms {
-            return Some("invalid_hedge_receipt_time");
-        }
-        if now_ms.saturating_sub(hedge.receipt_ms) > self.max_hedge_book_age_ms {
-            return Some("stale_hedge_book");
-        }
-        let skew = self.max_venue_clock_skew_ms;
-        if hedge.source_ms == 0 || hedge.source_ms > now_ms.saturating_add(skew) {
-            return Some("invalid_hedge_source_time");
-        }
-        if now_ms.saturating_sub(hedge.source_ms) > self.max_hedge_book_age_ms.saturating_add(skew)
-        {
-            return Some("stale_hedge_source_book");
-        }
-        None
+        leg_quote_problem(hedge, &HEDGE_BOOK_ERRORS)
+            .or_else(|| {
+                leg_receipt_problem(
+                    now_ms,
+                    hedge,
+                    self.max_hedge_book_age_ms,
+                    &HEDGE_BOOK_ERRORS,
+                )
+            })
+            .or_else(|| {
+                leg_source_problem(
+                    now_ms,
+                    hedge,
+                    self.max_hedge_book_age_ms,
+                    self.max_venue_clock_skew_ms,
+                    &HEDGE_BOOK_ERRORS,
+                )
+            })
     }
 }
 
@@ -64,5 +177,126 @@ impl BasisCoreEngine {
             return Err("persistence_waiting");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy::basis_core::BasisCoreConfig;
+
+    fn sample_book(ts: u64) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(
+            ts,
+            ts,
+            Decimal::new(10000, 2),
+            Decimal::TEN,
+            Decimal::new(10002, 2),
+            Decimal::TEN,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn book_problem_preserves_multi_error_priority_and_matches_hedge_book_problem() {
+        let cfg = BasisCoreConfig {
+            primary_venue_id: "arcus".to_owned(),
+            hedge_venue_id: "tradexyz".to_owned(),
+            entry_bp: 5.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: false,
+            clip_usd: 20.0,
+            max_notional_usd: 20.0,
+            max_order_usd: 20.0,
+            max_total_notional_usd: 20.0,
+            ladder_floor_frac: 1.0,
+            ladder_scale_bps: 0.0,
+            ladder_convex_power: 1.0,
+            max_hold_ms: 60_000,
+            max_primary_book_age_ms: 5_000,
+            max_hedge_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 250,
+            slippage_bps: 10.0,
+            max_oracle_divergence_bps: 0.0,
+            require_reference_oracle_for_entry: false,
+            residual_policy: Default::default(),
+            adl_delta_breaker: Default::default(),
+            kalman_basis: None,
+            funding_settlement: Default::default(),
+            multi_oracle: None,
+            latency_budget: Default::default(),
+            spread_cost_entry_coeff: 0.0,
+            primary_entry_fee_bps: 0.0,
+            primary_exit_fee_bps: 0.0,
+            hedge_entry_fee_bps: 0.0,
+            hedge_exit_fee_bps: 0.0,
+            fee_rebate_bps: 0.0,
+            take_fraction: 0.5,
+            session_bands: None,
+            toxicity_guard: Default::default(),
+        };
+        const T: u64 = 1_780_000_000_000;
+        let ok = sample_book(T);
+        let bad_quote = NormalizedLegBook {
+            bid_px: Decimal::ZERO,
+            ..ok.clone()
+        };
+        let stale_rx = NormalizedLegBook {
+            receipt_ms: T - 6_000,
+            ..ok.clone()
+        };
+        let future_rx = NormalizedLegBook {
+            receipt_ms: T + 1,
+            ..ok.clone()
+        };
+        let stale_src = NormalizedLegBook {
+            source_ms: T - 6_000,
+            ..ok.clone()
+        };
+        let future_src = NormalizedLegBook {
+            source_ms: T + 300,
+            ..ok.clone()
+        };
+        assert_eq!(
+            cfg.book_problem(0, &bad_quote, &bad_quote),
+            Some("invalid_eval_time")
+        );
+        assert_eq!(
+            cfg.book_problem(T, &bad_quote, &bad_quote),
+            Some("invalid_primary_book")
+        );
+        assert_eq!(
+            cfg.book_problem(T, &stale_rx, &bad_quote),
+            Some("invalid_hedge_book")
+        );
+        assert_eq!(
+            cfg.book_problem(T, &stale_rx, &future_rx),
+            Some("stale_primary_book")
+        );
+        assert_eq!(
+            cfg.book_problem(T, &stale_src, &stale_rx),
+            Some("stale_hedge_book")
+        );
+        assert_eq!(
+            cfg.book_problem(T, &stale_src, &future_src),
+            Some("stale_primary_source_book")
+        );
+        assert_eq!(
+            cfg.book_problem(T, &ok, &future_src),
+            Some("invalid_hedge_source_time")
+        );
+        for h in [
+            &ok,
+            &bad_quote,
+            &stale_rx,
+            &future_rx,
+            &stale_src,
+            &future_src,
+        ] {
+            assert_eq!(cfg.hedge_book_problem(T, h), cfg.book_problem(T, &ok, h));
+        }
+        assert_eq!(cfg.hedge_book_problem(0, &ok), Some("invalid_eval_time"));
     }
 }

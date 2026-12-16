@@ -16,7 +16,9 @@ from __future__ import annotations
 import glob
 import heapq
 import math
+import os
 import re
+import stat
 from bisect import bisect_left
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -243,11 +245,12 @@ def discover_track03_campaigns(
         max_window_num=max_window_num,
         forbidden_window_nums=forbidden_window_nums,
     )
-    assert_no_sealed_reference(str(lakehouse_dir), field="lakehouse_dir")
+    root_base = validate_track03_input_path(lakehouse_dir, field="lakehouse_dir")
+    root_resolved = root_base.resolve(strict=False)
     allowed_set = set(allowed)
     forbidden = frozenset(forbidden_window_nums) | SEALED_WINDOW_NUMS
 
-    root = Path(lakehouse_dir) / "parquet" / "bbo_quotes" / "collector_region=tokyo"
+    root = root_base / "parquet" / "bbo_quotes" / "collector_region=tokyo"
     discovered: dict[str, dict[str, dict[str, str]]] = {}
     for target_win in allowed:
         target_num = window_number(target_win)
@@ -255,10 +258,34 @@ def discover_track03_campaigns(
         for suffix in suffixes:
             pattern = str(root / "venue=*" / "utc_date=*" / f"campaign_id=tokyo-*-{suffix}")
             for d_str in sorted(glob.glob(pattern)):
-                assert_no_sealed_reference(d_str, field="campaign_path")
-                p = Path(d_str)
+                p = validate_track03_input_path(d_str, field="campaign_path")
                 cid = p.name.split("campaign_id=", 1)[-1]
                 assert_no_sealed_reference(cid, field="campaign_id")
+                utc_date = p.parent.name.split("utc_date=", 1)[-1]
+                p_resolved = p.resolve(strict=False)
+                try:
+                    rel = p_resolved.relative_to(root_resolved)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Discovered campaign path {d_str!r} resolves outside lakehouse_dir ({p_resolved})"
+                    ) from exc
+                if (
+                    len(rel.parts) != 6
+                    or rel.parts
+                    != (
+                        "parquet",
+                        "bbo_quotes",
+                        "collector_region=tokyo",
+                        p.parent.parent.name,
+                        p.parent.name,
+                        p.name,
+                    )
+                    or not p.parent.parent.name.startswith("venue=")
+                    or not p.parent.name.startswith("utc_date=")
+                ):
+                    raise ValueError(
+                        f"Discovered campaign path {d_str!r} resolves outside its declared partition ({p_resolved})"
+                    )
                 m = campaign_re.match(cid)
                 if not m:
                     continue
@@ -269,7 +296,6 @@ def discover_track03_campaigns(
                 win_id = f"w{win_num:02d}"
                 if win_id not in allowed_set:
                     raise ValueError(f"Discovered window {win_id!r} outside allowed set for split={split!r}")
-                utc_date = p.parent.name.split("utc_date=", 1)[-1]
                 win_bucket = discovered.setdefault(win_id, {})
                 entry = win_bucket.get(stream_kind)
                 if entry is None or utc_date < entry["utc_date"]:
@@ -377,6 +403,7 @@ def campaign_parquet_files(
     expected_campaign_dir = f"campaign_id={campaign_id}"
     expected_venue_dir = f"venue={venue}"
     validated: list[str] = []
+    seen_inodes: dict[tuple[int, int], str] = {}
     for d in date_dirs:
         base = (
             root
@@ -417,9 +444,27 @@ def campaign_parquet_files(
                     f"Parquet shard {fp!r} resolves to foreign Hive partition {rel.as_posix()!r} "
                     f"(expected dataset={dataset!r}, venue={venue!r}, dates={date_dirs!r}, campaign={campaign_id!r})"
                 )
-            if root_exists and not fp_resolved.is_file():
-                raise ValueError(f"Parquet shard {fp!r} does not resolve to a regular file ({fp_resolved})")
-            validated.append(fp)
+            canonical = str(fp_resolved)
+            if root_exists:
+                try:
+                    st = os.stat(fp_resolved)
+                except OSError as exc:
+                    raise ValueError(f"Parquet shard {fp!r} could not be stat'd ({fp_resolved})") from exc
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Parquet shard {fp!r} does not resolve to a regular file ({fp_resolved})")
+                if st.st_nlink != 1:
+                    raise ValueError(
+                        f"Parquet shard {fp!r} has ambiguous hardlink count st_nlink={st.st_nlink}; "
+                        f"cannot prove single-partition provenance"
+                    )
+                file_id = (st.st_dev, st.st_ino)
+                prev = seen_inodes.get(file_id)
+                if prev is not None and prev != canonical:
+                    raise ValueError(
+                        f"Parquet shards {prev!r} and {canonical!r} share the same file identity {file_id}"
+                    )
+                seen_inodes[file_id] = canonical
+            validated.append(canonical)
     return sorted(set(validated))
 
 
@@ -547,7 +592,7 @@ def validate_track03_training_provenance(
                 f"independent evaluation windows (min w{min_eval:02d})"
             )
 
-    return {
+    result: dict[str, Any] = {
         "provenance_version": TRACK03_PROVENANCE_VERSION,
         "source_schema": expected_schema,
         "training_split": train_split,
@@ -555,6 +600,83 @@ def validate_track03_training_provenance(
         "training_campaigns": train_campaigns,
         "config_source": config_source,
     }
+    raw_disc_windows = provenance.get("discovered_windows")
+    seen_dw: set[str] | None = None
+    if raw_disc_windows is not None:
+        if (
+            not isinstance(raw_disc_windows, Sequence)
+            or isinstance(raw_disc_windows, (str, bytes))
+            or not raw_disc_windows
+        ):
+            raise ValueError(f"{artifact_label} discovered_windows must be a non-empty list when present")
+        disc_windows: list[str] = []
+        seen_dw = set()
+        for raw_w in raw_disc_windows:
+            norm_w = parse_strict_window_id(raw_w, field=f"{artifact_label}.discovered_windows")
+            if norm_w in seen_dw:
+                raise ValueError(f"{artifact_label} has duplicate discovered window {norm_w!r}")
+            if norm_w not in allowed_dev_set:
+                raise ValueError(f"{artifact_label} discovered window {norm_w!r} is outside allowed dev windows")
+            if split_allowed_set is not None and norm_w not in split_allowed_set:
+                raise ValueError(
+                    f"{artifact_label} discovered window {norm_w!r} is outside declared training_split {train_split!r}"
+                )
+            seen_dw.add(norm_w)
+            disc_windows.append(norm_w)
+        if not seen_tw.issubset(seen_dw):
+            raise ValueError(
+                f"{artifact_label} training_windows {train_windows} must be a subset of discovered_windows {disc_windows}"
+            )
+        disc_windows.sort(key=window_number)
+        result["discovered_windows"] = disc_windows
+    raw_disc_campaigns = provenance.get("discovered_campaigns")
+    if raw_disc_campaigns is not None:
+        if (
+            not isinstance(raw_disc_campaigns, Sequence)
+            or isinstance(raw_disc_campaigns, (str, bytes))
+            or not raw_disc_campaigns
+        ):
+            raise ValueError(f"{artifact_label} discovered_campaigns must be a non-empty list when present")
+        disc_campaigns: list[str] = []
+        disc_camp_windows: set[str] = set()
+        for cid in raw_disc_campaigns:
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError(f"{artifact_label} contains invalid discovered campaign ID: {cid!r}")
+            assert_no_sealed_reference(cid, field=f"{artifact_label}.discovered_campaigns")
+            win_m = _WINDOW_SUFFIX_RE.search(cid)
+            if not win_m:
+                raise ValueError(f"{artifact_label} discovered campaign ID lacks window suffix: {cid!r}")
+            cid_win = parse_strict_window_id(win_m.group(1), field=f"{artifact_label}.discovered_campaigns")
+            if cid_win not in allowed_dev_set:
+                raise ValueError(
+                    f"{artifact_label} discovered campaign {cid!r} belongs to non-dev window {cid_win!r}"
+                )
+            if split_allowed_set is not None and cid_win not in split_allowed_set:
+                raise ValueError(
+                    f"{artifact_label} discovered campaign {cid!r} window {cid_win!r} "
+                    f"is outside declared training_split {train_split!r}"
+                )
+            if seen_dw is not None and cid_win not in seen_dw:
+                raise ValueError(
+                    f"{artifact_label} discovered campaign {cid!r} window {cid_win!r} "
+                    f"is not listed in discovered_windows {sorted(seen_dw, key=window_number)}"
+                )
+            disc_camp_windows.add(cid_win)
+            disc_campaigns.append(cid)
+        disc_campaigns_sorted = sorted(set(disc_campaigns))
+        if not set(train_campaigns).issubset(set(disc_campaigns_sorted)):
+            raise ValueError(
+                f"{artifact_label} training_campaigns {train_campaigns} must be a subset of "
+                f"discovered_campaigns {disc_campaigns_sorted}"
+            )
+        if seen_dw is not None:
+            missing_disc_wins = sorted(seen_dw - disc_camp_windows, key=window_number)
+            if missing_disc_wins:
+                raise ValueError(
+                    f"{artifact_label} discovered_windows {missing_disc_wins} have no matching discovered_campaigns"
+                )
+        result["discovered_campaigns"] = disc_campaigns_sorted
+    return result
 
 
 def validate_track03_external_input_provenance(

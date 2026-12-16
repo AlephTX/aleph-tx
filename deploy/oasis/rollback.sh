@@ -128,6 +128,7 @@ check_stopped_units() {
 }
 
 check_stopped_units
+validate_unit_archive "$target"
 plan_unit_archive
 
 unit_count=0
@@ -147,11 +148,24 @@ if [[ "$dry_run" -eq 1 ]]; then
   exit 0
 fi
 
+wrote_new_intent=0
 if [[ "$release" != "$pending_target" ]]; then
   printf '%s\n%s\n' "$release" "$current_name" | run_priv tee "$intent.tmp" >/dev/null
   run_priv mv -f "$intent.tmp" "$intent"
+  wrote_new_intent=1
 fi
-apply_planned_unit_archive "$target" "$current_target"
+if ! apply_planned_unit_archive "$target" "$current_target"; then
+  if [[ "$wrote_new_intent" -eq 1 && "$unit_archive_mutated" -eq 0 ]]; then
+    run_priv rm -f "$intent"
+  fi
+  exit 1
+fi
+# Re-verify all trading units right before flipping current or touching systemd so a
+# late-starting trading service never runs concurrently with rollback cutover.
+if ! verify_stopped_trading_units; then
+  printf 'Trading unit became active before switching current to %s; aborting rollback switch and keeping %s.\n' "$release" "$intent" >&2
+  exit 1
+fi
 run_priv ln -sfn "$target" "$root/.current-rollback-$release"
 run_priv mv -Tf "$root/.current-rollback-$release" "$root/current"
 run_priv systemctl daemon-reload

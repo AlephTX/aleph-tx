@@ -23,8 +23,8 @@ Environment=LD_LIBRARY_PATH=/opt/aleph-tx/current/lib
 Environment=ALEPH_IPC_ROOT=/run/aleph-tx-live
 Environment=ALEPH_TELEMETRY_DIR=/var/lib/aleph-tx-telemetry
 ReadWritePaths=/var/lib/aleph-tx-telemetry
-ExecStartPre=/opt/aleph-tx/current/bin/lighter_inventory_mm --check /etc/aleph-tx/live.toml
-ExecStart=/opt/aleph-tx/current/bin/lighter_inventory_mm --live /etc/aleph-tx/live.toml /etc/aleph-tx/live.env /opt/aleph-tx/current/bin/feeder-app
+ExecStartPre=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/lighter_inventory_mm --check /etc/aleph-tx/live.toml
+ExecStart=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/lighter_inventory_mm --live /etc/aleph-tx/live.toml /etc/aleph-tx/live.env /opt/aleph-tx/current/bin/feeder-app
 KillMode=mixed
 TimeoutStopSec=90
 NoNewPrivileges=true

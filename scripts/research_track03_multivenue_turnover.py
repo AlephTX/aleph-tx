@@ -56,10 +56,12 @@ from lakehouse_grid import (  # noqa: E402
     collect_campaign_ids,
     discover_track03_campaigns,
     parse_cli_windows_arg,
+    parse_strict_window_id,
     resolve_track03_windows,
     validate_imported_track03_artifact,
     validate_track03_external_input_provenance,
     validate_track03_input_path,
+    window_number,
     window_range,
 )
 from track03_sim_kernel import (  # noqa: E402
@@ -1461,15 +1463,25 @@ def _campaign_parquet_files(
     )
 
 
-def compute_regime_thresholds_from_rows(rows: Sequence[dict[str, Any]]) -> dict[str, tuple[float, float]]:
-    """Derive frozen `(calm_max_vol_bps, extreme_min_vol_bps)` per `domain|symbol` from dev rows."""
+def compute_regime_thresholds_with_scope(
+    rows: Sequence[dict[str, Any]],
+) -> tuple[dict[str, tuple[float, float]], list[str], list[str]]:
+    """Derive frozen `(calm_max_vol_bps, extreme_min_vol_bps)` and exact fit-contributing windows/campaigns."""
     vols_by_key: dict[str, list[float]] = defaultdict(list)
+    contributing_windows: set[str] = set()
+    contributing_campaigns: set[str] = set()
     for r in rows:
         if r.get("skipped"):
             continue
         v = r.get("realized_1s_vol_bps")
         if v is not None and float(v) > 0.0:
             vols_by_key[f"{r['domain']}|{r['symbol']}"].append(float(v))
+            win_raw = r.get("win")
+            if isinstance(win_raw, str) and win_raw.strip():
+                contributing_windows.add(parse_strict_window_id(win_raw, field="row.win"))
+            cid_raw = r.get("campaign_id")
+            if isinstance(cid_raw, str) and cid_raw.strip():
+                contributing_campaigns.add(cid_raw)
     out: dict[str, tuple[float, float]] = {}
     for key, vals in sorted(vols_by_key.items()):
         s = sorted(vals)
@@ -1478,7 +1490,13 @@ def compute_regime_thresholds_from_rows(rows: Sequence[dict[str, Any]]) -> dict[
         if ext_cut <= calm_cut:
             ext_cut = calm_cut * 1.25 + 0.05
         out[key] = (round(calm_cut, 4), round(ext_cut, 4))
-    return out
+    return out, sorted(contributing_windows, key=window_number), sorted(contributing_campaigns)
+
+
+def compute_regime_thresholds_from_rows(rows: Sequence[dict[str, Any]]) -> dict[str, tuple[float, float]]:
+    """Derive frozen `(calm_max_vol_bps, extreme_min_vol_bps)` per `domain|symbol` from dev rows."""
+    thresholds, _, _ = compute_regime_thresholds_with_scope(rows)
+    return thresholds
 
 
 def classify_window_regime(
@@ -2053,22 +2071,30 @@ def run_duckdb_multivenue_eval(
     con.close()
 
     fitted_in_run = regime_thresholds is None and split in MULTIVENUE_DEV_SPLITS
-    eff_thresholds = (
-        regime_thresholds
-        if regime_thresholds is not None
-        else (compute_regime_thresholds_from_rows(rows_out) if fitted_in_run else None)
-    )
     campaigns = collect_campaign_ids(selected_windows)
-    if fitted_in_run and eff_thresholds is not None:
-        eff_thresholds_prov: dict[str, Any] | None = {
-            "provenance_version": TRACK03_PROVENANCE_VERSION,
-            "source_schema": "track03_multivenue_turnover_v2",
-            "training_split": split,
-            "training_windows": list(selected_windows.keys()),
-            "training_campaigns": campaigns,
-            "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:arcus_fee_tier={arcus_fee_tier}",
-        }
+    discovered_windows = list(selected_windows.keys())
+    if regime_thresholds is not None:
+        eff_thresholds: dict[str, tuple[float, float]] | None = regime_thresholds
+        eff_thresholds_prov: dict[str, Any] | None = validated_thresholds_prov
+    elif fitted_in_run:
+        fitted_thresholds, fit_windows, fit_campaigns = compute_regime_thresholds_with_scope(rows_out)
+        if fitted_thresholds and fit_windows and fit_campaigns:
+            eff_thresholds = fitted_thresholds
+            eff_thresholds_prov = {
+                "provenance_version": TRACK03_PROVENANCE_VERSION,
+                "source_schema": "track03_multivenue_turnover_v2",
+                "training_split": split,
+                "training_windows": fit_windows,
+                "training_campaigns": fit_campaigns,
+                "discovered_windows": discovered_windows,
+                "discovered_campaigns": campaigns,
+                "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:arcus_fee_tier={arcus_fee_tier}",
+            }
+        else:
+            eff_thresholds = None
+            eff_thresholds_prov = None
     else:
+        eff_thresholds = None
         eff_thresholds_prov = validated_thresholds_prov
     summary = annotate_and_aggregate_turnover(rows_out, regime_thresholds=eff_thresholds)
 
@@ -2082,6 +2108,7 @@ def run_duckdb_multivenue_eval(
         "requested_windows": requested_windows if window_ids is not None else None,
         "rebate_bps": rebate_bps,
         "windows": selected_windows,
+        "discovered_windows": discovered_windows,
         "campaigns": campaigns,
         "regime_thresholds": eff_thresholds,
         "regime_thresholds_provenance": eff_thresholds_prov,

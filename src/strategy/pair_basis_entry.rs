@@ -121,7 +121,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         mut blocked: impl FnMut(u64, SlotValuation) -> Option<&'static str> + Send,
     ) -> Result<PairStepOutcome> {
         self.step_sampled(
-            clock.now_unix_ms(),
+            || clock.now_unix_ms(),
             &mut |audit| {
                 let now_ms = clock.now_unix_ms();
                 Inputs {

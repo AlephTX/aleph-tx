@@ -569,6 +569,269 @@ class Track03WindowIsolationTests(unittest.TestCase):
         self.assertEqual(lg.classify_track03_evaluation("holdout", dev_splits=("selection_dev",)), "independent_evaluation")
         self.assertEqual(lg.classify_track03_evaluation("w26_oos", dev_splits=("selection_dev",)), "independent_evaluation")
 
+    def test_resolved_sealed_root_and_prereg_shadow_config_rejected_with_zero_fs_reads(self) -> None:
+        import builtins
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1) Benign symlink whose real target contains sealed w41 must abort BEFORE glob.glob!
+            sealed_target = t / "sealed_w41_lakehouse"
+            sealed_target.mkdir()
+            benign_root = t / "clean_root"
+            benign_root.symlink_to(sealed_target)
+            with mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob:
+                for fn in (
+                    lambda: mv.discover_campaigns(benign_root, "selection_dev", ["w18"]),
+                    lambda: fu.discover_campaigns(benign_root, "selection_dev", ["w18"]),
+                    lambda: pf.discover_campaigns_w27(benign_root, "selection_dev", ["w18"]),
+                    lambda: c4.main(["--lakehouse", str(benign_root), "--prereg-output", str(t / "p.json")]),
+                ):
+                    with self.assertRaises(ValueError):
+                        fn()
+                self.assertEqual(m_glob.call_count, 0)
+
+            # 2) Sealed --shadow-config (raw AND symlinked) aborts with ZERO is_file/open/glob on BOTH
+            #    standalone prereg AND accompanying evaluation prereg paths!
+            real_open = builtins.open
+            shadow_link = t / "benign_shadow.toml"
+            shadow_link.symlink_to(t / "sealed_w42_shadow.toml")
+            existing_lh = t / "existing_lakehouse"
+            existing_lh.mkdir()
+            with (
+                mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+                mock.patch.object(Path, "is_file", side_effect=AssertionError("is_file must not be called")) as m_isf,
+                mock.patch.object(builtins, "open", side_effect=AssertionError("open must not be called")) as m_open,
+            ):
+                for bad_shadow in (Path("/tmp/sealed_w41_shadow.toml"), shadow_link):
+                    # Standalone prereg path (lakehouse does not exist)
+                    with self.assertRaises(ValueError):
+                        c4.main([
+                            "--lakehouse", str(t / "missing_lh"),
+                            "--prereg-output", str(t / "standalone.json"),
+                            "--shadow-config", str(bad_shadow),
+                        ])
+                    # Accompanying prereg path (lakehouse exists + --output)
+                    with self.assertRaises(ValueError):
+                        c4.main([
+                            "--lakehouse", str(existing_lh),
+                            "--split", "selection_dev",
+                            "--output", str(t / "ablation.json"),
+                            "--prereg-output", str(t / "accompanying.json"),
+                            "--shadow-config", str(bad_shadow),
+                        ])
+                self.assertEqual(m_glob.call_count, 0)
+                self.assertEqual(m_isf.call_count, 0)
+                self.assertEqual(m_open.call_count, 0)
+            _ = real_open
+
+            # 3) Valid custom --shadow-config binds BOTH custom path AND its exact SHA-256 on standalone & accompanying!
+            custom_cfg = t / "custom_shadow.toml"
+            custom_bytes = b"max_inventory_hold_ms = 600000\n"
+            custom_cfg.write_bytes(custom_bytes)
+            expected_sha = hashlib.sha256(custom_bytes).hexdigest()
+
+            standalone_out = t / "standalone_ok.json"
+            rc = c4.main([
+                "--lakehouse", str(t / "missing_lh"),
+                "--prereg-output", str(standalone_out),
+                "--shadow-config", str(custom_cfg),
+            ])
+            self.assertEqual(rc, 0)
+            plan1 = json.loads(standalone_out.read_text(encoding="utf-8"))
+            self.assertEqual(plan1["capital_and_stop_conditions"]["shadow_config_path"], str(custom_cfg))
+            self.assertEqual(plan1["capital_and_stop_conditions"]["shadow_config_sha256"], expected_sha)
+
+            accompanying_out = t / "accompanying_ok.json"
+            with mock.patch.object(
+                c4,
+                "run_core4_hold_ablation",
+                return_value={"invariants": {}, "windows": {"w18": {}}},
+            ):
+                rc2 = c4.main([
+                    "--lakehouse", str(existing_lh),
+                    "--split", "selection_dev",
+                    "--output", str(t / "eval_ok.json"),
+                    "--prereg-output", str(accompanying_out),
+                    "--shadow-config", str(custom_cfg),
+                ])
+            self.assertEqual(rc2, 0)
+            plan2 = json.loads(accompanying_out.read_text(encoding="utf-8"))
+            self.assertEqual(plan2["capital_and_stop_conditions"]["shadow_config_path"], str(custom_cfg))
+            self.assertEqual(plan2["capital_and_stop_conditions"]["shadow_config_sha256"], expected_sha)
+            self.assertEqual(plan1["plan_sha256"], plan2["plan_sha256"])
+
+    def test_parquet_shard_canonical_dedup_and_hardlink_rejection(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lakehouse"
+            cid_w18 = "tokyo-crypto-20261122T200004Z-w18"
+            cid_w21 = "tokyo-crypto-20261124T024504Z-w21"
+            d_w18_d1 = _mk_campaign(root, "lighter", "2026-11-22", cid_w18)
+            d_w18_d2 = _mk_campaign(root, "lighter", "2026-11-23", cid_w18)
+            p0 = d_w18_d1 / "part_000.parquet"
+            p1 = d_w18_d2 / "part_001.parquet"
+            p0.write_bytes(b"a")
+            p1.write_bytes(b"b")
+
+            # Same-directory symlink alias resolves to the exact same canonical path -> deduplicated to 2 (not 3)!
+            alias = d_w18_d1 / "alias_000.parquet"
+            alias.symlink_to(p0)
+            got = lg.campaign_parquet_files(
+                root, "bbo_quotes", "lighter", "2026-11-22", cid_w18, expected_window="w18"
+            )
+            self.assertEqual(got, sorted([str(p0.resolve()), str(p1.resolve())]))
+            alias.unlink()
+
+            # Cross-window hardlink from W21 into W18 MUST fail closed (st_nlink > 1)!
+            w21_dir = _mk_campaign(root, "lighter", "2026-11-24", cid_w21)
+            w21_file = w21_dir / "w21_data.parquet"
+            w21_file.write_bytes(b"w21")
+            hard = d_w18_d1 / "hardlinked_from_w21.parquet"
+            os.link(w21_file, hard)
+            try:
+                with self.assertRaises(ValueError) as ctx:
+                    lg.campaign_parquet_files(
+                        root, "bbo_quotes", "lighter", "2026-11-22", cid_w18, expected_window="w18"
+                    )
+                self.assertIn("hardlink", str(ctx.exception))
+            finally:
+                hard.unlink()
+
+    def test_regime_threshold_fit_scope_distinguishes_discovered_from_contributing_windows(self) -> None:
+        # W18 has valid vol, W19 has no rows at all, W20 is skipped -> only W18 contributed to the fit!
+        rows = [
+            {
+                "win": "w18",
+                "campaign_id": "tokyo-crypto-20261122T200004Z-w18",
+                "domain": "crypto",
+                "symbol": "BTC",
+                "realized_1s_vol_bps": 1.15,
+            },
+            {
+                "win": "w20",
+                "campaign_id": "tokyo-crypto-20261123T163004Z-w20",
+                "domain": "crypto",
+                "symbol": "BTC",
+                "skipped": "too_few_books:0",
+                "realized_1s_vol_bps": 9.99,
+            },
+        ]
+        thr, fit_wins, fit_cids = mv.compute_regime_thresholds_with_scope(rows)
+        self.assertIn("crypto|BTC", thr)
+        self.assertEqual(fit_wins, ["w18"])
+        self.assertEqual(fit_cids, ["tokyo-crypto-20261122T200004Z-w18"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "fit_scope.json"
+            payload = {
+                "schema": "track03_multivenue_turnover_v2",
+                "split": "selection_dev",
+                "discovered_windows": ["w18", "w19", "w20"],
+                "regime_thresholds": {k: list(v) for k, v in thr.items()},
+                "regime_thresholds_provenance": {
+                    "provenance_version": lg.TRACK03_PROVENANCE_VERSION,
+                    "source_schema": "track03_multivenue_turnover_v2",
+                    "training_split": "selection_dev",
+                    "training_windows": fit_wins,
+                    "training_campaigns": fit_cids,
+                    "discovered_windows": ["w18", "w19", "w20"],
+                    "discovered_campaigns": [
+                        "tokyo-crypto-20261122T200004Z-w18",
+                        "tokyo-crypto-20261123T060004Z-w19",
+                        "tokyo-crypto-20261123T163004Z-w20",
+                    ],
+                    "config_source": "opt01_v2:arcus_fee_tier=level_0",
+                },
+            }
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            loaded_thr, loaded_prov = mv.load_validated_regime_thresholds(
+                p, eval_split="holdout", eval_windows=["w21"]
+            )
+            self.assertEqual(loaded_thr, thr)
+            self.assertEqual(loaded_prov["training_windows"], ["w18"])
+            self.assertEqual(loaded_prov["discovered_windows"], ["w18", "w19", "w20"])
+
+            # Carbon P1-3: non-dev (w21/w26), malformed, disjoint, or incomplete discovered_campaigns MUST fail!
+            base_prov = payload["regime_thresholds_provenance"]
+            for bad_disc in (
+                {
+                    **base_prov,
+                    "discovered_windows": ["w18"],
+                    "discovered_campaigns": [
+                        "tokyo-crypto-20261122T200004Z-w18",
+                        "tokyo-crypto-20261124T024504Z-w21",
+                    ],
+                },
+                {
+                    **base_prov,
+                    "discovered_windows": ["w18"],
+                    "discovered_campaigns": [
+                        "tokyo-crypto-20261122T200004Z-w18",
+                        "tokyo-rwa-20261126T000000Z-w26",
+                    ],
+                },
+                {
+                    **base_prov,
+                    "discovered_windows": ["w18"],
+                    "discovered_campaigns": ["tokyo-crypto-20261122T200004Z-w18", "malformed-no-suffix"],
+                },
+                {
+                    **base_prov,
+                    "discovered_windows": ["w18"],
+                    "discovered_campaigns": ["tokyo-rwa-20261122T200004Z-w18"],
+                },
+                {
+                    **base_prov,
+                    "discovered_windows": ["w18", "w19"],
+                    "discovered_campaigns": ["tokyo-crypto-20261122T200004Z-w18"],
+                },
+            ):
+                p.write_text(json.dumps({**payload, "regime_thresholds_provenance": bad_disc}), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=repr(bad_disc)):
+                    mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w21"])
+
+    def test_discover_campaigns_rejects_external_and_foreign_partition_symlink_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            root = t / "lakehouse"
+            cid = "tokyo-crypto-20261122T200004Z-w18"
+            _mk_campaign(root, "lighter", "2026-11-22", cid)
+
+            # 1) External symlink keeping the last two path components (utc_date/campaign_id)
+            ext_dir = t / "untrusted" / "utc_date=2026-11-21" / f"campaign_id={cid}"
+            ext_dir.mkdir(parents=True)
+            link_parent = (
+                root / "parquet" / "bbo_quotes" / "collector_region=tokyo" / "venue=lighter" / "utc_date=2026-11-21"
+            )
+            link_parent.mkdir(parents=True)
+            ext_link = link_parent / f"campaign_id={cid}"
+            ext_link.symlink_to(ext_dir)
+            try:
+                with self.assertRaises(ValueError):
+                    mv.discover_campaigns(root, "selection_dev", ["w18"])
+            finally:
+                ext_link.unlink()
+
+            # 2) Foreign dataset/venue symlink inside the same lakehouse
+            foreign_dir = (
+                root
+                / "parquet"
+                / "public_trades"
+                / "collector_region=tokyo"
+                / "venue=arcus"
+                / "utc_date=2026-11-21"
+                / f"campaign_id={cid}"
+            )
+            foreign_dir.mkdir(parents=True)
+            ext_link.symlink_to(foreign_dir)
+            try:
+                with self.assertRaises(ValueError):
+                    mv.discover_campaigns(root, "selection_dev", ["w18"])
+            finally:
+                ext_link.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

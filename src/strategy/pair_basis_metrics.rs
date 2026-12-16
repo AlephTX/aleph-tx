@@ -36,17 +36,15 @@ impl TrustedMidQuote {
     }
 }
 
-/// Update trusted hedge-leg valuation and (only when BOTH legs pass `book_problem` AND FX is
-/// valid) increment `valid_observations` and best observed edges.
-pub(super) fn record_trusted_book_observation(
+/// Validate a fetched hedge-leg book independently of primary-leg or FX status and refresh
+/// `last_mid` only when the hedge book passes `hedge_book_problem`. Returns whether the hedge
+/// book passed validation.
+pub(super) fn record_trusted_hedge_valuation(
     core_cfg: &BasisCoreConfig,
     now_ms: u64,
-    eval_primary: &NormalizedLegBook,
     hedge_book: &NormalizedLegBook,
-    fx_valid: bool,
     last_mid: &mut TrustedMidQuote,
-    metrics: &mut PairBasisMetrics,
-) {
+) -> bool {
     let hedge_ok = core_cfg.hedge_book_problem(now_ms, hedge_book).is_none();
     if hedge_ok
         && let (Some(h_bid), Some(h_ask)) = (hedge_book.bid_px.to_f64(), hedge_book.ask_px.to_f64())
@@ -58,6 +56,21 @@ pub(super) fn record_trusted_book_observation(
         last_mid.receipt_ms = hedge_book.receipt_ms;
         last_mid.source_ms = hedge_book.source_ms;
     }
+    hedge_ok
+}
+
+/// Update trusted hedge-leg valuation and (only when BOTH legs pass `book_problem` AND FX is
+/// valid) increment `valid_observations` and best observed edges.
+pub(super) fn record_trusted_book_observation(
+    core_cfg: &BasisCoreConfig,
+    now_ms: u64,
+    eval_primary: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+    fx_valid: bool,
+    last_mid: &mut TrustedMidQuote,
+    metrics: &mut PairBasisMetrics,
+) {
+    let hedge_ok = record_trusted_hedge_valuation(core_cfg, now_ms, hedge_book, last_mid);
     if hedge_ok
         && fx_valid
         && core_cfg

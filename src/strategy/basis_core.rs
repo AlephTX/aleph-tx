@@ -1045,60 +1045,6 @@ impl BasisCoreConfig {
         Ok(())
     }
 
-    pub fn book_problem(
-        &self,
-        now_ms: u64,
-        primary: &NormalizedLegBook,
-        hedge: &NormalizedLegBook,
-    ) -> Option<&'static str> {
-        if now_ms == 0 {
-            return Some("invalid_eval_time");
-        }
-        if primary.bid_px <= Decimal::ZERO
-            || primary.ask_px <= primary.bid_px
-            || primary.bid_sz <= Decimal::ZERO
-            || primary.ask_sz <= Decimal::ZERO
-        {
-            return Some("invalid_primary_book");
-        }
-        if hedge.bid_px <= Decimal::ZERO
-            || hedge.ask_px <= hedge.bid_px
-            || hedge.bid_sz <= Decimal::ZERO
-            || hedge.ask_sz <= Decimal::ZERO
-        {
-            return Some("invalid_hedge_book");
-        }
-        if primary.receipt_ms == 0 || primary.receipt_ms > now_ms {
-            return Some("invalid_primary_receipt_time");
-        }
-        if now_ms.saturating_sub(primary.receipt_ms) > self.max_primary_book_age_ms {
-            return Some("stale_primary_book");
-        }
-        if hedge.receipt_ms == 0 || hedge.receipt_ms > now_ms {
-            return Some("invalid_hedge_receipt_time");
-        }
-        if now_ms.saturating_sub(hedge.receipt_ms) > self.max_hedge_book_age_ms {
-            return Some("stale_hedge_book");
-        }
-        let skew = self.max_venue_clock_skew_ms;
-        if primary.source_ms == 0 || primary.source_ms > now_ms.saturating_add(skew) {
-            return Some("invalid_primary_source_time");
-        }
-        if now_ms.saturating_sub(primary.source_ms)
-            > self.max_primary_book_age_ms.saturating_add(skew)
-        {
-            return Some("stale_primary_source_book");
-        }
-        if hedge.source_ms == 0 || hedge.source_ms > now_ms.saturating_add(skew) {
-            return Some("invalid_hedge_source_time");
-        }
-        if now_ms.saturating_sub(hedge.source_ms) > self.max_hedge_book_age_ms.saturating_add(skew)
-        {
-            return Some("stale_hedge_source_book");
-        }
-        None
-    }
-
     pub fn leg_capacity(
         &self,
         price: Decimal,

@@ -861,6 +861,13 @@ _LIVE_EXEC_FLAGS = frozenset({
 })
 
 
+def _unwrap_exec_tokens(tokens: list[str]) -> list[str]:
+    """Strip a leading `release-lock-exec.sh` mutex wrapper to inspect the target command."""
+    if tokens and Path(tokens[0].lstrip("-@:+!")).name == "release-lock-exec.sh" and len(tokens) > 1:
+        return tokens[1:]
+    return tokens
+
+
 def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
     """Return True only when every ExecStart in a unit is provably read-only/shadow."""
     if not svc_info:
@@ -872,7 +879,7 @@ def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
         if not isinstance(raw_cmd, str) or not raw_cmd.strip():
             return False
         try:
-            tokens = shlex.split(raw_cmd)
+            tokens = _unwrap_exec_tokens(shlex.split(raw_cmd))
         except ValueError:
             return False
         if not tokens:
@@ -898,7 +905,7 @@ def check_account_locks(service: dict[str, Any], var_lib_root: Path) -> list[dic
     if unit not in {"aleph-tx-pair-basis.service", "aleph-tx-arcus-xyz.service"}:
         for cmd in service["exec_starts"]:
             try:
-                tokens = shlex.split(cmd)
+                tokens = _unwrap_exec_tokens(shlex.split(cmd))
             except ValueError:
                 continue
             if tokens and Path(tokens[0].lstrip("-@:+!")).name in {"pair_basis", "arcus_xyz_basis"}:

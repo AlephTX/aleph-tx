@@ -261,6 +261,27 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis \\
             dropin.write_text("[Service]\nReadWritePaths=/var/lib/aleph-tx/locks\nUser=aleph-tx\n", encoding="utf-8")
             self.assertEqual(codes(), {"wrong_account_lock_service_user"})
 
+            # Verify release-lock-exec.sh mutex wrapper is unwrapped for both shadow & live units.
+            dropin.unlink()
+            unit.write_text(
+                service + "ExecStart=/opt/aleph-tx/current/release-lock-exec.sh /bin/arcus_xyz_basis --shadow\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(codes(), set())
+            unit.write_text(
+                service + "ExecStart=/opt/aleph-tx/current/release-lock-exec.sh /bin/pair_basis --portfolio-canary\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(codes(), {"missing_account_lock_read_write_path"})
+
+            # Shipped live trading unit files must wrap ExecStartPre & ExecStart with release-lock-exec.sh.
+            oasis_dir = Path(__file__).resolve().parent
+            for shipped in ("aleph-tx-pair-basis.service", "aleph-tx-arcus-xyz.service", "aleph-tx-live.service"):
+                parsed = preflight_node.parse_systemd_service(oasis_dir / shipped)
+                self.assertTrue(parsed["exec_starts"], shipped)
+                for cmd in parsed["exec_starts"]:
+                    self.assertTrue(cmd.startswith("/opt/aleph-tx/current/release-lock-exec.sh "), (shipped, cmd))
+
     def test_cross_file_slot_collision_caught_and_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             etc, sysd, var_lib = self._build_clean_fixture(Path(td))

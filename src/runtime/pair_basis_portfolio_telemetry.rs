@@ -215,25 +215,6 @@ impl SiblingBudgetSnapshot {
     }
 }
 
-/// Compute the intersection of valid open-position valuation windows across all portfolio slots.
-/// Returns `None` if any open slot lacks a valid hedge-mid valuation or if windows do not overlap.
-#[cfg(test)]
-pub(crate) fn portfolio_open_valuation_window<P: VenuePort, H: VenuePort>(
-    coords: &[PairBasisCoordinator<P, H>],
-) -> Option<(u64, u64)> {
-    let mut lo = 0_u64;
-    let mut hi = u64::MAX;
-    for c in coords {
-        let (c_lo, c_hi) = c.open_valuation_valid_window()?;
-        lo = lo.max(c_lo);
-        hi = hi.min(c_hi);
-        if lo > hi {
-            return None;
-        }
-    }
-    Some((lo, hi))
-}
-
 /// Evaluate portfolio-wide open-position valuation freshness and aggregate/venue notional caps
 /// for a candidate entry clip. Fails closed with `stale_open_position_valuation` whenever any
 /// open slot's valuation has expired or is missing at `ts_ms`.
