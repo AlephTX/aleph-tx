@@ -18,11 +18,12 @@ import heapq
 import math
 import re
 from bisect import bisect_left
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
@@ -87,6 +88,10 @@ def campaign_files(lakehouse: Path, dataset: str, venue: str, campaign_id: str) 
 
 
 _WINDOW_SUFFIX_RE = re.compile(r"(?:^|[-_])(w\d+)$", re.IGNORECASE)
+SEALED_WINDOWS: tuple[str, ...] = ("w41", "w42", "w43")
+SEALED_WINDOW_NUMS: frozenset[int] = frozenset({41, 42, 43})
+_SEALED_TOKEN_RE = re.compile(r"(?<![a-z0-9])w0*(41|42|43)(?![0-9])", re.IGNORECASE)
+_STRICT_WINDOW_RE = re.compile(r"^w0*([1-9]\d*)$", re.IGNORECASE)
 
 
 def _is_sealed_campaign(campaign_id: str, sealed_windows: Sequence[str]) -> bool:
@@ -97,6 +102,333 @@ def _is_sealed_campaign(campaign_id: str, sealed_windows: Sequence[str]) -> bool
         if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", campaign_id, re.IGNORECASE):
             return True
     return False
+
+
+def window_range(start: int, end: int) -> tuple[str, ...]:
+    """Return canonical sorted window identifiers ``('w01', ..., 'wNN')`` inclusive."""
+    return tuple(f"w{n:02d}" for n in range(start, end + 1))
+
+
+def window_number(win_id: str) -> int:
+    """Return positive integer index of a canonical ``wNN`` identifier."""
+    m = _STRICT_WINDOW_RE.match(win_id)
+    if not m:
+        raise ValueError(f"Invalid canonical window identifier: {win_id!r}")
+    return int(m.group(1))
+
+
+def assert_no_sealed_reference(value: Any, *, field: str = "value") -> None:
+    """Recursively reject sealed holdout identifiers (W41-W43) in any case, zero-padding, or suffix."""
+    if isinstance(value, str):
+        if _SEALED_TOKEN_RE.search(value) or _is_sealed_campaign(value, SEALED_WINDOWS):
+            raise ValueError(f"Sealed holdout window reference forbidden in {field}: {value!r}")
+        return
+    if isinstance(value, Path):
+        assert_no_sealed_reference(str(value), field=field)
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            assert_no_sealed_reference(k, field=f"{field}.key")
+            assert_no_sealed_reference(v, field=f"{field}[{k!r}]")
+        return
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for idx, item in enumerate(value):
+            assert_no_sealed_reference(item, field=f"{field}[{idx}]")
+
+
+def parse_strict_window_id(raw: Any, *, field: str = "window") -> str:
+    """Parse one explicit window token into canonical ``wNN`` form, rejecting blanks, sealed IDs, and junk."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid {field} (expected string): {raw!r}")
+    if not raw or not raw.strip() or raw != raw.strip():
+        raise ValueError(f"Invalid {field} (empty or padded with whitespace): {raw!r}")
+    assert_no_sealed_reference(raw, field=field)
+    m = _STRICT_WINDOW_RE.match(raw)
+    if not m:
+        raise ValueError(f"Invalid {field} format (expected wNN): {raw!r}")
+    num = int(m.group(1))
+    if num in SEALED_WINDOW_NUMS:
+        raise ValueError(f"Sealed holdout window forbidden in {field}: {raw!r}")
+    return f"w{num:02d}"
+
+
+def parse_cli_windows_arg(raw: str | None) -> list[str] | None:
+    """Parse CLI ``--windows`` strictly: only ``None`` selects split default; blanks/empty items/dupes error."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--windows must be a non-empty comma-separated list (omit flag to use split default)")
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            raise ValueError(f"--windows contains empty comma-separated item: {raw!r}")
+        norm = parse_strict_window_id(cleaned, field="--windows")
+        if norm in seen:
+            raise ValueError(f"--windows contains duplicate window after normalization: {norm!r}")
+        seen.add(norm)
+        out.append(norm)
+    return out
+
+
+def resolve_track03_windows(
+    split: str,
+    window_ids: Sequence[str] | None,
+    *,
+    split_windows: Mapping[str, Sequence[str]],
+    max_window_num: int,
+    forbidden_window_nums: Collection[int] = (),
+) -> tuple[str, ...]:
+    """Validate Track 03 ``(split, window_ids)`` strictly before any filesystem discovery or data load."""
+    assert_no_sealed_reference(split, field="split")
+    if split not in split_windows:
+        raise ValueError(f"Unsupported split {split!r}; expected one of {sorted(split_windows)}")
+    forbidden = frozenset(forbidden_window_nums) | SEALED_WINDOW_NUMS
+    allowed_list: list[str] = []
+    for raw_w in split_windows[split]:
+        norm = parse_strict_window_id(raw_w, field=f"split_windows[{split!r}]")
+        num = window_number(norm)
+        if num > max_window_num or num in forbidden:
+            raise ValueError(f"Split {split!r} contains disallowed window {norm!r}")
+        allowed_list.append(norm)
+    allowed_ordered = tuple(sorted(set(allowed_list), key=window_number))
+    allowed_set = set(allowed_ordered)
+
+    if window_ids is None:
+        return allowed_ordered
+    if isinstance(window_ids, (str, bytes)):
+        raise ValueError(f"window_ids must be a sequence of window strings or None, got {window_ids!r}")
+    if len(window_ids) == 0:
+        raise ValueError("Explicit window_ids cannot be empty; pass None to use the split default")
+
+    requested: list[str] = []
+    seen: set[str] = set()
+    for item in window_ids:
+        norm = parse_strict_window_id(item, field="window_ids")
+        num = window_number(norm)
+        if num in forbidden:
+            raise ValueError(f"Window {norm!r} is forbidden (sealed or excluded)")
+        if num > max_window_num:
+            raise ValueError(f"Window {norm!r} exceeds hard upper bound w{max_window_num:02d}")
+        if norm in seen:
+            raise ValueError(f"Duplicate window after normalization: {norm!r}")
+        if norm not in allowed_set:
+            raise ValueError(
+                f"Requested window {norm!r} is outside split {split!r} "
+                f"(allowed: {allowed_ordered[0]}..{allowed_ordered[-1]})"
+            )
+        seen.add(norm)
+        requested.append(norm)
+    return tuple(sorted(requested, key=window_number))
+
+
+def discover_track03_campaigns(
+    lakehouse_dir: Path,
+    split: str,
+    window_ids: Sequence[str] | None,
+    *,
+    split_windows: Mapping[str, Sequence[str]],
+    max_window_num: int,
+    campaign_re: re.Pattern[str],
+    forbidden_window_nums: Collection[int] = (),
+    required_streams: Collection[str] = (),
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Validate split/window bounds first, then narrow Hive globbing strictly to allowed windows."""
+    allowed = resolve_track03_windows(
+        split,
+        window_ids,
+        split_windows=split_windows,
+        max_window_num=max_window_num,
+        forbidden_window_nums=forbidden_window_nums,
+    )
+    assert_no_sealed_reference(str(lakehouse_dir), field="lakehouse_dir")
+    allowed_set = set(allowed)
+    forbidden = frozenset(forbidden_window_nums) | SEALED_WINDOW_NUMS
+
+    root = Path(lakehouse_dir) / "parquet" / "bbo_quotes" / "collector_region=tokyo"
+    discovered: dict[str, dict[str, dict[str, str]]] = {}
+    for target_win in allowed:
+        target_num = window_number(target_win)
+        suffixes = (target_win,) if target_win == f"w{target_num}" else (target_win, f"w{target_num}")
+        for suffix in suffixes:
+            pattern = str(root / "venue=*" / "utc_date=*" / f"campaign_id=tokyo-*-{suffix}")
+            for d_str in sorted(glob.glob(pattern)):
+                assert_no_sealed_reference(d_str, field="campaign_path")
+                p = Path(d_str)
+                cid = p.name.split("campaign_id=", 1)[-1]
+                assert_no_sealed_reference(cid, field="campaign_id")
+                m = campaign_re.match(cid)
+                if not m:
+                    continue
+                stream_kind, win_num_str = m.group(1), m.group(2)
+                win_num = int(win_num_str)
+                if win_num != target_num or win_num < 1 or win_num > max_window_num or win_num in forbidden:
+                    raise ValueError(f"Discovered campaign {cid!r} violated window bounds for {target_win!r}")
+                win_id = f"w{win_num:02d}"
+                if win_id not in allowed_set:
+                    raise ValueError(f"Discovered window {win_id!r} outside allowed set for split={split!r}")
+                utc_date = p.parent.name.split("utc_date=", 1)[-1]
+                win_bucket = discovered.setdefault(win_id, {})
+                entry = win_bucket.get(stream_kind)
+                if entry is None or utc_date < entry["utc_date"]:
+                    win_bucket[stream_kind] = {"campaign_id": cid, "utc_date": utc_date}
+
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for win_id in allowed:
+        kinds = discovered.get(win_id)
+        if not kinds:
+            continue
+        if required_streams and not all(req in kinds for req in required_streams):
+            continue
+        out[win_id] = kinds
+
+    if window_ids is not None:
+        missing = [w for w in allowed if w not in out]
+        if missing:
+            req_note = f" with streams {sorted(required_streams)}" if required_streams else ""
+            raise ValueError(
+                f"Requested window(s) {missing} not found under {lakehouse_dir} "
+                f"for split={split!r}{req_note}"
+            )
+    return out
+
+
+def classify_track03_evaluation(split: str, *, dev_splits: Collection[str]) -> str:
+    """Explicitly separate independent evaluation from in-sample dev or mixed ``all`` diagnostics."""
+    if split == "all":
+        return "diagnostic_mixed_all"
+    if split in dev_splits:
+        return "diagnostic_in_sample"
+    return "independent_evaluation"
+
+
+def collect_campaign_ids(windows_map: Mapping[str, Mapping[str, Mapping[str, str]]]) -> list[str]:
+    """Return sorted distinct campaign IDs from a ``{win_id: {stream: {'campaign_id': ...}}}`` map."""
+    cids: set[str] = set()
+    for streams in windows_map.values():
+        for info in streams.values():
+            cid = info.get("campaign_id")
+            if isinstance(cid, str) and cid:
+                cids.add(cid)
+    return sorted(cids)
+
+
+def validate_imported_track03_artifact(
+    src: Any,
+    *,
+    expected_schema: str,
+    dev_splits: Collection[str],
+    allowed_dev_windows: Collection[str],
+    eval_split: str,
+    eval_windows: Sequence[str],
+    provenance_key: str,
+    artifact_label: str,
+) -> dict[str, Any]:
+    """Validate version, dev-only training provenance, non-leakage, and re-exportability of an imported artifact."""
+    if not isinstance(src, Mapping):
+        raise ValueError(f"{artifact_label} must be a JSON object")
+    assert_no_sealed_reference(src, field=artifact_label)
+    schema = src.get("schema")
+    if schema != expected_schema:
+        raise ValueError(f"{artifact_label} schema mismatch: got {schema!r}, expected {expected_schema!r}")
+
+    embedded = src.get(provenance_key)
+    if embedded is not None:
+        if not isinstance(embedded, Mapping):
+            raise ValueError(f"{artifact_label}.{provenance_key} must be an object")
+        prov_schema = embedded.get("source_schema")
+        if prov_schema != expected_schema:
+            raise ValueError(
+                f"{artifact_label}.{provenance_key}.source_schema mismatch: "
+                f"got {prov_schema!r}, expected {expected_schema!r}"
+            )
+        train_split = embedded.get("training_split")
+        raw_train_windows = embedded.get("training_windows")
+        raw_train_campaigns = embedded.get("training_campaigns")
+        config_source = embedded.get("config_source")
+    else:
+        train_split = src.get("split")
+        win_obj = src.get("windows")
+        if not isinstance(win_obj, Mapping) or not win_obj:
+            raise ValueError(f"{artifact_label} missing non-empty source 'windows' metadata")
+        raw_train_windows = list(win_obj.keys())
+        raw_train_campaigns = src.get("campaigns")
+        if raw_train_campaigns is None:
+            raw_train_campaigns = collect_campaign_ids(win_obj)
+        config_source = src.get("config_source") or src.get("venue_capability_snapshot_version")
+
+    if not isinstance(train_split, str) or train_split not in dev_splits:
+        raise ValueError(
+            f"{artifact_label} training_split {train_split!r} is not an eligible dev split "
+            f"(expected one of {sorted(dev_splits)})"
+        )
+    if not isinstance(raw_train_windows, Sequence) or isinstance(raw_train_windows, (str, bytes)) or not raw_train_windows:
+        raise ValueError(f"{artifact_label} training_windows must be a non-empty list")
+
+    allowed_dev_set = {parse_strict_window_id(w, field="allowed_dev_windows") for w in allowed_dev_windows}
+    train_windows: list[str] = []
+    seen_tw: set[str] = set()
+    for raw_w in raw_train_windows:
+        norm_w = parse_strict_window_id(raw_w, field=f"{artifact_label}.training_windows")
+        if norm_w in seen_tw:
+            raise ValueError(f"{artifact_label} has duplicate training window {norm_w!r}")
+        if norm_w not in allowed_dev_set:
+            raise ValueError(
+                f"{artifact_label} training window {norm_w!r} is outside allowed dev windows "
+                f"(legacy W21 or OOS contamination is disallowed for independent evaluation)"
+            )
+        seen_tw.add(norm_w)
+        train_windows.append(norm_w)
+    train_windows.sort(key=window_number)
+
+    if (
+        not isinstance(raw_train_campaigns, Sequence)
+        or isinstance(raw_train_campaigns, (str, bytes))
+        or not raw_train_campaigns
+    ):
+        raise ValueError(f"{artifact_label} missing non-empty training_campaigns provenance")
+    train_campaigns: list[str] = []
+    for cid in raw_train_campaigns:
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"{artifact_label} contains invalid campaign ID: {cid!r}")
+        assert_no_sealed_reference(cid, field=f"{artifact_label}.training_campaigns")
+        win_m = _WINDOW_SUFFIX_RE.search(cid)
+        if not win_m:
+            raise ValueError(f"{artifact_label} campaign ID lacks window suffix: {cid!r}")
+        cid_win = parse_strict_window_id(win_m.group(1), field=f"{artifact_label}.training_campaigns")
+        if cid_win not in allowed_dev_set:
+            raise ValueError(f"{artifact_label} campaign {cid!r} belongs to non-dev window {cid_win!r}")
+        train_campaigns.append(cid)
+    train_campaigns = sorted(set(train_campaigns))
+
+    if not isinstance(config_source, str) or not config_source.strip():
+        raise ValueError(f"{artifact_label} missing config_source provenance")
+    assert_no_sealed_reference(config_source, field=f"{artifact_label}.config_source")
+
+    norm_eval = [parse_strict_window_id(w, field="eval_windows") for w in eval_windows]
+    if not norm_eval:
+        raise ValueError("eval_windows must be non-empty")
+    eval_class = classify_track03_evaluation(eval_split, dev_splits=dev_splits)
+    if eval_class == "independent_evaluation":
+        overlap = sorted(set(train_windows) & set(norm_eval), key=window_number)
+        if overlap:
+            raise ValueError(f"{artifact_label} training windows overlap evaluation windows: {overlap}")
+        max_train = max(window_number(w) for w in train_windows)
+        min_eval = min(window_number(w) for w in norm_eval)
+        if max_train >= min_eval:
+            raise ValueError(
+                f"{artifact_label} training windows (max w{max_train:02d}) do not strictly precede "
+                f"independent evaluation windows (min w{min_eval:02d})"
+            )
+
+    return {
+        "source_schema": expected_schema,
+        "training_split": train_split,
+        "training_windows": train_windows,
+        "training_campaigns": train_campaigns,
+        "config_source": config_source,
+    }
 
 
 def discover_campaigns(

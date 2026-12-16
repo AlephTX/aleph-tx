@@ -24,6 +24,7 @@ import os
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Sequence
@@ -39,6 +40,14 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
 )
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
+from lakehouse_grid import (  # noqa: E402
+    classify_track03_evaluation,
+    collect_campaign_ids,
+    discover_track03_campaigns,
+    parse_cli_windows_arg,
+    resolve_track03_windows,
+    window_range,
+)
 from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     CRYPTO_SYMBOLS,
     FROZEN_STAGE_B_PARAMS,
@@ -308,59 +317,35 @@ def build_frontier_targets(
     return targets, prov
 
 
+FRONTIER_SPLIT_WINDOWS: dict[str, tuple[str, ...]] = {
+    "selection_dev": window_range(1, 20),
+    "holdout": window_range(21, 25),
+    "w26_oos": ("w26",),
+    "w27_oos": ("w27",),
+    "w26_w27_oos": ("w26", "w27"),
+    "all": window_range(1, 27),
+}
+FRONTIER_DEV_SPLITS: tuple[str, ...] = ("selection_dev",)
+
+
 def discover_campaigns_w27(
     lakehouse_dir: Path,
     split: str,
     window_ids: Sequence[str] | None = None,
+    *,
+    required_streams: Collection[str] = (),
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Dynamically discover `tokyo-{crypto,rwa}-*-w*` Hive campaigns strictly within W01-W27 (never W28)."""
-    root = lakehouse_dir / "parquet" / "bbo_quotes" / "collector_region=tokyo"
-    discovered: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-    for d_str in glob.glob(str(root / "venue=*" / "utc_date=*" / "campaign_id=tokyo-*")):
-        p = Path(d_str)
-        cid = p.name.split("campaign_id=", 1)[-1]
-        if cid.endswith("-w28"):
-            continue
-        m = _CAMPAIGN_RE.match(cid)
-        if not m:
-            continue
-        stream_kind, win_num_str = m.group(1), m.group(2)
-        win_num = int(win_num_str)
-        if win_num < 1 or win_num > 27:
-            # Hard guard: strictly exclude W28+!
-            continue
-        win_id = f"w{win_num:02d}"
-        utc_date = p.parent.name.split("utc_date=", 1)[-1]
-        entry = discovered[win_id].get(stream_kind)
-        if entry is None or utc_date < entry["utc_date"]:
-            discovered[win_id][stream_kind] = {"campaign_id": cid, "utc_date": utc_date, "win_num": win_num}
-
-    def _keep_win(win_num: int) -> bool:
-        if window_ids:
-            return f"w{win_num:02d}" in set(window_ids)
-        if split == "selection_dev":
-            return 1 <= win_num <= 20
-        if split == "holdout":
-            return 21 <= win_num <= 25
-        if split == "w26_w27_oos":
-            return win_num in (26, 27)
-        if split == "w26_oos":
-            return win_num == 26
-        if split == "w27_oos":
-            return win_num == 27
-        if split == "all":
-            return 1 <= win_num <= 27
-        raise ValueError(f"Unsupported split {split!r}")
-
-    out: dict[str, dict[str, dict[str, str]]] = {}
-    for win_id in sorted(discovered.keys(), key=_window_sort_key):
-        kinds_out: dict[str, dict[str, str]] = {}
-        for skind, info in discovered[win_id].items():
-            if _keep_win(int(info["win_num"])):
-                kinds_out[skind] = {"campaign_id": info["campaign_id"], "utc_date": info["utc_date"]}
-        if kinds_out:
-            out[win_id] = kinds_out
-    return out
+    """Dynamically discover `tokyo-{crypto,rwa}-*-w*` Hive campaigns strictly within split bounds (W01-W27, never W28)."""
+    return discover_track03_campaigns(
+        lakehouse_dir,
+        split,
+        window_ids,
+        split_windows=FRONTIER_SPLIT_WINDOWS,
+        max_window_num=27,
+        forbidden_window_nums=(28,),
+        campaign_re=_CAMPAIGN_RE,
+        required_streams=required_streams,
+    )
 
 
 def build_frontier_arms(
@@ -1115,6 +1100,15 @@ def run_duckdb_frontier(
     include_rows: bool = False,
 ) -> dict[str, Any]:
     """Run causal W01-W27 evaluation across splits (`selection_dev`, `holdout`, `w26_w27_oos`) with P0 fixes."""
+    requested_windows = list(
+        resolve_track03_windows(
+            split,
+            window_ids,
+            split_windows=FRONTIER_SPLIT_WINDOWS,
+            max_window_num=27,
+            forbidden_window_nums=(28,),
+        )
+    )
     selected_windows = discover_campaigns_w27(lakehouse_dir, split, window_ids)
     if not selected_windows:
         raise ValueError(f"No campaigns discovered under {lakehouse_dir} for split={split!r}")
@@ -1252,9 +1246,12 @@ def run_duckdb_frontier(
         "w28_excluded": True,
         "fee_provenance": fee_prov,
         "split": split,
+        "evaluation_class": classify_track03_evaluation(split, dev_splits=FRONTIER_DEV_SPLITS),
+        "requested_windows": requested_windows if window_ids is not None else None,
         "rebate_bps": rebate_bps,
         "arm_specs": FRONTIER_ARMS_SPEC if arm_specs is None else arm_specs,
         "windows": selected_windows,
+        "campaigns": collect_campaign_ids(selected_windows),
         "invariants": {
             "total_rows": len(rows_out),
             "non_flat_count": non_flat_count,
@@ -1361,7 +1358,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.rebate_bps < 0.0 or not math.isfinite(args.rebate_bps):
         ap.error("--rebate-bps must be finite and >= 0")
 
-    win_list = [w.strip() for w in args.windows.split(",") if w.strip()] if args.windows else None
+    win_list = parse_cli_windows_arg(args.windows)
+    resolve_track03_windows(
+        args.split,
+        win_list,
+        split_windows=FRONTIER_SPLIT_WINDOWS,
+        max_window_num=27,
+        forbidden_window_nums=(28,),
+    )
     dom_list = [d.strip() for d in args.domains.split(",") if d.strip()]
     vp_list = [v.strip() for v in args.venue_profiles.split(",") if v.strip()]
     sym_list = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None

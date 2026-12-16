@@ -17,31 +17,38 @@ import (
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"github.com/tidwall/gjson"
 )
+
+func applyLighterBookJSON(book *lighterBook, raw string, snapshot bool) (bool, error) {
+	scratch := newLighterFrameScratch()
+	if err := parseLighterBookJSON([]byte(raw), &scratch); err != nil {
+		return false, err
+	}
+	return book.applyParsed(&scratch.parsed, snapshot)
+}
 
 func TestLighterBookReconstructsDeltasAndDeletes(t *testing.T) {
 	var book lighterBook
-	snapshot := gjson.Parse(`{"offset":10,"bids":[{"price":"99","size":"2"},{"price":"100","size":"1"}],"asks":[{"price":"102","size":"2"},{"price":"101","size":"1"}]}`)
-	if _, err := book.apply(snapshot, true); err != nil {
+	snapshot := `{"offset":10,"bids":[{"price":"99","size":"2"},{"price":"100","size":"1"}],"asks":[{"price":"102","size":"2"},{"price":"101","size":"1"}]}`
+	if _, err := applyLighterBookJSON(&book, snapshot, true); err != nil {
 		t.Fatal(err)
 	}
 	bids, asks := book.depth()
 	if bids[0].Price != 100 || asks[0].Price != 101 {
 		t.Fatal("snapshot not sorted")
 	}
-	delta := gjson.Parse(`{"offset":11,"bids":[{"price":"100","size":"0"},{"price":"98","size":"4"}],"asks":[]}`)
-	if _, err := book.apply(delta, false); err != nil {
+	delta := `{"offset":11,"bids":[{"price":"100","size":"0"},{"price":"98","size":"4"}],"asks":[]}`
+	if _, err := applyLighterBookJSON(&book, delta, false); err != nil {
 		t.Fatal(err)
 	}
 	bids, asks = book.depth()
 	if bids[0].Price != 99 || bids[1].Price != 98 || asks[0].Price != 101 {
 		t.Fatalf("delta lost unchanged levels: %v %v", bids, asks)
 	}
-	if changed, err := book.apply(snapshot, false); err != nil || changed {
+	if changed, err := applyLighterBookJSON(&book, snapshot, false); err != nil || changed {
 		t.Fatal("old offset reapplied")
 	}
-	if _, err := book.apply(gjson.Parse(`{"bids":[],"asks":[{"price":"103","size":"1"}]}`), true); err != nil {
+	if _, err := applyLighterBookJSON(&book, `{"bids":[],"asks":[{"price":"103","size":"1"}]}`, true); err != nil {
 		t.Fatal(err)
 	}
 	bids, asks = book.depth()
@@ -57,10 +64,10 @@ func TestLighterBookRejectsInvalidWithoutPartialMutation(t *testing.T) {
 		`{"bids":[{"price":"100","size":"2"}],"asks":[{"price":"101","size":"bad"}]}`,
 	} {
 		var book lighterBook
-		if _, err := book.apply(gjson.Parse(`{"bids":[{"price":"100","size":"1"}],"asks":[{"price":"101","size":"1"}]}`), true); err != nil {
+		if _, err := applyLighterBookJSON(&book, `{"bids":[{"price":"100","size":"1"}],"asks":[{"price":"101","size":"1"}]}`, true); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := book.apply(gjson.Parse(raw), false); err == nil {
+		if _, err := applyLighterBookJSON(&book, raw, false); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
 		bids, _ := book.depth()
@@ -69,66 +76,79 @@ func TestLighterBookRejectsInvalidWithoutPartialMutation(t *testing.T) {
 		}
 	}
 	var empty lighterBook
-	if _, err := empty.apply(gjson.Parse(`{"bids":[],"asks":[]}`), false); err == nil {
+	if _, err := applyLighterBookJSON(&empty, `{"bids":[],"asks":[]}`, false); err == nil {
 		t.Fatal("delta accepted before snapshot")
 	}
 }
 
 func TestLighterBookCrossedAndChannelValidation(t *testing.T) {
 	var book lighterBook
-	if _, err := book.apply(gjson.Parse(`{"bids":[{"price":"102","size":"1"}],"asks":[{"price":"101","size":"1"}]}`), true); err == nil {
+	if _, err := applyLighterBookJSON(&book, `{"bids":[{"price":"102","size":"1"}],"asks":[{"price":"101","size":"1"}]}`, true); err == nil {
 		t.Fatal("crossed book accepted")
 	}
-	l := &Lighter{}
 	for _, channel := range []string{"order_book:bad", "order_book/-1", "order_book:"} {
-		if got := l.parseMarketIndex(channel); got != -1 {
-			t.Fatalf("invalid channel mapped to %d", got)
+		if got := parseLighterMarketIndexBytes([]byte(channel)); got != -1 {
+			t.Fatalf("invalid channel %q mapped to %d", channel, got)
 		}
+	}
+	if got := parseLighterMarketIndexBytes([]byte("order_book:0")); got != 0 {
+		t.Fatalf("expected 0 for order_book:0, got %d", got)
+	}
+	if got := parseLighterMarketIndexBytes([]byte("order_book/42")); got != 42 {
+		t.Fatalf("expected 42 for order_book/42, got %d", got)
 	}
 }
 
 func TestLighterBookNonceContinuityAndTimestampGuard(t *testing.T) {
 	var book lighterBook
 	// Production subscribed/order_book snapshots emit begin_nonce = 0.
-	snap := gjson.Parse(`{"nonce":100,"begin_nonce":0,"last_updated_at":1700000000000000,"bids":[{"price":"100","size":"2"}],"asks":[{"price":"101","size":"3"}]}`)
-	if changed, err := book.apply(snap, true); err != nil || !changed {
+	snap := `{"nonce":100,"begin_nonce":0,"last_updated_at":1700000000000000,"bids":[{"price":"100","size":"2"}],"asks":[{"price":"101","size":"3"}]}`
+	if changed, err := applyLighterBookJSON(&book, snap, true); err != nil || !changed {
 		t.Fatalf("snapshot failed: changed=%v err=%v", changed, err)
 	}
 	// Contiguous delta (begin_nonce == previous nonce) succeeds.
-	delta1 := gjson.Parse(`{"nonce":105,"begin_nonce":100,"last_updated_at":1700000000001000,"bids":[{"price":"99.5","size":"4"}],"asks":[]}`)
-	if changed, err := book.apply(delta1, false); err != nil || !changed {
+	delta1 := `{"nonce":105,"begin_nonce":100,"last_updated_at":1700000000001000,"bids":[{"price":"99.5","size":"4"}],"asks":[]}`
+	if changed, err := applyLighterBookJSON(&book, delta1, false); err != nil || !changed {
 		t.Fatalf("contiguous delta failed: changed=%v err=%v", changed, err)
 	}
 	// begin_nonce must match prior nonce even if nonce increments sequentially (+1).
 	var stepCheck lighterBook
-	if _, err := stepCheck.apply(snap, true); err != nil {
+	if _, err := applyLighterBookJSON(&stepCheck, snap, true); err != nil {
 		t.Fatalf("stepCheck snapshot failed: %v", err)
 	}
-	if _, err := stepCheck.apply(gjson.Parse(`{"nonce":101,"begin_nonce":99,"last_updated_at":1700000000001000,"bids":[],"asks":[]}`), false); err == nil {
+	if _, err := applyLighterBookJSON(&stepCheck, `{"nonce":101,"begin_nonce":99,"last_updated_at":1700000000001000,"bids":[],"asks":[]}`, false); err == nil {
 		t.Fatal("accepted begin_nonce=99, nonce=101 over prior nonce=100")
 	}
 	// Duplicate / older nonce is ignored without rolling back or erroring.
-	if changed, err := book.apply(delta1, false); err != nil || changed {
+	if changed, err := applyLighterBookJSON(&book, delta1, false); err != nil || changed {
 		t.Fatalf("duplicate nonce reapplied: changed=%v err=%v", changed, err)
 	}
+	// Duplicate nonce containing a corrupted level must still fail closed without mutating book.
+	dupBad := `{"nonce":105,"begin_nonce":100,"last_updated_at":1700000000001000,"bids":[{"price":"99.5","size":"bad"}],"asks":[]}`
+	if _, err := applyLighterBookJSON(&book, dupBad, false); err == nil {
+		t.Fatal("duplicate nonce with bad level accepted")
+	}
+	if bids, _ := book.depth(); bids[0].Price != 100 || bids[1].Price != 99.5 || bids[1].Size != 4 {
+		t.Fatalf("duplicate nonce bad level mutated book: %+v", bids)
+	}
 	// Sequence gap (begin_nonce != 105) fails closed and invalidates initialized state.
-	gapDelta := gjson.Parse(`{"nonce":108,"begin_nonce":106,"last_updated_at":1700000000002000,"bids":[{"price":"99","size":"1"}],"asks":[]}`)
-	if _, err := book.apply(gapDelta, false); err == nil {
+	gapDelta := `{"nonce":108,"begin_nonce":106,"last_updated_at":1700000000002000,"bids":[{"price":"99","size":"1"}],"asks":[]}`
+	if _, err := applyLighterBookJSON(&book, gapDelta, false); err == nil {
 		t.Fatal("nonce gap accepted")
 	}
 	if book.initialized {
 		t.Fatal("nonce gap left book initialized")
 	}
 	// Subsequent delta before fresh snapshot must be rejected.
-	if _, err := book.apply(gjson.Parse(`{"nonce":109,"begin_nonce":108,"bids":[],"asks":[]}`), false); err == nil {
+	if _, err := applyLighterBookJSON(&book, `{"nonce":109,"begin_nonce":108,"bids":[],"asks":[]}`, false); err == nil {
 		t.Fatal("delta accepted after gap without snapshot")
 	}
 	// Fresh snapshot recovers cleanly; timestamp regression afterwards fails closed.
-	if _, err := book.apply(snap, true); err != nil {
+	if _, err := applyLighterBookJSON(&book, snap, true); err != nil {
 		t.Fatalf("recovery snapshot failed: %v", err)
 	}
-	regressed := gjson.Parse(`{"nonce":101,"begin_nonce":100,"last_updated_at":1699999999999999,"bids":[],"asks":[]}`)
-	if _, err := book.apply(regressed, false); err == nil || book.initialized {
+	regressed := `{"nonce":101,"begin_nonce":100,"last_updated_at":1699999999999999,"bids":[],"asks":[]}`
+	if _, err := applyLighterBookJSON(&book, regressed, false); err == nil || book.initialized {
 		t.Fatalf("timestamp regression accepted: err=%v initialized=%v", err, book.initialized)
 	}
 }
@@ -220,22 +240,30 @@ func TestLighterAuthCreateAuthTokenConcurrentCacheAndNoKeyLeak(t *testing.T) {
 
 func BenchmarkLighterBookDelta(b *testing.B) {
 	var book lighterBook
-	levels := `{"bids":[`
+	var sb strings.Builder
+	sb.WriteString(`{"bids":[`)
 	for i := 0; i < 1000; i++ {
 		if i > 0 {
-			levels += ","
+			sb.WriteByte(',')
 		}
-		levels += fmt.Sprintf(`{"price":"%d","size":"1"}`, 10000-i)
+		fmt.Fprintf(&sb, `{"price":"%d","size":"1"}`, 10000-i)
 	}
-	levels += `],"asks":[{"price":"10001","size":"1"}]}`
-	if _, err := book.apply(gjson.Parse(levels), true); err != nil {
+	sb.WriteString(`],"asks":[{"price":"10001","size":"1"}]}`)
+	scratch := newLighterFrameScratch()
+	if err := parseLighterBookJSON([]byte(sb.String()), &scratch); err != nil {
 		b.Fatal(err)
 	}
-	delta := gjson.Parse(`{"bids":[{"price":"10000","size":"2"}],"asks":[]}`)
+	if _, err := book.applyParsed(&scratch.parsed, true); err != nil {
+		b.Fatal(err)
+	}
+	delta := []byte(`{"bids":[{"price":"10000","size":"2"}],"asks":[]}`)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := book.apply(delta, false); err != nil {
+		if err := parseLighterBookJSON(delta, &scratch); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := book.applyParsed(&scratch.parsed, false); err != nil {
 			b.Fatal(err)
 		}
 		book.depth()
@@ -826,4 +854,71 @@ func TestLighterStampsSocketReceiptNs(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for Lighter WS BBO receipt timestamp")
+}
+
+func TestLighterBadFrameIsolatesHealthyMarketAndSingleMarketRecovers(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("ALEPH_SHM_DIR", tmp)
+	matrix, err := shm.NewMatrix("lighter-isolate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+
+	depth, err := shm.NewDepthWriter(filepath.Join(tmp, "aleph-depth"), shm.NumSymbols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depth.Close()
+
+	const symA uint16 = 0
+	const symB uint16 = 1
+	withTestSymbolRegistry(t, map[string]uint16{"ETH": symA, "BTC": symB})
+	l := NewLighter(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
+		Symbols: map[string]string{"ETH": "0", "BTC": "1"},
+	}, matrix, nil, depth)
+
+	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/0", "order_book/1"}, time.Second)
+	defer guard.cancel()
+	books := map[int]*lighterBook{0: {}, 1: {}}
+	scratch := newLighterFrameScratch()
+	nowMs := int64(1_794_712_726_900)
+
+	snap0 := []byte(`{"type":"subscribed/order_book","channel":"order_book:0","timestamp":1794712726000,"order_book":{"nonce":10,"begin_nonce":0,"offset":1,"last_updated_at":1794712726000000,"bids":[{"price":"2000","size":"2"}],"asks":[{"price":"2001","size":"3"}]}}`)
+	snap1 := []byte(`{"type":"subscribed/order_book","channel":"order_book:1","timestamp":1794712726000,"order_book":{"nonce":20,"begin_nonce":0,"offset":1,"last_updated_at":1794712726000000,"bids":[{"price":"50000","size":"1"}],"asks":[{"price":"50010","size":"1"}]}}`)
+	if _, err := l.processOrderBookFrame(snap0, nowMs, guard, books, &scratch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.processOrderBookFrame(snap1, nowMs, guard, books, &scratch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nonce gap on market 1 invalidates only market 1 and leaves healthy market 0 untouched.
+	badGap1 := []byte(`{"type":"update/order_book","channel":"order_book:1","timestamp":1794712726100,"order_book":{"nonce":25,"begin_nonce":22,"offset":2,"last_updated_at":1794712726100000,"bids":[{"price":"50005","size":"2"}],"asks":[]}}`)
+	if _, err := l.processOrderBookFrame(badGap1, nowMs, guard, books, &scratch); err == nil {
+		t.Fatal("expected nonce gap error on market 1")
+	}
+	if books[1].initialized {
+		t.Fatal("market 1 remained initialized after nonce gap")
+	}
+	if !books[0].initialized {
+		t.Fatal("bad frame on market 1 polluted healthy market 0 book")
+	}
+	if bbo0, ok := matrix.ReadBBO(ExchangeLighter, symA); !ok || bbo0.BidPrice != 2000 || bbo0.AskPrice != 2001 {
+		t.Fatalf("bad frame on market 1 corrupted market 0 SHM: ok=%v bbo=%+v", ok, bbo0)
+	}
+
+	// Single-market fresh snapshot recovers market 1 without disturbing market 0.
+	recover1 := []byte(`{"type":"subscribed/order_book","channel":"order_book:1","timestamp":1794712726200,"order_book":{"nonce":30,"begin_nonce":0,"offset":3,"last_updated_at":1794712726200000,"bids":[{"price":"50020","size":"4"}],"asks":[{"price":"50030","size":"5"}]}}`)
+	if _, err := l.processOrderBookFrame(recover1, nowMs, guard, books, &scratch); err != nil {
+		t.Fatalf("market 1 recovery snapshot failed: %v", err)
+	}
+	if bbo1, ok := matrix.ReadBBO(ExchangeLighter, symB); !ok || bbo1.BidPrice != 50020 || bbo1.AskPrice != 50030 {
+		t.Fatalf("market 1 failed to recover SHM: ok=%v bbo=%+v", ok, bbo1)
+	}
+	if bbo0, ok := matrix.ReadBBO(ExchangeLighter, symA); !ok || bbo0.BidPrice != 2000 || bbo0.AskPrice != 2001 {
+		t.Fatalf("market 1 recovery disturbed market 0 SHM: ok=%v bbo=%+v", ok, bbo0)
+	}
 }

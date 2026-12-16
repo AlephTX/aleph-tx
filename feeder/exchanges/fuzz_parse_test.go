@@ -180,8 +180,11 @@ func FuzzLighterOrderBookFrame(f *testing.F) {
 		_, _ = l.processOrderBookFrame(data, nowMs, nil, books, &scratch)
 
 		var standalone lighterBook
-		_, _ = standalone.apply(gjson.ParseBytes(data), true)
-		_, _ = standalone.apply(gjson.ParseBytes(data), false)
+		standaloneScratch := newLighterFrameScratch()
+		if err := parseLighterBookJSON(data, &standaloneScratch); err == nil {
+			_, _ = standalone.applyParsed(&standaloneScratch.parsed, true)
+			_, _ = standalone.applyParsed(&standaloneScratch.parsed, false)
+		}
 	})
 }
 
@@ -224,7 +227,10 @@ func TestSeededFuzzParsersNoPanics(t *testing.T) {
 		ltPayload := rng.mutate(lighterBookFuzzSeeds[i%len(lighterBookFuzzSeeds)])
 		_, _ = lt.processOrderBookFrame(ltPayload, nowMs, nil, ltBooks, &ltScratch)
 		var book lighterBook
-		_, _ = book.apply(gjson.ParseBytes(ltPayload), i%2 == 0)
+		standaloneScratch := newLighterFrameScratch()
+		if err := parseLighterBookJSON(ltPayload, &standaloneScratch); err == nil {
+			_, _ = book.applyParsed(&standaloneScratch.parsed, i%2 == 0)
+		}
 
 		privPayload := gjson.ParseBytes(rng.mutate(lighterPrivateFuzzSeeds[i%len(lighterPrivateFuzzSeeds)]))
 		lp.processTradeFast(privPayload)

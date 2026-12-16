@@ -287,17 +287,12 @@ impl VenuePort for BulkLivePort {
                 reason: Some("quantized_qty_zero".to_owned()),
             });
         }
-        let tif = match req.tif {
-            OrderTimeInForce::Ioc => BulkTimeInForce::Ioc,
-            OrderTimeInForce::PostOnly => BulkTimeInForce::Alo,
-            OrderTimeInForce::Gtc => BulkTimeInForce::Gtc,
-        };
         let order = BulkLimitOrder {
             symbol: self.spec.market.clone(),
             is_buy: req.is_buy,
             price: px,
             size: qty,
-            tif,
+            tif: BulkTimeInForce::Ioc,
             reduce_only: req.reduce_only,
             iso: false,
         };
@@ -460,5 +455,93 @@ mod tests {
             }
         }
         assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn pair_basis_bulk_submit_rejects_non_ioc_without_send_and_encodes_ioc() {
+        let signer = BulkSigner::from_seed_bytes([9; 32], BulkNetwork::Testnet);
+        let account = signer.pubkey_base58().to_owned();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let url = mock_exchange({
+            let captured = captured.clone();
+            move |path, body| {
+                assert_eq!(path, "/order");
+                captured.lock().unwrap().push(body);
+                json!({"status":"ok","response":{"data":{"statuses":[{"filled":{"oid":"bulk-ioc-1","totalSz":"1.23","avgPx":"99.95"}}]}}})
+            }
+        })
+        .await;
+        let port = LiveVenuePort::Bulk(BulkLivePort {
+            spec: serde_json::from_value(json!({"venue":"bulk","market":"NVDA-USD",
+                "maker_fee_bps":0,"taker_fee_bps":3.5}))
+            .unwrap(),
+            info: BulkInfo::with_base(Some(url.clone())).unwrap(),
+            account_pubkey: account.clone(),
+            trading: Some(BulkTrading::new(account, signer, Some(url)).unwrap()),
+            tick_size: Decimal::new(5, 2), // 0.05
+            step_size: Decimal::new(1, 2), // 0.01
+            shm: None,
+            max_shm_age_ms: 0,
+        });
+
+        for tif in [OrderTimeInForce::PostOnly, OrderTimeInForce::Gtc] {
+            let mut before_called = false;
+            let req = VenueOrderReq {
+                client_order_id: "bulk-non-ioc".to_owned(),
+                is_buy: true,
+                qty: Decimal::new(125, 2),
+                limit_price: Decimal::new(10003, 2),
+                tif,
+                reduce_only: false,
+            };
+            let err = port
+                .submit_with_journal(&req, &mut |_, _| {
+                    before_called = true;
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("only IOC"), "{err}");
+            assert!(!before_called, "non-IOC must fail before journaling");
+        }
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "non-IOC orders must perform zero HTTP sends"
+        );
+
+        let mut journaled = None;
+        let ioc_req = VenueOrderReq {
+            client_order_id: "bulk-ioc-ok".to_owned(),
+            is_buy: false,
+            qty: Decimal::new(1239, 3),         // quantizes down to 1.23
+            limit_price: Decimal::new(9997, 2), // sell quantizes up (conservative) to 100.00
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: true,
+        };
+        let res = port
+            .submit_with_journal(&ioc_req, &mut |actual, _| {
+                journaled = Some(actual.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.status, VenueOrderStatus::Filled);
+        assert_eq!(res.filled_qty, Decimal::new(123, 2));
+        assert_eq!(res.avg_fill_price, Some(Decimal::new(9995, 2)));
+        assert_eq!(res.exchange_order_id.as_deref(), Some("bulk-ioc-1"));
+        let actual = journaled.expect("before_send called");
+        assert_eq!(actual.qty, Decimal::new(123, 2));
+        assert_eq!(actual.limit_price, Decimal::from(100));
+        assert!(actual.reduce_only);
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let wire = &sent[0]["actions"][0]["l"];
+        assert_eq!(wire["c"], "NVDA-USD");
+        assert_eq!(wire["b"], false);
+        assert_eq!(wire["px"], 100.0);
+        assert_eq!(wire["sz"], 1.23);
+        assert_eq!(wire["r"], true);
+        assert_eq!(wire["tif"], "IOC");
     }
 }

@@ -97,8 +97,9 @@ const AUDITED_VENUE_LIFECYCLES: [VenueOrderLifecycle; 6] = [
         supports_exchange_dms: false,
         dms_min_lead_ms: None,
         dms_max_fires_per_utc_day: None,
-        notes: "ReadOnly in current stack (no native modifyOrder); \
-                no exchange-side scheduled cancel.",
+        notes: "Read-only without BULK_PRIVATE_KEY; BulkLivePort supports restricted IOC-only \
+                execution (no native modifyOrder, no per-order cancel_order/query_order_terminal, \
+                no exchange-side scheduled cancel).",
     },
 ];
 

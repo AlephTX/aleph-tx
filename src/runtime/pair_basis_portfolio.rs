@@ -27,7 +27,10 @@ pub use flatten::{
     FlattenLegReport, FlattenSlotReport, PairPortfolioFlattenOptions, PortfolioFlattenReport,
     run_portfolio_flatten_once, run_portfolio_flatten_with_ports, run_single_flatten_once,
 };
-pub use shadow::{PortfolioShadowReport, PortfolioShadowSlotReport, run_portfolio_shadow};
+pub use shadow::{
+    PortfolioShadowReport, PortfolioShadowSlotReport, ShadowOptions, SingleShadowReport,
+    run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
+};
 
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
@@ -35,7 +38,7 @@ use crate::runtime::pair_basis_runner::PairBasisRunOptions;
 use crate::runtime::panic_guard::LivePanicHookGuard;
 use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::VenuePort;
-use crate::runtime::venue_port::adapters::{SharedShmFeedHandle, ShmBookPort};
+use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, ShmBookPort};
 use crate::runtime::venue_port::live::{
     LiveVenuePort, connect_live_port, load_env_files, validate_live_ports_hl_safety,
 };
@@ -56,7 +59,7 @@ const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 
-fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
+pub fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
     let (Some(bbo), Some(depth), Some(sym)) = (
         cfg.shm_bbo_path.as_deref(),
         cfg.shm_depth_path.as_deref(),
@@ -86,6 +89,14 @@ fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBoo
     let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone()).ok();
     let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed).ok();
     (p, h)
+}
+
+/// Build SHM-first + public-REST fallback book ports using the single shared SHM initializer.
+pub fn build_hybrid_book_ports(cfg: &PairBasisConfig) -> Result<(HybridBookPort, HybridBookPort)> {
+    let (p_shm, h_shm) = build_shm_ports(cfg);
+    let p_port = HybridBookPort::new(cfg.primary.clone(), p_shm, cfg.max_book_age_ms)?;
+    let h_port = HybridBookPort::new(cfg.hedge.clone(), h_shm, cfg.max_book_age_ms)?;
+    Ok((p_port, h_port))
 }
 
 pub(crate) async fn connect_live_pair(

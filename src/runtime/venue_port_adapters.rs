@@ -115,6 +115,10 @@ impl ShmBookPort {
         })
     }
 
+    pub fn exchange_id(&self) -> u8 {
+        self.exchange_id
+    }
+
     pub fn try_read_sync(&self) -> Result<NormalizedLegBook> {
         let snap = self.feed.read_exchange(self.exchange_id).with_context(|| {
             format!(
@@ -406,6 +410,10 @@ impl HybridBookPort {
             shm_hits: AtomicU64::new(0),
             rest_fallbacks: AtomicU64::new(0),
         })
+    }
+
+    pub fn shm_exchange_id(&self) -> Option<u8> {
+        self.shm.as_ref().map(ShmBookPort::exchange_id)
     }
 
     pub fn shm_hits(&self) -> u64 {

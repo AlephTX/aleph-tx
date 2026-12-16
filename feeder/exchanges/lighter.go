@@ -747,16 +747,3 @@ func parseLighterMarketIndexBytes(channel []byte) int {
 	}
 	return -1
 }
-
-func (l *Lighter) parseMarketIndex(channel string) int {
-	for i := len(channel) - 1; i >= 0; i-- {
-		if channel[i] == ':' || channel[i] == '/' {
-			n, err := strconv.Atoi(channel[i+1:])
-			if err != nil || n < 0 {
-				return -1
-			}
-			return n
-		}
-	}
-	return -1
-}

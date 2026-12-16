@@ -3,24 +3,19 @@
 //! Operates on ANY `(Primary, Hedge)` venue pair via [`VenuePort`] and [`PairBasisCoordinator`]
 //! without exchange-specific branching.
 
-use aleph_tx::daily_loss::utc_day_from_ms;
 use aleph_tx::runtime::pair_basis_portfolio::{
-    PairPortfolioConfig, PairPortfolioFlattenOptions, run_portfolio_flatten_once,
-    run_portfolio_live_canary, run_portfolio_preflight, run_portfolio_shadow,
-    run_single_flatten_once,
+    PairPortfolioConfig, PairPortfolioFlattenOptions, ShadowOptions, run_portfolio_flatten_once,
+    run_portfolio_live_canary, run_portfolio_preflight, run_portfolio_shadow_with_options,
+    run_single_flatten_once, run_single_shadow_with_options,
 };
 use aleph_tx::runtime::pair_basis_runner::{
     PairBasisRunOptions, run_canary_preflight, run_live_canary,
 };
-use aleph_tx::runtime::venue_port::adapters::{
-    HybridBookPort, PublicRestBookPort, SharedShmFeedHandle, ShmBookPort,
-};
+use aleph_tx::runtime::venue_port::adapters::PublicRestBookPort;
 use aleph_tx::runtime::venue_port::{
     VenueKind, VenueMarketSpec, VenuePort, audit_pair_capabilities,
 };
-use aleph_tx::shm_book::ShmPairFeedConfig;
-use aleph_tx::strategy::basis_core::session_regime_at;
-use aleph_tx::strategy::pair_basis::{FxQuote, PairBasisConfig, PairBasisCoordinator};
+use aleph_tx::strategy::pair_basis::PairBasisConfig;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -160,6 +155,80 @@ fn flatten_options(args: &[String]) -> Result<Option<PairPortfolioFlattenOptions
     Ok(Some(opts))
 }
 
+fn validate_shadow_only_flags(args: &[String]) -> Result<()> {
+    let cmd = args.get(1).map(String::as_str);
+    let is_shadow = matches!(cmd, Some("--shadow" | "--portfolio-shadow"));
+    let mut parity_count = 0usize;
+    for flag in args.iter().skip(1) {
+        if flag.starts_with("--assume-fx-parity=") {
+            bail!("--assume-fx-parity takes no value");
+        }
+        if flag == "--assume-fx-parity" {
+            ensure!(
+                is_shadow,
+                "--assume-fx-parity is only allowed with --shadow or --portfolio-shadow"
+            );
+            parity_count += 1;
+        }
+    }
+    ensure!(parity_count <= 1, "duplicate --assume-fx-parity");
+    Ok(())
+}
+
+fn parse_shadow_args(
+    args: &[String],
+    default_duration_secs: u64,
+    default_poll_ms: u64,
+) -> Result<(String, ShadowOptions)> {
+    validate_shadow_only_flags(args)?;
+    let cmd = args.get(1).map(String::as_str);
+    ensure!(
+        matches!(cmd, Some("--shadow" | "--portfolio-shadow")),
+        "expected --shadow or --portfolio-shadow"
+    );
+    let path = args
+        .get(2)
+        .filter(|p| !p.trim().is_empty() && !p.starts_with('-'))
+        .context("missing shadow config path")?
+        .clone();
+    let mut duration_secs: Option<u64> = None;
+    let mut poll_ms: Option<u64> = None;
+    let mut assume_fx_parity = false;
+    let mut flags = args.iter().skip(3);
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--assume-fx-parity" => {
+                ensure!(!assume_fx_parity, "duplicate --assume-fx-parity");
+                assume_fx_parity = true;
+            }
+            "--duration-secs" => {
+                ensure!(duration_secs.is_none(), "duplicate --duration-secs");
+                let raw = flags.next().context("missing value for --duration-secs")?;
+                duration_secs = Some(
+                    raw.parse::<u64>()
+                        .context("invalid --duration-secs value")?,
+                );
+            }
+            "--poll-ms" => {
+                ensure!(poll_ms.is_none(), "duplicate --poll-ms");
+                let raw = flags.next().context("missing value for --poll-ms")?;
+                let parsed = raw.parse::<u64>().context("invalid --poll-ms value")?;
+                ensure!(parsed > 0, "--poll-ms must be > 0");
+                poll_ms = Some(parsed);
+            }
+            _ => bail!("unexpected shadow argument: {flag}"),
+        }
+    }
+    Ok((
+        path,
+        ShadowOptions {
+            duration_secs: duration_secs.unwrap_or(default_duration_secs),
+            poll_ms: poll_ms.unwrap_or(default_poll_ms),
+            assume_fx_parity,
+        },
+    ))
+}
+
 fn load_config(path: &str) -> Result<PairBasisConfig> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let cfg: PairBasisConfig = toml::from_str(&raw).with_context(|| format!("parsing {path}"))?;
@@ -173,40 +242,6 @@ fn load_portfolio_config(path: &str) -> Result<PairPortfolioConfig> {
         toml::from_str(&raw).with_context(|| format!("parsing {path}"))?;
     cfg.expand_and_validate()?;
     Ok(cfg)
-}
-
-fn build_book_ports(cfg: &PairBasisConfig) -> Result<(HybridBookPort, HybridBookPort)> {
-    let mut p_shm = None;
-    let mut h_shm = None;
-    if let (Some(bbo), Some(depth), Some(sym)) = (
-        cfg.shm_bbo_path.as_deref(),
-        cfg.shm_depth_path.as_deref(),
-        cfg.primary.shm_symbol_id.or(cfg.hedge.shm_symbol_id),
-    ) {
-        let p_ex = cfg
-            .primary
-            .shm_exchange_id
-            .unwrap_or_else(|| cfg.primary.venue.default_shm_exchange_id());
-        let h_ex = cfg
-            .hedge
-            .shm_exchange_id
-            .unwrap_or_else(|| cfg.hedge.venue.default_shm_exchange_id());
-        let shm_cfg = ShmPairFeedConfig {
-            enabled: true,
-            bbo_shm_path: bbo.to_owned(),
-            depth_shm_path: depth.to_owned(),
-            symbol_id: sym,
-            primary_exchange_id: p_ex,
-            hedge_exchange_id: h_ex,
-        };
-        if let Ok(Some(feed)) = SharedShmFeedHandle::open(&shm_cfg) {
-            p_shm = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone()).ok();
-            h_shm = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed).ok();
-        }
-    }
-    let p_port = HybridBookPort::new(cfg.primary.clone(), p_shm, cfg.max_book_age_ms)?;
-    let h_port = HybridBookPort::new(cfg.hedge.clone(), h_shm, cfg.max_book_age_ms)?;
-    Ok((p_port, h_port))
 }
 
 #[derive(Debug, Serialize)]
@@ -405,40 +440,8 @@ async fn probe_pair_row(
     })
 }
 
-async fn run_shadow(cfg: PairBasisConfig, duration_secs: u64, poll_ms: u64) -> Result<()> {
-    let mut shadow_cfg = cfg;
-    shadow_cfg.dry_run = true;
-    let (p_port, h_port) = build_book_ports(&shadow_cfg)?;
-    let start_ms = now_unix_ms();
-    let mut coord = PairBasisCoordinator::new(
-        shadow_cfg.clone(),
-        p_port,
-        h_port,
-        1_000.0,
-        utc_day_from_ms(start_ms),
-        None,
-    )?;
-
-    let deadline = Instant::now() + Duration::from_secs(duration_secs);
-    while Instant::now() < deadline {
-        let now_ms = now_unix_ms();
-        let fx = coord
-            .audit()
-            .requires_cross_stablecoin_peg
-            .then_some(FxQuote::new(1.0, 1.0, now_ms));
-        let _ = coord.step(now_ms, fx, session_regime_at(now_ms)).await?;
-        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
-    }
-
-    let summary = serde_json::json!({
-        "pair_id": coord.config().pair_id,
-        "audit": coord.audit(),
-        "metrics": coord.metrics(),
-        "primary_shm_hits": coord.primary_port().shm_hits(),
-        "primary_rest_fallbacks": coord.primary_port().rest_fallbacks(),
-        "hedge_shm_hits": coord.hedge_port().shm_hits(),
-        "hedge_rest_fallbacks": coord.hedge_port().rest_fallbacks(),
-    });
+async fn run_shadow(cfg: PairBasisConfig, opts: ShadowOptions) -> Result<()> {
+    let summary = run_single_shadow_with_options(cfg, opts).await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -452,10 +455,11 @@ async fn main() -> Result<()> {
         )
         .init();
     let args: Vec<String> = std::env::args().collect();
-    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --flatten-once <config.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --portfolio-check <portfolio.toml> [--state-dir ORIGINAL_DIR]\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --matrix [--samples N]";
+    let usage = "Usage:\n  pair_basis --check <config.toml>\n  pair_basis --probe <config.toml> [--samples N]\n  pair_basis --shadow <config.toml> [--duration-secs N] [--poll-ms MS] [--assume-fx-parity]\n  pair_basis --canary-preflight <config.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --canary <config.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --flatten-once <config.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --portfolio-check <portfolio.toml> [--state-dir ORIGINAL_DIR]\n  pair_basis --portfolio-shadow <portfolio.toml> [--duration-secs N] [--poll-ms MS] [--assume-fx-parity]\n  pair_basis --portfolio-preflight <portfolio.toml> --env <file> [--env <file2>] [--state-dir DIR]\n  pair_basis --portfolio-canary <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR [--poll-ms MS] [--reconcile-ms MS] [--duration-secs N] [--confirm-live-canary]\n  pair_basis --portfolio-flatten-once <portfolio.toml> --env <file> [--env <file2>] --state-dir DIR --confirm-live-canary [--reconcile-journal [--attest-unwitnessed-terminal CID --reason TICKET]]\n  pair_basis --matrix [--samples N]";
     let Some(cmd) = args.get(1).map(String::as_str) else {
         bail!("{usage}");
     };
+    validate_shadow_only_flags(&args)?;
     if let Some(opts) = flatten_options(&args)? {
         let path = &args[2];
         let report = if cmd == "--flatten-once" {
@@ -500,19 +504,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "--shadow" => {
-            let path = args.get(2).context("missing config path")?;
-            let duration_secs = args
-                .windows(2)
-                .find(|w| w[0] == "--duration-secs")
-                .and_then(|w| w[1].parse::<u64>().ok())
-                .unwrap_or(15);
-            let poll_ms = args
-                .windows(2)
-                .find(|w| w[0] == "--poll-ms")
-                .and_then(|w| w[1].parse::<u64>().ok())
-                .unwrap_or(200);
-            let cfg = load_config(path)?;
-            run_shadow(cfg, duration_secs, poll_ms).await
+            let (path, opts) = parse_shadow_args(&args, 15, 200)?;
+            let cfg = load_config(&path)?;
+            run_shadow(cfg, opts).await
         }
         "--canary-preflight" => {
             let path = args.get(2).context("missing config path")?;
@@ -594,19 +588,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "--portfolio-shadow" => {
-            let path = args.get(2).context("missing portfolio config path")?;
-            let duration_secs = args
-                .windows(2)
-                .find(|w| w[0] == "--duration-secs")
-                .and_then(|w| w[1].parse::<u64>().ok())
-                .unwrap_or(20);
-            let poll_ms = args
-                .windows(2)
-                .find(|w| w[0] == "--poll-ms")
-                .and_then(|w| w[1].parse::<u64>().ok())
-                .unwrap_or(50);
-            let cfg = load_portfolio_config(path)?;
-            let report = run_portfolio_shadow(&cfg, duration_secs, poll_ms).await?;
+            let (path, opts) = parse_shadow_args(&args, 20, 50)?;
+            let cfg = load_portfolio_config(&path)?;
+            let report = run_portfolio_shadow_with_options(&cfg, opts).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

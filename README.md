@@ -55,11 +55,16 @@ session supervision, and hedge recovery path. It supports inventory-neutral quot
 and a Lighter Core mode that hedges confirmed inventory with protected Hyperliquid
 immediate-or-cancel (IOC) orders. The basis and turnover runners — Arcus × `xyz:`
 (`arcus_xyz_basis`), Entropy or TradeXYZ × Lighter (`entropy_lighter_basis`),
-Arcus × Lighter Core (`arcus_lighter_basis`) and Arcus turnover (`arcus_rh_turnover`) —
-use the shared dispatch and journal primitives with route-specific preflight,
-reconciliation and WebSocket-first venue writes. The shadow runner replays research
-tracks without credentials.
-[Lighter entry point](src/bin/lighter_inventory_mm.rs) · [Live hedge](src/live_hedge.rs) ·
+Arcus × Lighter Core (`arcus_lighter_basis`), Arcus turnover (`arcus_rh_turnover`),
+and the exchange-agnostic single-pair and portfolio basis CLI (`pair_basis`:
+`--check`, `--probe`, `--shadow`, `--canary-preflight`, `--canary`, `--flatten-once`,
+`--portfolio-check`, `--portfolio-shadow`, `--portfolio-preflight`,
+`--portfolio-canary`, `--portfolio-flatten-once`, `--matrix`) — use the shared
+dispatch and journal primitives with route-specific preflight, reconciliation,
+explicit state-directory recovery, and WebSocket-first venue writes. The shadow
+runner replays research tracks without credentials.
+[Lighter entry point](src/bin/lighter_inventory_mm.rs) ·
+[Pair-basis entry point](src/bin/pair_basis.rs) · [Live hedge](src/live_hedge.rs) ·
 [Route implementations](src/runtime/runners/) ·
 [Shared execution core](crates/aleph-exec/src/lib.rs)
 

@@ -31,7 +31,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
-from alerts import Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
+from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
 from archive_health import archive_progress
 from telemetry_store import TelemetryStore
 
@@ -181,7 +181,7 @@ def read_quote(fd, exchange, symbol, now_ns):
                 or not all(math.isfinite(x) and x > 0 for x in (bid, bid_size, ask, ask_size))):
             return None
         age_ms = max(0, (now_ns - timestamp) // 10**6)
-        return {"state": "live" if age_ms <= 15000 else "stale", "bid": bid, "ask": ask,
+        return {"state": "live" if age_ms <= QUOTE_STALE_MS else "stale", "bid": bid, "ask": ask,
                 "mid": bid + (ask - bid) / 2, "spread_bps": (ask - bid) / (bid / 2 + ask / 2) * 10000,
                 "age_ms": age_ms}
     return None
@@ -239,7 +239,7 @@ def read_depth(
         best_bid = bids[0]["price"]
         best_ask = asks[0]["price"]
         return {
-            "state": "live" if age_ms <= 15000 else "stale",
+            "state": "live" if age_ms <= QUOTE_STALE_MS else "stale",
             "age_ms": age_ms,
             "mid": best_bid + (best_ask - best_bid) / 2,
             "spread_bps": (best_ask - best_bid) / (best_bid / 2 + best_ask / 2) * 10000,

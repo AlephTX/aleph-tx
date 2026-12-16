@@ -14,7 +14,7 @@ across all continuous WS venues in the Aleph lakehouse:
 Supports dynamic Hive campaign discovery across full Aleph W01-W25 history:
   - `full_dev`: Crypto `w01..w20 ex w08` (19w ~195h, includes `w03`), RWA `w01..w20` (15w ~154h), BULK `w01..w20` (20w)
   - `holdout`:  Crypto `w21..w25` (5w ~51h), RWA `w21, w23..w25` (4w ~41h), BULK `w21..w25` (5w)
-  - `selection_dev`: `w18..w21`
+  - `selection_dev`: `w18..w20` (disjoint from `holdout` `w21..w25`)
 
 Includes UTC Session-Gated Ablation (`all_hours` vs `quiet_sessions_only`: `overnight_asia + us_extended`
 vs `us_rth` for RWA; causal trailing low-vol quartile Q25 gating for Crypto), window-level regime
@@ -50,6 +50,15 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
+from lakehouse_grid import (  # noqa: E402
+    classify_track03_evaluation,
+    collect_campaign_ids,
+    discover_track03_campaigns,
+    parse_cli_windows_arg,
+    resolve_track03_windows,
+    validate_imported_track03_artifact,
+    window_range,
+)
 from track03_sim_kernel import (  # noqa: E402
     admit_reference_books,
     normalize_public_trade,
@@ -81,6 +90,15 @@ DEFAULT_REGIME_CUTOFFS: dict[str, tuple[float, float]] = {
 
 _CAMPAIGN_RE = re.compile(r"^tokyo-(crypto|rwa|bulk)-.+-w(\d+)$")
 
+MULTIVENUE_SPLIT_WINDOWS: dict[str, tuple[str, ...]] = {
+    "selection_dev": window_range(18, 20),
+    "full_dev": window_range(1, 20),
+    "holdout": window_range(21, 25),
+    "all": window_range(1, 25),
+}
+MULTIVENUE_DEV_SPLITS: tuple[str, ...] = ("selection_dev", "full_dev")
+MULTIVENUE_DEV_WINDOWS: tuple[str, ...] = window_range(1, 20)
+
 # Canonical fallback map for offline/test lookups; live runs use dynamic `discover_campaigns()`.
 CANONICAL_WINDOWS: dict[str, dict[str, dict[str, dict[str, str]]]] = {
     "selection_dev": {
@@ -98,11 +116,6 @@ CANONICAL_WINDOWS: dict[str, dict[str, dict[str, dict[str, str]]]] = {
             "crypto": {"campaign_id": "tokyo-crypto-20261123T163004Z-w20", "utc_date": "2026-11-23"},
             "rwa": {"campaign_id": "tokyo-rwa-20261123T162953Z-w20", "utc_date": "2026-11-23"},
             "bulk": {"campaign_id": "tokyo-bulk-20261123T162949Z-w20", "utc_date": "2026-11-23"},
-        },
-        "w21": {
-            "crypto": {"campaign_id": "tokyo-crypto-20261124T024504Z-w21", "utc_date": "2026-11-24"},
-            "rwa": {"campaign_id": "tokyo-rwa-20261124T024453Z-w21", "utc_date": "2026-11-24"},
-            "bulk": {"campaign_id": "tokyo-bulk-20261124T024449Z-w21", "utc_date": "2026-11-24"},
         },
     },
     "holdout": {
@@ -1419,45 +1432,55 @@ def discover_campaigns(
     split: str,
     window_ids: Sequence[str] | None = None,
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Dynamically discover `tokyo-{crypto,rwa,bulk}-*-w*` Hive campaigns across W01-W25."""
-    root = lakehouse_dir / "parquet" / "bbo_quotes" / "collector_region=tokyo"
-    discovered: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-    for d_str in glob.glob(str(root / "venue=*" / "utc_date=*" / "campaign_id=tokyo-*")):
-        p = Path(d_str)
-        cid = p.name.split("campaign_id=", 1)[-1]
-        m = _CAMPAIGN_RE.match(cid)
-        if not m:
-            continue
-        stream_kind, win_num_str = m.group(1), m.group(2)
-        win_num = int(win_num_str)
-        win_id = f"w{win_num:02d}"
-        utc_date = p.parent.name.split("utc_date=", 1)[-1]
-        entry = discovered[win_id].get(stream_kind)
-        if entry is None or utc_date < entry["utc_date"]:
-            discovered[win_id][stream_kind] = {"campaign_id": cid, "utc_date": utc_date, "win_num": win_num}
+    """Dynamically discover `tokyo-{crypto,rwa,bulk}-*-w*` Hive campaigns strictly within split bounds (W01-W25)."""
+    return discover_track03_campaigns(
+        lakehouse_dir,
+        split,
+        window_ids,
+        split_windows=MULTIVENUE_SPLIT_WINDOWS,
+        max_window_num=25,
+        campaign_re=_CAMPAIGN_RE,
+    )
 
-    def _keep_win(win_id: str, stream_kind: str, win_num: int) -> bool:
-        if window_ids:
-            return win_id in set(window_ids)
-        if split == "full_dev":
-            return 1 <= win_num <= 20
-        if split == "holdout":
-            return 21 <= win_num <= 25
-        if split == "selection_dev":
-            return 18 <= win_num <= 21
-        if split == "all":
-            return 1 <= win_num <= 25
-        raise ValueError(f"Unsupported split {split!r}")
 
-    out: dict[str, dict[str, dict[str, str]]] = {}
-    for win_id in sorted(discovered.keys(), key=_window_sort_key):
-        kinds_out: dict[str, dict[str, str]] = {}
-        for skind, info in discovered[win_id].items():
-            if _keep_win(win_id, skind, int(info["win_num"])):
-                kinds_out[skind] = {"campaign_id": info["campaign_id"], "utc_date": info["utc_date"]}
-        if kinds_out:
-            out[win_id] = kinds_out
+def _validate_regime_thresholds_values(raw: Any) -> dict[str, tuple[float, float]]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("regime_thresholds must be a non-empty object")
+    out: dict[str, tuple[float, float]] = {}
+    for key, pair in raw.items():
+        if not isinstance(key, str) or "|" not in key:
+            raise ValueError(f"Invalid regime_thresholds key: {key!r}")
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f"Invalid regime_thresholds entry for {key!r}: {pair!r}")
+        calm, ext = float(pair[0]), float(pair[1])
+        if not (math.isfinite(calm) and math.isfinite(ext)) or calm < 0.0 or ext <= calm:
+            raise ValueError(
+                f"Invalid regime_thresholds bounds for {key!r}: expected finite 0 <= calm < ext, got {(calm, ext)!r}"
+            )
+        out[key] = (calm, ext)
     return out
+
+
+def load_validated_regime_thresholds(
+    path: Path,
+    *,
+    eval_split: str,
+    eval_windows: Sequence[str],
+) -> tuple[dict[str, tuple[float, float]], dict[str, Any]]:
+    """Load and validate frozen dev regime thresholds & provenance before applying to evaluation."""
+    src = json.loads(path.read_text(encoding="utf-8"))
+    provenance = validate_imported_track03_artifact(
+        src,
+        expected_schema="track03_multivenue_turnover_v2",
+        dev_splits=MULTIVENUE_DEV_SPLITS,
+        allowed_dev_windows=MULTIVENUE_DEV_WINDOWS,
+        eval_split=eval_split,
+        eval_windows=eval_windows,
+        provenance_key="regime_thresholds_provenance",
+        artifact_label="regime_thresholds_from",
+    )
+    thresholds = _validate_regime_thresholds_values(src.get("regime_thresholds"))
+    return thresholds, provenance
 
 
 def _campaign_parquet_files(
@@ -1776,15 +1799,27 @@ def run_duckdb_multivenue_eval(
     include_bulk_diagnostic: bool = True,
     rebate_bps: float = 0.0,
     regime_thresholds: dict[str, tuple[float, float]] | None = None,
+    regime_thresholds_provenance: dict[str, Any] | None = None,
     fee_evidence_path: Path | None = None,
     arcus_fee_tier: str = "level_0",
 ) -> dict[str, Any]:
     """Run read-only DuckDB `:memory:` multi-venue Crypto + RWA evaluation with per-window GC."""
-    import duckdb  # Lazy import so stdlib-only CI never needs duckdb at module top level
+    requested_windows = list(
+        resolve_track03_windows(
+            split,
+            window_ids,
+            split_windows=MULTIVENUE_SPLIT_WINDOWS,
+            max_window_num=25,
+        )
+    )
+    if regime_thresholds is not None:
+        regime_thresholds = _validate_regime_thresholds_values(regime_thresholds)
 
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
     if not selected_windows:
         raise ValueError(f"No campaigns discovered under {lakehouse_dir} for split={split!r}")
+
+    import duckdb  # Lazy import after strict split/window validation and discovery
 
     targets, fee_prov = build_targets_with_provenance(
         include_bulk_diagnostic=include_bulk_diagnostic,
@@ -2056,18 +2091,33 @@ def run_duckdb_multivenue_eval(
     eff_thresholds = (
         regime_thresholds
         if regime_thresholds is not None
-        else (compute_regime_thresholds_from_rows(rows_out) if split in ("full_dev", "selection_dev") else None)
+        else (compute_regime_thresholds_from_rows(rows_out) if split in MULTIVENUE_DEV_SPLITS else None)
     )
+    campaigns = collect_campaign_ids(selected_windows)
+    eff_thresholds_prov = regime_thresholds_provenance
+    if eff_thresholds_prov is None and eff_thresholds is not None and split in MULTIVENUE_DEV_SPLITS:
+        eff_thresholds_prov = {
+            "source_schema": "track03_multivenue_turnover_v2",
+            "training_split": split,
+            "training_windows": list(selected_windows.keys()),
+            "training_campaigns": campaigns,
+            "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:arcus_fee_tier={arcus_fee_tier}",
+        }
     summary = annotate_and_aggregate_turnover(rows_out, regime_thresholds=eff_thresholds)
 
     return {
         "schema": "track03_multivenue_turnover_v2",
         "venue_capability_snapshot_version": VENUE_CAPABILITY_SNAPSHOT_VERSION,
+        "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:arcus_fee_tier={arcus_fee_tier}",
         "fee_provenance": fee_prov,
         "split": split,
+        "evaluation_class": classify_track03_evaluation(split, dev_splits=MULTIVENUE_DEV_SPLITS),
+        "requested_windows": requested_windows if window_ids is not None else None,
         "rebate_bps": rebate_bps,
         "windows": selected_windows,
+        "campaigns": campaigns,
         "regime_thresholds": eff_thresholds,
+        "regime_thresholds_provenance": eff_thresholds_prov,
         "targets": [dataclasses.asdict(t) for t in active_targets],
         "rows": rows_out,
         "summary": summary,
@@ -2150,7 +2200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--split",
         choices=("full_dev", "holdout", "selection_dev", "all"),
         default="holdout",
-        help="Window split (`full_dev` w01-w20, `holdout` w21-w25, `selection_dev` w18-w21, `all` w01-w25)",
+        help="Window split (`full_dev` w01-w20, `holdout` w21-w25, `selection_dev` w18-w20, `all` w01-w25)",
     )
     ap.add_argument("--windows", type=str, default=None, help="Comma-separated window IDs within --split")
     ap.add_argument("--domains", type=str, default="crypto,rwa", help="Comma-separated domains (crypto,rwa)")
@@ -2188,13 +2238,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.rebate_bps < 0.0 or not math.isfinite(args.rebate_bps):
         ap.error("--rebate-bps must be finite and >= 0")
 
-    frozen_thresholds: dict[str, tuple[float, float]] | None = None
-    if args.regime_thresholds_from:
-        src = json.loads(args.regime_thresholds_from.read_text(encoding="utf-8"))
-        raw_thr = src.get("regime_thresholds") or {}
-        frozen_thresholds = {str(k): (float(v[0]), float(v[1])) for k, v in raw_thr.items()}
+    win_list = parse_cli_windows_arg(args.windows)
+    eval_windows = resolve_track03_windows(
+        args.split,
+        win_list,
+        split_windows=MULTIVENUE_SPLIT_WINDOWS,
+        max_window_num=25,
+    )
 
-    win_list = [w.strip() for w in args.windows.split(",") if w.strip()] if args.windows else None
+    frozen_thresholds: dict[str, tuple[float, float]] | None = None
+    frozen_thresholds_prov: dict[str, Any] | None = None
+    if args.regime_thresholds_from:
+        frozen_thresholds, frozen_thresholds_prov = load_validated_regime_thresholds(
+            args.regime_thresholds_from,
+            eval_split=args.split,
+            eval_windows=eval_windows,
+        )
+
     dom_list = [d.strip() for d in args.domains.split(",") if d.strip()]
     ven_list = [v.strip() for v in args.venues.split(",") if v.strip()] if args.venues else None
     sym_list = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
@@ -2211,6 +2271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_bulk_diagnostic=not args.no_bulk,
         rebate_bps=args.rebate_bps,
         regime_thresholds=frozen_thresholds,
+        regime_thresholds_provenance=frozen_thresholds_prov,
         fee_evidence_path=args.fee_evidence,
         arcus_fee_tier=args.arcus_fee_tier,
     )

@@ -571,4 +571,31 @@ pub(crate) fn current_fx_quote(
 }
 
 #[cfg(test)]
+impl PegSnapshot {
+    pub(crate) fn record_test_trade(
+        &mut self,
+        slot: usize,
+        source_ms: u64,
+        price: f64,
+        id: u64,
+        now_ms: u64,
+    ) {
+        self.slots[slot].observe(
+            Some(Trade {
+                source_ms,
+                price,
+                fair_price: price,
+                id,
+            }),
+            now_ms,
+            TailRiskConfig::default().max_future_skew_ms,
+        );
+    }
+
+    pub(crate) fn record_test_unavailable(&mut self, slot: usize, now_ms: u64) {
+        self.slots[slot].observe(None, now_ms, TailRiskConfig::default().max_future_skew_ms);
+    }
+}
+
+#[cfg(test)]
 mod tests;

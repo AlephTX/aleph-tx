@@ -4,10 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 
 	"github.com/AlephTX/aleph-tx/feeder/shm"
-	"github.com/tidwall/gjson"
 )
 
 const maxLighterBookLevels = 10_000
@@ -76,21 +74,6 @@ func validBookLevelBytes(priceBytes, sizeBytes []byte) (shm.PriceLevel, error) {
 		return shm.PriceLevel{}, errInvalidBookPrice
 	}
 	size, err := parseFloatBytes(sizeBytes)
-	if err != nil {
-		return shm.PriceLevel{}, errInvalidBookSize
-	}
-	if err := validBookLevelPriceSize(price, size); err != nil {
-		return shm.PriceLevel{}, err
-	}
-	return shm.PriceLevel{Price: price, Size: size}, nil
-}
-
-func validBookLevel(level gjson.Result) (shm.PriceLevel, error) {
-	price, err := strconv.ParseFloat(level.Get("price").String(), 64)
-	if err != nil {
-		return shm.PriceLevel{}, errInvalidBookPrice
-	}
-	size, err := strconv.ParseFloat(level.Get("size").String(), 64)
 	if err != nil {
 		return shm.PriceLevel{}, errInvalidBookSize
 	}
@@ -206,50 +189,6 @@ func (b *lighterBook) applyParsed(parsed *lighterParsedBook, snapshot bool) (boo
 	return b.finishApply(parsed.meta, snapshot)
 }
 
-func (b *lighterBook) apply(book gjson.Result, snapshot bool) (bool, error) {
-	nonce := book.Get("nonce")
-	beginNonce := book.Get("begin_nonce")
-	lastUpdatedAt := book.Get("last_updated_at")
-	offset := book.Get("offset")
-	meta := lighterBookMeta{
-		hasNonce:         nonce.Exists(),
-		nonce:            nonce.Int(),
-		nonceRaw:         []byte(nonce.Raw),
-		hasBeginNonce:    beginNonce.Exists(),
-		beginNonce:       beginNonce.Int(),
-		beginNonceRaw:    []byte(beginNonce.Raw),
-		hasOffset:        offset.Exists(),
-		offset:           offset.Int(),
-		hasLastUpdatedAt: lastUpdatedAt.Exists(),
-		lastUpdatedAt:    lastUpdatedAt.Int(),
-	}
-	skip, err := b.validateHeader(meta, snapshot)
-	if err != nil || skip {
-		return false, err
-	}
-	bids, asks := book.Get("bids"), book.Get("asks")
-	// Validate the whole message before changing either side.
-	for _, side := range []gjson.Result{bids, asks} {
-		if !side.IsArray() {
-			return false, errBookSideNotArray
-		}
-		var parseErr error
-		side.ForEach(func(_, level gjson.Result) bool {
-			_, parseErr = validBookLevel(level)
-			return parseErr == nil
-		})
-		if parseErr != nil {
-			return false, parseErr
-		}
-	}
-	if snapshot {
-		b.bids, b.asks = b.bids[:0], b.asks[:0]
-	}
-	b.bids = updateBookSide(b.bids, bids, true)
-	b.asks = updateBookSide(b.asks, asks, false)
-	return b.finishApply(meta, snapshot)
-}
-
 func searchBookLevel(levels []shm.PriceLevel, price float64, descending bool) int {
 	lo, hi := 0, len(levels)
 	for lo < hi {
@@ -286,15 +225,6 @@ func applyBookLevel(levels []shm.PriceLevel, level shm.PriceLevel, descending bo
 		copy(levels[i+1:], levels[i:])
 		levels[i] = level
 	}
-	return levels
-}
-
-func updateBookSide(levels []shm.PriceLevel, updates gjson.Result, descending bool) []shm.PriceLevel {
-	updates.ForEach(func(_, raw gjson.Result) bool {
-		level, _ := validBookLevel(raw) // Entire frame was validated before mutation.
-		levels = applyBookLevel(levels, level, descending)
-		return true
-	})
 	return levels
 }
 

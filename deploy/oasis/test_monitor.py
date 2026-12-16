@@ -1410,5 +1410,53 @@ class ResearchCoverageEndpointTest(unittest.TestCase):
                 thread.join(timeout=2)
 
 
+class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
+    def test_read_quote_and_read_depth_reuse_quote_stale_ms_boundaries(self) -> None:
+        from alerts import QUOTE_STALE_MS
+
+        self.assertEqual(monitor.QUOTE_STALE_MS, QUOTE_STALE_MS)
+        self.assertEqual(QUOTE_STALE_MS, 15_000)
+        now_ns = 1_700_000_000_000 * 1_000_000
+        exchange, symbol = 7, 0
+        bbo_hdr = monitor.NUM_SYMBOLS * 8
+        bbo_off = bbo_hdr + (symbol * monitor.NUM_EXCHANGES + exchange) * monitor.BBO.size
+        depth_off = monitor.DEPTH_HEADER_SIZE + (symbol * monitor.NUM_EXCHANGES + exchange) * monitor.DEPTH_SLOT.size
+
+        with tempfile.TemporaryDirectory() as td:
+            bbo_path = Path(td) / "bbo.shm"
+            depth_path = Path(td) / "depth.shm"
+            for age_ms, expected in ((14_999, "live"), (15_000, "live"), (15_001, "stale")):
+                ts_ns = now_ns - age_ms * 1_000_000
+
+                bbo_buf = bytearray(bbo_off + monitor.BBO.size)
+                monitor.BBO.pack_into(bbo_buf, bbo_off, 2, 1, exchange, symbol, ts_ns, 100.0, 5.0, 100.2, 4.0)
+                bbo_path.write_bytes(bbo_buf)
+
+                depth_buf = bytearray(max(depth_off + monitor.DEPTH_SLOT.size, monitor.DEPTH_MAGIC_OFFSET + 16))
+                depth_buf[monitor.DEPTH_MAGIC_OFFSET : monitor.DEPTH_MAGIC_OFFSET + 16] = monitor.DEPTH_MAGIC_V12
+                levels = [100.0, 5.0] + [0.0] * 8 + [100.2, 4.0] + [0.0] * 8
+                monitor.DEPTH_SLOT.pack_into(depth_buf, depth_off, 2, exchange, symbol, 0, ts_ns, *levels)
+                depth_path.write_bytes(depth_buf)
+
+                bbo_fd = os.open(bbo_path, os.O_RDONLY)
+                depth_fd = os.open(depth_path, os.O_RDONLY)
+                try:
+                    with self.subTest(kind="read_quote", age_ms=age_ms):
+                        q = monitor.read_quote(bbo_fd, exchange, symbol, now_ns)
+                        self.assertIsNotNone(q)
+                        assert q is not None
+                        self.assertEqual(q["state"], expected)
+                        self.assertEqual(q["age_ms"], age_ms)
+                    with self.subTest(kind="read_depth", age_ms=age_ms):
+                        d = monitor.read_depth(depth_fd, exchange, symbol, now_ns)
+                        self.assertIsNotNone(d)
+                        assert d is not None
+                        self.assertEqual(d["state"], expected)
+                        self.assertEqual(d["age_ms"], age_ms)
+                finally:
+                    os.close(bbo_fd)
+                    os.close(depth_fd)
+
+
 if __name__ == "__main__":
     unittest.main()

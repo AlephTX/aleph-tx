@@ -35,9 +35,10 @@ import os
 import re
 import sys
 from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -50,6 +51,15 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
 )
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
+from lakehouse_grid import (  # noqa: E402
+    classify_track03_evaluation,
+    collect_campaign_ids,
+    discover_track03_campaigns,
+    parse_cli_windows_arg,
+    resolve_track03_windows,
+    validate_imported_track03_artifact,
+    window_range,
+)
 from track03_sim_kernel import (  # noqa: E402
     activate_resting_arrivals,
     admit_reference_books,
@@ -1766,53 +1776,87 @@ def _window_sort_key(win_id: str) -> tuple[int, str]:
     return (int(m.group(1)) if m else 9999, win_id)
 
 
+FULL_UNIVERSE_SPLIT_WINDOWS: dict[str, tuple[str, ...]] = {
+    "selection_dev": window_range(1, 20),
+    "holdout": window_range(21, 25),
+    "w26_oos": ("w26",),
+    "all": window_range(1, 26),
+}
+FULL_UNIVERSE_DEV_SPLITS: tuple[str, ...] = ("selection_dev",)
+FULL_UNIVERSE_DEV_WINDOWS: tuple[str, ...] = window_range(1, 20)
+
+
 def discover_campaigns(
     lakehouse_dir: Path,
     split: str,
     window_ids: Sequence[str] | None = None,
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Dynamically discover `tokyo-{crypto,rwa}-*-w*` Hive campaigns strictly within W01-W26."""
-    root = lakehouse_dir / "parquet" / "bbo_quotes" / "collector_region=tokyo"
-    discovered: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-    for d_str in glob.glob(str(root / "venue=*" / "utc_date=*" / "campaign_id=tokyo-*")):
-        p = Path(d_str)
-        cid = p.name.split("campaign_id=", 1)[-1]
-        m = _CAMPAIGN_RE.match(cid)
-        if not m:
-            continue
-        stream_kind, win_num_str = m.group(1), m.group(2)
-        win_num = int(win_num_str)
-        if win_num < 1 or win_num > 26:
-            # Explicitly exclude w27, w28, or beyond!
-            continue
-        win_id = f"w{win_num:02d}"
-        utc_date = p.parent.name.split("utc_date=", 1)[-1]
-        entry = discovered[win_id].get(stream_kind)
-        if entry is None or utc_date < entry["utc_date"]:
-            discovered[win_id][stream_kind] = {"campaign_id": cid, "utc_date": utc_date, "win_num": win_num}
+    """Dynamically discover `tokyo-{crypto,rwa}-*-w*` Hive campaigns strictly within split bounds (W01-W26)."""
+    return discover_track03_campaigns(
+        lakehouse_dir,
+        split,
+        window_ids,
+        split_windows=FULL_UNIVERSE_SPLIT_WINDOWS,
+        max_window_num=26,
+        campaign_re=_CAMPAIGN_RE,
+    )
 
-    def _keep_win(win_num: int) -> bool:
-        if window_ids:
-            return f"w{win_num:02d}" in set(window_ids)
-        if split == "selection_dev":
-            return 1 <= win_num <= 20
-        if split == "holdout":
-            return 21 <= win_num <= 25
-        if split == "w26_oos":
-            return win_num == 26
-        if split == "all":
-            return 1 <= win_num <= 26
-        raise ValueError(f"Unsupported split {split!r}")
 
-    out: dict[str, dict[str, dict[str, str]]] = {}
-    for win_id in sorted(discovered.keys(), key=_window_sort_key):
-        kinds_out: dict[str, dict[str, str]] = {}
-        for skind, info in discovered[win_id].items():
-            if _keep_win(int(info["win_num"])):
-                kinds_out[skind] = {"campaign_id": info["campaign_id"], "utc_date": info["utc_date"]}
-        if kinds_out:
-            out[win_id] = kinds_out
+def _validate_top_tier_map(raw: Any) -> dict[str, list[str]]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("top-tier universe mapping must be a non-empty object")
+    out: dict[str, list[str]] = {}
+    for venue, val in raw.items():
+        if not isinstance(venue, str) or venue not in VENUE_SYMBOL_MAP:
+            raise ValueError(f"Unknown venue in top-tier universe: {venue!r}")
+        if isinstance(val, dict):
+            rule = val.get("rule")
+            if rule is not None:
+                if not isinstance(rule, dict):
+                    raise ValueError(f"Invalid top-tier rule for {venue!r}")
+                max_cost = float(rule.get("max_cost_usd_per_m", float("nan")))
+                min_win = rule.get("min_windows")
+                if not math.isfinite(max_cost) or max_cost <= 0.0:
+                    raise ValueError(f"Invalid top-tier max_cost_usd_per_m for {venue!r}: {max_cost!r}")
+                if not isinstance(min_win, int) or isinstance(min_win, bool) or min_win < 1:
+                    raise ValueError(f"Invalid top-tier min_windows for {venue!r}: {min_win!r}")
+            syms = val.get("selected_symbols")
+        else:
+            syms = val
+        if not isinstance(syms, (list, tuple)) or not syms:
+            raise ValueError(f"Top-tier selected_symbols for {venue!r} must be a non-empty list")
+        valid_venue_syms = set(VENUE_SYMBOL_MAP[venue].keys())
+        cleaned: list[str] = []
+        for s in syms:
+            if not isinstance(s, str) or s not in valid_venue_syms:
+                raise ValueError(f"Invalid symbol {s!r} for venue {venue!r} in top-tier universe")
+            if s not in cleaned:
+                cleaned.append(s)
+        out[venue] = cleaned
     return out
+
+
+def load_validated_top_tier_universe(
+    path: Path,
+    *,
+    eval_split: str,
+    eval_windows: Sequence[str],
+) -> tuple[dict[str, list[str]], dict[str, Any]]:
+    """Load and validate Stage A (or re-exported Stage B) top-tier universe selection & provenance."""
+    src = json.loads(path.read_text(encoding="utf-8"))
+    provenance = validate_imported_track03_artifact(
+        src,
+        expected_schema="track03_full_universe_speedbump_v1",
+        dev_splits=FULL_UNIVERSE_DEV_SPLITS,
+        allowed_dev_windows=FULL_UNIVERSE_DEV_WINDOWS,
+        eval_split=eval_split,
+        eval_windows=eval_windows,
+        provenance_key="top_tier_provenance",
+        artifact_label="top_tier_from",
+    )
+    raw_tt = src.get("top_tier_discovery") if src.get("top_tier_discovery") is not None else src.get("top_tier_used")
+    top_tier_map = _validate_top_tier_map(raw_tt)
+    return top_tier_map, provenance
 
 
 def _campaign_parquet_files(
@@ -2129,7 +2173,7 @@ def compute_multiple_testing_summary(
 def summarize_cohorts(
     rows: Sequence[dict[str, Any]],
     *,
-    top_tier_by_venue: dict[str, Sequence[str]] | None = None,
+    top_tier_by_venue: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Summarize Legacy 5-RWA (incl/ex-NVDA), Full 18/19-Market Universe, Top-Tier Universe, and Crypto."""
     active = [r for r in rows if not r.get("skipped")]
@@ -2499,11 +2543,23 @@ def run_duckdb_eval(
     rebate_bps: float = 0.0,
     fee_evidence_path: Path | None = None,
     param_overrides: dict[str, dict[str, Any]] | None = None,
-    top_tier_by_venue: dict[str, Sequence[str]] | None = None,
+    top_tier_by_venue: Mapping[str, Sequence[str]] | None = None,
+    top_tier_provenance: dict[str, Any] | None = None,
     max_workers: int = 1,
     allow_wp0_frozen: bool = False,
 ) -> dict[str, Any]:
     """Run read-only DuckDB `:memory:` evaluation across W01-W26 full 18/19-market universe."""
+    requested_windows = list(
+        resolve_track03_windows(
+            split,
+            window_ids,
+            split_windows=FULL_UNIVERSE_SPLIT_WINDOWS,
+            max_window_num=26,
+        )
+    )
+    if top_tier_by_venue is not None:
+        top_tier_by_venue = _validate_top_tier_map(top_tier_by_venue)
+
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
     if not selected_windows:
         raise ValueError(f"No campaigns discovered under {lakehouse_dir} for split={split!r}")
@@ -2594,18 +2650,33 @@ def run_duckdb_eval(
                     rows_out, cohort_filter=union_tt
                 )
 
+    campaigns = collect_campaign_ids(selected_windows)
+    eff_top_tier_prov = top_tier_provenance
+    if eff_top_tier_prov is None and top_tier_discovery is not None:
+        eff_top_tier_prov = {
+            "source_schema": "track03_full_universe_speedbump_v1",
+            "training_split": split,
+            "training_windows": list(selected_windows.keys()),
+            "training_campaigns": campaigns,
+            "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:mode={mode}",
+        }
+
     return {
         "schema": "track03_full_universe_speedbump_v1",
         "mode": mode,
         "wp0_freeze_list": dict(WP0_STOP_RESEARCH_FREEZE_LIST),
         "wp0_excluded_targets": fee_prov.get("wp0_excluded_targets", []),
         "venue_capability_snapshot_version": VENUE_CAPABILITY_SNAPSHOT_VERSION,
+        "config_source": f"{VENUE_CAPABILITY_SNAPSHOT_VERSION}:mode={mode}",
         "fee_provenance": fee_prov,
         "split": split,
+        "evaluation_class": classify_track03_evaluation(split, dev_splits=FULL_UNIVERSE_DEV_SPLITS),
+        "requested_windows": requested_windows if window_ids is not None else None,
         "rebate_bps": rebate_bps,
         "latency_triples": [list(t) for t in latency_triples],
         "frozen_stage_b_params": FROZEN_STAGE_B_PARAMS if mode == "stage-b" else None,
         "windows": selected_windows,
+        "campaigns": campaigns,
         "invariants": {
             "non_flat_count": non_flat_count,
             "max_gross_err": max_gross_err,
@@ -2615,6 +2686,7 @@ def run_duckdb_eval(
         "targets": [dataclasses.asdict(t) for t in targets],
         "top_tier_discovery": top_tier_discovery,
         "top_tier_used": eff_top_tier,
+        "top_tier_provenance": eff_top_tier_prov,
         "cohorts": cohorts,
         "multiple_testing": multiple_testing,
         "rows": rows_out,
@@ -2703,17 +2775,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.rebate_bps < 0.0 or not math.isfinite(args.rebate_bps):
         ap.error("--rebate-bps must be finite and >= 0")
 
-    top_tier_map: dict[str, list[str]] | None = None
-    if args.top_tier_from:
-        src = json.loads(args.top_tier_from.read_text(encoding="utf-8"))
-        raw_tt = src.get("top_tier_discovery") or src.get("top_tier_used") or {}
-        if isinstance(raw_tt, dict):
-            top_tier_map = {
-                str(v): list(val["selected_symbols"]) if isinstance(val, dict) else list(val)
-                for v, val in raw_tt.items()
-            }
+    win_list = parse_cli_windows_arg(args.windows)
+    eval_windows = resolve_track03_windows(
+        args.split,
+        win_list,
+        split_windows=FULL_UNIVERSE_SPLIT_WINDOWS,
+        max_window_num=26,
+    )
 
-    win_list = [w.strip() for w in args.windows.split(",") if w.strip()] if args.windows else None
+    top_tier_map: dict[str, list[str]] | None = None
+    top_tier_prov: dict[str, Any] | None = None
+    if args.top_tier_from:
+        top_tier_map, top_tier_prov = load_validated_top_tier_universe(
+            args.top_tier_from,
+            eval_split=args.split,
+            eval_windows=eval_windows,
+        )
+
     dom_list = [d.strip() for d in args.domains.split(",") if d.strip()]
     ven_list = [v.strip() for v in args.venues.split(",") if v.strip()]
     sym_list = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
@@ -2733,6 +2811,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rebate_bps=args.rebate_bps,
         fee_evidence_path=args.fee_evidence,
         top_tier_by_venue=top_tier_map,
+        top_tier_provenance=top_tier_prov,
         max_workers=args.max_workers,
         allow_wp0_frozen=args.allow_wp0_frozen,
     )

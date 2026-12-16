@@ -387,12 +387,6 @@ impl PairBasisConfig {
                 "timeout_exit_min_edge_bp must be finite and in [-100, exit_bp]"
             );
         }
-        ensure!(
-            self.spread_cost_entry_coeff.is_finite()
-                && (0.0..=5.0).contains(&self.spread_cost_entry_coeff),
-            "spread_cost_entry_coeff must be finite and in [0, 5]"
-        );
-        self.toxicity_guard.validate()?;
         Ok(audit)
     }
 
@@ -638,14 +632,11 @@ mod toxicity_wiring_tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn toxicity_guard_and_spread_surcharge_block_toxic_entries_while_exempting_exits() {
-        let primary = mk_spec(VenueKind::TradeXyz, "xyz:NVDA");
-        let hedge = mk_spec(VenueKind::Entropy, "io:NVDA");
-        let cfg = PairBasisConfig {
-            pair_id: "nvda_tox".to_owned(),
-            primary: primary.clone(),
-            hedge: hedge.clone(),
+    fn mk_cfg(pair_id: &str) -> PairBasisConfig {
+        PairBasisConfig {
+            pair_id: pair_id.to_owned(),
+            primary: mk_spec(VenueKind::TradeXyz, "xyz:NVDA"),
+            hedge: mk_spec(VenueKind::Entropy, "io:NVDA"),
             entry_bp: 10.0,
             exit_bp: 0.0,
             max_entry_bp: 80.0,
@@ -677,18 +668,25 @@ mod toxicity_wiring_tests {
             exit_taper_start_ms: None,
             exit_taper_floor_bp: None,
             timeout_exit_min_edge_bp: None,
-            spread_cost_entry_coeff: 0.5,
-            toxicity_guard: BasisToxicityGuardConfig {
-                enabled: true,
-                max_entry_primary_age_ms: 1_000,
-                max_entry_hedge_age_ms: 1_000,
-                max_entry_combined_spread_bps: 20.0,
-                jump_window_ms: 3_000,
-                max_hedge_abs_move_bps: 15.0,
-            },
+            spread_cost_entry_coeff: 0.0,
+            toxicity_guard: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn toxicity_guard_and_spread_surcharge_block_toxic_entries_while_exempting_exits() {
+        let mut cfg = mk_cfg("nvda_tox");
+        cfg.spread_cost_entry_coeff = 0.5;
+        cfg.toxicity_guard = BasisToxicityGuardConfig {
+            enabled: true,
+            max_entry_primary_age_ms: 1_000,
+            max_entry_hedge_age_ms: 1_000,
+            max_entry_combined_spread_bps: 20.0,
+            jump_window_ms: 3_000,
+            max_hedge_abs_move_bps: 15.0,
         };
-        let p = SimVenuePort::new(primary, 200.0).unwrap();
-        let h = SimVenuePort::new(hedge, 200.0).unwrap();
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
         let mut coord =
             PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400.0, 20_000, None).unwrap();
         let t0 = 1_700_000_000_000_u64;
@@ -732,6 +730,44 @@ mod toxicity_wiring_tests {
         assert!(
             matches!(exited, PairStepOutcome::PairedExecuted { kind: "exit", .. }),
             "{exited:?}"
+        );
+    }
+
+    #[test]
+    fn pair_basis_validate_delegates_core_spread_and_toxicity_and_keeps_pair_checks() {
+        for ok_coeff in [0.0, 2.5, 5.0] {
+            let mut c = mk_cfg("val_ok");
+            c.spread_cost_entry_coeff = ok_coeff;
+            assert!(c.validate().is_ok(), "coeff={ok_coeff}");
+        }
+        for bad_coeff in [f64::NAN, f64::INFINITY, -0.01, 5.01] {
+            let mut c = mk_cfg("val_bad_coeff");
+            c.spread_cost_entry_coeff = bad_coeff;
+            c.daily_loss_limit_pct = 2.0; // core error must precede pair-specific check
+            let err = c.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("spread_cost_entry_coeff"),
+                "{bad_coeff}: {err}"
+            );
+        }
+        let mut bad_tox = mk_cfg("val_bad_tox");
+        bad_tox.toxicity_guard = BasisToxicityGuardConfig {
+            enabled: true,
+            max_entry_combined_spread_bps: -1.0,
+            ..Default::default()
+        };
+        bad_tox.daily_loss_limit_pct = 2.0;
+        let err = bad_tox.validate().unwrap_err().to_string();
+        assert!(err.contains("toxicity"), "{err}");
+
+        let mut bad_pair = mk_cfg("val_bad_pair");
+        bad_pair.orphan_unwind_slippage_bps = 5.0; // < slippage_bps (8.0)
+        assert!(
+            bad_pair
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("orphan_unwind_slippage_bps")
         );
     }
 }

@@ -151,3 +151,104 @@ fn pair_basis_write_modes_require_one_explicit_state_dir() {
         }
     }
 }
+
+#[test]
+fn assume_fx_parity_is_shadow_only_and_rejected_by_all_other_modes() {
+    let mk_args = |cmd: &str, rest: &[&str]| -> Vec<String> {
+        ["pair_basis", cmd]
+            .into_iter()
+            .chain(rest.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    for (mode, def_dur, def_poll) in [
+        ("--shadow", 15_u64, 200_u64),
+        ("--portfolio-shadow", 20, 50),
+    ] {
+        let (path, opts) = parse_shadow_args(&mk_args(mode, &["cfg.toml"]), def_dur, def_poll)
+            .expect("default shadow args");
+        assert_eq!(path, "cfg.toml");
+        assert_eq!(
+            opts,
+            ShadowOptions {
+                duration_secs: def_dur,
+                poll_ms: def_poll,
+                assume_fx_parity: false,
+            }
+        );
+
+        let (path2, opts2) = parse_shadow_args(
+            &mk_args(
+                mode,
+                &[
+                    "cfg.toml",
+                    "--duration-secs",
+                    "5",
+                    "--poll-ms",
+                    "100",
+                    "--assume-fx-parity",
+                ],
+            ),
+            def_dur,
+            def_poll,
+        )
+        .expect("shadow with parity");
+        assert_eq!(path2, "cfg.toml");
+        assert_eq!(
+            opts2,
+            ShadowOptions {
+                duration_secs: 5,
+                poll_ms: 100,
+                assume_fx_parity: true,
+            }
+        );
+
+        for bad in [
+            &["--assume-fx-parity"][..],
+            &["cfg.toml", "--assume-fx-parity", "--assume-fx-parity"],
+            &["cfg.toml", "--assume-fx-parity=true"],
+            &["cfg.toml", "--poll-ms", "0"],
+            &["cfg.toml", "--duration-secs"],
+            &["cfg.toml", "--confirm-live-canary"],
+            &["cfg.toml", "--env", "live.env"],
+            &["cfg.toml", "--state-dir", "./state"],
+            &["cfg.toml", "--reconcile-journal"],
+            &["cfg.toml", "--unknown"],
+        ] {
+            assert!(
+                parse_shadow_args(&mk_args(mode, bad), def_dur, def_poll).is_err(),
+                "{mode} {bad:?}"
+            );
+        }
+    }
+
+    for forbidden_mode in [
+        "--check",
+        "--probe",
+        "--canary-preflight",
+        "--canary",
+        "--flatten-once",
+        "--portfolio-check",
+        "--portfolio-preflight",
+        "--portfolio-canary",
+        "--portfolio-flatten-once",
+        "--matrix",
+    ] {
+        for flag in ["--assume-fx-parity", "--assume-fx-parity=1"] {
+            let args = mk_args(
+                forbidden_mode,
+                &["cfg.toml", "--state-dir", "./state", flag],
+            );
+            assert!(
+                validate_shadow_only_flags(&args).is_err(),
+                "{forbidden_mode} must reject {flag}"
+            );
+        }
+        let clean = mk_args(forbidden_mode, &["cfg.toml"]);
+        assert!(
+            validate_shadow_only_flags(&clean).is_ok(),
+            "{forbidden_mode} without parity flag should pass"
+        );
+    }
+}

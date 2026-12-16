@@ -51,6 +51,12 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
 )
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
+from lakehouse_grid import (  # noqa: E402
+    classify_track03_evaluation,
+    collect_campaign_ids,
+    parse_cli_windows_arg,
+    resolve_track03_windows,
+)
 from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     FROZEN_STAGE_B_PARAMS,
     VENUE_SYMBOL_MAP,
@@ -65,6 +71,8 @@ from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     simulate_prepared_arm,
 )
 from research_track03_patient_profit_frontier import (  # noqa: E402
+    FRONTIER_DEV_SPLITS,
+    FRONTIER_SPLIT_WINDOWS,
     POSITIVE_MARKOUT_CORE_4,
     assert_no_w28_leak,
     discover_campaigns_w27,
@@ -2273,8 +2281,21 @@ def run_core4_hold_ablation(
     verify_parity: bool = True,
 ) -> dict[str, Any]:
     """Run Core 4 single-factor hold ablation & component attribution across W01-W27 (`NOT -w28`)."""
-    all_discovered = discover_campaigns_w27(lakehouse_dir, split, window_ids)
-    selected_windows = {w: m for w, m in all_discovered.items() if "rwa" in m}
+    requested_windows = list(
+        resolve_track03_windows(
+            split,
+            window_ids,
+            split_windows=FRONTIER_SPLIT_WINDOWS,
+            max_window_num=27,
+            forbidden_window_nums=(28,),
+        )
+    )
+    selected_windows = discover_campaigns_w27(
+        lakehouse_dir,
+        split,
+        window_ids,
+        required_streams=("rwa",),
+    )
     if not selected_windows:
         raise ValueError(f"No RWA campaigns discovered under {lakehouse_dir} for split={split!r}")
 
@@ -2406,7 +2427,11 @@ def run_core4_hold_ablation(
         "hold_ladder_arms": list(HOLD_LADDER_ARMS),
         "component_attribution_arms": list(COMPONENT_ATTRIBUTION_ARMS),
         "arm_specs": CORE4_ABLATION_ARMS_SPEC,
+        "split": split,
+        "evaluation_class": classify_track03_evaluation(split, dev_splits=FRONTIER_DEV_SPLITS),
+        "requested_windows": requested_windows if window_ids is not None else None,
         "windows": selected_windows,
+        "campaigns": collect_campaign_ids(selected_windows),
         "invariants": {
             "total_rows": len(rows_out),
             "windows_count": len(selected_windows),
@@ -2943,6 +2968,15 @@ def run_core4_qualitative_audit(
     max_workers: int = 4,
 ) -> dict[str, Any]:
     """Run all 4 Track 03 qualitative verification audits (decomposition, up/down symmetry, book-cross toxic fills, beta)."""
+    requested_windows = list(
+        resolve_track03_windows(
+            split,
+            window_ids,
+            split_windows=FRONTIER_SPLIT_WINDOWS,
+            max_window_num=27,
+            forbidden_window_nums=(28,),
+        )
+    )
     ablation_payload = run_core4_hold_ablation(
         lakehouse_dir,
         split=split,
@@ -2958,8 +2992,14 @@ def run_core4_qualitative_audit(
     decomp, regime_sym, beta_reg = _build_qualitative_from_baseline_rows(rows_out)
 
     # Audit ③: Unprinted book-cross toxic fill stress across W01-W27
-    all_discovered = discover_campaigns_w27(lakehouse_dir, split, window_ids)
-    selected_windows = {w: m for w, m in all_discovered.items() if "rwa" in m}
+    selected_windows = discover_campaigns_w27(
+        lakehouse_dir,
+        split,
+        window_ids,
+        required_streams=("rwa",),
+    )
+    if not selected_windows:
+        raise ValueError(f"No RWA campaigns discovered under {lakehouse_dir} for split={split!r}")
     mk_bps, tk_bps, _, _, _ = resolve_core4_rh_fee_provenance(fee_evidence_path)
     tox_rows: list[dict[str, Any]] = []
     work_items = list(selected_windows.items())
@@ -3049,6 +3089,11 @@ def run_core4_qualitative_audit(
         "schema": "track03_core4_qualitative_audit_w01_w27_v1",
         "w28_excluded": True,
         "target_venue": TARGET_VENUE,
+        "split": split,
+        "evaluation_class": classify_track03_evaluation(split, dev_splits=FRONTIER_DEV_SPLITS),
+        "requested_windows": requested_windows if window_ids is not None else None,
+        "windows": selected_windows,
+        "campaigns": collect_campaign_ids(selected_windows),
         "windows_count": len(selected_windows),
         "audit_1_decomposition_spr_drft_pex_tslp": decomp,
         "audit_2_up_vs_down_symmetry": regime_sym,
@@ -3303,7 +3348,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(rendered)
         return 0
 
-    if args.prereg_output and not args.windows and not args.output and not args.qualitative_audit_output and not args.lakehouse.exists():
+    if (
+        args.prereg_output
+        and args.windows is None
+        and not args.output
+        and not args.qualitative_audit_output
+        and not args.lakehouse.exists()
+    ):
         sh_sha = sha256_file(args.shadow_config) if (args.shadow_config and args.shadow_config.is_file()) else None
         plan = build_w28plus_prereg_plan(
             candidate_arm=args.prereg_candidate_arm,
@@ -3321,7 +3372,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.rebate_bps < 0.0 or not math.isfinite(args.rebate_bps):
         ap.error("--rebate-bps must be finite and >= 0")
 
-    win_list = [w.strip() for w in args.windows.split(",") if w.strip()] if args.windows else None
+    win_list = parse_cli_windows_arg(args.windows)
+    resolve_track03_windows(
+        args.split,
+        win_list,
+        split_windows=FRONTIER_SPLIT_WINDOWS,
+        max_window_num=27,
+        forbidden_window_nums=(28,),
+    )
     arm_list = [a.strip() for a in args.arms.split(",") if a.strip()] if args.arms else None
 
     if args.qualitative_audit_output:
