@@ -1660,6 +1660,45 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 # Two-pass atomicity: feeder unit must NOT have been partially updated to rel_new!
                 self.assertEqual((sysd / "aleph-tx-feeder.service").read_text(encoding="utf-8"), before_feeder, label)
 
+            # Fail-closed #3: mid-scan TOCTOU mask created after pair-basis was scanned must be preserved & abort!
+            toctou_ctl = fake_bin / "systemctl"
+            orig_ctl_src = toctou_ctl.read_text(encoding="utf-8")
+            toctou_hook = (
+                "if os.environ.get('INJECT_TOCTOU_MASK') == '1' and unit == 'aleph-perp-capture-bulk.service':\n"
+                "    pb = pathlib.Path(os.environ['ALEPH_SYSTEMD_DIR']) / 'aleph-tx-pair-basis.service'\n"
+                "    if pb.exists() or pb.is_symlink():\n"
+                "        pb.unlink()\n"
+                "    pb.symlink_to('/dev/null')\n"
+            )
+            toctou_ctl.write_text(
+                orig_ctl_src.replace(
+                    "overrides = json.loads(",
+                    toctou_hook + "overrides = json.loads(",
+                ),
+                encoding="utf-8",
+            )
+            toctou_cmd = (
+                f'set -euo pipefail; '
+                f'systemd_dir="{sysd}"; '
+                f'run_priv() {{ "$@"; }}; '
+                f'source "{oasis_dir / "release-state.sh"}"; '
+                f'restore_unit_archive "{rel_new}" "{rel_old}"'
+            )
+            toctou_proc = subprocess.run(
+                ["bash", "-c", toctou_cmd],
+                env={**base_env, "INJECT_TOCTOU_MASK": "1"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(toctou_proc.returncode, 0, toctou_proc.stdout)
+            self.assertIn("Mask appeared for aleph-tx-pair-basis.service", toctou_proc.stderr)
+            pb_path = sysd / "aleph-tx-pair-basis.service"
+            self.assertTrue(pb_path.is_symlink(), "newly created TOCTOU mask was overwritten!")
+            self.assertEqual(os.readlink(pb_path), "/dev/null")
+            # Restore pair-basis regular file for the standalone rollback checks below.
+            pb_path.unlink()
+            pb_path.write_text("[Unit]\nDescription=old-aleph-tx-pair-basis.service\n", encoding="utf-8")
+
             # Verify standalone rollback.sh (without sibling check-stopped-units.sh) honors all masks and fails closed.
             standalone_dir = root / "standalone"
             standalone_dir.mkdir()
@@ -1689,6 +1728,15 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                     },
                     False,
                 ),
+                (
+                    {
+                        "aleph-tx-monitor.service": {
+                            "rc": 7,
+                            "props": "",
+                        }
+                    },
+                    False,
+                ),
             ]:
                 env = {
                     **base_env,
@@ -1703,6 +1751,8 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode == 0, ok, (overrides, proc.stdout, proc.stderr))
+                if not ok:
+                    self.assertNotIn("[dry-run]", proc.stdout)
 
     def test_prune_telemetry_dir_verifies_ingest_offsets_before_unlink(self):
         import os

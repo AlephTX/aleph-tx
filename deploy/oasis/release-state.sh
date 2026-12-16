@@ -7,6 +7,19 @@ managed_units=(
   aleph-tx-flywheel.timer aleph-perp-capture-crypto.service
   aleph-perp-capture-rwa.service aleph-perp-capture-bulk.service
 )
+trading_units=(
+  aleph-tx-live.service
+  aleph-tx-arcus-xyz.service
+  aleph-tx-pair-basis.service
+  aleph-tx-entropy-lighter.service
+  aleph-tx-arcus-rh.service
+  aleph-tx-arcus-core-mu.service
+  aleph-tx-xyz-lighter.service
+)
+required_core_units=(
+  aleph-tx-feeder.service
+  aleph-tx-monitor.service
+)
 
 lock_release_tree() {
   # An automatic rollback inherits the installer's open file description.
@@ -70,6 +83,40 @@ write_release_marker() {
     run_priv mv -f "$1.tmp" "$1"
 }
 
+is_trading_unit() {
+  local cand=$1 u
+  for u in "${trading_units[@]}"; do
+    [[ "$u" == "$cand" ]] && return 0
+  done
+  return 1
+}
+
+is_required_core_unit() {
+  local cand=$1 u
+  for u in "${required_core_units[@]}"; do
+    [[ "$u" == "$cand" ]] && return 0
+  done
+  return 1
+}
+
+verify_stopped_trading_units() {
+  local unit rc properties load active
+  if ! command -v systemctl >/dev/null 2>&1; then
+    printf 'Cannot verify stopped trading units (systemctl not found).\n' >&2
+    return 1
+  fi
+  for unit in "${trading_units[@]}"; do
+    rc=0
+    properties=$(systemctl show -p LoadState -p ActiveState "$unit") || rc=$?
+    load=$(sed -n 's/^LoadState=//p' <<< "$properties")
+    active=$(sed -n 's/^ActiveState=//p' <<< "$properties")
+    case "$rc/$load/$active" in
+      0/loaded/inactive|0/loaded/failed|0/masked/inactive|0/masked/failed|0/not-found/inactive|4/not-found/inactive) ;;
+      *) printf 'Cannot verify stopped unit %s (rc=%s load=%s active=%s).\n' "$unit" "$rc" "$load" "$active" >&2; return 1 ;;
+    esac
+  done
+}
+
 is_mask_file() {
   local path=$1 target
   if [[ -L "$path" ]]; then
@@ -82,11 +129,13 @@ is_mask_file() {
   [[ -f "$path" && ! -s "$path" ]]
 }
 
-# Verify a unit's effective mask status across $systemd_dir, $ALEPH_RUNTIME_SYSTEMD_DIR, and systemd.
+# Verify a unit's effective mask and trading-unit safety across $systemd_dir,
+# $ALEPH_RUNTIME_SYSTEMD_DIR, and systemd.
 # Returns:
 #   0 = verified masked and inactive/failed (must NOT write, overwrite, shadow, or delete $systemd_dir/$unit)
 #   1 = verified unmasked (safe to install/restore/compare $systemd_dir/$unit)
-#   2 = fail closed (systemctl unavailable/error, masked while active/deactivating, or unknown mask source)
+#   2 = fail closed (systemctl unavailable/error, active trading unit, masked required core unit,
+#       masked while active/deactivating, or unknown mask source)
 unit_mask_guard() {
   local unit=$1
   local etc_path="$systemd_dir/$unit"
@@ -126,12 +175,23 @@ unit_mask_guard() {
     return 2
   fi
 
+  if is_trading_unit "$unit" && [[ "$active" != "inactive" && "$active" != "failed" ]]; then
+    printf 'Refusing to proceed while trading unit %s is not stopped (ActiveState=%s LoadState=%s).\n' \
+      "$unit" "$active" "$load" >&2
+    return 2
+  fi
+
   local systemd_masked=0
   if [[ "$load" == "masked" || "$file_state" == "masked" || "$file_state" == "masked-runtime" ]]; then
     systemd_masked=1
   fi
 
   if [[ "$systemd_masked" -eq 1 || "$etc_masked" -eq 1 || "$run_masked" -eq 1 ]]; then
+    if is_required_core_unit "$unit"; then
+      printf 'Required core service %s is masked (LoadState=%s UnitFileState=%s); refusing to proceed.\n' \
+        "$unit" "$load" "${file_state:-unknown}" >&2
+      return 2
+    fi
     if [[ "$active" != "inactive" && "$active" != "failed" ]]; then
       printf 'Refusing to modify masked unit %s with unexpected ActiveState=%s (LoadState=%s UnitFileState=%s).\n' \
         "$unit" "$active" "$load" "${file_state:-unknown}" >&2
@@ -148,38 +208,66 @@ unit_mask_guard() {
   return 1
 }
 
-verify_unit_mask_guards() {
-  local unit guard_rc
-  for unit in "${managed_units[@]}"; do
-    guard_rc=0
-    unit_mask_guard "$unit" || guard_rc=$?
-    if [[ "$guard_rc" -ne 0 && "$guard_rc" -ne 1 ]]; then
-      return 1
-    fi
-  done
-}
+planned_unmasked_units=()
+unit_archive_mutated=0
 
-restore_unit_archive() {
-  local target=$1 outgoing=$2 unit guard_rc
-  local -a unmasked_units=()
-  # Two-pass update: verify every managed unit's mask state BEFORE mutating any file in $systemd_dir.
+plan_unit_archive() {
+  local unit guard_rc
+  planned_unmasked_units=()
   for unit in "${managed_units[@]}"; do
     guard_rc=0
     unit_mask_guard "$unit" || guard_rc=$?
     if [[ "$guard_rc" -eq 0 ]]; then
       continue
     elif [[ "$guard_rc" -eq 1 ]]; then
-      unmasked_units+=("$unit")
+      planned_unmasked_units+=("$unit")
     else
+      planned_unmasked_units=()
       return 1
     fi
   done
-  for unit in "${unmasked_units[@]}"; do
+}
+
+verify_unit_mask_guards() {
+  plan_unit_archive
+}
+
+apply_planned_unit_archive() {
+  local target=$1 outgoing=$2 unit guard_rc
+  local runtime_dir="${ALEPH_RUNTIME_SYSTEMD_DIR:-/run/systemd/system}"
+  unit_archive_mutated=0
+  for unit in ${planned_unmasked_units[@]+"${planned_unmasked_units[@]}"}; do
+    # Re-verify mask and active state immediately before writing/removing this unit to close TOCTOU races.
+    guard_rc=0
+    unit_mask_guard "$unit" || guard_rc=$?
+    if [[ "$guard_rc" -eq 0 ]]; then
+      printf 'Mask appeared for %s during unit update; preserving mask and aborting.\n' "$unit" >&2
+      return 1
+    elif [[ "$guard_rc" -ne 1 ]]; then
+      return 1
+    fi
+    if is_mask_file "$systemd_dir/$unit" ||
+       { [[ ! -e "$systemd_dir/$unit" && ! -L "$systemd_dir/$unit" ]] && is_mask_file "$runtime_dir/$unit"; }; then
+      printf 'Mask appeared for %s during unit update; preserving mask and aborting.\n' "$unit" >&2
+      return 1
+    fi
     if [[ -f "$target/systemd/$unit" ]]; then
+      if [[ -L "$target/systemd/$unit" || ! -s "$target/systemd/$unit" ]]; then
+        printf 'Invalid archived unit file: %s/systemd/%s\n' "$target" "$unit" >&2
+        return 1
+      fi
+      unit_archive_mutated=1
       run_priv install -m 0644 "$target/systemd/$unit" "$systemd_dir/" || return 1
     elif [[ -n "$outgoing" && -f "$outgoing/systemd/$unit" && -f "$systemd_dir/$unit" ]] &&
          cmp -s "$outgoing/systemd/$unit" "$systemd_dir/$unit"; then
+      unit_archive_mutated=1
       run_priv rm -f "$systemd_dir/$unit" || return 1
     fi
   done
+}
+
+restore_unit_archive() {
+  local target=$1 outgoing=$2
+  plan_unit_archive || return 1
+  apply_planned_unit_archive "$target" "$outgoing"
 }

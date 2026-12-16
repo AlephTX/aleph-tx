@@ -50,6 +50,7 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
 )
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
 from lakehouse_grid import (  # noqa: E402
+    TRACK03_PROVENANCE_VERSION,
     campaign_parquet_files,
     classify_track03_evaluation,
     collect_campaign_ids,
@@ -2566,6 +2567,9 @@ def run_duckdb_eval(
         artifact_label="top_tier_by_venue",
     )
 
+    if fee_evidence_path is not None:
+        validate_track03_input_path(fee_evidence_path, field="fee_evidence_path")
+
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
     if not selected_windows:
         raise ValueError(f"No campaigns discovered under {lakehouse_dir} for split={split!r}")
@@ -2659,6 +2663,7 @@ def run_duckdb_eval(
     campaigns = collect_campaign_ids(selected_windows)
     if top_tier_discovery is not None:
         eff_top_tier_prov: dict[str, Any] | None = {
+            "provenance_version": TRACK03_PROVENANCE_VERSION,
             "source_schema": "track03_full_universe_speedbump_v1",
             "training_split": split,
             "training_windows": list(selected_windows.keys()),

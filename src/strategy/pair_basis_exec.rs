@@ -43,7 +43,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     seq_counter: u64,
     halted: bool,
     entry_cooldown_until_ms: u64,
-    last_mid_px: f64,
+    last_mid: metrics::TrustedMidQuote,
     metrics: PairBasisMetrics,
 }
 
@@ -172,7 +172,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             seq_counter: 0,
             halted: false,
             entry_cooldown_until_ms: 0,
-            last_mid_px: 0.0,
+            last_mid: metrics::TrustedMidQuote::default(),
             metrics: PairBasisMetrics::default(),
         })
     }
@@ -236,7 +236,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
     }
 
-    /// Current gross open notional (USD) on this pair estimated at the latest observed hedge mid.
+    pub fn has_open_position(&self) -> bool {
+        !self.core.inv_primary().is_zero() || !self.core.inv_hedge().is_zero()
+    }
+
+    pub fn open_valuation_valid_window(&self) -> Option<(u64, u64)> {
+        if !self.has_open_position() {
+            return Some((0, u64::MAX));
+        }
+        self.last_mid.valid_window(self.core.config())
+    }
+
+    pub fn open_valuation_fresh_at(&self, now_ms: u64) -> bool {
+        now_ms > 0
+            && self
+                .open_valuation_valid_window()
+                .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
+    }
+
+    /// Current gross open notional (USD) on this pair estimated at the latest trusted hedge mid.
     pub fn open_notional_usd(&self) -> f64 {
         let max_qty = self
             .core
@@ -245,8 +263,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .max(self.core.inv_hedge().abs())
             .to_f64()
             .unwrap_or(0.0);
-        if max_qty > 0.0 && self.last_mid_px.is_finite() && self.last_mid_px > 0.0 {
-            max_qty * self.last_mid_px
+        if max_qty > 0.0 && self.last_mid.mid_px.is_finite() && self.last_mid.mid_px > 0.0 {
+            max_qty * self.last_mid.mid_px
         } else {
             0.0
         }
@@ -334,6 +352,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let raw_primary = match p_book_res {
             Ok(book) => book,
             Err(err) => {
+                self.core.reset_persist();
                 self.metrics.book_errors += 1;
                 return Ok(PairStepOutcome::Hold {
                     reason: format!("primary_book_error:{err}"),
@@ -343,6 +362,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let hedge_book = match h_book_res {
             Ok(book) => book,
             Err(err) => {
+                self.core.reset_persist();
                 self.metrics.book_errors += 1;
                 return Ok(PairStepOutcome::Hold {
                     reason: format!("hedge_book_error:{err}"),
@@ -368,28 +388,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             scale_book_prices(&raw_primary, primary_price_scale)?
         };
 
-        if let (Some(p_bid), Some(p_ask), Some(h_bid), Some(h_ask)) = (
-            eval_primary.bid_px.to_f64(),
-            eval_primary.ask_px.to_f64(),
-            hedge_book.bid_px.to_f64(),
-            hedge_book.ask_px.to_f64(),
-        ) && p_ask > 0.0
-            && h_ask > 0.0
-        {
-            self.last_mid_px = 0.5 * (h_bid + h_ask);
-            if fx_entry_blocked_reason.is_none() {
-                let first_valid_obs = self.metrics.valid_observations == 0;
-                self.metrics.valid_observations += 1;
-                let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
-                let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
-                if first_valid_obs || long_p_short_h > self.metrics.best_long_primary_edge_bp {
-                    self.metrics.best_long_primary_edge_bp = long_p_short_h;
-                }
-                if first_valid_obs || short_p_long_h > self.metrics.best_short_primary_edge_bp {
-                    self.metrics.best_short_primary_edge_bp = short_p_long_h;
-                }
-            }
-        }
+        metrics::record_trusted_book_observation(
+            self.core.config(),
+            now_ms,
+            &eval_primary,
+            &hedge_book,
+            fx_entry_blocked_reason.is_none(),
+            &mut self.last_mid,
+            &mut self.metrics,
+        );
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);

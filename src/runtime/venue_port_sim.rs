@@ -115,6 +115,10 @@ impl SimVenuePort {
         self.inner.lock().book = Some(book);
     }
 
+    pub fn clear_book(&self) {
+        self.inner.lock().book = None;
+    }
+
     pub fn set_tick_size(&self, tick: Decimal) {
         self.inner.lock().tick_size = Some(tick);
     }

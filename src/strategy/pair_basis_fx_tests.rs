@@ -195,3 +195,378 @@ async fn same_currency_persist_and_zero_persist_and_open_exit_under_missing_fx_r
     assert_eq!(p.position(), Decimal::ZERO);
     assert_eq!(h.position(), Decimal::ZERO);
 }
+
+#[tokio::test]
+async fn book_fetch_errors_reset_entry_persistence_across_fx_states_and_modes() {
+    const T0: u64 = 1_780_000_000_000;
+    for dry_run in [true, false] {
+        for (label, clear_p, clear_h, fx_at_err, expected_prefix) in [
+            (
+                "primary_err_fx_ok",
+                true,
+                false,
+                true,
+                "primary_book_error:",
+            ),
+            (
+                "primary_err_fx_missing",
+                true,
+                false,
+                false,
+                "primary_book_error:",
+            ),
+            ("hedge_err_fx_ok", false, true, true, "hedge_book_error:"),
+            (
+                "hedge_err_fx_missing",
+                false,
+                true,
+                false,
+                "hedge_book_error:",
+            ),
+            ("both_err_fx_ok", true, true, true, "primary_book_error:"),
+            (
+                "both_err_fx_missing",
+                true,
+                true,
+                false,
+                "primary_book_error:",
+            ),
+        ] {
+            let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+            let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+            let mut cfg = mk_cfg(arcus.clone(), xyz.clone(), dry_run);
+            cfg.persist_ms = 250;
+            let p = SimVenuePort::new(arcus, 500.0).unwrap();
+            let h = SimVenuePort::new(xyz, 500.0).unwrap();
+            let mut coord = PairBasisCoordinator::new(
+                cfg,
+                p.clone(),
+                h.clone(),
+                1000.0,
+                utc_day_from_ms(T0),
+                None,
+            )
+            .unwrap();
+
+            // t=0: healthy books + valid FX arms persistence.
+            p.set_book(book(T0, "99.98", "100.00"));
+            h.set_book(book(T0, "100.20", "100.22"));
+            let arm = coord
+                .step(T0, Some(FxQuote::new(1.0, 1.0, T0)), SessionRegime::UsRth)
+                .await
+                .unwrap();
+            assert!(
+                matches!(arm, PairStepOutcome::Hold { .. }),
+                "{label} dry_run={dry_run} t=0: {arm:?}"
+            );
+
+            // t=125: leg book fetch error must reset entry persistence.
+            let t_err = T0 + 125;
+            if clear_p {
+                p.clear_book();
+            } else {
+                p.set_book(book(t_err, "99.98", "100.00"));
+            }
+            if clear_h {
+                h.clear_book();
+            } else {
+                h.set_book(book(t_err, "100.20", "100.22"));
+            }
+            let err_out = coord
+                .step(
+                    t_err,
+                    fx_at_err.then(|| FxQuote::new(1.0, 1.0, t_err)),
+                    SessionRegime::UsRth,
+                )
+                .await
+                .unwrap();
+            match &err_out {
+                PairStepOutcome::Hold { reason } => assert!(
+                    reason.starts_with(expected_prefix),
+                    "{label} dry_run={dry_run}: {reason}"
+                ),
+                other => {
+                    panic!("{label} dry_run={dry_run}: expected book error Hold, got {other:?}")
+                }
+            }
+            assert_eq!(coord.metrics().book_errors, 1);
+
+            // t=250 recovery: MUST re-arm (not enter immediately), wait at 499ms, enter at 500ms.
+            for (elapsed, should_enter) in [(250, false), (499, false), (500, true)] {
+                let now = T0 + elapsed;
+                p.set_book(book(now, "99.98", "100.00"));
+                h.set_book(book(now, "100.20", "100.22"));
+                let out = coord
+                    .step(now, Some(FxQuote::new(1.0, 1.0, now)), SessionRegime::UsRth)
+                    .await
+                    .unwrap();
+                let entered = matches!(
+                    out,
+                    PairStepOutcome::PairedExecuted { kind: "enter", .. }
+                        | PairStepOutcome::ShadowSignal {
+                            action_kind: "enter_pair_ioc",
+                            ..
+                        }
+                );
+                assert_eq!(
+                    entered, should_enter,
+                    "{label} dry_run={dry_run} elapsed={elapsed}: {out:?}"
+                );
+            }
+        }
+    }
+
+    // Open-position paired exit still succeeds right after a transient book fetch error.
+    let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+    let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let cfg = mk_cfg(arcus.clone(), xyz.clone(), false);
+    let p = SimVenuePort::new(arcus, 500.0).unwrap();
+    let h = SimVenuePort::new(xyz, 500.0).unwrap();
+    let mut coord =
+        PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1000.0, utc_day_from_ms(T0), None)
+            .unwrap();
+    p.set_book(book(T0, "99.98", "100.00"));
+    h.set_book(book(T0, "100.20", "100.22"));
+    assert!(matches!(
+        coord
+            .step(T0, Some(FxQuote::new(1.0, 1.0, T0)), SessionRegime::UsRth)
+            .await
+            .unwrap(),
+        PairStepOutcome::PairedExecuted { kind: "enter", .. }
+    ));
+    p.clear_book();
+    assert!(matches!(
+        coord
+            .step(T0 + 50, None, SessionRegime::UsRth)
+            .await
+            .unwrap(),
+        PairStepOutcome::Hold { .. }
+    ));
+    p.set_book(book(T0 + 100, "100.15", "100.17"));
+    h.set_book(book(T0 + 100, "100.00", "100.02"));
+    assert!(matches!(
+        coord
+            .step(T0 + 100, None, SessionRegime::UsRth)
+            .await
+            .unwrap(),
+        PairStepOutcome::PairedExecuted { kind: "exit", .. }
+    ));
+}
+
+#[tokio::test]
+async fn rejected_books_never_prove_readiness_corrupt_valuation_or_bypass_portfolio_caps() {
+    use crate::runtime::pair_basis_portfolio::shadow::{
+        PortfolioShadowSlotReport, build_portfolio_shadow_report,
+    };
+    use crate::runtime::pair_basis_portfolio::{
+        portfolio_notional_entry_block_reason, portfolio_open_valuation_window,
+    };
+    use std::collections::BTreeMap;
+
+    const T0: u64 = 1_780_000_000_000;
+    let mk_book_times = |bid: &str, ask: &str, rx_ms: u64, src_ms: u64| NormalizedLegBook {
+        bid_px: bid.parse().unwrap(),
+        bid_sz: Decimal::new(50, 0),
+        ask_px: ask.parse().unwrap(),
+        ask_sz: Decimal::new(50, 0),
+        receipt_ms: rx_ms,
+        source_ms: src_ms,
+        bids: Vec::new(),
+        asks: Vec::new(),
+    };
+
+    // 1. Invalid-only single frames (stale receipt, future receipt, stale source) must record
+    //    zero valid observations, zero edge pollution, and readiness_eligible=false.
+    for (label, p_book, h_book) in [
+        (
+            "stale_primary_receipt",
+            mk_book_times("99.98", "100.00", T0 - 5_001, T0 - 5_001),
+            mk_book_times("100.20", "100.22", T0, T0),
+        ),
+        (
+            "future_primary_receipt",
+            mk_book_times("99.98", "100.00", T0 + 250, T0),
+            mk_book_times("100.20", "100.22", T0, T0),
+        ),
+        (
+            "stale_primary_source",
+            mk_book_times("99.98", "100.00", T0, T0 - 60_000),
+            mk_book_times("100.20", "100.22", T0, T0),
+        ),
+        (
+            "stale_hedge_source",
+            mk_book_times("99.98", "100.00", T0, T0),
+            mk_book_times("100.20", "100.22", T0, T0 - 60_000),
+        ),
+    ] {
+        let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+        let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+        let cfg = mk_cfg(arcus.clone(), xyz.clone(), true);
+        let p = SimVenuePort::new(arcus, 500.0).unwrap();
+        let h = SimVenuePort::new(xyz, 500.0).unwrap();
+        p.set_book(p_book);
+        h.set_book(h_book);
+        let mut coord =
+            PairBasisCoordinator::new(cfg, p, h, 1000.0, utc_day_from_ms(T0), None).unwrap();
+        let out = coord
+            .step(T0, Some(FxQuote::new(1.0, 1.0, T0)), SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::Hold { .. }),
+            "{label}: {out:?}"
+        );
+        assert_eq!(coord.metrics().valid_observations, 0, "{label}");
+        assert_eq!(coord.metrics().best_long_primary_edge_bp, 0.0, "{label}");
+        assert_eq!(coord.metrics().best_short_primary_edge_bp, 0.0, "{label}");
+        let rep = build_portfolio_shadow_report(
+            "invalid_book_shadow",
+            1,
+            "live_public_fx_feed",
+            false,
+            vec![PortfolioShadowSlotReport {
+                pair_id: "arcus_xyz_nvda".to_owned(),
+                primary: "arcus:NVDA-USD".to_owned(),
+                hedge: "tradexyz:xyz:NVDA".to_owned(),
+                rt_taker_fee_bps: 3.15,
+                best_edge_bp: 0.0,
+                fx_block_reasons: BTreeMap::new(),
+                last_fx_block_reason: None,
+                metrics: coord.metrics().clone(),
+                primary_shm_hits: 0,
+                primary_rest_fallbacks: 0,
+                hedge_shm_hits: 0,
+                hedge_rest_fallbacks: 0,
+            }],
+        );
+        assert!(
+            !rep.readiness_eligible,
+            "{label}: invalid book must not prove readiness"
+        );
+    }
+
+    // 2. Open position (0.19 @ mid=100.21 => $19.0399): stale hedge source book (mid=80, src 60s old)
+    //    must NEVER corrupt open_notional_usd to $15.2000 or pollute best_short_primary_edge_bp.
+    let arcus0 = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
+    let xyz0 = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
+    let mut cfg0 = mk_cfg(arcus0.clone(), xyz0.clone(), false);
+    cfg0.clip_usd = 19.1;
+    cfg0.max_notional_usd = 20.0;
+    let p0 = SimVenuePort::new(arcus0, 500.0).unwrap();
+    let h0 = SimVenuePort::new(xyz0, 500.0).unwrap();
+    p0.set_book(mk_book_times("99.98", "100.00", T0, T0));
+    h0.set_book(mk_book_times("100.20", "100.22", T0, T0));
+    let mut slot0 = PairBasisCoordinator::new(
+        cfg0,
+        p0.clone(),
+        h0.clone(),
+        1000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    let entered = slot0
+        .step(T0, Some(FxQuote::new(1.0, 1.0, T0)), SessionRegime::UsRth)
+        .await
+        .unwrap();
+    assert!(matches!(
+        entered,
+        PairStepOutcome::PairedExecuted { kind: "enter", .. }
+    ));
+    let expected_notional = 0.19 * 100.21;
+    let expected_short_edge = ((99.98 - 100.22) / 100.22) * 10_000.0;
+    assert!((slot0.open_notional_usd() - expected_notional).abs() < 1e-4);
+    assert_eq!(slot0.metrics().valid_observations, 1);
+    assert!((slot0.metrics().best_short_primary_edge_bp - expected_short_edge).abs() < 1e-3);
+
+    // Inject stale-source hedge frame with mid=80.0 (receipt fresh, source 60s old).
+    let t_bad = T0 + 100;
+    p0.set_book(mk_book_times("99.98", "100.00", t_bad, t_bad));
+    h0.set_book(mk_book_times("79.99", "80.01", t_bad, t_bad - 60_000));
+    let bad_out = slot0
+        .step(
+            t_bad,
+            Some(FxQuote::new(1.0, 1.0, t_bad)),
+            SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_out,
+        PairStepOutcome::Hold {
+            reason: "stale_hedge_source_book".to_owned()
+        }
+    );
+    assert!(
+        (slot0.open_notional_usd() - expected_notional).abs() < 1e-4,
+        "stale hedge must not corrupt valuation: {}",
+        slot0.open_notional_usd()
+    );
+    assert_eq!(slot0.metrics().valid_observations, 1);
+    assert!(
+        (slot0.metrics().best_short_primary_edge_bp - expected_short_edge).abs() < 1e-3,
+        "stale hedge must not pollute best_short_primary_edge_bp: {}",
+        slot0.metrics().best_short_primary_edge_bp
+    );
+
+    // 3. Second-slot boundary cap ($36.0 cap, slot1 clip $20.0): true $19.0399 blocks slot1,
+    //    valuation expiry past max_hedge_book_age_ms blocks even under $100 cap, and a fresh
+    //    hedge book (even while FX is missing!) restores valuation freshness.
+    let arcus1 = mk_spec(VenueKind::Arcus, "AAPL-USD", 0.0, 2.25, 0);
+    let xyz1 = mk_spec(VenueKind::TradeXyz, "xyz:AAPL", 0.30, 0.90, 0);
+    let mut cfg1 = mk_cfg(arcus1.clone(), xyz1.clone(), false);
+    cfg1.pair_id = "arcus_xyz_aapl".to_owned();
+    cfg1.clip_usd = 20.0;
+    let p1 = SimVenuePort::new(arcus1, 500.0).unwrap();
+    let h1 = SimVenuePort::new(xyz1, 500.0).unwrap();
+    let slot1 = PairBasisCoordinator::new(cfg1, p1, h1, 1000.0, utc_day_from_ms(T0), None).unwrap();
+    let mut coords = [slot0, slot1];
+
+    // At t_bad (within max_hedge_book_age_ms): cap $36.0 MUST block slot1 ($19.0399 + $20 > $36).
+    let win_fresh = portfolio_open_valuation_window(&coords);
+    let agg_fresh: f64 = coords
+        .iter()
+        .map(PairBasisCoordinator::open_notional_usd)
+        .sum();
+    assert_eq!(
+        portfolio_notional_entry_block_reason(win_fresh, t_bad, agg_fresh, 20.0, 36.0, true, true),
+        Some("portfolio_notional_cap")
+    );
+    assert_eq!(
+        portfolio_notional_entry_block_reason(win_fresh, t_bad, agg_fresh, 20.0, 100.0, true, true),
+        None
+    );
+
+    // At T0 + 5_500 (past 5_000ms max_hedge_book_age_ms without refresh): even $100 cap MUST fail closed!
+    let t_expired = T0 + 5_500;
+    assert!(!coords[0].open_valuation_fresh_at(t_expired));
+    assert_eq!(
+        portfolio_notional_entry_block_reason(
+            win_fresh, t_expired, agg_fresh, 20.0, 100.0, true, true
+        ),
+        Some("stale_open_position_valuation")
+    );
+
+    // Recovery at T0 + 5_600: fresh hedge book updates valuation EVEN WHEN FX is missing!
+    let t_rec = T0 + 5_600;
+    p0.set_book(mk_book_times("99.98", "100.00", t_rec, t_rec));
+    h0.set_book(mk_book_times("100.20", "100.22", t_rec, t_rec));
+    let _ = coords[0]
+        .step(t_rec, None, SessionRegime::UsRth)
+        .await
+        .unwrap();
+    assert!(coords[0].open_valuation_fresh_at(t_rec));
+    let win_rec = portfolio_open_valuation_window(&coords);
+    let agg_rec: f64 = coords
+        .iter()
+        .map(PairBasisCoordinator::open_notional_usd)
+        .sum();
+    assert_eq!(
+        portfolio_notional_entry_block_reason(win_rec, t_rec, agg_rec, 20.0, 100.0, true, true),
+        None
+    );
+    assert_eq!(
+        portfolio_notional_entry_block_reason(win_rec, t_rec, agg_rec, 20.0, 36.0, true, true),
+        Some("portfolio_notional_cap")
+    );
+}

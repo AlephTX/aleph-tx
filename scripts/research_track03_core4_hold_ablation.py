@@ -56,6 +56,7 @@ from lakehouse_grid import (  # noqa: E402
     collect_campaign_ids,
     parse_cli_windows_arg,
     resolve_track03_windows,
+    validate_track03_input_path,
 )
 from research_track03_full_universe_speedbump_mm import (  # noqa: E402
     FROZEN_STAGE_B_PARAMS,
@@ -247,8 +248,10 @@ def build_core4_ablation_arms(
 
 def resolve_core4_rh_fee_provenance(fee_evidence_path: Path | None) -> tuple[float, float, str, str, dict[str, Any]]:
     """Load OPT-01 fee evidence and enforce expected SHA-256 & 0/0 verified lighter_robinhood tier."""
-    if fee_evidence_path is not None and not fee_evidence_path.is_file():
-        raise FileNotFoundError(f"Missing fee evidence file: {fee_evidence_path}")
+    if fee_evidence_path is not None:
+        fee_evidence_path = validate_track03_input_path(fee_evidence_path, field="fee_evidence_path")
+        if not fee_evidence_path.is_file():
+            raise FileNotFoundError(f"Missing fee evidence file: {fee_evidence_path}")
     ev = load_track_fee_evidence(fee_evidence_path)
     mk, tk, st, src = resolve_venue_fee(
         TARGET_VENUE,
@@ -2290,6 +2293,8 @@ def run_core4_hold_ablation(
             forbidden_window_nums=(28,),
         )
     )
+    if fee_evidence_path is not None:
+        validate_track03_input_path(fee_evidence_path, field="fee_evidence_path")
     selected_windows = discover_campaigns_w27(
         lakehouse_dir,
         split,
@@ -2992,6 +2997,8 @@ def run_core4_qualitative_audit(
     decomp, regime_sym, beta_reg = _build_qualitative_from_baseline_rows(rows_out)
 
     # Audit ③: Unprinted book-cross toxic fill stress across W01-W27
+    if fee_evidence_path is not None:
+        validate_track03_input_path(fee_evidence_path, field="fee_evidence_path")
     selected_windows = discover_campaigns_w27(
         lakehouse_dir,
         split,

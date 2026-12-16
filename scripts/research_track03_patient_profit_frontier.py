@@ -46,6 +46,7 @@ from lakehouse_grid import (  # noqa: E402
     discover_track03_campaigns,
     parse_cli_windows_arg,
     resolve_track03_windows,
+    validate_track03_input_path,
     window_range,
 )
 from research_track03_full_universe_speedbump_mm import (  # noqa: E402
@@ -1109,6 +1110,8 @@ def run_duckdb_frontier(
             forbidden_window_nums=(28,),
         )
     )
+    if fee_evidence_path is not None:
+        validate_track03_input_path(fee_evidence_path, field="fee_evidence_path")
     selected_windows = discover_campaigns_w27(lakehouse_dir, split, window_ids)
     if not selected_windows:
         raise ValueError(f"No campaigns discovered under {lakehouse_dir} for split={split!r}")

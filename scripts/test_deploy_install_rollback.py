@@ -795,6 +795,184 @@ sys.exit(0)
             self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
             self.assertFalse((sysd / "aleph-tx-live.service").exists())
 
+    def test_install_blocks_mid_flight_active_trading_toctou_mask_masked_core_and_broken_rollback(
+        self,
+    ) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+            state_file = Path(tmp) / "ctl_state.json"
+            actions_log = Path(tmp) / "ctl_actions.log"
+            state_file.write_text("{}", encoding="utf-8")
+
+            _make_exe(
+                p["fake_bin"] / "systemctl",
+                f"""#!{sys.executable}
+import json, os, pathlib, sys
+args = sys.argv[1:]
+mode = pathlib.Path(os.environ["FAKE_MODE_FILE"]).read_text().strip()
+state_p = pathlib.Path({str(state_file)!r})
+counts = json.loads(state_p.read_text(encoding="utf-8"))
+if args[:1] in (["enable"], ["restart"], ["daemon-reload"]):
+    with open({str(actions_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+if args[:1] == ["show"]:
+    unit = args[-1]
+    counts[unit] = counts.get(unit, 0) + 1
+    state_p.write_text(json.dumps(counts), encoding="utf-8")
+    if "@." in unit:
+        sys.exit(1)
+    if mode == "trading_becomes_active" and unit == "aleph-tx-pair-basis.service" and counts[unit] >= 2:
+        print("LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled")
+        sys.exit(0)
+    if mode == "toctou_mask" and unit == "aleph-perp-capture-bulk.service":
+        pb = pathlib.Path(os.environ["ALEPH_SYSTEMD_DIR"]) / "aleph-tx-pair-basis.service"
+        if pb.exists() or pb.is_symlink():
+            pb.unlink()
+        pb.symlink_to("/dev/null")
+    if mode == "monitor_fail_second" and unit == "aleph-tx-monitor.service" and counts[unit] >= 2:
+        sys.exit(7)
+    if mode == "restart_and_rollback_fail" and unit == "aleph-tx-monitor.service" and counts[unit] >= 3:
+        sys.exit(7)
+    etc_dir = pathlib.Path(os.environ["ALEPH_SYSTEMD_DIR"])
+    run_dir = pathlib.Path(os.environ["ALEPH_RUNTIME_SYSTEMD_DIR"])
+    lookup = unit.replace("@aleph-mask-probe.", "@.")
+    ep, rp = etc_dir / lookup, run_dir / lookup
+    def is_mask(pth: pathlib.Path) -> bool:
+        if pth.is_symlink():
+            return os.readlink(pth) == "/dev/null" or str(pth.resolve(strict=False)) == "/dev/null"
+        return pth.is_file() and pth.stat().st_size == 0
+    if is_mask(ep):
+        print("LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked")
+    elif not ep.exists() and not ep.is_symlink() and is_mask(rp):
+        print("LoadState=masked\\nActiveState=inactive\\nUnitFileState=masked-runtime")
+    else:
+        print("LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled")
+    sys.exit(0)
+if args[:1] == ["restart"] and mode == "restart_and_rollback_fail":
+    sys.exit(42)
+sys.exit(0)
+""",
+            )
+
+            # Seed verified r1.
+            r1 = "20261202-aaaaaaaaaaaa"
+            self.assertEqual(self._install(p, env, r1, sha="a").returncode, 0)
+            sysd = p["systemd_dir"]
+
+            # R5-a: pair-basis returns inactive on initial check, then loaded/active inside lock -> MUST block switch!
+            state_file.write_text("{}", encoding="utf-8")
+            actions_log.write_text("", encoding="utf-8")
+            mode_file.write_text("trading_becomes_active", encoding="utf-8")
+            p_act = self._install(p, env, "20261203-bbbbbbbbbbbb", sha="b")
+            self.assertNotEqual(p_act.returncode, 0)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertEqual(actions_log.read_text(encoding="utf-8").strip(), "")
+            self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+
+            # R5-b: /dev/null symlink created mid-scan for pair-basis -> MUST preserve mask, abort, no switch!
+            state_file.write_text("{}", encoding="utf-8")
+            actions_log.write_text("", encoding="utf-8")
+            mode_file.write_text("toctou_mask", encoding="utf-8")
+            p_toc = self._install(p, env, "20261204-cccccccccccc", sha="c")
+            self.assertNotEqual(p_toc.returncode, 0)
+            self.assertIn("Mask appeared for aleph-tx-pair-basis.service", p_toc.stderr)
+            self.assertTrue((sysd / "aleph-tx-pair-basis.service").is_symlink())
+            self.assertEqual(os.readlink(sysd / "aleph-tx-pair-basis.service"), "/dev/null")
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            # Clear pending rollback if auto-rollback ran cleanly; restore pair-basis for next checks.
+            if (p["opt_root"] / ".pending_rollback").exists():
+                (p["opt_root"] / ".pending_rollback").unlink()
+            (sysd / "aleph-tx-pair-basis.service").unlink()
+            (sysd / "aleph-tx-pair-basis.service").write_text("[Unit]\nDescription=r1\n", encoding="utf-8")
+
+            # R6-2: pre-masked required core service (monitor) -> fail BEFORE mutating units or current!
+            state_file.write_text("{}", encoding="utf-8")
+            actions_log.write_text("", encoding="utf-8")
+            mode_file.write_text("ok", encoding="utf-8")
+            mon_unit = sysd / "aleph-tx-monitor.service"
+            saved_mon = mon_unit.read_text(encoding="utf-8")
+            mon_unit.unlink()
+            mon_unit.symlink_to("/dev/null")
+            p_mon_mask = self._install(p, env, "20261205-dddddddddddd", sha="d")
+            self.assertNotEqual(p_mon_mask.returncode, 0)
+            self.assertIn("Required core service aleph-tx-monitor.service is masked", p_mon_mask.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertEqual(actions_log.read_text(encoding="utf-8").strip(), "")
+            self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+            mon_unit.unlink()
+            mon_unit.write_text(saved_mon, encoding="utf-8")
+
+            # R6-1: monitor 1st query succeeds, 2nd+ returns rc=7 -> current stays on verified r1,
+            #       .pending_rollback blocks new installs, and recovery succeeds once systemd recovers!
+            state_file.write_text("{}", encoding="utf-8")
+            mode_file.write_text("monitor_fail_second", encoding="utf-8")
+            r6 = "20261206-eeeeeeeeeeee"
+            p_m2 = self._install(p, env, r6, sha="e")
+            self.assertNotEqual(p_m2.returncode, 0)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertTrue((p["opt_root"] / ".pending_rollback").is_file())
+            self.assertEqual(
+                (p["opt_root"] / ".pending_rollback").read_text(encoding="utf-8").splitlines(),
+                [r1, r6],
+            )
+            # Subsequent install is blocked while .pending_rollback exists.
+            mode_file.write_text("ok", encoding="utf-8")
+            p_blocked = self._install(p, env, "20261207-ffffffffffff", sha="f")
+            self.assertNotEqual(p_blocked.returncode, 0)
+            self.assertIn("pending rollback", p_blocked.stderr)
+            # R7: rollback --dry-run under rc=7 fails closed with zero [dry-run] plan!
+            state_file.write_text(json.dumps({"aleph-tx-monitor.service": 5}), encoding="utf-8")
+            mode_file.write_text("monitor_fail_second", encoding="utf-8")
+            rb_dry_fail = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh"), "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_dry_fail.returncode, 0)
+            self.assertNotIn("[dry-run]", rb_dry_fail.stdout)
+            # Once healthy, rollback.sh recovers cleanly and clears .pending_rollback.
+            state_file.write_text("{}", encoding="utf-8")
+            mode_file.write_text("ok", encoding="utf-8")
+            rb_ok = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+            self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+
+            # R6-3: failure AFTER current flips (restart fails + rollback fails) leaves durable .pending_rollback!
+            state_file.write_text("{}", encoding="utf-8")
+            mode_file.write_text("restart_and_rollback_fail", encoding="utf-8")
+            r8 = "20261208-111111111111"
+            p_rf = self._install(p, env, r8, sha="1")
+            self.assertNotEqual(p_rf.returncode, 0)
+            self.assertTrue((p["opt_root"] / ".pending_rollback").is_file())
+            self.assertEqual(
+                (p["opt_root"] / ".pending_rollback").read_text(encoding="utf-8").splitlines(),
+                [r1, r8],
+            )
+            mode_file.write_text("ok", encoding="utf-8")
+            rb_rec = subprocess.run(
+                ["bash", str(p["repo"] / "deploy" / "oasis" / "rollback.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_rec.returncode, 0, rb_rec.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

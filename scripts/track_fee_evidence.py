@@ -9,8 +9,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any, Sequence
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from lakehouse_grid import validate_track03_input_path  # noqa: E402
 
 VENUE_CAPABILITY_SNAPSHOT_VERSION = "2026-12-01.v1"
 
@@ -131,7 +138,7 @@ def load_track_fee_evidence(evidence_path: Path | None) -> dict[str, Any]:
             "venues": {},
         }
 
-    path = Path(evidence_path)
+    path = validate_track03_input_path(evidence_path, field="fee_evidence_path")
     raw_bytes = path.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
     data = json.loads(raw_bytes.decode("utf-8"))

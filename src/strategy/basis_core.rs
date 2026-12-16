@@ -1333,7 +1333,7 @@ impl BasisCoreEngine {
         }
     }
 
-    fn reset_persist(&mut self) {
+    pub(crate) fn reset_persist(&mut self) {
         if self.armed_dir.take().is_some() {
             self.armed_since_ms = 0;
             self.counters.persist_reset_count += 1;

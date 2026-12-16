@@ -205,13 +205,26 @@ rollback_on_failure() {
 activate_release() {
   verify_release_sha256sums "$dest" || exit 1
   verify_release_ldd "$dest" || exit 1
-  verify_unit_mask_guards || exit 1
+  # Re-verify all trading units under lock_release_tree and validate every managed unit
+  # (including ensuring required core units are unmasked) BEFORE any filesystem or pointer mutation.
+  verify_stopped_trading_units || exit 1
+  plan_unit_archive || exit 1
   if [[ -n "$prev_name" ]]; then
     write_release_marker "$root/.previous_verified_release" "$prev_name"
+    printf '%s\n%s\n' "$prev_name" "$release" | run_priv tee "$root/.pending_rollback.tmp" >/dev/null
+    run_priv mv -f "$root/.pending_rollback.tmp" "$root/.pending_rollback"
+  fi
+  if ! apply_planned_unit_archive "$dest" "$prev_release"; then
+    if [[ "$unit_archive_mutated" -eq 0 ]]; then
+      if [[ -n "$prev_name" ]]; then
+        run_priv rm -f "$root/.pending_rollback"
+      fi
+      exit 1
+    fi
+    rollback_on_failure "install systemd units"
   fi
   run_priv ln -sfn "$dest" "$root/.current-$release"
   run_priv mv -Tf "$root/.current-$release" "$root/current"
-  restore_unit_archive "$dest" "$prev_release" || rollback_on_failure "install systemd units"
   if [[ "${ALEPH_RUN_PREFLIGHT_CHECK:-1}" == "1" ]]; then
     local preflight_out
     if ! preflight_out=$(run_priv "$python_bin" -E -S -B "$dest/preflight_node.py" --check \
@@ -228,7 +241,7 @@ activate_release() {
     rollback_on_failure "systemctl restart exited $?"
   check_active_release "$release" || rollback_on_failure "active services or release identity"
   write_release_marker "$dest/.verified" "$release"
-  run_priv rm -f "$dest/.staging"
+  run_priv rm -f "$dest/.staging" "$root/.pending_rollback"
   printf 'Verified release %s.\n' "$release"
 }
 

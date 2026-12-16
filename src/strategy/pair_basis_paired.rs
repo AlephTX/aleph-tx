@@ -445,7 +445,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             first_leg,
             use_passive_first_leg,
             (leg1.filled_qty, second_filled, first_leg_unwound),
-            (leg1.avg_fill_price, second_avg_px, self.last_mid_px),
+            (leg1.avg_fill_price, second_avg_px, self.last_mid.mid_px),
         );
         self.metrics.total_est_fees_usd += est_fee_usd;
         if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {

@@ -277,7 +277,7 @@ pub async fn run_portfolio_shadow(
     .await
 }
 
-fn build_portfolio_shadow_report(
+pub(crate) fn build_portfolio_shadow_report(
     portfolio_id: &str,
     duration_secs: u64,
     fx_source: &str,

@@ -323,6 +323,10 @@ def validate_track03_input_path(path: Path | str, *, field: str = "input_path") 
     return p
 
 
+_HIVE_SEGMENT_FORBIDDEN = ("/", "\\", "..", "*", "?", "[", "]")
+TRACK03_PROVENANCE_VERSION = 2
+
+
 def campaign_parquet_files(
     lakehouse_dir: Path | str,
     dataset: str,
@@ -343,6 +347,8 @@ def campaign_parquet_files(
     ):
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"{name} must be a non-empty string, got {val!r}")
+        if any(tok in val for tok in _HIVE_SEGMENT_FORBIDDEN):
+            raise ValueError(f"{name} contains forbidden path/glob characters: {val!r}")
         assert_no_sealed_reference(val, field=name)
     win_m = _WINDOW_SUFFIX_RE.search(campaign_id)
     if not win_m:
@@ -357,11 +363,14 @@ def campaign_parquet_files(
         if cid_win not in allowed_set:
             raise ValueError(f"campaign_id {campaign_id!r} window {cid_win!r} is outside allowed_windows")
 
-    date_dirs = [utc_date]
+    if len(utc_date) != 10:
+        raise ValueError(f"utc_date must be YYYY-MM-DD, got {utc_date!r}")
     try:
-        date_dirs.append((date.fromisoformat(utc_date) + timedelta(days=1)).isoformat())
-    except ValueError:
-        pass
+        parsed_date = date.fromisoformat(utc_date)
+    except ValueError as exc:
+        raise ValueError(f"utc_date must be valid YYYY-MM-DD, got {utc_date!r}") from exc
+    date_dirs = [utc_date, (parsed_date + timedelta(days=1)).isoformat()]
+    allowed_date_parts = {f"utc_date={d}" for d in date_dirs}
 
     root_resolved = root.resolve(strict=False)
     root_exists = root.exists()
@@ -388,13 +397,28 @@ def campaign_parquet_files(
                 raise ValueError(
                     f"Parquet shard {fp!r} does not belong to {expected_campaign_dir!r}"
                 )
-            if root_exists and fp_path.exists():
-                try:
-                    fp_resolved.relative_to(root_resolved)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"Parquet shard {fp!r} resolves outside lakehouse_dir ({fp_resolved})"
-                    ) from exc
+            try:
+                rel = fp_resolved.relative_to(root_resolved)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Parquet shard {fp!r} resolves outside lakehouse_dir ({fp_resolved})"
+                ) from exc
+            if (
+                len(rel.parts) != 7
+                or rel.parts[0] != "parquet"
+                or rel.parts[1] != dataset
+                or rel.parts[2] != "collector_region=tokyo"
+                or rel.parts[3] != expected_venue_dir
+                or rel.parts[4] not in allowed_date_parts
+                or rel.parts[5] != expected_campaign_dir
+                or not rel.parts[6].endswith(".parquet")
+            ):
+                raise ValueError(
+                    f"Parquet shard {fp!r} resolves to foreign Hive partition {rel.as_posix()!r} "
+                    f"(expected dataset={dataset!r}, venue={venue!r}, dates={date_dirs!r}, campaign={campaign_id!r})"
+                )
+            if root_exists and not fp_resolved.is_file():
+                raise ValueError(f"Parquet shard {fp!r} does not resolve to a regular file ({fp_resolved})")
             validated.append(fp)
     return sorted(set(validated))
 
@@ -414,6 +438,13 @@ def validate_track03_training_provenance(
     if not isinstance(provenance, Mapping):
         raise ValueError(f"{artifact_label} missing explicit training provenance object")
     assert_no_sealed_reference(provenance, field=artifact_label)
+    prov_ver = provenance.get("provenance_version")
+    if type(prov_ver) is not int or prov_ver != TRACK03_PROVENANCE_VERSION:
+        raise ValueError(
+            f"{artifact_label}.provenance_version mismatch: got {prov_ver!r}, "
+            f"expected {TRACK03_PROVENANCE_VERSION}; legacy unverified artifacts are diagnostic-only "
+            f"and cannot be imported for independent evaluation"
+        )
     prov_schema = provenance.get("source_schema")
     if prov_schema != expected_schema:
         raise ValueError(
@@ -517,6 +548,7 @@ def validate_track03_training_provenance(
             )
 
     return {
+        "provenance_version": TRACK03_PROVENANCE_VERSION,
         "source_schema": expected_schema,
         "training_split": train_split,
         "training_windows": train_windows,

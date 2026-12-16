@@ -156,6 +156,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "thr.json"
             dev_prov = {
+                "provenance_version": lg.TRACK03_PROVENANCE_VERSION,
                 "source_schema": "track03_multivenue_turnover_v2",
                 "training_split": "selection_dev",
                 "training_windows": ["w18", "w20"],
@@ -199,6 +200,19 @@ class Track03WindowIsolationTests(unittest.TestCase):
             p.write_text(json.dumps(legacy_no_prov), encoding="utf-8")
             with self.assertRaises(ValueError):
                 mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w21"])
+
+            # R3: Reject verbatim 7360bb08-era auto-generated explicit provenance lacking provenance_version=2
+            # (or carrying wrong version / bool / string) so old contaminated reports are diagnostic-only!
+            legacy_7360_prov = {k: v for k, v in dev_prov.items() if k != "provenance_version"}
+            for bad_prov in (
+                legacy_7360_prov,
+                {**dev_prov, "provenance_version": 1},
+                {**dev_prov, "provenance_version": True},
+                {**dev_prov, "provenance_version": "2"},
+            ):
+                p.write_text(json.dumps({**valid_dev, "regime_thresholds_provenance": bad_prov}), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=repr(bad_prov)):
+                    mv.load_validated_regime_thresholds(p, eval_split="holdout", eval_windows=["w21"])
 
             # Reject W21 contamination, campaign/window mismatch, split/window mismatch, bad bounds, sealed tokens!
             for mutated in (
@@ -257,6 +271,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "top_tier.json"
             stage_a_prov = {
+                "provenance_version": lg.TRACK03_PROVENANCE_VERSION,
                 "source_schema": "track03_full_universe_speedbump_v1",
                 "training_split": "selection_dev",
                 "training_windows": ["w01", "w20"],
@@ -302,9 +317,18 @@ class Track03WindowIsolationTests(unittest.TestCase):
             self.assertEqual(tt2, tt)
             self.assertEqual(prov2, prov)
 
-            # Reject missing provenance, bad rule bounds, unknown venue/symbol, empty symbols, campaign mismatch
+            # Reject missing provenance, unversioned 7360bb08-era provenance, bad rule bounds, unknown venue/symbol,
+            # empty symbols, and campaign mismatch.
             for bad in (
                 {k: v for k, v in stage_a.items() if k != "top_tier_provenance"},
+                {
+                    **stage_a,
+                    "top_tier_provenance": {k: v for k, v in stage_a_prov.items() if k != "provenance_version"},
+                },
+                {
+                    **stage_a,
+                    "top_tier_provenance": {**stage_a_prov, "provenance_version": 1},
+                },
                 {
                     **stage_a,
                     "top_tier_discovery": {
@@ -336,6 +360,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
     def test_direct_python_eval_rejects_unattributed_or_leaked_external_inputs_before_glob(self) -> None:
         root = Path("/nonexistent-synthetic-lakehouse")
         w21_bad_prov = {
+            "provenance_version": lg.TRACK03_PROVENANCE_VERSION,
             "source_schema": "track03_multivenue_turnover_v2",
             "training_split": "selection_dev",
             "training_windows": ["w21"],
@@ -395,6 +420,97 @@ class Track03WindowIsolationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lg.campaign_parquet_files(root, "bbo_quotes", "lighter", "2026-11-22", cid, expected_window="w19")
 
+    def test_parquet_symlink_cross_window_cross_venue_outside_and_fee_evidence_rejected_with_zero_reads(self) -> None:
+        import track_fee_evidence as tfe
+
+        # 1. Resolved Hive partition ownership rejects cross-window, cross-venue, cross-dataset, and outside symlinks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lakehouse"
+            outside = Path(tmp) / "outside.parquet"
+            outside.write_bytes(b"")
+
+            cid_w18 = "tokyo-crypto-20261122T200004Z-w18"
+            cid_w21 = "tokyo-crypto-20261124T024504Z-w21"
+            d_w18_d1 = _mk_campaign(root, "lighter", "2026-11-22", cid_w18)
+            d_w18_d2 = _mk_campaign(root, "lighter", "2026-11-23", cid_w18)
+            (d_w18_d1 / "part_000.parquet").write_bytes(b"")
+            (d_w18_d2 / "part_001.parquet").write_bytes(b"")
+
+            # Legitimate cross-midnight shards pass.
+            ok = lg.campaign_parquet_files(
+                root, "bbo_quotes", "lighter", "2026-11-22", cid_w18, expected_window="w18", allowed_windows=("w18",)
+            )
+            self.assertEqual(len(ok), 2)
+
+            # Target fixtures inside the same lakehouse.
+            w21_dir = _mk_campaign(root, "lighter", "2026-11-24", cid_w21)
+            w21_target = w21_dir / "foreign.parquet"
+            w21_target.write_bytes(b"")
+
+            arcus_w18_dir = _mk_campaign(root, "arcus", "2026-11-22", cid_w18)
+            arcus_target = arcus_w18_dir / "foreign_venue.parquet"
+            arcus_target.write_bytes(b"")
+
+            trades_w18_dir = (
+                root
+                / "parquet"
+                / "public_trades"
+                / "collector_region=tokyo"
+                / "venue=lighter"
+                / "utc_date=2026-11-22"
+                / f"campaign_id={cid_w18}"
+            )
+            trades_w18_dir.mkdir(parents=True, exist_ok=True)
+            trades_target = trades_w18_dir / "foreign_dataset.parquet"
+            trades_target.write_bytes(b"")
+
+            for label, target in (
+                ("same_lakehouse_cross_window_w21", w21_target),
+                ("same_window_cross_venue_arcus", arcus_target),
+                ("same_window_cross_dataset_trades", trades_target),
+                ("outside_lakehouse", outside),
+            ):
+                link = d_w18_d1 / f"bad_{label}.parquet"
+                link.symlink_to(target)
+                try:
+                    with self.assertRaises(ValueError, msg=label):
+                        lg.campaign_parquet_files(
+                            root,
+                            "bbo_quotes",
+                            "lighter",
+                            "2026-11-22",
+                            cid_w18,
+                            expected_window="w18",
+                            allowed_windows=("w18",),
+                        )
+                finally:
+                    link.unlink()
+
+            # 2. Sealed fee_evidence_path (zero-padded w041/W042 or symlink to w43) rejected with ZERO read_bytes/glob!
+            fee_link = Path(tmp) / "benign_fee.json"
+            fee_link.symlink_to(Path(tmp) / "sealed_w43_fees.json")
+            with (
+                mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes must not be called")) as m_rb,
+                mock.patch.object(glob, "glob", side_effect=AssertionError("glob must not be called")) as m_glob,
+            ):
+                for bad_fee in (
+                    Path("/tmp/synthetic_w041_fee_evidence.json"),
+                    Path("/tmp/synthetic_W042_fee_evidence.json"),
+                    fee_link,
+                ):
+                    with self.assertRaises(ValueError):
+                        tfe.load_track_fee_evidence(bad_fee)
+                    with self.assertRaises(ValueError):
+                        mv.run_duckdb_multivenue_eval(root, split="selection_dev", window_ids=["w18"], fee_evidence_path=bad_fee)
+                    with self.assertRaises(ValueError):
+                        fu.run_duckdb_eval(root, split="selection_dev", window_ids=["w18"], fee_evidence_path=bad_fee)
+                    with self.assertRaises(ValueError):
+                        pf.run_duckdb_frontier(root, split="selection_dev", window_ids=["w18"], fee_evidence_path=bad_fee)
+                    with self.assertRaises(ValueError):
+                        c4.run_core4_hold_ablation(root, split="selection_dev", window_ids=["w18"], fee_evidence_path=bad_fee)
+                self.assertEqual(m_rb.call_count, 0)
+                self.assertEqual(m_glob.call_count, 0)
+
     def test_cli_main_validates_windows_before_loading_thresholds_or_lakehouse(self) -> None:
         # Passing invalid --windows alongside a non-existent threshold file must fail on window validation FIRST!
         for main_fn, extra in (
@@ -408,6 +524,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
 
     def test_stage_a_refit_replaces_stale_incoming_top_tier_provenance(self) -> None:
         stale_prov = {
+            "provenance_version": lg.TRACK03_PROVENANCE_VERSION,
             "source_schema": "track03_full_universe_speedbump_v1",
             "training_split": "selection_dev",
             "training_windows": ["w01"],
@@ -441,6 +558,7 @@ class Track03WindowIsolationTests(unittest.TestCase):
             )
         self.assertEqual(report["evaluation_class"], "diagnostic_in_sample")
         self.assertEqual(report["top_tier_used"], {"lighter_robinhood": ["NVDA"]})
+        self.assertEqual(report["top_tier_provenance"]["provenance_version"], lg.TRACK03_PROVENANCE_VERSION)
         self.assertEqual(report["top_tier_provenance"]["training_windows"], ["w18"])
         self.assertEqual(report["top_tier_provenance"]["training_campaigns"], ["tokyo-rwa-20261122T200004Z-w18"])
         self.assertNotIn("w01", report["top_tier_provenance"]["training_windows"])

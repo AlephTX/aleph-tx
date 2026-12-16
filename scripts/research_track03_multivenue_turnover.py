@@ -50,6 +50,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from eval_volume_farming_cost import compute_volume_farming_cost  # noqa: E402
 from lakehouse_grid import (  # noqa: E402
+    TRACK03_PROVENANCE_VERSION,
     campaign_parquet_files,
     classify_track03_evaluation,
     collect_campaign_ids,
@@ -1775,6 +1776,9 @@ def run_duckdb_multivenue_eval(
         artifact_label="regime_thresholds",
     )
 
+    if fee_evidence_path is not None:
+        validate_track03_input_path(fee_evidence_path, field="fee_evidence_path")
+
     selected_windows = discover_campaigns(lakehouse_dir, split, window_ids)
     if not selected_windows:
         raise ValueError(f"No campaigns discovered under {lakehouse_dir} for split={split!r}")
@@ -2057,6 +2061,7 @@ def run_duckdb_multivenue_eval(
     campaigns = collect_campaign_ids(selected_windows)
     if fitted_in_run and eff_thresholds is not None:
         eff_thresholds_prov: dict[str, Any] | None = {
+            "provenance_version": TRACK03_PROVENANCE_VERSION,
             "source_schema": "track03_multivenue_turnover_v2",
             "training_split": split,
             "training_windows": list(selected_windows.keys()),

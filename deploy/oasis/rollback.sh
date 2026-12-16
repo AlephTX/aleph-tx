@@ -124,36 +124,15 @@ check_stopped_units() {
     bash "$script_dir/check-stopped-units.sh"
     return
   fi
-  local units=(
-    aleph-tx-live.service
-    aleph-tx-arcus-xyz.service
-    aleph-tx-pair-basis.service
-    aleph-tx-entropy-lighter.service
-    aleph-tx-arcus-rh.service
-    aleph-tx-arcus-core-mu.service
-    aleph-tx-xyz-lighter.service
-  )
-  local unit rc properties load active
-  for unit in "${units[@]}"; do
-    rc=0
-    properties=$(systemctl show -p LoadState -p ActiveState "$unit") || rc=$?
-    load=$(sed -n 's/^LoadState=//p' <<< "$properties")
-    active=$(sed -n 's/^ActiveState=//p' <<< "$properties")
-    case "$rc/$load/$active" in
-      0/loaded/inactive|0/loaded/failed|0/masked/inactive|0/masked/failed|0/not-found/inactive|4/not-found/inactive) ;;
-      *) printf 'Cannot verify stopped unit %s (rc=%s load=%s active=%s).\n' "$unit" "$rc" "$load" "$active" >&2; exit 1 ;;
-    esac
-  done
+  verify_stopped_trading_units
 }
 
 check_stopped_units
-verify_unit_mask_guards
+plan_unit_archive
 
 unit_count=0
-for unit in "${managed_units[@]}"; do
-  guard_rc=0
-  unit_mask_guard "$unit" || guard_rc=$?
-  if [[ "$guard_rc" -eq 1 && -f "$target/systemd/$unit" ]]; then
+for unit in ${planned_unmasked_units[@]+"${planned_unmasked_units[@]}"}; do
+  if [[ -f "$target/systemd/$unit" ]]; then
     unit_count=$((unit_count+1))
   fi
 done
@@ -172,7 +151,7 @@ if [[ "$release" != "$pending_target" ]]; then
   printf '%s\n%s\n' "$release" "$current_name" | run_priv tee "$intent.tmp" >/dev/null
   run_priv mv -f "$intent.tmp" "$intent"
 fi
-restore_unit_archive "$target" "$current_target"
+apply_planned_unit_archive "$target" "$current_target"
 run_priv ln -sfn "$target" "$root/.current-rollback-$release"
 run_priv mv -Tf "$root/.current-rollback-$release" "$root/current"
 run_priv systemctl daemon-reload

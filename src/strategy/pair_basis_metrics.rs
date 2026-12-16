@@ -2,10 +2,92 @@
 //! [`super::PairBasisCoordinator`].
 
 use crate::runtime::venue_port::LegRole;
-use crate::strategy::basis_core::NormalizedLegBook;
-use crate::strategy::pair_basis::PairBasisConfig;
+use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
+use crate::strategy::pair_basis::{PairBasisConfig, PairBasisMetrics};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+
+/// Last validated hedge-leg mid price and freshness timestamps used for open-position valuation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct TrustedMidQuote {
+    pub(super) mid_px: f64,
+    pub(super) receipt_ms: u64,
+    pub(super) source_ms: u64,
+}
+
+impl TrustedMidQuote {
+    /// Inclusive `[min_ts_ms, max_ts_ms]` window during which this valuation remains trustworthy.
+    pub(super) fn valid_window(self, cfg: &BasisCoreConfig) -> Option<(u64, u64)> {
+        if !self.mid_px.is_finite()
+            || self.mid_px <= 0.0
+            || self.receipt_ms == 0
+            || self.source_ms == 0
+        {
+            return None;
+        }
+        let max_age = cfg.max_hedge_book_age_ms;
+        let skew = cfg.max_venue_clock_skew_ms;
+        let valid_from = self.receipt_ms.max(self.source_ms.saturating_sub(skew));
+        let valid_until = self
+            .receipt_ms
+            .saturating_add(max_age)
+            .min(self.source_ms.saturating_add(max_age).saturating_add(skew));
+        (valid_from <= valid_until).then_some((valid_from, valid_until))
+    }
+}
+
+/// Update trusted hedge-leg valuation and (only when BOTH legs pass `book_problem` AND FX is
+/// valid) increment `valid_observations` and best observed edges.
+pub(super) fn record_trusted_book_observation(
+    core_cfg: &BasisCoreConfig,
+    now_ms: u64,
+    eval_primary: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+    fx_valid: bool,
+    last_mid: &mut TrustedMidQuote,
+    metrics: &mut PairBasisMetrics,
+) {
+    let hedge_ok = core_cfg.hedge_book_problem(now_ms, hedge_book).is_none();
+    if hedge_ok
+        && let (Some(h_bid), Some(h_ask)) = (hedge_book.bid_px.to_f64(), hedge_book.ask_px.to_f64())
+        && h_bid.is_finite()
+        && h_ask.is_finite()
+        && h_ask > 0.0
+    {
+        last_mid.mid_px = 0.5 * (h_bid + h_ask);
+        last_mid.receipt_ms = hedge_book.receipt_ms;
+        last_mid.source_ms = hedge_book.source_ms;
+    }
+    if hedge_ok
+        && fx_valid
+        && core_cfg
+            .book_problem(now_ms, eval_primary, hedge_book)
+            .is_none()
+        && let (Some(p_bid), Some(p_ask), Some(h_bid), Some(h_ask)) = (
+            eval_primary.bid_px.to_f64(),
+            eval_primary.ask_px.to_f64(),
+            hedge_book.bid_px.to_f64(),
+            hedge_book.ask_px.to_f64(),
+        )
+        && p_bid.is_finite()
+        && p_ask.is_finite()
+        && h_bid.is_finite()
+        && h_ask.is_finite()
+        && p_ask > 0.0
+        && h_ask > 0.0
+    {
+        let first_valid_obs = metrics.valid_observations == 0;
+        metrics.valid_observations += 1;
+        let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
+        let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
+        if first_valid_obs || long_p_short_h > metrics.best_long_primary_edge_bp {
+            metrics.best_long_primary_edge_bp = long_p_short_h;
+        }
+        if first_valid_obs || short_p_long_h > metrics.best_short_primary_edge_bp {
+            metrics.best_short_primary_edge_bp = short_p_long_h;
+        }
+    }
+}
 
 /// Compute FX-adjusted realized gross edge (bps) strictly from exchange-reported average fill
 /// prices on both legs; returns `None` whenever either leg lacks an authoritative fill price.
