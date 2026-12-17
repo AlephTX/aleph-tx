@@ -49,8 +49,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         is_buy: bool,
         qty: Decimal,
         limit_price: Decimal,
-        primary_rx_ms: u64,
-        hedge_rx_ms: u64,
+        primary_book: &NormalizedLegBook,
+        hedge_book: &NormalizedLegBook,
+        admission: metrics::BookAdmission,
         now_ms: u64,
     ) -> Result<PairStepOutcome> {
         if self.cfg.dry_run {
@@ -108,8 +109,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => (self.core.inv_primary() + delta, self.core.inv_hedge()),
             LegRole::Hedge => (self.core.inv_primary(), self.core.inv_hedge() + delta),
         };
-        let p_rx = primary_rx_ms.max(self.book_order.primary_quote.max_receipt_ms);
-        let h_rx = hedge_rx_ms.max(self.book_order.hedge_quote.max_receipt_ms);
+        let mut p_rx = metrics::bounded_receipt_ms(primary_book.receipt_ms, now_ms);
+        let mut h_rx = metrics::bounded_receipt_ms(hedge_book.receipt_ms, now_ms);
+        if res.filled_qty > Decimal::ZERO {
+            let (traded_book, traded_order) = match leg {
+                LegRole::Primary => (primary_book, admission.primary_order),
+                LegRole::Hedge => (hedge_book, admission.hedge_order),
+            };
+            self.book_order.record_traded_book(
+                leg,
+                traded_book,
+                traded_order,
+                now_ms,
+                &mut p_rx,
+                &mut h_rx,
+            );
+        }
+        let p_rx = p_rx.max(self.book_order.primary_quote.max_receipt_ms);
+        let h_rx = h_rx.max(self.book_order.hedge_quote.max_receipt_ms);
         self.core
             .reconcile_positions(p_inv, h_inv, p_rx, h_rx, now_ms);
         Ok(PairStepOutcome::SingleLegReduced {
@@ -132,12 +149,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         primary_book: &NormalizedLegBook,
         eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
+        admission: metrics::BookAdmission,
         now_ms: u64,
         decision_now: &impl Fn() -> u64,
         entry: Option<super::entry::Guard<'_>>,
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
+        let (first_order, second_order) = match first_leg {
+            LegRole::Primary => (admission.primary_order, admission.hedge_order),
+            LegRole::Hedge => (admission.hedge_order, admission.primary_order),
+        };
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         let (primary_limit_px, hedge_limit_px) = self.cfg.bound_pair_limits(PairLimitContext {
             first_leg,
@@ -264,6 +286,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
+        let mut rec_primary_rx = metrics::bounded_receipt_ms(primary_book.receipt_ms, now_ms);
+        let mut rec_hedge_rx = metrics::bounded_receipt_ms(hedge_book.receipt_ms, now_ms);
+        self.book_order.record_traded_book(
+            first_leg,
+            first_book,
+            first_order,
+            now_ms,
+            &mut rec_primary_rx,
+            &mut rec_hedge_rx,
+        );
+
         let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
         let mut second_filled = Decimal::ZERO;
         let mut second_avg_px = None;
@@ -291,8 +324,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         leg1.filled_qty,
                         second_buy,
                         Decimal::ZERO,
-                        primary_book.receipt_ms,
-                        hedge_book.receipt_ms,
+                        rec_primary_rx,
+                        rec_hedge_rx,
                         post_leg1_ms,
                     );
                     self.halted = true;
@@ -307,8 +340,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     leg1.filled_qty,
                     second_buy,
                     Decimal::ZERO,
-                    primary_book.receipt_ms,
-                    hedge_book.receipt_ms,
+                    rec_primary_rx,
+                    rec_hedge_rx,
                     post_leg1_ms,
                 );
                 self.halted = true;
@@ -321,10 +354,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
             second_filled = leg2.filled_qty;
             second_avg_px = leg2.avg_fill_price;
+            if second_filled > Decimal::ZERO {
+                self.book_order.record_traded_book(
+                    second_leg,
+                    second_book,
+                    second_order,
+                    now_ms,
+                    &mut rec_primary_rx,
+                    &mut rec_hedge_rx,
+                );
+            }
         }
 
-        let mut rec_primary_rx = primary_book.receipt_ms;
-        let mut rec_hedge_rx = hedge_book.receipt_ms;
         let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
         let mut orphan_unwound = Decimal::ZERO;
         let mut first_leg_unwound = Decimal::ZERO;
@@ -333,11 +374,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             // Entry residual: reverse the newly opened `first_leg` (`reduce_only = true`).
             // Exit residual: `first_leg` is already closed, so close the surviving `second_leg`
             // in `second_buy` with `reduce_only = true` instead of sending reduce_only to flat Leg-1.
-            let (rec_leg, rec_is_buy, rec_qty, fallback_book) = if reduce_only {
+            let (rec_leg, rec_is_buy, rec_qty, fallback_book, fallback_order) = if reduce_only {
                 let q = quantize_step_qty(residual, second_step).unwrap_or(Decimal::ZERO);
-                (second_leg, second_buy, q, second_book)
+                (second_leg, second_buy, q, second_book, second_order)
             } else {
-                (first_leg, !first_buy, residual, first_book)
+                (first_leg, !first_buy, residual, first_book, first_order)
             };
             if rec_qty > Decimal::ZERO {
                 let live_rec_book = self
@@ -392,37 +433,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         return Err(err);
                     }
                 };
-                // Advance the post-trade refresh watermark for any actually-used unwind book
-                // whose local receipt timestamp is trusted (<= post-fetch clock), and pin
-                // un-accepted snapshots (`InvalidBook` or newer-source `TimeRegressed`) without
-                // advancing `self.source_ms` so a later re-poll cannot reset `valid_receipt_ms`
-                // or bypass `post_trade_refresh_lock`.
-                if let Some(ref b) = live_rec_book
-                    && b.receipt_ms > 0
-                    && b.receipt_ms <= unwind_ms
-                {
-                    let pin_untracked = matches!(
-                        unwind_quote_order,
-                        Some(
-                            metrics::LegQuoteOrder::InvalidBook
-                                | metrics::LegQuoteOrder::TimeRegressed
-                        )
-                    );
-                    match rec_leg {
-                        LegRole::Primary => {
-                            rec_primary_rx = rec_primary_rx.max(b.receipt_ms);
-                            if pin_untracked {
-                                self.book_order.primary_quote.pin_traded_unwind_book(b);
-                            }
-                        }
-                        LegRole::Hedge => {
-                            rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms);
-                            if pin_untracked {
-                                self.book_order.pin_traded_hedge_unwind_book(b);
-                            }
-                        }
-                    }
-                }
+                let (used_order, used_exec_ms) = match unwind_quote_order {
+                    Some(order) => (order, unwind_ms),
+                    None => (fallback_order, now_ms),
+                };
+                self.book_order.record_traded_book(
+                    rec_leg,
+                    unwind_book,
+                    used_order,
+                    used_exec_ms,
+                    &mut rec_primary_rx,
+                    &mut rec_hedge_rx,
+                );
                 let unwind = match self
                     .dispatch_leg(
                         rec_leg,

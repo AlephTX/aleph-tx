@@ -259,6 +259,7 @@ fn traded_unwind_pin_preserves_original_receipt_without_poisoning_lower_clean_so
         (10_900, 10_500, 10_700)
     );
     assert_eq!((last.source_ms, last.receipt_ms), (10_450, 10_600));
+    assert!((last.mid_px - 100.11).abs() < 1e-9);
 
     // Direct promotion without intermediate frame DOES update last_mid while preserving original rx=10_500.
     let mut s2 = LegQuoteState::default();
@@ -510,7 +511,7 @@ fn traded_pins_prefix_prune_cap_and_fail_closed_overflow_self_heal() {
                 Some("hedge_book_pin_capacity_exceeded")
             );
             assert!(adm_mid.exit_refresh_quotes_ordered);
-            assert!(adm_mid.hedge_quote_blocked);
+            assert!(!adm_mid.hedge_quote_blocked);
             // Overflow never lowers last_mid or extends last_mid.receipt_ms.
             assert!((book_order.last_mid.mid_px - 100.21).abs() < 1e-9);
             assert_eq!(book_order.last_mid.receipt_ms, base);
@@ -531,6 +532,7 @@ fn traded_pins_prefix_prune_cap_and_fail_closed_overflow_self_heal() {
                 Some("hedge_book_pin_capacity_exceeded")
             );
             assert!(!adm_exact.exit_refresh_quotes_ordered);
+            assert!(adm_exact.hedge_quote_blocked);
             assert!((book_order.last_mid.mid_px - 100.21).abs() < 1e-9);
         } else {
             assert_eq!(adm_mid.entry_block_reason, None);

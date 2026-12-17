@@ -474,8 +474,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     is_buy,
                     qty,
                     limit_price / primary_price_scale,
-                    raw_primary.receipt_ms,
-                    hedge_book.receipt_ms,
+                    &raw_primary,
+                    &hedge_book,
+                    admission,
                     now_ms,
                 )
                 .await
@@ -491,8 +492,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     is_buy,
                     qty,
                     limit_price,
-                    raw_primary.receipt_ms,
-                    hedge_book.receipt_ms,
+                    &raw_primary,
+                    &hedge_book,
+                    admission,
                     now_ms,
                 )
                 .await
@@ -529,6 +531,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &raw_primary,
                         &eval_primary,
                         &hedge_book,
+                        admission,
                         now_ms,
                         &decision_now,
                         Some(entry::Guard {
@@ -616,6 +619,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &raw_primary,
                         &eval_primary,
                         &hedge_book,
+                        admission,
                         now_ms,
                         &decision_now,
                         None,

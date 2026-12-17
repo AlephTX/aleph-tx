@@ -3,10 +3,16 @@
 
 use crate::runtime::venue_port::LegRole;
 use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
-use crate::strategy::pair_basis::{PairBasisConfig, PairBasisMetrics};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
+
+#[path = "pair_basis_eval.rs"]
+mod eval;
+pub(super) use eval::{
+    PassiveExitEval, combine_fill_vwap, compute_realized_pair_edge_bps, estimate_cycle_fees,
+    l2_crossing_exit_edge_bps, record_trusted_book_observation, should_use_passive_leg1_exit,
+};
 
 /// Last validated hedge-leg mid price and original freshness timestamps used for open-position valuation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -133,25 +139,29 @@ impl LegQuoteState {
         }
     }
 
-    /// Pin an unwind book that priced a live order with trusted local `receipt_ms` even though
-    /// single-leg quote validation returned `InvalidBook` (e.g. future-skewed `source_ms`) or
-    /// `TimeRegressed` (newer `source_ms` with earlier local `receipt_ms`).
+    /// Pin a traded book that priced a live order even though single-leg quote validation
+    /// returned `InvalidBook` or `TimeRegressed`, using a trusted local `receipt_ms` watermark.
     ///
     /// Never advances `self.source_ms`, so a bogus far-future `source_ms` cannot reject subsequent
     /// clean frames as `TimeRegressed`; if the exact `source_ms` is later re-polled,
-    /// [`Self::observe`] promotes the pin using its original unwind `receipt_ms` and snapshot
-    /// content so duplicates/conflicts cannot bypass refresh or freshness expiry checks.
+    /// [`Self::observe`] promotes the pin using `receipt_ms` and snapshot content so
+    /// duplicates/conflicts cannot bypass refresh or freshness expiry checks.
+    #[cfg(test)]
     pub(super) fn pin_traded_unwind_book(&mut self, book: &NormalizedLegBook) {
+        self.pin_traded_book_at_receipt(book, book.receipt_ms);
+    }
+
+    pub(super) fn pin_traded_book_at_receipt(&mut self, book: &NormalizedLegBook, receipt_ms: u64) {
         if book.source_ms == 0
-            || book.receipt_ms == 0
+            || receipt_ms == 0
             || (self.source_ms > 0 && book.source_ms < self.source_ms)
         {
             return;
         }
         let snap = BookContentSnapshot::from_book(book);
         if self.source_ms > 0 && book.source_ms == self.source_ms {
-            self.valid_receipt_ms = self.valid_receipt_ms.min(book.receipt_ms);
-            self.max_receipt_ms = self.max_receipt_ms.max(book.receipt_ms);
+            self.valid_receipt_ms = self.valid_receipt_ms.min(receipt_ms);
+            self.max_receipt_ms = self.max_receipt_ms.max(receipt_ms);
             if self.content.as_ref() != Some(&snap) {
                 self.same_source_conflicted = true;
             }
@@ -161,8 +171,8 @@ impl LegQuoteState {
             if pin.content != snap {
                 pin.conflicted = true;
             }
-            pin.valid_receipt_ms = pin.valid_receipt_ms.min(book.receipt_ms);
-            pin.max_receipt_ms = pin.max_receipt_ms.max(book.receipt_ms);
+            pin.valid_receipt_ms = pin.valid_receipt_ms.min(receipt_ms);
+            pin.max_receipt_ms = pin.max_receipt_ms.max(receipt_ms);
             return;
         }
         self.prune_surpassed_pins();
@@ -178,8 +188,8 @@ impl LegQuoteState {
         self.traded_pins.insert(
             book.source_ms,
             TradedSourcePin {
-                valid_receipt_ms: book.receipt_ms,
-                max_receipt_ms: book.receipt_ms,
+                valid_receipt_ms: receipt_ms,
+                max_receipt_ms: receipt_ms,
                 content: snap,
                 conflicted: false,
             },
@@ -254,6 +264,8 @@ pub(super) struct BookAdmission {
     pub(super) entry_block_reason: Option<&'static str>,
     pub(super) exit_refresh_quotes_ordered: bool,
     pub(super) hedge_quote_blocked: bool,
+    pub(super) primary_order: LegQuoteOrder,
+    pub(super) hedge_order: LegQuoteOrder,
     pub(super) primary_effective_receipt_ms: Option<u64>,
     pub(super) hedge_effective_receipt_ms: Option<u64>,
 }
@@ -314,6 +326,8 @@ pub(super) fn record_trusted_hedge_quote(
                     last_mid.mid_px = new_mid;
                     last_mid.receipt_ms = effective_receipt_ms;
                     last_mid.source_ms = hedge_book.source_ms;
+                } else {
+                    last_mid.mid_px = last_mid.mid_px.max(new_mid);
                 }
             }
             LegQuoteOrder::SameSourceConflict => {
@@ -333,29 +347,89 @@ pub(super) struct BookOrderState {
     pub(super) last_mid: TrustedMidQuote,
 }
 
+/// Return `receipt_ms` if it does not exceed `exec_ms`, else `0` (prevents untrusted future
+/// receipt timestamps from poisoning post-trade refresh watermarks).
+pub(super) fn bounded_receipt_ms(receipt_ms: u64, exec_ms: u64) -> u64 {
+    if receipt_ms <= exec_ms { receipt_ms } else { 0 }
+}
+
 impl BookOrderState {
-    /// Pin an un-accepted hedge unwind book and keep `last_mid` synchronized when `book` shares
-    /// `last_mid.source_ms` (tightening `last_mid.receipt_ms` and conservatively raising `mid_px`
-    /// on same-ms BBO conflicts so open-position valuation can never stay looser than `hedge_quote`).
+    #[cfg(test)]
     pub(super) fn pin_traded_hedge_unwind_book(&mut self, book: &NormalizedLegBook) {
-        self.hedge_quote.pin_traded_unwind_book(book);
-        if book.receipt_ms > 0
+        self.pin_traded_hedge_book_at_receipt(book, LegQuoteOrder::InvalidBook, book.receipt_ms);
+    }
+
+    fn pin_traded_hedge_book_at_receipt(
+        &mut self,
+        book: &NormalizedLegBook,
+        order: LegQuoteOrder,
+        receipt_ms: u64,
+    ) {
+        self.hedge_quote
+            .pin_traded_book_at_receipt(book, receipt_ms);
+        let same_source = receipt_ms > 0
             && self.last_mid.source_ms > 0
-            && book.source_ms == self.last_mid.source_ms
+            && book.source_ms == self.last_mid.source_ms;
+        let newer_regressed = receipt_ms > 0
+            && order == LegQuoteOrder::TimeRegressed
+            && self.last_mid.source_ms > 0
+            && book.source_ms > self.last_mid.source_ms;
+        if !same_source && !newer_regressed {
+            return;
+        }
+        if same_source && self.last_mid.receipt_ms > 0 {
+            self.last_mid.receipt_ms = self.last_mid.receipt_ms.min(receipt_ms);
+        }
+        if book.bid_px > Decimal::ZERO
+            && book.ask_px > book.bid_px
+            && let (Some(hb), Some(ha)) = (book.bid_px.to_f64(), book.ask_px.to_f64())
+            && hb.is_finite()
+            && ha.is_finite()
+            && ha > 0.0
         {
-            if self.last_mid.receipt_ms > 0 {
-                self.last_mid.receipt_ms = self.last_mid.receipt_ms.min(book.receipt_ms);
+            let hm = 0.5 * (hb + ha);
+            if hm.is_finite() && hm > 0.0 {
+                self.last_mid.mid_px = self.last_mid.mid_px.max(hm);
             }
-            if book.bid_px > Decimal::ZERO
-                && book.ask_px > book.bid_px
-                && let (Some(hb), Some(ha)) = (book.bid_px.to_f64(), book.ask_px.to_f64())
-                && hb.is_finite()
-                && ha.is_finite()
-                && ha > 0.0
-            {
-                let hm = 0.5 * (hb + ha);
-                if hm.is_finite() && hm > 0.0 {
-                    self.last_mid.mid_px = self.last_mid.mid_px.max(hm);
+        }
+    }
+
+    /// Unified traded-book recorder across paired fills, single-leg emergency reductions, and
+    /// orphan unwinds. Expects raw (unscaled) venue books; clamps missing/future `book.receipt_ms`
+    /// to `exec_ms` and pins un-accepted (`InvalidBook | TimeRegressed`) snapshots.
+    pub(super) fn record_traded_book(
+        &mut self,
+        leg: LegRole,
+        book: &NormalizedLegBook,
+        order: LegQuoteOrder,
+        exec_ms: u64,
+        rec_primary_rx: &mut u64,
+        rec_hedge_rx: &mut u64,
+    ) {
+        let trusted_rx = if book.receipt_ms > 0 && book.receipt_ms <= exec_ms {
+            book.receipt_ms
+        } else {
+            exec_ms
+        };
+        if trusted_rx == 0 {
+            return;
+        }
+        let pin_untracked = matches!(
+            order,
+            LegQuoteOrder::InvalidBook | LegQuoteOrder::TimeRegressed
+        );
+        match leg {
+            LegRole::Primary => {
+                *rec_primary_rx = (*rec_primary_rx).max(trusted_rx);
+                if pin_untracked {
+                    self.primary_quote
+                        .pin_traded_book_at_receipt(book, trusted_rx);
+                }
+            }
+            LegRole::Hedge => {
+                *rec_hedge_rx = (*rec_hedge_rx).max(trusted_rx);
+                if pin_untracked {
+                    self.pin_traded_hedge_book_at_receipt(book, order, trusted_rx);
                 }
             }
         }
@@ -436,23 +510,24 @@ pub(super) fn record_surviving_hedge_quote(
         &mut state.hedge_quote,
         &mut state.last_mid,
     );
-    let hm = (!state.hedge_quote.has_pin_overflow())
-        .then(|| {
-            check_leg_entry_admission(
-                h_order,
-                now_ms,
-                core_cfg.max_hedge_book_age_ms,
-                &HEDGE_ADMISSION_REASONS,
-            )
-            .ok()
-        })
-        .flatten()
-        .and_then(|_| {
-            let (hb, ha) = (hedge_book.bid_px.to_f64()?, hedge_book.ask_px.to_f64()?);
-            let hm = 0.5 * (hb + ha);
-            (hb.is_finite() && ha.is_finite() && ha > 0.0 && hm.is_finite() && hm > 0.0)
-                .then_some(hm)
-        });
+    let hm = (!state
+        .hedge_quote
+        .is_in_pin_overflow_range(hedge_book.source_ms))
+    .then(|| {
+        check_leg_entry_admission(
+            h_order,
+            now_ms,
+            core_cfg.max_hedge_book_age_ms,
+            &HEDGE_ADMISSION_REASONS,
+        )
+        .ok()
+    })
+    .flatten()
+    .and_then(|_| {
+        let (hb, ha) = (hedge_book.bid_px.to_f64()?, hedge_book.ask_px.to_f64()?);
+        let hm = 0.5 * (hb + ha);
+        (hb.is_finite() && ha.is_finite() && ha > 0.0 && hm.is_finite() && hm > 0.0).then_some(hm)
+    });
     (h_order, hm)
 }
 
@@ -511,242 +586,15 @@ pub(super) fn admit_raw_books(
     BookAdmission {
         entry_block_reason,
         exit_refresh_quotes_ordered,
-        hedge_quote_blocked: h_res.is_err() || state.hedge_quote.has_pin_overflow(),
+        hedge_quote_blocked: h_res.is_err()
+            || state
+                .hedge_quote
+                .is_in_pin_overflow_range(hedge_book.source_ms),
+        primary_order: p_order,
+        hedge_order: h_order,
         primary_effective_receipt_ms: effective_receipt_ms(p_order),
         hedge_effective_receipt_ms: effective_receipt_ms(h_order),
     }
-}
-
-/// Increment `valid_observations` and best observed edges ONLY when BOTH raw books passed
-/// monotonic order/freshness admission, FX is valid, and FX-scaled `book_problem` is `None`.
-pub(super) fn record_trusted_book_observation(
-    core_cfg: &BasisCoreConfig,
-    now_ms: u64,
-    eval_primary: &NormalizedLegBook,
-    hedge_book: &NormalizedLegBook,
-    books_admissible: bool,
-    fx_valid: bool,
-    metrics: &mut PairBasisMetrics,
-) {
-    if books_admissible
-        && fx_valid
-        && core_cfg
-            .book_problem(now_ms, eval_primary, hedge_book)
-            .is_none()
-        && let (Some(p_bid), Some(p_ask), Some(h_bid), Some(h_ask)) = (
-            eval_primary.bid_px.to_f64(),
-            eval_primary.ask_px.to_f64(),
-            hedge_book.bid_px.to_f64(),
-            hedge_book.ask_px.to_f64(),
-        )
-        && p_bid.is_finite()
-        && p_ask.is_finite()
-        && h_bid.is_finite()
-        && h_ask.is_finite()
-        && p_ask > 0.0
-        && h_ask > 0.0
-    {
-        let first_valid_obs = metrics.valid_observations == 0;
-        metrics.valid_observations += 1;
-        let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
-        let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
-        if first_valid_obs || long_p_short_h > metrics.best_long_primary_edge_bp {
-            metrics.best_long_primary_edge_bp = long_p_short_h;
-        }
-        if first_valid_obs || short_p_long_h > metrics.best_short_primary_edge_bp {
-            metrics.best_short_primary_edge_bp = short_p_long_h;
-        }
-    }
-}
-
-/// Compute FX-adjusted realized gross edge (bps) strictly from exchange-reported average fill
-/// prices on both legs; returns `None` whenever either leg lacks an authoritative fill price.
-pub(super) fn compute_realized_pair_edge_bps(
-    first_leg: LegRole,
-    first_buy: bool,
-    first_avg_px: Option<Decimal>,
-    second_avg_px: Option<Decimal>,
-    primary_price_scale: Decimal,
-) -> Option<f64> {
-    let p1 = first_avg_px?.to_f64()?;
-    let p2 = second_avg_px?.to_f64()?;
-    let scale = primary_price_scale.to_f64()?;
-    if !(p1.is_finite()
-        && p2.is_finite()
-        && scale.is_finite()
-        && p1 > 0.0
-        && p2 > 0.0
-        && scale > 0.0)
-    {
-        return None;
-    }
-    let (e1, e2) = match first_leg {
-        LegRole::Primary => (p1 * scale, p2),
-        LegRole::Hedge => (p1, p2 * scale),
-    };
-    let edge = if first_buy {
-        ((e2 - e1) / e1) * 10_000.0
-    } else {
-        ((e1 - e2) / e2) * 10_000.0
-    };
-    edge.is_finite().then_some(edge)
-}
-
-/// Estimate 2-leg execution fees (`est_cycle_fee_bps`, `est_fee_usd`) distinguishing passive
-/// `PostOnly` Leg-1 fills (`maker_fee_bps`) from IOC taker fills (`taker_fee_bps`), plus any
-/// taker orphan-unwind on `first_leg` (`qtys.2`, which is `0` when an exit recovery closes
-/// `second_leg` and is already included in `qtys.1`).
-pub(super) fn estimate_cycle_fees(
-    cfg: &PairBasisConfig,
-    first_leg: LegRole,
-    first_leg_passive: bool,
-    qtys: (Decimal, Decimal, Decimal),
-    pxs: (Option<Decimal>, Option<Decimal>, f64),
-) -> (f64, f64) {
-    let (first_spec, second_spec) = match first_leg {
-        LegRole::Primary => (&cfg.primary, &cfg.hedge),
-        LegRole::Hedge => (&cfg.hedge, &cfg.primary),
-    };
-    let l1_bps = if first_leg_passive {
-        first_spec.maker_fee_bps
-    } else {
-        first_spec.taker_fee_bps
-    };
-    let l2_bps = second_spec.taker_fee_bps;
-    let cycle_bps = l1_bps + l2_bps;
-    let fallback = if pxs.2.is_finite() && pxs.2 > 0.0 {
-        pxs.2
-    } else {
-        0.0
-    };
-    let p1 = pxs
-        .0
-        .and_then(|d| d.to_f64())
-        .filter(|v| *v > 0.0)
-        .unwrap_or(fallback);
-    let p2 = pxs
-        .1
-        .and_then(|d| d.to_f64())
-        .filter(|v| *v > 0.0)
-        .unwrap_or(fallback);
-    let q1 = qtys.0.abs().to_f64().unwrap_or(0.0);
-    let q2 = qtys.1.abs().to_f64().unwrap_or(0.0);
-    let qu = qtys.2.abs().to_f64().unwrap_or(0.0);
-    let fee_usd =
-        (q1 * p1 * l1_bps + q2 * p2 * l2_bps + qu * p1 * first_spec.taker_fee_bps) / 10_000.0;
-    (
-        if cycle_bps.is_finite() {
-            cycle_bps
-        } else {
-            0.0
-        },
-        if fee_usd.is_finite() { fee_usd } else { 0.0 },
-    )
-}
-
-/// Combine two fill slices on the same leg into an authoritative VWAP, returning `None` if any
-/// positive-quantity slice lacks a fill price (never fabricating partial averages).
-pub(super) fn combine_fill_vwap(
-    q1: Decimal,
-    px1: Option<Decimal>,
-    q2: Decimal,
-    px2: Option<Decimal>,
-) -> Option<Decimal> {
-    if q2 <= Decimal::ZERO {
-        return px1;
-    }
-    if q1 <= Decimal::ZERO {
-        return px2;
-    }
-    let (Some(p1), Some(p2)) = (px1, px2) else {
-        return None;
-    };
-    let total = q1 + q2;
-    if total <= Decimal::ZERO {
-        return None;
-    }
-    Some((q1 * p1 + q2 * p2) / total)
-}
-
-/// Inputs for [`should_use_passive_leg1_exit`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PassiveExitEval<'a> {
-    pub(super) first_leg: LegRole,
-    pub(super) first_buy: bool,
-    pub(super) reduce_only: bool,
-    pub(super) timed_out: bool,
-    pub(super) qty: Decimal,
-    pub(super) primary_book: &'a NormalizedLegBook,
-    pub(super) hedge_book: &'a NormalizedLegBook,
-    pub(super) primary_limit_px: Decimal,
-    pub(super) hedge_limit_px: Decimal,
-    pub(super) primary_price_scale: Decimal,
-}
-
-/// Compute the FX-normalized L2-VWAP crossing exit edge (bps, gross before fees) across BOTH legs
-/// for `eval.qty` within `(primary_limit_px, hedge_limit_px)` in each leg's native currency.
-/// Returns `None` when either leg lacks full displayed L2 depth within its limit price.
-#[must_use]
-pub(super) fn l2_crossing_exit_edge_bps(eval: PassiveExitEval<'_>) -> Option<f64> {
-    let primary_buy = match eval.first_leg {
-        LegRole::Primary => eval.first_buy,
-        LegRole::Hedge => !eval.first_buy,
-    };
-    let primary_vwap =
-        eval.primary_book
-            .vwap_within_limit(primary_buy, eval.primary_limit_px, eval.qty)?;
-    let hedge_vwap =
-        eval.hedge_book
-            .vwap_within_limit(!primary_buy, eval.hedge_limit_px, eval.qty)?;
-    let scale = if eval.primary_price_scale > Decimal::ZERO {
-        eval.primary_price_scale
-    } else {
-        Decimal::ONE
-    };
-    let (p_vwap, h_vwap, scale_f) = (
-        primary_vwap.to_f64()?,
-        hedge_vwap.to_f64()?,
-        scale.to_f64()?,
-    );
-    let p_eval = p_vwap * scale_f;
-    let (v1, v2) = match eval.first_leg {
-        LegRole::Primary => (p_eval, h_vwap),
-        LegRole::Hedge => (h_vwap, p_eval),
-    };
-    if !v1.is_finite() || !v2.is_finite() || v1 <= 0.0 || v2 <= 0.0 {
-        return None;
-    }
-    let edge_bp = if eval.first_buy {
-        (v2 - v1) / v1 * 10_000.0
-    } else {
-        (v1 - v2) / v1 * 10_000.0
-    };
-    edge_bp.is_finite().then_some(edge_bp)
-}
-
-/// Decide whether a paired order should rest a passive `PostOnly` Leg-1 exit quote instead of
-/// crossing immediately via IOC.
-///
-/// Always returns `false` for entries, timed-out exits, or when `passive_exit_wait_ms == 0`.
-/// When `passive_exit_ioc_bypass_edge_bp` is configured, uses [`l2_crossing_exit_edge_bps`] so
-/// passive `PostOnly` is bypassed into immediate dual-IOC only when BOTH legs carry full L2 depth
-/// AND the true VWAP crossing exit edge is `>= threshold` (preventing thin L1 top-of-book mirages
-/// from triggering costly L2 sweep slippage).
-#[must_use]
-pub(super) fn should_use_passive_leg1_exit(
-    cfg: &PairBasisConfig,
-    eval: PassiveExitEval<'_>,
-) -> bool {
-    if !eval.reduce_only || eval.timed_out || cfg.passive_exit_wait_ms == 0 {
-        return false;
-    }
-    let Some(bypass_bp) = cfg
-        .passive_exit_ioc_bypass_edge_bp
-        .filter(|v| v.is_finite())
-    else {
-        return true;
-    };
-    !l2_crossing_exit_edge_bps(eval).is_some_and(|edge| edge >= bypass_bp)
 }
 
 #[cfg(test)]
