@@ -80,11 +80,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let core = &mut self.core;
         let book_order = &mut self.book_order;
         let mut last_supervised: Option<SupervisedSecondBook> = None;
-        let mut on_second_book = |obs_ms: u64, book: &NormalizedLegBook| {
+        let mut on_second_book = |obs_ms: u64, book: NormalizedLegBook| {
             let order = super::exec::metrics::observe_supervised_leg_book(
-                core, book_order, second_leg, obs_ms, book,
+                core, book_order, second_leg, obs_ms, &book,
             );
-            last_supervised = Some((book.clone(), order, obs_ms));
+            last_supervised = Some((book, order, obs_ms));
         };
         let settled = settle_resting_passive_leg1(
             primary,
@@ -174,7 +174,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     cancel_edge_floor_bps: f64,
     now_ms: u64,
     sample_now: &impl Fn() -> u64,
-    on_second_book: &mut impl FnMut(u64, &NormalizedLegBook),
+    on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -314,7 +314,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
     cancel_edge_floor_bps: f64,
     now_ms: u64,
 ) -> Result<VenueOrderResult> {
-    let mut noop = |_: u64, _: &NormalizedLegBook| {};
+    let mut noop = |_: u64, _: NormalizedLegBook| {};
     supervise_resting_passive_leg1_observed(
         first_port,
         second_port,
@@ -345,7 +345,7 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     cancel_edge_floor_bps: f64,
     now_ms: u64,
     sample_now: &impl Fn() -> u64,
-    on_second_book: &mut impl FnMut(u64, &NormalizedLegBook),
+    on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -394,15 +394,16 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 break;
             };
             let obs_ms = sample_now().max(live_now_ms);
-            on_second_book(obs_ms, &book);
-            if !hedge_book_allows_exit(
-                book,
+            let allow = hedge_book_allows_exit(
+                &book,
                 first_leg,
                 scale,
                 req.is_buy,
                 limit_common,
                 threshold_bp,
-            ) {
+            );
+            on_second_book(obs_ms, book);
+            if !allow {
                 cancel_reason = "alo_edge_below_floor";
                 break;
             }
@@ -442,15 +443,16 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                         )
                         .unwrap_or(u64::MAX);
                         let obs_ms = sample_now().max(now_ms.saturating_add(post_elapsed));
-                        on_second_book(obs_ms, &book);
-                        hedge_book_allows_exit(
-                            book,
+                        let allow = hedge_book_allows_exit(
+                            &book,
                             first_leg,
                             scale,
                             req.is_buy,
                             limit_common,
                             threshold_bp,
-                        )
+                        );
+                        on_second_book(obs_ms, book);
+                        allow
                     }
                     Err(_) => false,
                 };
@@ -507,21 +509,21 @@ async fn poll_opt<F: std::future::Future + Unpin>(opt: &mut Option<F>) -> F::Out
 }
 
 fn hedge_book_allows_exit(
-    raw: NormalizedLegBook,
+    raw: &NormalizedLegBook,
     first_leg: LegRole,
     scale: Decimal,
     first_buy: bool,
     limit_common: Decimal,
     threshold_bp: f64,
 ) -> bool {
-    let common = match first_leg {
-        LegRole::Primary => Ok(raw),
-        LegRole::Hedge => scale_book_prices(&raw, scale),
-    };
-    common.is_ok_and(|book| {
-        passive_leg1_net_edge_bps(first_buy, limit_common, &book, 0.0)
-            .is_some_and(|edge| edge >= threshold_bp)
-    })
+    match first_leg {
+        LegRole::Primary => passive_leg1_net_edge_bps(first_buy, limit_common, raw, 0.0)
+            .is_some_and(|edge| edge >= threshold_bp),
+        LegRole::Hedge => scale_book_prices(raw, scale).is_ok_and(|book| {
+            passive_leg1_net_edge_bps(first_buy, limit_common, &book, 0.0)
+                .is_some_and(|edge| edge >= threshold_bp)
+        }),
+    }
 }
 
 #[cfg(test)]

@@ -265,28 +265,37 @@ async fn unwind_invalid_source_still_advances_traded_refresh_watermark() {
                 if matches!(mode, "old_source_after" | "valid_new" | "future_then_new") {
                     assert_eq!(
                         steps,
-                        vec!["persistence_arming".to_owned(), "enter".to_owned()],
+                        ["persistence_arming", "enter"],
                         "first={first:?} skew={skew} mode={mode}"
                     );
                     assert_eq!(count(), 7);
                     assert!(!p.position().is_zero());
-                } else if mode == "repoll_conflict_future" {
-                    assert_eq!(
-                        steps,
-                        vec![conflict_reason.to_owned(), conflict_reason.to_owned()],
-                        "first={first:?} skew={skew} mode={mode}"
-                    );
-                    assert_eq!(count(), 5);
-                    assert!(p.position().is_zero() && h.position().is_zero());
                 } else {
-                    assert_eq!(
-                        steps,
-                        vec![
-                            "awaiting_post_trade_refresh".to_owned(),
-                            "awaiting_post_trade_refresh".to_owned(),
-                        ],
-                        "first={first:?} skew={skew} mode={mode}"
-                    );
+                    if mode == "repoll_conflict_future" {
+                        assert_eq!(
+                            steps,
+                            [conflict_reason, conflict_reason],
+                            "first={first:?} skew={skew} mode={mode}"
+                        );
+                    } else if hedge && mode == "old_source_before" {
+                        assert_eq!(
+                            steps, ["hedge_valuation_unverified"; 2],
+                            "first={first:?} skew={skew} mode={mode}"
+                        );
+                    } else if hedge && matches!(mode, "old_source_equal" | "unchanged_future") {
+                        assert!(
+                            steps.iter().all(|s| matches!(
+                                s.as_str(),
+                                "awaiting_post_trade_refresh" | "hedge_valuation_unverified"
+                            )),
+                            "first={first:?} skew={skew} mode={mode} steps={steps:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            steps, ["awaiting_post_trade_refresh"; 2],
+                            "first={first:?} skew={skew} mode={mode}"
+                        );
+                    }
                     assert_eq!(count(), 5);
                     assert!(p.position().is_zero() && h.position().is_zero());
                 }

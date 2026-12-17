@@ -238,3 +238,55 @@ pub(in super::super) fn should_use_passive_leg1_exit(
     };
     !l2_crossing_exit_edge_bps(eval).is_some_and(|edge| edge >= bypass_bp)
 }
+
+/// Inclusive `[min_ts_ms, max_ts_ms]` freshness/skew window for a single hedge `(source_ms, receipt_ms)`.
+pub(super) fn quote_valid_window(
+    cfg: &BasisCoreConfig,
+    source_ms: u64,
+    receipt_ms: u64,
+) -> Option<(u64, u64)> {
+    if receipt_ms == 0 || source_ms == 0 {
+        return None;
+    }
+    let max_age = cfg.max_hedge_book_age_ms;
+    let skew = cfg.max_venue_clock_skew_ms;
+    let valid_from = receipt_ms.max(source_ms.saturating_sub(skew));
+    let valid_until = receipt_ms
+        .saturating_add(max_age)
+        .min(source_ms.saturating_add(max_age).saturating_add(skew));
+    (valid_from <= valid_until).then_some((valid_from, valid_until))
+}
+
+pub(super) fn intersect_window(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let ((a_lo, a_hi), (b_lo, b_hi)) = (a?, b?);
+    let (lo, hi) = (a_lo.max(b_lo), a_hi.min(b_hi));
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Conservative `Decimal` upper bound of `last_mid_px` whenever retained hedge valuation exceeds
+/// the current hedge book mid (e.g., after exact same-source healing preserves a higher price
+/// floor). Returns `None` on normal ticks (`last_mid_px <= book_mid`) to avoid float perturbation.
+pub(in super::super) fn hedge_valuation_floor_px(
+    hedge_book: &NormalizedLegBook,
+    last_mid_px: f64,
+) -> Option<Decimal> {
+    if !last_mid_px.is_finite() || last_mid_px <= 0.0 {
+        return None;
+    }
+    let book_mid = hedge_book
+        .bid_px
+        .to_f64()
+        .zip(hedge_book.ask_px.to_f64())
+        .map(|(b, a)| 0.5 * (b + a))
+        .filter(|m| m.is_finite() && *m > 0.0)?;
+    if last_mid_px <= book_mid {
+        return None;
+    }
+    Some(
+        Decimal::try_from(last_mid_px)
+            .ok()
+            .max(Decimal::from_f64_retain(last_mid_px))
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(Decimal::MAX),
+    )
+}

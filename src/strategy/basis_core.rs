@@ -880,11 +880,11 @@ pub struct BasisMarketContext<'a> {
     /// True when the hedge quote alone failed order/freshness validation so `hedge_mid_history`
     /// must not ingest it (primary-only blocks keep valid hedge samples flowing).
     pub hedge_quote_blocked: bool,
-    /// Candidate original receipt times (first local receipt for an unchanged `source_ms`
-    /// snapshot) used for post-trade candidate refresh and entry toxicity-age checks, keeping raw
-    /// `book.receipt_ms` intact for generic safety / risk-exit gates and trade watermarks.
+    /// Candidate original receipt times for post-trade refresh and entry toxicity-age checks.
     pub primary_entry_receipt_ms: Option<u64>,
     pub hedge_entry_receipt_ms: Option<u64>,
+    /// Conservative retained hedge valuation floor (`> hedge.mid_px_upper()`) for entry clip sizing.
+    pub hedge_valuation_floor_px: Option<Decimal>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -2101,7 +2101,10 @@ impl BasisCoreEngine {
             };
         };
         let p_bound = p_touch.max(primary_limit_px);
-        let h_bound = h_touch.max(hedge_limit_px).max(hedge.mid_px_upper());
+        let h_floor = hedge
+            .mid_px_upper()
+            .max(ctx.hedge_valuation_floor_px.unwrap_or_default());
+        let h_bound = h_touch.max(hedge_limit_px).max(h_floor);
         let clip = decimal_from_f64(eff_clip_usd).unwrap_or_default() / p_bound.max(h_bound);
         let raw_capped_qty = clip
             .min(arb_plan.scaled_qty)
@@ -3083,7 +3086,7 @@ mod tests {
         let guard = healthy_guard();
         let constraints = shared_constraints();
 
-        // 1. Entry (+20 bp) -> pre-WP1-C took full clip (4.99); unified WP1-C plan_arb scales available depth by take_fraction=0.5 (10*0.5=5.0 -> clip=4.99).
+        // 1. Entry (+20 bp) -> unified WP1-C plan_arb scales depth by take_fraction=0.5; mid-bounded clip=4.98.
         let mut engine = BasisCoreEngine::new(shared_basis_core_config(), constraints).unwrap();
         let f_entry = fixture_entry_20bp();
         let (p, h) = to_normalized_books(f_entry);

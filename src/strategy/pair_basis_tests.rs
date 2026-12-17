@@ -793,3 +793,5 @@ mod traded_book;
 mod unwind_clock;
 #[path = "pair_basis_unwind_quote_tests.rs"]
 mod unwind_quote;
+#[path = "pair_basis_valuation_heal_tests.rs"]
+mod valuation_heal;

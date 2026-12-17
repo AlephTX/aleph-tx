@@ -404,6 +404,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);
+        let hedge_valuation_floor_px =
+            metrics::hedge_valuation_floor_px(&hedge_book, self.book_order.last_mid.mid_px);
         let action = self.core.on_books_with_context(
             BasisCoreBooksInput {
                 now_ms,
@@ -421,6 +423,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 hedge_quote_blocked: admission.hedge_quote_blocked,
                 primary_entry_receipt_ms: admission.primary_effective_receipt_ms,
                 hedge_entry_receipt_ms: admission.hedge_effective_receipt_ms,
+                hedge_valuation_floor_px,
                 ..BasisMarketContext::default()
             },
         );
@@ -478,6 +481,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &hedge_book,
                     admission,
                     now_ms,
+                    &decision_now,
                 )
                 .await
             }
@@ -496,6 +500,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &hedge_book,
                     admission,
                     now_ms,
+                    &decision_now,
                 )
                 .await
             }

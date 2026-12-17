@@ -53,6 +53,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         hedge_book: &NormalizedLegBook,
         admission: metrics::BookAdmission,
         now_ms: u64,
+        decision_now: &impl Fn() -> u64,
     ) -> Result<PairStepOutcome> {
         if self.cfg.dry_run {
             self.clear_in_flight_no_fill(now_ms);
@@ -66,7 +67,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 qty: Some(qty),
             });
         }
-        let res = match self
+        let exec_started = std::time::Instant::now();
+        let sample_now = || {
+            let elapsed = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            decision_now().max(now_ms.saturating_add(elapsed))
+        };
+        let dispatch_res = self
             .dispatch_leg(
                 leg,
                 OrderPurpose::Exit,
@@ -78,11 +84,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 now_ms,
                 None,
             )
-            .await
-        {
+            .await;
+        let post_fill_ms = sample_now();
+        let res = match dispatch_res {
             Ok(res) => res,
             Err(err) => {
-                self.clear_in_flight_no_fill(now_ms);
+                self.clear_in_flight_no_fill(post_fill_ms);
                 if self.journal.is_some() {
                     self.halted = true;
                     self.metrics.uncertain_halts += 1;
@@ -91,7 +98,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         };
         if res.status == VenueOrderStatus::UncertainTimeout {
-            self.clear_in_flight_no_fill(now_ms);
+            self.clear_in_flight_no_fill(post_fill_ms);
             self.halted = true;
             self.metrics.uncertain_halts += 1;
             return Ok(PairStepOutcome::HaltedUncertain {
@@ -128,14 +135,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 leg,
                 traded_book,
                 traded_order,
-                now_ms,
+                post_fill_ms,
                 res.avg_fill_price,
             );
         }
         let p_rx = p_rx.max(self.book_order.primary_quote.max_receipt_ms);
         let h_rx = h_rx.max(self.book_order.hedge_quote.max_receipt_ms);
         self.core
-            .reconcile_positions(p_inv, h_inv, p_rx, h_rx, now_ms);
+            .reconcile_positions(p_inv, h_inv, p_rx, h_rx, post_fill_ms);
         Ok(PairStepOutcome::SingleLegReduced {
             leg,
             filled: res.filled_qty,
@@ -316,7 +323,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             first_leg,
             first_book,
             first_order,
-            now_ms,
+            post_leg1_ms,
             leg1.avg_fill_price,
         );
 
@@ -324,7 +331,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut second_filled = Decimal::ZERO;
         let mut second_avg_px = None;
         if hedge_qty > Decimal::ZERO {
-            let leg2 = match self
+            let leg2_res = self
                 .dispatch_leg(
                     second_leg,
                     OrderPurpose::Hedge,
@@ -336,8 +343,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     post_leg1_ms,
                     None,
                 )
-                .await
-            {
+                .await;
+            let post_leg2_ms = sample_now().max(latest_ms);
+            latest_ms = post_leg2_ms;
+            let leg2 = match leg2_res {
                 Ok(res) => res,
                 Err(err) => {
                     // Leg-1 has already filled; persist its inventory delta and fail-closed.
@@ -349,7 +358,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         Decimal::ZERO,
                         rec_primary_rx,
                         rec_hedge_rx,
-                        post_leg1_ms,
+                        post_leg2_ms,
                     );
                     self.halted = true;
                     self.metrics.uncertain_halts += 1;
@@ -365,7 +374,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     Decimal::ZERO,
                     rec_primary_rx,
                     rec_hedge_rx,
-                    post_leg1_ms,
+                    post_leg2_ms,
                 );
                 self.halted = true;
                 self.metrics.uncertain_halts += 1;
@@ -390,7 +399,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     second_leg,
                     second_book,
                     second_order,
-                    now_ms,
+                    post_leg2_ms,
                     second_avg_px,
                 );
                 if let Some((ref sup_book, sup_order, sup_obs_ms)) = supervised_second {
@@ -406,7 +415,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         second_leg,
                         sup_book,
                         sup_order,
-                        sup_obs_ms,
+                        post_leg2_ms,
                         second_avg_px,
                     );
                 }
@@ -492,7 +501,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &mut rec_primary_rx,
                     &mut rec_hedge_rx,
                 );
-                let unwind = match self
+                let unwind_res = self
                     .dispatch_leg(
                         rec_leg,
                         OrderPurpose::Unwind,
@@ -504,8 +513,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         unwind_ms,
                         None,
                     )
-                    .await
-                {
+                    .await;
+                let post_unwind_ms = sample_now().max(latest_ms);
+                latest_ms = post_unwind_ms;
+                let unwind = match unwind_res {
                     Ok(res) => res,
                     Err(err) => {
                         self.apply_confirmed_deltas(
@@ -516,7 +527,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             second_filled,
                             rec_primary_rx,
                             rec_hedge_rx,
-                            unwind_ms,
+                            post_unwind_ms,
                         );
                         self.halted = true;
                         self.metrics.uncertain_halts += 1;
@@ -532,7 +543,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         second_filled,
                         rec_primary_rx,
                         rec_hedge_rx,
-                        unwind_ms,
+                        post_unwind_ms,
                     );
                     self.halted = true;
                     self.metrics.uncertain_halts += 1;
@@ -550,7 +561,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         rec_leg,
                         unwind_book,
                         used_order,
-                        used_exec_ms,
+                        post_unwind_ms,
                         unwind.avg_fill_price,
                     );
                     if live_rec_book.is_none()
@@ -569,7 +580,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             second_leg,
                             sup_book,
                             sup_order,
-                            sup_obs_ms,
+                            post_unwind_ms,
                             unwind.avg_fill_price,
                         );
                     }

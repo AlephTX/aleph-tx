@@ -474,6 +474,7 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
     // Primary Leg-2 IOC fills -> `P_B` MUST be pinned so re-polling cannot bypass refresh lock.
     for kind in ["time_regressed", "future_source"] {
         let cfg = base_rklb();
+        let skew_ms = cfg.max_venue_clock_skew_ms;
         let p = SimVenuePort::new(cfg.primary.clone(), 500.0).unwrap();
         let h = SimVenuePort::new(cfg.hedge.clone(), 500.0).unwrap();
         let mut c = PairBasisCoordinator::new(
@@ -508,8 +509,15 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
         pb.source_ms = if kind == "time_regressed" {
             t0 + 490
         } else {
-            t0 + 900
+            t0 + 500 + skew_ms + 100
         };
+        if kind == "future_source" {
+            assert_eq!(
+                c.core().config().primary_book_problem(t0 + 500, &pb),
+                Some("invalid_primary_source_time"),
+                "future_source probe must strictly exceed max_venue_clock_skew_ms at observe time"
+            );
+        }
         let exit = c
             .step_live(
                 &VirtualClock::new(t0 + 500),
@@ -532,6 +540,13 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
         for dt in [800_u64, 1_050] {
             let mut repoll = pb.clone();
             repoll.receipt_ms = t0 + dt;
+            if kind == "future_source" {
+                assert_eq!(
+                    c.core().config().primary_book_problem(t0 + dt, &repoll),
+                    None,
+                    "repoll at dt={dt} must be within skew bounds so pin promotion is exercised"
+                );
+            }
             p.set_book(repoll);
             h.set_book(mk_book(t0 + dt, "100.12", "100.14"));
             let out = c
@@ -550,8 +565,118 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
     }
 
     // Part B: `first_leg = Primary`, `second_leg = Hedge`, partial exit (+0.4/-0.4, 0.2 clip) —
-    // future-receipt `InvalidBook` supervised `H_B` fast-cancels Primary, Primary cancel-race fills
-    // 0.2, Hedge Leg-2 IOC fills 0.2 at 101.15 -> MUST floor valuation & mark valid_window None!
+    // future-receipt `InvalidBook` OR source-/receipt-regressed `TimeRegressed` supervised `H_B`
+    // fast-cancels Primary, Primary cancel-race fills 0.2, Hedge Leg-2 IOC fills 0.2 at 100.72 ->
+    // MUST floor valuation & mark valid_window fail-closed (Carbon P1-1 Traces A & B).
+    for kind in ["future_rx_invalid", "source_regressed", "receipt_regressed"] {
+        let mut cfg = base_rklb();
+        cfg.first_leg_override = Some(LegRole::Primary);
+        cfg.max_notional_usd = 60.0;
+        cfg.max_total_notional_usd = 60.0;
+        cfg.max_order_usd = 20.5;
+        cfg.slippage_bps = 90.0;
+        cfg.orphan_unwind_slippage_bps = 100.0;
+        cfg.passive_exit_wait_ms = 500;
+        cfg.passive_exit_ioc_bypass_edge_bp = Some(5.0);
+        let p = SimVenuePort::new(cfg.primary.clone(), 500.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 500.0).unwrap();
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p.clone(),
+            h.clone(),
+            1_000.0,
+            utc_day_from_ms(t0),
+            None,
+        )
+        .unwrap();
+        p.set_position(d("0.40"));
+        h.set_position(d("-0.40"));
+        c.reconcile_from_venues(t0 + 250).await.unwrap();
+        h.set_fast_book_max_age_ms(Some(5_000));
+        p.set_fast_terminal_push(true);
+        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: Decimal::ONE,
+        });
+        let mut pa = mk_book(t0 + 400, "100.03", "100.05");
+        pa.bid_sz = d("0.20");
+        pa.bids[0].1 = pa.bid_sz;
+        let mut ha = mk_book(t0 + 400, "100.00", "100.02");
+        ha.source_ms = if kind == "source_regressed" {
+            t0 + 500
+        } else {
+            t0 + 300
+        };
+        p.set_book(pa);
+        h.set_book(ha);
+        let mut hb = match kind {
+            "future_rx_invalid" => {
+                let mut b = mk_book(t0 + 9_900, "100.70", "100.72");
+                b.source_ms = t0 + 450;
+                b
+            }
+            "source_regressed" => {
+                let mut b = mk_book(t0 + 500, "100.70", "100.72");
+                b.source_ms = t0 + 480;
+                b
+            }
+            _ => {
+                let mut b = mk_book(t0 + 390, "100.70", "100.72");
+                b.source_ms = t0 + 450;
+                b
+            }
+        };
+        let exit = c
+            .step_live(
+                &VirtualClock::new(t0 + 500),
+                |_, _, ts| {
+                    h.set_book(hb.clone());
+                    Some(FxQuote::new(1.0, 1.0, ts))
+                },
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            exit,
+            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+        ));
+        assert_eq!(p.position(), d("0.20"));
+        assert!(
+            c.open_notional_usd() >= 0.20 * 100.72 - 1e-6,
+            "kind={kind}: expected floor >= 20.144, got {}",
+            c.open_notional_usd()
+        );
+        assert!(
+            c.open_valuation_valid_window().is_none(),
+            "kind={kind}: un-accepted supervised Hedge cancel-race fill must leave valid_window fail-closed"
+        );
+        // Pre-fill cached Fresh frame (rx=t0+460 < post_fill=t0+500) must NOT downgrade or heal.
+        hb.source_ms = t0 + 520;
+        hb.receipt_ms = t0 + 460;
+        hb.bid_px = d("100.00");
+        hb.ask_px = d("100.02");
+        hb.bids[0].0 = hb.bid_px;
+        hb.asks[0].0 = hb.ask_px;
+        p.set_book(mk_book(t0 + 600, "100.00", "100.02"));
+        h.set_book(hb);
+        let _ = c
+            .step_live(&VirtualClock::new(t0 + 600), fx, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            c.open_notional_usd() >= 0.20 * 100.72 - 1e-6,
+            "kind={kind}: pre-fill cached Fresh frame downgraded valuation to {}",
+            c.open_notional_usd()
+        );
+        assert!(
+            c.open_valuation_valid_window().is_none(),
+            "kind={kind}: pre-fill cached Fresh frame prematurely healed valid_window"
+        );
+    }
+
+    // Part C: Consecutive advancing future-skewed InvalidBook fills across two timed-out partial
+    // exits (bk1 then strictly advancing bk2 while still unverified) MUST promote
+    // unverified_pinned_source to bk2 and heal cleanly when bk2 is re-polled (Carbon P1-3).
     let mut cfg = base_rklb();
     cfg.first_leg_override = Some(LegRole::Primary);
     cfg.max_notional_usd = 60.0;
@@ -559,8 +684,10 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
     cfg.max_order_usd = 20.5;
     cfg.slippage_bps = 90.0;
     cfg.orphan_unwind_slippage_bps = 100.0;
-    cfg.passive_exit_wait_ms = 500;
-    cfg.passive_exit_ioc_bypass_edge_bp = Some(5.0);
+    cfg.exit_taper_start_ms = Some(60_000);
+    cfg.max_hold_ms = 120_000;
+    cfg.passive_exit_wait_ms = 0;
+    let skew_ms = cfg.max_venue_clock_skew_ms;
     let p = SimVenuePort::new(cfg.primary.clone(), 500.0).unwrap();
     let h = SimVenuePort::new(cfg.hedge.clone(), 500.0).unwrap();
     let mut c = PairBasisCoordinator::new(
@@ -572,44 +699,69 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
         None,
     )
     .unwrap();
-    p.set_position(d("0.40"));
-    h.set_position(d("-0.40"));
+    p.set_position(d("0.60"));
+    h.set_position(d("-0.60"));
     c.reconcile_from_venues(t0 + 250).await.unwrap();
-    h.set_fast_book_max_age_ms(Some(5_000));
-    p.set_fast_terminal_push(true);
-    p.push_outcome(SimOrderOutcome::RestUntilCanceled {
-        fill_on_cancel_ratio: Decimal::ONE,
-    });
-    let mut pa = mk_book(t0 + 400, "100.03", "100.05");
-    pa.bid_sz = d("0.20");
-    pa.bids[0].1 = pa.bid_sz;
-    p.set_book(pa);
-    h.set_book(mk_book(t0 + 400, "100.00", "100.02"));
-    let mut hb = mk_book(t0 + 9_900, "100.70", "100.72");
-    hb.source_ms = t0 + 450;
-    let exit = c
-        .step_live(
-            &VirtualClock::new(t0 + 500),
-            |_, _, ts| {
-                h.set_book(hb.clone());
-                Some(FxQuote::new(1.0, 1.0, ts))
-            },
-            |_| None,
-        )
+
+    let t1 = t0 + 120_400;
+    let mut bk1 = mk_book(t1 + 80, "100.70", "100.72");
+    bk1.source_ms = t1 + 100 + skew_ms + 100;
+    let mut bk2 = mk_book(t1 + 140, "101.00", "101.02");
+    bk2.source_ms = bk1.source_ms + 50;
+    for (step_ms, ha_rx, unwind_bk) in [(t1 + 100, t1, &bk1), (t1 + 150, t1 + 120, &bk2)] {
+        h.push_outcome(SimOrderOutcome::Reject("ioc_miss".into()));
+        h.push_outcome(SimOrderOutcome::FillFull);
+        let mut pa = mk_book(ha_rx, "100.03", "100.05");
+        pa.bid_sz = d("0.20");
+        pa.bids[0].1 = pa.bid_sz;
+        let mut ha = mk_book(ha_rx, "100.00", "100.02");
+        ha.source_ms = t1;
+        p.set_book(pa);
+        h.set_book(ha);
+        let exit = c
+            .step_live(
+                &VirtualClock::new(step_ms),
+                |_, _, ts| {
+                    h.set_book(unwind_bk.clone());
+                    Some(FxQuote::new(1.0, 1.0, ts))
+                },
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                exit,
+                PairStepOutcome::PairedExecuted {
+                    kind: "exit",
+                    orphan_unwound,
+                    residual,
+                    ..
+                } if orphan_unwound > Decimal::ZERO && residual.is_zero()
+            ),
+            "step_ms={step_ms}: expected unwind exit, got {exit:?}"
+        );
+        assert!(c.open_valuation_valid_window().is_none());
+    }
+    assert_eq!(p.position(), d("0.20"));
+    assert!(c.open_notional_usd() >= 0.20 * 101.02 - 1e-6);
+
+    let t_heal = bk2.source_ms - skew_ms;
+    let mut pa_heal = mk_book(t_heal, "101.00", "101.02");
+    pa_heal.bid_sz = d("0.01");
+    pa_heal.bids[0].1 = pa_heal.bid_sz;
+    let mut bk2_repoll = bk2;
+    bk2_repoll.receipt_ms = t_heal;
+    p.set_book(pa_heal);
+    h.set_book(bk2_repoll);
+    let _ = c
+        .step_live(&VirtualClock::new(t_heal), fx, |_| None)
         .await
         .unwrap();
-    assert!(matches!(
-        exit,
-        PairStepOutcome::PairedExecuted { kind: "exit", .. }
-    ));
     assert_eq!(p.position(), d("0.20"));
     assert!(
-        c.open_notional_usd() >= 0.20 * 100.72 - 1e-6,
-        "expected floor >= 20.144, got {}",
-        c.open_notional_usd()
+        matches!(c.open_valuation_valid_window(), Some((_, hi)) if hi < u64::MAX),
+        "re-polling final advancing fill pin bk2 must heal non-flat unverified valuation"
     );
-    assert!(
-        c.open_valuation_valid_window().is_none(),
-        "InvalidBook supervised Hedge cancel-race fill must leave valid_window fail-closed"
-    );
+    assert!((c.open_notional_usd() - 0.20 * 101.01).abs() < 1e-6);
 }

@@ -285,7 +285,7 @@ async fn post_trade_refresh_lock_guards_non_timeout_exit_and_reconcile_watermark
 
     // Immediately after timeout exit (t0 + 300_120): re-polling the pre-exit hedge snapshot from
     // t0 + 299_500 (SameSourceDuplicate -> effective_receipt_ms = t0 + 299_500) with profitable
-    // fresh primary MUST stay blocked by awaiting_post_trade_refresh.
+    // fresh primary MUST stay blocked by hedge_valuation_unverified after the TimeRegressed fill.
     let t_after = t0 + 300_120;
     p.set_book(book(t_after, "99.78", "99.80"));
     let mut h_pre_dup = h_pre;
@@ -293,7 +293,7 @@ async fn post_trade_refresh_lock_guards_non_timeout_exit_and_reconcile_watermark
     h.set_book(h_pre_dup);
     let out_after = step_at(&mut c, t_after).await;
     assert!(
-        matches!(out_after, PairStepOutcome::Hold { ref reason } if reason == "awaiting_post_trade_refresh"),
+        matches!(out_after, PairStepOutcome::Hold { ref reason } if reason == "hedge_valuation_unverified"),
         "pre-exit duplicate must stay blocked after receipt-regressed timeout exit: {out_after:?}"
     );
     assert_eq!(p.submitted_orders().len() + h.submitted_orders().len(), 4);

@@ -439,39 +439,24 @@ async fn time_regressed_unwind_receipt_reversal_blocks_repoll_and_1ms_edge() {
                         let ctx = format!(
                             "rx={rx} first={first:?} persist={persist} fast={fast} variant={variant}"
                         );
-                        match variant {
-                            "fresh" | "regressed" => {
-                                assert_eq!(count(), 7, "{ctx} steps={steps:?}");
-                                assert!(!p.position().is_zero(), "{ctx}");
-                            }
-                            "conflict" => {
-                                assert_eq!(count(), 5, "{ctx} steps={steps:?}");
+                        if matches!(variant, "fresh" | "regressed") {
+                            assert_eq!(count(), 7, "{ctx} steps={steps:?}");
+                            assert!(!p.position().is_zero(), "{ctx}");
+                        } else {
+                            assert_eq!(count(), 5, "{ctx} steps={steps:?}");
+                            assert!(p.position().is_zero() && h.position().is_zero(), "{ctx}");
+                            let want = match variant {
+                                "conflict" => format!("{leg}_book_same_ms_conflict"),
+                                "equal_rx" => format!("{leg}_book_time_regressed"),
+                                "prior" if recover_hedge && rx < 400 => {
+                                    "hedge_valuation_unverified".to_owned()
+                                }
+                                _ => "awaiting_post_trade_refresh".to_owned(),
+                            };
+                            if matches!(variant, "conflict" | "equal_rx") {
                                 assert_eq!(c.metrics().valid_observations, obs_before, "{ctx}");
-                                assert!(
-                                    steps
-                                        .iter()
-                                        .all(|s| s == &format!("{leg}_book_same_ms_conflict")),
-                                    "{ctx} steps={steps:?}"
-                                );
                             }
-                            "equal_rx" => {
-                                assert_eq!(count(), 5, "{ctx} steps={steps:?}");
-                                assert_eq!(c.metrics().valid_observations, obs_before, "{ctx}");
-                                assert!(
-                                    steps
-                                        .iter()
-                                        .all(|s| s == &format!("{leg}_book_time_regressed")),
-                                    "{ctx} steps={steps:?}"
-                                );
-                            }
-                            _ => {
-                                assert_eq!(count(), 5, "{ctx} steps={steps:?}");
-                                assert!(p.position().is_zero() && h.position().is_zero(), "{ctx}");
-                                assert!(
-                                    steps.iter().all(|s| s == "awaiting_post_trade_refresh"),
-                                    "{ctx} steps={steps:?}"
-                                );
-                            }
+                            assert!(steps.iter().all(|s| s == &want), "{ctx} steps={steps:?}");
                         }
                     }
                 }
