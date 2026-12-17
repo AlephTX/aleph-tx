@@ -486,15 +486,19 @@ impl VenuePort for ArcusLivePort {
         invalidate_arcus_account_cache(&self.cache_key).await;
         // A local signing failure cannot have reached the engine. Never infer
         // non-delivery from the text of an error after submit_limit begins.
-        let Ok(prepared) = trading.prepare_limit(&self.market, order) else {
-            return Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some("arcus_local_prepare_failed".to_owned()),
-            });
+        let prepared = match trading.prepare_limit(&self.market, order) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(market = %self.spec.market, reduce_only = req.reduce_only, qty = %qty, error = %err, "arcus local prepare_limit rejected");
+                return Ok(VenueOrderResult {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: None,
+                    status: VenueOrderStatus::Rejected,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: None,
+                    reason: Some("arcus_local_prepare_failed".to_owned()),
+                });
+            }
         };
         let wire = VenueOrderReq {
             qty,
@@ -765,33 +769,31 @@ mod tests {
 
     #[test]
     fn arcus_transmission_failed_maps_to_rejected_while_uncertain_halts() {
-        let tx_failed = anyhow::Error::from(ArcusExecErr::TransmissionFailed {
+        let tx_failed = ArcusExecErr::TransmissionFailed {
             path: "/orders",
             message: "order not delivered to engine".to_owned(),
-        });
-        let res_tx = classify_arcus_submit_err("pb-1", tx_failed);
+        };
+        let res_tx = classify_arcus_submit_err("pb-1", tx_failed.into());
         assert_eq!(res_tx.status, VenueOrderStatus::Rejected);
         assert_eq!(
             res_tx.reason.as_deref(),
             Some("order not delivered to engine")
         );
-
-        let rej = anyhow::Error::from(ArcusExecErr::Rejected {
+        let rej = ArcusExecErr::Rejected {
             path: "/orders",
             status: reqwest::StatusCode::BAD_REQUEST,
             message: "insufficient margin".to_owned(),
-        });
+        };
         assert_eq!(
-            classify_arcus_submit_err("pb-2", rej).status,
+            classify_arcus_submit_err("pb-2", rej.into()).status,
             VenueOrderStatus::Rejected
         );
-
-        let unc = anyhow::Error::from(ArcusExecErr::Uncertain {
+        let unc = ArcusExecErr::Uncertain {
             path: "/orders",
             message: "gateway timeout".to_owned(),
-        });
+        };
         assert_eq!(
-            classify_arcus_submit_err("pb-3", unc).status,
+            classify_arcus_submit_err("pb-3", unc.into()).status,
             VenueOrderStatus::UncertainTimeout
         );
     }

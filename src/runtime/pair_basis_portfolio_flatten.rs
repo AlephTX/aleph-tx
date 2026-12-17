@@ -27,13 +27,31 @@ const VERIFY_POLL_DELAY_MS: u64 = 300;
 /// Reconcile every portfolio slot once per sweep while deduplicating failed venues so a single
 /// transient 429 on a shared venue (e.g. `trade_xyz` across 38 slots) never amplifies into an
 /// `N`-slot REST storm while unrelated healthy venues continue reconciling cleanly.
+#[cfg(test)]
 pub(super) async fn reconcile_portfolio_sweep<P: VenuePort, H: VenuePort>(
     coords: &mut [PairBasisCoordinator<P, H>],
     telemetry: &mut PortfolioTelemetry,
     rec_now: u64,
 ) -> (Option<String>, bool) {
+    let (err, rl, _) = reconcile_portfolio_sweep_sampled(coords, telemetry, || rec_now).await;
+    (err, rl)
+}
+
+/// Live-clock reconcile sweep returning `(first_err, rate_limited, urgent_imbalance)`.
+/// Breaks immediately once any slot confirms an unplanned residual so the priority tick loop
+/// dispatches `EmergencyReduceLeg` before remaining slots consume the `200 ms` ADL SLA.
+pub(super) async fn reconcile_portfolio_sweep_sampled<
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut() -> u64,
+>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    telemetry: &mut PortfolioTelemetry,
+    mut sample_now: F,
+) -> (Option<String>, bool, bool) {
     let mut rec_err = None;
     let mut rec_rate_limited = false;
+    let mut urgent_imbalance = false;
     let mut failed_venues: BTreeSet<&'static str> = BTreeSet::new();
     for c in coords.iter_mut() {
         let (pv, hv) = (
@@ -43,18 +61,24 @@ pub(super) async fn reconcile_portfolio_sweep<P: VenuePort, H: VenuePort>(
         if failed_venues.contains(pv) || failed_venues.contains(hv) {
             continue;
         }
-        match c.reconcile_from_venues(rec_now).await {
+        match c.reconcile_from_venues_sampled(&mut sample_now).await {
             Ok((p_acct, h_acct)) => {
+                let slot_now = sample_now();
                 telemetry.record_venue_account(pv, &p_acct);
                 telemetry.record_venue_account(hv, &h_acct);
-                telemetry.record_venue_healthy(pv, rec_now);
-                telemetry.record_venue_healthy(hv, rec_now);
+                telemetry.record_venue_healthy(pv, slot_now);
+                telemetry.record_venue_healthy(hv, slot_now);
+                if c.core().unplanned_residual_since_ms().is_some() {
+                    urgent_imbalance = true;
+                    break;
+                }
             }
             Err(err) => {
+                let slot_now = sample_now();
                 let detail = format!("{err:#}");
                 let lower = detail.to_ascii_lowercase();
                 rec_rate_limited |= looks_like_rate_limit(&lower);
-                let _ = telemetry.record_pair_error(pv, hv, &detail, rec_now);
+                let _ = telemetry.record_pair_error(pv, hv, &detail, slot_now);
                 let p_hit = lower.contains(pv) || lower.contains("primary");
                 let h_hit = lower.contains(hv) || lower.contains("hedge");
                 match (p_hit, h_hit) {
@@ -75,7 +99,7 @@ pub(super) async fn reconcile_portfolio_sweep<P: VenuePort, H: VenuePort>(
             }
         }
     }
-    (rec_err, rec_rate_limited)
+    (rec_err, rec_rate_limited, urgent_imbalance)
 }
 
 /// Operator options for [`run_portfolio_flatten_once`] and [`run_portfolio_flatten_with_ports`].
@@ -613,17 +637,11 @@ mod tests {
             self.inner.spec()
         }
         async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
-            if self.fail_book {
-                anyhow::bail!("slot0 book offline");
-            }
+            ensure!(!self.fail_book, "slot0 book offline");
             self.inner.fetch_book(now_ms).await
         }
-        async fn fetch_account(
-            &self,
-            now_ms: u64,
-        ) -> Result<crate::runtime::venue_port::VenueAccountState> {
+        async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
             let mut account = self.inner.fetch_account(now_ms).await?;
-            // A different slot's IOC has completed but is not visible on round one.
             if self.spec().market == "xyz:NVDA" && self.inner.account_queries() == 2 {
                 account.position_qty = Decimal::new(2, 1);
             }
@@ -772,7 +790,6 @@ mod tests {
             )
             .is_err()
         );
-        // Slot 0's healthy hedge leg AND BOTH legs of Slot 1 MUST still have flattened cleanly!
         assert!(h0.fetch_account(now).await.unwrap().position_qty.is_zero());
         assert!(p1.fetch_account(now).await.unwrap().position_qty.is_zero());
         assert!(h1.fetch_account(now).await.unwrap().position_qty.is_zero());

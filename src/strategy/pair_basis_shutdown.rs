@@ -2,18 +2,21 @@
 //! [`PairBasisCoordinator`].
 
 use super::PairBasisCoordinator;
+use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::venue_port::{
-    LegRole, OrderTimeInForce, VenueOrderResult, VenueOrderStatus, VenuePort,
+    LegRole, OrderTimeInForce, VenueAccountState, VenueOrderResult, VenueOrderStatus, VenuePort,
 };
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::protective_unwind_price;
 use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
+use std::time::{Duration, Instant};
 
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
+const UNWIND_BOOK_FETCH_TIMEOUT_MS: u64 = 300;
 
 async fn prep_leg_for_shutdown<V: VenuePort>(
     port: &V,
@@ -63,7 +66,114 @@ async fn prep_leg_for_shutdown<V: VenuePort>(
     Ok(a1.position_qty)
 }
 
+pub(in crate::strategy::pair_basis) struct ReduceOnlyLeg2Repricing {
+    pub(in crate::strategy::pair_basis) dispatch_ms: u64,
+    pub(in crate::strategy::pair_basis) repriced_px: Option<Decimal>,
+    pub(in crate::strategy::pair_basis) live_book: Option<NormalizedLegBook>,
+    pub(in crate::strategy::pair_basis) live_order: Option<super::metrics::LegQuoteOrder>,
+    pub(in crate::strategy::pair_basis) live_admitted: bool,
+    pub(in crate::strategy::pair_basis) sup_admitted: bool,
+}
+
+impl ReduceOnlyLeg2Repricing {
+    pub(super) fn selected_book<'a>(
+        &'a self,
+        second_book: &'a NormalizedLegBook,
+        second_order: super::metrics::LegQuoteOrder,
+        now_ms: u64,
+        supervised: Option<&'a (NormalizedLegBook, super::metrics::LegQuoteOrder, u64)>,
+    ) -> (
+        &'a NormalizedLegBook,
+        super::metrics::LegQuoteOrder,
+        u64,
+        Option<&'a (NormalizedLegBook, super::metrics::LegQuoteOrder, u64)>,
+    ) {
+        if self.live_admitted
+            && let (Some(b), Some(o)) = (self.live_book.as_ref(), self.live_order)
+        {
+            (b, o, self.dispatch_ms, None)
+        } else if self.sup_admitted
+            && let Some((b, o, ms)) = supervised
+        {
+            (b, *o, *ms, None)
+        } else {
+            (second_book, second_order, now_ms, supervised)
+        }
+    }
+}
+
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    /// Post-Leg-1 fresh book fetch and strict admission-before-pricing repricing for `reduce_only`
+    /// Leg-2 exits. Rejects regressed, conflicting, stale, or receipt-time future-skewed books
+    /// BEFORE computing `protective_unwind_price`.
+    pub(in crate::strategy::pair_basis) async fn resolve_reduce_only_leg2_repricing(
+        &mut self,
+        second_leg: LegRole,
+        second_buy: bool,
+        post_leg1_ms: u64,
+        latest_ms: u64,
+        sample_now: &impl Fn() -> u64,
+        supervised_second: Option<&(NormalizedLegBook, super::metrics::LegQuoteOrder, u64)>,
+    ) -> Result<ReduceOnlyLeg2Repricing> {
+        let live_book = self
+            .fetch_fresh_leg_book_for_unwind(second_leg, post_leg1_ms)
+            .await;
+        let dispatch_ms = sample_now().max(latest_ms);
+        let mut live_order = None;
+        let mut live_admitted = false;
+        if let Some(ref b) = live_book {
+            let ord = if super::metrics::is_book_future_skewed_at_receipt(self.core.config(), b) {
+                super::metrics::LegQuoteOrder::InvalidBook
+            } else {
+                super::metrics::observe_supervised_leg_book(
+                    &mut self.core,
+                    &mut self.book_order,
+                    second_leg,
+                    dispatch_ms,
+                    b,
+                )
+            };
+            live_order = Some(ord);
+            live_admitted = super::metrics::is_exit_leg2_candidate_admissible(
+                self.core.config(),
+                &self.book_order,
+                second_leg,
+                b,
+                ord,
+                dispatch_ms,
+            );
+        }
+        let sup_admitted = !live_admitted
+            && supervised_second.is_some_and(|(sup_b, sup_ord, _)| {
+                super::metrics::is_exit_leg2_candidate_admissible(
+                    self.core.config(),
+                    &self.book_order,
+                    second_leg,
+                    sup_b,
+                    *sup_ord,
+                    dispatch_ms,
+                )
+            });
+        let cand_book = if live_admitted {
+            live_book.as_ref()
+        } else if sup_admitted {
+            supervised_second.map(|(b, _, _)| b)
+        } else {
+            None
+        };
+        let repriced_px = cand_book
+            .map(|b| protective_unwind_price(b, second_buy, self.cfg.orphan_unwind_slippage_bps))
+            .transpose()?;
+        Ok(ReduceOnlyLeg2Repricing {
+            dispatch_ms,
+            repriced_px,
+            live_book,
+            live_order,
+            live_admitted,
+            sup_admitted,
+        })
+    }
+
     pub(in super::super) fn journal_terminal(
         &mut self,
         result: &VenueOrderResult,
@@ -78,12 +188,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok(())
     }
 
-    /// Read the freshest available live book for `leg` right before pricing an orphan unwind so
-    /// post-ALO or post-Leg-2 unwinds never price behind a moved market using pre-Leg-1 snapshots.
+    /// Read the freshest available live book for `leg` right before pricing a `reduce_only` Leg-2
+    /// or orphan unwind. Prefers zero-latency SHM (`try_read_fast_book`, zero REST calls) and
+    /// bounds any async REST fallback so a slow exchange response cannot stall Leg-2 execution.
     pub(super) async fn fetch_fresh_leg_book_for_unwind(
         &self,
         leg: LegRole,
         now_ms: u64,
+    ) -> Option<NormalizedLegBook> {
+        self.fetch_fresh_leg_book_for_unwind_bounded(
+            leg,
+            now_ms,
+            Duration::from_millis(UNWIND_BOOK_FETCH_TIMEOUT_MS),
+        )
+        .await
+    }
+
+    pub(in crate::strategy::pair_basis) async fn fetch_fresh_leg_book_for_unwind_bounded(
+        &self,
+        leg: LegRole,
+        now_ms: u64,
+        timeout: Duration,
     ) -> Option<NormalizedLegBook> {
         let fast = match leg {
             LegRole::Primary => self.primary.try_read_fast_book(now_ms),
@@ -92,10 +217,88 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if fast.is_some() {
             return fast;
         }
-        match leg {
-            LegRole::Primary => self.primary.fetch_book(now_ms).await.ok(),
-            LegRole::Hedge => self.hedge.fetch_book(now_ms).await.ok(),
+        let fut = async {
+            match leg {
+                LegRole::Primary => self.primary.fetch_book(now_ms).await.ok(),
+                LegRole::Hedge => self.hedge.fetch_book(now_ms).await.ok(),
+            }
+        };
+        tokio::time::timeout(timeout, fut).await.ok().flatten()
+    }
+
+    /// Reconcile authoritative positions from both venues using a live clock sampler.
+    ///
+    /// Guards against single-snapshot upstream REST glitches (e.g. an empty position map during
+    /// a venue 500 outage) by requiring ONE immediate uncached confirmation read via
+    /// [`VenuePort::fetch_account_since`] whenever a previously balanced slot suddenly shows an
+    /// unplanned residual, and stamps `unplanned_residual_since_ms` AFTER network I/O finishes so
+    /// reconcile RTT never consumes the `200 ms` ADL emergency-reduce SLA.
+    pub async fn reconcile_from_venues_sampled<F: FnMut() -> u64>(
+        &mut self,
+        mut sample_now: F,
+    ) -> Result<(VenueAccountState, VenueAccountState)> {
+        let fetch_now = sample_now();
+        let (p_res, h_res) = tokio::join!(
+            self.primary.fetch_account(fetch_now),
+            self.hedge.fetch_account(fetch_now)
+        );
+        let mut p_acct = p_res.context("failed to query primary venue account")?;
+        let mut h_acct = h_res.context("failed to query hedge venue account")?;
+        ensure!(
+            p_acct.is_authoritative && h_acct.is_authoritative,
+            "cannot reconcile from non-authoritative account state"
+        );
+        if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
+            self.halted = true;
+            bail!(
+                "unexpected open orders during IOC reconciliation: primary={}, hedge={}",
+                p_acct.open_orders_count,
+                h_acct.open_orders_count
+            );
         }
+        let prev_residual = (self.core.inv_primary() + self.core.inv_hedge()).abs();
+        let new_residual = (p_acct.position_qty + h_acct.position_qty).abs();
+        if prev_residual <= self.dust_qty && new_residual > self.dust_qty {
+            tracing::warn!(
+                pair_id = %self.cfg.pair_id,
+                prev_primary = %self.core.inv_primary(),
+                prev_hedge = %self.core.inv_hedge(),
+                seen_primary = %p_acct.position_qty,
+                seen_hedge = %h_acct.position_qty,
+                "reconcile observed new unplanned imbalance; confirming with uncached venue read"
+            );
+            let verify_fence = Instant::now();
+            let verify_now = sample_now().max(fetch_now);
+            let (vp_res, vh_res) = tokio::join!(
+                self.primary.fetch_account_since(verify_now, verify_fence),
+                self.hedge.fetch_account_since(verify_now, verify_fence)
+            );
+            p_acct = vp_res.context("failed to confirm primary venue account on imbalance")?;
+            h_acct = vh_res.context("failed to confirm hedge venue account on imbalance")?;
+            ensure!(
+                p_acct.is_authoritative && h_acct.is_authoritative,
+                "cannot confirm imbalance from non-authoritative account state"
+            );
+            if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
+                self.halted = true;
+                bail!(
+                    "unexpected open orders during imbalance confirmation: primary={}, hedge={}",
+                    p_acct.open_orders_count,
+                    h_acct.open_orders_count
+                );
+            }
+        }
+        let post_now = sample_now().max(fetch_now);
+        self.core
+            .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);
+        if !self.portfolio_managed_daily_loss {
+            let total_eq = p_acct.equity_usd + h_acct.equity_usd;
+            if let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now)) {
+                self.halted = true;
+                return Err(err);
+            }
+        }
+        Ok((p_acct, h_acct))
     }
 
     /// Gracefully flatten open non-halted live legs using ONE journaled `reduce_only` IOC order

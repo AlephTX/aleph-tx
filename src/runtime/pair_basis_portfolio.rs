@@ -529,11 +529,16 @@ where
             consecutive_step_err = 0;
         }
 
+        let mut urgent_imbalance = false;
         if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
             last_reconcile = Instant::now();
+            let (rec_err, rec_rate_limited, has_imbalance) =
+                flatten::reconcile_portfolio_sweep_sampled(&mut coords, &mut telemetry, || {
+                    SystemClock.now_unix_ms()
+                })
+                .await;
+            urgent_imbalance = has_imbalance;
             let rec_now = SystemClock.now_unix_ms();
-            let (rec_err, rec_rate_limited) =
-                flatten::reconcile_portfolio_sweep(&mut coords, &mut telemetry, rec_now).await;
             if let Some(err_str) = rec_err {
                 consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
                 if !telemetry.any_slot_uncooled(&coords, rec_now) {
@@ -607,6 +612,9 @@ where
             );
         }
         telemetry.maybe_emit_snapshot(&coords);
+        if urgent_imbalance {
+            continue;
+        }
         let sleep_ms = opts.poll_ms.max(extra_backoff_ms);
         telemetry::sleep_interruptible(&shutdown, sleep_ms).await;
     };

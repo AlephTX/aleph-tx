@@ -371,3 +371,40 @@ fn prioritize_slot_indices_demotes_wide_spread_toxic_slots_and_applies_spread_su
         vec![2, 1, 0]
     );
 }
+
+#[tokio::test]
+async fn reconcile_portfolio_sweep_sampled_breaks_immediately_on_confirmed_imbalance() {
+    use crate::runtime::venue_port::adapters::SimVenuePort;
+
+    let mk = |id: &str, m1: &str, m2: &str| {
+        let mut c = base_cfg();
+        c.pair_id = id.to_owned();
+        c.primary.market = m1.to_owned();
+        c.hedge.market = m2.to_owned();
+        let p = SimVenuePort::new(c.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(c.hedge.clone(), 200.0).unwrap();
+        let coord =
+            PairBasisCoordinator::new(c, p.clone(), h.clone(), 400.0, 20_000, None).unwrap();
+        (coord, p, h)
+    };
+    let (mut c0, p0, h0) = mk("slot0_adl", "AVGO-USD", "xyz:AVGO");
+    let (c1, p1, h1) = mk("slot1_ok", "NVDA-USD", "xyz:NVDA");
+    let (c2, p2, h2) = mk("slot2_ok", "TSLA-USD", "xyz:TSLA");
+    // Seed balanced (-0.05 / +0.05), then inject real unplanned residual (+0.05 hedge only).
+    p0.set_position(Decimal::new(-5, 2));
+    h0.set_position(Decimal::new(5, 2));
+    c0.reconcile_from_venues(1_000).await.unwrap();
+    p0.set_position(Decimal::ZERO);
+    let mut coords = vec![c0, c1, c2];
+    let mut tele = telemetry::PortfolioTelemetry::from_env("adl_break", 1_000);
+    let (err, rl, urgent) =
+        flatten::reconcile_portfolio_sweep_sampled(&mut coords, &mut tele, || 2_000).await;
+    assert!(err.is_none());
+    assert!(!rl);
+    assert!(urgent);
+    assert_eq!(p0.account_queries(), 3); // seed + initial imbalance + uncached confirmation
+    assert_eq!(p1.account_queries(), 0);
+    assert_eq!(h1.account_queries(), 0);
+    assert_eq!(p2.account_queries(), 0);
+    assert_eq!(h2.account_queries(), 0);
+}

@@ -349,3 +349,53 @@ pub(super) fn effective_receipt_ms(order: LegQuoteOrder) -> Option<u64> {
         | LegQuoteOrder::InvalidBook => None,
     }
 }
+
+/// Returns `true` when `book.source_ms` already exceeded `max_venue_clock_skew_ms` ahead of its
+/// own local `receipt_ms` when received, preventing a future-skewed cached quote from silently
+/// becoming valid later just because wall clock caught up.
+pub(in super::super) fn is_book_future_skewed_at_receipt(
+    core_cfg: &BasisCoreConfig,
+    book: &NormalizedLegBook,
+) -> bool {
+    book.receipt_ms > 0
+        && book.source_ms
+            > book
+                .receipt_ms
+                .saturating_add(core_cfg.max_venue_clock_skew_ms)
+}
+
+/// Strict admission-before-pricing gate for `reduce_only` Leg-2 fresh/supervised repricing.
+///
+/// Verifies per-leg source/receipt freshness and clock-skew bounds at the actual `dispatch_ms`
+/// clock, enforces monotonic order and original `effective_receipt_ms` freshness, and rejects
+/// candidates affected by same-source conflicts, superseded sources, or pin-capacity overflow.
+pub(in super::super) fn is_exit_leg2_candidate_admissible(
+    core_cfg: &BasisCoreConfig,
+    book_order: &super::BookOrderState,
+    leg: LegRole,
+    book: &NormalizedLegBook,
+    order: LegQuoteOrder,
+    dispatch_ms: u64,
+) -> bool {
+    let (state, max_age_ms, reasons, problem) = match leg {
+        LegRole::Primary => (
+            &book_order.primary_quote,
+            core_cfg.max_primary_book_age_ms,
+            &PRIMARY_ADMISSION_REASONS,
+            core_cfg.primary_book_problem(dispatch_ms, book),
+        ),
+        LegRole::Hedge => (
+            &book_order.hedge_quote,
+            core_cfg.max_hedge_book_age_ms,
+            &HEDGE_ADMISSION_REASONS,
+            core_cfg.hedge_book_problem(dispatch_ms, book),
+        ),
+    };
+    !is_book_future_skewed_at_receipt(core_cfg, book)
+        && problem.is_none()
+        && !state.has_pin_overflow()
+        && !state.is_in_pin_overflow_range(book.source_ms)
+        && book.source_ms == state.source_ms
+        && !state.same_source_conflicted
+        && check_leg_entry_admission(order, dispatch_ms, max_age_ms, reasons).is_ok()
+}

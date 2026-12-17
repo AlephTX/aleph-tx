@@ -714,3 +714,6 @@ async fn leg2_and_fallback_unwind_evaluate_expiry_at_dispatch_ms_not_decision_ms
         }
     }
 }
+
+#[path = "pair_basis_exit_repricing_tests.rs"]
+mod exit_repricing;

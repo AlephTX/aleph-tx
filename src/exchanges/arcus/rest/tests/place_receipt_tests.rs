@@ -1,5 +1,57 @@
 use super::*;
 
+#[test]
+fn reduce_only_place_and_modify_allow_step_aligned_residual_below_min_order_size() {
+    use crate::exchanges::arcus::{
+        ArcusSigner, LimitOrder, Market, ModifyOrder, ModifyTarget, Side,
+    };
+    let signer = ArcusSigner::new(SigningKey::from_bytes(&KEY), ADDRESS, 0).unwrap();
+    let market: Market = serde_json::from_value(json!({
+        "marketId": 29, "marketDisplayName": "TSLA-USD", "status": "ONLINE",
+        "type": "PERPETUAL", "baseAsset": "TSLA", "quoteAsset": "USD",
+        "tickSize": "0.01", "stepSize": "0.0000001",
+        "minOrderSize": "0.01", "maxOrderSize": "100000", "minOrderNotional": "5"
+    }))
+    .unwrap();
+    let ts = 1_800_000_000_000_000_000_u64;
+    let dust_place = |reduce_only| LimitOrder {
+        side: Side::Buy,
+        quantity: Decimal::new(6, 3),
+        price: Decimal::new(37457, 2),
+        time_in_force: TimeInForce::Ioc,
+        reduce_only,
+        client_id: "tsla-dust-close",
+    };
+    assert!(signer.place_limit(&market, dust_place(false), ts).is_err());
+    let signed = signer.place_limit(&market, dust_place(true), ts).unwrap();
+    assert_eq!(signed.body["quantity"], "0.006");
+    assert_eq!(signed.body["reduceOnly"], true);
+    // Max order size remains strictly enforced even on reduce_only.
+    assert!(
+        signer
+            .place_limit(
+                &market,
+                LimitOrder {
+                    quantity: Decimal::from(100_001),
+                    ..dust_place(true)
+                },
+                ts
+            )
+            .is_err()
+    );
+    let dust_mod = |reduce_only| ModifyOrder {
+        target: ModifyTarget::ClientId("tsla-dust-mod"),
+        side: Side::Buy,
+        quantity: Decimal::new(6, 3),
+        price: Decimal::new(37457, 2),
+        time_in_force: TimeInForce::Alo,
+        reduce_only,
+        good_til_time_us: Some(1_803_456_000_000_000),
+    };
+    assert!(signer.modify_limit(&market, dust_mod(false), ts).is_err());
+    assert!(signer.modify_limit(&market, dust_mod(true), ts).is_ok());
+}
+
 #[tokio::test]
 async fn place_ack_is_correlated_and_order_is_read_separately() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -271,14 +271,14 @@ impl ArcusSigner {
         let p = validate_price_tick(order.price, market.tick_size, &market.tick_tiers)?;
         let q = units(order.quantity, market.step_size)?;
         ensure!(
-            order.quantity >= market.min_order_size
-                && order.quantity <= market.max_order_size
+            order.quantity <= market.max_order_size
                 && (order.reduce_only
-                    || order
-                        .quantity
-                        .checked_mul(order.price)
-                        .context("Arcus notional overflow")?
-                        >= market.min_order_notional),
+                    || (order.quantity >= market.min_order_size
+                        && order
+                            .quantity
+                            .checked_mul(order.price)
+                            .context("Arcus notional overflow")?
+                            >= market.min_order_notional)),
             "Arcus size/notional outside market limits"
         );
         // Arcus requires this field even on IOC and FOK. Use the documented
@@ -375,14 +375,14 @@ impl ArcusSigner {
         let p = validate_price_tick(order.price, market.tick_size, &market.tick_tiers)?;
         let q = units(order.quantity, market.step_size)?;
         ensure!(
-            order.quantity >= market.min_order_size
-                && order.quantity <= market.max_order_size
+            order.quantity <= market.max_order_size
                 && (order.reduce_only
-                    || order
-                        .quantity
-                        .checked_mul(order.price)
-                        .context("Arcus notional overflow")?
-                        >= market.min_order_notional),
+                    || (order.quantity >= market.min_order_size
+                        && order
+                            .quantity
+                            .checked_mul(order.price)
+                            .context("Arcus notional overflow")?
+                            >= market.min_order_notional)),
             "Arcus size/notional outside market limits"
         );
         ensure!(

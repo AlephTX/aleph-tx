@@ -293,7 +293,7 @@ async fn passive_supervision_example_rklb_blocks_regressed_conflict_and_race_rep
                 );
                 assert_eq!(p.position(), -h.position());
                 if !fast {
-                    assert_eq!(p.book_queries(), 2);
+                    assert_eq!(p.book_queries(), if race { 3 } else { 2 });
                 }
                 if race {
                     assert_eq!(p.submitted_orders().len(), 1);

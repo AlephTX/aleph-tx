@@ -11,7 +11,7 @@ mod shutdown;
 
 use super::ids::{OrderIdentityScope, OrderNamespace, OrderPurpose};
 use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome, scale_book_prices};
-use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot, utc_day_from_ms};
+use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, PairCapabilityAudit, VenueAccountState, VenueOrderReq,
     VenueOrderResult, VenuePort,
@@ -21,7 +21,7 @@ use crate::strategy::basis_core::{
 };
 use crate::strategy::kalman_basis::SessionRegime;
 use aleph_exec::journal::ExecutionJournal;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::path::PathBuf;
@@ -284,34 +284,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &mut self,
         now_ms: u64,
     ) -> Result<(VenueAccountState, VenueAccountState)> {
-        let (p_res, h_res) = tokio::join!(
-            self.primary.fetch_account(now_ms),
-            self.hedge.fetch_account(now_ms)
-        );
-        let p_acct = p_res.context("failed to query primary venue account")?;
-        let h_acct = h_res.context("failed to query hedge venue account")?;
-        ensure!(
-            p_acct.is_authoritative && h_acct.is_authoritative,
-            "cannot reconcile from non-authoritative account state"
-        );
-        if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
-            self.halted = true;
-            bail!(
-                "unexpected open orders during IOC reconciliation: primary={}, hedge={}",
-                p_acct.open_orders_count,
-                h_acct.open_orders_count
-            );
-        }
-        self.core
-            .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, now_ms);
-        if !self.portfolio_managed_daily_loss {
-            let total_eq = p_acct.equity_usd + h_acct.equity_usd;
-            if let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(now_ms)) {
-                self.halted = true;
-                return Err(err);
-            }
-        }
-        Ok((p_acct, h_acct))
+        self.reconcile_from_venues_sampled(|| now_ms).await
     }
 
     /// Execute one decision tick using fresh books from both exchange-agnostic ports.

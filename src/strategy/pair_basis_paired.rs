@@ -405,17 +405,57 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
         let mut second_filled = Decimal::ZERO;
         let mut second_avg_px = None;
+        let mut repricing: Option<super::shutdown::ReduceOnlyLeg2Repricing> = None;
+        let mut leg2_dispatch_ms = post_leg1_ms;
         if hedge_qty > Decimal::ZERO {
+            let leg2_px = if reduce_only {
+                let rep = match self
+                    .resolve_reduce_only_leg2_repricing(
+                        second_leg,
+                        second_buy,
+                        post_leg1_ms,
+                        latest_ms,
+                        &sample_now,
+                        supervised_second.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        let fail_ms = sample_now().max(latest_ms);
+                        self.apply_confirmed_deltas(
+                            first_leg,
+                            first_buy,
+                            leg1.filled_qty,
+                            second_buy,
+                            Decimal::ZERO,
+                            rec_primary_rx,
+                            rec_hedge_rx,
+                            fail_ms,
+                        );
+                        self.halted = true;
+                        self.metrics.uncertain_halts += 1;
+                        return Err(err);
+                    }
+                };
+                leg2_dispatch_ms = rep.dispatch_ms;
+                latest_ms = leg2_dispatch_ms;
+                let px = rep.repriced_px.unwrap_or(second_px);
+                repricing = Some(rep);
+                px
+            } else {
+                second_px
+            };
             let leg2_res = self
                 .dispatch_leg(
                     second_leg,
                     OrderPurpose::Hedge,
                     second_buy,
                     hedge_qty,
-                    second_px,
+                    leg2_px,
                     OrderTimeInForce::Ioc,
                     reduce_only,
-                    post_leg1_ms,
+                    leg2_dispatch_ms,
                     None,
                 )
                 .await;
@@ -462,19 +502,35 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             second_filled = leg2.filled_qty;
             second_avg_px = leg2.avg_fill_price;
             if second_filled > Decimal::ZERO {
+                let (t_book, t_order, t_obs_ms, t_sup) = repricing.as_ref().map_or(
+                    (
+                        second_book,
+                        second_order,
+                        now_ms,
+                        supervised_second.as_ref(),
+                    ),
+                    |r| {
+                        r.selected_book(
+                            second_book,
+                            second_order,
+                            now_ms,
+                            supervised_second.as_ref(),
+                        )
+                    },
+                );
                 self.book_order.record_traded_book(
                     second_leg,
-                    second_book,
-                    second_order,
-                    now_ms,
+                    t_book,
+                    t_order,
+                    t_obs_ms,
                     &mut rec_primary_rx,
                     &mut rec_hedge_rx,
                 );
                 self.constrain_hedge_fill_with_supervised(
                     second_leg,
-                    (second_book, second_order, now_ms),
-                    supervised_second.as_ref(),
-                    post_leg1_ms,
+                    (t_book, t_order, t_obs_ms),
+                    t_sup,
+                    leg2_dispatch_ms,
                     post_leg2_ms,
                     second_avg_px,
                     &mut rec_primary_rx,
@@ -491,11 +547,43 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             // Entry residual: reverse the newly opened `first_leg` (`reduce_only = true`).
             // Exit residual: `first_leg` is already closed, so close the surviving `second_leg`
             // in `second_buy` with `reduce_only = true` instead of sending reduce_only to flat Leg-1.
-            let (rec_leg, rec_is_buy, rec_qty, fallback_book, fallback_order) = if reduce_only {
+            let (
+                rec_leg,
+                rec_is_buy,
+                rec_qty,
+                fallback_book,
+                fallback_order,
+                fallback_obs_ms,
+                sup_fallback,
+            ) = if reduce_only {
                 let q = quantize_step_qty(residual, second_step).unwrap_or(Decimal::ZERO);
-                (second_leg, second_buy, q, second_book, second_order)
+                let (fb_b, fb_o, fb_ms, sup_fb) = repricing.as_ref().map_or(
+                    (
+                        second_book,
+                        second_order,
+                        now_ms,
+                        supervised_second.as_ref(),
+                    ),
+                    |r| {
+                        r.selected_book(
+                            second_book,
+                            second_order,
+                            now_ms,
+                            supervised_second.as_ref(),
+                        )
+                    },
+                );
+                (second_leg, second_buy, q, fb_b, fb_o, fb_ms, sup_fb)
             } else {
-                (first_leg, !first_buy, residual, first_book, first_order)
+                (
+                    first_leg,
+                    !first_buy,
+                    residual,
+                    first_book,
+                    first_order,
+                    now_ms,
+                    None,
+                )
             };
             if rec_qty > Decimal::ZERO {
                 let live_rec_book = self
@@ -552,7 +640,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 };
                 let (used_order, used_exec_ms) = match unwind_quote_order {
                     Some(order) => (order, unwind_ms),
-                    None => (fallback_order, now_ms),
+                    None => (fallback_order, fallback_obs_ms),
                 };
                 self.book_order.record_traded_book(
                     rec_leg,
@@ -618,9 +706,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
                 orphan_unwound = unwind.filled_qty;
                 if orphan_unwound > Decimal::ZERO {
-                    let sup_for_fallback = (live_rec_book.is_none() && reduce_only)
-                        .then_some(supervised_second.as_ref())
-                        .flatten();
+                    let sup_for_fallback =
+                        live_rec_book.is_none().then_some(sup_fallback).flatten();
                     self.constrain_hedge_fill_with_supervised(
                         rec_leg,
                         (unwind_book, used_order, used_exec_ms),
