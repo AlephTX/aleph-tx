@@ -29,8 +29,7 @@ pub(in super::super) struct Guard<'a> {
     pub(super) check_blocked: &'a mut BlockCheck<'a>,
     pub(super) primary: &'a NormalizedLegBook,
     pub(super) hedge: &'a NormalizedLegBook,
-    pub(super) primary_effective_receipt_ms: u64,
-    pub(super) hedge_effective_receipt_ms: u64,
+    pub(super) admission: metrics::BookAdmission,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,17 +69,15 @@ impl Guard<'_> {
         if let Some(reason) = core.book_problem(now_ms, self.primary, self.hedge) {
             return Err(deny(reason));
         }
+        let primary_eff_rx = self.admission.primary_effective_receipt_ms.unwrap_or(0);
+        let hedge_eff_rx = self.admission.hedge_effective_receipt_ms.unwrap_or(0);
         for (eff_receipt_ms, max_age_ms, reason) in [
             (
-                self.primary_effective_receipt_ms,
+                primary_eff_rx,
                 core.max_primary_book_age_ms,
                 "stale_primary_book",
             ),
-            (
-                self.hedge_effective_receipt_ms,
-                core.max_hedge_book_age_ms,
-                "stale_hedge_book",
-            ),
+            (hedge_eff_rx, core.max_hedge_book_age_ms, "stale_hedge_book"),
         ] {
             if eff_receipt_ms == 0
                 || eff_receipt_ms > now_ms
@@ -89,17 +86,24 @@ impl Guard<'_> {
                 return Err(deny(reason));
             }
         }
+        if !self
+            .admission
+            .hedge_valuation_valid_window
+            .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
+        {
+            return Err(deny("stale_hedge_valuation"));
+        }
         let limits = &cfg.toxicity_guard;
         if limits.enabled {
             for (limit, eff_receipt_ms, reason) in [
                 (
                     limits.max_entry_primary_age_ms,
-                    self.primary_effective_receipt_ms,
+                    primary_eff_rx,
                     "toxicity_stale_entry_primary",
                 ),
                 (
                     limits.max_entry_hedge_age_ms,
-                    self.hedge_effective_receipt_ms,
+                    hedge_eff_rx,
                     "toxicity_stale_entry_hedge",
                 ),
             ] {

@@ -779,6 +779,8 @@ async fn passive_post_only_exit_inside_spread_fill_cancel_race_and_fail_closed()
 
 #[path = "pair_basis_fx_tests.rs"]
 mod fx;
+#[path = "pair_basis_jump_and_fill_tests.rs"]
+mod jump_and_fill;
 #[path = "pair_basis_passive_supervision_tests.rs"]
 mod passive_supervision;
 #[path = "pair_basis_pin_and_kalman_tests.rs"]

@@ -1,6 +1,7 @@
 //! Pure observation, realized-edge, fee-estimation, and passive-exit eligibility math for
 //! [`super::super::PairBasisCoordinator`].
 
+use super::LegQuoteOrder;
 use crate::runtime::venue_port::LegRole;
 use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
 use crate::strategy::pair_basis::{PairBasisConfig, PairBasisMetrics};
@@ -289,4 +290,62 @@ pub(in super::super) fn hedge_valuation_floor_px(
             .filter(|d| *d > Decimal::ZERO)
             .unwrap_or(Decimal::MAX),
     )
+}
+
+pub(super) struct LegAdmissionReasons {
+    pub(super) time_regressed: &'static str,
+    pub(super) same_ms_conflict: &'static str,
+    pub(super) stale_book: &'static str,
+}
+
+pub(super) const PRIMARY_ADMISSION_REASONS: LegAdmissionReasons = LegAdmissionReasons {
+    time_regressed: "primary_book_time_regressed",
+    same_ms_conflict: "primary_book_same_ms_conflict",
+    stale_book: "stale_primary_book",
+};
+
+pub(super) const HEDGE_ADMISSION_REASONS: LegAdmissionReasons = LegAdmissionReasons {
+    time_regressed: "hedge_book_time_regressed",
+    same_ms_conflict: "hedge_book_same_ms_conflict",
+    stale_book: "stale_hedge_book",
+};
+
+pub(super) fn check_leg_entry_admission(
+    order: LegQuoteOrder,
+    now_ms: u64,
+    max_book_age_ms: u64,
+    reasons: &LegAdmissionReasons,
+) -> Result<u64, &'static str> {
+    let eff_receipt_ms = match order {
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms,
+        }
+        | LegQuoteOrder::SameSourceDuplicate {
+            effective_receipt_ms,
+        } => effective_receipt_ms,
+        LegQuoteOrder::TimeRegressed => return Err(reasons.time_regressed),
+        LegQuoteOrder::SameSourceConflict => return Err(reasons.same_ms_conflict),
+        LegQuoteOrder::InvalidBook => return Err(reasons.stale_book),
+    };
+    if eff_receipt_ms == 0
+        || eff_receipt_ms > now_ms
+        || now_ms.saturating_sub(eff_receipt_ms) > max_book_age_ms
+    {
+        return Err(reasons.stale_book);
+    }
+    Ok(eff_receipt_ms)
+}
+
+pub(super) fn effective_receipt_ms(order: LegQuoteOrder) -> Option<u64> {
+    match order {
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms,
+        }
+        | LegQuoteOrder::SameSourceDuplicate {
+            effective_receipt_ms,
+        } => Some(effective_receipt_ms),
+        LegQuoteOrder::SameSourceConflict
+        | LegQuoteOrder::TimeRegressed
+        | LegQuoteOrder::InvalidBook => None,
+    }
 }

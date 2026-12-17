@@ -9,6 +9,77 @@ use anyhow::Result;
 use rust_decimal::Decimal;
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    /// Record (for `supervised`) and constrain hedge valuation at `dispatch_ms` for a single
+    /// confirmed fill that may have both a decision-time `base` book and a later `supervised`
+    /// book, preserving advancing `base -> supervised` pin promotion while preventing a fresher
+    /// companion from clobbering an active `unverified_pinned_source`.
+    #[allow(clippy::too_many_arguments)]
+    fn constrain_hedge_fill_with_supervised(
+        &mut self,
+        leg: LegRole,
+        base: (&NormalizedLegBook, metrics::LegQuoteOrder, u64),
+        supervised: Option<&(NormalizedLegBook, metrics::LegQuoteOrder, u64)>,
+        dispatch_ms: u64,
+        fill_confirm_ms: u64,
+        fill_px: Option<Decimal>,
+        rec_primary_rx: &mut u64,
+        rec_hedge_rx: &mut u64,
+    ) {
+        let Some((sup_book, sup_order, sup_obs_ms)) = supervised else {
+            self.book_order.constrain_hedge_valuation_from_fill(
+                self.core.config(),
+                leg,
+                base.0,
+                base.1,
+                dispatch_ms,
+                fill_confirm_ms,
+                fill_px,
+            );
+            return;
+        };
+        let base_fresh = leg != LegRole::Hedge
+            || self
+                .book_order
+                .is_hedge_book_fresh_at(self.core.config(), base.0, base.1, base.2);
+        let sup_fresh = leg != LegRole::Hedge
+            || self.book_order.is_hedge_book_fresh_at(
+                self.core.config(),
+                sup_book,
+                *sup_order,
+                dispatch_ms,
+            );
+        if leg == LegRole::Hedge && !base_fresh {
+            self.book_order.constrain_hedge_valuation_from_fill(
+                self.core.config(),
+                leg,
+                base.0,
+                base.1,
+                dispatch_ms,
+                fill_confirm_ms,
+                fill_px,
+            );
+        }
+        self.book_order.record_traded_book(
+            leg,
+            sup_book,
+            *sup_order,
+            *sup_obs_ms,
+            rec_primary_rx,
+            rec_hedge_rx,
+        );
+        if leg == LegRole::Hedge && (!sup_fresh || base_fresh) {
+            self.book_order.constrain_hedge_valuation_from_fill(
+                self.core.config(),
+                leg,
+                sup_book,
+                *sup_order,
+                dispatch_ms,
+                fill_confirm_ms,
+                fill_px,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_confirmed_deltas(
         &mut self,
@@ -132,9 +203,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 &mut h_rx,
             );
             self.book_order.constrain_hedge_valuation_from_fill(
+                self.core.config(),
                 leg,
                 traded_book,
                 traded_order,
+                now_ms,
                 post_fill_ms,
                 res.avg_fill_price,
             );
@@ -320,9 +393,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &mut rec_hedge_rx,
         );
         self.book_order.constrain_hedge_valuation_from_fill(
+            self.core.config(),
             first_leg,
             first_book,
             first_order,
+            now_ms,
             post_leg1_ms,
             leg1.avg_fill_price,
         );
@@ -395,30 +470,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &mut rec_primary_rx,
                     &mut rec_hedge_rx,
                 );
-                self.book_order.constrain_hedge_valuation_from_fill(
+                self.constrain_hedge_fill_with_supervised(
                     second_leg,
-                    second_book,
-                    second_order,
+                    (second_book, second_order, now_ms),
+                    supervised_second.as_ref(),
+                    post_leg1_ms,
                     post_leg2_ms,
                     second_avg_px,
+                    &mut rec_primary_rx,
+                    &mut rec_hedge_rx,
                 );
-                if let Some((ref sup_book, sup_order, sup_obs_ms)) = supervised_second {
-                    self.book_order.record_traded_book(
-                        second_leg,
-                        sup_book,
-                        sup_order,
-                        sup_obs_ms,
-                        &mut rec_primary_rx,
-                        &mut rec_hedge_rx,
-                    );
-                    self.book_order.constrain_hedge_valuation_from_fill(
-                        second_leg,
-                        sup_book,
-                        sup_order,
-                        post_leg2_ms,
-                        second_avg_px,
-                    );
-                }
             }
         }
 
@@ -557,33 +618,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
                 orphan_unwound = unwind.filled_qty;
                 if orphan_unwound > Decimal::ZERO {
-                    self.book_order.constrain_hedge_valuation_from_fill(
+                    let sup_for_fallback = (live_rec_book.is_none() && reduce_only)
+                        .then_some(supervised_second.as_ref())
+                        .flatten();
+                    self.constrain_hedge_fill_with_supervised(
                         rec_leg,
-                        unwind_book,
-                        used_order,
+                        (unwind_book, used_order, used_exec_ms),
+                        sup_for_fallback,
+                        unwind_ms,
                         post_unwind_ms,
                         unwind.avg_fill_price,
+                        &mut rec_primary_rx,
+                        &mut rec_hedge_rx,
                     );
-                    if live_rec_book.is_none()
-                        && reduce_only
-                        && let Some((ref sup_book, sup_order, sup_obs_ms)) = supervised_second
-                    {
-                        self.book_order.record_traded_book(
-                            second_leg,
-                            sup_book,
-                            sup_order,
-                            sup_obs_ms,
-                            &mut rec_primary_rx,
-                            &mut rec_hedge_rx,
-                        );
-                        self.book_order.constrain_hedge_valuation_from_fill(
-                            second_leg,
-                            sup_book,
-                            sup_order,
-                            post_unwind_ms,
-                            unwind.avg_fill_price,
-                        );
-                    }
                 }
                 if reduce_only {
                     second_avg_px = metrics::combine_fill_vwap(

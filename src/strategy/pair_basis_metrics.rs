@@ -9,12 +9,15 @@ use std::collections::BTreeMap;
 
 #[path = "pair_basis_eval.rs"]
 mod eval;
+use eval::{
+    HEDGE_ADMISSION_REASONS, PRIMARY_ADMISSION_REASONS, check_leg_entry_admission,
+    effective_receipt_ms, intersect_window, quote_valid_window,
+};
 pub(super) use eval::{
     PassiveExitEval, combine_fill_vwap, compute_realized_pair_edge_bps, estimate_cycle_fees,
     hedge_valuation_floor_px, l2_crossing_exit_edge_bps, record_trusted_book_observation,
     should_use_passive_leg1_exit,
 };
-use eval::{intersect_window, quote_valid_window};
 
 /// Last validated hedge-leg mid price and original freshness timestamps used for open-position valuation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -25,6 +28,8 @@ pub(super) struct TrustedMidQuote {
     /// Optional tightened validity window when conservative pricing blends an earlier-received
     /// healed fill quote without lowering the monotonic `receipt_ms` ordering watermark.
     pub(super) valid_window_cap: Option<(u64, u64)>,
+    /// Exact pinned `source_ms` that healed via `valid_window_cap` (0 unless cap-healed).
+    pub(super) healed_source_ms: u64,
     /// When non-zero, an un-accepted (`InvalidBook | TimeRegressed | SameSourceConflict`) hedge
     /// fill was confirmed at this local time and valuation stays fail-closed until a post-fill
     /// trusted hedge quote arrives (either a fresh/newer quote with
@@ -46,6 +51,17 @@ impl TrustedMidQuote {
             Some(cap) => intersect_window(base, Some(cap)),
             None => base,
         }
+    }
+
+    pub(super) fn is_valid_at(self, cfg: &BasisCoreConfig, now_ms: u64) -> bool {
+        now_ms > 0
+            && self
+                .valid_window(cfg)
+                .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
+    }
+
+    pub(super) fn covers_source(self, source_ms: u64) -> bool {
+        source_ms > 0 && (self.source_ms == source_ms || self.healed_source_ms == source_ms)
     }
 }
 
@@ -299,6 +315,7 @@ pub(super) struct BookAdmission {
     pub(super) hedge_order: LegQuoteOrder,
     pub(super) primary_effective_receipt_ms: Option<u64>,
     pub(super) hedge_effective_receipt_ms: Option<u64>,
+    pub(super) hedge_valuation_valid_window: Option<(u64, u64)>,
 }
 
 /// Validate a raw primary-leg book independently of hedge-leg status and advance its watermark.
@@ -352,6 +369,7 @@ pub(super) fn record_trusted_hedge_quote(
                     last_mid.receipt_ms = effective_receipt_ms;
                     last_mid.source_ms = hedge_book.source_ms;
                     last_mid.valid_window_cap = None;
+                    last_mid.healed_source_ms = 0;
                     last_mid.unverified_until_rx_ms = 0;
                     last_mid.unverified_pinned_source = None;
                 }
@@ -398,6 +416,7 @@ pub(super) fn record_trusted_hedge_quote(
                     last_mid.receipt_ms = effective_receipt_ms;
                     last_mid.source_ms = hedge_book.source_ms;
                     last_mid.valid_window_cap = None;
+                    last_mid.healed_source_ms = 0;
                     last_mid.unverified_until_rx_ms = 0;
                     last_mid.unverified_pinned_source = None;
                 } else if pinned_heal {
@@ -412,6 +431,7 @@ pub(super) fn record_trusted_hedge_quote(
                         .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
                     {
                         last_mid.valid_window_cap = merged_cap;
+                        last_mid.healed_source_ms = hedge_book.source_ms;
                         last_mid.unverified_until_rx_ms = 0;
                         last_mid.unverified_pinned_source = None;
                     }
@@ -511,24 +531,68 @@ impl BookOrderState {
         }
     }
 
-    /// Conservatively constrain valuation after a confirmed un-accepted
-    /// (`InvalidBook | TimeRegressed | SameSourceConflict`) hedge fill: floors `last_mid.mid_px`
-    /// with `fill_px` and fences `unverified_until_rx_ms` at `fill_confirm_ms`.
+    /// Returns `true` iff the hedge pricing quote itself is ordered, fresh at `now_ms`, and free
+    /// of active pin-capacity overflow.
+    pub(super) fn is_hedge_book_fresh_at(
+        &self,
+        core_cfg: &BasisCoreConfig,
+        book: &NormalizedLegBook,
+        order: LegQuoteOrder,
+        now_ms: u64,
+    ) -> bool {
+        !self.hedge_quote.has_pin_overflow()
+            && !self.hedge_quote.is_in_pin_overflow_range(book.source_ms)
+            && check_leg_entry_admission(
+                order,
+                now_ms,
+                core_cfg.max_hedge_book_age_ms,
+                &HEDGE_ADMISSION_REASONS,
+            )
+            .is_ok()
+    }
+
+    fn max_other_pinned_or_surpassed_receipt_ms(&self, source_ms: u64) -> u64 {
+        let active_floor = if source_ms == self.hedge_quote.source_ms {
+            0
+        } else {
+            self.hedge_quote.active_pin_max_receipt_ms
+        };
+        self.hedge_quote
+            .surpassed_max_receipt_ms
+            .max(active_floor)
+            .max(
+                self.hedge_quote
+                    .traded_pins
+                    .values()
+                    .map(|p| p.max_receipt_ms)
+                    .max()
+                    .unwrap_or(0),
+            )
+    }
+
+    /// Conservatively constrain valuation after a confirmed hedge fill whose pricing quote is not
+    /// fresh/ordered at `quote_now_ms`, was not accepted into `last_mid`, OR while `last_mid` is
+    /// unverified/stale at `quote_now_ms`: floors `last_mid.mid_px` with `fill_px` and fences
+    /// `unverified_until_rx_ms` at `fill_confirm_ms`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn constrain_hedge_valuation_from_fill(
         &mut self,
+        core_cfg: &BasisCoreConfig,
         leg: LegRole,
         book: &NormalizedLegBook,
         order: LegQuoteOrder,
+        quote_now_ms: u64,
         fill_confirm_ms: u64,
         fill_px: Option<Decimal>,
     ) {
+        let accepted_into_valuation = self.last_mid.covers_source(book.source_ms)
+            && effective_receipt_ms(order).is_some_and(|rx| {
+                rx >= self.max_other_pinned_or_surpassed_receipt_ms(book.source_ms)
+            });
         if leg != LegRole::Hedge
-            || !matches!(
-                order,
-                LegQuoteOrder::InvalidBook
-                    | LegQuoteOrder::TimeRegressed
-                    | LegQuoteOrder::SameSourceConflict
-            )
+            || (self.is_hedge_book_fresh_at(core_cfg, book, order, quote_now_ms)
+                && self.last_mid.is_valid_at(core_cfg, quote_now_ms)
+                && accepted_into_valuation)
         {
             return;
         }
@@ -590,64 +654,6 @@ impl BookOrderState {
                 }
             }
         }
-    }
-}
-
-struct LegAdmissionReasons {
-    time_regressed: &'static str,
-    same_ms_conflict: &'static str,
-    stale_book: &'static str,
-}
-
-const PRIMARY_ADMISSION_REASONS: LegAdmissionReasons = LegAdmissionReasons {
-    time_regressed: "primary_book_time_regressed",
-    same_ms_conflict: "primary_book_same_ms_conflict",
-    stale_book: "stale_primary_book",
-};
-
-const HEDGE_ADMISSION_REASONS: LegAdmissionReasons = LegAdmissionReasons {
-    time_regressed: "hedge_book_time_regressed",
-    same_ms_conflict: "hedge_book_same_ms_conflict",
-    stale_book: "stale_hedge_book",
-};
-
-fn check_leg_entry_admission(
-    order: LegQuoteOrder,
-    now_ms: u64,
-    max_book_age_ms: u64,
-    reasons: &LegAdmissionReasons,
-) -> Result<u64, &'static str> {
-    let eff_receipt_ms = match order {
-        LegQuoteOrder::Fresh {
-            effective_receipt_ms,
-        }
-        | LegQuoteOrder::SameSourceDuplicate {
-            effective_receipt_ms,
-        } => effective_receipt_ms,
-        LegQuoteOrder::TimeRegressed => return Err(reasons.time_regressed),
-        LegQuoteOrder::SameSourceConflict => return Err(reasons.same_ms_conflict),
-        LegQuoteOrder::InvalidBook => return Err(reasons.stale_book),
-    };
-    if eff_receipt_ms == 0
-        || eff_receipt_ms > now_ms
-        || now_ms.saturating_sub(eff_receipt_ms) > max_book_age_ms
-    {
-        return Err(reasons.stale_book);
-    }
-    Ok(eff_receipt_ms)
-}
-
-fn effective_receipt_ms(order: LegQuoteOrder) -> Option<u64> {
-    match order {
-        LegQuoteOrder::Fresh {
-            effective_receipt_ms,
-        }
-        | LegQuoteOrder::SameSourceDuplicate {
-            effective_receipt_ms,
-        } => Some(effective_receipt_ms),
-        LegQuoteOrder::SameSourceConflict
-        | LegQuoteOrder::TimeRegressed
-        | LegQuoteOrder::InvalidBook => None,
     }
 }
 
@@ -742,6 +748,7 @@ pub(super) fn admit_raw_books(
         core_cfg.max_hedge_book_age_ms,
         &HEDGE_ADMISSION_REASONS,
     );
+    let hedge_valuation_valid_window = state.last_mid.valid_window(core_cfg);
     let entry_block_reason = p_res
         .err()
         .or_else(|| h_res.err())
@@ -759,6 +766,9 @@ pub(super) fn admit_raw_books(
         })
         .or_else(|| {
             (state.last_mid.unverified_until_rx_ms > 0).then_some("hedge_valuation_unverified")
+        })
+        .or_else(|| {
+            (!state.last_mid.is_valid_at(core_cfg, now_ms)).then_some("stale_hedge_valuation")
         });
     let exit_refresh_quotes_ordered = p_res.is_ok()
         && h_res.is_ok()
@@ -779,6 +789,7 @@ pub(super) fn admit_raw_books(
         hedge_order: h_order,
         primary_effective_receipt_ms: effective_receipt_ms(p_order),
         hedge_effective_receipt_ms: effective_receipt_ms(h_order),
+        hedge_valuation_valid_window,
     }
 }
 

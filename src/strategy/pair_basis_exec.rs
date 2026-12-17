@@ -546,12 +546,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             check_blocked,
                             primary: &eval_primary,
                             hedge: &hedge_book,
-                            primary_effective_receipt_ms: admission
-                                .primary_effective_receipt_ms
-                                .unwrap_or(0),
-                            hedge_effective_receipt_ms: admission
-                                .hedge_effective_receipt_ms
-                                .unwrap_or(0),
+                            admission,
                         }),
                     )
                     .await?;

@@ -1507,14 +1507,17 @@ impl BasisCoreEngine {
                         | "stale_hedge_book"
                 )
             );
-        if let Some(reason) = self.config.book_problem(now_ms, primary, hedge) {
-            if hedge_mid_trusted
-                && self.config.hedge_book_problem(now_ms, hedge).is_none()
-                && let (Some(hb), Some(ha)) = (hedge.bid_px.to_f64(), hedge.ask_px.to_f64())
-                && ha > 0.0
-            {
-                self.record_hedge_mid_sample(now_ms, 0.5 * (hb + ha));
-            }
+        let book_err = self.config.book_problem(now_ms, primary, hedge);
+        if hedge_mid_trusted
+            && (book_err.is_none() || self.config.hedge_book_problem(now_ms, hedge).is_none())
+            && let (Some(hb), Some(ha)) = (hedge.bid_px.to_f64(), hedge.ask_px.to_f64())
+            && hb.is_finite()
+            && ha.is_finite()
+            && ha > 0.0
+        {
+            self.record_hedge_mid_sample(now_ms, 0.5 * (hb + ha));
+        }
+        if let Some(reason) = book_err {
             self.reset_persist();
             return BasisCoreAction::Hold { reason };
         }
@@ -1658,9 +1661,6 @@ impl BasisCoreEngine {
         }
 
         let combined_spread_bps = (((pa - pb) / pm + (ha - hb) / hm) * 1e4).max(0.0);
-        if hedge_mid_trusted {
-            self.record_hedge_mid_sample(now_ms, hm);
-        }
         let kalman_snap = if ctx.quote_block_reason.is_none()
             && ctx.entry_block_reason.is_none()
             && let Some(kalman) = self.kalman.as_mut()

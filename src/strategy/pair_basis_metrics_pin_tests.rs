@@ -24,9 +24,11 @@ fn future_source_invalid_book_hedge_fill_with_earlier_receipt_heals_on_repoll() 
         let (mut p_rx, mut h_rx) = (10_400, 10_400);
         bo.record_traded_book(LegRole::Hedge, &b, ord, 10_500, &mut p_rx, &mut h_rx);
         bo.constrain_hedge_valuation_from_fill(
+            &cfg,
             LegRole::Hedge,
             &b,
             ord,
+            10_500,
             10_500,
             Some(Decimal::new(11002, 2)),
         );
@@ -95,9 +97,11 @@ fn multi_pin_dominance_and_surpassed_receipt_floor_prevent_valuation_downgrade()
             let bk = mk_book(src, rx, px - 2, px);
             bo.record_traded_book(LegRole::Hedge, &bk, inv, ts, &mut p_rx, &mut h_rx);
             bo.constrain_hedge_valuation_from_fill(
+                &cfg,
                 LegRole::Hedge,
                 &bk,
                 inv,
+                ts,
                 ts,
                 Some(Decimal::new(px, 2)),
             );
@@ -122,9 +126,11 @@ fn multi_pin_dominance_and_surpassed_receipt_floor_prevent_valuation_downgrade()
     let mid_bad = mk_book(10_800, 19_900, 10000, 10002);
     bo.record_traded_book(LegRole::Hedge, &mid_bad, inv, 10_500, &mut p_rx, &mut h_rx);
     bo.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &mid_bad,
         inv,
+        10_500,
         10_500,
         Some(Decimal::new(10002, 2)),
     );
@@ -139,9 +145,11 @@ fn multi_pin_dominance_and_surpassed_receipt_floor_prevent_valuation_downgrade()
     let bk1 = mk_book(10_900, 10_420, 10000, 10002);
     c1.record_traded_book(LegRole::Hedge, &bk1, inv, 10_510, &mut p_rx, &mut h_rx);
     c1.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &bk1,
         inv,
+        10_510,
         10_510,
         Some(Decimal::new(10002, 2)),
     );
@@ -166,9 +174,11 @@ fn multi_pin_dominance_and_surpassed_receipt_floor_prevent_valuation_downgrade()
     let b1 = mk_book(10_800, 10_450, 10070, 10072);
     c2.record_traded_book(LegRole::Hedge, &b1, inv, 10_500, &mut p_rx, &mut h_rx);
     c2.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &b1,
         inv,
+        10_500,
         10_500,
         Some(Decimal::new(10072, 2)),
     );
@@ -216,9 +226,11 @@ fn multi_pin_dominance_and_surpassed_receipt_floor_prevent_valuation_downgrade()
         obs(&mut c4, 10_400, &mk_book(10_300, 10_400, 10000, 10002));
         c4.record_traded_book(LegRole::Hedge, &bk1, inv, 10_510, &mut p_rx, &mut h_rx);
         c4.constrain_hedge_valuation_from_fill(
+            &cfg,
             LegRole::Hedge,
             &bk1,
             inv,
+            10_510,
             10_510,
             Some(Decimal::new(10002, 2)),
         );
@@ -240,9 +252,11 @@ fn multi_pin_dominance_and_surpassed_receipt_floor_prevent_valuation_downgrade()
         let bk = mk_book(10_800, rx, 11000, 11002);
         c5.record_traded_book(LegRole::Hedge, &bk, inv, 10_500, &mut p_rx, &mut h_rx);
         c5.constrain_hedge_valuation_from_fill(
+            &cfg,
             LegRole::Hedge,
             &bk,
             inv,
+            10_500,
             10_500,
             Some(Decimal::new(11002, 2)),
         );
@@ -272,9 +286,11 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
     assert_eq!(obs(&mut a1, 10_520, &bk_reg), reg);
     a1.record_traded_book(LegRole::Hedge, &bk_reg, reg, 10_520, &mut p_rx, &mut h_rx);
     a1.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &bk_reg,
         reg,
+        10_520,
         10_750,
         Some(Decimal::new(10072, 2)),
     );
@@ -288,18 +304,22 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
     let bk1 = mk_book(10_900, 10_450, 10070, 10072);
     a2.record_traded_book(LegRole::Hedge, &bk1, inv, 10_525, &mut p_rx, &mut h_rx);
     a2.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &bk1,
         inv,
+        10_525,
         10_525,
         Some(Decimal::new(10072, 2)),
     );
     let bk_reg2 = mk_book(10_480, 10_530, 15000, 15002);
     a2.record_traded_book(LegRole::Hedge, &bk_reg2, reg, 10_760, &mut p_rx, &mut h_rx);
     a2.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &bk_reg2,
         reg,
+        10_760,
         10_760,
         Some(Decimal::new(15002, 2)),
     );
@@ -322,9 +342,11 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
         };
         b.record_traded_book(LegRole::Hedge, &traded, ord, 10_500, &mut p_rx, &mut h_rx);
         b.constrain_hedge_valuation_from_fill(
+            &cfg,
             LegRole::Hedge,
             &traded,
             ord,
+            10_500,
             10_750,
             Some(Decimal::new(12000, 2)),
         );
@@ -418,9 +440,11 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
     let f1 = mk_book(10_800, 10_450, 10070, 10072);
     adv.record_traded_book(LegRole::Hedge, &f1, inv, 10_500, &mut p_rx, &mut h_rx);
     adv.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &f1,
         inv,
+        10_500,
         10_510,
         Some(Decimal::new(10072, 2)),
     );
@@ -429,9 +453,11 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
     // Filled branch: promotes unverified_pinned_source to (10_850, 10_520) and heals on re-poll.
     adv.record_traded_book(LegRole::Hedge, &f2, inv, 10_530, &mut p_rx, &mut h_rx);
     adv.constrain_hedge_valuation_from_fill(
+        &cfg,
         LegRole::Hedge,
         &f2,
         inv,
+        10_530,
         10_550,
         Some(Decimal::new(11002, 2)),
     );
@@ -449,4 +475,124 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
     obs(&mut missed, 10_660, &mk_book(10_850, 10_660, 11000, 11002));
     assert!(missed.last_mid.valid_window(&cfg).is_none());
     assert_eq!(missed.last_mid.unverified_pinned_source, None);
+}
+
+#[test]
+fn carbon_r3_p1_2_unaccepted_fresh_or_duplicate_fills_floor_fill_px_and_fence() {
+    let cfg = test_core_cfg();
+    let obs = |bo: &mut BookOrderState, now: u64, bk: &NormalizedLegBook| {
+        record_trusted_hedge_quote(&cfg, now, bk, &mut bo.hedge_quote, &mut bo.last_mid)
+    };
+    let (inv, reg) = (LegQuoteOrder::InvalidBook, LegQuoteOrder::TimeRegressed);
+
+    // Trace A: Fresh quote rejected by max_pinned_or_surpassed_receipt_ms() must fence & floor.
+    let (mut a, mut p_rx, mut h_rx) = (BookOrderState::default(), 0_u64, 0_u64);
+    obs(&mut a, 10_400, &mk_book(10_300, 10_400, 10000, 10002));
+    a.record_traded_book(
+        LegRole::Hedge,
+        &mk_book(11_100, 10_520, 10000, 10002),
+        inv,
+        10_520,
+        &mut p_rx,
+        &mut h_rx,
+    );
+    let q_behind = mk_book(10_460, 10_450, 10070, 10072);
+    let ord = obs(&mut a, 10_550, &q_behind);
+    assert!(matches!(
+        ord,
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms: 10_450
+        }
+    ));
+    a.constrain_hedge_valuation_from_fill(
+        &cfg,
+        LegRole::Hedge,
+        &q_behind,
+        ord,
+        10_550,
+        10_760,
+        Some(Decimal::new(12000, 2)),
+    );
+    assert!((a.last_mid.mid_px - 120.00).abs() < 1e-9);
+    assert!(a.last_mid.valid_window(&cfg).is_none());
+    obs(&mut a, 10_850, &mk_book(11_150, 10_650, 10000, 10002));
+    assert!((a.last_mid.mid_px - 120.00).abs() < 1e-9);
+    assert!(a.last_mid.valid_window(&cfg).is_none());
+
+    // Trace B (+ leftover valid_window_cap variant): unhealed TimeRegressed pin promoted as
+    // SameSourceDuplicate with eff_rx < last_mid.receipt_ms must fence & floor even if cap is Some.
+    for with_prior_cap in [false, true] {
+        let (mut b, mut p_rx, mut h_rx) = (BookOrderState::default(), 0_u64, 0_u64);
+        obs(&mut b, 10_400, &mk_book(10_300, 10_400, 10000, 10002));
+        if with_prior_cap {
+            let b1 = mk_book(10_700, 10_390, 10000, 10002);
+            b.record_traded_book(LegRole::Hedge, &b1, inv, 10_450, &mut p_rx, &mut h_rx);
+            b.constrain_hedge_valuation_from_fill(
+                &cfg,
+                LegRole::Hedge,
+                &b1,
+                inv,
+                10_450,
+                10_460,
+                Some(Decimal::new(10002, 2)),
+            );
+            obs(&mut b, 10_470, &mk_book(10_700, 10_470, 10000, 10002));
+            assert!(b.last_mid.valid_window_cap.is_some());
+        } else {
+            obs(&mut b, 10_480, &mk_book(10_300, 10_480, 10000, 10002));
+        }
+        let pin_rx = if with_prior_cap { 10_395 } else { 10_380 };
+        b.record_traded_book(
+            LegRole::Hedge,
+            &mk_book(10_800, pin_rx, 10070, 10072),
+            reg,
+            10_500,
+            &mut p_rx,
+            &mut h_rx,
+        );
+        let p_repoll = mk_book(10_800, 10_600, 10070, 10072);
+        let ord = obs(&mut b, 10_600, &p_repoll);
+        assert_eq!(
+            ord,
+            LegQuoteOrder::SameSourceDuplicate {
+                effective_receipt_ms: pin_rx
+            }
+        );
+        b.constrain_hedge_valuation_from_fill(
+            &cfg,
+            LegRole::Hedge,
+            &p_repoll,
+            ord,
+            10_600,
+            10_760,
+            Some(Decimal::new(12000, 2)),
+        );
+        assert!((b.last_mid.mid_px - 120.00).abs() < 1e-9);
+        assert!(b.last_mid.valid_window(&cfg).is_none());
+    }
+
+    // Same-source duplicate of older last_mid while a later-receipt pin is resident must also fence.
+    let (mut c, mut p_rx, mut h_rx) = (BookOrderState::default(), 0_u64, 0_u64);
+    obs(&mut c, 10_400, &mk_book(10_300, 10_400, 10000, 10002));
+    c.record_traded_book(
+        LegRole::Hedge,
+        &mk_book(10_900, 10_520, 15000, 15002),
+        inv,
+        10_520,
+        &mut p_rx,
+        &mut h_rx,
+    );
+    let a_dup = mk_book(10_300, 10_550, 10000, 10002);
+    let ord = obs(&mut c, 10_550, &a_dup);
+    c.constrain_hedge_valuation_from_fill(
+        &cfg,
+        LegRole::Hedge,
+        &a_dup,
+        ord,
+        10_550,
+        10_760,
+        Some(Decimal::new(16000, 2)),
+    );
+    assert!((c.last_mid.mid_px - 160.00).abs() < 1e-9);
+    assert!(c.last_mid.valid_window(&cfg).is_none());
 }
