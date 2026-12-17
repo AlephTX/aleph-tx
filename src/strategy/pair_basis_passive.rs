@@ -22,6 +22,9 @@ const PASSIVE_TERMINAL_POLL_INTERVAL_MS: u64 = 300;
 const PASSIVE_REST_BOOK_POLL_INTERVAL_MS: u64 = 250;
 const POST_CANCEL_POLL_BACKOFF_MS: [u64; 6] = [0, 50, 100, 200, 300, 400];
 
+pub(super) type SupervisedSecondBook =
+    (NormalizedLegBook, super::exec::metrics::LegQuoteOrder, u64);
+
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_passive_leg1_exit(
@@ -35,7 +38,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         primary_price_scale: Decimal,
         effective_exit_bp: f64,
         now_ms: u64,
-    ) -> Result<VenueOrderResult> {
+        sample_now: &impl Fn() -> u64,
+    ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>)> {
         let first_ref = if first_buy {
             first_book.ask_px
         } else {
@@ -70,9 +74,21 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .await?;
         let was_resting = initial.status == VenueOrderStatus::Resting;
         let wait_started = Instant::now();
+        let second_leg = first_leg.other();
+        let primary = &self.primary;
+        let hedge = &self.hedge;
+        let core = &mut self.core;
+        let book_order = &mut self.book_order;
+        let mut last_supervised: Option<SupervisedSecondBook> = None;
+        let mut on_second_book = |obs_ms: u64, book: &NormalizedLegBook| {
+            let order = super::exec::metrics::observe_supervised_leg_book(
+                core, book_order, second_leg, obs_ms, book,
+            );
+            last_supervised = Some((book.clone(), order, obs_ms));
+        };
         let settled = settle_resting_passive_leg1(
-            &self.primary,
-            &self.hedge,
+            primary,
+            hedge,
             first_leg,
             initial,
             first_buy,
@@ -84,6 +100,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             effective_exit_bp,
             self.cfg.passive_exit_cancel_edge_floor_bps,
             now_ms,
+            sample_now,
+            &mut on_second_book,
         )
         .await?;
         if was_resting
@@ -92,12 +110,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
             )
         {
-            let settled_ms = now_ms.saturating_add(
+            let settled_ms = sample_now().max(now_ms.saturating_add(
                 u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
+            ));
             self.journal_terminal(&settled, settled_ms)?;
         }
-        Ok(settled)
+        Ok((settled, last_supervised))
     }
 }
 
@@ -155,6 +173,8 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     exit_bp: f64,
     cancel_edge_floor_bps: f64,
     now_ms: u64,
+    sample_now: &impl Fn() -> u64,
+    on_second_book: &mut impl FnMut(u64, &NormalizedLegBook),
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -169,7 +189,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     };
     match first_leg {
         LegRole::Primary => {
-            supervise_resting_passive_leg1(
+            supervise_resting_passive_leg1_observed(
                 primary,
                 hedge,
                 initial,
@@ -180,11 +200,13 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 exit_bp,
                 cancel_edge_floor_bps,
                 now_ms,
+                sample_now,
+                on_second_book,
             )
             .await
         }
         LegRole::Hedge => {
-            supervise_resting_passive_leg1(
+            supervise_resting_passive_leg1_observed(
                 hedge,
                 primary,
                 initial,
@@ -195,6 +217,8 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 exit_bp,
                 cancel_edge_floor_bps,
                 now_ms,
+                sample_now,
+                on_second_book,
             )
             .await
         }
@@ -277,6 +301,7 @@ pub(crate) fn compute_passive_post_only_price(
 /// Supervise a resting `PostOnly` Leg-1 exit order until it fills passively, gets fast-canceled
 /// on hedge-leg edge degradation, or reaches `wait_ms`, then authoritatively verify terminal state.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
     first_port: &F,
     second_port: &S,
@@ -288,6 +313,39 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
     exit_bp: f64,
     cancel_edge_floor_bps: f64,
     now_ms: u64,
+) -> Result<VenueOrderResult> {
+    let mut noop = |_: u64, _: &NormalizedLegBook| {};
+    supervise_resting_passive_leg1_observed(
+        first_port,
+        second_port,
+        initial,
+        req,
+        first_leg,
+        primary_price_scale,
+        wait_ms,
+        exit_bp,
+        cancel_edge_floor_bps,
+        now_ms,
+        &|| 0,
+        &mut noop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
+    first_port: &F,
+    second_port: &S,
+    initial: VenueOrderResult,
+    req: &VenueOrderReq,
+    first_leg: LegRole,
+    primary_price_scale: Decimal,
+    wait_ms: u64,
+    exit_bp: f64,
+    cancel_edge_floor_bps: f64,
+    now_ms: u64,
+    sample_now: &impl Fn() -> u64,
+    on_second_book: &mut impl FnMut(u64, &NormalizedLegBook),
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -320,7 +378,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         let loop_now = Instant::now();
         let elapsed_ms = u64::try_from(loop_now.saturating_duration_since(started).as_millis())
             .unwrap_or(u64::MAX);
-        let live_now_ms = now_ms.saturating_add(elapsed_ms);
+        let live_now_ms = sample_now().max(now_ms.saturating_add(elapsed_ms));
         if let Some(term) = first_port.try_poll_order_terminal_fast(&req.client_order_id, oid)
             && term.status != VenueOrderStatus::Resting
         {
@@ -335,6 +393,8 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
                 cancel_reason = "alo_book_stale";
                 break;
             };
+            let obs_ms = sample_now().max(live_now_ms);
+            on_second_book(obs_ms, &book);
             if !hedge_book_allows_exit(
                 book,
                 first_leg,
@@ -375,9 +435,26 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
                 book_poll = None;
                 next_rest_book_poll = next_rest_book_poll
                     .max(Instant::now() + Duration::from_millis(PASSIVE_REST_BOOK_POLL_INTERVAL_MS));
-                if !result.is_ok_and(|book| {
-                    hedge_book_allows_exit(book, first_leg, scale, req.is_buy, limit_common, threshold_bp)
-                }) {
+                let allow = match result {
+                    Ok(book) => {
+                        let post_elapsed = u64::try_from(
+                            Instant::now().saturating_duration_since(started).as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        let obs_ms = sample_now().max(now_ms.saturating_add(post_elapsed));
+                        on_second_book(obs_ms, &book);
+                        hedge_book_allows_exit(
+                            book,
+                            first_leg,
+                            scale,
+                            req.is_buy,
+                            limit_common,
+                            threshold_bp,
+                        )
+                    }
+                    Err(_) => false,
+                };
+                if !allow {
                     cancel_reason = "alo_edge_below_floor";
                     break;
                 }
@@ -448,353 +525,5 @@ fn hedge_book_allows_exit(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
-    use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
-    use std::str::FromStr;
-
-    fn d(s: &str) -> Decimal {
-        Decimal::from_str(s).expect("decimal")
-    }
-
-    fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
-        VenueMarketSpec {
-            venue,
-            market: market.into(),
-            asset_class: "equity".into(),
-            tier: "growth".into(),
-            settlement_currency: Some("USDC".into()),
-            maker_fee_bps: 0.30,
-            taker_fee_bps: 0.90,
-            maker_delay_ms: 0,
-            taker_delay_ms: 0,
-            step_size: d("0.01"),
-            min_order_size: d("0.01"),
-            min_order_notional_usd: 10.0,
-            shm_exchange_id: None,
-            shm_symbol_id: None,
-        }
-    }
-
-    fn mk_book(ts_ms: u64, bid: &str, ask: &str) -> NormalizedLegBook {
-        NormalizedLegBook {
-            source_ms: ts_ms,
-            receipt_ms: ts_ms,
-            bid_px: d(bid),
-            bid_sz: d("10"),
-            ask_px: d(ask),
-            ask_sz: d("10"),
-            bids: vec![(d(bid), d("10"))],
-            asks: vec![(d(ask), d("10"))],
-        }
-    }
-
-    #[tokio::test]
-    async fn passive_wait_throttles_rest_polling_and_advances_live_clock() {
-        let p = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
-        let h = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
-        let t0 = 1_797_300_000_000_u64;
-        h.set_book(mk_book(t0, "99.98", "100.00"));
-        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
-            fill_on_cancel_ratio: Decimal::ZERO,
-        });
-        let req = VenueOrderReq {
-            client_order_id: "po-throttle".into(),
-            is_buy: false,
-            qty: d("0.20"),
-            limit_price: d("100.01"),
-            tif: OrderTimeInForce::PostOnly,
-            reduce_only: true,
-        };
-        let initial = p.submit_order(&req).await.unwrap();
-        assert_eq!(initial.status, VenueOrderStatus::Resting);
-
-        // Over a 100 ms wait without private WS, async terminal lookup must fire at most ONCE
-        // during the wait loop (+1 post-cancel verification = <= 2 total), never 5+ (20 ms storm).
-        let res = supervise_resting_passive_leg1(
-            &p,
-            &h,
-            initial,
-            &req,
-            LegRole::Primary,
-            Decimal::ONE,
-            100,
-            0.0,
-            0.5,
-            t0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(res.status, VenueOrderStatus::Rejected);
-        assert_eq!(p.cancel_calls(), 1);
-        assert!(
-            p.terminal_queries() <= 2,
-            "expected <= 2 throttled terminal queries (1 wait + 1 post-cancel), got {}",
-            p.terminal_queries()
-        );
-        assert!(
-            h.book_queries() <= 1,
-            "expected <= 1 throttled REST book query during 100 ms wait, got {}",
-            h.book_queries()
-        );
-    }
-
-    #[tokio::test]
-    async fn passive_wait_cancels_fail_closed_when_fast_book_goes_stale_with_advancing_clock() {
-        let p = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
-        let h = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
-        let t0 = 1_797_300_000_000_u64;
-        h.set_book(mk_book(t0, "99.98", "100.00"));
-        h.set_fast_book_max_age_ms(Some(35)); // SHM expires after 35 ms if receipt_ms stays at t0
-        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
-            fill_on_cancel_ratio: Decimal::ZERO,
-        });
-        let req = VenueOrderReq {
-            client_order_id: "po-stale".into(),
-            is_buy: false,
-            qty: d("0.20"),
-            limit_price: d("100.01"),
-            tif: OrderTimeInForce::PostOnly,
-            reduce_only: true,
-        };
-        let initial = p.submit_order(&req).await.unwrap();
-
-        let started = Instant::now();
-        let res = supervise_resting_passive_leg1(
-            &p,
-            &h,
-            initial,
-            &req,
-            LegRole::Primary,
-            Decimal::ONE,
-            500,
-            0.0,
-            0.5,
-            t0,
-        )
-        .await
-        .unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(res.status, VenueOrderStatus::Rejected);
-        assert_eq!(p.cancel_calls(), 1);
-        assert_eq!(
-            h.book_queries(),
-            0,
-            "stale SHM must fail-closed without hammering HTTP fetch_book"
-        );
-        assert!(
-            h.last_book_now_ms().unwrap_or(0) > t0,
-            "supervision clock must advance beyond entry t0"
-        );
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "stale SHM should cancel early instead of waiting full 500 ms (took {:?})",
-            elapsed
-        );
-    }
-
-    struct DelayedPort<'a> {
-        sim: &'a SimVenuePort,
-        terminal_delay: Duration,
-        book_delay: Duration,
-        cancel_times: std::sync::Mutex<Vec<tokio::time::Instant>>,
-        fast_terminal: Option<(tokio::time::Instant, VenueOrderResult)>,
-    }
-
-    impl<'a> DelayedPort<'a> {
-        fn new(sim: &'a SimVenuePort) -> Self {
-            Self {
-                sim,
-                terminal_delay: Duration::ZERO,
-                book_delay: Duration::ZERO,
-                cancel_times: std::sync::Mutex::new(Vec::new()),
-                fast_terminal: None,
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl VenuePort for DelayedPort<'_> {
-        fn spec(&self) -> &VenueMarketSpec {
-            self.sim.spec()
-        }
-
-        async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
-            tokio::time::sleep(self.book_delay).await;
-            self.sim.fetch_book(now_ms).await
-        }
-
-        async fn fetch_account(
-            &self,
-            now_ms: u64,
-        ) -> Result<crate::runtime::venue_port::VenueAccountState> {
-            self.sim.fetch_account(now_ms).await
-        }
-
-        async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-            self.sim.submit_order(req).await
-        }
-
-        async fn cancel_all(&self) -> Result<usize> {
-            self.sim.cancel_all().await
-        }
-
-        fn has_fast_book_feed(&self) -> bool {
-            self.sim.has_fast_book_feed()
-        }
-
-        fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
-            self.sim.try_read_fast_book(now_ms)
-        }
-
-        fn has_fast_terminal_feed(&self) -> bool {
-            self.fast_terminal.is_some()
-        }
-
-        fn try_poll_order_terminal_fast(
-            &self,
-            _client_order_id: &str,
-            _exchange_order_id: Option<&str>,
-        ) -> Option<VenueOrderResult> {
-            self.fast_terminal
-                .as_ref()
-                .filter(|(at, _)| tokio::time::Instant::now() >= *at)
-                .map(|(_, result)| result.clone())
-        }
-
-        async fn cancel_order(&self, cid: &str, oid: Option<&str>) -> Result<()> {
-            self.cancel_times
-                .lock()
-                .unwrap()
-                .push(tokio::time::Instant::now());
-            self.sim.cancel_order(cid, oid).await
-        }
-
-        async fn query_order_terminal(
-            &self,
-            cid: &str,
-            oid: Option<&str>,
-        ) -> Result<Option<VenueOrderResult>> {
-            let pending = self.cancel_times.lock().unwrap().is_empty();
-            if pending {
-                tokio::time::sleep(self.terminal_delay).await;
-            }
-            self.sim.query_order_terminal(cid, oid).await
-        }
-    }
-
-    fn supervised_request() -> VenueOrderReq {
-        VenueOrderReq {
-            client_order_id: "synthetic-supervisor".into(),
-            is_buy: false,
-            qty: d("0.20"),
-            limit_price: d("100.01"),
-            tif: OrderTimeInForce::PostOnly,
-            reduce_only: true,
-        }
-    }
-
-    async fn run_delayed_supervisor(
-        p: &DelayedPort<'_>,
-        h: &DelayedPort<'_>,
-        now_ms: u64,
-        wait_ms: u64,
-    ) -> VenueOrderResult {
-        p.sim.push_outcome(SimOrderOutcome::RestUntilCanceled {
-            fill_on_cancel_ratio: Decimal::ZERO,
-        });
-        let req = supervised_request();
-        let initial = p.submit_order(&req).await.unwrap();
-        assert_eq!(initial.status, VenueOrderStatus::Resting);
-        supervise_resting_passive_leg1(
-            p,
-            h,
-            initial,
-            &req,
-            LegRole::Primary,
-            Decimal::ONE,
-            wait_ms,
-            0.0,
-            0.5,
-            now_ms,
-        )
-        .await
-        .unwrap()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn passive_supervisor_slow_terminal_cannot_hide_expiring_fast_hedge_book() {
-        let primary = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
-        let hedge = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
-        let now_ms = 1_797_300_000_000_u64;
-        hedge.set_book(mk_book(now_ms, "99.98", "100.00"));
-        hedge.set_fast_book_max_age_ms(Some(35));
-        let mut p = DelayedPort::new(&primary);
-        p.terminal_delay = Duration::from_millis(450);
-        let h = DelayedPort::new(&hedge);
-        let start = tokio::time::Instant::now();
-
-        let result = run_delayed_supervisor(&p, &h, now_ms, 120).await;
-
-        assert_eq!(result.status, VenueOrderStatus::Rejected);
-        let cancellations = p.cancel_times.lock().unwrap();
-        assert_eq!(cancellations.len(), 1);
-        assert_eq!(cancellations[0] - start, Duration::from_millis(40));
-        assert_eq!(primary.terminal_queries(), 1);
-        assert_eq!(hedge.book_queries(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn passive_supervisor_slow_rest_book_cannot_slip_the_wait_deadline() {
-        let primary = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
-        let hedge = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
-        let now_ms = 1_797_300_000_000_u64;
-        hedge.set_book(mk_book(now_ms, "99.98", "100.00"));
-        let p = DelayedPort::new(&primary);
-        let mut h = DelayedPort::new(&hedge);
-        h.book_delay = Duration::from_millis(500);
-        let start = tokio::time::Instant::now();
-
-        let result = run_delayed_supervisor(&p, &h, now_ms, 100).await;
-
-        assert_eq!(result.status, VenueOrderStatus::Rejected);
-        let cancellations = p.cancel_times.lock().unwrap();
-        assert_eq!(cancellations.len(), 1);
-        assert_eq!(cancellations[0] - start, Duration::from_millis(100));
-        assert_eq!(hedge.book_queries(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn passive_supervisor_observes_fast_terminal_while_rest_book_is_in_flight() {
-        let primary = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:MU"), 500.0).unwrap();
-        let hedge = SimVenuePort::new(mk_spec(VenueKind::Entropy, "io:MU"), 500.0).unwrap();
-        let now_ms = 1_797_300_000_000_u64;
-        hedge.set_book(mk_book(now_ms, "99.98", "100.00"));
-        let mut p = DelayedPort::new(&primary);
-        let mut h = DelayedPort::new(&hedge);
-        h.book_delay = Duration::from_millis(500);
-        let start = tokio::time::Instant::now();
-        let order = supervised_request();
-        let terminal = VenueOrderResult {
-            client_order_id: order.client_order_id,
-            exchange_order_id: None,
-            status: VenueOrderStatus::Filled,
-            filled_qty: order.qty,
-            avg_fill_price: Some(order.limit_price),
-            reason: None,
-        };
-        p.fast_terminal = Some((start + Duration::from_millis(60), terminal.clone()));
-
-        let result = run_delayed_supervisor(&p, &h, now_ms, 120).await;
-
-        assert_eq!(result, terminal);
-        assert_eq!(
-            tokio::time::Instant::now() - start,
-            Duration::from_millis(60)
-        );
-        assert!(p.cancel_times.lock().unwrap().is_empty());
-        assert_eq!(primary.terminal_queries(), 0);
-        assert_eq!(hedge.book_queries(), 0);
-    }
-}
+#[path = "pair_basis_passive_tests.rs"]
+mod tests;

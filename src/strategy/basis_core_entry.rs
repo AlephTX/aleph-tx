@@ -82,6 +82,17 @@ fn single_leg_book_problem(
         .or_else(|| leg_source_problem(now_ms, book, max_age_ms, skew_ms, errs))
 }
 
+impl NormalizedLegBook {
+    /// Overflow-safe midpoint price, conservatively falling back to `ask_px` if `bid + ask`
+    /// exceeds `Decimal::MAX`.
+    #[must_use]
+    pub(super) fn mid_px_upper(&self) -> Decimal {
+        self.bid_px
+            .checked_add(self.ask_px)
+            .map_or(self.ask_px, |sum| sum / Decimal::TWO)
+    }
+}
+
 impl BasisCoreConfig {
     /// Validate primary and hedge books sharing field-level predicates with
     /// [`BasisCoreConfig::hedge_book_problem`] while preserving multi-error priority order
@@ -315,5 +326,25 @@ mod tests {
             assert_eq!(cfg.hedge_book_problem(T, h), cfg.book_problem(T, &ok, h));
         }
         assert_eq!(cfg.hedge_book_problem(0, &ok), Some("invalid_eval_time"));
+    }
+
+    #[test]
+    fn mid_px_upper_handles_extreme_decimal_without_overflow_panic() {
+        let normal = sample_book(10_000);
+        assert_eq!(normal.mid_px_upper(), Decimal::new(10001, 2));
+
+        let huge_bid = Decimal::from_i128_with_scale(45_100_000_000_000_000_000_000_000_000, 0);
+        let huge_ask = Decimal::from_i128_with_scale(45_101_000_000_000_000_000_000_000_000, 0);
+        assert!(huge_bid.checked_add(huge_ask).is_none());
+        let extreme = NormalizedLegBook::from_l1(
+            10_000,
+            10_000,
+            huge_bid,
+            Decimal::TEN,
+            huge_ask,
+            Decimal::TEN,
+        )
+        .unwrap();
+        assert_eq!(extreme.mid_px_upper(), huge_ask);
     }
 }

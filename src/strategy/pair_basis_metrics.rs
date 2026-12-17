@@ -2,7 +2,7 @@
 //! [`super::PairBasisCoordinator`].
 
 use crate::runtime::venue_port::LegRole;
-use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
+use crate::strategy::basis_core::{BasisCoreConfig, BasisCoreEngine, NormalizedLegBook};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
@@ -20,12 +20,19 @@ pub(super) struct TrustedMidQuote {
     pub(super) mid_px: f64,
     pub(super) receipt_ms: u64,
     pub(super) source_ms: u64,
+    /// When non-zero, an un-accepted (`InvalidBook`) hedge fill occurred at this local time and
+    /// open-position valuation stays fail-closed (`valid_window() == None`) until a trusted hedge
+    /// quote with `effective_receipt_ms >= unverified_until_rx_ms` arrives (or the exact pinned
+    /// fill source `(source_ms, valid_receipt_ms)` is promoted cleanly once within skew bounds).
+    pub(super) unverified_until_rx_ms: u64,
+    pub(super) unverified_pinned_source: Option<(u64, u64)>,
 }
 
 impl TrustedMidQuote {
     /// Inclusive `[min_ts_ms, max_ts_ms]` window during which this valuation remains trustworthy.
     pub(super) fn valid_window(self, cfg: &BasisCoreConfig) -> Option<(u64, u64)> {
-        if !self.mid_px.is_finite()
+        if self.unverified_until_rx_ms > 0
+            || !self.mid_px.is_finite()
             || self.mid_px <= 0.0
             || self.receipt_ms == 0
             || self.source_ms == 0
@@ -100,7 +107,7 @@ pub(super) struct LegQuoteState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LegQuoteOrder {
+pub(in crate::strategy::pair_basis) enum LegQuoteOrder {
     /// First valid frame or strictly newer `source_ms` with non-regressing `receipt_ms`.
     Fresh { effective_receipt_ms: u64 },
     /// Exact duplicate quote content at the current `source_ms` with non-regressing `receipt_ms`;
@@ -303,18 +310,26 @@ pub(super) fn record_trusted_hedge_quote(
             LegQuoteOrder::Fresh {
                 effective_receipt_ms,
             } => {
-                if hedge_state.has_pin_overflow() {
+                if hedge_state.has_pin_overflow()
+                    || effective_receipt_ms < last_mid.unverified_until_rx_ms
+                {
                     last_mid.mid_px = last_mid.mid_px.max(new_mid);
                 } else {
                     last_mid.mid_px = new_mid;
                     last_mid.receipt_ms = effective_receipt_ms;
                     last_mid.source_ms = hedge_book.source_ms;
+                    last_mid.unverified_until_rx_ms = 0;
+                    last_mid.unverified_pinned_source = None;
                 }
             }
             LegQuoteOrder::SameSourceDuplicate {
                 effective_receipt_ms,
             } => {
-                if hedge_state.has_pin_overflow() {
+                let pinned_heal = last_mid.unverified_pinned_source
+                    == Some((hedge_book.source_ms, effective_receipt_ms));
+                if hedge_state.has_pin_overflow()
+                    || (!pinned_heal && effective_receipt_ms < last_mid.unverified_until_rx_ms)
+                {
                     last_mid.mid_px = last_mid.mid_px.max(new_mid);
                 } else if !last_mid.mid_px.is_finite()
                     || last_mid.mid_px <= 0.0
@@ -326,6 +341,12 @@ pub(super) fn record_trusted_hedge_quote(
                     last_mid.mid_px = new_mid;
                     last_mid.receipt_ms = effective_receipt_ms;
                     last_mid.source_ms = hedge_book.source_ms;
+                    last_mid.unverified_until_rx_ms = 0;
+                    last_mid.unverified_pinned_source = None;
+                } else if pinned_heal {
+                    last_mid.mid_px = last_mid.mid_px.max(new_mid);
+                    last_mid.unverified_until_rx_ms = 0;
+                    last_mid.unverified_pinned_source = None;
                 } else {
                     last_mid.mid_px = last_mid.mid_px.max(new_mid);
                 }
@@ -341,7 +362,7 @@ pub(super) fn record_trusted_hedge_quote(
 
 /// Combined per-leg quote watermarks and trusted hedge valuation tracked by [`super::PairBasisCoordinator`].
 #[derive(Debug, Clone, Default)]
-pub(super) struct BookOrderState {
+pub(in crate::strategy::pair_basis) struct BookOrderState {
     pub(super) primary_quote: LegQuoteState,
     pub(super) hedge_quote: LegQuoteState,
     pub(super) last_mid: TrustedMidQuote,
@@ -392,6 +413,43 @@ impl BookOrderState {
                 self.last_mid.mid_px = self.last_mid.mid_px.max(hm);
             }
         }
+    }
+
+    /// Conservatively constrain open-position valuation after a confirmed hedge fill priced from
+    /// an un-accepted `InvalidBook` (e.g. future `receipt_ms` or future `source_ms`):
+    /// - Uses the authoritative exchange `fill_px` (when present) as a floor on `last_mid.mid_px`
+    ///   so open-notional telemetry never understates exposure.
+    /// - Sets `unverified_until_rx_ms >= exec_ms` so `open_valuation_valid_window()` remains
+    ///   fail-closed (`None`) for sibling new-entry caps — and pre-fill duplicates cannot clear
+    ///   it — until a post-fill trusted hedge quote with `effective_receipt_ms >= exec_ms` arrives.
+    pub(super) fn constrain_hedge_valuation_from_fill(
+        &mut self,
+        leg: LegRole,
+        book: &NormalizedLegBook,
+        order: LegQuoteOrder,
+        exec_ms: u64,
+        fill_px: Option<Decimal>,
+    ) {
+        if leg != LegRole::Hedge || order != LegQuoteOrder::InvalidBook {
+            return;
+        }
+        if let Some(px) = fill_px
+            .and_then(|px| px.to_f64())
+            .filter(|px| px.is_finite() && *px > 0.0)
+        {
+            self.last_mid.mid_px = self.last_mid.mid_px.max(px);
+        }
+        self.last_mid.unverified_until_rx_ms =
+            self.last_mid.unverified_until_rx_ms.max(exec_ms.max(1));
+        self.last_mid.unverified_pinned_source = if !self.hedge_quote.has_pin_overflow()
+            && book.source_ms > self.last_mid.source_ms
+            && let Some(pin) = self.hedge_quote.traded_pins.get(&book.source_ms)
+            && !pin.conflicted
+        {
+            Some((book.source_ms, pin.valid_receipt_ms))
+        } else {
+            None
+        };
     }
 
     /// Unified traded-book recorder across paired fills, single-leg emergency reductions, and
@@ -491,6 +549,31 @@ fn effective_receipt_ms(order: LegQuoteOrder) -> Option<u64> {
         LegQuoteOrder::SameSourceConflict
         | LegQuoteOrder::TimeRegressed
         | LegQuoteOrder::InvalidBook => None,
+    }
+}
+
+/// Record a single-leg raw book read during passive Leg-1 supervision, reusing the standard
+/// per-leg quote-order, open-position valuation, and hedge jump-velocity paths without touching
+/// dual-leg readiness counters or entry persistence. Returns the resulting [`LegQuoteOrder`] so
+/// cancel-race Leg-2 fills can also pin/constrain the latest supervised book.
+pub(in crate::strategy::pair_basis) fn observe_supervised_leg_book(
+    core: &mut BasisCoreEngine,
+    book_order: &mut BookOrderState,
+    leg: LegRole,
+    obs_ms: u64,
+    book: &NormalizedLegBook,
+) -> LegQuoteOrder {
+    match leg {
+        LegRole::Primary => {
+            record_primary_quote(core.config(), obs_ms, book, &mut book_order.primary_quote)
+        }
+        LegRole::Hedge => {
+            let (order, hm) = record_surviving_hedge_quote(core.config(), obs_ms, book, book_order);
+            if let Some(hm) = hm {
+                core.record_hedge_mid_sample(obs_ms, hm);
+            }
+            order
+        }
     }
 }
 

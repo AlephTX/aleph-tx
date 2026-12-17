@@ -675,3 +675,89 @@ fn pin_overflow_same_source_duplicate_promotion_never_downgrades_last_mid() {
         (10_000, 10_000)
     );
 }
+
+#[test]
+fn future_source_invalid_book_hedge_fill_with_earlier_receipt_heals_on_repoll() {
+    let cfg = test_core_cfg(); // max_venue_clock_skew_ms = 250
+    for fill_rx in [10_450_u64, 10_380] {
+        let mut bo = BookOrderState::default();
+        assert_eq!(
+            record_trusted_hedge_quote(
+                &cfg,
+                10_400,
+                &mk_book(10_300, 10_400, 10000, 10002),
+                &mut bo.hedge_quote,
+                &mut bo.last_mid,
+            ),
+            LegQuoteOrder::Fresh {
+                effective_receipt_ms: 10_400
+            }
+        );
+
+        // Future-skewed source_ms=10_800 (> 10_500 + 250 -> InvalidBook) with 0 < rx < exec_ms=10_500.
+        let b = mk_book(10_800, fill_rx, 11000, 11002);
+        let ord =
+            record_trusted_hedge_quote(&cfg, 10_500, &b, &mut bo.hedge_quote, &mut bo.last_mid);
+        assert_eq!(ord, LegQuoteOrder::InvalidBook);
+        let (mut p_rx, mut h_rx) = (10_400, 10_400);
+        bo.record_traded_book(LegRole::Hedge, &b, ord, 10_500, &mut p_rx, &mut h_rx);
+        bo.constrain_hedge_valuation_from_fill(
+            LegRole::Hedge,
+            &b,
+            ord,
+            10_500,
+            Some(Decimal::new(11002, 2)),
+        );
+        assert!(bo.last_mid.valid_window(&cfg).is_none());
+        assert!((bo.last_mid.mid_px - 110.02).abs() < 1e-9);
+
+        // Pre-fill duplicate A (source=10_300, eff_rx=10_400) MUST NOT clear unverified gate.
+        assert_eq!(
+            record_trusted_hedge_quote(
+                &cfg,
+                10_550,
+                &mk_book(10_300, 10_550, 10000, 10002),
+                &mut bo.hedge_quote,
+                &mut bo.last_mid,
+            ),
+            LegQuoteOrder::SameSourceDuplicate {
+                effective_receipt_ms: 10_400
+            }
+        );
+        assert!(bo.last_mid.valid_window(&cfg).is_none());
+
+        // At now=10_600 (10_600 + 250 >= 10_800), clean re-poll of `b` promotes the exact pinned
+        // source and heals `valid_window()` without extending receipt_ms beyond its real value.
+        let mut b_repoll = b.clone();
+        b_repoll.receipt_ms = 10_600;
+        assert_eq!(
+            record_trusted_hedge_quote(
+                &cfg,
+                10_600,
+                &b_repoll,
+                &mut bo.hedge_quote,
+                &mut bo.last_mid,
+            ),
+            LegQuoteOrder::SameSourceDuplicate {
+                effective_receipt_ms: fill_rx
+            }
+        );
+        assert!(
+            bo.last_mid.valid_window(&cfg).is_some(),
+            "fill_rx={fill_rx}: valid re-poll of pinned future-source fill must heal valid_window"
+        );
+        assert!(bo.last_mid.mid_px >= 110.01 - 1e-9);
+        if fill_rx >= 10_400 {
+            assert_eq!(
+                (bo.last_mid.source_ms, bo.last_mid.receipt_ms),
+                (10_800, fill_rx)
+            );
+        } else {
+            assert_eq!(
+                (bo.last_mid.source_ms, bo.last_mid.receipt_ms),
+                (10_300, 10_400)
+            );
+            assert!((bo.last_mid.mid_px - 110.02).abs() < 1e-9);
+        }
+    }
+}

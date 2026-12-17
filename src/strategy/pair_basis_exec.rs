@@ -3,7 +3,7 @@
 #[path = "pair_basis_entry.rs"]
 pub(crate) mod entry;
 #[path = "pair_basis_metrics.rs"]
-mod metrics;
+pub(super) mod metrics;
 #[path = "pair_basis_paired.rs"]
 mod paired;
 #[path = "pair_basis_shutdown.rs"]
@@ -32,7 +32,7 @@ const FX_ENTRY_HOLD_REASON: &str = "cross_stablecoin_fx_blocked";
 pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) cfg: PairBasisConfig,
     audit: PairCapabilityAudit,
-    core: BasisCoreEngine,
+    pub(super) core: BasisCoreEngine,
     daily_loss: DailyLossGuard,
     portfolio_managed_daily_loss: bool,
     journal: Option<ExecutionJournal>,
@@ -43,7 +43,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     seq_counter: u64,
     halted: bool,
     entry_cooldown_until_ms: u64,
-    book_order: metrics::BookOrderState,
+    pub(super) book_order: metrics::BookOrderState,
     metrics: PairBasisMetrics,
 }
 

@@ -124,6 +124,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 &mut p_rx,
                 &mut h_rx,
             );
+            self.book_order.constrain_hedge_valuation_from_fill(
+                leg,
+                traded_book,
+                traded_order,
+                now_ms,
+                res.avg_fill_price,
+            );
         }
         let p_rx = p_rx.max(self.book_order.primary_quote.max_receipt_ms);
         let h_rx = h_rx.max(self.book_order.hedge_quote.max_receipt_ms);
@@ -219,36 +226,45 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let elapsed = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             decision_now().max(now_ms.saturating_add(elapsed))
         };
-        let leg1_res = if use_passive_first_leg {
-            self.dispatch_passive_leg1_exit(
-                first_leg,
-                first_buy,
-                qty,
-                reduce_only,
-                first_book,
-                second_book,
-                primary_price_scale,
-                effective_exit_bp,
-                now_ms,
-            )
-            .await
+        let (leg1_res, supervised_second) = if use_passive_first_leg {
+            match self
+                .dispatch_passive_leg1_exit(
+                    first_leg,
+                    first_buy,
+                    qty,
+                    reduce_only,
+                    first_book,
+                    second_book,
+                    primary_price_scale,
+                    effective_exit_bp,
+                    now_ms,
+                    &sample_now,
+                )
+                .await
+            {
+                Ok((res, sup)) => (Ok(res), sup),
+                Err(err) => (Err(err), None),
+            }
         } else {
-            self.dispatch_leg(
-                first_leg,
-                if reduce_only {
-                    OrderPurpose::Exit
-                } else {
-                    OrderPurpose::Entry
-                },
-                first_buy,
-                qty,
-                first_px,
-                OrderTimeInForce::Ioc,
-                reduce_only,
-                now_ms,
-                entry,
+            (
+                self.dispatch_leg(
+                    first_leg,
+                    if reduce_only {
+                        OrderPurpose::Exit
+                    } else {
+                        OrderPurpose::Entry
+                    },
+                    first_buy,
+                    qty,
+                    first_px,
+                    OrderTimeInForce::Ioc,
+                    reduce_only,
+                    now_ms,
+                    entry,
+                )
+                .await,
+                None,
             )
-            .await
         };
         let post_leg1_ms = sample_now();
         let mut latest_ms = post_leg1_ms;
@@ -295,6 +311,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             now_ms,
             &mut rec_primary_rx,
             &mut rec_hedge_rx,
+        );
+        self.book_order.constrain_hedge_valuation_from_fill(
+            first_leg,
+            first_book,
+            first_order,
+            now_ms,
+            leg1.avg_fill_price,
         );
 
         let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
@@ -363,6 +386,30 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &mut rec_primary_rx,
                     &mut rec_hedge_rx,
                 );
+                self.book_order.constrain_hedge_valuation_from_fill(
+                    second_leg,
+                    second_book,
+                    second_order,
+                    now_ms,
+                    second_avg_px,
+                );
+                if let Some((ref sup_book, sup_order, sup_obs_ms)) = supervised_second {
+                    self.book_order.record_traded_book(
+                        second_leg,
+                        sup_book,
+                        sup_order,
+                        sup_obs_ms,
+                        &mut rec_primary_rx,
+                        &mut rec_hedge_rx,
+                    );
+                    self.book_order.constrain_hedge_valuation_from_fill(
+                        second_leg,
+                        sup_book,
+                        sup_order,
+                        sup_obs_ms,
+                        second_avg_px,
+                    );
+                }
             }
         }
 
@@ -498,6 +545,35 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     });
                 }
                 orphan_unwound = unwind.filled_qty;
+                if orphan_unwound > Decimal::ZERO {
+                    self.book_order.constrain_hedge_valuation_from_fill(
+                        rec_leg,
+                        unwind_book,
+                        used_order,
+                        used_exec_ms,
+                        unwind.avg_fill_price,
+                    );
+                    if live_rec_book.is_none()
+                        && reduce_only
+                        && let Some((ref sup_book, sup_order, sup_obs_ms)) = supervised_second
+                    {
+                        self.book_order.record_traded_book(
+                            second_leg,
+                            sup_book,
+                            sup_order,
+                            sup_obs_ms,
+                            &mut rec_primary_rx,
+                            &mut rec_hedge_rx,
+                        );
+                        self.book_order.constrain_hedge_valuation_from_fill(
+                            second_leg,
+                            sup_book,
+                            sup_order,
+                            sup_obs_ms,
+                            unwind.avg_fill_price,
+                        );
+                    }
+                }
                 if reduce_only {
                     second_avg_px = metrics::combine_fill_vwap(
                         second_filled,

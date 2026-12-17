@@ -5383,7 +5383,7 @@ mod tests {
                 ..
             } => {
                 assert!(direction_arcus_buy);
-                assert_eq!(qty, d("4.99"));
+                assert_eq!(qty, d("4.98"));
                 assert!((raw_edge_bp - 20.0).abs() < 1e-6);
                 assert!((req_edge_bp - 10.0).abs() < 1e-6);
                 assert_eq!(brake_scale, 1.0);

@@ -1719,6 +1719,7 @@ impl BasisCoreEngine {
             };
             let eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
             if timed_out || (close_edge_bp >= eff_exit_bp && refresh_ok) {
+                self.reset_persist();
                 let direction_primary_buy = pos_sign < 0;
                 let p_touch = if direction_primary_buy {
                     primary.ask_px
@@ -1780,7 +1781,6 @@ impl BasisCoreEngine {
                 {
                     return BasisCoreAction::Hold { reason };
                 }
-                self.reset_persist();
                 self.in_flight = true;
                 self.counters.exits_emitted += 1;
                 return BasisCoreAction::ExitPairIoc {
@@ -2101,7 +2101,7 @@ impl BasisCoreEngine {
             };
         };
         let p_bound = p_touch.max(primary_limit_px);
-        let h_bound = h_touch.max(hedge_limit_px);
+        let h_bound = h_touch.max(hedge_limit_px).max(hedge.mid_px_upper());
         let clip = decimal_from_f64(eff_clip_usd).unwrap_or_default() / p_bound.max(h_bound);
         let raw_capped_qty = clip
             .min(arb_plan.scaled_qty)
@@ -3105,7 +3105,7 @@ mod tests {
                 ..
             } => {
                 assert!(direction_primary_buy);
-                assert_eq!(qty, d("4.99"));
+                assert_eq!(qty, d("4.98"));
                 assert!((raw_edge_bp - 20.0).abs() < 1e-6);
                 assert!((req_edge_bp - 10.0).abs() < 1e-6);
                 assert_eq!(brake_scale, 1.0);
