@@ -42,6 +42,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     namespace: OrderNamespace,
     seq_counter: u64,
     halted: bool,
+    pub(super) pending_position_confirmation: bool,
     entry_cooldown_until_ms: u64,
     pub(super) book_order: metrics::BookOrderState,
     metrics: PairBasisMetrics,
@@ -171,6 +172,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             dust_qty,
             seq_counter: 0,
             halted: false,
+            pending_position_confirmation: false,
             entry_cooldown_until_ms: 0,
             book_order: metrics::BookOrderState::default(),
             metrics: PairBasisMetrics::default(),
@@ -213,6 +215,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.halted
     }
 
+    pub fn has_pending_position_confirmation(&self) -> bool {
+        self.pending_position_confirmation
+    }
+
+    pub fn confirmed_unplanned_residual_since_ms(&self) -> Option<u64> {
+        if self.pending_position_confirmation {
+            return None;
+        }
+        let residual = (self.core.inv_primary() + self.core.inv_hedge()).abs();
+        (residual > self.dust_qty)
+            .then(|| self.core.unplanned_residual_since_ms())
+            .flatten()
+    }
+
     pub fn primary_port(&self) -> &P {
         &self.primary
     }
@@ -241,6 +257,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn open_valuation_valid_window(&self) -> Option<(u64, u64)> {
+        if self.pending_position_confirmation {
+            return None;
+        }
         if !self.has_open_position() {
             return Some((0, u64::MAX));
         }
@@ -374,6 +393,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let fx_block_reason = fx_entry_blocked_reason
             .as_ref()
             .map(|_| FX_ENTRY_HOLD_REASON);
+        let entry_block_reason = if self.pending_position_confirmation {
+            Some("pending_position_confirmation")
+        } else {
+            fx_block_reason
+        };
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);
@@ -390,7 +414,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 regime,
             },
             BasisMarketContext {
-                entry_block_reason: fx_block_reason,
+                entry_block_reason,
                 quote_block_reason: admission.entry_block_reason,
                 exit_refresh_quotes_ordered: admission.exit_refresh_quotes_ordered,
                 hedge_quote_blocked: admission.hedge_quote_blocked,

@@ -103,11 +103,14 @@ where
 }
 
 /// Rank portfolio slots for execution priority on each decision tick (zero extra network calls):
-/// 1. Slots holding open inventory ALWAYS run first so exits/emergency reduces release capital first.
-/// 2. Flat slots with fresh local/SHM books run in descending **net expected edge** (after 4-leg
-///    roundtrip taker fees), channeling scarce portfolio/venue capital to the highest-alpha pair
-///    across heterogeneous venues (e.g. `3.60 bp` `TradeXYZ<->Entropy` vs `6.30 bp` `Arcus<->TradeXYZ`).
-/// 3. Ties and slots without fresh fast books preserve deterministic config order.
+/// 1. Slots holding a **confirmed** unplanned single-leg residual ALWAYS run first (earliest
+///    `unplanned_residual_since_ms` first, then config order) so `EmergencyReduceLeg` executes
+///    before balanced open slots can consume the `200 ms` ADL SLA.
+/// 2. Balanced open-inventory slots run next in deterministic config order so exits release capital.
+/// 3. Flat slots with fresh local/SHM books run last in descending **net expected edge** (after
+///    4-leg roundtrip taker fees), channeling scarce portfolio/venue capital to the highest-alpha
+///    pair across heterogeneous venues (e.g. `3.60 bp` `TradeXYZ<->Entropy` vs `6.30 bp` `Arcus<->TradeXYZ`).
+/// 4. Ties and slots without fresh fast books preserve deterministic config order.
 pub(super) fn prioritize_slot_indices<P, H, F>(
     coords: &[PairBasisCoordinator<P, H>],
     now_ms: u64,
@@ -118,28 +121,32 @@ where
     H: VenuePort,
     F: FnMut(&str, &str, u64) -> Option<FxQuote>,
 {
-    let mut keys: Vec<(bool, f64, usize)> = Vec::with_capacity(coords.len());
+    let mut keys: Vec<(u8, u64, f64, usize)> = Vec::with_capacity(coords.len());
     for (idx, coord) in coords.iter().enumerate() {
-        let open = !coord.core().inv_primary().is_zero() || !coord.core().inv_hedge().is_zero();
-        let net_edge_bp = if open {
-            f64::INFINITY
+        if let Some(since_ms) = coord.confirmed_unplanned_residual_since_ms() {
+            keys.push((2, since_ms, f64::INFINITY, idx));
+        } else if coord.has_open_position() {
+            keys.push((1, u64::MAX, f64::INFINITY, idx));
         } else {
-            estimate_fast_net_entry_edge_bp(coord, now_ms, fx_provider).unwrap_or(f64::NEG_INFINITY)
-        };
-        keys.push((open, net_edge_bp, idx));
+            let net_edge_bp = estimate_fast_net_entry_edge_bp(coord, now_ms, fx_provider)
+                .unwrap_or(f64::NEG_INFINITY);
+            keys.push((0, u64::MAX, net_edge_bp, idx));
+        }
     }
     keys.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    keys.into_iter().map(|(_, _, idx)| idx).collect()
+    keys.into_iter().map(|(_, _, _, idx)| idx).collect()
 }
 
 /// Sibling-only (excluding `slot_idx`) notional and valuation-window snapshot so the active slot
 /// can fold in its freshly sampled post-book valuation at both decision time and pre-send guard time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SiblingBudgetSnapshot {
+    pub(crate) pending_position_confirmation: bool,
     pub(crate) valuation_window: Option<(u64, u64)>,
     pub(crate) agg_notional: f64,
     pub(crate) primary_venue_open: f64,
@@ -153,6 +160,7 @@ impl SiblingBudgetSnapshot {
         primary_venue: &'static str,
         hedge_venue: &'static str,
     ) -> Self {
+        let mut pending_position_confirmation = false;
         let mut lo = 0_u64;
         let mut hi = u64::MAX;
         let mut window_ok = true;
@@ -162,6 +170,9 @@ impl SiblingBudgetSnapshot {
         for (j, c) in coords.iter().enumerate() {
             if j == slot_idx {
                 continue;
+            }
+            if c.has_pending_position_confirmation() {
+                pending_position_confirmation = true;
             }
             if window_ok {
                 match c.open_valuation_valid_window() {
@@ -187,6 +198,7 @@ impl SiblingBudgetSnapshot {
             }
         }
         Self {
+            pending_position_confirmation,
             valuation_window: window_ok.then_some((lo, hi)),
             agg_notional: agg,
             primary_venue_open: p_open,

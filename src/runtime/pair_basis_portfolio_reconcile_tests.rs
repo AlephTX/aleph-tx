@@ -408,3 +408,227 @@ async fn reconcile_portfolio_sweep_sampled_breaks_immediately_on_confirmed_imbal
     assert_eq!(p2.account_queries(), 0);
     assert_eq!(h2.account_queries(), 0);
 }
+
+#[tokio::test]
+async fn prioritize_slot_indices_ranks_confirmed_adl_ahead_of_balanced_open_slots() {
+    use crate::runtime::venue_port::adapters::SimVenuePort;
+    use crate::strategy::tail_risk::AdlDeltaAction;
+
+    let q = Decimal::new(5, 2);
+    let now = 1_700_000_001_000_u64;
+    for urgent in 0..4 {
+        for lose_primary in [false, true] {
+            let mut coords = Vec::new();
+            let mut ports = Vec::new();
+            for idx in 0..4 {
+                let mut cfg = base_cfg();
+                cfg.pair_id = format!("synthetic_slot_{idx}");
+                cfg.primary.market = format!("xyz:SYNTH{idx}");
+                cfg.hedge.market = format!("io:SYNTH{idx}");
+                let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+                let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+                p.set_position(-q);
+                h.set_position(q);
+                let mut c =
+                    PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400.0, 20_000, None)
+                        .unwrap();
+                c.reconcile_from_venues(now - 1_000).await.unwrap();
+                coords.push(c);
+                ports.push((p, h));
+            }
+            if lose_primary {
+                ports[urgent].0.set_position(Decimal::ZERO);
+            } else {
+                ports[urgent].1.set_position(Decimal::ZERO);
+            }
+            let mut tele = telemetry::PortfolioTelemetry::from_env("synthetic_adl_priority", 1_000);
+            let (err, rate_limited, needs_urgent_tick) =
+                flatten::reconcile_portfolio_sweep_sampled(&mut coords, &mut tele, || now).await;
+            assert!(err.is_none() && !rate_limited && needs_urgent_tick);
+            assert_eq!(
+                coords[urgent].confirmed_unplanned_residual_since_ms(),
+                Some(now)
+            );
+            let mut fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
+            let order = telemetry::prioritize_slot_indices(&coords, now, &mut fx);
+            let rank = order.iter().position(|&i| i == urgent).unwrap();
+            assert_eq!(
+                rank, 0,
+                "confirmed ADL slot {urgent} (lose_primary={lose_primary}) must rank first: {order:?}"
+            );
+            let rest: Vec<usize> = (0..4).filter(|&i| i != urgent).collect();
+            assert_eq!(
+                &order[1..],
+                rest.as_slice(),
+                "balanced open slots must preserve original config order after urgent slot"
+            );
+            let virtual_service_ms = 250 * rank as u64;
+            assert!(matches!(
+                coords[urgent]
+                    .core()
+                    .evaluate_adl_delta(now + virtual_service_ms)
+                    .unwrap(),
+                AdlDeltaAction::EmergencyReduceLeg { .. }
+            ));
+
+            // Prior transient step-error backoff on urgent slot must clear immediately upon
+            // confirmed residual without disturbing healthy sibling backoffs.
+            let mut retry_after = vec![now + 900; 4];
+            clear_retry_backoff_for_confirmed_residuals(&coords, &mut retry_after);
+            assert_eq!(retry_after[urgent], 0);
+            for (i, &ts) in retry_after.iter().enumerate() {
+                if i != urgent {
+                    assert_eq!(ts, now + 900);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prioritize_slot_indices_orders_multiple_confirmed_residuals_by_earliest_timestamp() {
+    use crate::runtime::venue_port::adapters::SimVenuePort;
+
+    let q = Decimal::new(5, 2);
+    let now = 1_700_000_005_000_u64;
+    let mut coords = Vec::new();
+    let mut ports = Vec::new();
+    for idx in 0..4 {
+        let mut cfg = base_cfg();
+        cfg.pair_id = format!("multi_adl_{idx}");
+        cfg.primary.market = format!("xyz:MULTI{idx}");
+        cfg.hedge.market = format!("io:MULTI{idx}");
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+        if idx != 0 {
+            p.set_position(-q);
+            h.set_position(q);
+        }
+        let mut c =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400.0, 20_000, None).unwrap();
+        c.reconcile_from_venues(now - 2_000).await.unwrap();
+        coords.push(c);
+        ports.push((p, h));
+    }
+    // Slot 3 confirms residual at now-100 (older/tighter SLA), slot 1 at now-20, slot 2 balanced open, slot 0 flat.
+    ports[3].0.set_position(Decimal::ZERO);
+    coords[3].reconcile_from_venues(now - 100).await.unwrap();
+    ports[1].1.set_position(Decimal::ZERO);
+    coords[1].reconcile_from_venues(now - 20).await.unwrap();
+
+    let mut fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
+    assert_eq!(
+        telemetry::prioritize_slot_indices(&coords, now, &mut fx),
+        vec![3, 1, 2, 0]
+    );
+}
+
+#[derive(Clone)]
+struct PendingConfirmErrorPort {
+    sim: crate::runtime::venue_port::adapters::SimVenuePort,
+    first_glitch: Arc<std::sync::atomic::AtomicBool>,
+    fail_since: Arc<std::sync::atomic::AtomicBool>,
+    glitch_qty: Decimal,
+}
+
+#[async_trait]
+impl VenuePort for PendingConfirmErrorPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.sim.spec()
+    }
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        self.sim.fetch_book(now_ms).await
+    }
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        let mut a = self.sim.fetch_account(now_ms).await?;
+        if !self.first_glitch.swap(true, Ordering::SeqCst) {
+            a.position_qty = self.glitch_qty;
+        }
+        Ok(a)
+    }
+    async fn fetch_account_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: Instant,
+    ) -> Result<VenueAccountState> {
+        ensure!(Instant::now() >= min_fresh_at);
+        if self.fail_since.load(Ordering::SeqCst) {
+            anyhow::bail!("HTTP status server error (500 Internal Server Error)");
+        }
+        self.sim.fetch_account(now_ms).await
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        self.sim.submit_order(req).await
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        self.sim.cancel_all().await
+    }
+}
+
+#[tokio::test]
+async fn pending_position_confirmation_propagates_to_sibling_budget_and_clears_after_recovery() {
+    use crate::runtime::venue_port::adapters::SimVenuePort;
+    use std::sync::atomic::AtomicBool;
+
+    let now = 1_700_000_010_000_u64;
+    let q = Decimal::new(5, 2);
+    let mut c0_cfg = base_cfg();
+    c0_cfg.pair_id = "slot0_pending".to_owned();
+    let p0_sim = SimVenuePort::new(c0_cfg.primary.clone(), 200.0).unwrap();
+    let h0_sim = SimVenuePort::new(c0_cfg.hedge.clone(), 200.0).unwrap();
+    let fail_since = Arc::new(AtomicBool::new(true));
+    let p0 = PendingConfirmErrorPort {
+        sim: p0_sim.clone(),
+        first_glitch: Arc::new(AtomicBool::new(false)),
+        fail_since: Arc::clone(&fail_since),
+        glitch_qty: -q,
+    };
+    let c0 = PairBasisCoordinator::new(c0_cfg, p0, h0_sim, 400.0, 20_000, None).unwrap();
+
+    let mut c1_cfg = base_cfg();
+    c1_cfg.pair_id = "slot1_healthy".to_owned();
+    let p1_sim = SimVenuePort::new(c1_cfg.primary.clone(), 200.0).unwrap();
+    let h1_sim = SimVenuePort::new(c1_cfg.hedge.clone(), 200.0).unwrap();
+    let p1 = PendingConfirmErrorPort {
+        sim: p1_sim.clone(),
+        first_glitch: Arc::new(AtomicBool::new(true)),
+        fail_since: Arc::new(AtomicBool::new(false)),
+        glitch_qty: Decimal::ZERO,
+    };
+    let c1 = PairBasisCoordinator::new(c1_cfg, p1, h1_sim, 400.0, 20_000, None).unwrap();
+
+    let mut coords = vec![c0, c1];
+    assert!(coords[0].reconcile_from_venues(now).await.is_err());
+    assert!(coords[0].has_pending_position_confirmation());
+    assert!(coords[0].confirmed_unplanned_residual_since_ms().is_none());
+
+    // Sibling flat slot MUST observe pending_position_confirmation fail-closed in portfolio budget.
+    let sib = telemetry::SiblingBudgetSnapshot::capture(
+        &coords,
+        1,
+        coords[1].config().primary.venue.as_str(),
+        coords[1].config().hedge.venue.as_str(),
+    );
+    assert!(sib.pending_position_confirmation);
+    assert!(sib.valuation_window.is_none());
+
+    // Unconfirmed pending slot MUST NOT be promoted as confirmed ADL ahead of normal priority.
+    let mut fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
+    assert_eq!(
+        telemetry::prioritize_slot_indices(&coords, now, &mut fx),
+        vec![0, 1]
+    );
+
+    // Authoritative recovery clears pending flag and restores sibling budget window.
+    fail_since.store(false, Ordering::SeqCst);
+    coords[0].reconcile_from_venues(now + 1_000).await.unwrap();
+    assert!(!coords[0].has_pending_position_confirmation());
+    let sib_after = telemetry::SiblingBudgetSnapshot::capture(
+        &coords,
+        1,
+        coords[1].config().primary.venue.as_str(),
+        coords[1].config().hedge.venue.as_str(),
+    );
+    assert!(!sib_after.pending_position_confirmation);
+    assert_eq!(sib_after.valuation_window, Some((0, u64::MAX)));
+}

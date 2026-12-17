@@ -238,12 +238,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         mut sample_now: F,
     ) -> Result<(VenueAccountState, VenueAccountState)> {
         let fetch_now = sample_now();
-        let (p_res, h_res) = tokio::join!(
-            self.primary.fetch_account(fetch_now),
-            self.hedge.fetch_account(fetch_now)
-        );
-        let mut p_acct = p_res.context("failed to query primary venue account")?;
-        let mut h_acct = h_res.context("failed to query hedge venue account")?;
+        let (mut p_acct, mut h_acct) = if self.pending_position_confirmation {
+            let verify_fence = Instant::now();
+            let (vp_res, vh_res) = tokio::join!(
+                self.primary.fetch_account_since(fetch_now, verify_fence),
+                self.hedge.fetch_account_since(fetch_now, verify_fence)
+            );
+            (
+                vp_res
+                    .context("failed to confirm primary venue account on pending confirmation")?,
+                vh_res.context("failed to confirm hedge venue account on pending confirmation")?,
+            )
+        } else {
+            let (p_res, h_res) = tokio::join!(
+                self.primary.fetch_account(fetch_now),
+                self.hedge.fetch_account(fetch_now)
+            );
+            (
+                p_res.context("failed to query primary venue account")?,
+                h_res.context("failed to query hedge venue account")?,
+            )
+        };
         ensure!(
             p_acct.is_authoritative && h_acct.is_authoritative,
             "cannot reconcile from non-authoritative account state"
@@ -258,7 +273,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         let prev_residual = (self.core.inv_primary() + self.core.inv_hedge()).abs();
         let new_residual = (p_acct.position_qty + h_acct.position_qty).abs();
-        if prev_residual <= self.dust_qty && new_residual > self.dust_qty {
+        if !self.pending_position_confirmation
+            && prev_residual <= self.dust_qty
+            && new_residual > self.dust_qty
+        {
+            self.pending_position_confirmation = true;
             tracing::warn!(
                 pair_id = %self.cfg.pair_id,
                 prev_primary = %self.core.inv_primary(),
@@ -288,6 +307,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 );
             }
         }
+        self.pending_position_confirmation = false;
         let post_now = sample_now().max(fetch_now);
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);

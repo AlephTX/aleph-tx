@@ -176,6 +176,17 @@ pub(crate) fn lock_journals<'a>(
         .collect()
 }
 
+pub(super) fn clear_retry_backoff_for_confirmed_residuals<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+    slot_retry_after_ms: &mut [u64],
+) {
+    for (coord, retry_after) in coords.iter().zip(slot_retry_after_ms.iter_mut()) {
+        if coord.confirmed_unplanned_residual_since_ms().is_some() {
+            *retry_after = 0;
+        }
+    }
+}
+
 /// Core exchange-agnostic guarded multi-symbol portfolio loop over arbitrary [`VenuePort`] pairs.
 pub async fn run_guarded_portfolio_loop<P, H, F>(
     portfolio_id: &str,
@@ -437,6 +448,9 @@ where
                 if cooled(ts) {
                     return Some("venue_cooldown");
                 }
+                if siblings.pending_position_confirmation {
+                    return Some("pending_position_confirmation");
+                }
                 if portfolio_daily_loss
                     .would_breach(telemetry.total_equity_usd(), utc_day_from_ms(ts))
                 {
@@ -538,6 +552,9 @@ where
                 })
                 .await;
             urgent_imbalance = has_imbalance;
+            if urgent_imbalance {
+                clear_retry_backoff_for_confirmed_residuals(&coords, &mut slot_retry_after_ms);
+            }
             let rec_now = SystemClock.now_unix_ms();
             if let Some(err_str) = rec_err {
                 consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);

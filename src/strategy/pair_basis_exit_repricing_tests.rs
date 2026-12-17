@@ -352,12 +352,16 @@ async fn reconcile_confirms_sudden_imbalance_with_uncached_read_and_post_rtt_tim
                 assert!(res.is_err());
                 assert_eq!(c.core().inv_primary(), -q);
                 assert_eq!(c.core().unplanned_residual_since_ms(), None);
+                assert!(c.has_pending_position_confirmation());
+                assert!(c.open_valuation_valid_window().is_none());
                 assert!(!c.is_halted());
             }
             "real_adl_post_rtt" => {
                 res.unwrap();
                 // Two 130ms reads advanced clock from T0+1_000 -> T0+1_260; timer MUST start at T0+1_260!
+                assert!(!c.has_pending_position_confirmation());
                 assert_eq!(c.core().unplanned_residual_since_ms(), Some(T0 + 1_260));
+                assert_eq!(c.confirmed_unplanned_residual_since_ms(), Some(T0 + 1_260));
                 assert!(matches!(
                     c.core().evaluate_adl_delta(T0 + 1_270).unwrap(),
                     crate::strategy::tail_risk::AdlDeltaAction::EmergencyReduceLeg { .. }
@@ -366,4 +370,279 @@ async fn reconcile_confirms_sudden_imbalance_with_uncached_read_and_post_rtt_tim
             _ => unreachable!(),
         }
     }
+}
+
+#[derive(Clone)]
+struct ToggleConfirmPort {
+    sim: SimVenuePort,
+    clock: VirtualClock,
+    rtt_ms: u64,
+    first_read_glitch_qty: Decimal,
+    glitched: Arc<AtomicBool>,
+    fail_confirm: Arc<AtomicBool>,
+    confirm_qty: Arc<std::sync::Mutex<Decimal>>,
+    since_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl VenuePort for ToggleConfirmPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.sim.spec()
+    }
+    async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
+        self.sim.fetch_book(now_ms).await
+    }
+    async fn fetch_account(&self, now_ms: u64) -> anyhow::Result<VenueAccountState> {
+        if self.rtt_ms > 0 {
+            self.clock.set_ms(self.clock.now_unix_ms() + self.rtt_ms);
+        }
+        let mut acct = self.sim.fetch_account(now_ms).await?;
+        if !self.glitched.swap(true, Ordering::SeqCst) {
+            acct.position_qty = self.first_read_glitch_qty;
+        }
+        Ok(acct)
+    }
+    async fn fetch_account_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: std::time::Instant,
+    ) -> anyhow::Result<VenueAccountState> {
+        anyhow::ensure!(std::time::Instant::now() >= min_fresh_at);
+        self.since_calls.fetch_add(1, Ordering::SeqCst);
+        if self.rtt_ms > 0 {
+            self.clock.set_ms(self.clock.now_unix_ms() + self.rtt_ms);
+        }
+        if self.fail_confirm.load(Ordering::SeqCst) {
+            anyhow::bail!("HTTP status server error (500 Internal Server Error)");
+        }
+        let mut acct = self.sim.fetch_account(now_ms).await?;
+        acct.position_qty = *self.confirm_qty.lock().unwrap();
+        Ok(acct)
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> anyhow::Result<VenueOrderResult> {
+        self.sim.submit_order(req).await
+    }
+    async fn cancel_all(&self) -> anyhow::Result<usize> {
+        self.sim.cancel_all().await
+    }
+}
+
+#[tokio::test]
+async fn failed_adl_confirmation_blocks_entries_through_repeated_errors_until_uncached_recovery() {
+    for real_residual in [false, true] {
+        for first_leg in [LegRole::Primary, LegRole::Hedge] {
+            let a = mk_spec(VenueKind::Arcus, "SYNTH-USD", 0.0, 2.25, 0);
+            let b = mk_spec(VenueKind::TradeXyz, "xyz:SYNTH", 0.30, 0.90, 0);
+            let mut cfg = mk_cfg(a.clone(), b.clone(), false);
+            cfg.first_leg_override = Some(first_leg);
+            cfg.max_order_usd = 30.0;
+            let clk = VirtualClock::new(T0 + 1_000);
+            let p_sim = SimVenuePort::new(a, 500.0).unwrap();
+            let h_sim = SimVenuePort::new(b, 500.0).unwrap();
+            let q = Decimal::new(5, 2);
+            let actual_pos = if real_residual { -q } else { Decimal::ZERO };
+            p_sim.set_position(actual_pos);
+            let fail_confirm = Arc::new(AtomicBool::new(true));
+            let since_calls = Arc::new(AtomicUsize::new(0));
+            let p = ToggleConfirmPort {
+                sim: p_sim.clone(),
+                clock: clk.clone(),
+                rtt_ms: 130,
+                first_read_glitch_qty: -q,
+                glitched: Arc::new(AtomicBool::new(false)),
+                fail_confirm: Arc::clone(&fail_confirm),
+                confirm_qty: Arc::new(std::sync::Mutex::new(actual_pos)),
+                since_calls: Arc::clone(&since_calls),
+            };
+            let mut c = PairBasisCoordinator::new(
+                cfg,
+                p,
+                h_sim.clone(),
+                1_000.0,
+                utc_day_from_ms(T0),
+                None,
+            )
+            .unwrap();
+            c.core
+                .reconcile_positions(Decimal::ZERO, Decimal::ZERO, T0, T0, T0);
+
+            // 1. First confirmation failure sets pending gate without false ADL.
+            assert!(
+                c.reconcile_from_venues_sampled(|| clk.now_unix_ms())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(since_calls.load(Ordering::SeqCst), 1);
+            assert!(c.has_pending_position_confirmation());
+            assert!(c.open_valuation_valid_window().is_none());
+            assert_eq!(c.core().unplanned_residual_since_ms(), None);
+            assert!(c.confirmed_unplanned_residual_since_ms().is_none());
+            assert!(!c.is_halted());
+
+            // 2. Even after a 250ms venue cooldown elapses, entries MUST remain blocked.
+            let retry_not_before = clk.now_unix_ms() + 250;
+            clk.set_ms(retry_not_before + 500);
+            let now = clk.now_unix_ms();
+            p_sim.set_book(book(now, "100.50", "100.52"));
+            h_sim.set_book(book(now, "100.00", "100.02"));
+            let out = c
+                .step_live(
+                    &clk,
+                    |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
+                    |ts| (ts < retry_not_before).then_some("venue_cooldown"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, PairStepOutcome::Hold { ref reason } if reason == "pending_position_confirmation"),
+                "expected pending_position_confirmation hold, got {out:?}"
+            );
+            assert_eq!(
+                p_sim.submitted_orders().len() + h_sim.submitted_orders().len(),
+                0
+            );
+            assert_eq!(since_calls.load(Ordering::SeqCst), 1);
+
+            // 3. Consecutive confirmation 500 preserves pending gate and uses uncached fetch_account_since.
+            assert!(
+                c.reconcile_from_venues_sampled(|| clk.now_unix_ms())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(since_calls.load(Ordering::SeqCst), 2);
+            assert!(c.has_pending_position_confirmation());
+            assert_eq!(c.core().unplanned_residual_since_ms(), None);
+            assert!(!c.is_halted());
+
+            // 4. Subsequent uncached confirmation succeeds -> clears pending gate and routes cleanly.
+            fail_confirm.store(false, Ordering::SeqCst);
+            let before_recover = clk.now_unix_ms();
+            c.reconcile_from_venues_sampled(|| clk.now_unix_ms())
+                .await
+                .unwrap();
+            assert_eq!(since_calls.load(Ordering::SeqCst), 3);
+            assert!(!c.has_pending_position_confirmation());
+            let post_recover = clk.now_unix_ms();
+            assert_eq!(post_recover, before_recover + 130);
+
+            clk.set_ms(post_recover + 20);
+            let step_now = clk.now_unix_ms();
+            p_sim.set_book(book(step_now, "100.50", "100.52"));
+            h_sim.set_book(book(step_now, "100.00", "100.02"));
+            if real_residual {
+                assert_eq!(
+                    c.confirmed_unplanned_residual_since_ms(),
+                    Some(post_recover)
+                );
+                let out = c
+                    .step_live(&clk, |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)), |_| None)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(
+                        out,
+                        PairStepOutcome::SingleLegReduced {
+                            leg: LegRole::Primary,
+                            filled
+                        } if filled == q
+                    ),
+                    "confirmed real residual must execute emergency reduce, got {out:?}"
+                );
+                assert!(p_sim.position().is_zero() && h_sim.position().is_zero());
+            } else {
+                assert_eq!(c.core().unplanned_residual_since_ms(), None);
+                assert_eq!(c.open_valuation_valid_window(), Some((0, u64::MAX)));
+                let out = c
+                    .step_live(&clk, |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)), |_| None)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(out, PairStepOutcome::PairedExecuted { kind: "enter", .. }),
+                    "balanced recovery must re-enable normal entries, got {out:?}"
+                );
+                assert_eq!(
+                    p_sim.submitted_orders().len() + h_sim.submitted_orders().len(),
+                    2
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_position_confirmation_allows_trusted_reduce_only_exit_but_blocks_scale_in() {
+    let a = mk_spec(VenueKind::Arcus, "AVGO-USD", 0.0, 2.25, 0);
+    let b = mk_spec(VenueKind::TradeXyz, "xyz:AVGO", 0.30, 0.90, 0);
+    let mut cfg = mk_cfg(a.clone(), b.clone(), false);
+    cfg.max_order_usd = 50.0;
+    cfg.max_notional_usd = 50.0;
+    cfg.max_total_notional_usd = 50.0;
+    cfg.clip_usd = 20.0;
+    let clk = VirtualClock::new(T0 + 1_000);
+    let p_sim = SimVenuePort::new(a, 500.0).unwrap();
+    let h_sim = SimVenuePort::new(b, 500.0).unwrap();
+    let q = Decimal::new(5, 2);
+    p_sim.set_position(-q);
+    h_sim.set_position(q);
+    let fail_confirm = Arc::new(AtomicBool::new(true));
+    let confirm_qty = Arc::new(std::sync::Mutex::new(-q));
+    let since_calls = Arc::new(AtomicUsize::new(0));
+    let p = ToggleConfirmPort {
+        sim: p_sim.clone(),
+        clock: clk.clone(),
+        rtt_ms: 50,
+        first_read_glitch_qty: Decimal::ZERO,
+        glitched: Arc::new(AtomicBool::new(false)),
+        fail_confirm: Arc::clone(&fail_confirm),
+        confirm_qty: Arc::clone(&confirm_qty),
+        since_calls: Arc::clone(&since_calls),
+    };
+    let mut c =
+        PairBasisCoordinator::new(cfg, p, h_sim.clone(), 500.0, utc_day_from_ms(T0), None).unwrap();
+    c.core.reconcile_positions(-q, q, T0, T0, T0);
+    assert!(
+        c.reconcile_from_venues_sampled(|| clk.now_unix_ms())
+            .await
+            .is_err()
+    );
+    assert!(c.has_pending_position_confirmation());
+    assert_eq!(c.core().unplanned_residual_since_ms(), None);
+
+    // Scale-in opportunity MUST be blocked while confirmation is pending.
+    let t1 = clk.now_unix_ms() + 500;
+    clk.set_ms(t1);
+    p_sim.set_book(book(t1, "100.50", "100.52"));
+    h_sim.set_book(book(t1, "100.00", "100.02"));
+    let out = c
+        .step_live(&clk, |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)), |_| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, PairStepOutcome::Hold { ref reason } if reason == "pending_position_confirmation"),
+        "scale-in must be blocked while confirmation is pending, got {out:?}"
+    );
+    assert_eq!(p_sim.submitted_orders().len(), 0);
+
+    // Convergence exit (reduce_only) on known balanced inventory MUST still be permitted.
+    let t2 = t1 + 100;
+    clk.set_ms(t2);
+    p_sim.set_book(book(t2, "99.98", "100.00"));
+    h_sim.set_book(book(t2, "100.06", "100.08"));
+    let out = c
+        .step_live(&clk, |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)), |_| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, PairStepOutcome::PairedExecuted { kind: "exit", .. }),
+        "trusted reduce-only exit must remain enabled while confirmation is pending, got {out:?}"
+    );
+    assert!(p_sim.position().is_zero() && h_sim.position().is_zero());
+    // Pending confirmation remains armed until authoritative uncached reconcile succeeds.
+    assert!(c.has_pending_position_confirmation());
+    *confirm_qty.lock().unwrap() = Decimal::ZERO;
+    fail_confirm.store(false, Ordering::SeqCst);
+    c.reconcile_from_venues_sampled(|| clk.now_unix_ms())
+        .await
+        .unwrap();
+    assert!(!c.has_pending_position_confirmation());
 }
