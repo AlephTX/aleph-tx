@@ -394,25 +394,31 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 };
                 // Advance the post-trade refresh watermark for any actually-used unwind book
                 // whose local receipt timestamp is trusted (<= post-fetch clock), and pin
-                // untrusted `source_ms` snapshots without advancing `self.source_ms` so a later
-                // re-poll cannot reset `valid_receipt_ms` or bypass `post_trade_refresh_lock`.
+                // un-accepted snapshots (`InvalidBook` or newer-source `TimeRegressed`) without
+                // advancing `self.source_ms` so a later re-poll cannot reset `valid_receipt_ms`
+                // or bypass `post_trade_refresh_lock`.
                 if let Some(ref b) = live_rec_book
                     && b.receipt_ms > 0
                     && b.receipt_ms <= unwind_ms
                 {
-                    let pin_invalid =
-                        unwind_quote_order == Some(metrics::LegQuoteOrder::InvalidBook);
+                    let pin_untracked = matches!(
+                        unwind_quote_order,
+                        Some(
+                            metrics::LegQuoteOrder::InvalidBook
+                                | metrics::LegQuoteOrder::TimeRegressed
+                        )
+                    );
                     match rec_leg {
                         LegRole::Primary => {
                             rec_primary_rx = rec_primary_rx.max(b.receipt_ms);
-                            if pin_invalid {
+                            if pin_untracked {
                                 self.book_order.primary_quote.pin_traded_unwind_book(b);
                             }
                         }
                         LegRole::Hedge => {
                             rec_hedge_rx = rec_hedge_rx.max(b.receipt_ms);
-                            if pin_invalid {
-                                self.book_order.hedge_quote.pin_traded_unwind_book(b);
+                            if pin_untracked {
+                                self.book_order.pin_traded_hedge_unwind_book(b);
                             }
                         }
                     }

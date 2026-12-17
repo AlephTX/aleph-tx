@@ -876,6 +876,7 @@ pub struct BasisMarketContext<'a> {
     /// expiry) that short-circuits new entries and non-timeout refresh checks while preserving
     /// Priority 0/1 emergency reductions and timeout exits.
     pub quote_block_reason: Option<&'static str>,
+    pub exit_refresh_quotes_ordered: bool,
     /// True when the hedge quote alone failed order/freshness validation so `hedge_mid_history`
     /// must not ingest it (primary-only blocks keep valid hedge samples flowing).
     pub hedge_quote_blocked: bool,
@@ -1676,11 +1677,8 @@ impl BasisCoreEngine {
         let edge_neg_bp = (pb / ha - 1.0) * 1e4;
         let primary_entry_rx = ctx.primary_entry_receipt_ms.unwrap_or(primary.receipt_ms);
         let hedge_entry_rx = ctx.hedge_entry_receipt_ms.unwrap_or(hedge.receipt_ms);
-        let refresh_ok = self.dual_refresh_ok(
-            primary_entry_rx,
-            hedge_entry_rx,
-            ctx.quote_block_reason.is_none(),
-        );
+        let quotes_ok = ctx.quote_block_reason.is_none() || ctx.exit_refresh_quotes_ordered;
+        let refresh_ok = self.dual_refresh_ok(primary_entry_rx, hedge_entry_rx, quotes_ok);
 
         // Priority 1: Paired exit (NEVER blocked by oracle divergence).
         if self.inv_primary.abs() > self.dust_qty {

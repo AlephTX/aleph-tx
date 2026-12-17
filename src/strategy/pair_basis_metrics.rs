@@ -7,7 +7,6 @@ use crate::strategy::pair_basis::{PairBasisConfig, PairBasisMetrics};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 
 /// Last validated hedge-leg mid price and original freshness timestamps used for open-position valuation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,6 +60,8 @@ impl BookContentSnapshot {
     }
 }
 
+pub(super) const MAX_TRADED_SOURCE_PINS: usize = 64;
+
 #[derive(Debug, Clone)]
 struct TradedSourcePin {
     valid_receipt_ms: u64,
@@ -73,10 +74,13 @@ struct TradedSourcePin {
 ///
 /// Strictly separates `valid_receipt_ms` (first local receipt time for `source_ms`, governing
 /// freshness expiry) from `max_receipt_ms` (highest local receipt time seen across accepted frames,
-/// governing receipt-order monotonicity). Also retains `traded_pins` keyed by future-skewed
-/// `source_ms` for unwind books that priced live orders (untrusted for `self.source_ms` until they
-/// enter skew tolerance, yet pinned to their original unwind receipt & content if re-polled, and
-/// pruned once `self.source_ms` advances past them).
+/// governing receipt-order monotonicity). Also retains up to [`MAX_TRADED_SOURCE_PINS`]
+/// `traded_pins` keyed by un-accepted `source_ms` for unwind books that priced live orders (e.g.
+/// future-skewed `InvalidBook` or newer-source `TimeRegressed` receipt reversals), pruning
+/// surpassed prefixes in `O(k log n)` once `self.source_ms` advances. If distinct un-passed pins
+/// exceed [`MAX_TRADED_SOURCE_PINS`], no existing pin is evicted; instead
+/// `pin_overflow_max_source_ms` records the highest unpinned `source_ms` and blocks new entries
+/// fail-closed (while preserving exits and reductions) until `self.source_ms` strictly surpasses it.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LegQuoteState {
     pub(super) source_ms: u64,
@@ -85,6 +89,8 @@ pub(super) struct LegQuoteState {
     content: Option<BookContentSnapshot>,
     same_source_conflicted: bool,
     traded_pins: BTreeMap<u64, TradedSourcePin>,
+    pin_overflow_min_source_ms: u64,
+    pin_overflow_max_source_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,13 +109,38 @@ pub(super) enum LegQuoteOrder {
 }
 
 impl LegQuoteState {
+    pub(super) fn has_pin_overflow(&self) -> bool {
+        self.pin_overflow_max_source_ms > 0
+    }
+
+    pub(super) fn is_in_pin_overflow_range(&self, source_ms: u64) -> bool {
+        self.pin_overflow_max_source_ms > 0
+            && source_ms >= self.pin_overflow_min_source_ms
+            && source_ms <= self.pin_overflow_max_source_ms
+    }
+
+    fn prune_surpassed_pins(&mut self) {
+        while self
+            .traded_pins
+            .first_key_value()
+            .is_some_and(|(&src_ms, _)| src_ms <= self.source_ms)
+        {
+            self.traded_pins.pop_first();
+        }
+        if self.pin_overflow_max_source_ms > 0 && self.source_ms > self.pin_overflow_max_source_ms {
+            self.pin_overflow_min_source_ms = 0;
+            self.pin_overflow_max_source_ms = 0;
+        }
+    }
+
     /// Pin an unwind book that priced a live order with trusted local `receipt_ms` even though
-    /// full quote validation returned `InvalidBook` (e.g. future-skewed `source_ms`).
+    /// single-leg quote validation returned `InvalidBook` (e.g. future-skewed `source_ms`) or
+    /// `TimeRegressed` (newer `source_ms` with earlier local `receipt_ms`).
     ///
     /// Never advances `self.source_ms`, so a bogus far-future `source_ms` cannot reject subsequent
-    /// clean frames as `TimeRegressed`; if the exact `source_ms` later enters skew tolerance and
-    /// is re-polled, [`Self::observe`] promotes the pin using its original unwind `receipt_ms` and
-    /// snapshot content so duplicates/conflicts cannot bypass refresh or freshness expiry checks.
+    /// clean frames as `TimeRegressed`; if the exact `source_ms` is later re-polled,
+    /// [`Self::observe`] promotes the pin using its original unwind `receipt_ms` and snapshot
+    /// content so duplicates/conflicts cannot bypass refresh or freshness expiry checks.
     pub(super) fn pin_traded_unwind_book(&mut self, book: &NormalizedLegBook) {
         if book.source_ms == 0
             || book.receipt_ms == 0
@@ -119,32 +150,40 @@ impl LegQuoteState {
         }
         let snap = BookContentSnapshot::from_book(book);
         if self.source_ms > 0 && book.source_ms == self.source_ms {
-            if book.receipt_ms >= self.max_receipt_ms {
-                self.max_receipt_ms = book.receipt_ms;
-                if self.content.as_ref() != Some(&snap) {
-                    self.same_source_conflicted = true;
-                }
+            self.valid_receipt_ms = self.valid_receipt_ms.min(book.receipt_ms);
+            self.max_receipt_ms = self.max_receipt_ms.max(book.receipt_ms);
+            if self.content.as_ref() != Some(&snap) {
+                self.same_source_conflicted = true;
             }
             return;
         }
-        match self.traded_pins.entry(book.source_ms) {
-            Entry::Occupied(mut entry) => {
-                let pin = entry.get_mut();
-                if pin.content != snap {
-                    pin.conflicted = true;
-                }
-                pin.valid_receipt_ms = pin.valid_receipt_ms.min(book.receipt_ms);
-                pin.max_receipt_ms = pin.max_receipt_ms.max(book.receipt_ms);
+        if let Some(pin) = self.traded_pins.get_mut(&book.source_ms) {
+            if pin.content != snap {
+                pin.conflicted = true;
             }
-            Entry::Vacant(entry) => {
-                entry.insert(TradedSourcePin {
-                    valid_receipt_ms: book.receipt_ms,
-                    max_receipt_ms: book.receipt_ms,
-                    content: snap,
-                    conflicted: false,
-                });
-            }
+            pin.valid_receipt_ms = pin.valid_receipt_ms.min(book.receipt_ms);
+            pin.max_receipt_ms = pin.max_receipt_ms.max(book.receipt_ms);
+            return;
         }
+        self.prune_surpassed_pins();
+        if self.traded_pins.len() >= MAX_TRADED_SOURCE_PINS {
+            self.pin_overflow_min_source_ms = if self.pin_overflow_min_source_ms == 0 {
+                book.source_ms
+            } else {
+                self.pin_overflow_min_source_ms.min(book.source_ms)
+            };
+            self.pin_overflow_max_source_ms = self.pin_overflow_max_source_ms.max(book.source_ms);
+            return;
+        }
+        self.traded_pins.insert(
+            book.source_ms,
+            TradedSourcePin {
+                valid_receipt_ms: book.receipt_ms,
+                max_receipt_ms: book.receipt_ms,
+                content: snap,
+                conflicted: false,
+            },
+        );
     }
 
     pub(super) fn observe(&mut self, abs_valid: bool, book: &NormalizedLegBook) -> LegQuoteOrder {
@@ -170,8 +209,7 @@ impl LegQuoteState {
                 .max_receipt_ms
                 .max(pin.max_receipt_ms)
                 .max(book.receipt_ms);
-            self.traded_pins
-                .retain(|&src_ms, _| src_ms > self.source_ms);
+            self.prune_surpassed_pins();
             let same = !pin.conflicted && pin.content == snap;
             self.content = Some(pin.content);
             self.same_source_conflicted = !same;
@@ -187,8 +225,7 @@ impl LegQuoteState {
             self.source_ms = book.source_ms;
             self.valid_receipt_ms = book.receipt_ms;
             self.max_receipt_ms = book.receipt_ms;
-            self.traded_pins
-                .retain(|&src_ms, _| src_ms > self.source_ms);
+            self.prune_surpassed_pins();
             self.content = Some(BookContentSnapshot::from_book(book));
             self.same_source_conflicted = false;
             return LegQuoteOrder::Fresh {
@@ -215,6 +252,7 @@ impl LegQuoteState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BookAdmission {
     pub(super) entry_block_reason: Option<&'static str>,
+    pub(super) exit_refresh_quotes_ordered: bool,
     pub(super) hedge_quote_blocked: bool,
     pub(super) primary_effective_receipt_ms: Option<u64>,
     pub(super) hedge_effective_receipt_ms: Option<u64>,
@@ -253,14 +291,20 @@ pub(super) fn record_trusted_hedge_quote(
             LegQuoteOrder::Fresh {
                 effective_receipt_ms,
             } => {
-                last_mid.mid_px = new_mid;
-                last_mid.receipt_ms = effective_receipt_ms;
-                last_mid.source_ms = hedge_book.source_ms;
+                if hedge_state.has_pin_overflow() {
+                    last_mid.mid_px = last_mid.mid_px.max(new_mid);
+                } else {
+                    last_mid.mid_px = new_mid;
+                    last_mid.receipt_ms = effective_receipt_ms;
+                    last_mid.source_ms = hedge_book.source_ms;
+                }
             }
             LegQuoteOrder::SameSourceDuplicate {
                 effective_receipt_ms,
             } => {
-                if !last_mid.mid_px.is_finite()
+                if hedge_state.has_pin_overflow() {
+                    last_mid.mid_px = last_mid.mid_px.max(new_mid);
+                } else if !last_mid.mid_px.is_finite()
                     || last_mid.mid_px <= 0.0
                     || last_mid.receipt_ms == 0
                     || last_mid.source_ms == 0
@@ -287,6 +331,35 @@ pub(super) struct BookOrderState {
     pub(super) primary_quote: LegQuoteState,
     pub(super) hedge_quote: LegQuoteState,
     pub(super) last_mid: TrustedMidQuote,
+}
+
+impl BookOrderState {
+    /// Pin an un-accepted hedge unwind book and keep `last_mid` synchronized when `book` shares
+    /// `last_mid.source_ms` (tightening `last_mid.receipt_ms` and conservatively raising `mid_px`
+    /// on same-ms BBO conflicts so open-position valuation can never stay looser than `hedge_quote`).
+    pub(super) fn pin_traded_hedge_unwind_book(&mut self, book: &NormalizedLegBook) {
+        self.hedge_quote.pin_traded_unwind_book(book);
+        if book.receipt_ms > 0
+            && self.last_mid.source_ms > 0
+            && book.source_ms == self.last_mid.source_ms
+        {
+            if self.last_mid.receipt_ms > 0 {
+                self.last_mid.receipt_ms = self.last_mid.receipt_ms.min(book.receipt_ms);
+            }
+            if book.bid_px > Decimal::ZERO
+                && book.ask_px > book.bid_px
+                && let (Some(hb), Some(ha)) = (book.bid_px.to_f64(), book.ask_px.to_f64())
+                && hb.is_finite()
+                && ha.is_finite()
+                && ha > 0.0
+            {
+                let hm = 0.5 * (hb + ha);
+                if hm.is_finite() && hm > 0.0 {
+                    self.last_mid.mid_px = self.last_mid.mid_px.max(hm);
+                }
+            }
+        }
+    }
 }
 
 struct LegAdmissionReasons {
@@ -363,18 +436,23 @@ pub(super) fn record_surviving_hedge_quote(
         &mut state.hedge_quote,
         &mut state.last_mid,
     );
-    let hm = check_leg_entry_admission(
-        h_order,
-        now_ms,
-        core_cfg.max_hedge_book_age_ms,
-        &HEDGE_ADMISSION_REASONS,
-    )
-    .ok()
-    .and_then(|_| {
-        let (hb, ha) = (hedge_book.bid_px.to_f64()?, hedge_book.ask_px.to_f64()?);
-        let hm = 0.5 * (hb + ha);
-        (hb.is_finite() && ha.is_finite() && ha > 0.0 && hm.is_finite() && hm > 0.0).then_some(hm)
-    });
+    let hm = (!state.hedge_quote.has_pin_overflow())
+        .then(|| {
+            check_leg_entry_admission(
+                h_order,
+                now_ms,
+                core_cfg.max_hedge_book_age_ms,
+                &HEDGE_ADMISSION_REASONS,
+            )
+            .ok()
+        })
+        .flatten()
+        .and_then(|_| {
+            let (hb, ha) = (hedge_book.bid_px.to_f64()?, hedge_book.ask_px.to_f64()?);
+            let hm = 0.5 * (hb + ha);
+            (hb.is_finite() && ha.is_finite() && ha > 0.0 && hm.is_finite() && hm > 0.0)
+                .then_some(hm)
+        });
     (h_order, hm)
 }
 
@@ -407,9 +485,33 @@ pub(super) fn admit_raw_books(
         core_cfg.max_hedge_book_age_ms,
         &HEDGE_ADMISSION_REASONS,
     );
+    let entry_block_reason = p_res
+        .err()
+        .or_else(|| h_res.err())
+        .or_else(|| {
+            state
+                .primary_quote
+                .has_pin_overflow()
+                .then_some("primary_book_pin_capacity_exceeded")
+        })
+        .or_else(|| {
+            state
+                .hedge_quote
+                .has_pin_overflow()
+                .then_some("hedge_book_pin_capacity_exceeded")
+        });
+    let exit_refresh_quotes_ordered = p_res.is_ok()
+        && h_res.is_ok()
+        && !state
+            .primary_quote
+            .is_in_pin_overflow_range(raw_primary.source_ms)
+        && !state
+            .hedge_quote
+            .is_in_pin_overflow_range(hedge_book.source_ms);
     BookAdmission {
-        entry_block_reason: p_res.err().or_else(|| h_res.err()),
-        hedge_quote_blocked: h_res.is_err(),
+        entry_block_reason,
+        exit_refresh_quotes_ordered,
+        hedge_quote_blocked: h_res.is_err() || state.hedge_quote.has_pin_overflow(),
         primary_effective_receipt_ms: effective_receipt_ms(p_order),
         hedge_effective_receipt_ms: effective_receipt_ms(h_order),
     }

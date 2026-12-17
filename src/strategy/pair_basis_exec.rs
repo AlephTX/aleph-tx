@@ -417,6 +417,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             BasisMarketContext {
                 entry_block_reason: fx_block_reason,
                 quote_block_reason: admission.entry_block_reason,
+                exit_refresh_quotes_ordered: admission.exit_refresh_quotes_ordered,
                 hedge_quote_blocked: admission.hedge_quote_blocked,
                 primary_entry_receipt_ms: admission.primary_effective_receipt_ms,
                 hedge_entry_receipt_ms: admission.hedge_effective_receipt_ms,

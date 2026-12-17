@@ -442,3 +442,234 @@ fn multiple_traded_unwind_pins_preserve_all_future_sources_and_prune_on_advance(
     assert_eq!(s_dup.valid_receipt_ms, 11_100);
     assert!(s_dup.traded_pins.is_empty());
 }
+
+#[test]
+fn traded_pins_prefix_prune_cap_and_fail_closed_overflow_self_heal() {
+    let cfg = test_core_cfg();
+    let base = 1_800_000_000_000_u64;
+    let future = base + 86_400_000;
+
+    for n in [1_u64, 16, MAX_TRADED_SOURCE_PINS as u64, 256, 1_024] {
+        let mut book_order = BookOrderState::default();
+        assert_eq!(
+            record_trusted_hedge_quote(
+                &cfg,
+                base,
+                &mk_book(base, base, 10020, 10022),
+                &mut book_order.hedge_quote,
+                &mut book_order.last_mid,
+            ),
+            LegQuoteOrder::Fresh {
+                effective_receipt_ms: base
+            }
+        );
+        for i in 0..n {
+            let t = base + 10_000 * (i + 1);
+            let b = mk_book(future + i, t, 10000, 10002);
+            assert_eq!(
+                book_order.hedge_quote.observe(false, &b),
+                LegQuoteOrder::InvalidBook
+            );
+            book_order.hedge_quote.pin_traded_unwind_book(&b);
+            assert!(matches!(
+                book_order
+                    .hedge_quote
+                    .observe(true, &mk_book(t + 1, t + 1, 10000, 10002)),
+                LegQuoteOrder::Fresh { .. }
+            ));
+        }
+        let expected_kept = (n as usize).min(MAX_TRADED_SOURCE_PINS);
+        assert_eq!(book_order.hedge_quote.traded_pins.len(), expected_kept);
+        assert_eq!(
+            book_order.hedge_quote.has_pin_overflow(),
+            n as usize > MAX_TRADED_SOURCE_PINS
+        );
+        // Zero silent eviction: every retained pin in the first MAX_TRADED_SOURCE_PINS stays intact.
+        for i in 0..expected_kept as u64 {
+            assert!(
+                book_order
+                    .hedge_quote
+                    .traded_pins
+                    .contains_key(&(future + i))
+            );
+        }
+
+        // Half-day advance keeps un-passed pins and overflow state intact.
+        let t_mid = base + 43_200_000;
+        let adm_mid = admit_raw_books(
+            &cfg,
+            t_mid,
+            &mk_book(t_mid, t_mid, 10000, 10002),
+            &mk_book(t_mid, t_mid, 8000, 8002),
+            &mut book_order,
+        );
+        assert_eq!(book_order.hedge_quote.traded_pins.len(), expected_kept);
+        if n as usize > MAX_TRADED_SOURCE_PINS {
+            assert_eq!(
+                adm_mid.entry_block_reason,
+                Some("hedge_book_pin_capacity_exceeded")
+            );
+            assert!(adm_mid.exit_refresh_quotes_ordered);
+            assert!(adm_mid.hedge_quote_blocked);
+            // Overflow never lowers last_mid or extends last_mid.receipt_ms.
+            assert!((book_order.last_mid.mid_px - 100.21).abs() < 1e-9);
+            assert_eq!(book_order.last_mid.receipt_ms, base);
+
+            // Re-polling the exact overflowed max source_ms blocks both entry AND non-timeout exit refresh!
+            let t_exact = future + n - 1;
+            let adm_exact = admit_raw_books(
+                &cfg,
+                t_exact,
+                &mk_book(t_exact, t_exact, 10000, 10002),
+                &mk_book(t_exact, t_exact, 8000, 8002),
+                &mut book_order,
+            );
+            assert!(book_order.hedge_quote.traded_pins.is_empty());
+            assert!(book_order.hedge_quote.has_pin_overflow());
+            assert_eq!(
+                adm_exact.entry_block_reason,
+                Some("hedge_book_pin_capacity_exceeded")
+            );
+            assert!(!adm_exact.exit_refresh_quotes_ordered);
+            assert!((book_order.last_mid.mid_px - 100.21).abs() < 1e-9);
+        } else {
+            assert_eq!(adm_mid.entry_block_reason, None);
+        }
+
+        // Advancing strictly past the highest pinned/overflowed source clears pins and self-heals.
+        let t_pass = future + n + 1;
+        let adm_pass = admit_raw_books(
+            &cfg,
+            t_pass,
+            &mk_book(t_pass, t_pass, 10000, 10002),
+            &mk_book(t_pass, t_pass, 9500, 9502),
+            &mut book_order,
+        );
+        assert!(book_order.hedge_quote.traded_pins.is_empty());
+        assert!(!book_order.hedge_quote.has_pin_overflow());
+        assert_eq!(adm_pass.entry_block_reason, None);
+        assert!(!adm_pass.hedge_quote_blocked);
+        assert!((book_order.last_mid.mid_px - 95.01).abs() < 1e-9);
+        assert_eq!(book_order.last_mid.receipt_ms, t_pass);
+    }
+
+    // Same-source TimeRegressed Hedge unwind with conflicting content marks same_source_conflicted,
+    // tightens both hedge_quote.valid_receipt_ms AND last_mid.receipt_ms, and conservatively raises
+    // last_mid.mid_px without lowering max_receipt_ms or allowing a lower BBO to drop valuation.
+    let mut bo = BookOrderState::default();
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_400,
+            &mk_book(10_300, 10_400, 10000, 10002),
+            &mut bo.hedge_quote,
+            &mut bo.last_mid,
+        ),
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms: 10_400
+        }
+    );
+    let b_higher = mk_book(10_300, 10_380, 10500, 10502);
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_500,
+            &b_higher,
+            &mut bo.hedge_quote,
+            &mut bo.last_mid
+        ),
+        LegQuoteOrder::TimeRegressed
+    );
+    bo.pin_traded_hedge_unwind_book(&b_higher);
+    assert_eq!(
+        (
+            bo.hedge_quote.valid_receipt_ms,
+            bo.hedge_quote.max_receipt_ms
+        ),
+        (10_380, 10_400)
+    );
+    assert_eq!(bo.last_mid.receipt_ms, 10_380);
+    assert!((bo.last_mid.mid_px - 105.01).abs() < 1e-9);
+    // Lower conflicting same-source unwind tightens receipt_ms further without dropping mid_px.
+    bo.pin_traded_hedge_unwind_book(&mk_book(10_300, 10_370, 8000, 8002));
+    assert_eq!(bo.last_mid.receipt_ms, 10_370);
+    assert!((bo.last_mid.mid_px - 105.01).abs() < 1e-9);
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_600,
+            &mk_book(10_300, 10_600, 10000, 10002),
+            &mut bo.hedge_quote,
+            &mut bo.last_mid,
+        ),
+        LegQuoteOrder::SameSourceConflict
+    );
+}
+
+#[test]
+fn pin_overflow_same_source_duplicate_promotion_never_downgrades_last_mid() {
+    let cfg = test_core_cfg();
+    let mut bo = BookOrderState::default();
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_000,
+            &mk_book(10_000, 10_000, 11000, 11002),
+            &mut bo.hedge_quote,
+            &mut bo.last_mid,
+        ),
+        LegQuoteOrder::Fresh {
+            effective_receipt_ms: 10_000
+        }
+    );
+    // Fill 64 pins (11_000..11_063); Pin #63 (11_063) dips to 80.01.
+    for i in 0..MAX_TRADED_SOURCE_PINS as u64 {
+        let (bid, ask) = if i == (MAX_TRADED_SOURCE_PINS as u64 - 1) {
+            (8000, 8002)
+        } else {
+            (11000, 11002)
+        };
+        bo.pin_traded_hedge_unwind_book(&mk_book(11_000 + i, 10_100 + i * 8, bid, ask));
+    }
+    // 65th unwind overflows at 11_064 with rebound 120.01 -> min=11_064, max=11_064.
+    bo.pin_traded_hedge_unwind_book(&mk_book(11_064, 10_640, 12000, 12002));
+    assert!(bo.hedge_quote.has_pin_overflow());
+    // Higher fresh quote at 10_700 conservatively raises last_mid.mid_px to 120.01 without moving rx.
+    assert!(matches!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_700,
+            &mk_book(10_700, 10_700, 12000, 12002),
+            &mut bo.hedge_quote,
+            &mut bo.last_mid,
+        ),
+        LegQuoteOrder::Fresh { .. }
+    ));
+    assert!((bo.last_mid.mid_px - 120.01).abs() < 1e-9);
+    assert_eq!(
+        (bo.last_mid.source_ms, bo.last_mid.receipt_ms),
+        (10_000, 10_000)
+    );
+
+    // Re-poll Pin #63 (source=11_063 <= 11_064, mid=80.01): promotes as SameSourceDuplicate while
+    // overflow stays active, MUST NOT lower last_mid.mid_px or extend last_mid.receipt_ms!
+    let expected_rx = 10_100 + (MAX_TRADED_SOURCE_PINS as u64 - 1) * 8;
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_900,
+            &mk_book(11_063, 10_900, 8000, 8002),
+            &mut bo.hedge_quote,
+            &mut bo.last_mid,
+        ),
+        LegQuoteOrder::SameSourceDuplicate {
+            effective_receipt_ms: expected_rx
+        }
+    );
+    assert!(bo.hedge_quote.has_pin_overflow());
+    assert!((bo.last_mid.mid_px - 120.01).abs() < 1e-9);
+    assert_eq!(
+        (bo.last_mid.source_ms, bo.last_mid.receipt_ms),
+        (10_000, 10_000)
+    );
+}
