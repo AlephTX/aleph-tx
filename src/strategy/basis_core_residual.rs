@@ -118,16 +118,36 @@ impl BasisCoreEngine {
         }
 
         let visible = book.visible_size_within_limit(is_buy, limit_price);
-        let raw_qty = eff_abs_delta.min(visible).min(self.config.leg_capacity(
-            touch.max(limit_price),
-            leg_pos,
-            is_buy,
-            reduce_only_full,
-        ));
+        let cap_qty =
+            self.config
+                .leg_capacity(touch.max(limit_price), leg_pos, is_buy, reduce_only_full);
+        let eff_and_vis = eff_abs_delta.min(visible);
+        let raw_qty = eff_and_vis.min(cap_qty);
         if raw_qty <= Decimal::ZERO {
             return None;
         }
-        let qty = quantize_step_qty(raw_qty, step_size).ok()?;
+        let mut qty = quantize_step_qty(raw_qty, step_size).ok()?;
+        // Mirror `size_paired_exit_qty`: when `max_order_usd` clipped below `eff_and_vis` on a
+        // reduce-only close, step down cleanly if leaving a non-exempt sub-min-lot stub would
+        // deadlock subsequent single-leg reductions until the 200 ms ADL halt.
+        if cap_qty < eff_and_vis && qty > Decimal::ZERO && reduce_only_full {
+            let inv_abs = leg_pos.abs();
+            let rem = (inv_abs - qty).max(Decimal::ZERO);
+            let min_rem = if full_close_exempt {
+                step_size
+            } else {
+                min_order_size
+            };
+            if rem > self.dust_qty && rem < min_rem && inv_abs > min_rem {
+                let stepped =
+                    quantize_step_qty(inv_abs - min_rem, step_size).unwrap_or(Decimal::ZERO);
+                if stepped >= min_order_size
+                    && self.residual_qty_ok(stepped, leg_pos, true, cons_px, min_order_notional_usd)
+                {
+                    qty = stepped;
+                }
+            }
+        }
         let reduce_only = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= qty)
             || (!is_buy && leg_pos > Decimal::ZERO && leg_pos >= qty);
         if require_reduce_only && !reduce_only {

@@ -198,21 +198,33 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.core.reset_persist();
         let decision = sample(&self.audit);
         let now_ms = decision.now_ms;
+        if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
+            self.core.check_unplanned_residual_adl_halt(now_ms)
+        {
+            self.halted = true;
+            return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
+                reason,
+            }));
+        }
         let p_order = metrics::record_primary_quote(
             self.core.config(),
             now_ms,
             &raw_primary,
             &mut self.book_order.primary_quote,
         );
-        let (primary_price_scale, _) = self.cfg.resolve_fx_scale(
+        let (primary_price_scale, eval_primary) = match self.cfg.resolve_fx_scale(
             self.audit.requires_cross_stablecoin_peg,
             decision.fx,
             now_ms,
-        )?;
-        let eval_primary = if primary_price_scale == Decimal::ONE {
-            raw_primary.clone()
-        } else {
-            scale_book_prices(&raw_primary, primary_price_scale)?
+        ) {
+            Ok((scale, _)) if scale != Decimal::ONE => {
+                match scale_book_prices(&raw_primary, scale) {
+                    Ok(scaled) => (scale, scaled),
+                    Err(_) => (Decimal::ONE, raw_primary.clone()),
+                }
+            }
+            Ok((scale, _)) => (scale, raw_primary.clone()),
+            Err(_) => (Decimal::ONE, raw_primary.clone()),
         };
         if let Some(action) =
             self.core
@@ -234,6 +246,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         is_buy,
                         qty,
                         limit_price / primary_price_scale,
+                        primary_price_scale,
                         &raw_primary,
                         p_order,
                         None,
@@ -298,6 +311,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         is_buy,
                         qty,
                         limit_price,
+                        Decimal::ONE,
                         &hedge_book,
                         h_order,
                         None,

@@ -26,6 +26,37 @@ pub(super) type SupervisedSecondBook =
     (NormalizedLegBook, super::exec::metrics::LegQuoteOrder, u64);
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub(super) fn passive_leg1_wire_price(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        first_book: &NormalizedLegBook,
+        second_book: &NormalizedLegBook,
+        primary_price_scale: Decimal,
+        effective_exit_bp: f64,
+    ) -> Decimal {
+        let first_ref = if first_buy {
+            first_book.ask_px
+        } else {
+            first_book.bid_px
+        };
+        let tick = match first_leg {
+            LegRole::Primary => self.primary.price_tick_at(first_ref),
+            LegRole::Hedge => self.hedge.price_tick_at(first_ref),
+        };
+        let raw = prepare_passive_leg1_price(PassivePriceInputs {
+            first_leg,
+            first_buy,
+            first_book,
+            second_book,
+            primary_price_scale,
+            tick,
+            improve_inside_spread: self.cfg.passive_exit_improve_inside_spread,
+            exit_bp: effective_exit_bp,
+        });
+        self.quantize_leg_limit_price(first_leg, raw, first_buy)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_passive_leg1_exit(
         &mut self,
@@ -40,25 +71,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         now_ms: u64,
         sample_now: &impl Fn() -> u64,
     ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>)> {
-        let first_ref = if first_buy {
-            first_book.ask_px
-        } else {
-            first_book.bid_px
-        };
-        let tick = match first_leg {
-            LegRole::Primary => self.primary.price_tick_at(first_ref),
-            LegRole::Hedge => self.hedge.price_tick_at(first_ref),
-        };
-        let passive_px = prepare_passive_leg1_price(PassivePriceInputs {
+        let passive_px = self.passive_leg1_wire_price(
             first_leg,
             first_buy,
             first_book,
             second_book,
             primary_price_scale,
-            tick,
-            improve_inside_spread: self.cfg.passive_exit_improve_inside_spread,
-            exit_bp: effective_exit_bp,
-        });
+            effective_exit_bp,
+        );
         let initial = self
             .dispatch_leg(
                 first_leg,

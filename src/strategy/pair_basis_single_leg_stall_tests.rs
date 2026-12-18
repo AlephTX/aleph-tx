@@ -524,4 +524,86 @@ async fn r95_p1_1_preserves_200ms_boundary_invalid_open_leg_flag_priority_and_du
     assert!(p_fx.position().is_zero());
     let px = p_fx.submitted_orders()[0].limit_price;
     assert!(px > Decimal::from(99) && px <= Decimal::from(100));
+
+    // 5. Carbon P1-4: corrupt/extreme FX or scale_book_prices error during single-leg Primary
+    // rescue MUST degrade to 1:1 inside 200 ms AND latch HaltedRisk when crossing 200 ms SLA.
+    for corrupt_fx in [
+        FxQuote::new(0.0, 1.0, T0 + 250),
+        FxQuote::new(f64::NAN, 1.0, T0 + 250),
+        FxQuote::new(1e308, 1e-308, T0 + 250),
+    ] {
+        let p_c = SimVenuePort::new(mk_spec(VenueKind::Arcus, "CFX-USD"), 500.0).unwrap();
+        let h_c = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:CFX"), 500.0).unwrap();
+        p_c.set_position(Decimal::new(1, 1));
+        let mut c_c = PairBasisCoordinator::new(
+            mk_cfg(p_c.spec().clone(), h_c.spec().clone()),
+            ControlledBookPort::new(p_c.clone(), BookDelayMode::Immediate),
+            ControlledBookPort::new(h_c, BookDelayMode::NeverReturn),
+            1_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c_c.reconcile_from_venues(T0 + 200).await.unwrap();
+        p_c.set_book(book(T0 + 250, "100.00", "100.02"));
+        let out_c = c_c
+            .step_live(
+                &VirtualClock::new(T0 + 250),
+                |_, _, _| Some(corrupt_fx),
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                out_c,
+                PairStepOutcome::SingleLegReduced {
+                    leg: LegRole::Primary,
+                    ..
+                }
+            ),
+            "corrupt FX must degrade to 1:1 and rescue Primary: {out_c:?}"
+        );
+        assert!(p_c.position().is_zero());
+    }
+
+    // Crossing the 200 ms ADL SLA during Primary fetch with corrupt FX + invalid scaled book MUST
+    // latch `self.halted = true` and return `HaltedRisk` instead of aborting with `Err`.
+    let p_sla = SimVenuePort::new(mk_spec(VenueKind::Arcus, "CFXSLA-USD"), 500.0).unwrap();
+    let h_sla = SimVenuePort::new(mk_spec(VenueKind::TradeXyz, "xyz:CFXSLA"), 500.0).unwrap();
+    p_sla.set_position(Decimal::new(1, 1));
+    let mut c_sla = PairBasisCoordinator::new(
+        mk_cfg(p_sla.spec().clone(), h_sla.spec().clone()),
+        ControlledBookPort::new(p_sla.clone(), BookDelayMode::SleepMs(60)),
+        ControlledBookPort::new(h_sla, BookDelayMode::NeverReturn),
+        1_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    c_sla.reconcile_from_venues(T0 + 200).await.unwrap();
+    let clk_sla = VirtualClock::new(T0 + 350); // fetch_ms = +150ms (inside 200ms)
+    let clk_bump = clk_sla.clone();
+    // Invalid crossed book would make `scale_book_prices` Err if called before ADL SLA check.
+    let mut bad_p = book(T0 + 350, "100.00", "100.02");
+    bad_p.bid_px = Decimal::from(105);
+    p_sla.set_book(bad_p);
+    let bump_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        clk_bump.set_ms(T0 + 410); // +210ms > 200ms SLA before fetch_book (60ms) returns
+    });
+    let out_sla = c_sla
+        .step_live(
+            &clk_sla,
+            |_, _, ts| Some(FxQuote::new(1.002, 1.0, ts)),
+            |_| None,
+        )
+        .await
+        .unwrap();
+    bump_task.await.unwrap();
+    assert!(
+        matches!(out_sla, PairStepOutcome::HaltedRisk { ref reason } if reason.contains("sla_breached")),
+        "breached ADL SLA in rescue_single_leg_primary must halt fail-closed: {out_sla:?}"
+    );
+    assert!(c_sla.is_halted());
 }

@@ -487,6 +487,10 @@ async fn unwind_handles_fallback_invalid_future_entry_partial_and_uncertain_safe
         let mut cfg = mk_cfg(a.clone(), b.clone());
         cfg.first_leg_override = Some(LegRole::Primary);
         cfg.orphan_unwind_cooldown_ms = 0;
+        if scenario == "partial_leg2_unwind" {
+            // Ensure the 50% partial unwind clears `min_order_notional_usd = $10` at 99.95*(1-20bp).
+            cfg.clip_usd = 24.0;
+        }
         let p = SimVenuePort::new(a, 500.0).unwrap();
         let h = SimVenuePort::new(b, 500.0).unwrap();
         let mut c = PairBasisCoordinator::new(
