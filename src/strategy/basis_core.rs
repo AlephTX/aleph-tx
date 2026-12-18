@@ -74,14 +74,10 @@ pub fn quantize_step_qty(raw_qty: Decimal, step_size: Decimal) -> Result<Decimal
     Ok((units * step_size).normalize())
 }
 
-/// Quantize `raw_qty` down onto the exact common LCM grid of two arbitrary decimal lot steps.
-pub fn quantize_shared_step_qty(
-    raw_qty: Decimal,
-    primary_step: Decimal,
-    hedge_step: Decimal,
-) -> Result<Decimal> {
+/// Compute the exact common LCM lot step of two arbitrary positive decimal step sizes.
+pub(crate) fn shared_step_lcm(primary_step: Decimal, hedge_step: Decimal) -> Result<Decimal> {
     ensure!(
-        raw_qty > Decimal::ZERO && primary_step > Decimal::ZERO && hedge_step > Decimal::ZERO,
+        primary_step > Decimal::ZERO && hedge_step > Decimal::ZERO,
         "invalid quantization parameters"
     );
     let p_norm = primary_step.normalize();
@@ -109,7 +105,22 @@ pub fn quantize_shared_step_qty(
         .checked_mul(h_ticks)
         .context("shared step LCM overflow")?;
     let lcm_i128 = i128::try_from(lcm_ticks).context("shared step exceeds Decimal range")?;
-    let shared_step = Decimal::from_i128_with_scale(lcm_i128, scale).normalize();
+    Ok(Decimal::from_i128_with_scale(lcm_i128, scale).normalize())
+}
+
+/// Quantize `raw_qty` down onto the exact common LCM grid of two arbitrary decimal lot steps.
+pub fn quantize_shared_step_qty(
+    raw_qty: Decimal,
+    primary_step: Decimal,
+    hedge_step: Decimal,
+) -> Result<Decimal> {
+    ensure!(
+        raw_qty > Decimal::ZERO && primary_step > Decimal::ZERO && hedge_step > Decimal::ZERO,
+        "invalid quantization parameters"
+    );
+    let p_norm = primary_step.normalize();
+    let h_norm = hedge_step.normalize();
+    let shared_step = shared_step_lcm(primary_step, hedge_step)?;
 
     let units = (raw_qty / shared_step)
         .round_dp_with_strategy(0, RoundingStrategy::ToZero)

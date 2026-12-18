@@ -184,7 +184,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             ),
         };
         let passive_eligible = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
-        let mut use_passive_first_leg = metrics::should_use_passive_leg1_exit(
+        let use_passive_first_leg = metrics::should_use_passive_leg1_exit(
             &self.cfg,
             metrics::PassiveExitEval {
                 first_leg,
@@ -199,48 +199,71 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 primary_price_scale,
             },
         );
-        let effective_first_wire_px = if use_passive_first_leg {
-            let passive_px = self.passive_leg1_wire_price(
-                first_leg,
-                first_buy,
-                first_book,
-                second_book,
-                primary_price_scale,
-                effective_exit_bp,
-            );
-            if self.is_leg_single_slice_legal(
-                first_leg,
-                first_buy,
-                qty,
-                passive_px,
-                reduce_only,
-                primary_price_scale,
-            ) {
-                passive_px
-            } else {
-                use_passive_first_leg = false;
-                self.quantize_leg_limit_price(first_leg, first_px, first_buy)
-            }
-        } else {
-            self.quantize_leg_limit_price(first_leg, first_px, first_buy)
-        };
-        if !self.foreseeable_pair_legs_feasible(ForeseeablePairArgs {
+        let eval_primary_limit = primary_native_limit * primary_price_scale;
+        let mk_args = |wire_px: Decimal| ForeseeablePairArgs {
             first_leg,
             first_buy,
             second_buy,
             qty,
-            first_wire_px: effective_first_wire_px,
+            first_wire_px: wire_px,
             second_px,
+            first_book,
             second_book,
             reduce_only,
             primary_price_scale,
-        }) {
+        };
+        let try_resolve = |wire_px: Decimal| {
+            self.resolve_feasible_pair_qty(
+                mk_args(wire_px),
+                direction_primary_buy,
+                eval_primary,
+                hedge_book,
+                eval_primary_limit,
+                hedge_native_limit,
+            )
+        };
+        let passive_px = use_passive_first_leg
+            .then(|| {
+                self.passive_leg1_wire_price(
+                    first_leg,
+                    first_buy,
+                    first_book,
+                    second_book,
+                    primary_price_scale,
+                    effective_exit_bp,
+                )
+            })
+            .flatten();
+        let ioc_px = self.quantize_leg_limit_price(first_leg, first_px, first_buy);
+        // Precedence: (1) full `qty` passive, (2) full `qty` IOC, (3) stepped-down passive,
+        // (4) stepped-down IOC. Preserves full-size IOC fallback when passive breaches cap/min,
+        // while still stepping down on `shared_step` before holding on hard time-stop exits.
+        let resolved = if let Some(px) = passive_px
+            && self.foreseeable_pair_legs_feasible(mk_args(px))
+        {
+            Some((qty, px, true))
+        } else if let Some(px) = ioc_px
+            && self.foreseeable_pair_legs_feasible(mk_args(px))
+        {
+            Some((qty, px, false))
+        } else if let Some(px) = passive_px
+            && let Some(q) = try_resolve(px)
+        {
+            Some((q, px, true))
+        } else if let Some(px) = ioc_px
+            && let Some(q) = try_resolve(px)
+        {
+            Some((q, px, false))
+        } else {
+            None
+        };
+        let Some((effective_qty, effective_first_wire_px, use_passive_first_leg)) = resolved else {
             self.core.reset_persist();
             self.core.clear_undispatched_in_flight();
             return Ok(PairStepOutcome::Hold {
                 reason: "pair_order_unfeasible_under_venue_limits".to_owned(),
             });
-        }
+        };
         if passive_eligible && !use_passive_first_leg {
             self.metrics.passive_exit_ioc_bypasses += 1;
         }
@@ -255,10 +278,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .dispatch_passive_leg1_exit(
                     first_leg,
                     first_buy,
-                    qty,
+                    effective_qty,
+                    effective_first_wire_px,
                     reduce_only,
-                    first_book,
-                    second_book,
                     primary_price_scale,
                     effective_exit_bp,
                     now_ms,
@@ -270,7 +292,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Err(err) => (Err(err), None),
             }
         } else {
-            let first_wire_px = self.quantize_leg_limit_price(first_leg, first_px, first_buy);
             (
                 self.dispatch_leg(
                     first_leg,
@@ -280,8 +301,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         OrderPurpose::Entry
                     },
                     first_buy,
-                    qty,
-                    first_wire_px,
+                    effective_qty,
+                    effective_first_wire_px,
                     OrderTimeInForce::Ioc,
                     reduce_only,
                     now_ms,

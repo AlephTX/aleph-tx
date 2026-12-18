@@ -22,6 +22,14 @@ pub(super) fn has_ready_pending_reconcile<P: VenuePort, H: VenuePort>(
     })
 }
 
+pub(super) fn has_confirmed_residual<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+) -> bool {
+    coords
+        .iter()
+        .any(|c| c.confirmed_unplanned_residual_since_ms().is_some())
+}
+
 pub(super) fn clear_retry_backoff_for_confirmed_residuals<P: VenuePort, H: VenuePort>(
     coords: &[PairBasisCoordinator<P, H>],
     slot_retry_after_ms: &mut [u64],

@@ -42,19 +42,23 @@ pub(super) fn scale_book_prices(
     book: &NormalizedLegBook,
     mult: Decimal,
 ) -> Result<NormalizedLegBook> {
+    use anyhow::Context;
     ensure!(mult > Decimal::ZERO, "FX scale factor must be positive");
-    let scale_levels = |levels: &[(Decimal, Decimal)]| -> Vec<(Decimal, Decimal)> {
-        levels.iter().map(|&(px, sz)| (px * mult, sz)).collect()
+    let scale_levels = |levels: &[(Decimal, Decimal)]| -> Result<Vec<(Decimal, Decimal)>> {
+        levels
+            .iter()
+            .map(|&(px, sz)| Ok((px.checked_mul(mult).context("FX price overflow")?, sz)))
+            .collect()
     };
     Ok(NormalizedLegBook {
         source_ms: book.source_ms,
         receipt_ms: book.receipt_ms,
-        bid_px: book.bid_px * mult,
+        bid_px: book.bid_px.checked_mul(mult).context("FX bid overflow")?,
         bid_sz: book.bid_sz,
-        ask_px: book.ask_px * mult,
+        ask_px: book.ask_px.checked_mul(mult).context("FX ask overflow")?,
         ask_sz: book.ask_sz,
-        bids: scale_levels(&book.bids),
-        asks: scale_levels(&book.asks),
+        bids: scale_levels(&book.bids)?,
+        asks: scale_levels(&book.asks)?,
     })
 }
 

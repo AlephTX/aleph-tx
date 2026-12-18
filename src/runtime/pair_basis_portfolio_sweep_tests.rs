@@ -661,3 +661,123 @@ async fn r337_single_pair_runner_excludes_account_rtt_skips_poll_sleep_and_enfor
         }
     }
 }
+
+#[tokio::test]
+async fn portfolio_isolates_newly_created_residual_from_slow_sibling_slot_inside_200ms_sla() {
+    #[derive(Clone)]
+    struct SlowSiblingPort {
+        sim: SimVenuePort,
+        sleep_book_ms: u64,
+        book_calls: Arc<AtomicUsize>,
+        latch: Option<ShutdownLatch>,
+        reduced: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl VenuePort for SlowSiblingPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            self.sim.spec()
+        }
+        async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+            self.book_calls.fetch_add(1, Ordering::SeqCst);
+            if self.sleep_book_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.sleep_book_ms)).await;
+            }
+            let b = self.sim.fetch_book(now_ms).await?;
+            NormalizedLegBook::from_l1(now_ms, now_ms, b.bid_px, b.bid_sz, b.ask_px, b.ask_sz)
+        }
+        async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+            self.sim.fetch_account(now_ms).await
+        }
+        async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+            let res = self.sim.submit_order(req).await?;
+            if req.reduce_only && res.filled_qty > Decimal::ZERO && self.sim.position().is_zero() {
+                self.reduced.store(true, Ordering::SeqCst);
+                if let Some(l) = &self.latch {
+                    l.trigger();
+                }
+            }
+            Ok(res)
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            self.sim.cancel_all().await
+        }
+    }
+
+    let latch = ShutdownLatch::new();
+    let cfg_a = mk_pair_cfg(
+        "iso_a",
+        VenueKind::TradeXyz,
+        "xyz:ISOA",
+        VenueKind::Entropy,
+        "io:ISOA",
+    );
+    let cfg_b = mk_pair_cfg(
+        "iso_b",
+        VenueKind::TradeXyz,
+        "xyz:ISOB",
+        VenueKind::Entropy,
+        "io:ISOB",
+    );
+    let pa = SimVenuePort::new(cfg_a.primary.clone(), 500.0).unwrap();
+    let ha = SimVenuePort::new(cfg_a.hedge.clone(), 500.0).unwrap();
+    let pb = SimVenuePort::new(cfg_b.primary.clone(), 500.0).unwrap();
+    let hb = SimVenuePort::new(cfg_b.hedge.clone(), 500.0).unwrap();
+    for (p, h) in [(&pa, &ha), (&pb, &hb)] {
+        p.set_book(l1_book(T0, 9998, 10000));
+        h.set_book(l1_book(T0, 10020, 10022));
+    }
+    use crate::runtime::venue_port::adapters::SimOrderOutcome;
+    pa.push_outcome(SimOrderOutcome::FillFull);
+    ha.push_outcome(SimOrderOutcome::Reject("leg2_miss".to_owned()));
+    pa.push_outcome(SimOrderOutcome::Reject("unwind_miss".to_owned()));
+    pa.push_outcome(SimOrderOutcome::FillFull);
+
+    let reduced = Arc::new(AtomicBool::new(false));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let wrap = |sim: SimVenuePort, sleep_book_ms, book_calls, l| SlowSiblingPort {
+        sim,
+        sleep_book_ms,
+        book_calls,
+        latch: l,
+        reduced: reduced.clone(),
+    };
+    let dir = std::env::temp_dir().join(format!("iso-res-{}", uuid::Uuid::new_v4()));
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        poll_ms: 150,
+        reconcile_interval_ms: 30_000,
+        max_duration_secs: Some(3),
+        ..PairBasisRunOptions::default()
+    };
+    let z = Arc::new(AtomicUsize::new(0));
+    let out = run_guarded_portfolio_loop_with_caps(
+        "iso_port",
+        PortfolioRiskCaps {
+            portfolio_max_notional_usd: 160.0,
+            max_venue_margin_util: 0.70,
+            max_venue_leverage: 1.5,
+        },
+        vec![
+            (
+                cfg_a,
+                wrap(pa, 0, z.clone(), Some(latch.clone())),
+                wrap(ha, 0, z, None),
+            ),
+            (
+                cfg_b,
+                wrap(pb, 260, b_calls.clone(), None),
+                wrap(hb, 260, b_calls.clone(), None),
+            ),
+        ],
+        &opts,
+        latch,
+        |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
+    )
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(reduced.load(Ordering::SeqCst) && b_calls.load(Ordering::SeqCst) == 0);
+    assert_eq!(out.stop_reason, "shutdown_signal");
+    assert!(out.all_clean_shutdown_verified);
+}

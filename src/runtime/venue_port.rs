@@ -621,6 +621,12 @@ pub trait VenuePort: Send + Sync {
         None
     }
 
+    /// True when this port enforces a venue tick/price-grid quantizer so `quantize_limit_price`
+    /// returning `None` indicates an unquantizable price (fail-closed) rather than missing metadata.
+    fn has_price_quantizer(&self) -> bool {
+        false
+    }
+
     /// Conservatively quantize `price` onto this port's wire price grid (`<= price` for buys,
     /// `>= price` for sells). Returns `None` when the port has no known tick rule or quantization
     /// fails.
@@ -640,6 +646,13 @@ pub trait VenuePort: Send + Sync {
     /// Returns `None` when no local feed exists or the local feed is stale at `now_ms`.
     fn try_read_fast_book(&self, _now_ms: u64) -> Option<NormalizedLegBook> {
         None
+    }
+
+    /// Zero-network opportunistic book read for non-target legs during confirmed residual rescue.
+    /// Live ports inherit `try_read_fast_book` (never initiating or aborting HTTP requests);
+    /// in-memory simulators may return their loaded book without waiting.
+    fn try_read_local_book_nonblocking(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        self.try_read_fast_book(now_ms)
     }
 
     /// True when a healthy non-blocking private event stream backs [`Self::try_poll_order_terminal_fast`].

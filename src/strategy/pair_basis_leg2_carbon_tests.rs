@@ -294,12 +294,55 @@ async fn carbon_p1_1_passive_leg1_fallback_and_static_leg2_sell_wire_guard() {
         assert!(pp.violations().is_empty() && hp.violations().is_empty());
     }
 
-    // Part B: Static off-tick Leg-2 SELL where protective_unwind_price quantizes to 99.75 (ok)
-    // while static fallback `second_px` quantizes UP to 100.00 ($15 > $14.99, incomplete on +0.30)
-    // -> blocked BEFORE Leg-1 with ZERO orders sent on either venue.
+    // Part B1: Static off-tick Leg-2 SELL where protective_unwind_price quantizes to 99.75 (ok)
+    // while static fallback `second_px` quantizes UP to 100.00 ($15 > $14.99 at 0.15) -> steps
+    // down on `shared_step` to 0.14 ($14.00 <= $14.99, $13.965 >= $11.00) with ZERO cap breaches,
+    // breaking hard time-stop deadlocks cleanly.
     {
-        let p = mk_spec(VenueKind::Arcus, "PB-USD", "0.01", "0.01", 5.0);
-        let h = mk_spec(VenueKind::TradeXyz, "xyz:PB", "0.01", "0.01", 11.0);
+        let p = mk_spec(VenueKind::Arcus, "PB1-USD", "0.01", "0.01", 5.0);
+        let h = mk_spec(VenueKind::TradeXyz, "xyz:PB1", "0.01", "0.01", 11.0);
+        let cfg = mk_cfg(p.clone(), h.clone(), LegRole::Primary, 14.99);
+        let ps = SimVenuePort::new(p, 500.0).unwrap();
+        let hs = SimVenuePort::new(h, 500.0).unwrap();
+        ps.set_position(d("-0.30"));
+        hs.set_position(d("0.30"));
+        let pp = StrictCapPort::new(ps.clone(), true, 14.99);
+        let hp = StrictCapPort::new(hs.clone(), false, 14.99).with_tick(d("0.25"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            pp.clone(),
+            hp.clone(),
+            1_000.0,
+            utc_day_from_ms(t0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(t0 + 200).await.unwrap();
+        ps.set_book(mk_book(t0 + 400, "99.48", "99.50"));
+        hs.set_book(mk_book(t0 + 400, "99.90", "99.92"));
+        let out = c
+            .step_live(
+                &VirtualClock::new(t0 + 500),
+                |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out,
+            PairStepOutcome::PairedExecuted { kind: "exit", first_filled, second_filled, residual, .. }
+                if first_filled == d("0.14") && second_filled == d("0.14") && residual.is_zero()
+        ));
+        assert!(pp.violations().is_empty() && hp.violations().is_empty());
+        assert!(!c.is_halted() && !c.core().in_flight());
+    }
+
+    // Part B2: Same static off-tick Leg-2 SELL when `min_notional = 14.50` leaves ZERO legal
+    // stepped-down quantity (0.15 * 100.00 = $15 > $14.99; 0.14 * 99.75 = $13.965 < $14.50) ->
+    // still blocked BEFORE Leg-1 with ZERO orders sent on either venue.
+    {
+        let p = mk_spec(VenueKind::Arcus, "PB2-USD", "0.01", "0.01", 5.0);
+        let h = mk_spec(VenueKind::TradeXyz, "xyz:PB2", "0.01", "0.01", 14.50);
         let cfg = mk_cfg(p.clone(), h.clone(), LegRole::Primary, 14.99);
         let ps = SimVenuePort::new(p, 500.0).unwrap();
         let hs = SimVenuePort::new(h, 500.0).unwrap();
@@ -342,23 +385,17 @@ async fn carbon_p1_1_passive_leg1_fallback_and_static_leg2_sell_wire_guard() {
 async fn carbon_p1_2_unwind_preserves_recovery_when_remaining_residual_is_legal() {
     let t0 = 1_797_200_000_000_u64;
 
-    // Case 1: Incomplete prefix [0.14] of 0.15 on -0.30 at 101.30 partially fills 0.03 on Slice 0 ->
-    // remaining 0.12 on -0.27 ($12.156) IS legal; MUST NOT halt and next tick closes cleanly.
+    // Case 1: Multi-slice unwind of 0.15 on -0.30 at 101.00 (cap=$15, min_notional=$7 ->
+    // max_steps=14, min_partial=7, completable as [0.08, 0.07]): when Slice 0 hits a transient IOC
+    // reject, remaining 0.15 IS still completable -> MUST NOT halt and next tick closes cleanly.
     {
         let p = mk_spec(VenueKind::Arcus, "U1-USD", "0.01", "0.01", 5.0);
-        let h = mk_spec(VenueKind::TradeXyz, "xyz:U1", "0.01", "0.01", 10.0);
+        let h = mk_spec(VenueKind::TradeXyz, "xyz:U1", "0.01", "0.01", 7.0);
         let cfg = mk_cfg(p.clone(), h.clone(), LegRole::Primary, 15.0);
         let ps = SimVenuePort::new(p, 500.0).unwrap();
         let hs = SimVenuePort::new(h, 500.0).unwrap();
         ps.set_position(d("0.30"));
         hs.set_position(d("-0.30"));
-        // Leg-2 misses (Reject), Unwind Slice 0 (0.14) fills 0.03 via FillRatio(3/14? Use exact 0.14*0.5?
-        // 0.14 * 0.5 = 0.07 -> rem = 0.08 < $10; use 0.14 * 0.25? No, 0.14 -> 0.03 is 0.03/0.14;
-        // use cap=15, px=101 -> prefix [0.14]; FillRatio(0.0) = 0 filled -> rem = 0.15 on -0.30,
-        // wait: for 0.15 on -0.30, plan_cap_compliant_slices(0.15, -0.30) returns Ok([0.14])!
-        // And for FillRatio(0.2142857142857142857...)? Even cleaner: 0.14 * 0 = 0 (zero fill)
-        // AND for partial fill: cap=15, step=0.01, pos=-0.30, px=100.75 -> wire=101.00;
-        // if Leg-2 misses and Unwind gets 0 fill (IOC miss on thin book), rem=0.15 has legal slice [0.14]!)
         hs.push_outcome(SimOrderOutcome::Reject("ioc_miss".to_owned()));
         hs.push_outcome(SimOrderOutcome::Reject("unwind_ioc_miss".to_owned()));
         let pp = StrictCapPort::new(ps.clone(), true, 15.0);

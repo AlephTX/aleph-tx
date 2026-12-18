@@ -272,6 +272,7 @@ where
         let ready_pending_reconcile =
             !was_confirmed_residual && reconcile_retry_after.is_some_and(|at| Instant::now() >= at);
         let mut urgent_reservice = false;
+        let mut residual_retry_yield = false;
         if !ready_pending_reconcile {
             match coord
                 .step_live(clock, |_, _, ts| fx_provider(ts), blocked)
@@ -283,14 +284,17 @@ where
                         emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
                         break "coordinator_halted".to_owned();
                     }
-                    if was_confirmed_residual
-                        && coord.confirmed_unplanned_residual_since_ms().is_some()
-                        && matches!(
+                    let now_residual = coord.confirmed_unplanned_residual_since_ms().is_some();
+                    if now_residual {
+                        let made_progress = matches!(
                             outcome,
                             PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
-                        )
-                    {
-                        urgent_reservice = true;
+                        );
+                        if !was_confirmed_residual || made_progress {
+                            urgent_reservice = true;
+                        } else {
+                            residual_retry_yield = true;
+                        }
                     }
                 }
                 Err(err) => {
@@ -308,6 +312,9 @@ where
                     if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
                         break format!("step_error_limit:{err}");
                     }
+                    if coord.confirmed_unplanned_residual_since_ms().is_some() {
+                        residual_retry_yield = true;
+                    }
                 }
             }
         }
@@ -318,7 +325,7 @@ where
         } else {
             last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms)
         };
-        if !urgent_reservice && reconcile_due {
+        if !(urgent_reservice || residual_retry_yield) && reconcile_due {
             match coord
                 .reconcile_from_venues_sampled(|| clock.now_unix_ms())
                 .await
@@ -365,7 +372,11 @@ where
         if urgent_reservice || urgent_imbalance {
             continue;
         }
-        let mut rem = opts.poll_ms;
+        let mut rem = if residual_retry_yield {
+            opts.poll_ms.min(5)
+        } else {
+            opts.poll_ms
+        };
         while rem > 0 && !shutdown.is_triggered() {
             let step = rem.min(50);
             tokio::time::sleep(Duration::from_millis(step)).await;

@@ -414,18 +414,23 @@ where
         // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
         let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
 
+        let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let mut tick_had_err = false;
         let mut tick_systemic_err = false;
         let mut tick_rate_limited = false;
         let mut halted_reason: Option<String> = None;
         let mut urgent_reservice = false;
+        let mut residual_retry_yield = false;
         for idx in order {
             let is_confirmed_residual = coords[idx]
                 .confirmed_unplanned_residual_since_ms()
                 .is_some();
-            if (sweep_active || ready_pending_reconcile) && !is_confirmed_residual {
-                // Immediately resume an interrupted sweep or recover post-cooldown pending slots
-                // before stepping ordinary slots.
+            if (any_confirmed_residual
+                || urgent_reservice
+                || sweep_active
+                || ready_pending_reconcile)
+                && !is_confirmed_residual
+            {
                 break;
             }
             let now_ms = SystemClock.now_unix_ms();
@@ -514,18 +519,23 @@ where
                         ));
                         break;
                     }
-                    if is_confirmed_residual
-                        && coords[idx]
-                            .confirmed_unplanned_residual_since_ms()
-                            .is_some()
-                        && matches!(
+                    if coords[idx]
+                        .confirmed_unplanned_residual_since_ms()
+                        .is_some()
+                    {
+                        slot_retry_after_ms[idx] = 0;
+                        let made_progress = matches!(
                             outcome,
                             PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
-                        )
-                    {
-                        // Partial emergency reduce made progress under the 200 ms SLA; re-service immediately.
-                        urgent_reservice = true;
-                        break;
+                        );
+                        if !is_confirmed_residual || made_progress {
+                            urgent_reservice = true;
+                            if !is_confirmed_residual {
+                                break;
+                            }
+                        } else {
+                            residual_retry_yield = true;
+                        }
                     }
                 }
                 Err(err) => {
@@ -537,7 +547,14 @@ where
                     let err_str = format!("{err:#}");
                     tick_rate_limited |= telemetry::looks_like_rate_limit(&err_str);
                     let venue_bo = telemetry.record_pair_error(p_venue, h_venue, &err_str, now_ms);
-                    slot_retry_after_ms[idx] = now_ms.saturating_add(venue_bo.min(1_000));
+                    let still_residual = coords[idx]
+                        .confirmed_unplanned_residual_since_ms()
+                        .is_some();
+                    slot_retry_after_ms[idx] =
+                        now_ms.saturating_add(venue_bo.min(if still_residual { 5 } else { 1_000 }));
+                    if still_residual {
+                        residual_retry_yield = true;
+                    }
                     tracing::warn!(
                         pair_id = %coords[idx].config().pair_id,
                         venue_cooldown_ms = venue_bo,
@@ -573,7 +590,8 @@ where
             consecutive_step_err = 0;
         }
 
-        let rec_tick = if urgent_reservice {
+        let any_residual_now = reconcile::has_confirmed_residual(&coords);
+        let rec_tick = if urgent_reservice || residual_retry_yield || any_residual_now {
             reconcile::ReconcileLoopTick {
                 urgent_imbalance: false,
                 resumed_clean_completion: false,
@@ -604,41 +622,7 @@ where
         let resumed_clean_completion = rec_tick.resumed_clean_completion;
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
             last_heartbeat = Instant::now();
-            let open_slots = coords
-                .iter()
-                .filter(|c| !c.core().inv_primary().is_zero() || !c.core().inv_hedge().is_zero())
-                .count();
-            let open_notional_usd: f64 = coords
-                .iter()
-                .map(PairBasisCoordinator::open_notional_usd)
-                .sum();
-            let sum_u64 = |f: fn(&PairBasisMetrics) -> u64| -> u64 {
-                coords.iter().map(|c| f(c.metrics())).sum()
-            };
-            let est_fees: f64 = coords.iter().map(|c| c.metrics().total_est_fees_usd).sum();
-            tracing::info!(
-                portfolio_id,
-                pair_count = coords.len(),
-                draining,
-                open_slots,
-                open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
-                equity_usd = (telemetry.total_equity_usd() * 100.0).round() / 100.0,
-                available_margin_usd =
-                    (telemetry.total_available_margin_usd() * 100.0).round() / 100.0,
-                ticks = sum_u64(|m| m.ticks),
-                book_errs = sum_u64(|m| m.book_errors),
-                signals_enter = sum_u64(|m| m.signals_enter),
-                signals_exit = sum_u64(|m| m.signals_exit),
-                executed_entries = sum_u64(|m| m.executed_entries),
-                executed_exits = sum_u64(|m| m.executed_exits),
-                passive_exit_fills = sum_u64(|m| m.passive_exit_fills),
-                passive_exit_ioc_bypasses = sum_u64(|m| m.passive_exit_ioc_bypasses),
-                timeout_exit_deferrals = sum_u64(|m| m.timeout_exit_deferrals),
-                total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
-                orphan_unwinds = sum_u64(|m| m.orphan_unwinds),
-                cooldown_blocks = sum_u64(|m| m.cooldown_blocks),
-                "pair_basis_portfolio_heartbeat"
-            );
+            telemetry.log_heartbeat(portfolio_id, draining, &coords);
         }
         telemetry.maybe_emit_snapshot(&coords);
         if urgent_reservice
@@ -648,7 +632,11 @@ where
         {
             continue;
         }
-        let sleep_ms = opts.poll_ms.max(extra_backoff_ms);
+        let sleep_ms = if residual_retry_yield || any_residual_now {
+            opts.poll_ms.min(5)
+        } else {
+            opts.poll_ms.max(extra_backoff_ms)
+        };
         telemetry::sleep_interruptible(&shutdown, sleep_ms).await;
     };
 

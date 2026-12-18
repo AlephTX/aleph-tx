@@ -34,7 +34,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         second_book: &NormalizedLegBook,
         primary_price_scale: Decimal,
         effective_exit_bp: f64,
-    ) -> Decimal {
+    ) -> Option<Decimal> {
         let first_ref = if first_buy {
             first_book.ask_px
         } else {
@@ -63,22 +63,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         first_leg: LegRole,
         first_buy: bool,
         qty: Decimal,
+        passive_px: Decimal,
         reduce_only: bool,
-        first_book: &NormalizedLegBook,
-        second_book: &NormalizedLegBook,
         primary_price_scale: Decimal,
         effective_exit_bp: f64,
         now_ms: u64,
         sample_now: &impl Fn() -> u64,
     ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>)> {
-        let passive_px = self.passive_leg1_wire_price(
-            first_leg,
-            first_buy,
-            first_book,
-            second_book,
-            primary_price_scale,
-            effective_exit_bp,
-        );
         let initial = self
             .dispatch_leg(
                 first_leg,

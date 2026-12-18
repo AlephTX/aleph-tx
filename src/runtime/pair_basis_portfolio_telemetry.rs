@@ -561,6 +561,48 @@ impl PortfolioTelemetry {
         self.emit_snapshot_now(coords);
     }
 
+    pub(super) fn log_heartbeat<P: VenuePort, H: VenuePort>(
+        &self,
+        portfolio_id: &str,
+        draining: bool,
+        coords: &[PairBasisCoordinator<P, H>],
+    ) {
+        let open_slots = coords
+            .iter()
+            .filter(|c| !c.core().inv_primary().is_zero() || !c.core().inv_hedge().is_zero())
+            .count();
+        let open_notional_usd: f64 = coords
+            .iter()
+            .map(PairBasisCoordinator::open_notional_usd)
+            .sum();
+        let sum_u64 = |f: fn(&crate::strategy::pair_basis::PairBasisMetrics) -> u64| -> u64 {
+            coords.iter().map(|c| f(c.metrics())).sum()
+        };
+        let est_fees: f64 = coords.iter().map(|c| c.metrics().total_est_fees_usd).sum();
+        tracing::info!(
+            portfolio_id,
+            pair_count = coords.len(),
+            draining,
+            open_slots,
+            open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
+            equity_usd = (self.total_equity_usd() * 100.0).round() / 100.0,
+            available_margin_usd = (self.total_available_margin_usd() * 100.0).round() / 100.0,
+            ticks = sum_u64(|m| m.ticks),
+            book_errs = sum_u64(|m| m.book_errors),
+            signals_enter = sum_u64(|m| m.signals_enter),
+            signals_exit = sum_u64(|m| m.signals_exit),
+            executed_entries = sum_u64(|m| m.executed_entries),
+            executed_exits = sum_u64(|m| m.executed_exits),
+            passive_exit_fills = sum_u64(|m| m.passive_exit_fills),
+            passive_exit_ioc_bypasses = sum_u64(|m| m.passive_exit_ioc_bypasses),
+            timeout_exit_deferrals = sum_u64(|m| m.timeout_exit_deferrals),
+            total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
+            orphan_unwinds = sum_u64(|m| m.orphan_unwinds),
+            cooldown_blocks = sum_u64(|m| m.cooldown_blocks),
+            "pair_basis_portfolio_heartbeat"
+        );
+    }
+
     pub(super) async fn finish<P: VenuePort, H: VenuePort>(
         &mut self,
         coords: &[PairBasisCoordinator<P, H>],

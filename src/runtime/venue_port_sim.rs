@@ -310,6 +310,19 @@ impl VenuePort for SimVenuePort {
         (now_ms.saturating_sub(book.receipt_ms) <= max_age).then_some(book)
     }
 
+    fn try_read_local_book_nonblocking(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        let mut g = self.inner.lock();
+        if let Some(max_age) = g.max_fast_book_age_ms {
+            g.last_book_now_ms = Some(now_ms);
+            let book = g.book.clone()?;
+            return (now_ms.saturating_sub(book.receipt_ms) <= max_age).then_some(book);
+        }
+        let book = g.book.clone()?;
+        g.book_queries += 1;
+        g.last_book_now_ms = Some(now_ms);
+        Some(book)
+    }
+
     fn has_fast_terminal_feed(&self) -> bool {
         self.inner.lock().fast_terminal_push
     }
@@ -495,6 +508,10 @@ impl VenuePort for SimVenuePort {
             r.canceled = true;
         }
         Ok(canceled)
+    }
+
+    fn has_price_quantizer(&self) -> bool {
+        self.inner.lock().tick_size.is_some()
     }
 
     fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {

@@ -363,6 +363,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             regime,
             fx: fx_quote,
         } = decision;
+        let (primary_price_scale, fx_entry_blocked_reason, eval_primary) =
+            match self.resolve_eval_primary_with_residual_guard(now_ms, fx_quote, &raw_primary)? {
+                entry::ResolvedPrimaryBook::Ready {
+                    scale,
+                    fx_entry_blocked_reason,
+                    eval_primary,
+                } => (scale, fx_entry_blocked_reason, eval_primary),
+                entry::ResolvedPrimaryBook::Early(early) => return Ok(early),
+            };
         let admission = metrics::admit_raw_books(
             self.core.config(),
             now_ms,
@@ -370,16 +379,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &hedge_book,
             &mut self.book_order,
         );
-        let (primary_price_scale, fx_entry_blocked_reason) = self.cfg.resolve_fx_scale(
-            self.audit.requires_cross_stablecoin_peg,
-            fx_quote,
-            now_ms,
-        )?;
-        let eval_primary = if primary_price_scale == Decimal::ONE {
-            raw_primary.clone()
-        } else {
-            scale_book_prices(&raw_primary, primary_price_scale)?
-        };
 
         metrics::record_trusted_book_observation(
             self.core.config(),

@@ -8,14 +8,23 @@ use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, VenueMarketSpec, VenueOrderStatus, VenuePort,
 };
-use crate::strategy::basis_core::{BasisCoreAction, NormalizedLegBook, quantize_step_qty};
+use crate::strategy::basis_core::{
+    BasisCoreAction, NormalizedLegBook, quantize_step_qty, shared_step_lcm,
+};
 use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::{PairStepOutcome, protective_unwind_price};
 use anyhow::Result;
 use rust_decimal::Decimal;
 #[cfg(test)]
-use slices::{MAX_CAP_COMPLIANT_SLICES, SlicePlan, leg_min_step_floors};
-use slices::{SlicePlanRequest, is_slice_venue_legal, leg_usd_prices, plan_cap_compliant_slices};
+use slices::{
+    MAX_CAP_COMPLIANT_SLICES, SlicePlan, is_steps_completable, leg_min_step_floors,
+    min_completable_steps_at_or_above,
+};
+use slices::{
+    SlicePlanRequest, adjust_clipped_single_reduce_qty, build_pair_step_down_candidates,
+    decimal_from_finite_f64, is_request_completable, is_slice_venue_legal, leg_usd_prices,
+    plan_cap_compliant_slices,
+};
 
 pub(super) enum CappedDispatchOutcome {
     Done {
@@ -80,6 +89,7 @@ impl CappedDispatchOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ForeseeablePairArgs<'a> {
     pub(super) first_leg: LegRole,
     pub(super) first_buy: bool,
@@ -87,6 +97,7 @@ pub(super) struct ForeseeablePairArgs<'a> {
     pub(super) qty: Decimal,
     pub(super) first_wire_px: Decimal,
     pub(super) second_px: Decimal,
+    pub(super) first_book: &'a NormalizedLegBook,
     pub(super) second_book: &'a NormalizedLegBook,
     pub(super) reduce_only: bool,
     pub(super) primary_price_scale: Decimal,
@@ -112,12 +123,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         leg: LegRole,
         raw_px: Decimal,
         is_buy: bool,
-    ) -> Decimal {
-        let quantized = match leg {
-            LegRole::Primary => self.primary.quantize_limit_price(raw_px, is_buy),
-            LegRole::Hedge => self.hedge.quantize_limit_price(raw_px, is_buy),
+    ) -> Option<Decimal> {
+        if raw_px <= Decimal::ZERO {
+            return None;
+        }
+        let (has_q, quantized) = match leg {
+            LegRole::Primary => (
+                self.primary.has_price_quantizer(),
+                self.primary.quantize_limit_price(raw_px, is_buy),
+            ),
+            LegRole::Hedge => (
+                self.hedge.has_price_quantizer(),
+                self.hedge.quantize_limit_price(raw_px, is_buy),
+            ),
         };
-        quantized.unwrap_or(raw_px)
+        if has_q {
+            quantized.filter(|p| *p > Decimal::ZERO)
+        } else {
+            quantized.filter(|p| *p > Decimal::ZERO).or(Some(raw_px))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -170,9 +194,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         is_slice_venue_legal(qty, leg_pos, &req)
     }
 
-    /// Pre-Leg-1 check verifying that Leg-1 (IOC or passive `PostOnly`) and the foreseeable Leg-2
-    /// order at both `second_px` and (for exits) `protective_unwind_price` are completely legal
-    /// under quantized wire prices, `max_order_usd`, venue minimums, and live leg positions.
+    /// Pre-Leg-1 check verifying that Leg-1 (IOC or passive `PostOnly`), the foreseeable Leg-2
+    /// hedge, and the foreseeable orphan-unwind order (on `second_leg` for exits, or `first_leg`
+    /// for entries/scale-ins) are all completely legal under quantized wire prices, `max_order_usd`,
+    /// venue minimums, and live leg positions.
     pub(super) fn foreseeable_pair_legs_feasible(&self, args: ForeseeablePairArgs<'_>) -> bool {
         if !self.is_leg_single_slice_legal(
             args.first_leg,
@@ -192,7 +217,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         let second_pos = self.leg_position(second_leg);
         let check_second = |raw_px: Decimal| -> bool {
-            let wire_px = self.quantize_leg_limit_price(second_leg, raw_px, args.second_buy);
+            let Some(wire_px) = self.quantize_leg_limit_price(second_leg, raw_px, args.second_buy)
+            else {
+                return false;
+            };
             let req = self.build_slice_plan_request(
                 second_leg,
                 hedge_qty,
@@ -208,17 +236,154 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             return false;
         }
         if args.reduce_only {
-            let unwind_px = protective_unwind_price(
+            let Ok(unwind_px) = protective_unwind_price(
                 args.second_book,
                 args.second_buy,
                 self.cfg.orphan_unwind_slippage_bps,
-            )
-            .unwrap_or(args.second_px);
+            ) else {
+                return false;
+            };
             if !check_second(unwind_px) {
+                return false;
+            }
+        } else {
+            let Ok(unwind_px) = protective_unwind_price(
+                args.first_book,
+                !args.first_buy,
+                self.cfg.orphan_unwind_slippage_bps,
+            ) else {
+                return false;
+            };
+            let Some(unwind_wire_px) =
+                self.quantize_leg_limit_price(args.first_leg, unwind_px, !args.first_buy)
+            else {
+                return false;
+            };
+            let post_leg1_pos = self.leg_position(args.first_leg)
+                + if args.first_buy { args.qty } else { -args.qty };
+            let unwind_req = self.build_slice_plan_request(
+                args.first_leg,
+                args.qty,
+                post_leg1_pos,
+                !args.first_buy,
+                true,
+                unwind_wire_px,
+                args.primary_price_scale,
+            );
+            if !plan_cap_compliant_slices(unwind_req).is_ok_and(|plan| plan.complete) {
                 return false;
             }
         }
         true
+    }
+
+    /// Resolve the largest `shared_step`-aligned quantity `<= args.qty` that satisfies BOTH
+    /// `BasisCoreEngine` pair constraints AND [`Self::foreseeable_pair_legs_feasible`], preventing
+    /// wire tick rounding or edge-bound limit widening from deadlocking hard time-stop exits or
+    /// needlessly dropping profitable entries.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_feasible_pair_qty(
+        &self,
+        args: ForeseeablePairArgs<'_>,
+        direction_primary_buy: bool,
+        eval_primary: &NormalizedLegBook,
+        hedge_book: &NormalizedLegBook,
+        eval_primary_limit: Decimal,
+        hedge_limit: Decimal,
+    ) -> Option<Decimal> {
+        if self.foreseeable_pair_legs_feasible(args) {
+            return Some(args.qty);
+        }
+        let shared_step =
+            shared_step_lcm(self.cfg.primary.step_size, self.cfg.hedge.step_size).ok()?;
+        let cap = decimal_from_finite_f64(self.cfg.max_order_usd).filter(|c| *c > Decimal::ZERO)?;
+        let mut cap_bound = args.qty.checked_sub(shared_step)?;
+        let tighten = |bound: &mut Decimal, leg: LegRole, wire_px: Decimal| {
+            let (cap_px_usd, _) = leg_usd_prices(leg, wire_px, args.primary_price_scale);
+            if cap_px_usd > Decimal::ZERO
+                && let Some(raw) = cap.checked_div(cap_px_usd)
+                && let Ok(q) = quantize_step_qty(raw, shared_step)
+                && q < *bound
+            {
+                *bound = q;
+            }
+        };
+        tighten(&mut cap_bound, args.first_leg, args.first_wire_px);
+        let second_leg = args.first_leg.other();
+        if let Some(sec_wire) =
+            self.quantize_leg_limit_price(second_leg, args.second_px, args.second_buy)
+        {
+            tighten(&mut cap_bound, second_leg, sec_wire);
+        }
+        if args.reduce_only
+            && let Ok(u_px) = protective_unwind_price(
+                args.second_book,
+                args.second_buy,
+                self.cfg.orphan_unwind_slippage_bps,
+            )
+            && let Some(u_wire) = self.quantize_leg_limit_price(second_leg, u_px, args.second_buy)
+        {
+            tighten(&mut cap_bound, second_leg, u_wire);
+        } else if !args.reduce_only
+            && let Ok(u_px) = protective_unwind_price(
+                args.first_book,
+                !args.first_buy,
+                self.cfg.orphan_unwind_slippage_bps,
+            )
+            && let Some(u_wire) =
+                self.quantize_leg_limit_price(args.first_leg, u_px, !args.first_buy)
+        {
+            tighten(&mut cap_bound, args.first_leg, u_wire);
+        }
+
+        let core_ok = |cand: Decimal| -> bool {
+            if args.reduce_only {
+                self.core
+                    .validate_exit_qty(
+                        cand,
+                        (eval_primary, hedge_book),
+                        direction_primary_buy,
+                        (eval_primary_limit, hedge_limit),
+                    )
+                    .is_ok()
+            } else {
+                self.core.entry_qty_ok(
+                    cand,
+                    (eval_primary, hedge_book),
+                    direction_primary_buy,
+                    (eval_primary_limit, hedge_limit),
+                )
+            }
+        };
+        let exit_rem_target = if args.reduce_only {
+            let rem_min = |s: &VenueMarketSpec| {
+                if s.venue.supports_reduce_only_sub_min_size_full_close() {
+                    s.step_size
+                } else {
+                    s.min_order_size
+                }
+            };
+            let min_rem = rem_min(&self.cfg.primary).max(rem_min(&self.cfg.hedge));
+            let inv_min = self
+                .core
+                .inv_primary()
+                .abs()
+                .min(self.core.inv_hedge().abs());
+            (inv_min > min_rem)
+                .then(|| quantize_step_qty(inv_min - min_rem, shared_step).ok())
+                .flatten()
+        } else {
+            None
+        };
+        let candidates =
+            build_pair_step_down_candidates(args.qty, shared_step, cap_bound, exit_rem_target);
+        for cand in candidates {
+            let cand_args = ForeseeablePairArgs { qty: cand, ..args };
+            if core_ok(cand) && self.foreseeable_pair_legs_feasible(cand_args) {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     /// Dispatch a Leg-2 hedge, orphan-unwind, or single-leg emergency reduction across one or more
@@ -239,7 +404,21 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         uncertain_fallback_reason: &'static str,
     ) -> std::result::Result<CappedDispatchOutcome, (anyhow::Error, Decimal, Option<Decimal>, u64)>
     {
-        let wire_px = self.quantize_leg_limit_price(leg, raw_limit_px, is_buy);
+        let Some(wire_px) = self.quantize_leg_limit_price(leg, raw_limit_px, is_buy) else {
+            if matches!(purpose, OrderPurpose::Hedge) {
+                return Ok(CappedDispatchOutcome::Done {
+                    filled: Decimal::ZERO,
+                    avg_px: None,
+                    post_ms: initial_dispatch_ms,
+                });
+            }
+            return Ok(CappedDispatchOutcome::HaltedRisk {
+                reason: format!("{}:limit_price_quantize_failed", leg.as_str()),
+                filled: Decimal::ZERO,
+                avg_px: None,
+                post_ms: initial_dispatch_ms,
+            });
+        };
         let plan_req = self.build_slice_plan_request(
             leg,
             total_qty,
@@ -333,13 +512,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 break;
             }
         }
-        if matches!(purpose, OrderPurpose::Unwind) && acc_filled < total_qty {
+        if matches!(purpose, OrderPurpose::Unwind) && (total_qty - acc_filled) > self.dust_qty {
             let rem_req = SlicePlanRequest {
                 total_qty: total_qty - acc_filled,
                 leg_pos: remaining_leg_pos,
                 ..plan_req
             };
-            if plan_cap_compliant_slices(rem_req).is_err() {
+            if !is_request_completable(rem_req) {
                 return Ok(CappedDispatchOutcome::HaltedRisk {
                     reason: format!("{}:no_feasible_cap_compliant_slice", leg.as_str()),
                     filled: acc_filled,
@@ -387,37 +566,32 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             decision_now().max(now_ms.saturating_add(elapsed))
         };
         let leg_pos = self.leg_position(leg);
-        let wire_px = self.quantize_leg_limit_price(leg, limit_price, is_buy);
-        let mut target_qty = qty;
-        let (step_size, min_order_size, full_close_exempt) = {
-            let spec = self.leg_spec(leg);
-            (
-                spec.step_size,
-                spec.min_order_size,
-                spec.venue.supports_reduce_only_sub_min_size_full_close(),
-            )
-        };
-        if !full_close_exempt && target_qty < leg_pos.abs() {
-            let rem = (leg_pos.abs() - target_qty).max(Decimal::ZERO);
-            if rem > self.dust_qty && rem < min_order_size && leg_pos.abs() > min_order_size {
-                let stepped = quantize_step_qty(leg_pos.abs() - min_order_size, step_size)
-                    .unwrap_or(Decimal::ZERO);
-                let step_req = self.build_slice_plan_request(
-                    leg,
-                    stepped,
-                    leg_pos,
-                    is_buy,
-                    true,
-                    wire_px,
-                    primary_price_scale,
-                );
-                if stepped > Decimal::ZERO
-                    && plan_cap_compliant_slices(step_req).is_ok_and(|p| p.complete)
-                {
-                    target_qty = stepped;
-                }
+        let Some(wire_px) = self.quantize_leg_limit_price(leg, limit_price, is_buy) else {
+            self.core.clear_undispatched_in_flight();
+            if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
+                self.core.check_unplanned_residual_adl_halt(now_ms)
+            {
+                self.halted = true;
+                return Ok(PairStepOutcome::HaltedRisk { reason });
             }
-        }
+            return Ok(PairStepOutcome::Hold {
+                reason: format!("{}:limit_price_quantize_failed", leg.as_str()),
+            });
+        };
+        let reducible_abs = (self.core.inv_primary() + self.core.inv_hedge())
+            .abs()
+            .min(leg_pos.abs());
+        let base_req = self.build_slice_plan_request(
+            leg,
+            qty,
+            leg_pos,
+            is_buy,
+            true,
+            wire_px,
+            primary_price_scale,
+        );
+        let target_qty =
+            adjust_clipped_single_reduce_qty(qty, reducible_abs, self.dust_qty, base_req);
         let out = self
             .dispatch_cap_compliant_slices(
                 leg,

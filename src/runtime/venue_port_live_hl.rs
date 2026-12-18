@@ -620,7 +620,19 @@ impl VenuePort for HyperliquidLivePort {
             time_in_force: tif,
             client_order_id: Some(cloid),
         };
-        let norm = self.market.asset.normalize_order(raw_order)?;
+        let norm = match self.market.asset.normalize_order(raw_order) {
+            Ok(n) => n,
+            Err(err) => {
+                return Ok(VenueOrderResult {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: None,
+                    status: VenueOrderStatus::Rejected,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: None,
+                    reason: Some(format!("hl_local_normalize_failed:{err}")),
+                });
+            }
+        };
         if norm.size <= Decimal::ZERO {
             return Ok(VenueOrderResult {
                 client_order_id: req.client_order_id.clone(),
@@ -681,6 +693,10 @@ impl VenuePort for HyperliquidLivePort {
 
     async fn cancel_all_since(&self, now_ms: u64, min_fresh_at: Instant) -> Result<usize> {
         self.cancel_market(Some((now_ms, min_fresh_at))).await
+    }
+
+    fn has_price_quantizer(&self) -> bool {
+        true
     }
 
     fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {

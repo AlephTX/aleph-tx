@@ -152,6 +152,14 @@ impl VenuePort for ShmBookPort {
     async fn cancel_all(&self) -> Result<usize> {
         bail!("ShmBookPort is read-only market data and cannot cancel orders")
     }
+
+    fn has_fast_book_feed(&self) -> bool {
+        true
+    }
+
+    fn try_read_fast_book(&self, _now_ms: u64) -> Option<NormalizedLegBook> {
+        self.try_read_sync().ok()
+    }
 }
 
 enum RestBackend {
@@ -482,5 +490,15 @@ impl VenuePort for HybridBookPort {
 
     async fn cancel_all(&self) -> Result<usize> {
         self.rest.cancel_all().await
+    }
+
+    fn has_fast_book_feed(&self) -> bool {
+        self.shm.is_some()
+    }
+
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        let shm = self.shm.as_ref()?;
+        let book = shm.try_read_sync().ok()?;
+        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
     }
 }

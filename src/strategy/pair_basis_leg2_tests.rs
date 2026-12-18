@@ -356,7 +356,32 @@ fn property_oracle_50k_slice_plans_are_exact_if_and_only_if() {
                 } else {
                     assert!(sum < total_qty);
                     let m = (total_steps / exp_partial_steps).min(MAX_CAP_COMPLIANT_SLICES as u128);
-                    let exp_cover = total_steps.min(m * exp_max_steps);
+                    let mut exp_cover = total_steps.min(m * exp_max_steps);
+                    let rem = total_steps.saturating_sub(exp_cover);
+                    if rem > 0
+                        && !is_steps_completable(
+                            rem,
+                            exp_max_steps,
+                            exp_partial_steps,
+                            exp_final_steps,
+                        )
+                        && let Some(target_rem) = min_completable_steps_at_or_above(
+                            rem,
+                            exp_max_steps,
+                            exp_partial_steps,
+                            exp_final_steps,
+                        )
+                        && total_steps > target_rem
+                    {
+                        let safe_cover = total_steps - target_rem;
+                        let safe_k = safe_cover.div_ceil(exp_max_steps);
+                        if safe_k > 0
+                            && safe_k <= MAX_CAP_COMPLIANT_SLICES as u128
+                            && safe_k * exp_partial_steps <= safe_cover
+                        {
+                            exp_cover = safe_cover;
+                        }
+                    }
                     assert_eq!(sum, (Decimal::from(exp_cover) * step_size).normalize());
                     prefix_count += 1;
                 }
@@ -384,3 +409,6 @@ mod e2e;
 
 #[path = "pair_basis_leg2_carbon_tests.rs"]
 mod carbon_r1;
+
+#[path = "pair_basis_hardening_tests.rs"]
+mod hardening;

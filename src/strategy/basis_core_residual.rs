@@ -7,6 +7,38 @@ use super::{
     ResidualRecoveryPolicy, ToPrimitive, protective_limit, quantize_step_qty,
 };
 use crate::strategy::tail_risk::{AdlDeltaAction, NetDeltaSnapshot, evaluate_adl_delta_breaker};
+use rust_decimal::RoundingStrategy;
+
+fn ceil_step_for_notional(
+    min_order_notional_usd: f64,
+    cons_px: Decimal,
+    step_size: Decimal,
+) -> Option<Decimal> {
+    if !min_order_notional_usd.is_finite()
+        || min_order_notional_usd <= 0.0
+        || cons_px <= Decimal::ZERO
+        || step_size <= Decimal::ZERO
+    {
+        return Some(step_size);
+    }
+    let min_ntl = Decimal::try_from(min_order_notional_usd).ok()?;
+    let step_ntl = cons_px
+        .checked_mul(step_size)
+        .filter(|v| *v > Decimal::ZERO)?;
+    let mut units = min_ntl
+        .checked_div(step_ntl)?
+        .round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity)
+        .to_u128()?
+        .max(1);
+    for _ in 0..8 {
+        let q = Decimal::from(units).checked_mul(step_size)?;
+        if q.checked_mul(cons_px).is_some_and(|n| n >= min_ntl) {
+            return Some(q.normalize());
+        }
+        units = units.checked_add(1)?;
+    }
+    None
+}
 
 impl BasisCoreEngine {
     pub(super) fn classify_residual_block_reason(
@@ -127,24 +159,86 @@ impl BasisCoreEngine {
             return None;
         }
         let mut qty = quantize_step_qty(raw_qty, step_size).ok()?;
-        // Mirror `size_paired_exit_qty`: when `max_order_usd` clipped below `eff_and_vis` on a
-        // reduce-only close, step down cleanly if leaving a non-exempt sub-min-lot stub would
-        // deadlock subsequent single-leg reductions until the 200 ms ADL halt.
-        if cap_qty < eff_and_vis && qty > Decimal::ZERO && reduce_only_full {
-            let inv_abs = leg_pos.abs();
-            let rem = (inv_abs - qty).max(Decimal::ZERO);
-            let min_rem = if full_close_exempt {
-                step_size
+        // Whenever `qty` is clipped below `eff_abs_delta` (by either `max_order_usd` or visible
+        // book depth) on a reduce-only recovery, evaluate the ACTUAL remaining net delta
+        // `rem_delta = eff_abs_delta - qty` against the post-fill leg position so neither
+        // single-leg nor dual-open partial-ADL residuals strand an unclosable stub on Tick 2.
+        let rem_delta = (eff_abs_delta - qty).max(Decimal::ZERO);
+        if qty > Decimal::ZERO && reduce_only_full && rem_delta > self.dust_qty {
+            let rem_leg_abs = (leg_pos.abs() - qty).max(Decimal::ZERO);
+            let rem_leg_pos = if leg_pos.is_sign_negative() {
+                -rem_leg_abs
             } else {
-                min_order_size
+                rem_leg_abs
             };
-            if rem > self.dust_qty && rem < min_rem && inv_abs > min_rem {
-                let stepped =
-                    quantize_step_qty(inv_abs - min_rem, step_size).unwrap_or(Decimal::ZERO);
-                if stepped >= min_order_size
-                    && self.residual_qty_ok(stepped, leg_pos, true, cons_px, min_order_notional_usd)
-                {
-                    qty = stepped;
+            let rem_q = quantize_step_qty(rem_delta, step_size).unwrap_or(Decimal::ZERO);
+            let rem_exempt = is_exempt_full_close_sub_min_size(
+                full_close_exempt,
+                true,
+                is_buy,
+                rem_q,
+                rem_leg_pos,
+                step_size,
+            );
+            let rem_legal = rem_q > Decimal::ZERO
+                && (rem_exempt || rem_q >= min_order_size)
+                && self.residual_qty_ok(rem_q, rem_leg_pos, true, cons_px, min_order_notional_usd);
+            if !rem_legal {
+                let final_is_full_close = (leg_pos.abs() - eff_abs_delta) <= self.dust_qty;
+                let size_floor = if full_close_exempt && final_is_full_close {
+                    step_size
+                } else {
+                    min_order_size
+                };
+                let ntl_floor = if final_is_full_close {
+                    step_size
+                } else {
+                    ceil_step_for_notional(min_order_notional_usd, cons_px, step_size)
+                        .unwrap_or(eff_abs_delta)
+                };
+                let min_rem = size_floor.max(ntl_floor);
+                if eff_abs_delta > min_rem {
+                    let stepped = quantize_step_qty(eff_abs_delta - min_rem, step_size)
+                        .unwrap_or(Decimal::ZERO);
+                    let new_rem_abs = (leg_pos.abs() - stepped).max(Decimal::ZERO);
+                    let new_rem_pos = if leg_pos.is_sign_negative() {
+                        -new_rem_abs
+                    } else {
+                        new_rem_abs
+                    };
+                    let new_rem_q =
+                        quantize_step_qty((eff_abs_delta - stepped).max(Decimal::ZERO), step_size)
+                            .unwrap_or(Decimal::ZERO);
+                    let new_rem_exempt = is_exempt_full_close_sub_min_size(
+                        full_close_exempt,
+                        true,
+                        is_buy,
+                        new_rem_q,
+                        new_rem_pos,
+                        step_size,
+                    );
+                    if stepped > Decimal::ZERO
+                        && stepped < qty
+                        && stepped >= min_order_size
+                        && self.residual_qty_ok(
+                            stepped,
+                            leg_pos,
+                            true,
+                            cons_px,
+                            min_order_notional_usd,
+                        )
+                        && new_rem_q > Decimal::ZERO
+                        && (new_rem_exempt || new_rem_q >= min_order_size)
+                        && self.residual_qty_ok(
+                            new_rem_q,
+                            new_rem_pos,
+                            true,
+                            cons_px,
+                            min_order_notional_usd,
+                        )
+                    {
+                        qty = stepped;
+                    }
                 }
             }
         }

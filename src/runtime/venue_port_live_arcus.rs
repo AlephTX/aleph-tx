@@ -284,6 +284,12 @@ impl ArcusLivePort {
         );
         let mut spec = spec;
         hydrate_spec_sizing(&mut spec, market.step_size, Some(market.min_order_size));
+        if let Some(min_ntl) = market.min_order_notional.to_f64()
+            && min_ntl.is_finite()
+            && min_ntl > 0.0
+        {
+            spec.min_order_notional_usd = spec.min_order_notional_usd.max(min_ntl);
+        }
         Ok(Self {
             spec,
             info,
@@ -592,6 +598,10 @@ impl VenuePort for ArcusLivePort {
 
     fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {
         effective_tick_size_at(price, self.market.tick_size, &self.market.tick_tiers).ok()
+    }
+
+    fn has_price_quantizer(&self) -> bool {
+        true
     }
 
     fn quantize_limit_price(&self, price: Decimal, is_buy: bool) -> Option<Decimal> {

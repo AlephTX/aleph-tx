@@ -276,6 +276,16 @@ impl VenuePort for BulkLivePort {
             req.tif
         );
         let px = quantize_price_for_tick(req.limit_price, self.tick_size, req.is_buy);
+        if px <= Decimal::ZERO {
+            return Ok(VenueOrderResult {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: None,
+                status: VenueOrderStatus::Rejected,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: None,
+                reason: Some("quantized_price_zero".to_owned()),
+            });
+        }
         let qty = quantize_qty_for_step(req.qty, self.step_size);
         if qty <= Decimal::ZERO {
             return Ok(VenueOrderResult {
@@ -325,6 +335,10 @@ impl VenuePort for BulkLivePort {
 
     async fn cancel_all_since(&self, now_ms: u64, min_fresh_at: Instant) -> Result<usize> {
         self.cancel_market(Some((now_ms, min_fresh_at))).await
+    }
+
+    fn has_price_quantizer(&self) -> bool {
+        self.tick_size > Decimal::ZERO
     }
 
     fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
@@ -534,14 +548,43 @@ mod tests {
         assert_eq!(actual.limit_price, Decimal::from(100));
         assert!(actual.reduce_only);
 
-        let sent = captured.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        let wire = &sent[0]["actions"][0]["l"];
-        assert_eq!(wire["c"], "NVDA-USD");
-        assert_eq!(wire["b"], false);
-        assert_eq!(wire["px"], 100.0);
-        assert_eq!(wire["sz"], 1.23);
-        assert_eq!(wire["r"], true);
-        assert_eq!(wire["tif"], "IOC");
+        {
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let wire = &sent[0]["actions"][0]["l"];
+            assert_eq!(wire["c"], "NVDA-USD");
+            assert_eq!(wire["b"], false);
+            assert_eq!(wire["px"], 100.0);
+            assert_eq!(wire["sz"], 1.23);
+            assert_eq!(wire["r"], true);
+            assert_eq!(wire["tif"], "IOC");
+        }
+
+        // Sub-tick BUY quantizing to 0 MUST reject locally BEFORE before_send (zero journal intent).
+        let mut zero_px_journaled = false;
+        let zero_px_req = VenueOrderReq {
+            client_order_id: "bulk-zero-px".to_owned(),
+            is_buy: true,
+            qty: Decimal::new(100, 2),
+            limit_price: Decimal::new(2, 2), // < tick_size 0.05 -> quantizes to 0
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: false,
+        };
+        assert!(port.has_price_quantizer());
+        assert_eq!(
+            port.quantize_limit_price(zero_px_req.limit_price, true),
+            None
+        );
+        let zero_res = port
+            .submit_with_journal(&zero_px_req, &mut |_, _| {
+                zero_px_journaled = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(zero_res.status, VenueOrderStatus::Rejected);
+        assert_eq!(zero_res.reason.as_deref(), Some("quantized_price_zero"));
+        assert!(!zero_px_journaled, "zero quantized price must not journal");
+        assert_eq!(captured.lock().unwrap().len(), 1);
     }
 }

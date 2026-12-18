@@ -689,6 +689,9 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
+    fn has_price_quantizer(&self) -> bool {
+        !matches!(self, Self::Bulk(p) if !p.has_price_quantizer())
+    }
     fn quantize_limit_price(&self, price: Decimal, is_buy: bool) -> Option<Decimal> {
         match self {
             Self::Arcus(p) => p.quantize_limit_price(price, is_buy),
