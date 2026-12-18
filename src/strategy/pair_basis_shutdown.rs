@@ -689,6 +689,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 journal_ns,
             })?;
         }
+        if !self.cfg.dry_run {
+            self.core
+                .reconcile_positions(Decimal::ZERO, Decimal::ZERO, 0, 0, now_ms);
+        }
         Ok(())
     }
 }

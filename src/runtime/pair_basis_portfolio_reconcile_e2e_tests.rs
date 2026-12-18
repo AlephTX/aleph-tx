@@ -5,13 +5,14 @@ use crate::runtime::pair_basis_portfolio::{
     PortfolioRiskCaps, reconcile, run_guarded_portfolio_loop_with_caps, telemetry,
 };
 use crate::runtime::pair_basis_runner::{PairBasisRunOptions, run_guarded_pair_loop_with_clock};
-use crate::runtime::venue_port::adapters::SimVenuePort;
+use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{
     VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
-use crate::strategy::pair_basis::{FxQuote, PairStepOutcome};
-use aleph_domain::{Clock, SystemClock, VirtualClock};
+use crate::strategy::pair_basis::{FxQuote, PairBasisCoordinator, PairStepOutcome};
+use aleph_domain::{Clock, JournalNs, SystemClock, VirtualClock};
+use aleph_exec::journal::ExecutionJournal;
 use anyhow::Result;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -555,4 +556,181 @@ async fn r9ab_short_interval_full_sweeps_respect_cooldown_persist_429_and_preser
         )
     );
     assert_eq!(cp_sim.account_queries(), c_before + 1);
+}
+
+#[tokio::test]
+async fn r563_clean_shutdown_syncs_authoritative_flat_core_and_guards_unverified_and_dry_run() {
+    let qty = Decimal::new(1, 1);
+    let fx_one = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
+
+    // 1. Portfolio coalesced shutdown (no journal): halted slot externally flattened -> clean
+    // report MUST report authoritative zero instead of stale core inventory.
+    {
+        let mut coords = Vec::new();
+        let (mut p_halted, mut h_halted) = (None, None);
+        for i in 0..3 {
+            let pid = format!("r563_flat_{i}");
+            let cfg = mk_pair_cfg(
+                &pid,
+                VenueKind::Arcus,
+                &format!("S{i}-USD"),
+                VenueKind::TradeXyz,
+                &format!("xyz:S{i}"),
+            );
+            let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+            let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+            let mut c = PairBasisCoordinator::new(
+                cfg,
+                p.clone(),
+                h.clone(),
+                400.0,
+                utc_day_from_ms(T0),
+                None,
+            )
+            .unwrap();
+            if i == 1 {
+                p.set_position(qty);
+                p.set_book(l1_book(T0 + 25_000, 10_000, 10_002));
+                h.set_book(l1_book(T0 + 25_000, 10_000, 10_002));
+                p.push_outcome(SimOrderOutcome::UncertainTimeout);
+                c.reconcile_from_venues(T0 + 24_900).await.unwrap();
+                let _ = c
+                    .step_live(&VirtualClock::new(T0 + 25_000), fx_one, |_| None)
+                    .await
+                    .unwrap();
+                assert!(c.is_halted() && c.core().inv_primary() == qty);
+                // External operator flattens primary before shutdown account verification.
+                p.set_position(Decimal::ZERO);
+                p_halted = Some(p);
+                h_halted = Some(h);
+            }
+            coords.push(c);
+        }
+        let (reports, errs) =
+            reconcile::shutdown_and_verify_portfolio(&mut coords, None, || T0 + 30_000).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(reports.iter().all(|r| r.clean_shutdown_verified));
+        assert_eq!(reports[1].final_primary_position, "0");
+        assert_eq!(reports[1].final_hedge_position, "0");
+        assert!(coords[1].core().inv_primary().is_zero());
+        assert!(p_halted.unwrap().position().is_zero() && h_halted.unwrap().position().is_zero());
+    }
+
+    // 2. Journal-backed halted slot with ZERO unresolved intents -> CleanShutdown appended and
+    // core reconciled to zero; journal reopens cleanly.
+    {
+        let dir = std::env::temp_dir().join(format!("pb-r563-clean-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpath = dir.join("journal.jsonl");
+        let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        j.write_session_start(
+            "pair_basis",
+            "track02",
+            "r563_clean",
+            JournalNs(T0 * 1_000_000),
+        )
+        .unwrap();
+        let cfg = mk_pair_cfg(
+            "r563_jclean",
+            VenueKind::Arcus,
+            "JC-USD",
+            VenueKind::TradeXyz,
+            "xyz:JC",
+        );
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+        p.set_position(qty);
+        let mut c =
+            PairBasisCoordinator::new(cfg, p.clone(), h, 400.0, utc_day_from_ms(T0), Some(j))
+                .unwrap();
+        c.reconcile_from_venues(T0 + 100).await.unwrap();
+        assert_eq!(c.core().inv_primary(), qty);
+        // Simulate external flatten with no unresolved journal intent.
+        p.set_position(Decimal::ZERO);
+        c.verify_clean_shutdown(T0 + 200).await.unwrap();
+        assert!(c.core().inv_primary().is_zero() && c.core().inv_hedge().is_zero());
+        drop(c);
+        assert!(ExecutionJournal::open_and_check_restart(&jpath).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Journal-backed halted slot WITH unresolved intent -> fail-closed ShutdownUnverified,
+    // restart blocked, and stale core inventory MUST NOT be zeroed.
+    {
+        let dir = std::env::temp_dir().join(format!("pb-r563-unres-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpath = dir.join("journal.jsonl");
+        let mut j = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        j.write_session_start(
+            "pair_basis",
+            "track02",
+            "r563_unres",
+            JournalNs(T0 * 1_000_000),
+        )
+        .unwrap();
+        let cfg = mk_pair_cfg(
+            "r563_junres",
+            VenueKind::Arcus,
+            "JU-USD",
+            VenueKind::TradeXyz,
+            "xyz:JU",
+        );
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+        p.set_position(qty);
+        p.set_book(l1_book(T0 + 25_000, 10_000, 10_002));
+        h.set_book(l1_book(T0 + 25_000, 10_000, 10_002));
+        p.push_outcome(SimOrderOutcome::UncertainTimeout);
+        let mut c =
+            PairBasisCoordinator::new(cfg, p.clone(), h, 400.0, utc_day_from_ms(T0), Some(j))
+                .unwrap();
+        c.reconcile_from_venues(T0 + 24_900).await.unwrap();
+        let _ = c
+            .step_live(&VirtualClock::new(T0 + 25_000), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(c.is_halted() && c.core().inv_primary() == qty);
+        // Even if venue reports flat, unresolved journal intent MUST block CleanShutdown and keep core.
+        p.set_position(Decimal::ZERO);
+        let err = c.verify_clean_shutdown(T0 + 30_000).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unresolved_journal_intents:1"),
+            "{err}"
+        );
+        assert_eq!(c.core().inv_primary(), qty);
+        drop(c);
+        let reopen_err = ExecutionJournal::open_and_check_restart(&jpath)
+            .expect_err("unresolved shutdown must block restart");
+        let reopen_msg = format!("{reopen_err:#}");
+        assert!(
+            reopen_msg.contains("unresolved") || reopen_msg.contains("ShutdownUnverified"),
+            "{reopen_msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. dry_run=true does not mutate core inventory on clean shutdown verification.
+    {
+        let mut cfg = mk_pair_cfg(
+            "r563_dry",
+            VenueKind::Arcus,
+            "DR-USD",
+            VenueKind::TradeXyz,
+            "xyz:DR",
+        );
+        cfg.dry_run = true;
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+        p.set_position(qty);
+        h.set_position(-qty);
+        let mut c =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400.0, utc_day_from_ms(T0), None)
+                .unwrap();
+        c.reconcile_from_venues(T0 + 100).await.unwrap();
+        assert_eq!((c.core().inv_primary(), c.core().inv_hedge()), (qty, -qty));
+        p.set_position(Decimal::ZERO);
+        h.set_position(Decimal::ZERO);
+        c.verify_clean_shutdown(T0 + 200).await.unwrap();
+        assert_eq!((c.core().inv_primary(), c.core().inv_hedge()), (qty, -qty));
+    }
 }
