@@ -14,8 +14,8 @@ use super::super::{
     VenueOrderStatus, VenuePort,
 };
 use super::{
-    VerificationReads, classify_arcus_order_lookup, compute_arcus_order_vwap, env_val,
-    hydrate_spec_sizing, is_arcus_order_open, quantize_qty_for_step, terminal_arcus_order_fill,
+    VerificationReads, classify_arcus_order_lookup, env_val, hydrate_spec_sizing,
+    is_arcus_order_open, quantize_qty_for_step, terminal_arcus_order_fill,
 };
 use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
@@ -376,19 +376,15 @@ impl ArcusLivePort {
     }
 
     async fn resolve_fill_vwap(&self, order_id: &str, filled_qty: Decimal) -> Option<Decimal> {
-        if filled_qty <= Decimal::ZERO {
-            return None;
-        }
-        let win = HistoryWindow {
-            limit: Some(100),
-            ..HistoryWindow::default()
-        };
-        let fills = self
-            .info
-            .fills_scoped(&self.account, &win, Some(self.market.market_id))
-            .await
-            .ok()?;
-        compute_arcus_order_vwap(&fills, order_id, self.market.market_id, filled_qty)
+        vwap::resolve_fill_vwap(
+            &self.info,
+            &self.account,
+            self.market.market_id,
+            &self.spec.market,
+            order_id,
+            filled_qty,
+        )
+        .await
     }
 }
 
@@ -708,6 +704,13 @@ fn classify_arcus_submit_err(client_order_id: &str, err: anyhow::Error) -> Venue
     }
 }
 
+#[path = "venue_port_live_arcus_vwap.rs"]
+mod vwap;
+
 #[cfg(test)]
 #[path = "venue_port_live_arcus_verification_tests.rs"]
 mod verification_tests;
+
+#[cfg(test)]
+#[path = "venue_port_live_arcus_vwap_tests.rs"]
+mod vwap_tests;

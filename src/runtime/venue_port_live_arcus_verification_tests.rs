@@ -1,4 +1,5 @@
 use super::super::LiveVenuePort;
+use super::super::compute_arcus_order_vwap;
 use super::super::verification::tests::mock_exchange;
 use super::*;
 use serde_json::{Value, json};
