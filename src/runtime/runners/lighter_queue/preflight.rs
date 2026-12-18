@@ -11,7 +11,7 @@ use crate::runtime::app_harness::PreflightReport;
 use crate::runtime::runners::common_preflight::{
     ensure_lighter_standard_account, ensure_venue_flat_start, validate_l1_address_isolation,
 };
-use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_slot};
+use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_message};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
@@ -340,9 +340,12 @@ pub async fn run_canary_preflight(
     let shm_info = if cfg.shm_path.exists() {
         let path_str = cfg.shm_path.to_str().context("non-UTF8 shm_path")?;
         let mut reader = ShmReader::open(path_str, NUM_SYMBOLS)?;
-        let slots = reader.read_all_exchanges(cfg.arm.symbol_id);
         let check_now = clock.now_unix_ms();
-        let tgt = match decode_shm_slot(&slots, cfg.arm.target_exchange_id, cfg.arm.symbol_id) {
+        let tgt = match decode_shm_message(
+            reader.read_slot(cfg.arm.symbol_id, cfg.arm.target_exchange_id),
+            cfg.arm.target_exchange_id,
+            cfg.arm.symbol_id,
+        ) {
             ShmSlotDecode::Valid(t) => t,
             ShmSlotDecode::Empty | ShmSlotDecode::InvalidOrCrossed => {
                 bail!(
@@ -371,7 +374,7 @@ pub async fn run_canary_preflight(
             .iter()
             .filter(|&&ex| {
                 matches!(
-                    decode_shm_slot(&slots, ex, cfg.arm.symbol_id),
+                    decode_shm_message(reader.read_slot(cfg.arm.symbol_id, ex), ex, cfg.arm.symbol_id),
                     ShmSlotDecode::Valid(r)
                         if r.recv_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms)
                 )
@@ -413,4 +416,88 @@ pub async fn run_canary_preflight(
         "allowed_im_usd": allowed_im_usd,
         "shm": shm_info,
     }))
+}
+
+#[cfg(test)]
+mod shm_isolation_tests {
+    use super::super::live::read_shm_tick_into_oms;
+    use super::super::oms::{LighterQueueOms, TargetBookPoll};
+    use super::super::tests::sample_config;
+    use super::*;
+    use crate::config::{EXCH_ARCUS, EXCH_LIGHTER, EXCH_LIGHTER_ROBINHOOD, EXCH_TRADEXYZ};
+    use crate::shm_reader::{NUM_EXCHANGES, SHM_MAGIC_V12, ShmBboMessage};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn read_shm_tick_into_oms_ignores_unrelated_stuck_exchange_seqlocks() {
+        let dir = std::env::temp_dir().join(format!("lqm_shm_iso_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = sample_config(&dir);
+        cfg.arm.ref_exchange_ids = vec![EXCH_LIGHTER];
+        let path = dir.join("bbo.shm");
+        let (sid, now_ms, hdr) = (cfg.arm.symbol_id, 1_797_548_355_000_u64, NUM_SYMBOLS * 8);
+        let slot_sz = std::mem::size_of::<ShmBboMessage>();
+        let mut buf = vec![0_u8; hdr + NUM_SYMBOLS * NUM_EXCHANGES * slot_sz];
+        buf[hdr + 48..hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
+        for (exch, bid, ask) in [
+            (EXCH_LIGHTER, 500.0, 500.2),
+            (EXCH_LIGHTER_ROBINHOOD, 500.05, 500.15),
+        ] {
+            let msg = ShmBboMessage {
+                seqlock: 2,
+                msg_type: 1,
+                exchange_id: exch,
+                symbol_id: sid,
+                timestamp_ns: now_ms * 1_000_000,
+                bid_price: bid,
+                bid_size: 5.0,
+                ask_price: ask,
+                ask_size: 5.0,
+                _reserved: [0; 16],
+            };
+            let off = hdr + (usize::from(sid) * NUM_EXCHANGES + usize::from(exch)) * slot_sz;
+            // SAFETY: `ShmBboMessage` is a `#[repr(C)]` plain struct of size `slot_sz`.
+            let raw = unsafe {
+                std::slice::from_raw_parts((&msg as *const ShmBboMessage).cast::<u8>(), slot_sz)
+            };
+            buf[off..off + slot_sz].copy_from_slice(raw);
+        }
+        for stuck in [
+            0_usize,
+            1,
+            usize::from(EXCH_ARCUS),
+            usize::from(EXCH_TRADEXYZ),
+        ] {
+            let off = hdr + (usize::from(sid) * NUM_EXCHANGES + stuck) * slot_sz;
+            buf[off..off + 4].copy_from_slice(&1_u32.to_le_bytes());
+        }
+        std::fs::write(&path, &buf).unwrap();
+
+        let mut oms = LighterQueueOms::new(
+            cfg.arm.clone(),
+            cfg.max_price_band_bps,
+            cfg.max_venue_clock_skew_ms,
+            cfg.defense,
+        )
+        .unwrap();
+        let mut reader = ShmReader::open(path.to_str().unwrap(), NUM_SYMBOLS).unwrap();
+        let mut last_depth = 0_u64;
+        let t0 = Instant::now();
+        let (tgt, _) =
+            read_shm_tick_into_oms(&mut reader, None, &cfg, &mut oms, &mut last_depth, now_ms);
+        assert_eq!(reader.exhausted_spins(), 0);
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert!(matches!(tgt, TargetBookPoll::Valid(_)));
+
+        let tgt_off = hdr
+            + (usize::from(sid) * NUM_EXCHANGES + usize::from(EXCH_LIGHTER_ROBINHOOD)) * slot_sz;
+        buf[tgt_off..tgt_off + 4].copy_from_slice(&1_u32.to_le_bytes());
+        std::fs::write(&path, &buf).unwrap();
+        let mut reader2 = ShmReader::open(path.to_str().unwrap(), NUM_SYMBOLS).unwrap();
+        let (tgt2, _) =
+            read_shm_tick_into_oms(&mut reader2, None, &cfg, &mut oms, &mut last_depth, now_ms);
+        assert!(matches!(tgt2, TargetBookPoll::Empty));
+        assert_eq!(reader2.exhausted_spins(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

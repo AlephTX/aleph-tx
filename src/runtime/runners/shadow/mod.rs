@@ -365,12 +365,12 @@ pub enum ShmSlotDecode {
     Valid(ShmSlotData),
 }
 
-pub fn decode_shm_slot(
-    slots: &[(u8, ShmBboMessage); NUM_EXCHANGES],
+pub fn decode_shm_message(
+    slot: Option<ShmBboMessage>,
     exchange_id: u8,
     symbol_id: u16,
 ) -> ShmSlotDecode {
-    let Some((_, slot)) = slots.get(usize::from(exchange_id)).copied() else {
+    let Some(slot) = slot else {
         return ShmSlotDecode::Empty;
     };
     if slot.timestamp_ns == 0
@@ -400,6 +400,18 @@ pub fn decode_shm_slot(
         ask_sz: slot.ask_size,
         recv_ms,
     })
+}
+
+pub fn decode_shm_slot(
+    slots: &[(u8, ShmBboMessage); NUM_EXCHANGES],
+    exchange_id: u8,
+    symbol_id: u16,
+) -> ShmSlotDecode {
+    decode_shm_message(
+        slots.get(usize::from(exchange_id)).map(|&(_, slot)| slot),
+        exchange_id,
+        symbol_id,
+    )
 }
 
 pub fn run_check(track: TrackKind, config_path: &Path) -> Result<serde_json::Value> {

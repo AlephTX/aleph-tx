@@ -9,7 +9,7 @@
 //!     ZERO orders, rely on cancel-all + CancelLease, and fail closed.
 
 use super::venues::CanaryVenueApi;
-use super::{quantize_rh_hedge_params, read_shm_books_raw};
+use super::{quantize_rh_hedge_params, read_shm_book_raw};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{ArcusRhTurnoverConfig, OrderSide, VenueBook};
 use aleph_domain::Clock;
@@ -183,11 +183,11 @@ async fn resolve_emergency_bbo<C: Clock>(
     if cfg.shm_enabled
         && let Ok(mut reader) = ShmReader::open(&cfg.bbo_shm_path, NUM_SYMBOLS)
     {
-        let (arc_b, rh_b) = read_shm_books_raw(&mut reader, cfg, now_ms);
-        let shm_b = match venue {
-            FlattenVenue::Arcus => arc_b,
-            FlattenVenue::LighterRh => rh_b,
+        let exch_id = match venue {
+            FlattenVenue::Arcus => cfg.arcus_exchange_id,
+            FlattenVenue::LighterRh => cfg.lighter_rh_exchange_id,
         };
+        let shm_b = read_shm_book_raw(&mut reader, cfg.symbol_id, exch_id, now_ms);
         if shm_b.is_valid() && now_ms.saturating_sub(shm_b.source_ms) <= cfg.max_book_age_ms {
             return Ok(shm_b);
         }

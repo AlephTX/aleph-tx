@@ -588,3 +588,75 @@ fn lighter_domain_core_and_robinhood_check_env_and_url() {
     env_map.insert("LIGHTER_CHAIN_ID".to_owned(), "304".to_owned());
     assert!(validate_lighter_rh_env(&cfg, &env_map).is_err());
 }
+
+#[test]
+fn read_shm_books_raw_and_single_book_ignore_unrelated_stuck_exchange_seqlocks() {
+    use super::super::{read_shm_book_raw, read_shm_books_raw};
+    use crate::shm_reader::{NUM_EXCHANGES, SHM_MAGIC_V12, ShmBboMessage};
+
+    let dir = test_dir("arcus_rh_slot_iso");
+    let shm_path = dir.join("bbo.shm");
+    let sym = 1005_u16;
+    let now_ms = 1_797_548_355_000_u64;
+    let header_bytes = NUM_SYMBOLS * 8;
+    let slot_sz = std::mem::size_of::<ShmBboMessage>();
+    let mut buf = vec![0_u8; header_bytes + NUM_SYMBOLS * NUM_EXCHANGES * slot_sz];
+    buf[header_bytes + 48..header_bytes + 64].copy_from_slice(&SHM_MAGIC_V12);
+
+    let write_ok = |buf: &mut [u8], exch: u8, bid: f64, ask: f64| {
+        let off = header_bytes + (usize::from(sym) * NUM_EXCHANGES + usize::from(exch)) * slot_sz;
+        let msg = ShmBboMessage {
+            seqlock: 2,
+            msg_type: 1,
+            exchange_id: exch,
+            symbol_id: sym,
+            timestamp_ns: now_ms * 1_000_000,
+            bid_price: bid,
+            bid_size: 4.0,
+            ask_price: ask,
+            ask_size: 6.0,
+            _reserved: [0; 16],
+        };
+        // SAFETY: `ShmBboMessage` is a `#[repr(C)]` plain struct of size `slot_sz`.
+        let raw = unsafe {
+            std::slice::from_raw_parts((&msg as *const ShmBboMessage).cast::<u8>(), slot_sz)
+        };
+        buf[off..off + slot_sz].copy_from_slice(raw);
+    };
+    write_ok(&mut buf, 7, 99.9, 100.1);
+    write_ok(&mut buf, 8, 99.95, 100.15);
+    for stuck in [0_usize, 2, 10] {
+        let stuck_off = header_bytes + (usize::from(sym) * NUM_EXCHANGES + stuck) * slot_sz;
+        buf[stuck_off..stuck_off + 4].copy_from_slice(&1_u32.to_le_bytes());
+    }
+    fs::write(&shm_path, &buf).unwrap();
+
+    let cfg = base_live_test_cfg(&dir, &shm_path);
+    let mut reader = ShmReader::open(shm_path.to_str().unwrap(), NUM_SYMBOLS).unwrap();
+    let t0 = std::time::Instant::now();
+    let (arc_vb, rh_vb) = read_shm_books_raw(&mut reader, &cfg, now_ms + 5);
+    assert_eq!(reader.exhausted_spins(), 0);
+    assert!(t0.elapsed() < Duration::from_millis(20));
+    assert_eq!((arc_vb.bid_px, arc_vb.ask_px), (99.9, 100.1));
+    assert_eq!((rh_vb.bid_px, rh_vb.ask_px), (99.95, 100.15));
+
+    // Corrupting slot 8 (Lighter RH) must leave targeted Arcus single-book reads unaffected.
+    let rh_off = header_bytes + (usize::from(sym) * NUM_EXCHANGES + 8) * slot_sz;
+    buf[rh_off..rh_off + 4].copy_from_slice(&1_u32.to_le_bytes());
+    fs::write(&shm_path, &buf).unwrap();
+    let mut reader2 = ShmReader::open(shm_path.to_str().unwrap(), NUM_SYMBOLS).unwrap();
+    let t1 = std::time::Instant::now();
+    let arc_only = read_shm_book_raw(&mut reader2, cfg.symbol_id, cfg.arcus_exchange_id, now_ms);
+    assert_eq!(reader2.exhausted_spins(), 0);
+    assert!(t1.elapsed() < Duration::from_millis(20));
+    assert!(arc_only.is_valid());
+    let rh_stuck = read_shm_book_raw(
+        &mut reader2,
+        cfg.symbol_id,
+        cfg.lighter_rh_exchange_id,
+        now_ms,
+    );
+    assert!(!rh_stuck.is_valid());
+    assert_eq!(reader2.exhausted_spins(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}

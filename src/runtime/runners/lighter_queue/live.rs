@@ -32,7 +32,7 @@ use crate::runtime::app_harness::{
     pin_current_thread_core,
 };
 use crate::runtime::panic_guard::{LiveLoopPanic, LivePanicHookGuard, catch_unwind_result};
-use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_slot};
+use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_message};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::queue_priority_mm::{QuoteSide, VenueBookUpdate, quantize_down};
 use aleph_abi::DEPTH_LEVELS;
@@ -119,7 +119,7 @@ fn append_telemetry_line(path: Option<&Path>, payload: &serde_json::Value) {
     }
 }
 
-fn read_shm_tick_into_oms(
+pub(super) fn read_shm_tick_into_oms(
     reader: &mut ShmReader,
     depth_reader: Option<&aleph_shm::ShmDepthReader>,
     cfg: &LighterQueueMmConfig,
@@ -128,17 +128,22 @@ fn read_shm_tick_into_oms(
     now_ms: u64,
 ) -> (TargetBookPoll, Vec<OmsCommand>) {
     let sid = cfg.arm.symbol_id;
-    let slots = reader.read_all_exchanges(sid);
     let mut shield_cmds = Vec::new();
     for &ref_exch in &cfg.arm.ref_exchange_ids {
-        if let ShmSlotDecode::Valid(r) = decode_shm_slot(&slots, ref_exch, sid) {
+        if let ShmSlotDecode::Valid(r) =
+            decode_shm_message(reader.read_slot(sid, ref_exch), ref_exch, sid)
+        {
             let cmds = oms.on_reference_bbo(
                 ref_exch, r.bid, r.bid_sz, r.ask, r.ask_sz, r.recv_ms, now_ms,
             );
             shield_cmds.extend(cmds);
         }
     }
-    let target = match decode_shm_slot(&slots, cfg.arm.target_exchange_id, sid) {
+    let target = match decode_shm_message(
+        reader.read_slot(sid, cfg.arm.target_exchange_id),
+        cfg.arm.target_exchange_id,
+        sid,
+    ) {
         ShmSlotDecode::Valid(t) => {
             if let Some(dr) = depth_reader
                 && let Some(l2) = super::super::shadow::depth::decode_aligned_l2_snapshot(

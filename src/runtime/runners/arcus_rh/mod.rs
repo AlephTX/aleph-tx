@@ -143,31 +143,32 @@ pub(crate) fn to_arcus_venue_book(book: &arcus::Book, receipt_ms: u64) -> Result
     Ok(vb)
 }
 
+pub(crate) fn read_shm_book_raw(
+    reader: &mut ShmReader,
+    symbol_id: u16,
+    exchange_id: u8,
+    now_ms: u64,
+) -> VenueBook {
+    let msg = reader.read_slot(symbol_id, exchange_id).unwrap_or_default();
+    VenueBook {
+        bid_px: msg.bid_price,
+        ask_px: msg.ask_price,
+        bid_sz: msg.bid_size,
+        ask_sz: msg.ask_size,
+        source_ms: msg.timestamp_ns / 1_000_000,
+        receipt_ms: now_ms,
+    }
+}
+
 pub(crate) fn read_shm_books_raw(
     reader: &mut ShmReader,
     cfg: &ArcusRhTurnoverConfig,
     now_ms: u64,
 ) -> (VenueBook, VenueBook) {
-    let slots = reader.read_all_exchanges(cfg.symbol_id);
-    let arc = &slots[usize::from(cfg.arcus_exchange_id)].1;
-    let rh = &slots[usize::from(cfg.lighter_rh_exchange_id)].1;
-    let arc_vb = VenueBook {
-        bid_px: arc.bid_price,
-        ask_px: arc.ask_price,
-        bid_sz: arc.bid_size,
-        ask_sz: arc.ask_size,
-        source_ms: arc.timestamp_ns / 1_000_000,
-        receipt_ms: now_ms,
-    };
-    let rh_vb = VenueBook {
-        bid_px: rh.bid_price,
-        ask_px: rh.ask_price,
-        bid_sz: rh.bid_size,
-        ask_sz: rh.ask_size,
-        source_ms: rh.timestamp_ns / 1_000_000,
-        receipt_ms: now_ms,
-    };
-    (arc_vb, rh_vb)
+    (
+        read_shm_book_raw(reader, cfg.symbol_id, cfg.arcus_exchange_id, now_ms),
+        read_shm_book_raw(reader, cfg.symbol_id, cfg.lighter_rh_exchange_id, now_ms),
+    )
 }
 
 pub(crate) fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {

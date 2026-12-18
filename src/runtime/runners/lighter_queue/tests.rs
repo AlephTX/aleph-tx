@@ -33,7 +33,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn sample_config(dir: &std::path::Path) -> LighterQueueMmConfig {
+pub(super) fn sample_config(dir: &std::path::Path) -> LighterQueueMmConfig {
     let mut strat = QueuePriorityMmConfig {
         tick_size: 0.01,
         lot_size: 0.0001,
