@@ -335,12 +335,10 @@ where
                     consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
                     let err_str = format!("{err:#}");
                     let rl = crate::runtime::venue_port::looks_like_rate_limit(&err_str);
-                    let shift = consecutive_reconcile_err.saturating_sub(1).min(6);
-                    let base = if rl { 2_000_u64 } else { 250_u64 };
-                    let retry_ms = base
-                        .saturating_mul(1_u64 << shift)
-                        .min(15_000)
-                        .min(opts.reconcile_interval_ms);
+                    let retry_ms = crate::runtime::venue_port::transient_error_backoff_ms(
+                        consecutive_reconcile_err,
+                        rl,
+                    );
                     reconcile_retry_after = Some(Instant::now() + Duration::from_millis(retry_ms));
                     tracing::warn!(
                         pair_id = %cfg.pair_id,

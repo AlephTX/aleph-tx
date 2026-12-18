@@ -51,6 +51,15 @@ pub(crate) fn looks_like_rate_limit(msg: &str) -> bool {
         || lower.contains("rate_limit")
 }
 
+/// Shared exponential backoff (`2s -> 4s -> 8s -> 15s` on 429; `250ms -> 500ms -> 1s -> ... -> 15s`
+/// on generic transient network/502 errors), independent of configured periodic reconcile intervals.
+pub(crate) fn transient_error_backoff_ms(consecutive_errs: u32, rate_limited: bool) -> u64 {
+    const MAX_BACKOFF_MS: u64 = 15_000;
+    let shift = consecutive_errs.saturating_sub(1).min(6);
+    let base = if rate_limited { 2_000_u64 } else { 250_u64 };
+    base.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_MS)
+}
+
 /// Only a fixed category or validated numeric HTTP status may cross the private
 /// account boundary. Exchange errors can contain credentials, account URLs or bodies.
 pub(crate) fn verification_error(err: &anyhow::Error) -> String {

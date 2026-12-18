@@ -8,8 +8,10 @@ type MockBookState = Arc<Mutex<(Decimal, Decimal, Decimal, f64)>>;
 struct Reconcile429Port {
     inner: MockPort,
     account_calls: Arc<AtomicUsize>,
+    order_calls: Arc<AtomicUsize>,
     fail_on_call: usize,
     unlock_other: Option<MockBookState>,
+    on_entry_latch: Option<ShutdownLatch>,
 }
 
 #[async_trait]
@@ -33,7 +35,14 @@ impl VenuePort for Reconcile429Port {
         self.inner.fetch_account(now_ms).await
     }
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-        self.inner.submit_order(req).await
+        let res = self.inner.submit_order(req).await?;
+        if !req.reduce_only && res.filled_qty > Decimal::ZERO {
+            self.order_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(l) = &self.on_entry_latch {
+                l.trigger();
+            }
+        }
+        Ok(res)
     }
     async fn cancel_all(&self) -> Result<usize> {
         self.inner.cancel_all().await
@@ -78,6 +87,7 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         c
     };
 
+    let latch = ShutdownLatch::new();
     let s0_p = Reconcile429Port {
         inner: MockPort::new(
             VenueKind::Arcus,
@@ -86,9 +96,13 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
             Decimal::new(10000, 2),
         ),
         account_calls: Arc::new(AtomicUsize::new(0)),
+        order_calls: Arc::new(AtomicUsize::new(0)),
         fail_on_call: 0,
         unlock_other: None,
+        on_entry_latch: None,
     };
+    let s1_p_calls = Arc::new(AtomicUsize::new(0));
+    let s1_p_orders = Arc::new(AtomicUsize::new(0));
     let s1_p = Reconcile429Port {
         inner: MockPort::new(
             VenueKind::Arcus,
@@ -96,9 +110,11 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
             Decimal::new(9999, 2),
             Decimal::new(10000, 2),
         ),
-        account_calls: Arc::new(AtomicUsize::new(0)),
+        account_calls: Arc::clone(&s1_p_calls),
+        order_calls: Arc::clone(&s1_p_orders),
         fail_on_call: 0,
         unlock_other: None,
+        on_entry_latch: Some(latch.clone()),
     };
     let s1_h = Reconcile429Port {
         inner: MockPort::new(
@@ -108,10 +124,13 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
             Decimal::new(10000, 2),
         ),
         account_calls: Arc::new(AtomicUsize::new(0)),
+        order_calls: Arc::new(AtomicUsize::new(0)),
         fail_on_call: 0,
         unlock_other: None,
+        on_entry_latch: None,
     };
     // Hedge fails with 429 on 2nd account call (first periodic reconcile) and unlocks slot 1 edge.
+    let s0_h_calls = Arc::new(AtomicUsize::new(0));
     let s0_h = Reconcile429Port {
         inner: MockPort::new(
             VenueKind::TradeXyz,
@@ -119,9 +138,11 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
             Decimal::new(9999, 2),
             Decimal::new(10000, 2),
         ),
-        account_calls: Arc::new(AtomicUsize::new(0)),
+        account_calls: Arc::clone(&s0_h_calls),
+        order_calls: Arc::new(AtomicUsize::new(0)),
         fail_on_call: 2,
         unlock_other: Some(Arc::clone(&s1_h.inner.state)),
+        on_entry_latch: None,
     };
 
     let c0 = mk_cfg(
@@ -146,13 +167,20 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         confirm_live_canary: true,
         poll_ms: 5,
         reconcile_interval_ms: 1,
-        max_duration_secs: Some(2),
+        max_duration_secs: Some(6),
     };
-    let latch = ShutdownLatch::new();
-    let latch_c = latch.clone();
+    let mid_probe = Arc::new(Mutex::new(None::<(usize, usize, usize)>));
+    let mid_probe_c = Arc::clone(&mid_probe);
+    let s0_h_c = Arc::clone(&s0_h_calls);
+    let s1_p_c = Arc::clone(&s1_p_calls);
+    let s1_o_c = Arc::clone(&s1_p_orders);
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        latch_c.trigger();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        *mid_probe_c.lock().unwrap() = Some((
+            s0_h_c.load(Ordering::SeqCst),
+            s1_p_c.load(Ordering::SeqCst),
+            s1_o_c.load(Ordering::SeqCst),
+        ));
     });
     // One stable FX observation throughout this test, independent of how often it is read.
     let fx = FxQuote::new(1.0, 1.0, SystemClock.now_unix_ms());
@@ -170,11 +198,25 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
     )
     .await
     .unwrap();
+    let (mid_s0_h, mid_s1_p, mid_s1_orders) =
+        mid_probe.lock().unwrap().expect("mid-cooldown probe");
+    assert_eq!(
+        mid_s0_h, 2,
+        "cooled TradeXYZ hedge must NOT be retried early during 2s cooldown despite 1ms interval"
+    );
+    assert!(
+        mid_s1_p >= 4,
+        "healthy Arcus<->BULK slot must keep reconciling during TradeXYZ cooldown (got {mid_s1_p})"
+    );
+    assert_eq!(
+        mid_s1_orders, 0,
+        "new portfolio entries must remain fail-closed until unverified sibling c0 reconciles"
+    );
     assert!(rep.all_clean_shutdown_verified);
     assert_eq!(rep.pairs[0].metrics.executed_entries, 0);
     assert!(
         rep.pairs[1].metrics.executed_entries >= 1,
-        "healthy Arcus<->BULK slot must keep trading after TradeXYZ hedge reconcile 429"
+        "healthy Arcus<->BULK slot must enter once TradeXYZ cooldown expires and c0 verifies"
     );
     let _ = std::fs::remove_dir_all(&state_dir);
 }
@@ -198,8 +240,10 @@ async fn reconcile_sweep_deduplicates_failed_shared_venue_without_skipping_healt
         |venue: VenueKind, mkt: &str, counter: Arc<AtomicUsize>, fail_on: usize| Reconcile429Port {
             inner: MockPort::new(venue, mkt, Decimal::new(9999, 2), Decimal::new(10000, 2)),
             account_calls: counter,
+            order_calls: Arc::new(AtomicUsize::new(0)),
             fail_on_call: fail_on,
             unlock_other: None,
+            on_entry_latch: None,
         };
     // 3 slots share TradeXYZ (1st call fails with 429); 4th slot is healthy Arcus<->BULK.
     let mut coords = vec![

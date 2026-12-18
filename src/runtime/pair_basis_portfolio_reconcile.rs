@@ -84,6 +84,7 @@ pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
     Ok(step.queried_any && (step.resumed || step.pending_only))
 }
 
+#[derive(Debug)]
 pub(super) struct ReconcileLoopTick {
     pub(super) urgent_imbalance: bool,
     pub(super) resumed_clean_completion: bool,
@@ -144,8 +145,10 @@ where
         if !step.pending_only {
             *last_reconcile = Instant::now();
         }
+        let queried_any = step.queried_any;
+        let had_err = step.first_err.is_some();
         let rec_now = sample_now();
-        resumed_clean_completion = handle_completed_reconcile_step(
+        let handled = handle_completed_reconcile_step(
             portfolio_id,
             step,
             coords,
@@ -156,6 +159,7 @@ where
             rec_now,
             max_consecutive_reconcile_failures,
         )?;
+        resumed_clean_completion = handled || (ready_pending && queried_any && !had_err);
     }
     Ok(ReconcileLoopTick {
         urgent_imbalance,
@@ -288,14 +292,13 @@ impl ReconcileSweepState {
                 idx += 1;
                 continue;
             }
-            if self.pending_only {
-                let check_now = sample_now();
-                if telemetry.venue_in_cooldown(pv, check_now)
-                    || telemetry.venue_in_cooldown(hv, check_now)
-                {
-                    idx += 1;
-                    continue;
-                }
+            let check_now = sample_now();
+            if telemetry.venue_in_cooldown(pv, check_now)
+                || telemetry.venue_in_cooldown(hv, check_now)
+            {
+                coords[idx].mark_reconcile_unverified();
+                idx += 1;
+                continue;
             }
             self.queried_any = true;
             let res = coords[idx]

@@ -8,8 +8,8 @@
 
 use crate::daily_loss::DailyLossSnapshot;
 use crate::runtime::app_harness::ShutdownLatch;
-pub(super) use crate::runtime::venue_port::looks_like_rate_limit;
 use crate::runtime::venue_port::{VenueAccountState, VenuePort};
+pub(super) use crate::runtime::venue_port::{looks_like_rate_limit, transient_error_backoff_ms};
 use crate::strategy::pair_basis::{FxQuote, PairBasisCoordinator, PairStepOutcome};
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
 use rust_decimal::Decimal;
@@ -18,15 +18,6 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_BACKOFF_MS: u64 = 15_000;
-
-/// Exponential backoff matching live `arcus_xyz` (`2s -> 4s -> 8s -> 15s` on 429;
-/// `250ms -> 500ms -> 1s -> ... -> 15s` on generic transient network/502 errors).
-pub(super) fn transient_error_backoff_ms(consecutive_errs: u32, rate_limited: bool) -> u64 {
-    let shift = consecutive_errs.saturating_sub(1).min(6);
-    let base = if rate_limited { 2_000_u64 } else { 250_u64 };
-    base.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_MS)
-}
 
 /// Sleep up to `total_ms` while waking promptly (`<= 50 ms`) if shutdown is requested.
 pub(super) async fn sleep_interruptible(shutdown: &ShutdownLatch, total_ms: u64) {
