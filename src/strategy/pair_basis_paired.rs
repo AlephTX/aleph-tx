@@ -6,6 +6,7 @@ use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, Ve
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::{PairLimitContext, PairStepOutcome, protective_unwind_price};
+use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
 
@@ -130,7 +131,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         hedge_book: &NormalizedLegBook,
         admission: metrics::BookAdmission,
         now_ms: u64,
-        decision_now: &impl Fn() -> u64,
+        clock: &impl Clock,
         entry: Option<super::entry::Guard<'_>>,
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
@@ -273,9 +274,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
 
         let exec_started = std::time::Instant::now();
+        let start_mono_ns = clock.now_monotonic_ns().0;
         let sample_now = || {
-            let elapsed = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            decision_now().max(now_ms.saturating_add(elapsed))
+            let elapsed = clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) / 1_000_000;
+            clock.now_unix_ms().max(now_ms.saturating_add(elapsed))
         };
         let (leg1_res, supervised_second) = if use_passive_first_leg {
             match self

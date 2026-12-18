@@ -26,6 +26,7 @@ struct TimedFillPort {
     first_submit_advances: bool,
     fail_fetch_after_cancel: bool,
     swap_unwind_book: Option<NormalizedLegBook>,
+    submit_sleep_ms: u64,
 }
 
 impl TimedFillPort {
@@ -44,6 +45,7 @@ impl TimedFillPort {
             first_submit_advances,
             fail_fetch_after_cancel: false,
             swap_unwind_book: None,
+            submit_sleep_ms: 0,
         }
     }
 }
@@ -69,11 +71,14 @@ impl VenuePort for TimedFillPort {
         self.sim.fetch_account(now_ms).await
     }
     async fn submit_order(&self, req: &VenueOrderReq) -> anyhow::Result<VenueOrderResult> {
-        if self.fill_ms != 0
-            && (self.first_submit_advances || !self.sim.submitted_orders().is_empty())
-        {
-            self.clock
-                .set_ms(self.fill_ms.max(self.clock.now_unix_ms()));
+        if self.first_submit_advances || !self.sim.submitted_orders().is_empty() {
+            if self.submit_sleep_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.submit_sleep_ms)).await;
+            }
+            if self.fill_ms != 0 {
+                self.clock
+                    .set_ms(self.fill_ms.max(self.clock.now_unix_ms()));
+            }
         }
         self.sim.submit_order(req).await
     }
@@ -588,6 +593,71 @@ async fn merged_valuation_cap_expiry_blocks_flat_reopen_at_decision_and_dispatch
     assert_eq!(step, "stale_hedge_valuation");
     assert_eq!(p.submitted_orders().len() + h.submitted_orders().len(), pre);
     assert!(p.position().is_zero() && h.position().is_zero());
+}
+
+#[tokio::test]
+async fn virtual_clock_boundary_entry_ignores_host_wall_stall_but_fences_virtual_advance() {
+    for (label, advance_ms, sleep_ms, expect_fresh) in [
+        ("frozen_virtual_with_5ms_host_stall", 0_u64, 5_u64, true),
+        ("virtual_advances_1ms_past_cap", 1_u64, 0_u64, false),
+    ] {
+        let primary = mk_spec(VenueKind::Arcus, "FLOOR-USD", 0.0, 2.25, 0);
+        let hedge = mk_spec(VenueKind::TradeXyz, "xyz:FLOOR", 0.30, 0.90, 0);
+        let mut cfg = mk_cfg(primary.clone(), hedge.clone(), false);
+        cfg.first_leg_override = Some(LegRole::Primary);
+        cfg.post_trade_refresh_lock = false;
+        cfg.pair_id = format!("vclk_{label}");
+        cfg.max_notional_usd = 60.0;
+        cfg.max_total_notional_usd = 60.0;
+        cfg.max_order_usd = 50.0;
+        let clk = VirtualClock::new(T0 + 500);
+        let p = SimVenuePort::new(primary, 500.0).unwrap();
+        let h = SimVenuePort::new(hedge, 500.0).unwrap();
+        let fill_ms = if advance_ms > 0 {
+            T0 + 5_010 + advance_ms
+        } else {
+            0
+        };
+        let mut dp = TimedFillPort::new(p.clone(), &clk, 0, fill_ms, false);
+        dp.submit_sleep_ms = sleep_ms;
+        let dh = TimedFillPort::new(h.clone(), &clk, 0, 0, false);
+        let mut c =
+            PairBasisCoordinator::new(cfg, dp, dh, 1_000.0, utc_day_from_ms(T0), None).unwrap();
+        p.set_position(Decimal::new(2, 1));
+        h.set_position(Decimal::new(-2, 1));
+        c.reconcile_from_venues(T0 + 250).await.unwrap();
+        p.set_book(book(T0 + 400, "110.12", "110.14"));
+        let mut a = book(T0 + 400, "110.01", "110.03");
+        a.source_ms = T0 - 4_990;
+        h.set_book(a);
+        h.push_outcome(SimOrderOutcome::Reject("ioc_miss".into()));
+        h.push_outcome(SimOrderOutcome::FillFull);
+        let mut b = book(T0 + 380, "100.00", "100.02");
+        b.source_ms = T0 + 5_600;
+        let swap_fx = |u: &str, v: &str, t: u64| {
+            h.set_book(b.clone());
+            fx(u, v, t)
+        };
+        let exit = c.step_live(&clk, swap_fx, |_| None).await.unwrap();
+        assert_eq!(step_tag(exit), "exit", "{label}");
+        b.receipt_ms = T0 + 650;
+        p.set_book(book(T0 + 650, "100.00", "100.02"));
+        h.set_book(b.clone());
+        clk.set_ms(T0 + 650);
+        c.step_live(&clk, fx, |_| None).await.unwrap();
+        let pre = p.submitted_orders().len() + h.submitted_orders().len();
+        b.receipt_ms = T0 + 5_010;
+        p.set_book(book(T0 + 5_010, "99.76", "99.78"));
+        h.set_book(b);
+        clk.set_ms(T0 + 5_010);
+        let step = step_tag(c.step_live(&clk, fx, |_| None).await.unwrap());
+        let added = p.submitted_orders().len() + h.submitted_orders().len() - pre;
+        assert_eq!(
+            (step.as_str(), added, c.open_valuation_fresh_at(T0 + 5_010)),
+            ("enter", 2, expect_fresh),
+            "{label}"
+        );
+    }
 }
 
 #[tokio::test]

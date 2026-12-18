@@ -13,8 +13,22 @@ use crate::strategy::basis_core::{
 };
 use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::{PairStepOutcome, protective_unwind_price};
+use aleph_domain::{Clock, MonotonicNs, SystemClock};
 use anyhow::Result;
 use rust_decimal::Decimal;
+
+/// Fixed Unix-ms adapter backed by [`SystemClock`] monotonic elapsed time for legacy `step(now_ms)`.
+#[derive(Clone, Copy)]
+pub(super) struct FixedUnixClock(pub(super) u64);
+
+impl Clock for FixedUnixClock {
+    fn now_monotonic_ns(&self) -> MonotonicNs {
+        SystemClock.now_monotonic_ns()
+    }
+    fn now_unix_ns(&self) -> u64 {
+        self.0.saturating_mul(1_000_000)
+    }
+}
 #[cfg(test)]
 use slices::{
     MAX_CAP_COMPLIANT_SLICES, SlicePlan, is_steps_completable, leg_min_step_floors,
@@ -546,7 +560,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         traded_order: metrics::LegQuoteOrder,
         other_receipt_ms: Option<u64>,
         now_ms: u64,
-        decision_now: &impl Fn() -> u64,
+        clock: &impl Clock,
     ) -> Result<PairStepOutcome> {
         if self.cfg.dry_run {
             self.clear_in_flight_no_fill(now_ms);
@@ -560,10 +574,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 qty: Some(qty),
             });
         }
-        let exec_started = std::time::Instant::now();
+        let start_mono_ns = clock.now_monotonic_ns().0;
         let sample_now = || {
-            let elapsed = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            decision_now().max(now_ms.saturating_add(elapsed))
+            let elapsed = clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) / 1_000_000;
+            clock.now_unix_ms().max(now_ms.saturating_add(elapsed))
         };
         let leg_pos = self.leg_position(leg);
         let Some(wire_px) = self.quantize_leg_limit_price(leg, limit_price, is_buy) else {

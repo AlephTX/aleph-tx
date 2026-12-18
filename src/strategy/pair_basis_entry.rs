@@ -182,7 +182,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     async fn rescue_single_leg_primary(
         &mut self,
         raw_primary: NormalizedLegBook,
-        decision_now: &impl Fn() -> u64,
+        clock: &impl Clock,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> Inputs + Send),
         fallback_reason: Option<String>,
     ) -> Result<BookFetchOutcome> {
@@ -242,7 +242,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         p_order,
                         None,
                         now_ms,
-                        decision_now,
+                        clock,
                     )
                     .await?
                 }
@@ -268,11 +268,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     async fn rescue_single_leg_hedge(
         &mut self,
         hedge_book: NormalizedLegBook,
-        decision_now: &impl Fn() -> u64,
+        clock: &impl Clock,
         fallback_reason: Option<String>,
     ) -> Result<BookFetchOutcome> {
         self.core.reset_persist();
-        let h_now = decision_now();
+        let h_now = clock.now_unix_ms();
         let (h_order, maybe_hm) = metrics::record_surviving_hedge_quote(
             self.core.config(),
             h_now,
@@ -307,7 +307,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         h_order,
                         None,
                         h_now,
-                        decision_now,
+                        clock,
                     )
                     .await?
                 }
@@ -395,10 +395,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// budget, and never initiate or await slow/hung non-target leg REST calls.
     pub(super) async fn fetch_books_or_single_leg_rescue(
         &mut self,
-        decision_now: &impl Fn() -> u64,
+        clock: &impl Clock,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> Inputs + Send),
     ) -> Result<BookFetchOutcome> {
-        let fetch_ms = decision_now();
+        let fetch_ms = clock.now_unix_ms();
         let residual_sla_timeout_ms = if let Some(since_ms) =
             self.confirmed_unplanned_residual_since_ms()
         {
@@ -419,20 +419,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     LegRole::Primary => {
                         let p_timed =
                             fetch_within_sla(self.primary.fetch_book(fetch_ms), timeout_ms).await;
-                        let post_ms = decision_now().max(fetch_ms);
+                        let post_ms = clock.now_unix_ms().max(fetch_ms);
                         let h_local = self.hedge.try_read_local_book_nonblocking(post_ms);
                         match p_timed {
                             Ok(Ok(raw_primary)) => {
                                 if let Some(hedge_book) = h_local {
                                     Ok(BookFetchOutcome::Both(raw_primary, hedge_book))
                                 } else {
-                                    self.rescue_single_leg_primary(
-                                        raw_primary,
-                                        decision_now,
-                                        sample,
-                                        None,
-                                    )
-                                    .await
+                                    self.rescue_single_leg_primary(raw_primary, clock, sample, None)
+                                        .await
                                 }
                             }
                             Ok(Err(p_err)) => {
@@ -482,13 +477,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     LegRole::Hedge => {
                         match fetch_within_sla(self.hedge.fetch_book(fetch_ms), timeout_ms).await {
                             Ok(Ok(hedge_book)) => {
-                                self.rescue_single_leg_hedge(hedge_book, decision_now, None)
-                                    .await
+                                self.rescue_single_leg_hedge(hedge_book, clock, None).await
                             }
                             Ok(Err(h_err)) => {
                                 self.core.reset_persist();
                                 self.metrics.book_errors += 1;
-                                let now_ms = decision_now();
+                                let now_ms = clock.now_unix_ms();
                                 if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
                                     self.core.check_unplanned_residual_adl_halt(now_ms)
                                 {
@@ -504,7 +498,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             Err(()) => {
                                 self.core.reset_persist();
                                 self.metrics.book_errors += 1;
-                                let timeout_now = decision_now()
+                                let timeout_now = clock
+                                    .now_unix_ms()
                                     .max(fetch_ms)
                                     .max(fetch_ms.saturating_add(timeout_ms));
                                 if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
@@ -540,7 +535,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Err(()) => {
                     self.core.reset_persist();
                     self.metrics.book_errors += 1;
-                    let timeout_now = decision_now()
+                    let timeout_now = clock
+                        .now_unix_ms()
                         .max(fetch_ms)
                         .max(fetch_ms.saturating_add(timeout_ms));
                     if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
@@ -575,13 +571,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     return self
                         .rescue_single_leg_primary(
                             raw_primary,
-                            decision_now,
+                            clock,
                             sample,
                             Some(format!("hedge_book_error:{h_err}")),
                         )
                         .await;
                 }
-                let now_ms = decision_now();
+                let now_ms = clock.now_unix_ms();
                 metrics::record_primary_quote(
                     self.core.config(),
                     now_ms,
@@ -610,12 +606,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     return self
                         .rescue_single_leg_hedge(
                             hedge_book,
-                            decision_now,
+                            clock,
                             Some(format!("primary_book_error:{p_err}")),
                         )
                         .await;
                 }
-                let h_now = decision_now();
+                let h_now = clock.now_unix_ms();
                 let (_, maybe_hm) = metrics::record_surviving_hedge_quote(
                     self.core.config(),
                     h_now,
@@ -642,7 +638,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
                 if !self.pending_position_confirmation {
-                    let now_ms = decision_now();
+                    let now_ms = clock.now_unix_ms();
                     if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
                         self.core.check_unplanned_residual_adl_halt(now_ms)
                     {
@@ -676,7 +672,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         mut blocked: impl FnMut(u64, SlotValuation) -> Option<&'static str> + Send,
     ) -> Result<PairStepOutcome> {
         self.step_sampled(
-            || clock.now_unix_ms(),
+            clock,
             &mut |audit| {
                 let now_ms = clock.now_unix_ms();
                 Inputs {

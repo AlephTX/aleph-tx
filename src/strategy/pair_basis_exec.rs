@@ -23,6 +23,7 @@ use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, BasisMarketContext,
 };
 use crate::strategy::kalman_basis::SessionRegime;
+use aleph_domain::Clock;
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -323,7 +324,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         allow_new_entry: bool,
     ) -> Result<PairStepOutcome> {
         self.step_sampled(
-            || now_ms,
+            &leg2::FixedUnixClock(now_ms),
             &mut |_| entry::Inputs {
                 now_ms,
                 regime,
@@ -336,7 +337,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     async fn step_sampled(
         &mut self,
-        decision_now: impl Fn() -> u64,
+        clock: &impl Clock,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
         check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
     ) -> Result<PairStepOutcome> {
@@ -347,13 +348,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
-        let (raw_primary, hedge_book) = match self
-            .fetch_books_or_single_leg_rescue(&decision_now, sample)
-            .await?
-        {
-            entry::BookFetchOutcome::Both(p, h) => (p, h),
-            entry::BookFetchOutcome::Early(out) => return Ok(out),
-        };
+        let (raw_primary, hedge_book) =
+            match self.fetch_books_or_single_leg_rescue(clock, sample).await? {
+                entry::BookFetchOutcome::Both(p, h) => (p, h),
+                entry::BookFetchOutcome::Early(out) => return Ok(out),
+            };
 
         let decision = sample(&self.audit);
         let entry::Inputs {
@@ -480,7 +479,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     admission.primary_order,
                     other_rx,
                     now_ms,
-                    &decision_now,
+                    clock,
                 )
                 .await
             }
@@ -502,7 +501,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     admission.hedge_order,
                     other_rx,
                     now_ms,
-                    &decision_now,
+                    clock,
                 )
                 .await
             }
@@ -540,7 +539,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &hedge_book,
                         admission,
                         now_ms,
-                        &decision_now,
+                        clock,
                         Some(entry::Guard {
                             decision,
                             slot_valuation,
@@ -623,7 +622,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &hedge_book,
                         admission,
                         now_ms,
-                        &decision_now,
+                        clock,
                         None,
                     )
                     .await?;
