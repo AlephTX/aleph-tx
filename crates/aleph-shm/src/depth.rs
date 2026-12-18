@@ -2,6 +2,7 @@
 
 use crate::backing::{Align64, ShmBacking, read_aligned_magic};
 use crate::error::{ShmError, ShmResult};
+use crate::seqlock::{DEFAULT_MAX_SPINS, SeqlockWait};
 use aleph_abi::{
     DEPTH_LEVELS, DEPTH_MAGIC_V12, NUM_EXCHANGES, NUM_SYMBOLS, PriceLevel, ShmDepthSnapshot,
 };
@@ -9,12 +10,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod sync_atomic {
     #[cfg(all(loom, test))]
-    pub use loom::hint::spin_loop;
-    #[cfg(all(loom, test))]
     pub use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-    #[cfg(not(all(loom, test)))]
-    pub use std::hint::spin_loop;
     #[cfg(not(all(loom, test)))]
     pub use std::sync::atomic::{Ordering, fence};
 }
@@ -60,11 +57,14 @@ fn read_depth_slot_seqlock<S: DepthSlotWords>(
     exchange_id: u8,
     max_spins: u32,
 ) -> (Option<ShmDepthSnapshot>, u64, bool) {
+    let mut wait = SeqlockWait::new(max_spins);
     let mut torn_retries: u64 = 0;
-    for _ in 0..max_spins {
+    loop {
         let seq_before = slot.load_seq();
         if seq_before & 1 != 0 {
-            sync_atomic::spin_loop();
+            if !wait.step() {
+                return (None, torn_retries, true);
+            }
             continue;
         }
         let (header, timestamp_ns, words) = slot.load_payload();
@@ -100,9 +100,10 @@ fn read_depth_slot_seqlock<S: DepthSlotWords>(
             );
         }
         torn_retries += 1;
-        sync_atomic::spin_loop();
+        if !wait.step() {
+            return (None, torn_retries, true);
+        }
     }
-    (None, torn_retries, true)
 }
 
 pub struct ShmDepthReader {
@@ -213,10 +214,9 @@ impl ShmDepthReader {
         let offset = Self::slot_offset(symbol_id, exchange_id);
         // SAFETY: Constructors validated the mapped extent; bounds above keep this slot inside it.
         let slot_ptr = unsafe { self.data.add(offset).cast::<ShmDepthSnapshot>() };
-        const MAX_SPINS: u32 = 10_000;
         let raw_slot = RawDepthSlot(slot_ptr);
         let (snap, retries, exhausted) =
-            read_depth_slot_seqlock(&raw_slot, symbol_id, exchange_id, MAX_SPINS);
+            read_depth_slot_seqlock(&raw_slot, symbol_id, exchange_id, DEFAULT_MAX_SPINS);
         if retries > 0 {
             self.torn_retries.fetch_add(retries, Ordering::Relaxed);
         }

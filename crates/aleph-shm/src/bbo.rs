@@ -2,6 +2,7 @@
 
 use crate::backing::{Align64, ShmBacking, read_aligned_magic};
 use crate::error::{ShmError, ShmResult};
+use crate::seqlock::{DEFAULT_MAX_SPINS, SeqlockWait};
 use aleph_abi::{
     FEEDER_RECEIPT_NS_OFFSET, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage,
 };
@@ -9,12 +10,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod sync_atomic {
     #[cfg(all(loom, test))]
-    pub use loom::hint::spin_loop;
-    #[cfg(all(loom, test))]
     pub use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-    #[cfg(not(all(loom, test)))]
-    pub use std::hint::spin_loop;
     #[cfg(not(all(loom, test)))]
     pub use std::sync::atomic::{Ordering, fence};
 }
@@ -62,24 +59,22 @@ fn read_bbo_slot_seqlock<S: BboSlotWords>(
     slot: &S,
     max_spins: u32,
 ) -> (ShmBboMessage, u64, Option<BboSeqlockExhausted>) {
-    let mut spin_count: u32 = 0;
+    let mut wait = SeqlockWait::new(max_spins);
     let mut torn_retries: u64 = 0;
 
     loop {
         let seq1 = slot.load_seq();
         if seq1 & 1 != 0 {
-            spin_count += 1;
-            if spin_count > max_spins {
+            if !wait.step() {
                 return (
                     ShmBboMessage::default(),
                     torn_retries,
                     Some(BboSeqlockExhausted::StuckOdd {
                         seq: seq1,
-                        spins: spin_count,
+                        spins: wait.spins(),
                     }),
                 );
             }
-            sync_atomic::spin_loop();
             continue;
         }
 
@@ -109,15 +104,15 @@ fn read_bbo_slot_seqlock<S: BboSlotWords>(
         }
 
         torn_retries = torn_retries.saturating_add(1);
-        spin_count += 1;
-        if spin_count > max_spins {
+        if !wait.step() {
             return (
                 ShmBboMessage::default(),
                 torn_retries,
-                Some(BboSeqlockExhausted::TornLimit { spins: spin_count }),
+                Some(BboSeqlockExhausted::TornLimit {
+                    spins: wait.spins(),
+                }),
             );
         }
-        sync_atomic::spin_loop();
     }
 }
 
@@ -241,32 +236,59 @@ impl ShmReader {
         None
     }
 
+    #[inline(always)]
+    fn read_slot_checked(&mut self, symbol_id: u16, exchange_id: u8) -> ShmBboMessage {
+        let base = NUM_SYMBOLS * VERSION_SIZE;
+        let offset = base + (symbol_id as usize * NUM_EXCHANGES + exchange_id as usize) * SLOT_SIZE;
+        // SAFETY: Callers validate `symbol_id < self.max_symbols` and `exchange_id < NUM_EXCHANGES`;
+        // backing is page/64B-aligned and every slot is 64B-aligned inside the validated mapping.
+        let slot_ptr = unsafe { self.data.add(offset).cast::<ShmBboMessage>() };
+        let raw_slot = RawBboSlot(slot_ptr);
+        let (mut msg, retries, exhausted) = read_bbo_slot_seqlock(&raw_slot, DEFAULT_MAX_SPINS);
+        self.torn_retries = self.torn_retries.saturating_add(retries);
+        if let Some(reason) = exhausted {
+            self.exhausted_spins = self.exhausted_spins.saturating_add(1);
+            match reason {
+                BboSeqlockExhausted::StuckOdd { seq, spins } => tracing::error!(
+                    "Seqlock stuck (writer dead?): symbol={} exch={} seq={} after {} spins",
+                    symbol_id,
+                    exchange_id,
+                    seq,
+                    spins
+                ),
+                BboSeqlockExhausted::TornLimit { spins } => tracing::error!(
+                    "Seqlock torn read limit: symbol={} exch={} after {} spins",
+                    symbol_id,
+                    exchange_id,
+                    spins
+                ),
+            }
+            return ShmBboMessage::default();
+        }
+        if msg.timestamp_ns != 0
+            && (msg.msg_type != 1 || msg.exchange_id != exchange_id || msg.symbol_id != symbol_id)
+        {
+            tracing::error!(
+                "SHM BBO slot identity mismatch: expected sym={} exch={} got msg_type={} sym={} exch={}",
+                symbol_id,
+                exchange_id,
+                msg.msg_type,
+                msg.symbol_id,
+                msg.exchange_id
+            );
+            msg = ShmBboMessage::default();
+        }
+        msg
+    }
+
     /// Lock-free single-slot BBO read for `(symbol_id, exchange_id)` using the seqlock protocol.
     #[inline(always)]
     pub fn read_slot(&mut self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
-        let exch = exchange_id as usize;
-        if symbol_id as usize >= self.max_symbols || exch >= NUM_EXCHANGES {
+        if symbol_id as usize >= self.max_symbols || exchange_id as usize >= NUM_EXCHANGES {
             return None;
         }
-        let base = NUM_SYMBOLS * VERSION_SIZE;
-        let offset = base + (symbol_id as usize * NUM_EXCHANGES + exch) * SLOT_SIZE;
-        // SAFETY: Bounds were checked above; backing is page/64B-aligned and slots are 64B-aligned.
-        let slot_ptr = unsafe { self.data.add(offset).cast::<ShmBboMessage>() };
-        const MAX_SPINS: u32 = 10_000;
-        let raw_slot = RawBboSlot(slot_ptr);
-        let (msg, retries, exhausted) = read_bbo_slot_seqlock(&raw_slot, MAX_SPINS);
-        self.torn_retries = self.torn_retries.saturating_add(retries);
-        if exhausted.is_some() {
-            self.exhausted_spins = self.exhausted_spins.saturating_add(1);
-            return None;
-        }
-        if msg.timestamp_ns == 0 {
-            return None;
-        }
-        if msg.msg_type != 1 || msg.exchange_id != exchange_id || msg.symbol_id != symbol_id {
-            return None;
-        }
-        Some(msg)
+        let msg = self.read_slot_checked(symbol_id, exchange_id);
+        (msg.timestamp_ns != 0).then_some(msg)
     }
 
     #[inline(always)]
@@ -279,50 +301,9 @@ impl ShmReader {
 
         let mut result = [(0u8, ShmBboMessage::default()); NUM_EXCHANGES];
         for (exch, item) in result.iter_mut().enumerate().take(NUM_EXCHANGES) {
-            let base = NUM_SYMBOLS * VERSION_SIZE;
-            let offset = base + (symbol_id as usize * NUM_EXCHANGES + exch) * SLOT_SIZE;
-            // SAFETY: Bounds were checked above; backing is page/64B-aligned and slots are 64B-aligned.
-            let slot_ptr = unsafe { self.data.add(offset).cast::<ShmBboMessage>() };
-            const MAX_SPINS: u32 = 10_000;
-            let raw_slot = RawBboSlot(slot_ptr);
-            let (mut msg, retries, exhausted) = read_bbo_slot_seqlock(&raw_slot, MAX_SPINS);
-            self.torn_retries = self.torn_retries.saturating_add(retries);
-            if let Some(reason) = exhausted {
-                self.exhausted_spins = self.exhausted_spins.saturating_add(1);
-                match reason {
-                    BboSeqlockExhausted::StuckOdd { seq, spins } => tracing::error!(
-                        "Seqlock stuck (writer dead?): symbol={} exch={} seq={} after {} spins",
-                        symbol_id,
-                        exch,
-                        seq,
-                        spins
-                    ),
-                    BboSeqlockExhausted::TornLimit { spins } => tracing::error!(
-                        "Seqlock torn read limit: symbol={} exch={} after {} spins",
-                        symbol_id,
-                        exch,
-                        spins
-                    ),
-                }
-            }
-
-            if msg.timestamp_ns != 0
-                && (msg.msg_type != 1
-                    || msg.exchange_id != exch as u8
-                    || msg.symbol_id != symbol_id)
-            {
-                tracing::error!(
-                    "SHM BBO slot identity mismatch: expected sym={} exch={} got msg_type={} sym={} exch={}",
-                    symbol_id,
-                    exch,
-                    msg.msg_type,
-                    msg.symbol_id,
-                    msg.exchange_id
-                );
-                msg = ShmBboMessage::default();
-            }
-
-            *item = (exch as u8, msg);
+            let exch_id = exch as u8;
+            let msg = self.read_slot_checked(symbol_id, exch_id);
+            *item = (exch_id, msg);
         }
         result
     }

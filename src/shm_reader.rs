@@ -43,6 +43,11 @@ impl ShmReader {
     }
 
     #[inline(always)]
+    pub fn read_slot(&mut self, symbol_id: u16, exchange_id: u8) -> Option<ShmBboMessage> {
+        self.0.read_slot(symbol_id, exchange_id)
+    }
+
+    #[inline(always)]
     pub fn read_all_exchanges(&mut self, symbol_id: u16) -> [(u8, ShmBboMessage); NUM_EXCHANGES] {
         self.0.read_all_exchanges(symbol_id)
     }

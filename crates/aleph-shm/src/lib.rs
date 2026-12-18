@@ -10,6 +10,7 @@ pub mod depth;
 pub mod error;
 pub mod event;
 pub mod path;
+mod seqlock;
 
 pub use aleph_abi::{
     DEPTH_LEVELS, DEPTH_MAGIC_V12, EventType, FEEDER_RECEIPT_NS_OFFSET, FeeSource, NUM_EXCHANGES,

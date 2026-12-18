@@ -368,44 +368,44 @@ impl GenericShmBookFeed {
 
     /// Synchronously read a paired `[primary, hedge]` book snapshot without holding `!Send` across `.await`.
     pub fn read_pair(&mut self) -> Option<(NormalizedBookSnapshot, NormalizedBookSnapshot)> {
-        let slots = self.bbo.read_all_exchanges(self.symbol_id);
-        let primary = self.decode_slot(&slots, self.primary_exchange_id)?;
-        let hedge = self.decode_slot(&slots, self.hedge_exchange_id)?;
+        let primary_msg = self
+            .bbo
+            .read_slot(self.symbol_id, self.primary_exchange_id)?;
+        let hedge_msg = self.bbo.read_slot(self.symbol_id, self.hedge_exchange_id)?;
+        let primary = self.decode_msg(primary_msg, self.primary_exchange_id)?;
+        let hedge = self.decode_msg(hedge_msg, self.hedge_exchange_id)?;
         Some((primary, hedge))
     }
 
     /// Synchronously read a single exchange slot as a normalized L1/L2 book snapshot.
     pub fn read_exchange(&mut self, exchange_id: u8) -> Option<NormalizedBookSnapshot> {
-        if usize::from(exchange_id) >= NUM_EXCHANGES {
-            return None;
-        }
-        let slots = self.bbo.read_all_exchanges(self.symbol_id);
-        self.decode_slot(&slots, exchange_id)
+        let msg = self.bbo.read_slot(self.symbol_id, exchange_id)?;
+        self.decode_msg(msg, exchange_id)
     }
 
     /// Synchronously read a paired `[primary, hedge]` zero-allocation `f64` snapshot.
     pub fn read_pair_fast(&mut self) -> Option<(FastBookSnapshot, FastBookSnapshot)> {
-        let slots = self.bbo.read_all_exchanges(self.symbol_id);
-        let primary = self.decode_slot_fast(&slots, self.primary_exchange_id)?;
-        let hedge = self.decode_slot_fast(&slots, self.hedge_exchange_id)?;
+        let primary_msg = self
+            .bbo
+            .read_slot(self.symbol_id, self.primary_exchange_id)?;
+        let hedge_msg = self.bbo.read_slot(self.symbol_id, self.hedge_exchange_id)?;
+        let primary = self.decode_msg_fast(primary_msg, self.primary_exchange_id)?;
+        let hedge = self.decode_msg_fast(hedge_msg, self.hedge_exchange_id)?;
         Some((primary, hedge))
     }
 
     /// Synchronously read a single exchange zero-allocation `f64` snapshot.
     pub fn read_exchange_fast(&mut self, exchange_id: u8) -> Option<FastBookSnapshot> {
-        if usize::from(exchange_id) >= NUM_EXCHANGES {
-            return None;
-        }
-        let slots = self.bbo.read_all_exchanges(self.symbol_id);
-        self.decode_slot_fast(&slots, exchange_id)
+        let msg = self.bbo.read_slot(self.symbol_id, exchange_id)?;
+        self.decode_msg_fast(msg, exchange_id)
     }
 
-    fn decode_slot(
+    fn decode_msg(
         &self,
-        slots: &[(u8, crate::shm_reader::ShmBboMessage); NUM_EXCHANGES],
+        msg: crate::shm_reader::ShmBboMessage,
         exchange_id: u8,
     ) -> Option<NormalizedBookSnapshot> {
-        let fast = self.decode_slot_fast(slots, exchange_id)?;
+        let fast = self.decode_msg_fast(msg, exchange_id)?;
         let bid_px = decimal_from_pos_f64(fast.bid_px)?;
         let bid_sz = decimal_from_pos_f64(fast.bid_sz)?;
         let ask_px = decimal_from_pos_f64(fast.ask_px)?;
@@ -480,12 +480,11 @@ impl GenericShmBookFeed {
         })
     }
 
-    fn decode_slot_fast(
+    fn decode_msg_fast(
         &self,
-        slots: &[(u8, crate::shm_reader::ShmBboMessage); NUM_EXCHANGES],
+        msg: crate::shm_reader::ShmBboMessage,
         exchange_id: u8,
     ) -> Option<FastBookSnapshot> {
-        let (_, msg) = slots[usize::from(exchange_id)];
         if msg.timestamp_ns == 0
             || msg.msg_type != 1
             || msg.exchange_id != exchange_id
@@ -616,6 +615,10 @@ fn decimal_from_pos_f64(val: f64) -> Option<Decimal> {
     }
     Decimal::from_f64_retain(val).filter(|d| *d > Decimal::ZERO)
 }
+
+#[cfg(test)]
+#[path = "shm_book_slot_isolation_tests.rs"]
+mod slot_isolation_tests;
 
 #[cfg(test)]
 mod tests {

@@ -317,6 +317,96 @@ mod std_tests {
         let reader = ShmDepthReader::from_boxed_aligned(build_aligned_depth_buf(1), 1).unwrap();
         assert!(reader.read_depth(0, 0).is_none());
     }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn cooperative_depth_seqlock_recovers_from_transient_writer_pause_and_bounds_stuck_writer() {
+        const SYM: u16 = 1;
+        const EXCH: u8 = 7;
+
+        let path = std::env::temp_dir().join(format!("aleph-dep-pause-{}", uuid::Uuid::new_v4()));
+        let total_len = HEADER_SIZE + 2 * NUM_EXCHANGES * SLOT_SIZE;
+        let mut init_buf = vec![0u8; total_len];
+        let magic_offset = HEADER_SIZE + std::mem::offset_of!(ShmDepthSnapshot, _reserved);
+        init_buf[magic_offset..magic_offset + 16].copy_from_slice(&DEPTH_MAGIC_V12);
+        std::fs::write(&path, &init_buf).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        // SAFETY: `file` was opened read/write with `total_len` bytes.
+        let mut writer_map = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
+        let slot_offset = ShmDepthReader::slot_offset(SYM, EXCH);
+        let writer_addr = writer_map.as_mut_ptr() as usize;
+        // SAFETY: `slot_offset` points to the 256B-aligned depth slot inside `writer_map`.
+        unsafe {
+            let slot_ptr = (writer_addr as *mut u8)
+                .add(slot_offset)
+                .cast::<ShmDepthSnapshot>();
+            (*slot_ptr.cast::<AtomicU32>()).store(1, Ordering::Release);
+        }
+
+        let reader = ShmDepthReader::open(path.to_str().unwrap(), 2).unwrap();
+        let started = Arc::new(Barrier::new(2));
+        let started_w = Arc::clone(&started);
+        let writer = std::thread::spawn(move || {
+            started_w.wait();
+            std::thread::sleep(std::time::Duration::from_micros(600));
+            let header = (EXCH as u32) | ((SYM as u32) << 16);
+            // SAFETY: `writer_map` stays alive until this thread joins.
+            unsafe {
+                let slot_ptr = (writer_addr as *mut u8)
+                    .add(slot_offset)
+                    .cast::<ShmDepthSnapshot>();
+                (*slot_ptr.byte_add(4).cast::<AtomicU32>())
+                    .store(header.to_le(), Ordering::Release);
+                (*slot_ptr.byte_add(16).cast::<AtomicU64>())
+                    .store(1_700_000_000_000, Ordering::Release);
+                (*slot_ptr.byte_add(24).cast::<AtomicU64>())
+                    .store(200.5_f64.to_bits(), Ordering::Release);
+                (*slot_ptr.byte_add(32).cast::<AtomicU64>())
+                    .store(4.0_f64.to_bits(), Ordering::Release);
+                (*slot_ptr.byte_add(104).cast::<AtomicU64>())
+                    .store(201.0_f64.to_bits(), Ordering::Release);
+                (*slot_ptr.byte_add(112).cast::<AtomicU64>())
+                    .store(5.0_f64.to_bits(), Ordering::Release);
+                (*slot_ptr.cast::<AtomicU32>()).store(2, Ordering::Release);
+            }
+        });
+
+        started.wait();
+        let got = reader
+            .read_depth(SYM, EXCH)
+            .expect("cooperative backoff must recover depth from 600us writer pause");
+        writer.join().unwrap();
+        assert_eq!(got.timestamp_ns, 1_700_000_000_000);
+        assert_eq!(got.bids[0].price, 200.5);
+        assert_eq!(got.asks[0].price, 201.0);
+        assert_eq!(reader.exhausted_spins(), 0);
+
+        // Permanently stuck odd writer must still fail closed within bounded time.
+        // SAFETY: `slot_offset` points inside live `writer_map`.
+        unsafe {
+            let slot_ptr = writer_map
+                .as_mut_ptr()
+                .add(slot_offset)
+                .cast::<ShmDepthSnapshot>();
+            (*slot_ptr.cast::<AtomicU32>()).store(3, Ordering::Release);
+        }
+        let t0 = std::time::Instant::now();
+        assert!(reader.read_depth(SYM, EXCH).is_none());
+        let elapsed = t0.elapsed();
+        assert_eq!(reader.exhausted_spins(), 1);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "stuck depth seqlock must fail closed quickly, took {elapsed:?}"
+        );
+
+        drop(writer_map);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[cfg(loom)]
