@@ -1,0 +1,527 @@
+use super::*;
+use crate::daily_loss::utc_day_from_ms;
+use crate::runtime::venue_port::adapters::SimVenuePort;
+use crate::runtime::venue_port::{
+    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
+};
+use aleph_domain::{Clock, SystemClock, VirtualClock};
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+const T0: u64 = 1_797_200_000_000;
+
+fn fx_one(_: &str, _: &str, ts: u64) -> Option<FxQuote> {
+    Some(FxQuote::new(1.0, 1.0, ts))
+}
+
+fn book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+    NormalizedLegBook::from_l1(
+        ts,
+        ts,
+        bid.parse().unwrap(),
+        Decimal::new(100, 0),
+        ask.parse().unwrap(),
+        Decimal::new(100, 0),
+    )
+    .unwrap()
+}
+
+fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
+    VenueMarketSpec {
+        venue,
+        market: market.to_owned(),
+        asset_class: "equity".to_owned(),
+        tier: "default".to_owned(),
+        settlement_currency: None,
+        maker_fee_bps: if venue == VenueKind::Arcus { 0.0 } else { 0.30 },
+        taker_fee_bps: if venue == VenueKind::Arcus {
+            2.25
+        } else {
+            0.90
+        },
+        maker_delay_ms: 0,
+        taker_delay_ms: 0,
+        step_size: Decimal::new(1, 3),
+        min_order_size: Decimal::new(1, 3),
+        min_order_notional_usd: 5.0,
+        shm_exchange_id: None,
+        shm_symbol_id: None,
+    }
+}
+
+fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec) -> PairBasisConfig {
+    PairBasisConfig {
+        pair_id: format!("stall_{}_{}", primary.venue, hedge.venue),
+        primary,
+        hedge,
+        entry_bp: 10.0,
+        exit_bp: 0.0,
+        max_entry_bp: 80.0,
+        persist_ms: 0,
+        post_trade_refresh_lock: true,
+        clip_usd: 20.0,
+        max_notional_usd: 80.0,
+        max_order_usd: 50.0,
+        max_total_notional_usd: 80.0,
+        max_hold_ms: 3_600_000,
+        max_book_age_ms: 5_000,
+        max_venue_clock_skew_ms: 5_000,
+        slippage_bps: 8.0,
+        orphan_unwind_slippage_bps: 25.0,
+        daily_loss_limit_pct: 0.05,
+        first_leg_override: Some(LegRole::Primary),
+        dual_taker_required: true,
+        cross_stablecoin_max_depeg_bps: 30.0,
+        cross_stablecoin_max_fx_age_ms: 60_000,
+        dry_run: false,
+        shm_bbo_path: None,
+        shm_depth_path: None,
+        leg1_edge_bounded_min_net_bps: None,
+        passive_exit_wait_ms: 0,
+        passive_exit_improve_inside_spread: false,
+        passive_exit_cancel_edge_floor_bps: 0.5,
+        passive_exit_ioc_bypass_edge_bp: None,
+        orphan_unwind_cooldown_ms: 0,
+        exit_taper_start_ms: None,
+        exit_taper_floor_bp: None,
+        timeout_exit_min_edge_bp: None,
+        spread_cost_entry_coeff: 0.0,
+        toxicity_guard: Default::default(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BookDelayMode {
+    Immediate,
+    SleepMs(u64),
+    NeverReturn,
+}
+
+#[derive(Clone)]
+struct ControlledBookPort {
+    sim: SimVenuePort,
+    mode: BookDelayMode,
+    has_fast_feed: bool,
+    fetch_calls: Arc<AtomicUsize>,
+    fail_account: Arc<AtomicBool>,
+    fail_confirm: Arc<AtomicBool>,
+}
+
+impl ControlledBookPort {
+    fn new(sim: SimVenuePort, mode: BookDelayMode) -> Self {
+        Self {
+            sim,
+            mode,
+            has_fast_feed: false,
+            fetch_calls: Arc::new(AtomicUsize::new(0)),
+            fail_account: Arc::new(AtomicBool::new(false)),
+            fail_confirm: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[async_trait]
+impl VenuePort for ControlledBookPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.sim.spec()
+    }
+    fn has_fast_book_feed(&self) -> bool {
+        self.has_fast_feed
+    }
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        if self.has_fast_feed {
+            self.sim.try_read_fast_book(now_ms)
+        } else {
+            None
+        }
+    }
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+        match self.mode {
+            BookDelayMode::Immediate => self.sim.fetch_book(now_ms).await,
+            BookDelayMode::SleepMs(ms) => {
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                self.sim.fetch_book(now_ms).await
+            }
+            BookDelayMode::NeverReturn => std::future::pending::<Result<NormalizedLegBook>>().await,
+        }
+    }
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        if self.fail_account.load(Ordering::SeqCst) {
+            anyhow::bail!("simulated_429_rate_limit");
+        }
+        self.sim.fetch_account(now_ms).await
+    }
+    async fn fetch_account_since(
+        &self,
+        now_ms: u64,
+        _min_fresh_at: std::time::Instant,
+    ) -> Result<VenueAccountState> {
+        if self.fail_confirm.load(Ordering::SeqCst) {
+            anyhow::bail!("confirm_read_failed");
+        }
+        self.sim.fetch_account(now_ms).await
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        self.sim.submit_order(req).await
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        self.sim.cancel_all().await
+    }
+}
+
+#[tokio::test]
+async fn r95_p1_1_slow_or_hung_flat_leg_never_blocks_confirmed_single_leg_reduce() {
+    let clk = SystemClock;
+    for held_p in [true, false] {
+        for flat_book_present in [true, false] {
+            for mode in [
+                BookDelayMode::Immediate,
+                BookDelayMode::SleepMs(240),
+                BookDelayMode::NeverReturn,
+            ] {
+                let p_spec = mk_spec(VenueKind::Arcus, "TEST-USD");
+                let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:TEST");
+                let cfg = mk_cfg(p_spec.clone(), h_spec.clone());
+                let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+                let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+                let (held, flat) = if held_p {
+                    (&p_sim, &h_sim)
+                } else {
+                    (&h_sim, &p_sim)
+                };
+                held.set_position(Decimal::new(1, 1));
+                let now = clk.now_unix_ms();
+                let p_port = ControlledBookPort::new(
+                    p_sim.clone(),
+                    if held_p {
+                        BookDelayMode::Immediate
+                    } else {
+                        mode
+                    },
+                );
+                let h_port = ControlledBookPort::new(
+                    h_sim.clone(),
+                    if held_p {
+                        mode
+                    } else {
+                        BookDelayMode::Immediate
+                    },
+                );
+                let mut c = PairBasisCoordinator::new(
+                    cfg,
+                    p_port,
+                    h_port,
+                    1_000.0,
+                    utc_day_from_ms(now),
+                    None,
+                )
+                .unwrap();
+                c.reconcile_from_venues_sampled(|| clk.now_unix_ms())
+                    .await
+                    .unwrap();
+                assert!(c.confirmed_unplanned_residual_since_ms().is_some());
+
+                let t = clk.now_unix_ms();
+                held.set_book(book(t, "100.00", "100.02"));
+                if flat_book_present {
+                    flat.set_book(book(t, "100.00", "100.02"));
+                }
+                let started = std::time::Instant::now();
+                let out = tokio::time::timeout(
+                    Duration::from_millis(120),
+                    c.step_live(&clk, fx_one, |_| None),
+                )
+                .await
+                .expect("slow/hung flat leg must never hang step_live")
+                .unwrap();
+                assert!(
+                    started.elapsed() < Duration::from_millis(100),
+                    "held_p={held_p} flat_book={flat_book_present} took {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    matches!(out, PairStepOutcome::SingleLegReduced { filled, .. } if filled == Decimal::new(1, 1)),
+                    "expected immediate single-leg reduce, got {out:?}"
+                );
+                assert_eq!(held.submitted_orders().len(), 1);
+                assert!(held.submitted_orders()[0].reduce_only);
+                assert!(held.position().is_zero());
+                assert!(!c.is_halted());
+                // Flat leg watermark MUST NOT advance when flat leg was not read.
+                if !matches!(mode, BookDelayMode::Immediate) {
+                    if held_p {
+                        assert_eq!(c.book_order.hedge_quote.max_receipt_ms, 0);
+                    } else {
+                        assert_eq!(c.book_order.primary_quote.max_receipt_ms, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn r95_p1_1_live_shm_flat_leg_never_triggers_async_rest_when_shm_is_stale() {
+    for held_p in [true, false] {
+        let p_spec = mk_spec(VenueKind::Arcus, "SHM-USD");
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:SHM");
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone());
+        let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+        let (held, _flat) = if held_p {
+            (&p_sim, &h_sim)
+        } else {
+            (&h_sim, &p_sim)
+        };
+        held.set_position(Decimal::new(1, 1));
+        let mut p_port = ControlledBookPort::new(
+            p_sim.clone(),
+            if held_p {
+                BookDelayMode::Immediate
+            } else {
+                BookDelayMode::NeverReturn
+            },
+        );
+        let mut h_port = ControlledBookPort::new(
+            h_sim.clone(),
+            if held_p {
+                BookDelayMode::NeverReturn
+            } else {
+                BookDelayMode::Immediate
+            },
+        );
+        // Simulate live SHM port with stale/missing SHM on flat leg (`try_read_fast_book` -> None).
+        if held_p {
+            h_port.has_fast_feed = true;
+        } else {
+            p_port.has_fast_feed = true;
+        }
+        let flat_calls = if held_p {
+            h_port.fetch_calls.clone()
+        } else {
+            p_port.fetch_calls.clone()
+        };
+        let mut c =
+            PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, utc_day_from_ms(T0), None)
+                .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        held.set_book(book(T0 + 250, "100.00", "100.02"));
+        let out = tokio::time::timeout(
+            Duration::from_millis(100),
+            c.step_live(&VirtualClock::new(T0 + 250), fx_one, |_| None),
+        )
+        .await
+        .expect("must not wait for flat leg")
+        .unwrap();
+        assert!(matches!(out, PairStepOutcome::SingleLegReduced { .. }));
+        assert!(held.position().is_zero());
+        assert_eq!(
+            flat_calls.load(Ordering::SeqCst),
+            0,
+            "stale SHM flat leg must issue ZERO async REST fetch_book calls"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r95_p1_1_preserves_200ms_boundary_invalid_open_leg_flag_priority_and_dual_open_safety() {
+    // 1. Exact 200 ms reduces cleanly; 201 ms halts immediately with 0 orders even if open leg hangs.
+    for (elapsed_ms, expect_halt, open_hangs) in [
+        (200_u64, false, false),
+        (201, true, false),
+        (201, true, true),
+    ] {
+        let p_spec = mk_spec(VenueKind::Arcus, "SLA-USD");
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:SLA");
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone());
+        let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+        p_sim.set_position(Decimal::new(1, 1));
+        let p_port = ControlledBookPort::new(
+            p_sim.clone(),
+            if open_hangs {
+                BookDelayMode::NeverReturn
+            } else {
+                BookDelayMode::Immediate
+            },
+        );
+        let h_port = ControlledBookPort::new(h_sim.clone(), BookDelayMode::NeverReturn);
+        let mut c =
+            PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, utc_day_from_ms(T0), None)
+                .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        p_sim.set_book(book(T0 + 200 + elapsed_ms, "100.00", "100.02"));
+        let out = tokio::time::timeout(
+            Duration::from_millis(100),
+            c.step_live(&VirtualClock::new(T0 + 200 + elapsed_ms), fx_one, |_| None),
+        )
+        .await
+        .expect("must not hang")
+        .unwrap();
+        if expect_halt {
+            assert!(
+                matches!(out, PairStepOutcome::HaltedRisk { ref reason } if reason.contains("sla_breached"))
+                    && c.is_halted()
+                    && p_sim.submitted_orders().is_empty(),
+                "elapsed={elapsed_ms} open_hangs={open_hangs}: {out:?}"
+            );
+        } else {
+            assert!(
+                matches!(out, PairStepOutcome::SingleLegReduced { filled, .. } if filled == Decimal::new(1, 1))
+                    && !c.is_halted()
+                    && p_sim.position().is_zero(),
+                "elapsed={elapsed_ms}: {out:?}"
+            );
+        }
+    }
+
+    // 2. Open leg invalid/stale inside 200ms holds with 0 orders, then halts at 201ms.
+    for held_p in [true, false] {
+        let p_spec = mk_spec(VenueKind::Arcus, "INV-USD");
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:INV");
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone());
+        let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+        let held = if held_p { &p_sim } else { &h_sim };
+        held.set_position(Decimal::new(1, 1));
+        let p_port = ControlledBookPort::new(
+            p_sim.clone(),
+            if held_p {
+                BookDelayMode::Immediate
+            } else {
+                BookDelayMode::NeverReturn
+            },
+        );
+        let h_port = ControlledBookPort::new(
+            h_sim.clone(),
+            if held_p {
+                BookDelayMode::NeverReturn
+            } else {
+                BookDelayMode::Immediate
+            },
+        );
+        let mut c =
+            PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, utc_day_from_ms(T0), None)
+                .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        held.set_book(book(T0 - 6_000, "100.00", "100.02")); // stale open leg
+        let inside = tokio::time::timeout(
+            Duration::from_millis(100),
+            c.step_live(&VirtualClock::new(T0 + 250), fx_one, |_| None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(inside, PairStepOutcome::Hold { .. }) && !c.is_halted());
+        assert!(held.submitted_orders().is_empty());
+        let past = tokio::time::timeout(
+            Duration::from_millis(100),
+            c.step_live(&VirtualClock::new(T0 + 401), fx_one, |_| None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(past, PairStepOutcome::HaltedRisk { .. }) && c.is_halted());
+        assert!(held.submitted_orders().is_empty());
+    }
+
+    // 3. Flag priority: `pending_reconcile_verification` (429 after confirmed residual) MUST still
+    // rescue immediately without awaiting flat leg; `pending_position_confirmation` (unconfirmed
+    // read-1 glitch) MUST NOT rescue or falsely halt.
+    let p_spec = mk_spec(VenueKind::Arcus, "FLAG-USD");
+    let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:FLAG");
+    let cfg = mk_cfg(p_spec.clone(), h_spec.clone());
+    let p_sim = SimVenuePort::new(p_spec.clone(), 500.0).unwrap();
+    let h_sim = SimVenuePort::new(h_spec.clone(), 500.0).unwrap();
+    p_sim.set_position(Decimal::new(1, 1));
+    let p_port = ControlledBookPort::new(p_sim.clone(), BookDelayMode::Immediate);
+    let h_port = ControlledBookPort::new(h_sim.clone(), BookDelayMode::NeverReturn);
+    let mut c_429 = PairBasisCoordinator::new(
+        cfg.clone(),
+        p_port.clone(),
+        h_port,
+        1_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    c_429.reconcile_from_venues(T0 + 200).await.unwrap();
+    p_port.fail_account.store(true, Ordering::SeqCst);
+    assert!(c_429.reconcile_from_venues(T0 + 220).await.is_err());
+    assert!(c_429.has_pending_position_confirmation());
+    assert!(c_429.confirmed_unplanned_residual_since_ms().is_some());
+    p_sim.set_book(book(T0 + 250, "100.00", "100.02"));
+    let out_429 = tokio::time::timeout(
+        Duration::from_millis(100),
+        c_429.step_live(&VirtualClock::new(T0 + 250), fx_one, |_| None),
+    )
+    .await
+    .expect("pending_reconcile_verification must still rescue confirmed residual")
+    .unwrap();
+    assert!(matches!(out_429, PairStepOutcome::SingleLegReduced { .. }));
+    assert!(p_sim.position().is_zero());
+
+    // Unconfirmed read-1 glitch -> `pending_position_confirmation == true` -> 0 orders, no halt.
+    let p_sim2 = SimVenuePort::new(p_spec, 500.0).unwrap();
+    let h_sim2 = SimVenuePort::new(h_spec, 500.0).unwrap();
+    let p_port2 = ControlledBookPort::new(p_sim2.clone(), BookDelayMode::Immediate);
+    let h_port2 = ControlledBookPort::new(h_sim2.clone(), BookDelayMode::Immediate);
+    p_port2.fail_confirm.store(true, Ordering::SeqCst);
+    let mut c_unconf =
+        PairBasisCoordinator::new(cfg, p_port2, h_port2, 1_000.0, utc_day_from_ms(T0), None)
+            .unwrap();
+    p_sim2.set_position(Decimal::new(1, 1));
+    assert!(c_unconf.reconcile_from_venues(T0 + 200).await.is_err());
+    assert!(c_unconf.confirmed_unplanned_residual_since_ms().is_none());
+    p_sim2.set_book(book(T0 + 500, "100.00", "100.02"));
+    h_sim2.set_book(book(T0 + 500, "100.00", "100.02"));
+    let out_u = c_unconf
+        .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(
+        !c_unconf.is_halted(),
+        "unconfirmed glitch must not halt: {out_u:?}"
+    );
+    assert!(p_sim2.submitted_orders().is_empty());
+
+    // 4. Cross-stablecoin Primary rescue with hung flat leg and non-1.0 FX scales native limit accurately.
+    let p_fx_spec = mk_spec(VenueKind::Arcus, "FX-USD");
+    let h_fx_spec = mk_spec(VenueKind::TradeXyz, "xyz:FX");
+    let cfg_fx = mk_cfg(p_fx_spec.clone(), h_fx_spec.clone());
+    let p_fx = SimVenuePort::new(p_fx_spec, 500.0).unwrap();
+    let h_fx = SimVenuePort::new(h_fx_spec, 500.0).unwrap();
+    p_fx.set_position(Decimal::new(1, 1));
+    let mut c_fx = PairBasisCoordinator::new(
+        cfg_fx,
+        ControlledBookPort::new(p_fx.clone(), BookDelayMode::Immediate),
+        ControlledBookPort::new(h_fx, BookDelayMode::NeverReturn),
+        1_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    c_fx.reconcile_from_venues(T0 + 200).await.unwrap();
+    p_fx.set_book(book(T0 + 250, "100.00", "100.02"));
+    let out_fx = tokio::time::timeout(
+        Duration::from_millis(100),
+        c_fx.step_live(
+            &VirtualClock::new(T0 + 250),
+            |_, _, ts| Some(FxQuote::new(1.002, 1.0, ts)),
+            |_| None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(out_fx, PairStepOutcome::SingleLegReduced { .. }));
+    assert!(p_fx.position().is_zero());
+    let px = p_fx.submitted_orders()[0].limit_price;
+    assert!(px > Decimal::from(99) && px <= Decimal::from(100));
+}
