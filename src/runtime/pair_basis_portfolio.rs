@@ -375,7 +375,7 @@ where
     let mut consecutive_reconcile_err = 0_u32;
     let mut consecutive_step_err = 0_u32;
     let mut slot_retry_after_ms = vec![0_u64; coords.len()];
-    let mut reconcile_sweep = reconcile::ReconcileSweepState::default();
+    let mut reconcile_sweep = reconcile::ReconcileSweepState::with_initial_fence(account_fence);
     let mut drain_logged = false;
 
     let stop_reason = loop {
@@ -415,6 +415,7 @@ where
         let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
+        let mut tick_ran_any_slot = false;
         let mut tick_had_err = false;
         let mut tick_systemic_err = false;
         let mut tick_rate_limited = false;
@@ -437,6 +438,7 @@ where
             if now_ms < slot_retry_after_ms[idx] {
                 continue;
             }
+            tick_ran_any_slot = true;
             let clip = coords[idx].config().clip_usd;
             let (p_venue, h_venue) = (
                 coords[idx].config().primary.venue.as_str(),
@@ -586,7 +588,7 @@ where
                 extra_backoff_ms =
                     telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited);
             }
-        } else if !tick_had_err {
+        } else if !tick_had_err && tick_ran_any_slot {
             consecutive_step_err = 0;
         }
 
@@ -627,7 +629,7 @@ where
         telemetry.maybe_emit_snapshot(&coords);
         if urgent_reservice
             || urgent_imbalance
-            || reconcile_sweep.is_active()
+            || (reconcile_sweep.is_active() && !(residual_retry_yield || any_residual_now))
             || resumed_clean_completion
         {
             continue;
@@ -640,29 +642,14 @@ where
         telemetry::sleep_interruptible(&shutdown, sleep_ms).await;
     };
 
-    // Gracefully flatten open non-halted live slots, then enforce fail-closed shutdown verification.
-    let mut unverified_errs = Vec::new();
-    let mut slot_reports = Vec::with_capacity(coords.len());
-    for c in &mut coords {
-        if let Err(err) = c.flatten_for_shutdown(SystemClock.now_unix_ms()).await {
-            tracing::warn!(
-                pair_id = %c.config().pair_id,
-                error = %err,
-                "pair_basis_portfolio shutdown flatten error; proceeding to fail-closed verification"
-            );
-        }
-        let res = c.verify_clean_shutdown(SystemClock.now_unix_ms()).await;
-        if let Err(err) = &res {
-            unverified_errs.push(format!("{}: {err}", c.config().pair_id));
-        }
-        slot_reports.push(PortfolioLiveSlotReport {
-            pair_id: c.config().pair_id.clone(),
-            final_primary_position: c.core().inv_primary().to_string(),
-            final_hedge_position: c.core().inv_hedge().to_string(),
-            clean_shutdown_verified: res.is_ok(),
-            metrics: c.metrics().clone(),
-        });
-    }
+    // Gracefully flatten open non-halted live slots, then enforce fail-closed shutdown verification
+    // with shared-fence coalesced cancels & account snapshots across all slots.
+    let (slot_reports, unverified_errs) = reconcile::shutdown_and_verify_portfolio(
+        &mut coords,
+        reconcile_sweep.last_verify_fence(),
+        || SystemClock.now_unix_ms(),
+    )
+    .await;
     let all_clean = unverified_errs.is_empty();
     telemetry.finish(&coords).await;
     let report = PortfolioLiveSessionReport {
@@ -767,6 +754,9 @@ pub async fn run_portfolio_live_canary(
     res
 }
 
+#[cfg(test)]
+#[path = "pair_basis_portfolio_prod_readiness_tests.rs"]
+mod prod_readiness_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_reconcile_cooldown_tests.rs"]
 mod reconcile_cooldown_tests;

@@ -260,6 +260,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let Some((effective_qty, effective_first_wire_px, use_passive_first_leg)) = resolved else {
             self.core.reset_persist();
             self.core.clear_undispatched_in_flight();
+            if reduce_only {
+                self.core
+                    .mark_paired_exit_venue_unfeasible(now_ms, qty, eval_primary, hedge_book);
+            }
             return Ok(PairStepOutcome::Hold {
                 reason: "pair_order_unfeasible_under_venue_limits".to_owned(),
             });

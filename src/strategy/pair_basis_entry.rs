@@ -134,12 +134,15 @@ pub(super) enum BookFetchOutcome {
     Early(PairStepOutcome),
 }
 
+pub(super) struct ReadyPrimaryBook {
+    pub(super) scale: Decimal,
+    pub(super) fx_entry_blocked_reason: Option<String>,
+    pub(super) eval_primary: NormalizedLegBook,
+    pub(super) corrupt_fx_fallback: bool,
+}
+
 pub(super) enum ResolvedPrimaryBook {
-    Ready {
-        scale: Decimal,
-        fx_entry_blocked_reason: Option<String>,
-        eval_primary: NormalizedLegBook,
-    },
+    Ready(ReadyPrimaryBook),
     Early(PairStepOutcome),
 }
 
@@ -345,17 +348,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 reason,
             }));
         }
-        let has_unplanned_residual =
-            (self.core.inv_primary() + self.core.inv_hedge()).abs() > self.dust_qty;
-        let (primary_price_scale, fx_entry_blocked_reason) = match self.cfg.resolve_fx_scale(
-            self.audit.requires_cross_stablecoin_peg,
-            fx_quote,
-            now_ms,
-        ) {
-            Ok(pair) => pair,
-            Err(err) if has_unplanned_residual => {
-                (Decimal::ONE, Some(format!("corrupt_fx_fallback:{err}")))
-            }
+        let allow_corrupt_fx_fallback = self.core.has_active_adl_delta_breach();
+        let (primary_price_scale, fx_entry_blocked_reason, mut corrupt_fx_fallback) = match self
+            .cfg
+            .resolve_fx_scale(self.audit.requires_cross_stablecoin_peg, fx_quote, now_ms)
+        {
+            Ok((scale, reason)) => (scale, reason, false),
+            Err(err) if allow_corrupt_fx_fallback => (
+                Decimal::ONE,
+                Some(format!("corrupt_fx_fallback:{err}")),
+                true,
+            ),
             Err(err) => return Err(err),
         };
         let (scale, fx_entry_blocked_reason, eval_primary) = if primary_price_scale == Decimal::ONE
@@ -368,19 +371,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         } else {
             match scale_book_prices(raw_primary, primary_price_scale) {
                 Ok(scaled) => (primary_price_scale, fx_entry_blocked_reason, scaled),
-                Err(err) if has_unplanned_residual => (
-                    Decimal::ONE,
-                    Some(format!("corrupt_fx_fallback:{err}")),
-                    raw_primary.clone(),
-                ),
+                Err(err) if allow_corrupt_fx_fallback => {
+                    corrupt_fx_fallback = true;
+                    (
+                        Decimal::ONE,
+                        Some(format!("corrupt_fx_fallback:{err}")),
+                        raw_primary.clone(),
+                    )
+                }
                 Err(err) => return Err(err),
             }
         };
-        Ok(ResolvedPrimaryBook::Ready {
+        Ok(ResolvedPrimaryBook::Ready(ReadyPrimaryBook {
             scale,
             fx_entry_blocked_reason,
             eval_primary,
-        })
+            corrupt_fx_fallback,
+        }))
     }
 
     /// Fetch leg books; when an authoritatively confirmed unplanned residual is active, enforce

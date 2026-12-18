@@ -18,6 +18,20 @@ use std::time::{Duration, Instant};
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 const UNWIND_BOOK_FETCH_TIMEOUT_MS: u64 = 300;
 
+/// Return a strictly monotonic `Instant` greater than `prev` (if any) so coalesced
+/// `VerificationReads` rounds never collide with an earlier fence or fail with
+/// `"account verification round superseded"`.
+pub(crate) fn fresh_monotonic_fence(prev: Option<Instant>) -> Instant {
+    let mut now = Instant::now();
+    if let Some(p) = prev {
+        while now <= p {
+            std::hint::spin_loop();
+            now = Instant::now();
+        }
+    }
+    now
+}
+
 async fn prep_leg_for_shutdown<V: VenuePort>(
     port: &V,
     leg: LegRole,
@@ -249,14 +263,28 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// reconcile RTT never consumes the `200 ms` ADL emergency-reduce SLA.
     pub async fn reconcile_from_venues_sampled<F: FnMut() -> u64>(
         &mut self,
+        sample_now: F,
+    ) -> Result<(VenueAccountState, VenueAccountState)> {
+        let mut sweep_verify_fence = Instant::now();
+        self.reconcile_from_venues_sampled_with_fence(sample_now, &mut sweep_verify_fence)
+            .await
+    }
+
+    /// Reconcile authoritative venue positions while coalescing Read-1 verification queries across
+    /// all slots sharing `sweep_verify_fence`. Whenever a slot triggers Read-2 uncached imbalance
+    /// confirmation, `sweep_verify_fence` is advanced monotonically so trailing slots coalesce into
+    /// the fresh Read-2 snapshot instead of failing with `"account verification round superseded"`.
+    pub async fn reconcile_from_venues_sampled_with_fence<F: FnMut() -> u64>(
+        &mut self,
         mut sample_now: F,
+        sweep_verify_fence: &mut Instant,
     ) -> Result<(VenueAccountState, VenueAccountState)> {
         let fetch_now = sample_now();
         let mut latest_now = fetch_now;
         let (mut p_acct, mut h_acct) = if self.pending_position_confirmation
             || self.pending_reconcile_verification
         {
-            let verify_fence = Instant::now();
+            let verify_fence = *sweep_verify_fence;
             let (vp_res, vh_res) = tokio::join!(
                 self.primary.fetch_account_since(fetch_now, verify_fence),
                 self.hedge.fetch_account_since(fetch_now, verify_fence)
@@ -320,7 +348,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 seen_hedge = %h_acct.position_qty,
                 "reconcile observed new unplanned imbalance; confirming with uncached venue read"
             );
-            let verify_fence = Instant::now();
+            let verify_fence = fresh_monotonic_fence(Some(*sweep_verify_fence));
+            *sweep_verify_fence = verify_fence;
             let verify_now = sample_now().max(latest_now);
             latest_now = verify_now;
             let (vp_res, vh_res) = tokio::join!(
@@ -374,6 +403,53 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             prep_leg_for_shutdown(&self.primary, LegRole::Primary, p_local_open, now_ms),
             prep_leg_for_shutdown(&self.hedge, LegRole::Hedge, h_local_open, now_ms),
         );
+        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep)
+            .await
+            .1
+    }
+
+    /// Flatten open non-halted live legs using pre-fetched coalesced shutdown cancel & account
+    /// results, returning `(dispatched_any_order, result)` so portfolio shutdown can avoid a
+    /// redundant second cancel/account sweep when zero flatten orders were submitted.
+    pub async fn flatten_prepared_for_shutdown(
+        &mut self,
+        now_ms: u64,
+        cancels: &(Result<usize>, Result<usize>),
+        accts: &(Result<VenueAccountState>, Result<VenueAccountState>),
+    ) -> (bool, Result<()>) {
+        if self.cfg.dry_run || self.halted {
+            return (false, Ok(()));
+        }
+        let prep = |leg: LegRole,
+                    cancel: &Result<usize>,
+                    acct: &Result<VenueAccountState>|
+         -> Result<Decimal> {
+            if let Err(err) = cancel {
+                bail!("{} shutdown cancel_all failed: {err}", leg.as_str());
+            }
+            let st = acct.as_ref().map_err(|err| {
+                anyhow::anyhow!("{} shutdown fetch_account failed: {err}", leg.as_str())
+            })?;
+            ensure!(
+                st.is_authoritative,
+                "non-authoritative {} account during shutdown flatten",
+                leg.as_str()
+            );
+            Ok(st.position_qty)
+        };
+        let p_prep = prep(LegRole::Primary, &cancels.0, &accts.0);
+        let h_prep = prep(LegRole::Hedge, &cancels.1, &accts.1);
+        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep)
+            .await
+    }
+
+    async fn flatten_with_prepared_positions(
+        &mut self,
+        now_ms: u64,
+        p_prep: Result<Decimal>,
+        h_prep: Result<Decimal>,
+    ) -> (bool, Result<()>) {
+        let mut dispatched_any = false;
         let mut first_err: Option<anyhow::Error> = None;
         let mut p_inv = match p_prep {
             Ok(pos) => Some(pos),
@@ -448,6 +524,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     continue;
                 }
             };
+            dispatched_any = true;
             let res = match self
                 .dispatch_leg(
                     leg,
@@ -500,9 +577,45 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.core
             .reconcile_positions(final_p, final_h, 0, 0, now_ms);
         if let Some(err) = first_err {
-            return Err(err);
+            return (dispatched_any, Err(err));
         }
-        Ok(())
+        (dispatched_any, Ok(()))
+    }
+
+    pub async fn cancel_orders_for_shutdown(
+        &self,
+        now_ms: u64,
+        cancel_fence: Option<Instant>,
+    ) -> (Result<usize>, Result<usize>) {
+        if self.cfg.dry_run {
+            return (Ok(0), Ok(0));
+        }
+        if let Some(fence) = cancel_fence {
+            tokio::join!(
+                self.primary.cancel_all_since(now_ms, fence),
+                self.hedge.cancel_all_since(now_ms, fence)
+            )
+        } else {
+            tokio::join!(self.primary.cancel_all(), self.hedge.cancel_all())
+        }
+    }
+
+    pub async fn fetch_accounts_for_shutdown(
+        &self,
+        now_ms: u64,
+        verify_fence: Option<Instant>,
+    ) -> (Result<VenueAccountState>, Result<VenueAccountState>) {
+        if let Some(fence) = verify_fence {
+            tokio::join!(
+                self.primary.fetch_account_since(now_ms, fence),
+                self.hedge.fetch_account_since(now_ms, fence)
+            )
+        } else {
+            tokio::join!(
+                self.primary.fetch_account(now_ms),
+                self.hedge.fetch_account(now_ms)
+            )
+        }
     }
 
     /// Strict fail-closed shutdown verification across ANY two venues.
@@ -510,18 +623,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// Never reuses cached zero state: requires FRESH authoritative account queries from BOTH
     /// venues proving zero open orders, zero position, and zero unresolved journal intents.
     pub async fn verify_clean_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        // In dry-run mode zero live orders are ever placed, so skip write-side cancel_all
-        // (allowing read-only credentials) while STILL enforcing fresh authoritative account checks.
-        let (c1, c2) = if self.cfg.dry_run {
-            (Ok(0), Ok(0))
-        } else {
-            tokio::join!(self.primary.cancel_all(), self.hedge.cancel_all())
-        };
-        let (a1, a2) = tokio::join!(
-            self.primary.fetch_account(now_ms),
-            self.hedge.fetch_account(now_ms)
-        );
+        let cancels = self.cancel_orders_for_shutdown(now_ms, None).await;
+        let accts = self.fetch_accounts_for_shutdown(now_ms, None).await;
+        self.finalize_clean_shutdown_verification(now_ms, cancels, accts)
+    }
 
+    pub fn finalize_clean_shutdown_verification(
+        &mut self,
+        now_ms: u64,
+        (c1, c2): (Result<usize>, Result<usize>),
+        (a1, a2): (Result<VenueAccountState>, Result<VenueAccountState>),
+    ) -> Result<()> {
         let mut failures: Vec<String> = Vec::new();
         if let Err(err) = c1 {
             failures.push(format!("primary_cancel_failed:{err}"));

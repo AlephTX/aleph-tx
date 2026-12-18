@@ -343,3 +343,445 @@ async fn carbon_r3_p2_2_dead_zone_prefix_reservation_and_unwind_fail_closed() {
     );
     assert_eq!(p_sim.position(), d("-0.39"));
 }
+
+#[tokio::test]
+async fn prod_p0_sub_1pct_residual_reduces_exits_and_refreshes_adl_timer() {
+    // Part A: Sub-1% reducible Primary excess (+20.15 / -20.00 -> 0.74% <= 1%):
+    // must NOT arm exclusive ADL preemption, and MUST reduce Primary excess +0.15 cleanly.
+    {
+        let p_spec = mk_spec(VenueKind::Arcus, "SUBA-USD", "0.01", "0.01", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:SUBA", "0.01", "0.01", 10.0);
+        let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 50.0);
+        cfg.max_notional_usd = 3_000.0;
+        cfg.max_total_notional_usd = 3_000.0;
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d("20.15"));
+        h_sim.set_position(d("-20.00"));
+        p_sim.set_book(mk_book(T0 + 500, "100.00", "100.02"));
+        h_sim.set_book(mk_book(T0 + 500, "100.00", "100.02"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        assert!(c.confirmed_unplanned_residual_since_ms().is_none());
+        let out = c
+            .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::SingleLegReduced { leg: LegRole::Primary, filled } if filled == d("0.15"))
+        );
+        assert_eq!(p_sim.position(), d("20.00"));
+        assert_eq!(h_sim.position(), d("-20.00"));
+    }
+
+    // Part B: Sub-1% irreducible stub (+20.01 / -20.00 -> 0.05% <= 1%, $1 < $5/$10):
+    // blocks scale-in, allows paired exit of 20.00, and stamps a FRESH ADL timer at t_exit.
+    {
+        let p_spec = mk_spec(VenueKind::Arcus, "SUBB-USD", "0.01", "0.01", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:SUBB", "0.01", "0.01", 10.0);
+        let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 2_500.0);
+        cfg.max_notional_usd = 3_000.0;
+        cfg.max_total_notional_usd = 3_000.0;
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d("20.01"));
+        h_sim.set_position(d("-20.00"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        assert!(c.confirmed_unplanned_residual_since_ms().is_none());
+
+        p_sim.set_book(mk_book(T0 + 500, "99.70", "99.72"));
+        h_sim.set_book(mk_book(T0 + 500, "100.00", "100.02"));
+        let hold = c
+            .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(hold, PairStepOutcome::Hold { ref reason } if reason == "residual_blocks_entry")
+        );
+
+        let t_exit = T0 + 600_500;
+        p_sim.set_book(mk_book(t_exit, "100.20", "100.22"));
+        h_sim.set_book(mk_book(t_exit, "99.98", "100.00"));
+        let exit_out = c
+            .step_live(&VirtualClock::new(t_exit), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(exit_out, PairStepOutcome::PairedExecuted { kind: "exit", first_filled, .. } if first_filled == d("20.00"))
+        );
+        assert_eq!(p_sim.position(), d("0.01"));
+        assert_eq!(h_sim.position(), d("0.00"));
+        let stamped = c
+            .confirmed_unplanned_residual_since_ms()
+            .expect("crossing >1% must stamp fresh ADL timer");
+        assert!(
+            stamped >= t_exit && stamped <= t_exit + 100,
+            "ADL timer must be freshly stamped at exit (not T0 + 200): stamped={stamped}, t_exit={t_exit}"
+        );
+        p_sim.set_book(mk_book(stamped + 10, "100.20", "100.22"));
+        h_sim.set_book(mk_book(stamped + 10, "99.98", "100.00"));
+        let close_out = c
+            .step_live(&VirtualClock::new(stamped + 10), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(close_out, PairStepOutcome::SingleLegReduced { leg: LegRole::Primary, filled } if filled == d("0.01"))
+        );
+        assert!(p_sim.position().is_zero() && h_sim.position().is_zero() && !c.is_halted());
+    }
+
+    // Part C: Non-exempt min_order_size=0.05 on +20.01/-20.00 steps down paired exit 20.00 -> 19.95.
+    {
+        let p_spec = mk_spec(VenueKind::TradeXyz, "xyz:SUBC", "0.01", "0.05", 10.0);
+        let h_spec = mk_spec(VenueKind::Entropy, "io:SUBC", "0.01", "0.05", 10.0);
+        let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 2_500.0);
+        cfg.max_notional_usd = 3_000.0;
+        cfg.max_total_notional_usd = 3_000.0;
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d("20.01"));
+        h_sim.set_position(d("-20.00"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        p_sim.set_book(mk_book(T0 + 500, "100.20", "100.22"));
+        h_sim.set_book(mk_book(T0 + 500, "99.98", "100.00"));
+        let out = c
+            .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::PairedExecuted { kind: "exit", first_filled, .. } if first_filled == d("19.95"))
+        );
+        assert_eq!(p_sim.position(), d("0.06"));
+        assert_eq!(h_sim.position(), d("-0.05"));
+        let tail_ts = c
+            .confirmed_unplanned_residual_since_ms()
+            .expect("unpairable (+0.06, -0.05) tail must arm ADL full-leg close");
+        // Carbon R5 P0-1 Trigger B: step all the way to (0, 0) via sequential full-leg closes!
+        p_sim.set_book(mk_book(tail_ts + 10, "100.20", "100.22"));
+        h_sim.set_book(mk_book(tail_ts + 10, "99.98", "100.00"));
+        let close1 = c
+            .step_live(&VirtualClock::new(tail_ts + 10), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(close1, PairStepOutcome::SingleLegReduced { leg: LegRole::Primary, filled } if filled == d("0.06")),
+            "expected Primary full-leg close 0.06, got {close1:?}"
+        );
+        assert!(p_sim.position().is_zero() && h_sim.position() == d("-0.05"));
+        p_sim.set_book(mk_book(tail_ts + 20, "100.20", "100.22"));
+        h_sim.set_book(mk_book(tail_ts + 20, "99.98", "100.00"));
+        let close2 = c
+            .step_live(&VirtualClock::new(tail_ts + 20), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(close2, PairStepOutcome::SingleLegReduced { leg: LegRole::Hedge, filled } if filled == d("0.05")),
+            "expected Hedge full-leg close 0.05, got {close2:?}"
+        );
+        assert!(p_sim.position().is_zero() && h_sim.position().is_zero() && !c.is_halted());
+    }
+}
+
+#[tokio::test]
+async fn carbon_r5_p0_1_multi_clip_50usd_cap_and_asymmetric_tail_close_to_zero() {
+    // Trigger A (Tokyo production $50 max_order_usd): (+1.51, -1.50) -> (+1.02, -1.01) ->
+    // (+0.53, -0.52) [1.89% > 1%, wait 300ms > 200ms SLA without halting!] -> (+0.04, -0.03) ->
+    // (0.00, -0.03) -> (0.00, 0.00).
+    {
+        let p_spec = mk_spec(VenueKind::Arcus, "R5A-USD", "0.01", "0.01", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:R5A", "0.01", "0.01", 10.0);
+        let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 50.0);
+        cfg.max_notional_usd = 500.0;
+        cfg.max_total_notional_usd = 500.0;
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d("1.51"));
+        h_sim.set_position(d("-1.50"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        assert!(c.confirmed_unplanned_residual_since_ms().is_none());
+
+        // Clip 1: (+1.51, -1.50) -> (+1.02, -1.01)
+        let t1 = T0 + 500;
+        p_sim.set_book(mk_book(t1, "100.20", "100.22"));
+        h_sim.set_book(mk_book(t1, "99.98", "100.00"));
+        let out1 = c
+            .step_live(&VirtualClock::new(t1), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out1, PairStepOutcome::PairedExecuted { kind: "exit", first_filled, .. } if first_filled == d("0.49"))
+        );
+        assert_eq!(
+            (p_sim.position(), h_sim.position()),
+            (d("1.02"), d("-1.01"))
+        );
+        assert!(c.confirmed_unplanned_residual_since_ms().is_none());
+
+        // Clip 2: (+1.02, -1.01) -> (+0.53, -0.52) (ratio 1.89% > 1%, still paired-exitable -> no 200ms death clock!)
+        let t2 = t1 + 100;
+        p_sim.set_book(mk_book(t2, "100.20", "100.22"));
+        h_sim.set_book(mk_book(t2, "99.98", "100.00"));
+        let out2 = c
+            .step_live(&VirtualClock::new(t2), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out2, PairStepOutcome::PairedExecuted { kind: "exit", first_filled, .. } if first_filled == d("0.49"))
+        );
+        assert_eq!(
+            (p_sim.position(), h_sim.position()),
+            (d("0.53"), d("-0.52"))
+        );
+        assert!(
+            c.confirmed_unplanned_residual_since_ms().is_none(),
+            "paired-exitable (+0.53, -0.52) stub must NOT arm 200ms ADL preemption"
+        );
+
+        // Wait 300ms (> 200ms ADL SLA) before Clip 3: must NOT halt and must close 0.49 -> (+0.04, -0.03)!
+        let t3 = t2 + 300;
+        p_sim.set_book(mk_book(t3, "100.20", "100.22"));
+        h_sim.set_book(mk_book(t3, "99.98", "100.00"));
+        let out3 = c
+            .step_live(&VirtualClock::new(t3), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out3, PairStepOutcome::PairedExecuted { kind: "exit", first_filled, .. } if first_filled == d("0.49")),
+            "expected Clip 3 paired exit 0.49 after 300ms pause, got {out3:?}"
+        );
+        assert_eq!(
+            (p_sim.position(), h_sim.position()),
+            (d("0.04"), d("-0.03"))
+        );
+        let t_tail = c
+            .confirmed_unplanned_residual_since_ms()
+            .expect("unpairable (+0.04, -0.03) tail must freshly arm ADL timer");
+        assert!(t_tail >= t3 && t_tail <= t3 + 100);
+
+        // Clip 4: sequential full-leg close Primary SELL 0.04 -> (0.00, -0.03)
+        p_sim.set_book(mk_book(t_tail + 10, "100.20", "100.22"));
+        h_sim.set_book(mk_book(t_tail + 10, "99.98", "100.00"));
+        let out4 = c
+            .step_live(&VirtualClock::new(t_tail + 10), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out4, PairStepOutcome::SingleLegReduced { leg: LegRole::Primary, filled } if filled == d("0.04"))
+        );
+        assert_eq!(
+            (p_sim.position(), h_sim.position()),
+            (d("0.00"), d("-0.03"))
+        );
+
+        // Clip 5: surviving full-leg close Hedge BUY 0.03 -> (0.00, 0.00)
+        p_sim.set_book(mk_book(t_tail + 20, "100.20", "100.22"));
+        h_sim.set_book(mk_book(t_tail + 20, "99.98", "100.00"));
+        let out5 = c
+            .step_live(&VirtualClock::new(t_tail + 20), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out5, PairStepOutcome::SingleLegReduced { leg: LegRole::Hedge, filled } if filled == d("0.03"))
+        );
+        assert!(p_sim.position().is_zero() && h_sim.position().is_zero() && !c.is_halted());
+    }
+
+    // Asymmetric cross-venue min notional tail: (+0.09, -0.10) on Arcus ($5) <-> TradeXyz ($10)
+    // cannot paired-exit 0.09 ($9 < $10 partial on Hedge), so closes Hedge 0.10 then Primary 0.09.
+    {
+        let p_spec = mk_spec(VenueKind::Arcus, "R5B-USD", "0.01", "0.01", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:R5B", "0.01", "0.01", 10.0);
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 50.0);
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d("0.09"));
+        h_sim.set_position(d("-0.10"));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        p_sim.set_book(mk_book(T0 + 220, "100.00", "100.02"));
+        h_sim.set_book(mk_book(T0 + 220, "100.00", "100.02"));
+        let out1 = c
+            .step_live(&VirtualClock::new(T0 + 220), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out1, PairStepOutcome::SingleLegReduced { leg: LegRole::Hedge, filled } if filled == d("0.10"))
+        );
+        assert_eq!((p_sim.position(), h_sim.position()), (d("0.09"), d("0.00")));
+        p_sim.set_book(mk_book(T0 + 240, "100.00", "100.02"));
+        h_sim.set_book(mk_book(T0 + 240, "100.00", "100.02"));
+        let out2 = c
+            .step_live(&VirtualClock::new(T0 + 240), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out2, PairStepOutcome::SingleLegReduced { leg: LegRole::Primary, filled } if filled == d("0.09"))
+        );
+        assert!(p_sim.position().is_zero() && h_sim.position().is_zero() && !c.is_halted());
+    }
+}
+
+#[tokio::test]
+async fn carbon_r5_p1_1_corrupt_fx_overflow_never_leaks_into_paired_exit_and_p1_2_cross_leg_fallback()
+ {
+    // P1-1: Sub-1% stub (+20.01, -20.00) with overflowing FX scaling MUST return Err (never
+    // degrade to 1:1 fallback for Priority 1 paired exit).
+    {
+        let p_spec = mk_spec(VenueKind::Arcus, "R5FX-USD", "0.01", "0.01", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:R5FX", "0.01", "0.01", 10.0);
+        let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 2_500.0);
+        cfg.max_notional_usd = 3_000.0;
+        cfg.max_total_notional_usd = 3_000.0;
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d("20.01"));
+        h_sim.set_position(d("-20.00"));
+        let mut big_book = mk_book(T0 + 500, "100.20", "100.22");
+        big_book.ask_px = Decimal::MAX; // forces scale_book_prices checked_mul overflow when scale=1.002
+        p_sim.set_book(big_book.clone());
+        h_sim.set_book(mk_book(T0 + 500, "99.98", "100.00"));
+        let mut c = PairBasisCoordinator::new(
+            cfg.clone(),
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        let res = c
+            .step_live(
+                &VirtualClock::new(T0 + 500),
+                |_, _, ts| Some(FxQuote::new(1.002, 1.0, ts)),
+                |_| None,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "overflowing FX scaling on sub-1% stub must return Err, not degrade into Priority 1 exit: {res:?}"
+        );
+        assert!(p_sim.submitted_orders().is_empty() && h_sim.submitted_orders().is_empty());
+
+        // Even on (>1%) (+0.53, -0.52) reconciled before any book (where allow_corrupt_fx_fallback
+        // is initially true), corrupt_fx_fallback MUST NEVER leak into Priority 1 paired exit.
+        p_sim.set_position(d("0.53"));
+        h_sim.set_position(d("-0.52"));
+        let mut c2 = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c2.reconcile_from_venues(T0 + 450).await.unwrap();
+        let out = c2
+            .step_live(
+                &VirtualClock::new(T0 + 500),
+                |_, _, ts| Some(FxQuote::new(1.002, 1.0, ts)),
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::Hold { .. }),
+            "corrupt_fx_fallback must never execute Priority 1 paired exit: {out:?}"
+        );
+        assert!(p_sim.submitted_orders().is_empty() && h_sim.submitted_orders().is_empty());
+    }
+
+    // P1-2: Same-sign dual-open active breach MUST fall back to opposite leg when preferred leg
+    // book is thin (both Primary->Hedge and Hedge->Primary).
+    for (p_inv, h_inv, thin_primary, expected_leg) in [
+        ("0.30", "0.20", true, LegRole::Hedge),
+        ("0.20", "0.30", false, LegRole::Primary),
+    ] {
+        let p_spec = mk_spec(VenueKind::Arcus, "R5FB-USD", "0.01", "0.01", 5.0);
+        let h_spec = mk_spec(VenueKind::TradeXyz, "xyz:R5FB", "0.01", "0.01", 10.0);
+        let cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Primary, 50.0);
+        let p_sim = SimVenuePort::new(p_spec, 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 5_000.0).unwrap();
+        p_sim.set_position(d(p_inv));
+        h_sim.set_position(d(h_inv));
+        let thin_book = NormalizedLegBook::from_l1(
+            T0 + 250,
+            T0 + 250,
+            d("100.00"),
+            d("0.001"),
+            d("100.02"),
+            d("10.0"),
+        )
+        .unwrap();
+        let deep_book = mk_book(T0 + 250, "100.00", "100.02");
+        if thin_primary {
+            p_sim.set_book(thin_book);
+            h_sim.set_book(deep_book);
+        } else {
+            p_sim.set_book(deep_book);
+            h_sim.set_book(thin_book);
+        }
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        c.reconcile_from_venues(T0 + 200).await.unwrap();
+        let out = c
+            .step_live(&VirtualClock::new(T0 + 250), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::SingleLegReduced { leg, filled } if leg == expected_leg && filled == d("0.20")),
+            "expected cross-leg fallback to {expected_leg:?} for ({p_inv}, {h_inv}), got {out:?}"
+        );
+    }
+}

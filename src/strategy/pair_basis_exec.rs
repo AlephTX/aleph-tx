@@ -10,6 +10,7 @@ pub(super) mod metrics;
 mod paired;
 #[path = "pair_basis_shutdown.rs"]
 mod shutdown;
+pub(crate) use shutdown::fresh_monotonic_fence;
 
 use super::ids::{OrderIdentityScope, OrderNamespace, OrderPurpose};
 use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome, scale_book_prices};
@@ -225,13 +226,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn confirmed_unplanned_residual_since_ms(&self) -> Option<u64> {
-        if self.pending_position_confirmation {
+        if self.pending_position_confirmation || !self.core.has_active_adl_delta_breach() {
             return None;
         }
-        let residual = (self.core.inv_primary() + self.core.inv_hedge()).abs();
-        (residual > self.dust_qty)
-            .then(|| self.core.unplanned_residual_since_ms())
-            .flatten()
+        self.core.unplanned_residual_since_ms()
     }
 
     pub fn primary_port(&self) -> &P {
@@ -363,15 +361,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             regime,
             fx: fx_quote,
         } = decision;
-        let (primary_price_scale, fx_entry_blocked_reason, eval_primary) =
-            match self.resolve_eval_primary_with_residual_guard(now_ms, fx_quote, &raw_primary)? {
-                entry::ResolvedPrimaryBook::Ready {
-                    scale,
-                    fx_entry_blocked_reason,
-                    eval_primary,
-                } => (scale, fx_entry_blocked_reason, eval_primary),
-                entry::ResolvedPrimaryBook::Early(early) => return Ok(early),
-            };
+        let entry::ReadyPrimaryBook {
+            scale: primary_price_scale,
+            fx_entry_blocked_reason,
+            eval_primary,
+            corrupt_fx_fallback,
+        } = match self.resolve_eval_primary_with_residual_guard(now_ms, fx_quote, &raw_primary)? {
+            entry::ResolvedPrimaryBook::Ready(ready) => ready,
+            entry::ResolvedPrimaryBook::Early(early) => return Ok(early),
+        };
         let admission = metrics::admit_raw_books(
             self.core.config(),
             now_ms,
@@ -421,6 +419,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 primary_entry_receipt_ms: admission.primary_effective_receipt_ms,
                 hedge_entry_receipt_ms: admission.hedge_effective_receipt_ms,
                 hedge_valuation_floor_px,
+                corrupt_fx_fallback,
                 ..BasisMarketContext::default()
             },
         );

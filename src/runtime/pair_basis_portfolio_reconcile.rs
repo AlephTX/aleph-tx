@@ -1,10 +1,11 @@
 //! Resumable periodic portfolio account reconciliation with per-sweep venue deduplication and
 //! immediate yield on confirmed unplanned residuals.
 
+use super::PortfolioLiveSlotReport;
 use super::telemetry::{PortfolioTelemetry, looks_like_rate_limit, transient_error_backoff_ms};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::VenuePort;
-use crate::strategy::pair_basis::PairBasisCoordinator;
+use crate::strategy::pair_basis::{PairBasisCoordinator, fresh_monotonic_fence};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -192,6 +193,7 @@ pub(super) struct ReconcileSweepState {
     failed_venues: BTreeSet<&'static str>,
     first_err: Option<String>,
     rate_limited: bool,
+    last_verify_fence: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -207,8 +209,19 @@ pub(super) struct ReconcileSweepStep {
 }
 
 impl ReconcileSweepState {
+    pub(super) fn with_initial_fence(fence: Instant) -> Self {
+        Self {
+            last_verify_fence: Some(fence),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.next_slot_idx.is_some()
+    }
+
+    pub(super) fn last_verify_fence(&self) -> Option<Instant> {
+        self.last_verify_fence
     }
 
     #[cfg(test)]
@@ -282,6 +295,7 @@ impl ReconcileSweepState {
         };
         let mut urgent_imbalance = false;
         let mut halted = false;
+        let mut sweep_verify_fence = fresh_monotonic_fence(self.last_verify_fence);
 
         while idx < coords.len() {
             if should_stop() {
@@ -310,7 +324,7 @@ impl ReconcileSweepState {
             }
             self.queried_any = true;
             let res = coords[idx]
-                .reconcile_from_venues_sampled(&mut sample_now)
+                .reconcile_from_venues_sampled_with_fence(&mut sample_now, &mut sweep_verify_fence)
                 .await;
             let cur = idx;
             idx += 1;
@@ -360,6 +374,7 @@ impl ReconcileSweepState {
             }
         }
 
+        self.last_verify_fence = Some(sweep_verify_fence);
         let completed = !halted && idx >= coords.len();
         if completed {
             self.next_slot_idx = None;
@@ -390,6 +405,85 @@ impl ReconcileSweepState {
             }
         }
     }
+}
+
+/// Two-phase shared-fence coalesced portfolio shutdown flatten + strict verification.
+///
+/// Shares one `cancel_fence` and one strictly-later `acct_fence` across all `N` slots so
+/// 38-pair live shutdown issues ~10 coalesced HTTP calls when flat (~20 when flattening open
+/// slots) instead of ~255–400 sequential uncached HTTP requests.
+pub(super) async fn shutdown_and_verify_portfolio<P: VenuePort, H: VenuePort>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    prev_verify_fence: Option<Instant>,
+    now_ms: impl Fn() -> u64,
+) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
+    let cancel_fence = fresh_monotonic_fence(prev_verify_fence);
+    let mut cancels = Vec::with_capacity(coords.len());
+    for c in coords.iter() {
+        cancels.push(
+            c.cancel_orders_for_shutdown(now_ms(), Some(cancel_fence))
+                .await,
+        );
+    }
+    let acct_fence = fresh_monotonic_fence(Some(cancel_fence));
+    let mut accts = Vec::with_capacity(coords.len());
+    for c in coords.iter() {
+        accts.push(
+            c.fetch_accounts_for_shutdown(now_ms(), Some(acct_fence))
+                .await,
+        );
+    }
+    let mut any_flatten_dispatched = false;
+    for (idx, c) in coords.iter_mut().enumerate() {
+        let (dispatched, res) = c
+            .flatten_prepared_for_shutdown(now_ms(), &cancels[idx], &accts[idx])
+            .await;
+        any_flatten_dispatched |= dispatched;
+        if let Err(err) = res {
+            tracing::warn!(
+                pair_id = %c.config().pair_id,
+                error = %err,
+                "pair_basis_portfolio shutdown flatten error; proceeding to fail-closed verification"
+            );
+        }
+    }
+    let (verify_cancels, verify_accts) = if any_flatten_dispatched {
+        let final_cancel_fence = fresh_monotonic_fence(Some(acct_fence));
+        let mut fc = Vec::with_capacity(coords.len());
+        for c in coords.iter() {
+            fc.push(
+                c.cancel_orders_for_shutdown(now_ms(), Some(final_cancel_fence))
+                    .await,
+            );
+        }
+        let final_verify_fence = fresh_monotonic_fence(Some(final_cancel_fence));
+        let mut fa = Vec::with_capacity(coords.len());
+        for c in coords.iter() {
+            fa.push(
+                c.fetch_accounts_for_shutdown(now_ms(), Some(final_verify_fence))
+                    .await,
+            );
+        }
+        (fc, fa)
+    } else {
+        (cancels, accts)
+    };
+    let mut unverified_errs = Vec::new();
+    let mut slot_reports = Vec::with_capacity(coords.len());
+    for ((c, slot_cancels), slot_accts) in coords.iter_mut().zip(verify_cancels).zip(verify_accts) {
+        let res = c.finalize_clean_shutdown_verification(now_ms(), slot_cancels, slot_accts);
+        if let Err(err) = &res {
+            unverified_errs.push(format!("{}: {err}", c.config().pair_id));
+        }
+        slot_reports.push(PortfolioLiveSlotReport {
+            pair_id: c.config().pair_id.clone(),
+            final_primary_position: c.core().inv_primary().to_string(),
+            final_hedge_position: c.core().inv_hedge().to_string(),
+            clean_shutdown_verified: res.is_ok(),
+            metrics: c.metrics().clone(),
+        });
+    }
+    (slot_reports, unverified_errs)
 }
 
 /// One-shot helper for unit tests calling a single sweep pass at fixed timestamp `rec_now`.

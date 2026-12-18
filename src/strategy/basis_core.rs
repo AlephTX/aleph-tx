@@ -35,6 +35,9 @@ pub(crate) mod exit_sizing;
 #[path = "basis_core_residual.rs"]
 mod residual;
 
+#[path = "basis_core_residual_p0.rs"]
+mod residual_p0;
+
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -905,6 +908,9 @@ pub struct BasisMarketContext<'a> {
     pub hedge_entry_receipt_ms: Option<u64>,
     /// Conservative retained hedge valuation floor (`> hedge.mid_px_upper()`) for entry clip sizing.
     pub hedge_valuation_floor_px: Option<Decimal>,
+    /// True when cross-stablecoin FX scaling failed and degraded to `1:1` solely for native-price
+    /// Priority 0 emergency reduction; Priority 1/2 paired-basis logic must never execute on it.
+    pub corrupt_fx_fallback: bool,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1186,6 +1192,10 @@ pub struct BasisCoreEngine {
     rtt_tracker: RollingRttTracker,
     hedge_mid_history: VecDeque<(u64, f64)>,
     exit_reprice_slippage_bps: Option<f64>,
+    last_primary_bbo: Option<(Decimal, Decimal)>,
+    last_hedge_bbo: Option<(Decimal, Decimal)>,
+    last_eff_slippage_bps: f64,
+    paired_exit_venue_unfeasible: bool,
     pub counters: BasisCoreCounters,
 }
 
@@ -1210,6 +1220,7 @@ impl BasisCoreEngine {
             .kalman_basis
             .map(KalmanBasisFilter::new)
             .transpose()?;
+        let last_eff_slippage_bps = config.slippage_bps;
         Ok(Self {
             config,
             constraints,
@@ -1232,6 +1243,10 @@ impl BasisCoreEngine {
             rtt_tracker: RollingRttTracker::new(rtt_cap),
             hedge_mid_history: VecDeque::with_capacity(64),
             exit_reprice_slippage_bps: None,
+            last_primary_bbo: None,
+            last_hedge_bbo: None,
+            last_eff_slippage_bps,
+            paired_exit_venue_unfeasible: false,
             counters: BasisCoreCounters::default(),
         })
     }
@@ -1300,12 +1315,17 @@ impl BasisCoreEngine {
         hedge_rx_ms: u64,
         now_ms: u64,
     ) {
+        if inv_primary != self.inv_primary || inv_hedge != self.inv_hedge {
+            self.paired_exit_venue_unfeasible = false;
+        }
         self.inv_primary = inv_primary;
         self.inv_hedge = inv_hedge;
         self.in_flight = false;
         let residual = (self.inv_primary + self.inv_hedge).abs();
         if residual <= self.dust_qty {
             self.residual_blocked_reason = None;
+        }
+        if !self.has_active_adl_delta_breach() {
             self.unplanned_residual_since_ms = None;
         } else if self.unplanned_residual_since_ms.is_none() {
             self.unplanned_residual_since_ms = Some(now_ms);
@@ -1467,88 +1487,37 @@ impl BasisCoreEngine {
                 ),
             };
 
+        self.last_eff_slippage_bps = eff_slippage_bps;
+        if !ctx.corrupt_fx_fallback && ctx.quote_block_reason.is_none() && !ctx.hedge_quote_blocked
+        {
+            self.last_primary_bbo = Some((primary.bid_px, primary.ask_px));
+            self.last_hedge_bbo = Some((hedge.bid_px, hedge.ask_px));
+            if !self.has_active_adl_delta_breach() {
+                self.unplanned_residual_since_ms = None;
+            } else if self.unplanned_residual_since_ms.is_none() {
+                self.unplanned_residual_since_ms = Some(now_ms);
+            }
+        }
+
         // Priority 0: Handle unplanned residual / ADL imbalance on either leg.
         let net_residual = self.inv_primary + self.inv_hedge;
-        if net_residual.abs() > self.dust_qty {
-            let strict_reduce =
-                self.config.residual_policy == ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg;
-            let adl_snap = NetDeltaSnapshot {
+        if net_residual.abs() > self.dust_qty
+            && let Some(action) = self.resolve_priority0_residual(
                 now_ms,
-                unplanned_since_ms: self.unplanned_residual_since_ms,
-                target_leg_base: self.inv_primary.to_f64().unwrap_or(f64::NAN),
-                hedge_leg_base: self.inv_hedge.to_f64().unwrap_or(f64::NAN),
-                reference_gross_base: self
-                    .inv_primary
-                    .abs()
-                    .max(self.inv_hedge.abs())
-                    .to_f64()
-                    .unwrap_or(f64::NAN),
-            };
-            let adl_eval = evaluate_adl_delta_breaker(&self.config.adl_delta_breaker, &adl_snap);
-            match adl_eval {
-                Err(err) => {
-                    self.reset_persist();
-                    self.counters.adl_halts_emitted += 1;
-                    return BasisCoreAction::HaltAndFlatten {
-                        net_delta_base: net_residual.to_f64().unwrap_or(0.0),
-                        elapsed_ms: 0,
-                        reason: err.to_string(),
-                    };
-                }
-                Ok(AdlDeltaAction::HaltAndFlatten {
-                    net_delta_base,
-                    elapsed_ms,
-                    reason,
-                }) => {
-                    self.reset_persist();
-                    self.counters.adl_halts_emitted += 1;
-                    return BasisCoreAction::HaltAndFlatten {
-                        net_delta_base,
-                        elapsed_ms,
-                        reason,
-                    };
-                }
-                Ok(AdlDeltaAction::EmergencyReduceLeg {
-                    leg: PairedLeg::Primary,
-                    ..
-                }) if strict_reduce => {
-                    if let Some((is_buy, qty, limit_price, reduce_only)) = self
-                        .build_single_leg_residual(PairedLeg::Primary, primary, net_residual, true)
-                    {
-                        self.residual_blocked_reason = None;
-                        self.reset_persist();
-                        self.in_flight = true;
-                        self.counters.primary_residual_hedges += 1;
-                        return BasisCoreAction::EmergencyReducePrimary {
-                            is_buy,
-                            qty,
-                            limit_price,
-                            reduce_only,
-                        };
-                    }
-                }
-                Ok(_) => {}
-            }
-
-            if let Some((is_buy, qty, limit_price, reduce_only)) =
-                self.build_single_leg_residual(PairedLeg::Hedge, hedge, net_residual, strict_reduce)
-            {
-                self.residual_blocked_reason = None;
-                self.reset_persist();
-                self.in_flight = true;
-                self.counters.hedge_residual_hedges += 1;
-                return BasisCoreAction::EmergencyReduceHedge {
-                    is_buy,
-                    qty,
-                    limit_price,
-                    reduce_only,
-                };
-            }
+                primary,
+                hedge,
+                net_residual,
+                eff_slippage_bps,
+                ctx.corrupt_fx_fallback,
+            )
+        {
+            return action;
+        }
+        if ctx.corrupt_fx_fallback {
             self.reset_persist();
-            let reason = self.classify_residual_block_reason(hedge, net_residual, strict_reduce);
-            self.residual_blocked_reason = Some(reason);
-            self.counters.residual_blocked += 1;
-            return BasisCoreAction::Hold { reason };
+            return BasisCoreAction::Hold {
+                reason: "corrupt_fx_fallback",
+            };
         }
 
         let Some(pb) = primary.bid_px.to_f64() else {
@@ -1669,8 +1638,8 @@ impl BasisCoreEngine {
                 let h_vis = hedge.visible_size_within_limit(!direction_primary_buy, hedge_limit_px);
                 let max_close = self.size_paired_exit_qty(
                     direction_primary_buy,
-                    p_touch,
-                    h_touch,
+                    primary,
+                    hedge,
                     primary_limit_px,
                     hedge_limit_px,
                     p_vis,
@@ -1696,6 +1665,12 @@ impl BasisCoreEngine {
         }
 
         // Priority 2: Paired entry under strict drawdown, oracle, lease, refresh, and cap gates.
+        if net_residual.abs() > self.dust_qty {
+            self.reset_persist();
+            return BasisCoreAction::Hold {
+                reason: "residual_blocks_entry",
+            };
+        }
         if let Some(reason) = ctx.quote_block_reason {
             self.reset_persist();
             return BasisCoreAction::Hold { reason };

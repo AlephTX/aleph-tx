@@ -271,14 +271,19 @@ impl BasisCoreEngine {
     pub(super) fn size_paired_exit_qty(
         &self,
         direction_primary_buy: bool,
-        p_touch: Decimal,
-        h_touch: Decimal,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
         primary_limit_px: Decimal,
         hedge_limit_px: Decimal,
         p_vis: Decimal,
         h_vis: Decimal,
         eff_slippage_bps: f64,
     ) -> Decimal {
+        let (p_touch, h_touch) = if direction_primary_buy {
+            (primary.ask_px, hedge.bid_px)
+        } else {
+            (primary.bid_px, hedge.ask_px)
+        };
         let cap_slip = self
             .exit_reprice_slippage_bps
             .map_or(eff_slippage_bps, |s| s.max(eff_slippage_bps));
@@ -290,7 +295,8 @@ impl BasisCoreEngine {
             .unwrap_or(hedge_limit_px)
             .max(hedge_limit_px)
             .max(h_touch);
-        let inv_and_vis = self.inv_primary.abs().min(p_vis).min(h_vis);
+        let pair_close_abs = self.inv_primary.abs().min(self.inv_hedge.abs());
+        let inv_and_vis = pair_close_abs.min(p_vis).min(h_vis);
         let cap_qty = self
             .config
             .leg_capacity(p_cap_px, self.inv_primary, direction_primary_buy, true)
@@ -308,12 +314,12 @@ impl BasisCoreEngine {
             self.constraints.hedge_step_size,
         )
         .unwrap_or(Decimal::ZERO);
-        // Only when `max_order_usd` (`cap_qty`) clipped below `inv_and_vis`, avoid deadlocking a
-        // partial exit on a non-exempt sub-min-lot remainder by stepping down ONLY when the
-        // stepped first clip still satisfies partial-exit lot and notional minimums.
-        if cap_qty < inv_and_vis && max_close > Decimal::ZERO {
-            let inv_abs = self.inv_primary.abs();
-            let rem = (inv_abs - max_close).max(Decimal::ZERO);
+        // When `max_order_usd` (`cap_qty`) clipped below `inv_and_vis` or a sub-1% unbalanced
+        // residual would strand a non-exempt sub-min-lot remainder on either leg, step down ONLY
+        // when the stepped clip satisfies partial-exit minimums and leaves legal remainders on
+        // both legs (preserving `thin_exit_book` hold on balanced thin visible books).
+        let has_sub_adl_imbalance = (self.inv_primary + self.inv_hedge).abs() > self.dust_qty;
+        if (cap_qty < inv_and_vis || has_sub_adl_imbalance) && max_close > Decimal::ZERO {
             let p_rem_min = if self.constraints.primary_full_close_min_size_exempt {
                 self.constraints.primary_step_size
             } else {
@@ -324,25 +330,53 @@ impl BasisCoreEngine {
             } else {
                 self.constraints.hedge_min_order_size
             };
-            let min_rem = p_rem_min.max(h_rem_min);
-            let min_partial = self
-                .constraints
-                .primary_min_order_size
-                .max(self.constraints.hedge_min_order_size);
-            if rem > self.dust_qty && rem < min_rem && inv_abs > min_rem {
+            let rem_p = (self.inv_primary.abs() - max_close).max(Decimal::ZERO);
+            let rem_h = (self.inv_hedge.abs() - max_close).max(Decimal::ZERO);
+            let bad_p = rem_p > self.dust_qty && rem_p < p_rem_min;
+            let bad_h = rem_h > self.dust_qty && rem_h < h_rem_min;
+            if bad_p || bad_h {
+                let mut target = max_close;
+                for _ in 0..2 {
+                    for (rem_min, leg_abs) in [
+                        (p_rem_min, self.inv_primary.abs()),
+                        (h_rem_min, self.inv_hedge.abs()),
+                    ] {
+                        let rem = (leg_abs - target).max(Decimal::ZERO);
+                        if rem > self.dust_qty && rem < rem_min && leg_abs > rem_min {
+                            target = target.min(leg_abs - rem_min);
+                        }
+                    }
+                }
+                let min_partial = self
+                    .constraints
+                    .primary_min_order_size
+                    .max(self.constraints.hedge_min_order_size);
                 let stepped = quantize_shared_step_qty(
-                    inv_abs - min_rem,
+                    target,
                     self.constraints.primary_step_size,
                     self.constraints.hedge_step_size,
                 )
                 .unwrap_or(Decimal::ZERO);
-                let p_cons_px = p_touch.min(primary_limit_px);
-                let h_cons_px = h_touch.min(hedge_limit_px);
+                let p_cons_px =
+                    conservative_exit_notional_px(primary.bid_px, p_touch, primary_limit_px);
+                let h_cons_px =
+                    conservative_exit_notional_px(hedge.bid_px, h_touch, hedge_limit_px);
                 let p_ntl_ok = (stepped * p_cons_px).to_f64().unwrap_or(0.0)
                     >= self.constraints.primary_min_order_notional_usd;
                 let h_ntl_ok = (stepped * h_cons_px).to_f64().unwrap_or(0.0)
                     >= self.constraints.hedge_min_order_notional_usd;
-                if stepped >= min_partial && p_ntl_ok && h_ntl_ok {
+                let final_p_rem = (self.inv_primary.abs() - stepped).max(Decimal::ZERO);
+                let final_h_rem = (self.inv_hedge.abs() - stepped).max(Decimal::ZERO);
+                let p_rem_ok = final_p_rem <= self.dust_qty || final_p_rem >= p_rem_min;
+                let h_rem_ok = final_h_rem <= self.dust_qty || final_h_rem >= h_rem_min;
+                if stepped > Decimal::ZERO
+                    && stepped < max_close
+                    && stepped >= min_partial
+                    && p_ntl_ok
+                    && h_ntl_ok
+                    && p_rem_ok
+                    && h_rem_ok
+                {
                     max_close = stepped;
                 }
             }

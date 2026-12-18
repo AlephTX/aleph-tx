@@ -43,39 +43,58 @@ fn ceil_step_for_notional(
 impl BasisCoreEngine {
     pub(super) fn classify_residual_block_reason(
         &self,
-        hedge: &NormalizedLegBook,
+        leg: PairedLeg,
+        book: &NormalizedLegBook,
         target_delta: Decimal,
         strict_reduce: bool,
     ) -> &'static str {
         if strict_reduce {
             return "residual_recovery_blocked";
         }
+        let (leg_pos, step_size, min_order_size, min_order_notional_usd, full_close_exempt) =
+            match leg {
+                PairedLeg::Primary => (
+                    self.inv_primary,
+                    self.constraints.primary_step_size,
+                    self.constraints.primary_min_order_size,
+                    self.constraints.primary_min_order_notional_usd,
+                    self.constraints.primary_full_close_min_size_exempt,
+                ),
+                PairedLeg::Hedge => (
+                    self.inv_hedge,
+                    self.constraints.hedge_step_size,
+                    self.constraints.hedge_min_order_size,
+                    self.constraints.hedge_min_order_notional_usd,
+                    self.constraints.hedge_full_close_min_size_exempt,
+                ),
+            };
         let is_buy = target_delta < Decimal::ZERO;
-        let touch = if is_buy { hedge.ask_px } else { hedge.bid_px };
+        let touch = if is_buy { book.ask_px } else { book.bid_px };
         let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps) else {
             return "invalid_hedge_limit";
         };
         let cons_px = touch.min(limit_price);
-        let q_target = quantize_step_qty(target_delta.abs(), self.constraints.hedge_step_size)
-            .unwrap_or(Decimal::ZERO);
-        let reduce_only_full =
-            (is_buy && self.inv_hedge < Decimal::ZERO && self.inv_hedge.abs() >= q_target)
-                || (!is_buy && self.inv_hedge > Decimal::ZERO && self.inv_hedge >= q_target);
+        let q_target = quantize_step_qty(target_delta.abs(), step_size).unwrap_or(Decimal::ZERO);
+        let reduce_only_full = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= q_target)
+            || (!is_buy && leg_pos > Decimal::ZERO && leg_pos >= q_target);
         let exempt_sub_min = is_exempt_full_close_sub_min_size(
-            self.constraints.hedge_full_close_min_size_exempt,
+            full_close_exempt,
             reduce_only_full,
             is_buy,
             q_target,
-            self.inv_hedge,
-            self.constraints.hedge_step_size,
+            leg_pos,
+            step_size,
         );
-        if q_target <= Decimal::ZERO
-            || (!exempt_sub_min && q_target < self.constraints.hedge_min_order_size)
-        {
+        if q_target <= Decimal::ZERO || (!exempt_sub_min && q_target < min_order_size) {
             return "residual_below_hl_min_lot";
         }
-        let min_h = self.constraints.hedge_min_order_notional_usd;
-        if !self.residual_qty_ok(q_target, self.inv_hedge, reduce_only_full, cons_px, min_h) {
+        if !self.residual_qty_ok(
+            q_target,
+            leg_pos,
+            reduce_only_full,
+            cons_px,
+            min_order_notional_usd,
+        ) {
             return "residual_below_hl_min_notional";
         }
         "thin_xyz_hedge_book"
@@ -267,7 +286,7 @@ impl BasisCoreEngine {
     /// Evaluate the ADL delta breaker for an unplanned residual; returns `Some(HaltAndFlatten)`
     /// whenever the 200 ms SLA is breached or delta state is invalid, even when books are down.
     pub fn check_unplanned_residual_adl_halt(&mut self, now_ms: u64) -> Option<BasisCoreAction> {
-        if self.in_flight || now_ms == 0 {
+        if self.in_flight || now_ms == 0 || !self.has_active_adl_delta_breach() {
             return None;
         }
         let net_residual = self.inv_primary + self.inv_hedge;
@@ -296,6 +315,9 @@ impl BasisCoreEngine {
                     elapsed_ms,
                     reason,
                 })
+            }
+            Ok(AdlDeltaAction::Balanced { .. }) => {
+                self.check_active_breach_sla_halt(now_ms, net_residual)
             }
             Ok(_) => None,
         }
