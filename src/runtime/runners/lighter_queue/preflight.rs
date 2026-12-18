@@ -11,7 +11,7 @@ use crate::runtime::app_harness::PreflightReport;
 use crate::runtime::runners::common_preflight::{
     ensure_lighter_standard_account, ensure_venue_flat_start, validate_l1_address_isolation,
 };
-use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_message};
+use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_slot, read_shm_slots};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
@@ -340,12 +340,14 @@ pub async fn run_canary_preflight(
     let shm_info = if cfg.shm_path.exists() {
         let path_str = cfg.shm_path.to_str().context("non-UTF8 shm_path")?;
         let mut reader = ShmReader::open(path_str, NUM_SYMBOLS)?;
-        let check_now = clock.now_unix_ms();
-        let tgt = match decode_shm_message(
-            reader.read_slot(cfg.arm.symbol_id, cfg.arm.target_exchange_id),
-            cfg.arm.target_exchange_id,
+        let slots = read_shm_slots(
+            &mut reader,
             cfg.arm.symbol_id,
-        ) {
+            std::iter::once(cfg.arm.target_exchange_id)
+                .chain(cfg.arm.ref_exchange_ids.iter().copied()),
+        );
+        let check_now = clock.now_unix_ms();
+        let tgt = match decode_shm_slot(&slots, cfg.arm.target_exchange_id, cfg.arm.symbol_id) {
             ShmSlotDecode::Valid(t) => t,
             ShmSlotDecode::Empty | ShmSlotDecode::InvalidOrCrossed => {
                 bail!(
@@ -374,7 +376,7 @@ pub async fn run_canary_preflight(
             .iter()
             .filter(|&&ex| {
                 matches!(
-                    decode_shm_message(reader.read_slot(cfg.arm.symbol_id, ex), ex, cfg.arm.symbol_id),
+                    decode_shm_slot(&slots, ex, cfg.arm.symbol_id),
                     ShmSlotDecode::Valid(r)
                         if r.recv_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms)
                 )

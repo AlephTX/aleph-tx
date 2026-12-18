@@ -9,7 +9,7 @@ mod shm;
 #[cfg(test)]
 mod tests;
 
-use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, ShmBboMessage};
+use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, ShmBboMessage, ShmReader};
 use crate::strategy::track_shadow::{
     Track01ShadowConfig, Track01ShadowReport, Track02ShadowConfig, Track02ShadowReport,
     Track03ShadowConfig, Track03ShadowReport, utc_day_from_ms,
@@ -400,6 +400,30 @@ pub fn decode_shm_message(
         ask_sz: slot.ask_size,
         recv_ms,
     })
+}
+
+/// Capture each requested BBO slot once before sampling the decision clock.
+pub(crate) fn read_shm_slots(
+    reader: &mut ShmReader,
+    symbol_id: u16,
+    exchange_ids: impl IntoIterator<Item = u8>,
+) -> [(u8, ShmBboMessage); NUM_EXCHANGES] {
+    let mut slots = [(0, ShmBboMessage::default()); NUM_EXCHANGES];
+    let mut seen = [false; NUM_EXCHANGES];
+    for exchange_id in exchange_ids {
+        let index = usize::from(exchange_id);
+        let Some(slot) = slots.get_mut(index) else {
+            continue;
+        };
+        if !seen[index] {
+            *slot = (
+                exchange_id,
+                reader.read_slot(symbol_id, exchange_id).unwrap_or_default(),
+            );
+            seen[index] = true;
+        }
+    }
+    slots
 }
 
 pub fn decode_shm_slot(

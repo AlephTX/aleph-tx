@@ -1,4 +1,4 @@
-use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_message, load_toml};
+use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_slot, load_toml, read_shm_slots};
 use crate::runtime::app_harness::{lock_current_memory, pin_current_thread_core};
 use crate::shm_reader::ShmReader;
 use crate::strategy::track_shadow::{
@@ -111,10 +111,13 @@ fn shm_track01<C: Clock>(
                 continue;
             };
             progressed = true;
-            let ref_decoded =
-                decode_shm_message(reader.read_slot(symbol_id, ref_exch), ref_exch, symbol_id);
-            let tgt_decoded =
-                decode_shm_message(reader.read_slot(symbol_id, tgt_exch), tgt_exch, symbol_id);
+            let slots = read_shm_slots(
+                reader,
+                symbol_id,
+                [ref_exch, tgt_exch].into_iter().chain(confirm_exch),
+            );
+            let ref_decoded = decode_shm_slot(&slots, ref_exch, symbol_id);
+            let tgt_decoded = decode_shm_slot(&slots, tgt_exch, symbol_id);
             if matches!(ref_decoded, ShmSlotDecode::InvalidOrCrossed) {
                 session.record_venue_crossed_drop(symbol_id, ref_exch);
             }
@@ -122,7 +125,7 @@ fn shm_track01<C: Clock>(
                 session.record_venue_crossed_drop(symbol_id, tgt_exch);
             }
             let confirm_touch = if let Some(c_exch) = confirm_exch {
-                match decode_shm_message(reader.read_slot(symbol_id, c_exch), c_exch, symbol_id) {
+                match decode_shm_slot(&slots, c_exch, symbol_id) {
                     ShmSlotDecode::Valid(c_slot) => Some(LeadLagTouch {
                         bid: c_slot.bid,
                         ask: c_slot.ask,
@@ -207,8 +210,9 @@ fn shm_track02<C: Clock>(
                 continue;
             };
             progressed = true;
+            let slots = read_shm_slots(reader, symbol_id, [ref_exch, maker_exch, hedge_exch]);
             let now_ms = clock.now_unix_ms();
-            match decode_shm_message(reader.read_slot(symbol_id, ref_exch), ref_exch, symbol_id) {
+            match decode_shm_slot(&slots, ref_exch, symbol_id) {
                 ShmSlotDecode::Valid(ref_slot) => {
                     let _ = session.on_reference_touch(
                         symbol_id,
@@ -225,16 +229,8 @@ fn shm_track02<C: Clock>(
                 }
                 ShmSlotDecode::Empty => {}
             }
-            let maker_decoded = decode_shm_message(
-                reader.read_slot(symbol_id, maker_exch),
-                maker_exch,
-                symbol_id,
-            );
-            let hedge_decoded = decode_shm_message(
-                reader.read_slot(symbol_id, hedge_exch),
-                hedge_exch,
-                symbol_id,
-            );
+            let maker_decoded = decode_shm_slot(&slots, maker_exch, symbol_id);
+            let hedge_decoded = decode_shm_slot(&slots, hedge_exch, symbol_id);
             if matches!(maker_decoded, ShmSlotDecode::InvalidOrCrossed) {
                 session.record_venue_crossed_drop(symbol_id, maker_exch);
             }
@@ -321,10 +317,14 @@ fn shm_track03<C: Clock>(
                 continue;
             };
             progressed = true;
+            let slots = read_shm_slots(
+                reader,
+                symbol_id,
+                ref_exchs.iter().copied().chain(std::iter::once(*tgt_exch)),
+            );
             let now_ms = clock.now_unix_ms();
             for &ref_exch in ref_exchs {
-                match decode_shm_message(reader.read_slot(symbol_id, ref_exch), ref_exch, symbol_id)
-                {
+                match decode_shm_slot(&slots, ref_exch, symbol_id) {
                     ShmSlotDecode::Valid(r_slot) => {
                         let _ = session.on_reference_touch(
                             symbol_id,
@@ -345,8 +345,7 @@ fn shm_track03<C: Clock>(
                     ShmSlotDecode::Empty => {}
                 }
             }
-            let tgt_decoded =
-                decode_shm_message(reader.read_slot(symbol_id, *tgt_exch), *tgt_exch, symbol_id);
+            let tgt_decoded = decode_shm_slot(&slots, *tgt_exch, symbol_id);
             if matches!(tgt_decoded, ShmSlotDecode::InvalidOrCrossed) {
                 session.record_venue_crossed_drop(symbol_id, *tgt_exch);
             }
@@ -405,7 +404,7 @@ fn shm_track03<C: Clock>(
 
 #[cfg(test)]
 mod shm_isolation_tests {
-    use super::super::ShmSlotData;
+    use super::super::{ShmSlotData, decode_shm_message};
     use super::*;
     use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage};
 
@@ -485,6 +484,15 @@ mod shm_isolation_tests {
         assert!(matches!(decoded, ShmSlotDecode::Valid(_)));
         assert_eq!(reader.exhausted_spins(), 0);
         assert!(t0.elapsed() < Duration::from_millis(20));
+
+        let slots = read_shm_slots(&mut reader, sym, [8, 7, 7, u8::MAX]);
+        assert!(matches!(
+            decode_shm_slot(&slots, 8, sym),
+            ShmSlotDecode::Valid(_)
+        ));
+        assert_eq!(decode_shm_slot(&slots, 7, sym), ShmSlotDecode::Empty);
+        assert_eq!(decode_shm_slot(&slots, u8::MAX, sym), ShmSlotDecode::Empty);
+        assert_eq!(reader.exhausted_spins(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
