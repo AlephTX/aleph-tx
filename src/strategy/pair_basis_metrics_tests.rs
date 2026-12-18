@@ -284,13 +284,24 @@ fn traded_unwind_pin_preserves_original_receipt_without_poisoning_lower_clean_so
     // Conflicting re-poll of pinned frame returns SameSourceConflict without extending receipt_ms.
     let mut s3 = LegQuoteState::default();
     let mut l3 = TrustedMidQuote::default();
-    s3.pin_traded_unwind_book(&mk_book(10_900, 10_500, 10050, 10052));
-    // Regressed receipt (< pin.max_receipt_ms) is rejected without consuming pin.
+    s3.pin_traded_unwind_book(&mk_book(10_700, 10_500, 10050, 10052));
+    // Receipt-skewed re-poll (> receipt_ms + skew) is rejected as InvalidBook without consuming pin.
     assert_eq!(
         record_trusted_hedge_quote(
             &cfg,
             10_700,
-            &mk_book(10_900, 10_499, 10050, 10052),
+            &mk_book(10_700, 10_449, 10050, 10052),
+            &mut s3,
+            &mut l3,
+        ),
+        LegQuoteOrder::InvalidBook
+    );
+    // Non-skewed regressed receipt (< pin.max_receipt_ms) is rejected as TimeRegressed without consuming pin.
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            10_700,
+            &mk_book(10_700, 10_499, 10050, 10052),
             &mut s3,
             &mut l3,
         ),
@@ -300,7 +311,7 @@ fn traded_unwind_pin_preserves_original_receipt_without_poisoning_lower_clean_so
         record_trusted_hedge_quote(
             &cfg,
             10_700,
-            &mk_book(10_900, 10_700, 10080, 10082),
+            &mk_book(10_700, 10_700, 10080, 10082),
             &mut s3,
             &mut l3,
         ),
@@ -407,13 +418,23 @@ fn multiple_traded_unwind_pins_preserve_all_future_sources_and_prune_on_advance(
     // the earliest valid_receipt_ms and highest max_receipt_ms.
     let mut s_dup = LegQuoteState::default();
     let mut l_dup = TrustedMidQuote::default();
-    s_dup.pin_traded_unwind_book(&mk_book(12_000, 11_200, 10010, 10012));
-    s_dup.pin_traded_unwind_book(&mk_book(12_000, 11_100, 10030, 10032));
+    s_dup.pin_traded_unwind_book(&mk_book(12_000, 11_800, 10010, 10012));
+    s_dup.pin_traded_unwind_book(&mk_book(12_000, 11_760, 10030, 10032));
     assert_eq!(
         record_trusted_hedge_quote(
             &cfg,
             11_900,
             &mk_book(12_000, 11_199, 10010, 10012),
+            &mut s_dup,
+            &mut l_dup,
+        ),
+        LegQuoteOrder::InvalidBook
+    );
+    assert_eq!(
+        record_trusted_hedge_quote(
+            &cfg,
+            11_900,
+            &mk_book(12_000, 11_799, 10010, 10012),
             &mut s_dup,
             &mut l_dup,
         ),
@@ -429,7 +450,7 @@ fn multiple_traded_unwind_pins_preserve_all_future_sources_and_prune_on_advance(
         ),
         LegQuoteOrder::SameSourceConflict
     );
-    assert_eq!(s_dup.valid_receipt_ms, 11_100);
+    assert_eq!(s_dup.valid_receipt_ms, 11_760);
     assert!(s_dup.traded_pins.is_empty());
 }
 

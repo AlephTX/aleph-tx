@@ -494,3 +494,280 @@ fn arcus_order_vwap_is_order_independent_even_with_conflicting_evidence() {
         }
     }
 }
+
+#[test]
+fn extract_arcus_market_account_state_isolates_positions_and_open_orders_per_market() {
+    let mut positions = BTreeMap::new();
+    positions.insert(46, Decimal::new(-7, 1));
+    positions.insert(86, Decimal::new(13, 2));
+    let mut orders = BTreeMap::new();
+    orders.insert(46, 2);
+    let snap = CachedArcusAccountSnap {
+        observed_at: Instant::now(),
+        equity_usd: 100.88,
+        available_margin_usd: 82.40,
+        positions_by_market: positions,
+        open_orders_by_market: orders,
+    };
+    let rklb = extract_arcus_market_account_state(&snap, 46, 1_700_000_000_000);
+    assert_eq!(rklb.position_qty, Decimal::new(-7, 1));
+    assert_eq!(rklb.open_orders_count, 2);
+    assert!((rklb.equity_usd - 100.88).abs() < 1e-9);
+    assert!(rklb.is_authoritative);
+
+    let nbis = extract_arcus_market_account_state(&snap, 86, 1_700_000_000_000);
+    assert_eq!(nbis.position_qty, Decimal::new(13, 2));
+    assert_eq!(nbis.open_orders_count, 0);
+
+    let flat = extract_arcus_market_account_state(&snap, 99, 1_700_000_000_000);
+    assert!(flat.position_qty.is_zero());
+    assert_eq!(flat.open_orders_count, 0);
+}
+
+#[tokio::test]
+async fn invalidate_arcus_account_cache_clears_only_target_account_key() {
+    let k1 = ("0xaaa_test_cache".to_owned(), 0_u8);
+    let k2 = ("0xbbb_test_cache".to_owned(), 0_u8);
+    let snap = CachedArcusAccountSnap {
+        observed_at: Instant::now(),
+        equity_usd: 100.0,
+        available_margin_usd: 90.0,
+        positions_by_market: BTreeMap::new(),
+        open_orders_by_market: BTreeMap::new(),
+    };
+    {
+        let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+        let mut g = cache.lock().await;
+        g.insert(k1.clone(), snap.clone());
+        g.insert(k2.clone(), snap);
+    }
+    invalidate_arcus_account_cache(&k1).await;
+    let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    assert!(!g.contains_key(&k1));
+    assert!(g.contains_key(&k2));
+    g.remove(&k2);
+}
+
+#[test]
+fn arcus_order_vwap_deduplicates_trades_and_fails_closed_on_incomplete_fills() {
+    use crate::exchanges::arcus::Fill as ArcusFill;
+    let mk_fill = |tid: &str, oid: &str, mkt: u16, sz: Decimal, px: Decimal| ArcusFill {
+        trade_id: tid.into(),
+        order_id: oid.into(),
+        client_id: Some("pb-1".into()),
+        market_id: mkt,
+        side: ArcusSide::Buy,
+        size: sz,
+        price: px,
+        fee: Decimal::ZERO,
+        role: "taker".into(),
+        created_at: 1_700_000_000_000,
+    };
+    let fills = vec![
+        mk_fill("t1", "oid-1", 46, Decimal::new(1, 1), Decimal::from(100)),
+        mk_fill("t1", "oid-1", 46, Decimal::new(1, 1), Decimal::from(100)),
+        mk_fill("t2", "oid-1", 46, Decimal::new(3, 1), Decimal::from(104)),
+        mk_fill("t3", "oid-other", 46, Decimal::from(1), Decimal::from(200)),
+    ];
+    let vwap = compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(4, 1)).unwrap();
+    assert_eq!(vwap, Decimal::from(103));
+    assert!(compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(5, 1)).is_none());
+    assert!(compute_arcus_order_vwap(&fills, "oid-1", 86, Decimal::new(4, 1)).is_none());
+}
+
+#[test]
+fn arcus_transmission_failed_maps_to_rejected_while_uncertain_halts() {
+    let tx_failed = ArcusExecErr::TransmissionFailed {
+        path: "/orders",
+        message: "order not delivered to engine".to_owned(),
+    };
+    let res_tx = classify_arcus_submit_err("pb-1", tx_failed.into());
+    assert_eq!(res_tx.status, VenueOrderStatus::Rejected);
+    assert_eq!(
+        res_tx.reason.as_deref(),
+        Some("order not delivered to engine")
+    );
+    let rej = ArcusExecErr::Rejected {
+        path: "/orders",
+        status: reqwest::StatusCode::BAD_REQUEST,
+        message: "insufficient margin".to_owned(),
+    };
+    assert_eq!(
+        classify_arcus_submit_err("pb-2", rej.into()).status,
+        VenueOrderStatus::Rejected
+    );
+    let unc = ArcusExecErr::Uncertain {
+        path: "/orders",
+        message: "gateway timeout".to_owned(),
+    };
+    assert_eq!(
+        classify_arcus_submit_err("pb-3", unc.into()).status,
+        VenueOrderStatus::UncertainTimeout
+    );
+}
+
+#[tokio::test]
+async fn pair_basis_arcus_tiered_ticks_quantize_wire_price_and_match_strategy_helper() {
+    use crate::exchanges::arcus::{Market, TickTier, validate_price_tick};
+    use crate::strategy::arcus_xyz_basis::quantize_arcus_limit_price;
+    use std::str::FromStr;
+
+    let address = format!("0x{}", "cd".repeat(20));
+    let seen_prices = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+    let url = mock_exchange({
+        let seen_prices = seen_prices.clone();
+        move |path, body| match path {
+            "/v1/placeOrder" => {
+                let px = body["price"].as_str().unwrap_or_default().to_owned();
+                let side = body["orderSide"].as_str().unwrap_or("BUY").to_owned();
+                seen_prices.lock().unwrap().push((side, px));
+                json!({"status": "accepted", "orderId": "tier-oid-1"})
+            }
+            "/v1/order" => {
+                let (side, px) = seen_prices
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| ("BUY".to_owned(), "0".to_owned()));
+                json!({
+                    "orderId": "tier-oid-1",
+                    "clientId": body["clientId"],
+                    "marketId": 7,
+                    "side": side,
+                    "status": "cancelled",
+                    "price": px,
+                    "originalSize": "0.1",
+                    "remainingSize": "0.1",
+                    "updatedAt": 1_800_000_000_000_000_u64
+                })
+            }
+            _ => Value::Null,
+        }
+    })
+    .await;
+
+    let market: Market = serde_json::from_value(json!({
+        "marketId": 7,
+        "marketDisplayName": "TEST-USD",
+        "status": "ONLINE",
+        "type": "PERPETUAL",
+        "baseAsset": "TEST",
+        "quoteAsset": "USD",
+        "tickSize": "0.01",
+        "stepSize": "0.001",
+        "minOrderSize": "0.001",
+        "maxOrderSize": "10",
+        "minOrderNotional": "5",
+        "tickTiers": [
+            {"upToPrice": "100", "tick": "0.01"},
+            {"tick": "0.1"}
+        ]
+    }))
+    .unwrap();
+    let mut arcus = fixture_port(&address, url.clone());
+    arcus.market = market.clone();
+    let signer = ArcusSigner::new(SigningKey::from_bytes(&[9; 32]), &address, 1).unwrap();
+    arcus.trading = Some(Arc::new(
+        ArcusTrading::new(ArcusNetwork::Testnet, signer)
+            .unwrap()
+            .with_test_url(url),
+    ));
+    let port = LiveVenuePort::Arcus(arcus);
+
+    assert_eq!(
+        port.price_tick_at(Decimal::from(99)),
+        Some(Decimal::new(1, 2))
+    );
+    assert_eq!(
+        port.price_tick_at(Decimal::from(100)),
+        Some(Decimal::new(1, 2))
+    );
+    assert_eq!(
+        port.price_tick_at(Decimal::from(125)),
+        Some(Decimal::new(1, 1))
+    );
+
+    // Full 4-case tiered matrix matching 8bp and 25bp around $125.
+    let cases = [
+        (true, "125.10", "125.1"),
+        (true, "125.3125", "125.3"),
+        (false, "124.90", "124.9"),
+        (false, "124.6875", "124.7"),
+    ];
+    for (idx, (is_buy, raw_str, exp_str)) in cases.into_iter().enumerate() {
+        let raw = Decimal::from_str(raw_str).unwrap();
+        let expected = Decimal::from_str(exp_str).unwrap();
+        let via_port = port.quantize_limit_price(raw, is_buy).unwrap();
+        let via_strat = quantize_arcus_limit_price(raw, &market, is_buy).unwrap();
+        assert_eq!(via_port, expected, "raw={raw_str} buy={is_buy}");
+        assert_eq!(via_strat, expected, "parity raw={raw_str} buy={is_buy}");
+        assert!(validate_price_tick(via_port, market.tick_size, &market.tick_tiers).is_ok());
+
+        let mut journaled_px = None;
+        let req = VenueOrderReq {
+            client_order_id: format!("tier-{idx}"),
+            is_buy,
+            qty: Decimal::new(1, 1),
+            limit_price: raw,
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: true,
+        };
+        let res = port
+            .submit_with_journal(&req, &mut |wire, mkt| {
+                assert_eq!(mkt, Some(7));
+                journaled_px = Some(wire.limit_price);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_ne!(
+            res.reason.as_deref(),
+            Some("arcus_local_prepare_failed"),
+            "tiered price must never fail local signer validation"
+        );
+        assert_eq!(journaled_px, Some(expected));
+        let wire_seen = Decimal::from_str(&seen_prices.lock().unwrap().last().unwrap().1).unwrap();
+        assert_eq!(wire_seen, expected);
+    }
+
+    // Bounded ladder out-of-range fails closed BEFORE journal/HTTP.
+    let mut bounded_arcus = fixture_port(&address, "http://127.0.0.1:1".to_owned());
+    bounded_arcus.market.tick_size = Decimal::new(1, 2);
+    bounded_arcus.market.tick_tiers = vec![TickTier {
+        up_to_price: Some(Decimal::from(100)),
+        tick: Decimal::new(1, 2),
+    }];
+    let signer2 = ArcusSigner::new(SigningKey::from_bytes(&[9; 32]), &address, 1).unwrap();
+    bounded_arcus.trading = Some(Arc::new(
+        ArcusTrading::new(ArcusNetwork::Testnet, signer2)
+            .unwrap()
+            .with_test_url("http://127.0.0.1:1".to_owned()),
+    ));
+    let bounded_port = LiveVenuePort::Arcus(bounded_arcus);
+    let mut called = 0usize;
+    let out = bounded_port
+        .submit_with_journal(
+            &VenueOrderReq {
+                client_order_id: "tier-oob".to_owned(),
+                is_buy: false,
+                qty: Decimal::ONE,
+                limit_price: Decimal::from_str("100.5").unwrap(),
+                tif: OrderTimeInForce::Ioc,
+                reduce_only: true,
+            },
+            &mut |_, _| {
+                called += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, VenueOrderStatus::Rejected);
+    assert_eq!(
+        out.reason.as_deref(),
+        Some("arcus_local_price_quantize_failed")
+    );
+    assert_eq!(called, 0);
+}

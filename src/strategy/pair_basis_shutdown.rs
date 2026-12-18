@@ -238,6 +238,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         mut sample_now: F,
     ) -> Result<(VenueAccountState, VenueAccountState)> {
         let fetch_now = sample_now();
+        let mut latest_now = fetch_now;
         let (mut p_acct, mut h_acct) = if self.pending_position_confirmation {
             let verify_fence = Instant::now();
             let (vp_res, vh_res) = tokio::join!(
@@ -287,7 +288,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 "reconcile observed new unplanned imbalance; confirming with uncached venue read"
             );
             let verify_fence = Instant::now();
-            let verify_now = sample_now().max(fetch_now);
+            let verify_now = sample_now().max(latest_now);
+            latest_now = verify_now;
             let (vp_res, vh_res) = tokio::join!(
                 self.primary.fetch_account_since(verify_now, verify_fence),
                 self.hedge.fetch_account_since(verify_now, verify_fence)
@@ -308,7 +310,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         }
         self.pending_position_confirmation = false;
-        let post_now = sample_now().max(fetch_now);
+        let post_now = sample_now().max(latest_now);
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);
         if !self.portfolio_managed_daily_loss {

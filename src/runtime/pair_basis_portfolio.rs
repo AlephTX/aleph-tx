@@ -13,6 +13,8 @@
 mod config;
 #[path = "pair_basis_portfolio_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_portfolio_reconcile.rs"]
+mod reconcile;
 #[path = "pair_basis_recovery.rs"]
 pub(crate) mod recovery;
 #[path = "pair_basis_portfolio_shadow.rs"]
@@ -47,12 +49,12 @@ use crate::runtime::venue_port::live::{
 use crate::shm_book::ShmPairFeedConfig;
 use crate::strategy::pair_basis::{
     FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
+    PairStepOutcome,
 };
 use aleph_domain::{Clock, JournalNs, SystemClock};
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use config::sanitize_id;
-#[cfg(test)]
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -176,16 +178,7 @@ pub(crate) fn lock_journals<'a>(
         .collect()
 }
 
-pub(super) fn clear_retry_backoff_for_confirmed_residuals<P: VenuePort, H: VenuePort>(
-    coords: &[PairBasisCoordinator<P, H>],
-    slot_retry_after_ms: &mut [u64],
-) {
-    for (coord, retry_after) in coords.iter().zip(slot_retry_after_ms.iter_mut()) {
-        if coord.confirmed_unplanned_residual_since_ms().is_some() {
-            *retry_after = 0;
-        }
-    }
-}
+use reconcile::clear_retry_backoff_for_confirmed_residuals;
 
 /// Core exchange-agnostic guarded multi-symbol portfolio loop over arbitrary [`VenuePort`] pairs.
 pub async fn run_guarded_portfolio_loop<P, H, F>(
@@ -381,12 +374,14 @@ where
     let mut consecutive_reconcile_err = 0_u32;
     let mut consecutive_step_err = 0_u32;
     let mut slot_retry_after_ms = vec![0_u64; coords.len()];
+    let mut reconcile_sweep = reconcile::ReconcileSweepState::default();
     let mut drain_logged = false;
 
     let stop_reason = loop {
         if shutdown.is_triggered() {
             break "shutdown_signal".to_owned();
         }
+        let sweep_active = reconcile_sweep.is_active();
         let draining = drain.is_triggered();
         if draining && !drain_logged {
             drain_logged = true;
@@ -396,6 +391,7 @@ where
             );
         }
         if draining
+            && !sweep_active
             && coords
                 .iter()
                 .all(|c| c.core().inv_primary().is_zero() && c.core().inv_hedge().is_zero())
@@ -416,7 +412,15 @@ where
         let mut tick_systemic_err = false;
         let mut tick_rate_limited = false;
         let mut halted_reason: Option<String> = None;
+        let mut urgent_reservice = false;
         for idx in order {
+            let is_confirmed_residual = coords[idx]
+                .confirmed_unplanned_residual_since_ms()
+                .is_some();
+            if sweep_active && !is_confirmed_residual {
+                // Immediately resume an interrupted reconcile sweep before stepping un-reconciled slots.
+                break;
+            }
             let now_ms = SystemClock.now_unix_ms();
             if now_ms < slot_retry_after_ms[idx] {
                 continue;
@@ -448,8 +452,14 @@ where
                 if cooled(ts) {
                     return Some("venue_cooldown");
                 }
+                if sweep_active {
+                    return Some("reconcile_sweep_in_progress");
+                }
                 if siblings.pending_position_confirmation {
                     return Some("pending_position_confirmation");
+                }
+                if siblings.confirmed_unplanned_residual {
+                    return Some("sibling_unplanned_residual");
                 }
                 if portfolio_daily_loss
                     .would_breach(telemetry.total_equity_usd(), utc_day_from_ms(ts))
@@ -495,6 +505,19 @@ where
                             "coordinator_halted:{}",
                             coords[idx].config().pair_id
                         ));
+                        break;
+                    }
+                    if is_confirmed_residual
+                        && coords[idx]
+                            .confirmed_unplanned_residual_since_ms()
+                            .is_some()
+                        && matches!(
+                            outcome,
+                            PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
+                        )
+                    {
+                        // Partial emergency reduce made progress under the 200 ms SLA; re-service immediately.
+                        urgent_reservice = true;
                         break;
                     }
                 }
@@ -544,50 +567,46 @@ where
         }
 
         let mut urgent_imbalance = false;
-        if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
-            last_reconcile = Instant::now();
-            let (rec_err, rec_rate_limited, has_imbalance) =
-                flatten::reconcile_portfolio_sweep_sampled(&mut coords, &mut telemetry, || {
-                    SystemClock.now_unix_ms()
-                })
+        let mut resumed_clean_completion = false;
+        if !urgent_reservice
+            && (reconcile_sweep.is_active()
+                || last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms))
+        {
+            let step = reconcile_sweep
+                .advance(
+                    &mut coords,
+                    &mut telemetry,
+                    || SystemClock.now_unix_ms(),
+                    || shutdown.is_triggered(),
+                )
                 .await;
-            urgent_imbalance = has_imbalance;
+            urgent_imbalance = step.urgent_imbalance;
             if urgent_imbalance {
                 clear_retry_backoff_for_confirmed_residuals(&coords, &mut slot_retry_after_ms);
             }
-            let rec_now = SystemClock.now_unix_ms();
-            if let Some(err_str) = rec_err {
-                consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
-                if !telemetry.any_slot_uncooled(&coords, rec_now) {
-                    extra_backoff_ms = extra_backoff_ms.max(telemetry::transient_error_backoff_ms(
-                        consecutive_reconcile_err,
-                        rec_rate_limited,
-                    ));
-                }
-                tracing::warn!(
+            if step.halted || coords.iter().any(PairBasisCoordinator::is_halted) {
+                let err_str = step
+                    .first_err
+                    .unwrap_or_else(|| "coordinator_halted_during_reconcile".to_owned());
+                break format!("reconcile_halt:{err_str}");
+            }
+            if step.completed {
+                last_reconcile = Instant::now();
+                let rec_now = SystemClock.now_unix_ms();
+                match reconcile::handle_completed_reconcile_step(
                     portfolio_id,
-                    consecutive_reconcile_err,
-                    rate_limited = rec_rate_limited,
-                    backoff_ms = extra_backoff_ms,
-                    error = %err_str,
-                    "pair_basis_portfolio reconcile error"
-                );
-                if consecutive_reconcile_err >= MAX_CONSECUTIVE_RECONCILE_FAILURES
-                    || coords.iter().any(PairBasisCoordinator::is_halted)
-                {
-                    break format!("reconcile_halt:{err_str}");
+                    step,
+                    &coords,
+                    &mut telemetry,
+                    &mut portfolio_daily_loss,
+                    &mut consecutive_reconcile_err,
+                    &mut extra_backoff_ms,
+                    rec_now,
+                    MAX_CONSECUTIVE_RECONCILE_FAILURES,
+                ) {
+                    Ok(resumed) => resumed_clean_completion = resumed,
+                    Err(halt_reason) => break halt_reason,
                 }
-            } else {
-                consecutive_reconcile_err = 0;
-                if let Err(err) = portfolio_daily_loss
-                    .check(telemetry.total_equity_usd(), utc_day_from_ms(rec_now))
-                {
-                    telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
-                    telemetry.set_portfolio_halted(true);
-                    telemetry.emit_snapshot_now(&coords);
-                    break format!("portfolio_daily_loss_halt:{err}");
-                }
-                telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
             }
         }
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
@@ -629,7 +648,11 @@ where
             );
         }
         telemetry.maybe_emit_snapshot(&coords);
-        if urgent_imbalance {
+        if urgent_reservice
+            || urgent_imbalance
+            || reconcile_sweep.is_active()
+            || resumed_clean_completion
+        {
             continue;
         }
         let sleep_ms = opts.poll_ms.max(extra_backoff_ms);
@@ -763,6 +786,9 @@ pub async fn run_portfolio_live_canary(
     res
 }
 
+#[cfg(test)]
+#[path = "pair_basis_portfolio_sweep_tests.rs"]
+mod sweep_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_tests.rs"]
 mod tests;

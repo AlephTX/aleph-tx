@@ -773,3 +773,7 @@ mod toxicity_wiring_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "pair_basis_reliability_r337_tests.rs"]
+mod reliability_r337_tests;

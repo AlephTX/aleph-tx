@@ -1,0 +1,319 @@
+//! Single-leg residual sizing, ADL timeout escalation, and flat-leg outage rescue for
+//! [`BasisCoreEngine`].
+
+use super::exit_sizing::is_exempt_full_close_sub_min_size;
+use super::{
+    BasisCoreAction, BasisCoreEngine, Decimal, NormalizedLegBook, PairedLeg,
+    ResidualRecoveryPolicy, ToPrimitive, protective_limit, quantize_step_qty,
+};
+use crate::strategy::tail_risk::{AdlDeltaAction, NetDeltaSnapshot, evaluate_adl_delta_breaker};
+
+impl BasisCoreEngine {
+    pub(super) fn classify_residual_block_reason(
+        &self,
+        hedge: &NormalizedLegBook,
+        target_delta: Decimal,
+        strict_reduce: bool,
+    ) -> &'static str {
+        if strict_reduce {
+            return "residual_recovery_blocked";
+        }
+        let is_buy = target_delta < Decimal::ZERO;
+        let touch = if is_buy { hedge.ask_px } else { hedge.bid_px };
+        let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps) else {
+            return "invalid_hedge_limit";
+        };
+        let cons_px = touch.min(limit_price);
+        let q_target = quantize_step_qty(target_delta.abs(), self.constraints.hedge_step_size)
+            .unwrap_or(Decimal::ZERO);
+        let reduce_only_full =
+            (is_buy && self.inv_hedge < Decimal::ZERO && self.inv_hedge.abs() >= q_target)
+                || (!is_buy && self.inv_hedge > Decimal::ZERO && self.inv_hedge >= q_target);
+        let exempt_sub_min = is_exempt_full_close_sub_min_size(
+            self.constraints.hedge_full_close_min_size_exempt,
+            reduce_only_full,
+            is_buy,
+            q_target,
+            self.inv_hedge,
+            self.constraints.hedge_step_size,
+        );
+        if q_target <= Decimal::ZERO
+            || (!exempt_sub_min && q_target < self.constraints.hedge_min_order_size)
+        {
+            return "residual_below_hl_min_lot";
+        }
+        let min_h = self.constraints.hedge_min_order_notional_usd;
+        if !self.residual_qty_ok(q_target, self.inv_hedge, reduce_only_full, cons_px, min_h) {
+            return "residual_below_hl_min_notional";
+        }
+        "thin_xyz_hedge_book"
+    }
+
+    pub(super) fn build_single_leg_residual(
+        &self,
+        leg: PairedLeg,
+        book: &NormalizedLegBook,
+        target_delta: Decimal,
+        require_reduce_only: bool,
+    ) -> Option<(bool, Decimal, Decimal, bool)> {
+        let (leg_pos, step_size, min_order_size, min_order_notional_usd, full_close_exempt) =
+            match leg {
+                PairedLeg::Primary => (
+                    self.inv_primary,
+                    self.constraints.primary_step_size,
+                    self.constraints.primary_min_order_size,
+                    self.constraints.primary_min_order_notional_usd,
+                    self.constraints.primary_full_close_min_size_exempt,
+                ),
+                PairedLeg::Hedge => (
+                    self.inv_hedge,
+                    self.constraints.hedge_step_size,
+                    self.constraints.hedge_min_order_size,
+                    self.constraints.hedge_min_order_notional_usd,
+                    self.constraints.hedge_full_close_min_size_exempt,
+                ),
+            };
+        let is_buy = target_delta < Decimal::ZERO;
+        let reducible_qty = if is_buy {
+            (-leg_pos).max(Decimal::ZERO)
+        } else {
+            leg_pos.max(Decimal::ZERO)
+        };
+        let eff_abs_delta = if require_reduce_only {
+            target_delta.abs().min(reducible_qty)
+        } else {
+            target_delta.abs()
+        };
+        if eff_abs_delta <= Decimal::ZERO {
+            return None;
+        }
+        let touch = if is_buy { book.ask_px } else { book.bid_px };
+        let limit_price = protective_limit(touch, is_buy, self.config.slippage_bps)?;
+        let cons_px = touch.min(limit_price);
+        let q_target = quantize_step_qty(eff_abs_delta, step_size).ok()?;
+        let reduce_only_full = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= q_target)
+            || (!is_buy && leg_pos > Decimal::ZERO && leg_pos >= q_target);
+        if require_reduce_only && !reduce_only_full {
+            return None;
+        }
+        let target_exempt = is_exempt_full_close_sub_min_size(
+            full_close_exempt,
+            reduce_only_full,
+            is_buy,
+            q_target,
+            leg_pos,
+            step_size,
+        );
+        if q_target <= Decimal::ZERO || (!target_exempt && q_target < min_order_size) {
+            return None;
+        }
+        if !self.residual_qty_ok(
+            q_target,
+            leg_pos,
+            reduce_only_full,
+            cons_px,
+            min_order_notional_usd,
+        ) {
+            return None;
+        }
+
+        let visible = book.visible_size_within_limit(is_buy, limit_price);
+        let raw_qty = eff_abs_delta.min(visible).min(self.config.leg_capacity(
+            touch.max(limit_price),
+            leg_pos,
+            is_buy,
+            reduce_only_full,
+        ));
+        if raw_qty <= Decimal::ZERO {
+            return None;
+        }
+        let qty = quantize_step_qty(raw_qty, step_size).ok()?;
+        let reduce_only = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= qty)
+            || (!is_buy && leg_pos > Decimal::ZERO && leg_pos >= qty);
+        if require_reduce_only && !reduce_only {
+            return None;
+        }
+        let qty_exempt = is_exempt_full_close_sub_min_size(
+            full_close_exempt,
+            reduce_only,
+            is_buy,
+            qty,
+            leg_pos,
+            step_size,
+        );
+        if qty <= Decimal::ZERO
+            || (!qty_exempt && qty < min_order_size)
+            || !self.residual_qty_ok(qty, leg_pos, reduce_only, cons_px, min_order_notional_usd)
+        {
+            return None;
+        }
+        Some((is_buy, qty, limit_price, reduce_only))
+    }
+
+    /// Evaluate the ADL delta breaker for an unplanned residual; returns `Some(HaltAndFlatten)`
+    /// whenever the 200 ms SLA is breached or delta state is invalid, even when books are down.
+    pub fn check_unplanned_residual_adl_halt(&mut self, now_ms: u64) -> Option<BasisCoreAction> {
+        if self.in_flight || now_ms == 0 {
+            return None;
+        }
+        let net_residual = self.inv_primary + self.inv_hedge;
+        if net_residual.abs() <= self.dust_qty {
+            return None;
+        }
+        match self.evaluate_adl_delta(now_ms) {
+            Err(err) => {
+                self.reset_persist();
+                self.counters.adl_halts_emitted += 1;
+                Some(BasisCoreAction::HaltAndFlatten {
+                    net_delta_base: net_residual.to_f64().unwrap_or(0.0),
+                    elapsed_ms: 0,
+                    reason: err.to_string(),
+                })
+            }
+            Ok(AdlDeltaAction::HaltAndFlatten {
+                net_delta_base,
+                elapsed_ms,
+                reason,
+            }) => {
+                self.reset_persist();
+                self.counters.adl_halts_emitted += 1;
+                Some(BasisCoreAction::HaltAndFlatten {
+                    net_delta_base,
+                    elapsed_ms,
+                    reason,
+                })
+            }
+            Ok(_) => None,
+        }
+    }
+
+    /// True iff strict reduce-only recovery is active and ONLY `leg` holds confirmed non-dust
+    /// inventory while the opposite leg is flat (`<= dust_qty`).
+    pub fn has_single_leg_residual_on(&self, leg: PairedLeg) -> bool {
+        if self.in_flight
+            || self.config.residual_policy != ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg
+        {
+            return false;
+        }
+        match leg {
+            PairedLeg::Primary => {
+                self.inv_primary.abs() > self.dust_qty && self.inv_hedge.abs() <= self.dust_qty
+            }
+            PairedLeg::Hedge => {
+                self.inv_hedge.abs() > self.dust_qty && self.inv_primary.abs() <= self.dust_qty
+            }
+        }
+    }
+
+    /// Attempt strict single-leg `reduce_only` emergency reduction (or ADL SLA halt) using ONLY
+    /// the surviving open leg's book when the flat leg's book is absent, stale, or invalid.
+    pub fn on_single_leg_residual_book(
+        &mut self,
+        now_ms: u64,
+        leg: PairedLeg,
+        book: &NormalizedLegBook,
+    ) -> Option<BasisCoreAction> {
+        if self.in_flight || now_ms == 0 {
+            return None;
+        }
+        let net_residual = self.inv_primary + self.inv_hedge;
+        if net_residual.abs() <= self.dust_qty {
+            return None;
+        }
+        let adl_snap = NetDeltaSnapshot {
+            now_ms,
+            unplanned_since_ms: self.unplanned_residual_since_ms,
+            target_leg_base: self.inv_primary.to_f64().unwrap_or(f64::NAN),
+            hedge_leg_base: self.inv_hedge.to_f64().unwrap_or(f64::NAN),
+            reference_gross_base: self
+                .inv_primary
+                .abs()
+                .max(self.inv_hedge.abs())
+                .to_f64()
+                .unwrap_or(f64::NAN),
+        };
+        match evaluate_adl_delta_breaker(&self.config.adl_delta_breaker, &adl_snap) {
+            Err(err) => {
+                self.reset_persist();
+                self.counters.adl_halts_emitted += 1;
+                return Some(BasisCoreAction::HaltAndFlatten {
+                    net_delta_base: net_residual.to_f64().unwrap_or(0.0),
+                    elapsed_ms: 0,
+                    reason: err.to_string(),
+                });
+            }
+            Ok(AdlDeltaAction::HaltAndFlatten {
+                net_delta_base,
+                elapsed_ms,
+                reason,
+            }) => {
+                self.reset_persist();
+                self.counters.adl_halts_emitted += 1;
+                return Some(BasisCoreAction::HaltAndFlatten {
+                    net_delta_base,
+                    elapsed_ms,
+                    reason,
+                });
+            }
+            Ok(AdlDeltaAction::EmergencyReduceLeg {
+                leg: target_leg, ..
+            }) if target_leg == leg && self.has_single_leg_residual_on(leg) => {}
+            Ok(_) => return None,
+        }
+        let open_leg_ok = match leg {
+            PairedLeg::Primary => self.config.primary_book_problem(now_ms, book).is_none(),
+            PairedLeg::Hedge => self.config.hedge_book_problem(now_ms, book).is_none(),
+        };
+        if !open_leg_ok {
+            return None;
+        }
+        if let Some((is_buy, qty, limit_price, reduce_only)) =
+            self.build_single_leg_residual(leg, book, net_residual, true)
+        {
+            self.residual_blocked_reason = None;
+            self.reset_persist();
+            self.in_flight = true;
+            return Some(match leg {
+                PairedLeg::Primary => {
+                    self.counters.primary_residual_hedges += 1;
+                    BasisCoreAction::EmergencyReducePrimary {
+                        is_buy,
+                        qty,
+                        limit_price,
+                        reduce_only,
+                    }
+                }
+                PairedLeg::Hedge => {
+                    self.counters.hedge_residual_hedges += 1;
+                    BasisCoreAction::EmergencyReduceHedge {
+                        is_buy,
+                        qty,
+                        limit_price,
+                        reduce_only,
+                    }
+                }
+            });
+        }
+        self.reset_persist();
+        self.residual_blocked_reason = Some("residual_recovery_blocked");
+        self.counters.residual_blocked += 1;
+        Some(BasisCoreAction::Hold {
+            reason: "residual_recovery_blocked",
+        })
+    }
+
+    pub(super) fn try_single_leg_residual_on_book_err(
+        &mut self,
+        now_ms: u64,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+    ) -> Option<BasisCoreAction> {
+        if self.has_single_leg_residual_on(PairedLeg::Primary) {
+            self.on_single_leg_residual_book(now_ms, PairedLeg::Primary, primary)
+        } else if self.has_single_leg_residual_on(PairedLeg::Hedge) {
+            self.on_single_leg_residual_book(now_ms, PairedLeg::Hedge, hedge)
+        } else {
+            self.check_unplanned_residual_adl_halt(now_ms)
+        }
+    }
+}

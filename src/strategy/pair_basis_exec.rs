@@ -2,6 +2,8 @@
 
 #[path = "pair_basis_entry.rs"]
 pub(crate) mod entry;
+#[path = "pair_basis_leg2.rs"]
+mod leg2;
 #[path = "pair_basis_metrics.rs"]
 pub(super) mod metrics;
 #[path = "pair_basis_paired.rs"]
@@ -150,7 +152,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .primary_step_size
             .min(constraints.hedge_step_size)
             * Decimal::new(5, 1);
-        let core = BasisCoreEngine::new(core_cfg, constraints)?;
+        let mut core = BasisCoreEngine::new(core_cfg, constraints)?;
+        core.set_exit_reprice_slippage_bps(cfg.orphan_unwind_slippage_bps);
         let daily_loss = DailyLossGuard::open(
             daily_loss_path,
             cfg.daily_loss_limit_pct,
@@ -351,9 +354,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
-        let (raw_primary, hedge_book) = match self.fetch_both_books_or_hold(&decision_now).await {
-            Ok(books) => books,
-            Err(reason) => return Ok(PairStepOutcome::Hold { reason }),
+        let (raw_primary, hedge_book) = match self
+            .fetch_books_or_single_leg_rescue(&decision_now, sample)
+            .await?
+        {
+            entry::BookFetchOutcome::Both(p, h) => (p, h),
+            entry::BookFetchOutcome::Early(out) => return Ok(out),
         };
 
         let decision = sample(&self.audit);
@@ -469,14 +475,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 limit_price,
                 ..
             } => {
+                let other_rx = (admission.hedge_order != metrics::LegQuoteOrder::InvalidBook)
+                    .then_some(hedge_book.receipt_ms);
                 self.execute_single_reduce(
                     LegRole::Primary,
                     is_buy,
                     qty,
                     limit_price / primary_price_scale,
                     &raw_primary,
-                    &hedge_book,
-                    admission,
+                    admission.primary_order,
+                    other_rx,
                     now_ms,
                     &decision_now,
                 )
@@ -488,14 +496,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 limit_price,
                 ..
             } => {
+                let other_rx = (admission.primary_order != metrics::LegQuoteOrder::InvalidBook)
+                    .then_some(raw_primary.receipt_ms);
                 self.execute_single_reduce(
                     LegRole::Hedge,
                     is_buy,
                     qty,
                     limit_price,
-                    &raw_primary,
                     &hedge_book,
-                    admission,
+                    admission.hedge_order,
+                    other_rx,
                     now_ms,
                     &decision_now,
                 )
@@ -733,7 +743,7 @@ mod timeout_guard_tests {
             .core
             .reconcile_positions(Decimal::new(-2, 1), Decimal::new(2, 1), t0, t0, t0);
 
-        // 1. At max_hold_ms with -20 bp blown-out spread: MUST defer, clear in_flight, preserve entry_open_ms.
+        // 1. At max_hold_ms with -20 bp blown-out spread: defer, clear in_flight, keep entry_open_ms.
         let t_timeout = t0 + 1_000_000;
         p.set_book(mk_book(t_timeout, "100.10", "100.20"));
         h.set_book(mk_book(t_timeout, "100.00", "100.10"));
@@ -747,8 +757,7 @@ mod timeout_guard_tests {
                 reason: "timeout_exit_spread_too_wide".to_owned()
             }
         );
-        assert!(!coord.core().in_flight());
-        assert_eq!(coord.core().entry_open_ms(), Some(t0));
+        assert!(!coord.core().in_flight() && coord.core().entry_open_ms() == Some(t0));
         assert_eq!(coord.metrics().timeout_exit_deferrals, 1);
         assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
 

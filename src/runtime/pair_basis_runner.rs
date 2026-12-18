@@ -18,11 +18,13 @@ use crate::runtime::venue_port::live::{load_env_files, validate_live_ports_hl_sa
 use crate::runtime::venue_port::{PairCapabilityAudit, VenuePort};
 use crate::strategy::pair_basis::{
     FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
+    PairStepOutcome,
 };
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
 use aleph_domain::{Clock, JournalNs, SystemClock};
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -82,11 +84,38 @@ pub async fn run_guarded_pair_loop<P, H, F>(
     hedge: H,
     opts: &PairBasisRunOptions,
     shutdown: ShutdownLatch,
+    fx_provider: F,
+) -> Result<PairBasisSessionReport>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(u64) -> Option<FxQuote> + Send,
+{
+    run_guarded_pair_loop_with_clock(
+        cfg,
+        primary,
+        hedge,
+        opts,
+        shutdown,
+        &SystemClock,
+        fx_provider,
+    )
+    .await
+}
+
+pub(crate) async fn run_guarded_pair_loop_with_clock<P, H, C, F>(
+    cfg: PairBasisConfig,
+    primary: P,
+    hedge: H,
+    opts: &PairBasisRunOptions,
+    shutdown: ShutdownLatch,
+    clock: &C,
     mut fx_provider: F,
 ) -> Result<PairBasisSessionReport>
 where
     P: VenuePort,
     H: VenuePort,
+    C: Clock + Sync,
     F: FnMut(u64) -> Option<FxQuote> + Send,
 {
     let audit = cfg.validate()?;
@@ -116,7 +145,7 @@ where
     let journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
 
     // Authoritative flat-start preflight BEFORE recording SessionStart.
-    let start_ms = now_unix_ms();
+    let start_ms = clock.now_unix_ms();
     let (p_acct, h_acct) = tokio::try_join!(
         primary.fetch_account(start_ms),
         hedge.fetch_account(start_ms),
@@ -238,15 +267,26 @@ where
                 None
             }
         };
+        let was_confirmed_residual = coord.confirmed_unplanned_residual_since_ms().is_some();
+        let mut urgent_reservice = false;
         match coord
-            .step_live(&SystemClock, |_, _, ts| fx_provider(ts), blocked)
+            .step_live(clock, |_, _, ts| fx_provider(ts), blocked)
             .await
         {
-            Ok(_) => {
+            Ok(outcome) => {
                 consecutive_step_err = 0;
                 if coord.is_halted() {
                     emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
                     break "coordinator_halted".to_owned();
+                }
+                if was_confirmed_residual
+                    && coord.confirmed_unplanned_residual_since_ms().is_some()
+                    && matches!(
+                        outcome,
+                        PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
+                    )
+                {
+                    urgent_reservice = true;
                 }
             }
             Err(err) => {
@@ -267,13 +307,20 @@ where
             }
         }
 
-        if last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms) {
+        let mut urgent_imbalance = false;
+        if !urgent_reservice
+            && last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms)
+        {
             last_reconcile = Instant::now();
-            match coord.reconcile_from_venues(now_unix_ms()).await {
+            match coord
+                .reconcile_from_venues_sampled(|| clock.now_unix_ms())
+                .await
+            {
                 Ok((pa, ha)) => {
                     consecutive_reconcile_err = 0;
                     last_equity = pa.equity_usd + ha.equity_usd;
                     last_avail = pa.available_margin_usd + ha.available_margin_usd;
+                    urgent_imbalance = coord.confirmed_unplanned_residual_since_ms().is_some();
                 }
                 Err(err) => {
                     consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
@@ -298,18 +345,26 @@ where
             emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
         }
 
-        tokio::time::sleep(Duration::from_millis(opts.poll_ms)).await;
+        if urgent_reservice || urgent_imbalance {
+            continue;
+        }
+        let mut rem = opts.poll_ms;
+        while rem > 0 && !shutdown.is_triggered() {
+            let step = rem.min(50);
+            tokio::time::sleep(Duration::from_millis(step)).await;
+            rem = rem.saturating_sub(step);
+        }
     };
 
     // Gracefully flatten non-halted live legs, then enforce fail-closed shutdown verification.
-    if let Err(err) = coord.flatten_for_shutdown(now_unix_ms()).await {
+    if let Err(err) = coord.flatten_for_shutdown(clock.now_unix_ms()).await {
         tracing::warn!(
             pair_id = %cfg.pair_id,
             error = %err,
             "pair_basis shutdown flatten error; proceeding to fail-closed verification"
         );
     }
-    let shutdown_res = coord.verify_clean_shutdown(now_unix_ms()).await;
+    let shutdown_res = coord.verify_clean_shutdown(clock.now_unix_ms()).await;
     emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
     if let Some(sink) = &telemetry_sink
         && let Err(err) = sink.stopped().await

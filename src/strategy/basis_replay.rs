@@ -4714,6 +4714,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         hedge_step_size: dec_s("0.01"),
         hedge_min_order_size: dec_s("0.01"),
         hedge_min_order_notional_usd: 10.0,
+        ..Default::default()
     };
 
     let mut classic_core = base_core.clone();
@@ -5585,6 +5586,7 @@ mod tests {
                 hedge_step_size: dec_s("0.01"),
                 hedge_min_order_size: dec_s("0.01"),
                 hedge_min_order_notional_usd: 10.0,
+                ..Default::default()
             },
             window: ReplayWindowSpec {
                 warmup_start_ms: 1_000,

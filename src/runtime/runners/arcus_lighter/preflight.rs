@@ -136,6 +136,7 @@ pub(crate) fn build_arcus_lighter_constraints(
         hedge_step_size: lt_step,
         hedge_min_order_size: lt_step,
         hedge_min_order_notional_usd: 10.0,
+        ..Default::default()
     })?;
     constraints.lighter_price_decimals = lt_price_decimals;
     Ok(constraints)

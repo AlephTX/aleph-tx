@@ -58,7 +58,12 @@ fn leg_source_problem(
     skew_ms: u64,
     errs: &LegBookErrors,
 ) -> Option<&'static str> {
-    if book.source_ms == 0 || book.source_ms > now_ms.saturating_add(skew_ms) {
+    let ref_ms = if book.receipt_ms > 0 {
+        now_ms.min(book.receipt_ms)
+    } else {
+        now_ms
+    };
+    if book.source_ms == 0 || book.source_ms > ref_ms.saturating_add(skew_ms) {
         return Some(errs.invalid_source_time);
     }
     if now_ms.saturating_sub(book.source_ms) > max_age_ms.saturating_add(skew_ms) {

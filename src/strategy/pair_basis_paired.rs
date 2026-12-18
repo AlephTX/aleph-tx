@@ -1,5 +1,6 @@
 //! Paired two-leg and single-leg emergency execution methods for [`super::PairBasisCoordinator`].
 
+use super::leg2::CappedDispatchOutcome;
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
@@ -114,115 +115,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn execute_single_reduce(
-        &mut self,
-        leg: LegRole,
-        is_buy: bool,
-        qty: Decimal,
-        limit_price: Decimal,
-        primary_book: &NormalizedLegBook,
-        hedge_book: &NormalizedLegBook,
-        admission: metrics::BookAdmission,
-        now_ms: u64,
-        decision_now: &impl Fn() -> u64,
-    ) -> Result<PairStepOutcome> {
-        if self.cfg.dry_run {
-            self.clear_in_flight_no_fill(now_ms);
-            return Ok(PairStepOutcome::ShadowSignal {
-                action_kind: match leg {
-                    LegRole::Primary => "emergency_reduce_primary",
-                    LegRole::Hedge => "emergency_reduce_hedge",
-                },
-                raw_edge_bp: None,
-                req_edge_bp: None,
-                qty: Some(qty),
-            });
-        }
-        let exec_started = std::time::Instant::now();
-        let sample_now = || {
-            let elapsed = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            decision_now().max(now_ms.saturating_add(elapsed))
-        };
-        let dispatch_res = self
-            .dispatch_leg(
-                leg,
-                OrderPurpose::Exit,
-                is_buy,
-                qty,
-                limit_price,
-                OrderTimeInForce::Ioc,
-                true,
-                now_ms,
-                None,
-            )
-            .await;
-        let post_fill_ms = sample_now();
-        let res = match dispatch_res {
-            Ok(res) => res,
-            Err(err) => {
-                self.clear_in_flight_no_fill(post_fill_ms);
-                if self.journal.is_some() {
-                    self.halted = true;
-                    self.metrics.uncertain_halts += 1;
-                }
-                return Err(err);
-            }
-        };
-        if res.status == VenueOrderStatus::UncertainTimeout {
-            self.clear_in_flight_no_fill(post_fill_ms);
-            self.halted = true;
-            self.metrics.uncertain_halts += 1;
-            return Ok(PairStepOutcome::HaltedUncertain {
-                client_order_id: res.client_order_id,
-                leg,
-                reason: res.reason.unwrap_or_else(|| "uncertain_timeout".to_owned()),
-            });
-        }
-        let delta = if is_buy {
-            res.filled_qty
-        } else {
-            -res.filled_qty
-        };
-        let (p_inv, h_inv) = match leg {
-            LegRole::Primary => (self.core.inv_primary() + delta, self.core.inv_hedge()),
-            LegRole::Hedge => (self.core.inv_primary(), self.core.inv_hedge() + delta),
-        };
-        let mut p_rx = metrics::bounded_receipt_ms(primary_book.receipt_ms, now_ms);
-        let mut h_rx = metrics::bounded_receipt_ms(hedge_book.receipt_ms, now_ms);
-        if res.filled_qty > Decimal::ZERO {
-            let (traded_book, traded_order) = match leg {
-                LegRole::Primary => (primary_book, admission.primary_order),
-                LegRole::Hedge => (hedge_book, admission.hedge_order),
-            };
-            self.book_order.record_traded_book(
-                leg,
-                traded_book,
-                traded_order,
-                now_ms,
-                &mut p_rx,
-                &mut h_rx,
-            );
-            self.book_order.constrain_hedge_valuation_from_fill(
-                self.core.config(),
-                leg,
-                traded_book,
-                traded_order,
-                now_ms,
-                post_fill_ms,
-                res.avg_fill_price,
-            );
-        }
-        let p_rx = p_rx.max(self.book_order.primary_quote.max_receipt_ms);
-        let h_rx = h_rx.max(self.book_order.hedge_quote.max_receipt_ms);
-        self.core
-            .reconcile_positions(p_inv, h_inv, p_rx, h_rx, post_fill_ms);
-        Ok(PairStepOutcome::SingleLegReduced {
-            leg,
-            filled: res.filled_qty,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_paired_order(
         &mut self,
         kind: &'static str,
@@ -326,6 +218,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Err(err) => (Err(err), None),
             }
         } else {
+            let first_wire_px = self.quantize_leg_limit_price(first_leg, first_px, first_buy);
             (
                 self.dispatch_leg(
                     first_leg,
@@ -336,7 +229,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     },
                     first_buy,
                     qty,
-                    first_px,
+                    first_wire_px,
                     OrderTimeInForce::Ioc,
                     reduce_only,
                     now_ms,
@@ -439,68 +332,91 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 };
                 leg2_dispatch_ms = rep.dispatch_ms;
-                latest_ms = leg2_dispatch_ms;
                 let px = rep.repriced_px.unwrap_or(second_px);
                 repricing = Some(rep);
                 px
             } else {
                 second_px
             };
-            let leg2_res = self
-                .dispatch_leg(
+            let leg2_book = repricing.as_ref().map_or(second_book, |r| {
+                r.selected_book(
+                    second_book,
+                    second_order,
+                    now_ms,
+                    supervised_second.as_ref(),
+                )
+                .0
+            });
+            let leg2_touch = if second_buy {
+                leg2_book.ask_px
+            } else {
+                leg2_book.bid_px
+            };
+            let leg2_out = self
+                .dispatch_cap_compliant_slices(
                     second_leg,
                     OrderPurpose::Hedge,
                     second_buy,
                     hedge_qty,
                     leg2_px,
-                    OrderTimeInForce::Ioc,
+                    leg2_touch,
                     reduce_only,
+                    primary_price_scale,
                     leg2_dispatch_ms,
-                    None,
+                    &sample_now,
+                    "leg2_uncertain",
                 )
                 .await;
-            let post_leg2_ms = sample_now().max(latest_ms);
-            latest_ms = post_leg2_ms;
-            let leg2 = match leg2_res {
-                Ok(res) => res,
-                Err(err) => {
-                    // Leg-1 has already filled; persist its inventory delta and fail-closed.
+            let (post_leg2_ms, leg2_filled, leg2_avg_px, halt_out) = match leg2_out {
+                Ok(CappedDispatchOutcome::Done {
+                    filled,
+                    avg_px,
+                    post_ms,
+                }) => (post_ms, filled, avg_px, None),
+                Ok(CappedDispatchOutcome::HaltedUncertain {
+                    client_order_id,
+                    reason,
+                    filled,
+                    post_ms,
+                }) => (
+                    post_ms,
+                    filled,
+                    None,
+                    Some(PairStepOutcome::HaltedUncertain {
+                        client_order_id,
+                        leg: second_leg,
+                        reason,
+                    }),
+                ),
+                Ok(CappedDispatchOutcome::HaltedRisk {
+                    reason,
+                    filled,
+                    post_ms,
+                }) => (
+                    post_ms,
+                    filled,
+                    None,
+                    Some(PairStepOutcome::HaltedRisk { reason }),
+                ),
+                Err((err, filled, post_ms)) => {
                     self.apply_confirmed_deltas(
                         first_leg,
                         first_buy,
                         leg1.filled_qty,
                         second_buy,
-                        Decimal::ZERO,
+                        filled,
                         rec_primary_rx,
                         rec_hedge_rx,
-                        post_leg2_ms,
+                        post_ms,
                     );
                     self.halted = true;
                     self.metrics.uncertain_halts += 1;
                     return Err(err);
                 }
             };
-            if leg2.status == VenueOrderStatus::UncertainTimeout {
-                self.apply_confirmed_deltas(
-                    first_leg,
-                    first_buy,
-                    leg1.filled_qty,
-                    second_buy,
-                    Decimal::ZERO,
-                    rec_primary_rx,
-                    rec_hedge_rx,
-                    post_leg2_ms,
-                );
-                self.halted = true;
-                self.metrics.uncertain_halts += 1;
-                return Ok(PairStepOutcome::HaltedUncertain {
-                    client_order_id: leg2.client_order_id,
-                    leg: second_leg,
-                    reason: leg2.reason.unwrap_or_else(|| "leg2_uncertain".to_owned()),
-                });
-            }
-            second_filled = leg2.filled_qty;
-            second_avg_px = leg2.avg_fill_price;
+            latest_ms = post_leg2_ms;
+            second_filled = leg2_filled;
+            second_avg_px = leg2_avg_px;
             if second_filled > Decimal::ZERO {
                 let (t_book, t_order, t_obs_ms, t_sup) = repricing.as_ref().map_or(
                     (
@@ -536,6 +452,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &mut rec_primary_rx,
                     &mut rec_hedge_rx,
                 );
+            }
+            if let Some(halt) = halt_out {
+                self.apply_confirmed_deltas(
+                    first_leg,
+                    first_buy,
+                    leg1.filled_qty,
+                    second_buy,
+                    second_filled,
+                    rec_primary_rx,
+                    rec_hedge_rx,
+                    post_leg2_ms,
+                );
+                self.halted = true;
+                if matches!(halt, PairStepOutcome::HaltedUncertain { .. }) {
+                    self.metrics.uncertain_halts += 1;
+                }
+                return Ok(halt);
             }
         }
 
@@ -590,7 +523,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     .fetch_fresh_leg_book_for_unwind(rec_leg, fetch_ms)
                     .await;
                 let unwind_ms = sample_now().max(fetch_ms);
-                latest_ms = latest_ms.max(unwind_ms);
                 let mut unwind_quote_order = None;
                 if let Some(ref b) = live_rec_book {
                     let order = match rec_leg {
@@ -650,61 +582,80 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &mut rec_primary_rx,
                     &mut rec_hedge_rx,
                 );
-                let unwind_res = self
-                    .dispatch_leg(
+                let rec_touch = if rec_is_buy {
+                    unwind_book.ask_px
+                } else {
+                    unwind_book.bid_px
+                };
+                let unwind_out = self
+                    .dispatch_cap_compliant_slices(
                         rec_leg,
                         OrderPurpose::Unwind,
                         rec_is_buy,
                         rec_qty,
                         unwind_px,
-                        OrderTimeInForce::Ioc,
+                        rec_touch,
                         true,
+                        primary_price_scale,
                         unwind_ms,
-                        None,
+                        &sample_now,
+                        "unwind_uncertain",
                     )
                     .await;
-                let post_unwind_ms = sample_now().max(latest_ms);
-                latest_ms = post_unwind_ms;
-                let unwind = match unwind_res {
-                    Ok(res) => res,
-                    Err(err) => {
+                let (post_unwind_ms, u_filled, u_avg_px, u_halt) = match unwind_out {
+                    Ok(CappedDispatchOutcome::Done {
+                        filled,
+                        avg_px,
+                        post_ms,
+                    }) => (post_ms, filled, avg_px, None),
+                    Ok(CappedDispatchOutcome::HaltedUncertain {
+                        client_order_id,
+                        reason,
+                        filled,
+                        post_ms,
+                    }) => (
+                        post_ms,
+                        filled,
+                        None,
+                        Some(PairStepOutcome::HaltedUncertain {
+                            client_order_id,
+                            leg: rec_leg,
+                            reason,
+                        }),
+                    ),
+                    Ok(CappedDispatchOutcome::HaltedRisk {
+                        reason,
+                        filled,
+                        post_ms,
+                    }) => (
+                        post_ms,
+                        filled,
+                        None,
+                        Some(PairStepOutcome::HaltedRisk { reason }),
+                    ),
+                    Err((err, filled, post_ms)) => {
+                        let (net_first_err, sec_err) = if reduce_only {
+                            (leg1.filled_qty, second_filled + filled)
+                        } else {
+                            (leg1.filled_qty - filled, second_filled)
+                        };
                         self.apply_confirmed_deltas(
                             first_leg,
                             first_buy,
-                            leg1.filled_qty,
+                            net_first_err,
                             second_buy,
-                            second_filled,
+                            sec_err,
                             rec_primary_rx,
                             rec_hedge_rx,
-                            post_unwind_ms,
+                            post_ms,
                         );
                         self.halted = true;
                         self.metrics.uncertain_halts += 1;
                         return Err(err);
                     }
                 };
-                if unwind.status == VenueOrderStatus::UncertainTimeout {
-                    self.apply_confirmed_deltas(
-                        first_leg,
-                        first_buy,
-                        leg1.filled_qty,
-                        second_buy,
-                        second_filled,
-                        rec_primary_rx,
-                        rec_hedge_rx,
-                        post_unwind_ms,
-                    );
-                    self.halted = true;
-                    self.metrics.uncertain_halts += 1;
-                    return Ok(PairStepOutcome::HaltedUncertain {
-                        client_order_id: unwind.client_order_id,
-                        leg: rec_leg,
-                        reason: unwind
-                            .reason
-                            .unwrap_or_else(|| "unwind_uncertain".to_owned()),
-                    });
-                }
-                orphan_unwound = unwind.filled_qty;
+                latest_ms = post_unwind_ms;
+                orphan_unwound = u_filled;
                 if orphan_unwound > Decimal::ZERO {
                     let sup_for_fallback =
                         live_rec_book.is_none().then_some(sup_fallback).flatten();
@@ -714,7 +665,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         sup_for_fallback,
                         unwind_ms,
                         post_unwind_ms,
-                        unwind.avg_fill_price,
+                        u_avg_px,
                         &mut rec_primary_rx,
                         &mut rec_hedge_rx,
                     );
@@ -724,11 +675,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         second_filled,
                         second_avg_px,
                         orphan_unwound,
-                        unwind.avg_fill_price,
+                        u_avg_px,
                     );
                     second_filled += orphan_unwound;
                 } else {
                     first_leg_unwound = orphan_unwound;
+                }
+                if let Some(halt) = u_halt {
+                    let net_first = leg1.filled_qty - first_leg_unwound;
+                    self.apply_confirmed_deltas(
+                        first_leg,
+                        first_buy,
+                        net_first,
+                        second_buy,
+                        second_filled,
+                        rec_primary_rx,
+                        rec_hedge_rx,
+                        post_unwind_ms,
+                    );
+                    self.halted = true;
+                    if matches!(halt, PairStepOutcome::HaltedUncertain { .. }) {
+                        self.metrics.uncertain_halts += 1;
+                    }
+                    return Ok(halt);
                 }
                 residual = (residual - orphan_unwound).max(Decimal::ZERO);
                 self.metrics.orphan_unwinds += 1;

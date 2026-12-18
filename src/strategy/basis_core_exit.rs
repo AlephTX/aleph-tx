@@ -4,11 +4,32 @@
 //! `$10` minimum notional rule, but reject **partial** `reduce_only` orders below venue minimum
 //! notional (observed live on `NBIS-USD` when `0.13` inventory was trimmed to `0.11` = `$9.34`).
 
-use super::{BasisCoreEngine, BasisLegConstraints, Decimal, NormalizedLegBook, ToPrimitive};
+use super::{
+    BasisCoreEngine, BasisLegConstraints, Decimal, NormalizedLegBook, ToPrimitive,
+    protective_limit, quantize_shared_step_qty,
+};
+
+/// Returns `true` ONLY when an explicitly exempted venue receives a strictly step-aligned,
+/// exact full-close `reduce_only` order opposing `leg_pos` without flipping sign.
+pub(crate) fn is_exempt_full_close_sub_min_size(
+    exempt: bool,
+    reduce_only: bool,
+    is_buy: bool,
+    qty: Decimal,
+    leg_pos: Decimal,
+    step_size: Decimal,
+) -> bool {
+    if !exempt || !reduce_only || qty <= Decimal::ZERO || step_size <= Decimal::ZERO {
+        return false;
+    }
+    let reduces_pos = (is_buy && leg_pos < Decimal::ZERO) || (!is_buy && leg_pos > Decimal::ZERO);
+    reduces_pos && qty == leg_pos.abs() && qty.checked_rem(step_size) == Some(Decimal::ZERO)
+}
 
 /// Inputs to [`validate_exit_pair_qty`].
 pub(crate) struct ExitSizeValidation<'a> {
     pub(crate) qty: Decimal,
+    pub(crate) direction_primary_buy: bool,
     pub(crate) inv_primary: Decimal,
     pub(crate) inv_hedge: Decimal,
     pub(crate) dust_qty: Decimal,
@@ -60,6 +81,7 @@ pub(crate) fn validate_exit_pair_books(
     };
     validate_exit_pair_qty(ExitSizeValidation {
         qty,
+        direction_primary_buy,
         inv_primary,
         inv_hedge,
         dust_qty,
@@ -106,9 +128,25 @@ pub(crate) fn entry_meets_venue_mins(
 /// Validate a quantized paired exit size against lot sizes, stranded sub-min-lot remainders, and
 /// partial-exit venue minimum notionals while preserving full-close `reduce_only` exemptions.
 pub(crate) fn validate_exit_pair_qty(check: ExitSizeValidation<'_>) -> Result<(), &'static str> {
+    let p_exempt = is_exempt_full_close_sub_min_size(
+        check.constraints.primary_full_close_min_size_exempt,
+        true,
+        check.direction_primary_buy,
+        check.qty,
+        check.inv_primary,
+        check.constraints.primary_step_size,
+    );
+    let h_exempt = is_exempt_full_close_sub_min_size(
+        check.constraints.hedge_full_close_min_size_exempt,
+        true,
+        !check.direction_primary_buy,
+        check.qty,
+        check.inv_hedge,
+        check.constraints.hedge_step_size,
+    );
     if check.qty <= check.dust_qty
-        || check.qty < check.constraints.primary_min_order_size
-        || check.qty < check.constraints.hedge_min_order_size
+        || (!p_exempt && check.qty < check.constraints.primary_min_order_size)
+        || (!h_exempt && check.qty < check.constraints.hedge_min_order_size)
     {
         return Err("thin_exit_book");
     }
@@ -116,8 +154,40 @@ pub(crate) fn validate_exit_pair_qty(check: ExitSizeValidation<'_>) -> Result<()
     let rem_hedge = (check.inv_hedge.abs() - check.qty).max(Decimal::ZERO);
     let full_primary_close = rem_primary <= check.dust_qty;
     let full_hedge_close = rem_hedge <= check.dust_qty;
-    if (!full_primary_close && rem_primary < check.constraints.primary_min_order_size)
-        || (!full_hedge_close && rem_hedge < check.constraints.hedge_min_order_size)
+    let rem_primary_signed = if check.inv_primary.is_sign_negative() {
+        -rem_primary
+    } else {
+        rem_primary
+    };
+    let rem_hedge_signed = if check.inv_hedge.is_sign_negative() {
+        -rem_hedge
+    } else {
+        rem_hedge
+    };
+    let p_rem_exempt = !full_primary_close
+        && is_exempt_full_close_sub_min_size(
+            check.constraints.primary_full_close_min_size_exempt,
+            true,
+            check.direction_primary_buy,
+            rem_primary,
+            rem_primary_signed,
+            check.constraints.primary_step_size,
+        );
+    let h_rem_exempt = !full_hedge_close
+        && is_exempt_full_close_sub_min_size(
+            check.constraints.hedge_full_close_min_size_exempt,
+            true,
+            !check.direction_primary_buy,
+            rem_hedge,
+            rem_hedge_signed,
+            check.constraints.hedge_step_size,
+        );
+    if (!full_primary_close
+        && !p_rem_exempt
+        && rem_primary < check.constraints.primary_min_order_size)
+        || (!full_hedge_close
+            && !h_rem_exempt
+            && rem_hedge < check.constraints.hedge_min_order_size)
     {
         return Err("thin_exit_book");
     }
@@ -194,6 +264,91 @@ impl BasisCoreEngine {
     ) -> bool {
         residual_meets_min_notional(qty, leg_pos, reduce_only, self.dust_qty, cons_px, min_ntl)
     }
+
+    /// Size a paired exit clip reserving `max_order_usd` headroom for conservative Leg-2 repricing
+    /// slippage, stepping down cleanly if `leg_capacity` would otherwise strand a sub-min-lot stub.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn size_paired_exit_qty(
+        &self,
+        direction_primary_buy: bool,
+        p_touch: Decimal,
+        h_touch: Decimal,
+        primary_limit_px: Decimal,
+        hedge_limit_px: Decimal,
+        p_vis: Decimal,
+        h_vis: Decimal,
+        eff_slippage_bps: f64,
+    ) -> Decimal {
+        let cap_slip = self
+            .exit_reprice_slippage_bps
+            .map_or(eff_slippage_bps, |s| s.max(eff_slippage_bps));
+        let p_cap_px = protective_limit(p_touch, direction_primary_buy, cap_slip)
+            .unwrap_or(primary_limit_px)
+            .max(primary_limit_px)
+            .max(p_touch);
+        let h_cap_px = protective_limit(h_touch, !direction_primary_buy, cap_slip)
+            .unwrap_or(hedge_limit_px)
+            .max(hedge_limit_px)
+            .max(h_touch);
+        let inv_and_vis = self.inv_primary.abs().min(p_vis).min(h_vis);
+        let cap_qty = self
+            .config
+            .leg_capacity(p_cap_px, self.inv_primary, direction_primary_buy, true)
+            .min(
+                self.config
+                    .leg_capacity(h_cap_px, self.inv_hedge, !direction_primary_buy, true),
+            );
+        let raw_close = inv_and_vis.min(cap_qty);
+        if raw_close <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        let mut max_close = quantize_shared_step_qty(
+            raw_close,
+            self.constraints.primary_step_size,
+            self.constraints.hedge_step_size,
+        )
+        .unwrap_or(Decimal::ZERO);
+        // Only when `max_order_usd` (`cap_qty`) clipped below `inv_and_vis`, avoid deadlocking a
+        // partial exit on a non-exempt sub-min-lot remainder by stepping down ONLY when the
+        // stepped first clip still satisfies partial-exit lot and notional minimums.
+        if cap_qty < inv_and_vis && max_close > Decimal::ZERO {
+            let inv_abs = self.inv_primary.abs();
+            let rem = (inv_abs - max_close).max(Decimal::ZERO);
+            let p_rem_min = if self.constraints.primary_full_close_min_size_exempt {
+                self.constraints.primary_step_size
+            } else {
+                self.constraints.primary_min_order_size
+            };
+            let h_rem_min = if self.constraints.hedge_full_close_min_size_exempt {
+                self.constraints.hedge_step_size
+            } else {
+                self.constraints.hedge_min_order_size
+            };
+            let min_rem = p_rem_min.max(h_rem_min);
+            let min_partial = self
+                .constraints
+                .primary_min_order_size
+                .max(self.constraints.hedge_min_order_size);
+            if rem > self.dust_qty && rem < min_rem && inv_abs > min_rem {
+                let stepped = quantize_shared_step_qty(
+                    inv_abs - min_rem,
+                    self.constraints.primary_step_size,
+                    self.constraints.hedge_step_size,
+                )
+                .unwrap_or(Decimal::ZERO);
+                let p_cons_px = p_touch.min(primary_limit_px);
+                let h_cons_px = h_touch.min(hedge_limit_px);
+                let p_ntl_ok = (stepped * p_cons_px).to_f64().unwrap_or(0.0)
+                    >= self.constraints.primary_min_order_notional_usd;
+                let h_ntl_ok = (stepped * h_cons_px).to_f64().unwrap_or(0.0)
+                    >= self.constraints.hedge_min_order_notional_usd;
+                if stepped >= min_partial && p_ntl_ok && h_ntl_ok {
+                    max_close = stepped;
+                }
+            }
+        }
+        max_close
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +397,7 @@ mod tests {
             hedge_step_size: d("0.01"),
             hedge_min_order_size: d("0.01"),
             hedge_min_order_notional_usd: 10.0,
+            ..Default::default()
         }
     }
 
@@ -505,5 +661,95 @@ daily_loss_state_path = "state/test-nbis-dl.json"
                 reason: "dynamic_equity_cap_reached",
             }
         );
+    }
+
+    #[test]
+    fn arcus_exempt_paired_exit_does_not_wedge_on_two_clip_capacity_split() {
+        // Carbon P1-3 Counterexample: Primary=Arcus (min=0.010, step=0.001, exempt=true),
+        // Hedge=TradeXyz (min=0.001, min_notional=10.0, exempt=false), cap=$20.
+        // Position +0.015/-0.015 opened at $1,330 rises to $1,350 ($20.25 > $20):
+        // Clip 1 exits 0.014 ($18.90 >= $10, leaving 0.001 exact exempt full-close remainder),
+        // Clip 2 exits 0.001 cleanly to 0/0 without wedging into invalid stepped=0.005.
+        let mut cfg = core_cfg();
+        cfg.clip_usd = 20.0;
+        cfg.max_order_usd = 20.0;
+        cfg.max_notional_usd = 80.0;
+        cfg.max_total_notional_usd = 80.0;
+        cfg.exit_bp = 0.0;
+        cfg.slippage_bps = 8.0;
+        let constraints = BasisLegConstraints {
+            primary_step_size: d("0.001"),
+            primary_min_order_size: d("0.010"),
+            primary_min_order_notional_usd: 5.0,
+            primary_full_close_min_size_exempt: true,
+            hedge_step_size: d("0.001"),
+            hedge_min_order_size: d("0.001"),
+            hedge_min_order_notional_usd: 10.0,
+            hedge_full_close_min_size_exempt: false,
+        };
+        let mut engine = BasisCoreEngine::new(cfg.clone(), constraints).unwrap();
+        engine.set_exit_reprice_slippage_bps(25.0);
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 19_000).unwrap();
+        engine.reconcile_positions(d("0.015"), d("-0.015"), 1_000, 1_000, 1_000);
+        let p_book = NormalizedLegBook::from_l1(
+            2_000,
+            2_000,
+            d("1350.00"),
+            d("1.0"),
+            d("1350.10"),
+            d("1.0"),
+        )
+        .unwrap();
+        let h_book = NormalizedLegBook::from_l1(
+            2_000,
+            2_000,
+            d("1349.90"),
+            d("1.0"),
+            d("1350.00"),
+            d("1.0"),
+        )
+        .unwrap();
+        match step(&mut engine, 2_000, &p_book, &h_book, &guard) {
+            BasisCoreAction::ExitPairIoc { qty, .. } => assert_eq!(qty, d("0.014")),
+            other => panic!("expected first exit clip 0.014, got {other:?}"),
+        }
+        engine.reconcile_positions(d("0.001"), d("-0.001"), 2_000, 2_000, 2_000);
+        let p_book2 = NormalizedLegBook::from_l1(
+            3_000,
+            3_000,
+            d("1350.00"),
+            d("1.0"),
+            d("1350.10"),
+            d("1.0"),
+        )
+        .unwrap();
+        let h_book2 = NormalizedLegBook::from_l1(
+            3_000,
+            3_000,
+            d("1349.90"),
+            d("1.0"),
+            d("1350.00"),
+            d("1.0"),
+        )
+        .unwrap();
+        match step(&mut engine, 3_000, &p_book2, &h_book2, &guard) {
+            BasisCoreAction::ExitPairIoc { qty, .. } => assert_eq!(qty, d("0.001")),
+            other => panic!("expected final full-close clip 0.001, got {other:?}"),
+        }
+
+        // Non-exempt TradeXyz x Entropy with inv=0.015, min=0.010, cap=$20 at $1,350:
+        // stepped=0.005 < min_partial=0.010 MUST NOT overwrite max_close; cleanly holds.
+        let non_exempt = BasisLegConstraints {
+            primary_full_close_min_size_exempt: false,
+            hedge_min_order_size: d("0.010"),
+            ..constraints
+        };
+        let mut ne = BasisCoreEngine::new(cfg, non_exempt).unwrap();
+        ne.set_exit_reprice_slippage_bps(25.0);
+        ne.reconcile_positions(d("0.015"), d("-0.015"), 1_000, 1_000, 1_000);
+        assert!(matches!(
+            step(&mut ne, 2_000, &p_book, &h_book, &guard),
+            BasisCoreAction::Hold { .. }
+        ));
     }
 }

@@ -1213,8 +1213,7 @@ impl SequentialLegConstraints {
     }
 
     pub fn to_basis_leg_constraints(&self) -> BasisLegConstraints {
-        let e_step = self.entropy_step_size();
-        let l_step = self.lighter_step_size();
+        let (e_step, l_step) = (self.entropy_step_size(), self.lighter_step_size());
         BasisLegConstraints {
             primary_step_size: e_step,
             primary_min_order_size: e_step,
@@ -1222,6 +1221,7 @@ impl SequentialLegConstraints {
             hedge_step_size: l_step,
             hedge_min_order_size: l_step,
             hedge_min_order_notional_usd: self.lighter_min_order_notional_usd,
+            ..Default::default()
         }
     }
 

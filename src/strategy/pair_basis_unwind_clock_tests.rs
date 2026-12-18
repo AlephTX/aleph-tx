@@ -266,34 +266,37 @@ async fn unwind_invalid_source_still_advances_traded_refresh_watermark() {
                     assert_eq!(
                         steps,
                         ["persistence_arming", "enter"],
-                        "first={first:?} skew={skew} mode={mode}"
+                        "{first:?}/{skew}/{mode}"
                     );
                     assert_eq!(count(), 7);
                     assert!(!p.position().is_zero());
                 } else {
                     if mode == "repoll_conflict_future" {
-                        assert_eq!(
-                            steps,
-                            [conflict_reason, conflict_reason],
-                            "first={first:?} skew={skew} mode={mode}"
-                        );
+                        assert_eq!(steps, [conflict_reason; 2], "{first:?}/{skew}/{mode}");
                     } else if hedge && mode == "old_source_before" {
                         assert_eq!(
                             steps, ["hedge_valuation_unverified"; 2],
-                            "first={first:?} skew={skew} mode={mode}"
+                            "{first:?}/{skew}/{mode}"
                         );
-                    } else if hedge && matches!(mode, "old_source_equal" | "unchanged_future") {
+                    } else if mode == "unchanged_future" {
+                        let exp = if hedge {
+                            "invalid_hedge_source_time"
+                        } else {
+                            "invalid_primary_source_time"
+                        };
+                        assert_eq!(steps, [exp; 2], "{first:?}/{skew}/{mode}");
+                    } else if hedge && mode == "old_source_equal" {
                         assert!(
                             steps.iter().all(|s| matches!(
                                 s.as_str(),
                                 "awaiting_post_trade_refresh" | "hedge_valuation_unverified"
                             )),
-                            "first={first:?} skew={skew} mode={mode} steps={steps:?}"
+                            "{first:?}/{skew}/{mode} steps={steps:?}"
                         );
                     } else {
                         assert_eq!(
                             steps, ["awaiting_post_trade_refresh"; 2],
-                            "first={first:?} skew={skew} mode={mode}"
+                            "{first:?}/{skew}/{mode}"
                         );
                     }
                     assert_eq!(count(), 5);

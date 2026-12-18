@@ -182,8 +182,8 @@ async fn quote_order_admission_matrix_blocks_reordered_and_conflicting_entries_i
                     match mode {
                         "hedge_source" => hb.source_ms = t0 - 500,
                         "primary_source" => pb.source_ms = t0 - 500,
-                        "primary_receipt" => pb.receipt_ms = t0 - 500,
-                        "hedge_receipt" => hb.receipt_ms = t0 - 500,
+                        "primary_receipt" => pb.receipt_ms = t0 - 100,
+                        "hedge_receipt" => hb.receipt_ms = t0 - 100,
                         "same_source_conflict_hedge_px" => hb.source_ms = t0,
                         "same_source_conflict_primary_sz" => {
                             pb.source_ms = t0;

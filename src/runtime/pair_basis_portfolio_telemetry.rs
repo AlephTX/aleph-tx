@@ -55,6 +55,14 @@ where
 {
     let p_book = coord.primary_port().try_read_fast_book(now_ms)?;
     let h_book = coord.hedge_port().try_read_fast_book(now_ms)?;
+    if coord
+        .core()
+        .config()
+        .book_problem(now_ms, &p_book, &h_book)
+        .is_some()
+    {
+        return None;
+    }
     let cfg = coord.config();
     let audit = coord.audit();
     let scale = if audit.requires_cross_stablecoin_peg {
@@ -147,6 +155,7 @@ where
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SiblingBudgetSnapshot {
     pub(crate) pending_position_confirmation: bool,
+    pub(crate) confirmed_unplanned_residual: bool,
     pub(crate) valuation_window: Option<(u64, u64)>,
     pub(crate) agg_notional: f64,
     pub(crate) primary_venue_open: f64,
@@ -161,6 +170,7 @@ impl SiblingBudgetSnapshot {
         hedge_venue: &'static str,
     ) -> Self {
         let mut pending_position_confirmation = false;
+        let mut confirmed_unplanned_residual = false;
         let mut lo = 0_u64;
         let mut hi = u64::MAX;
         let mut window_ok = true;
@@ -173,6 +183,9 @@ impl SiblingBudgetSnapshot {
             }
             if c.has_pending_position_confirmation() {
                 pending_position_confirmation = true;
+            }
+            if c.confirmed_unplanned_residual_since_ms().is_some() {
+                confirmed_unplanned_residual = true;
             }
             if window_ok {
                 match c.open_valuation_valid_window() {
@@ -199,6 +212,7 @@ impl SiblingBudgetSnapshot {
         }
         Self {
             pending_position_confirmation,
+            confirmed_unplanned_residual,
             valuation_window: window_ok.then_some((lo, hi)),
             agg_notional: agg,
             primary_venue_open: p_open,

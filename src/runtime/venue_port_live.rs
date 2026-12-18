@@ -70,18 +70,7 @@ pub(crate) fn env_val<'a>(env: &'a BTreeMap<String, String>, keys: &[&str]) -> O
     None
 }
 
-pub(crate) fn quantize_price_for_tick(px: Decimal, tick: Decimal, is_buy: bool) -> Decimal {
-    if tick <= Decimal::ZERO {
-        return px;
-    }
-    let strat = if is_buy {
-        RoundingStrategy::ToNegativeInfinity
-    } else {
-        RoundingStrategy::ToPositiveInfinity
-    };
-    let units = (px / tick).round_dp_with_strategy(0, strat);
-    (units * tick).normalize()
-}
+pub(crate) use super::quantize_price_for_tick;
 
 pub(crate) fn quantize_qty_for_step(qty: Decimal, step: Decimal) -> Decimal {
     if step <= Decimal::ZERO {
@@ -697,6 +686,14 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.price_tick_at(price),
             Self::Hyperliquid(p) => p.price_tick_at(price),
             Self::Bulk(p) => p.price_tick_at(price),
+        }
+    }
+
+    fn quantize_limit_price(&self, price: Decimal, is_buy: bool) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.quantize_limit_price(price, is_buy),
+            Self::Hyperliquid(p) => p.quantize_limit_price(price, is_buy),
+            Self::Bulk(p) => p.quantize_limit_price(price, is_buy),
         }
     }
 

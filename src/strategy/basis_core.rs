@@ -32,6 +32,9 @@ mod entry_persistence;
 #[path = "basis_core_exit.rs"]
 pub(crate) mod exit_sizing;
 
+#[path = "basis_core_residual.rs"]
+mod residual;
+
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -307,9 +310,13 @@ pub struct BasisLegConstraints {
     pub primary_step_size: Decimal,
     pub primary_min_order_size: Decimal,
     pub primary_min_order_notional_usd: f64,
+    #[serde(default)]
+    pub primary_full_close_min_size_exempt: bool,
     pub hedge_step_size: Decimal,
     pub hedge_min_order_size: Decimal,
     pub hedge_min_order_notional_usd: f64,
+    #[serde(default)]
+    pub hedge_full_close_min_size_exempt: bool,
 }
 
 impl Default for BasisLegConstraints {
@@ -318,9 +325,11 @@ impl Default for BasisLegConstraints {
             primary_step_size: Decimal::new(1, 4),
             primary_min_order_size: Decimal::new(1, 3),
             primary_min_order_notional_usd: 5.0,
+            primary_full_close_min_size_exempt: false,
             hedge_step_size: Decimal::new(1, 2),
             hedge_min_order_size: Decimal::new(1, 2),
             hedge_min_order_notional_usd: 10.0,
+            hedge_full_close_min_size_exempt: false,
         }
     }
 }
@@ -1165,6 +1174,7 @@ pub struct BasisCoreEngine {
     last_kalman_snapshot: Option<KalmanBasisSnapshot>,
     rtt_tracker: RollingRttTracker,
     hedge_mid_history: VecDeque<(u64, f64)>,
+    exit_reprice_slippage_bps: Option<f64>,
     pub counters: BasisCoreCounters,
 }
 
@@ -1210,8 +1220,14 @@ impl BasisCoreEngine {
             last_kalman_snapshot: None,
             rtt_tracker: RollingRttTracker::new(rtt_cap),
             hedge_mid_history: VecDeque::with_capacity(64),
+            exit_reprice_slippage_bps: None,
             counters: BasisCoreCounters::default(),
         })
+    }
+    pub fn set_exit_reprice_slippage_bps(&mut self, bps: f64) {
+        if bps.is_finite() && bps >= self.config.slippage_bps && bps <= 200.0 {
+            self.exit_reprice_slippage_bps = Some(bps);
+        }
     }
     pub fn set_constraints(&mut self, constraints: BasisLegConstraints) {
         self.constraints = constraints;
@@ -1361,117 +1377,6 @@ impl BasisCoreEngine {
         self.config.ladder_scale_bps * frac.powf(self.config.ladder_convex_power)
     }
 
-    fn classify_residual_block_reason(
-        &self,
-        hedge: &NormalizedLegBook,
-        target_delta: Decimal,
-        strict_reduce: bool,
-    ) -> &'static str {
-        if strict_reduce {
-            return "residual_recovery_blocked";
-        }
-        let is_buy = target_delta < Decimal::ZERO;
-        let touch = if is_buy { hedge.ask_px } else { hedge.bid_px };
-        let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps) else {
-            return "invalid_hedge_limit";
-        };
-        let cons_px = touch.min(limit_price);
-        let q_target = quantize_step_qty(target_delta.abs(), self.constraints.hedge_step_size)
-            .unwrap_or(Decimal::ZERO);
-        if q_target <= Decimal::ZERO || q_target < self.constraints.hedge_min_order_size {
-            return "residual_below_hl_min_lot";
-        }
-        let reduce_only_full =
-            (is_buy && self.inv_hedge < Decimal::ZERO && self.inv_hedge.abs() >= q_target)
-                || (!is_buy && self.inv_hedge > Decimal::ZERO && self.inv_hedge >= q_target);
-        let min_h = self.constraints.hedge_min_order_notional_usd;
-        if !self.residual_qty_ok(q_target, self.inv_hedge, reduce_only_full, cons_px, min_h) {
-            return "residual_below_hl_min_notional";
-        }
-        "thin_xyz_hedge_book"
-    }
-
-    fn build_single_leg_residual(
-        &self,
-        leg: PairedLeg,
-        book: &NormalizedLegBook,
-        target_delta: Decimal,
-        require_reduce_only: bool,
-    ) -> Option<(bool, Decimal, Decimal, bool)> {
-        let (leg_pos, step_size, min_order_size, min_order_notional_usd) = match leg {
-            PairedLeg::Primary => (
-                self.inv_primary,
-                self.constraints.primary_step_size,
-                self.constraints.primary_min_order_size,
-                self.constraints.primary_min_order_notional_usd,
-            ),
-            PairedLeg::Hedge => (
-                self.inv_hedge,
-                self.constraints.hedge_step_size,
-                self.constraints.hedge_min_order_size,
-                self.constraints.hedge_min_order_notional_usd,
-            ),
-        };
-        let is_buy = target_delta < Decimal::ZERO;
-        let reducible_qty = if is_buy {
-            (-leg_pos).max(Decimal::ZERO)
-        } else {
-            leg_pos.max(Decimal::ZERO)
-        };
-        let eff_abs_delta = if require_reduce_only {
-            target_delta.abs().min(reducible_qty)
-        } else {
-            target_delta.abs()
-        };
-        if eff_abs_delta <= Decimal::ZERO {
-            return None;
-        }
-        let touch = if is_buy { book.ask_px } else { book.bid_px };
-        let limit_price = protective_limit(touch, is_buy, self.config.slippage_bps)?;
-        let cons_px = touch.min(limit_price);
-        let q_target = quantize_step_qty(eff_abs_delta, step_size).ok()?;
-        if q_target <= Decimal::ZERO || q_target < min_order_size {
-            return None;
-        }
-        let reduce_only_full = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= q_target)
-            || (!is_buy && leg_pos > Decimal::ZERO && leg_pos >= q_target);
-        if require_reduce_only && !reduce_only_full {
-            return None;
-        }
-        if !self.residual_qty_ok(
-            q_target,
-            leg_pos,
-            reduce_only_full,
-            cons_px,
-            min_order_notional_usd,
-        ) {
-            return None;
-        }
-
-        let visible = book.visible_size_within_limit(is_buy, limit_price);
-        let raw_qty = eff_abs_delta.min(visible).min(self.config.leg_capacity(
-            touch.max(limit_price),
-            leg_pos,
-            is_buy,
-            reduce_only_full,
-        ));
-        if raw_qty <= Decimal::ZERO {
-            return None;
-        }
-        let qty = quantize_step_qty(raw_qty, step_size).ok()?;
-        let reduce_only = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= qty)
-            || (!is_buy && leg_pos > Decimal::ZERO && leg_pos >= qty);
-        if require_reduce_only && !reduce_only {
-            return None;
-        }
-        if qty < min_order_size
-            || !self.residual_qty_ok(qty, leg_pos, reduce_only, cons_px, min_order_notional_usd)
-        {
-            return None;
-        }
-        Some((is_buy, qty, limit_price, reduce_only))
-    }
-
     pub fn on_books(&mut self, inp: BasisCoreBooksInput<'_>) -> BasisCoreAction {
         self.on_books_with_context(inp, BasisMarketContext::default())
     }
@@ -1518,6 +1423,9 @@ impl BasisCoreEngine {
             self.record_hedge_mid_sample(now_ms, 0.5 * (hb + ha));
         }
         if let Some(reason) = book_err {
+            if let Some(action) = self.try_single_leg_residual_on_book_err(now_ms, primary, hedge) {
+                return action;
+            }
             self.reset_persist();
             return BasisCoreAction::Hold { reason };
         }
@@ -1748,33 +1656,16 @@ impl BasisCoreEngine {
                 let p_vis =
                     primary.visible_size_within_limit(direction_primary_buy, primary_limit_px);
                 let h_vis = hedge.visible_size_within_limit(!direction_primary_buy, hedge_limit_px);
-                let raw_close = self
-                    .inv_primary
-                    .abs()
-                    .min(p_vis)
-                    .min(h_vis)
-                    .min(self.config.leg_capacity(
-                        p_touch.max(primary_limit_px),
-                        self.inv_primary,
-                        direction_primary_buy,
-                        true,
-                    ))
-                    .min(self.config.leg_capacity(
-                        h_touch.max(hedge_limit_px),
-                        self.inv_hedge,
-                        !direction_primary_buy,
-                        true,
-                    ));
-                let max_close = if raw_close > Decimal::ZERO {
-                    quantize_shared_step_qty(
-                        raw_close,
-                        self.constraints.primary_step_size,
-                        self.constraints.hedge_step_size,
-                    )
-                    .unwrap_or(Decimal::ZERO)
-                } else {
-                    Decimal::ZERO
-                };
+                let max_close = self.size_paired_exit_qty(
+                    direction_primary_buy,
+                    p_touch,
+                    h_touch,
+                    primary_limit_px,
+                    hedge_limit_px,
+                    p_vis,
+                    h_vis,
+                    eff_slippage_bps,
+                );
                 let lim = (primary_limit_px, hedge_limit_px);
                 if let Err(reason) =
                     self.validate_exit_qty(max_close, (primary, hedge), direction_primary_buy, lim)
@@ -2210,6 +2101,7 @@ pub(crate) mod wp1_shared_fixtures {
             hedge_step_size: dec("0.01"),
             hedge_min_order_size: dec("0.01"),
             hedge_min_order_notional_usd: 10.0,
+            ..Default::default()
         }
     }
 
@@ -2480,6 +2372,7 @@ mod tests {
             hedge_step_size: d("0.01"),
             hedge_min_order_size: d("0.01"),
             hedge_min_order_notional_usd: 10.0,
+            ..Default::default()
         };
         let mut engine = BasisCoreEngine::new(base_cfg(), constraints).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, utc_day_now()).unwrap();
@@ -2703,6 +2596,7 @@ mod tests {
             hedge_step_size: d("0.01"),
             hedge_min_order_size: d("0.01"),
             hedge_min_order_notional_usd: 10.0,
+            ..Default::default()
         };
         let mut engine = BasisCoreEngine::new(base_cfg(), constraints).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, utc_day_now()).unwrap();
@@ -2740,6 +2634,7 @@ mod tests {
             hedge_step_size: d("0.01"),
             hedge_min_order_size: d("0.01"),
             hedge_min_order_notional_usd: 10.0,
+            ..Default::default()
         };
         let mut cfg = base_cfg();
         cfg.funding_settlement = FundingSettlementConfig {
@@ -2914,6 +2809,7 @@ mod tests {
             hedge_step_size: d("0.01"),
             hedge_min_order_size: d("0.01"),
             hedge_min_order_notional_usd: 10.0,
+            ..Default::default()
         };
         let mut cfg = base_cfg();
         cfg.funding_settlement = FundingSettlementConfig {

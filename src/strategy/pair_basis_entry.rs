@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook, session_regime_at};
+use crate::strategy::tail_risk::PairedLeg;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
@@ -128,50 +129,185 @@ impl Guard<'_> {
     }
 }
 
+pub(super) enum BookFetchOutcome {
+    Both(NormalizedLegBook, NormalizedLegBook),
+    Early(PairStepOutcome),
+}
+
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
-    pub(super) async fn fetch_both_books_or_hold(
+    /// Fetch both leg books; when only the FLAT leg fails to fetch while the surviving open leg
+    /// holds a confirmed unplanned residual, allow strict `reduce_only` emergency reduction (or
+    /// 200 ms ADL SLA halt) using the healthy open leg's book instead of stalling until halt.
+    pub(super) async fn fetch_books_or_single_leg_rescue(
         &mut self,
         decision_now: &impl Fn() -> u64,
-    ) -> std::result::Result<(NormalizedLegBook, NormalizedLegBook), String> {
+        sample: &mut (impl FnMut(&PairCapabilityAudit) -> Inputs + Send),
+    ) -> Result<BookFetchOutcome> {
         let fetch_ms = decision_now();
         let (p_book_res, h_book_res) = tokio::join!(
             self.primary.fetch_book(fetch_ms),
             self.hedge.fetch_book(fetch_ms)
         );
-        let raw_primary = match p_book_res {
-            Ok(book) => book,
-            Err(err) => {
-                if let Ok(hedge_book) = h_book_res {
-                    let h_now = decision_now();
-                    if let (_, Some(hm)) = metrics::record_surviving_hedge_quote(
+        match (p_book_res, h_book_res) {
+            (Ok(raw_primary), Ok(hedge_book)) => {
+                Ok(BookFetchOutcome::Both(raw_primary, hedge_book))
+            }
+            (Ok(raw_primary), Err(h_err)) => {
+                self.core.reset_persist();
+                self.metrics.book_errors += 1;
+                if !self.pending_position_confirmation
+                    && self.core.has_single_leg_residual_on(PairedLeg::Primary)
+                {
+                    let decision = sample(&self.audit);
+                    let now_ms = decision.now_ms;
+                    let p_order = metrics::record_primary_quote(
                         self.core.config(),
-                        h_now,
-                        &hedge_book,
-                        &mut self.book_order,
+                        now_ms,
+                        &raw_primary,
+                        &mut self.book_order.primary_quote,
+                    );
+                    let (primary_price_scale, _) = self.cfg.resolve_fx_scale(
+                        self.audit.requires_cross_stablecoin_peg,
+                        decision.fx,
+                        now_ms,
+                    )?;
+                    let eval_primary = if primary_price_scale == Decimal::ONE {
+                        raw_primary.clone()
+                    } else {
+                        scale_book_prices(&raw_primary, primary_price_scale)?
+                    };
+                    if let Some(action) = self.core.on_single_leg_residual_book(
+                        now_ms,
+                        PairedLeg::Primary,
+                        &eval_primary,
                     ) {
-                        self.core.record_hedge_mid_sample(h_now, hm);
+                        return Ok(BookFetchOutcome::Early(match action {
+                            BasisCoreAction::HaltAndFlatten { reason, .. } => {
+                                self.halted = true;
+                                PairStepOutcome::HaltedRisk { reason }
+                            }
+                            BasisCoreAction::EmergencyReducePrimary {
+                                is_buy,
+                                qty,
+                                limit_price,
+                                ..
+                            } => {
+                                self.execute_single_reduce(
+                                    LegRole::Primary,
+                                    is_buy,
+                                    qty,
+                                    limit_price / primary_price_scale,
+                                    &raw_primary,
+                                    p_order,
+                                    None,
+                                    now_ms,
+                                    decision_now,
+                                )
+                                .await?
+                            }
+                            BasisCoreAction::Hold { reason } => PairStepOutcome::Hold {
+                                reason: reason.to_owned(),
+                            },
+                            _ => PairStepOutcome::Hold {
+                                reason: format!("hedge_book_error:{h_err}"),
+                            },
+                        }));
+                    }
+                } else {
+                    let now_ms = decision_now();
+                    metrics::record_primary_quote(
+                        self.core.config(),
+                        now_ms,
+                        &raw_primary,
+                        &mut self.book_order.primary_quote,
+                    );
+                    if !self.pending_position_confirmation
+                        && let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
+                            self.core.check_unplanned_residual_adl_halt(now_ms)
+                    {
+                        self.halted = true;
+                        return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
+                            reason,
+                        }));
                     }
                 }
+                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
+                    reason: format!("hedge_book_error:{h_err}"),
+                }))
+            }
+            (Err(p_err), Ok(hedge_book)) => {
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
-                return Err(format!("primary_book_error:{err}"));
-            }
-        };
-        let hedge_book = match h_book_res {
-            Ok(book) => book,
-            Err(err) => {
-                metrics::record_primary_quote(
+                let h_now = decision_now();
+                let (h_order, maybe_hm) = metrics::record_surviving_hedge_quote(
                     self.core.config(),
-                    decision_now(),
-                    &raw_primary,
-                    &mut self.book_order.primary_quote,
+                    h_now,
+                    &hedge_book,
+                    &mut self.book_order,
                 );
+                if let Some(hm) = maybe_hm {
+                    self.core.record_hedge_mid_sample(h_now, hm);
+                }
+                if !self.pending_position_confirmation
+                    && let Some(action) =
+                        self.core
+                            .on_single_leg_residual_book(h_now, PairedLeg::Hedge, &hedge_book)
+                {
+                    return Ok(BookFetchOutcome::Early(match action {
+                        BasisCoreAction::HaltAndFlatten { reason, .. } => {
+                            self.halted = true;
+                            PairStepOutcome::HaltedRisk { reason }
+                        }
+                        BasisCoreAction::EmergencyReduceHedge {
+                            is_buy,
+                            qty,
+                            limit_price,
+                            ..
+                        } => {
+                            self.execute_single_reduce(
+                                LegRole::Hedge,
+                                is_buy,
+                                qty,
+                                limit_price,
+                                &hedge_book,
+                                h_order,
+                                None,
+                                h_now,
+                                decision_now,
+                            )
+                            .await?
+                        }
+                        BasisCoreAction::Hold { reason } => PairStepOutcome::Hold {
+                            reason: reason.to_owned(),
+                        },
+                        _ => PairStepOutcome::Hold {
+                            reason: format!("primary_book_error:{p_err}"),
+                        },
+                    }));
+                }
+                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
+                    reason: format!("primary_book_error:{p_err}"),
+                }))
+            }
+            (Err(p_err), Err(_)) => {
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
-                return Err(format!("hedge_book_error:{err}"));
+                if !self.pending_position_confirmation {
+                    let now_ms = decision_now();
+                    if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
+                        self.core.check_unplanned_residual_adl_halt(now_ms)
+                    {
+                        self.halted = true;
+                        return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
+                            reason,
+                        }));
+                    }
+                }
+                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
+                    reason: format!("primary_book_error:{p_err}"),
+                }))
             }
-        };
-        Ok((raw_primary, hedge_book))
+        }
     }
 
     pub(crate) async fn step_live(

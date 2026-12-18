@@ -515,8 +515,12 @@ async fn expired_duplicate_quote_preserves_risk_exits_and_blocks_entries_across_
                             p.submitted_orders().len() + h.submitted_orders().len() - before;
                         let should_execute = match kind {
                             "fresh" => true,
-                            "stale_receipt" => age <= 5_000,
-                            "duplicate" | "size_change" => age <= 5_000 + skew_ms,
+                            // Single-leg confirmed residual holds ONLY the non-stale surviving leg,
+                            // so a stale book on the FLAT leg must NOT block emergency reduction!
+                            "stale_receipt" => risk == "residual" || age <= 5_000,
+                            "duplicate" | "size_change" => {
+                                risk == "residual" || age <= 5_000 + skew_ms
+                            }
                             _ => unreachable!(),
                         };
                         let expected_orders = if !should_execute {

@@ -2,15 +2,16 @@
 //! across ANY [`VenuePort`] combination (`Arcus`, `TradeXYZ`, `Entropy`, `BULK`, `Hyperliquid`).
 
 use super::config::{PairPortfolioConfig, sanitize_id};
+#[cfg(test)]
+pub(super) use super::reconcile::{reconcile_portfolio_sweep, reconcile_portfolio_sweep_sampled};
 use super::recovery::{self, Attempt, Prior, Proof};
-use super::telemetry::{PortfolioTelemetry, looks_like_rate_limit};
 use super::{connect_live_pair, load_env_files};
 use crate::runtime::venue_port::{
     OrderTimeInForce, VenueAccountState, VenueOrderReq, VenuePort, verification_error,
 };
 use crate::strategy::basis_core::quantize_step_qty;
 use crate::strategy::pair_basis::{OrderIdentityScope, dispatch::submit_journaled};
-use crate::strategy::pair_basis::{PairBasisConfig, PairBasisCoordinator, protective_unwind_price};
+use crate::strategy::pair_basis::{PairBasisConfig, protective_unwind_price};
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -23,84 +24,6 @@ use std::time::{Duration, Instant};
 const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 const VERIFY_POLL_ROUNDS: usize = 6;
 const VERIFY_POLL_DELAY_MS: u64 = 300;
-
-/// Reconcile every portfolio slot once per sweep while deduplicating failed venues so a single
-/// transient 429 on a shared venue (e.g. `trade_xyz` across 38 slots) never amplifies into an
-/// `N`-slot REST storm while unrelated healthy venues continue reconciling cleanly.
-#[cfg(test)]
-pub(super) async fn reconcile_portfolio_sweep<P: VenuePort, H: VenuePort>(
-    coords: &mut [PairBasisCoordinator<P, H>],
-    telemetry: &mut PortfolioTelemetry,
-    rec_now: u64,
-) -> (Option<String>, bool) {
-    let (err, rl, _) = reconcile_portfolio_sweep_sampled(coords, telemetry, || rec_now).await;
-    (err, rl)
-}
-
-/// Live-clock reconcile sweep returning `(first_err, rate_limited, urgent_imbalance)`.
-/// Breaks immediately once any slot confirms an unplanned residual so the priority tick loop
-/// dispatches `EmergencyReduceLeg` before remaining slots consume the `200 ms` ADL SLA.
-pub(super) async fn reconcile_portfolio_sweep_sampled<
-    P: VenuePort,
-    H: VenuePort,
-    F: FnMut() -> u64,
->(
-    coords: &mut [PairBasisCoordinator<P, H>],
-    telemetry: &mut PortfolioTelemetry,
-    mut sample_now: F,
-) -> (Option<String>, bool, bool) {
-    let mut rec_err = None;
-    let mut rec_rate_limited = false;
-    let mut urgent_imbalance = false;
-    let mut failed_venues: BTreeSet<&'static str> = BTreeSet::new();
-    for c in coords.iter_mut() {
-        let (pv, hv) = (
-            c.config().primary.venue.as_str(),
-            c.config().hedge.venue.as_str(),
-        );
-        if failed_venues.contains(pv) || failed_venues.contains(hv) {
-            continue;
-        }
-        match c.reconcile_from_venues_sampled(&mut sample_now).await {
-            Ok((p_acct, h_acct)) => {
-                let slot_now = sample_now();
-                telemetry.record_venue_account(pv, &p_acct);
-                telemetry.record_venue_account(hv, &h_acct);
-                telemetry.record_venue_healthy(pv, slot_now);
-                telemetry.record_venue_healthy(hv, slot_now);
-                if c.core().unplanned_residual_since_ms().is_some() {
-                    urgent_imbalance = true;
-                    break;
-                }
-            }
-            Err(err) => {
-                let slot_now = sample_now();
-                let detail = format!("{err:#}");
-                let lower = detail.to_ascii_lowercase();
-                rec_rate_limited |= looks_like_rate_limit(&lower);
-                let _ = telemetry.record_pair_error(pv, hv, &detail, slot_now);
-                let p_hit = lower.contains(pv) || lower.contains("primary");
-                let h_hit = lower.contains(hv) || lower.contains("hedge");
-                match (p_hit, h_hit) {
-                    (true, false) => {
-                        failed_venues.insert(pv);
-                    }
-                    (false, true) => {
-                        failed_venues.insert(hv);
-                    }
-                    _ => {
-                        failed_venues.insert(pv);
-                        failed_venues.insert(hv);
-                    }
-                }
-                if rec_err.is_none() {
-                    rec_err = Some(format!("{}:{detail}", c.config().pair_id));
-                }
-            }
-        }
-    }
-    (rec_err, rec_rate_limited, urgent_imbalance)
-}
 
 /// Operator options for [`run_portfolio_flatten_once`] and [`run_portfolio_flatten_with_ports`].
 #[derive(Debug, Clone)]

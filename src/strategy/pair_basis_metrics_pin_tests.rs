@@ -356,10 +356,10 @@ fn carbon_p1_time_regressed_fills_fresh_receipt_floors_overflow_startup_and_adva
     }
 
     // P1-2a: Fresh quote older than resident OR pruned pin receipt_ms cannot downgrade last_mid.
-    for q_src in [10_500_u64, 10_950] {
+    for q_src in [10_500_u64, 10_650] {
         let (mut f, mut p_rx, mut h_rx) = (BookOrderState::default(), 0_u64, 0_u64);
         obs(&mut f, 10_400, &mk_book(10_300, 10_400, 10000, 10002));
-        let p = mk_book(10_900, 10_550, 15000, 15002);
+        let p = mk_book(10_600, 10_550, 15000, 15002);
         f.record_traded_book(LegRole::Hedge, &p, inv, 10_550, &mut p_rx, &mut h_rx);
         assert!((f.last_mid.mid_px - 150.01).abs() < 1e-9);
         assert!(matches!(

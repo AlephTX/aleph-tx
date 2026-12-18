@@ -15,13 +15,12 @@ use super::super::{
 };
 use super::{
     VerificationReads, classify_arcus_order_lookup, compute_arcus_order_vwap, env_val,
-    hydrate_spec_sizing, is_arcus_order_open, quantize_price_for_tick, quantize_qty_for_step,
-    terminal_arcus_order_fill,
+    hydrate_spec_sizing, is_arcus_order_open, quantize_qty_for_step, terminal_arcus_order_fill,
 };
 use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
     HistoryWindow, LimitOrder as ArcusLimitOrder, Market as ArcusMarket, Network as ArcusNetwork,
-    Side as ArcusSide, TimeInForce as ArcusTif,
+    Side as ArcusSide, TimeInForce as ArcusTif, effective_tick_size_at, quantize_price_for_ticks,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, ensure};
@@ -454,7 +453,21 @@ impl VenuePort for ArcusLivePort {
             .trading
             .as_ref()
             .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
-        let px = quantize_price_for_tick(req.limit_price, self.market.tick_size, req.is_buy);
+        let Ok(px) = quantize_price_for_ticks(
+            req.limit_price,
+            self.market.tick_size,
+            &self.market.tick_tiers,
+            req.is_buy,
+        ) else {
+            return Ok(VenueOrderResult {
+                client_order_id: req.client_order_id.clone(),
+                exchange_order_id: None,
+                status: VenueOrderStatus::Rejected,
+                filled_qty: Decimal::ZERO,
+                avg_fill_price: None,
+                reason: Some("arcus_local_price_quantize_failed".to_owned()),
+            });
+        };
         let qty = quantize_qty_for_step(req.qty, self.market.step_size);
         if qty <= Decimal::ZERO {
             return Ok(VenueOrderResult {
@@ -577,8 +590,18 @@ impl VenuePort for ArcusLivePort {
         self.cancel_market(Some((now_ms, min_fresh_at))).await
     }
 
-    fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
-        (self.market.tick_size > Decimal::ZERO).then_some(self.market.tick_size)
+    fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {
+        effective_tick_size_at(price, self.market.tick_size, &self.market.tick_tiers).ok()
+    }
+
+    fn quantize_limit_price(&self, price: Decimal, is_buy: bool) -> Option<Decimal> {
+        quantize_price_for_ticks(
+            price,
+            self.market.tick_size,
+            &self.market.tick_tiers,
+            is_buy,
+        )
+        .ok()
     }
 
     fn has_fast_book_feed(&self) -> bool {
@@ -678,123 +701,3 @@ fn classify_arcus_submit_err(client_order_id: &str, err: anyhow::Error) -> Venue
 #[cfg(test)]
 #[path = "venue_port_live_arcus_verification_tests.rs"]
 mod verification_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_arcus_market_account_state_isolates_positions_and_open_orders_per_market() {
-        let mut positions = BTreeMap::new();
-        positions.insert(46, Decimal::new(-7, 1));
-        positions.insert(86, Decimal::new(13, 2));
-        let mut orders = BTreeMap::new();
-        orders.insert(46, 2);
-        let snap = CachedArcusAccountSnap {
-            observed_at: Instant::now(),
-            equity_usd: 100.88,
-            available_margin_usd: 82.40,
-            positions_by_market: positions,
-            open_orders_by_market: orders,
-        };
-        let rklb = extract_arcus_market_account_state(&snap, 46, 1_700_000_000_000);
-        assert_eq!(rklb.position_qty, Decimal::new(-7, 1));
-        assert_eq!(rklb.open_orders_count, 2);
-        assert!((rklb.equity_usd - 100.88).abs() < 1e-9);
-        assert!(rklb.is_authoritative);
-
-        let nbis = extract_arcus_market_account_state(&snap, 86, 1_700_000_000_000);
-        assert_eq!(nbis.position_qty, Decimal::new(13, 2));
-        assert_eq!(nbis.open_orders_count, 0);
-
-        let flat = extract_arcus_market_account_state(&snap, 99, 1_700_000_000_000);
-        assert!(flat.position_qty.is_zero());
-        assert_eq!(flat.open_orders_count, 0);
-    }
-
-    #[tokio::test]
-    async fn invalidate_arcus_account_cache_clears_only_target_account_key() {
-        let k1 = ("0xaaa_test_cache".to_owned(), 0_u8);
-        let k2 = ("0xbbb_test_cache".to_owned(), 0_u8);
-        let snap = CachedArcusAccountSnap {
-            observed_at: Instant::now(),
-            equity_usd: 100.0,
-            available_margin_usd: 90.0,
-            positions_by_market: BTreeMap::new(),
-            open_orders_by_market: BTreeMap::new(),
-        };
-        {
-            let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-            let mut g = cache.lock().await;
-            g.insert(k1.clone(), snap.clone());
-            g.insert(k2.clone(), snap);
-        }
-        invalidate_arcus_account_cache(&k1).await;
-        let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-        let mut g = cache.lock().await;
-        assert!(!g.contains_key(&k1));
-        assert!(g.contains_key(&k2));
-        g.remove(&k2);
-    }
-
-    #[test]
-    fn arcus_order_vwap_deduplicates_trades_and_fails_closed_on_incomplete_fills() {
-        use crate::exchanges::arcus::Fill as ArcusFill;
-        let mk_fill = |tid: &str, oid: &str, mkt: u16, sz: Decimal, px: Decimal| ArcusFill {
-            trade_id: tid.into(),
-            order_id: oid.into(),
-            client_id: Some("pb-1".into()),
-            market_id: mkt,
-            side: ArcusSide::Buy,
-            size: sz,
-            price: px,
-            fee: Decimal::ZERO,
-            role: "taker".into(),
-            created_at: 1_700_000_000_000,
-        };
-        let fills = vec![
-            mk_fill("t1", "oid-1", 46, Decimal::new(1, 1), Decimal::from(100)),
-            mk_fill("t1", "oid-1", 46, Decimal::new(1, 1), Decimal::from(100)), // dup ignored
-            mk_fill("t2", "oid-1", 46, Decimal::new(3, 1), Decimal::from(104)),
-            mk_fill("t3", "oid-other", 46, Decimal::from(1), Decimal::from(200)), // other order
-        ];
-        // Weighted avg: (0.1*100 + 0.3*104) / 0.4 = (10 + 31.2) / 0.4 = 103.0
-        let vwap = compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(4, 1)).unwrap();
-        assert_eq!(vwap, Decimal::from(103));
-        // Incomplete indexing (expected 0.5 != 0.4 indexed) must return None, never partial VWAP.
-        assert!(compute_arcus_order_vwap(&fills, "oid-1", 46, Decimal::new(5, 1)).is_none());
-        // Wrong market returns None.
-        assert!(compute_arcus_order_vwap(&fills, "oid-1", 86, Decimal::new(4, 1)).is_none());
-    }
-
-    #[test]
-    fn arcus_transmission_failed_maps_to_rejected_while_uncertain_halts() {
-        let tx_failed = ArcusExecErr::TransmissionFailed {
-            path: "/orders",
-            message: "order not delivered to engine".to_owned(),
-        };
-        let res_tx = classify_arcus_submit_err("pb-1", tx_failed.into());
-        assert_eq!(res_tx.status, VenueOrderStatus::Rejected);
-        assert_eq!(
-            res_tx.reason.as_deref(),
-            Some("order not delivered to engine")
-        );
-        let rej = ArcusExecErr::Rejected {
-            path: "/orders",
-            status: reqwest::StatusCode::BAD_REQUEST,
-            message: "insufficient margin".to_owned(),
-        };
-        assert_eq!(
-            classify_arcus_submit_err("pb-2", rej.into()).status,
-            VenueOrderStatus::Rejected
-        );
-        let unc = ArcusExecErr::Uncertain {
-            path: "/orders",
-            message: "gateway timeout".to_owned(),
-        };
-        assert_eq!(
-            classify_arcus_submit_err("pb-3", unc.into()).status,
-            VenueOrderStatus::UncertainTimeout
-        );
-    }
-}

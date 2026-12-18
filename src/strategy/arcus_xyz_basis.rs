@@ -51,8 +51,8 @@ use crate::venues::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
@@ -959,6 +959,7 @@ impl VenueOrderConstraints {
             hedge_step_size: Decimal::new(1, self.hl_sz_decimals).normalize(),
             hedge_min_order_size: Decimal::new(1, self.hl_sz_decimals).normalize(),
             hedge_min_order_notional_usd: self.hl_min_order_notional_usd,
+            ..Default::default()
         }
     }
 
@@ -1210,23 +1211,12 @@ pub fn quantize_arcus_limit_price(
     market: &ArcusMarket,
     is_buy: bool,
 ) -> Result<Decimal> {
-    ensure!(raw_price > Decimal::ZERO, "price must be positive");
-    let mut tick = market.tick_size;
-    for tier in &market.tick_tiers {
-        if tier.up_to_price.is_none_or(|upper| raw_price <= upper) {
-            tick = tick.max(tier.tick);
-            break;
-        }
-    }
-    ensure!(tick > Decimal::ZERO, "Arcus tick size must be positive");
-    let strategy = if is_buy {
-        RoundingStrategy::ToNegativeInfinity
-    } else {
-        RoundingStrategy::ToPositiveInfinity
-    };
-    let ticks = (raw_price / tick).round_dp_with_strategy(0, strategy);
-    ensure!(ticks > Decimal::ZERO, "quantized Arcus price non-positive");
-    Ok((ticks * tick).normalize())
+    crate::exchanges::arcus::quantize_price_for_ticks(
+        raw_price,
+        market.tick_size,
+        &market.tick_tiers,
+        is_buy,
+    )
 }
 
 pub(crate) fn to_normalized_pair(

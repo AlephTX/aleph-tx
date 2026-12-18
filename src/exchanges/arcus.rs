@@ -4,6 +4,7 @@ pub(crate) mod history;
 pub mod private_ws;
 mod rest;
 mod scheduled_cancel;
+mod ticks;
 pub mod ws_codec;
 use anyhow::{Context, Result, ensure};
 pub use cancel_lease::{CancelLease, CancelLeasePolicy, CancelRenewal};
@@ -15,6 +16,9 @@ pub use rest::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 pub use scheduled_cancel::ScheduledCancelReceipt;
 use serde::{Deserialize, Serialize};
+pub use ticks::{
+    effective_tick_size_at, quantize_price_for_ticks, validate_price_tick, validate_tick_rules,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -581,7 +585,7 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn units(value: Decimal, step: Decimal) -> Result<u64> {
+pub(super) fn units(value: Decimal, step: Decimal) -> Result<u64> {
     ensure!(
         value > Decimal::ZERO
             && step > Decimal::ZERO
@@ -592,52 +596,6 @@ fn units(value: Decimal, step: Decimal) -> Result<u64> {
         .checked_div(step)
         .and_then(|q| q.to_u64())
         .context("Arcus tick or quantity overflow")
-}
-
-/// Validate base tick and optional ascending price-band tiers for an Arcus market.
-pub fn validate_tick_rules(tick_size: Decimal, tick_tiers: &[TickTier]) -> Result<()> {
-    ensure!(
-        tick_size > Decimal::ZERO,
-        "Arcus tick size must be positive"
-    );
-    let mut last = Decimal::ZERO;
-    let mut unbounded = false;
-    for tier in tick_tiers {
-        ensure!(
-            !unbounded && tier.tick > Decimal::ZERO,
-            "Invalid Arcus tick ladder"
-        );
-        if let Some(upper) = tier.up_to_price {
-            ensure!(upper > last, "Invalid Arcus tick ladder");
-            last = upper;
-        } else {
-            unbounded = true;
-        }
-    }
-    Ok(())
-}
-
-/// Validate a price against Arcus base tick and any matching price-band tier.
-pub fn validate_price_tick(
-    price: Decimal,
-    tick_size: Decimal,
-    tick_tiers: &[TickTier],
-) -> Result<u64> {
-    let base_units = units(price, tick_size)?;
-    let mut last = Decimal::ZERO;
-    for tier in tick_tiers {
-        ensure!(
-            tier.up_to_price.is_none_or(|upper| upper > last),
-            "Invalid Arcus tick ladder"
-        );
-        if tier.up_to_price.is_none_or(|upper| price <= upper) {
-            units(price, tier.tick)?;
-            return Ok(base_units);
-        }
-        last = tier.up_to_price.context("Invalid Arcus tick ladder")?;
-    }
-    ensure!(tick_tiers.is_empty(), "Price outside Arcus tick ladder");
-    Ok(base_units)
 }
 
 #[cfg(test)]

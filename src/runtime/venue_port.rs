@@ -24,9 +24,23 @@ use crate::venues::{
 use aleph_domain::VenueId;
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Conservatively align a limit price onto `tick` (`<= px` for buys, `>= px` for sells).
+pub(crate) fn quantize_price_for_tick(px: Decimal, tick: Decimal, is_buy: bool) -> Decimal {
+    if tick <= Decimal::ZERO {
+        return px;
+    }
+    let strat = if is_buy {
+        RoundingStrategy::ToNegativeInfinity
+    } else {
+        RoundingStrategy::ToPositiveInfinity
+    };
+    let units = (px / tick).round_dp_with_strategy(0, strat);
+    (units * tick).normalize()
+}
 
 /// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
 pub(crate) fn looks_like_rate_limit(msg: &str) -> bool {
@@ -198,6 +212,12 @@ impl VenueKind {
 
     pub const fn is_hyperliquid_family(self) -> bool {
         matches!(self, Self::Hyperliquid | Self::TradeXyz | Self::Entropy)
+    }
+
+    /// True ONLY for venues whose execution rules explicitly permit full-close `reduce_only`
+    /// orders below `min_order_size` (down to `step_size`) in addition to `min_order_notional_usd`.
+    pub const fn supports_reduce_only_sub_min_size_full_close(self) -> bool {
+        matches!(self, Self::Arcus)
     }
 }
 
@@ -448,9 +468,15 @@ pub fn pair_leg_constraints(
         primary_step_size: primary.step_size,
         primary_min_order_size: primary.min_order_size,
         primary_min_order_notional_usd: primary.min_order_notional_usd,
+        primary_full_close_min_size_exempt: primary
+            .venue
+            .supports_reduce_only_sub_min_size_full_close(),
         hedge_step_size: hedge.step_size,
         hedge_min_order_size: hedge.min_order_size,
         hedge_min_order_notional_usd: hedge.min_order_notional_usd,
+        hedge_full_close_min_size_exempt: hedge
+            .venue
+            .supports_reduce_only_sub_min_size_full_close(),
     };
     constraints.validate()?;
     Ok(constraints)
@@ -584,6 +610,15 @@ pub trait VenuePort: Send + Sync {
     /// non-crossing inside-spread Post-Only pricing).
     fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
         None
+    }
+
+    /// Conservatively quantize `price` onto this port's wire price grid (`<= price` for buys,
+    /// `>= price` for sells). Returns `None` when the port has no known tick rule or quantization
+    /// fails.
+    fn quantize_limit_price(&self, price: Decimal, is_buy: bool) -> Option<Decimal> {
+        let tick = self.price_tick_at(price)?;
+        let q = quantize_price_for_tick(price, tick, is_buy);
+        (q > Decimal::ZERO).then_some(q)
     }
 
     /// True when this port owns a local/SHM fast book feed whose staleness should fail-closed
