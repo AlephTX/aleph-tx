@@ -440,3 +440,121 @@ async fn arcus_vwap_enforces_wall_clock_budget_when_fills_endpoint_stalls() {
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn arcus_vwap_requires_consistent_evidence_across_lagged_snapshots() {
+    // Later snapshots may reorder or duplicate identical rows, but must not mutate prior prices,
+    // sizes, or sides, nor silently drop an already observed tradeId to reach filled_qty.
+    let address = format!("0x{}", "e5".repeat(20));
+    for (case, late, expected) in [
+        (
+            "consistent",
+            vec![
+                fill_json("b", "oid-cross", "BUY", "0.03", "104.00"),
+                fill_json("a", "oid-cross", "BUY", "0.05", "100.00"),
+                fill_json("a", "oid-cross", "BUY", "0.05", "100.00"),
+                fill_json("other", "other-order", "SELL", "0.90", "800.00"),
+            ],
+            Some(Decimal::new(1015, 1)),
+        ),
+        (
+            "price_changed",
+            vec![
+                fill_json("a", "oid-cross", "BUY", "0.05", "200.00"),
+                fill_json("b", "oid-cross", "BUY", "0.03", "104.00"),
+            ],
+            None,
+        ),
+        (
+            "size_changed",
+            vec![
+                fill_json("a", "oid-cross", "BUY", "0.04", "100.00"),
+                fill_json("b", "oid-cross", "BUY", "0.04", "104.00"),
+            ],
+            None,
+        ),
+        (
+            "previous_fill_disappeared",
+            vec![fill_json("c", "oid-cross", "BUY", "0.08", "104.00")],
+            None,
+        ),
+        (
+            "side_changed",
+            vec![
+                fill_json("a", "oid-cross", "SELL", "0.05", "100.00"),
+                fill_json("b", "oid-cross", "SELL", "0.03", "104.00"),
+            ],
+            None,
+        ),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let url = mock_status_exchange({
+            let calls = calls.clone();
+            move |path, _| match path {
+                "/v1/fills" => {
+                    let rows = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        vec![fill_json("a", "oid-cross", "BUY", "0.05", "100.00")]
+                    } else {
+                        late.clone()
+                    };
+                    ("200 OK", json!({"fills": rows}))
+                }
+                _ => ("404 Not Found", Value::Null),
+            }
+        })
+        .await;
+        let port = live_arcus_port(&address, url);
+        let actual = vwap::resolve_fill_vwap_with_backoff(
+            &port.info,
+            &port.account,
+            port.market.market_id,
+            &port.spec.market,
+            "oid-cross",
+            Decimal::new(8, 2),
+            &[0, 1, 1, 1],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{case}");
+        assert_eq!(actual, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn arcus_vwap_never_stitches_disjoint_partial_snapshots_until_one_complete_response() {
+    let address = format!("0x{}", "f6".repeat(20));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let url = mock_status_exchange({
+        let calls = calls.clone();
+        move |path, _| match path {
+            "/v1/fills" => {
+                let rows = match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => vec![fill_json("a", "oid-stitch", "BUY", "0.05", "100.00")],
+                    // Disjoint stale replica whose union with attempt 0 equals 0.08 must NOT stitch.
+                    1 => vec![fill_json("b", "oid-stitch", "BUY", "0.03", "104.00")],
+                    _ => vec![
+                        fill_json("a", "oid-stitch", "BUY", "0.05", "100.00"),
+                        fill_json("b", "oid-stitch", "BUY", "0.03", "104.00"),
+                    ],
+                };
+                ("200 OK", json!({"fills": rows}))
+            }
+            _ => ("404 Not Found", Value::Null),
+        }
+    })
+    .await;
+    let port = live_arcus_port(&address, url);
+    let actual = vwap::resolve_fill_vwap_with_backoff(
+        &port.info,
+        &port.account,
+        port.market.market_id,
+        &port.spec.market,
+        "oid-stitch",
+        Decimal::new(8, 2),
+        &[0, 1, 1, 1],
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(actual, Some(Decimal::new(1015, 1)));
+}

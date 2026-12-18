@@ -2,10 +2,10 @@
 
 use super::super::compute_arcus_order_vwap;
 use crate::exchanges::arcus::{
-    Account as ArcusAccount, ArcusInfo, Fill as ArcusFill, HistoryWindow,
+    Account as ArcusAccount, ArcusInfo, Fill as ArcusFill, HistoryWindow, Side as ArcusSide,
 };
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
@@ -52,6 +52,7 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
         limit: Some(100),
         ..HistoryWindow::default()
     };
+    let mut observed = HashMap::new();
     let mut attempts = 0usize;
     let mut reason = "fills_incomplete_after_backoff";
     for &delay_ms in backoff_ms {
@@ -74,12 +75,22 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
             };
         match fetched {
             Ok(fills) => {
-                if let Some(vwap) =
-                    compute_arcus_order_vwap(&fills, order_id, market_id, filled_qty)
-                {
-                    return Some(vwap);
-                }
-                if !is_arcus_vwap_incomplete_only(&fills, order_id, market_id, filled_qty) {
+                let Some(snapshot_qty) = observe_arcus_fill_snapshot(
+                    &fills,
+                    order_id,
+                    market_id,
+                    filled_qty,
+                    &mut observed,
+                ) else {
+                    reason = "fills_inconsistent";
+                    break;
+                };
+                if snapshot_qty == filled_qty {
+                    if let Some(vwap) =
+                        compute_arcus_order_vwap(&fills, order_id, market_id, filled_qty)
+                    {
+                        return Some(vwap);
+                    }
                     reason = "fills_inconsistent";
                     break;
                 }
@@ -104,44 +115,51 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
     None
 }
 
-/// Returns `true` only when every matching fill row is internally consistent and the deduplicated
-/// filled quantity is still strictly below `expected_filled` (indicating `/v1/fills` indexing lag).
-/// Corrupt, conflicting, overflowing, or overfilled rows fail closed immediately without retrying.
-fn is_arcus_vwap_incomplete_only(
+/// Validates each `/v1/fills` snapshot against the immutable scoped fills already observed in
+/// this retry loop. The union enforces cross-poll consistency (no price/size/side mutation or
+/// disappearing fills whose union would exceed `expected_filled`), while VWAP still requires a
+/// single complete authoritative snapshot (`snapshot_qty == expected_filled`).
+fn observe_arcus_fill_snapshot(
     fills: &[ArcusFill],
     order_id: &str,
     market_id: u16,
     expected_filled: Decimal,
-) -> bool {
-    let mut seen = HashMap::new();
-    let (mut side, mut qty, mut notional) = (None, Decimal::ZERO, Decimal::ZERO);
+    observed: &mut HashMap<String, (ArcusSide, Decimal, Decimal)>,
+) -> Option<Decimal> {
+    let mut snapshot = HashSet::new();
+    let mut snapshot_qty = Decimal::ZERO;
     for fill in fills
         .iter()
         .filter(|f| f.order_id == order_id && f.market_id == market_id)
     {
-        let same = !fill.trade_id.trim().is_empty() && fill.side == *side.get_or_insert(fill.side);
-        if !same || fill.size <= Decimal::ZERO || fill.price <= Decimal::ZERO {
-            return false;
+        if fill.trade_id.trim().is_empty()
+            || fill.size <= Decimal::ZERO
+            || fill.price <= Decimal::ZERO
+        {
+            return None;
         }
-        if let Some(prev) = seen.insert(fill.trade_id.as_str(), fill) {
-            if (prev.size, prev.price) != (fill.size, fill.price) {
-                return false;
+        let evidence = (fill.side, fill.size, fill.price);
+        if let Some(prior) = observed.get(&fill.trade_id) {
+            if *prior != evidence {
+                return None;
             }
-            continue;
+        } else {
+            observed.insert(fill.trade_id.clone(), evidence);
         }
-        let Some(next_qty) = qty.checked_add(fill.size) else {
-            return false;
-        };
-        let Some(fill_notional) = fill.size.checked_mul(fill.price) else {
-            return false;
-        };
-        let Some(next_notional) = notional.checked_add(fill_notional) else {
-            return false;
-        };
-        qty = next_qty;
-        notional = next_notional;
+        if snapshot.insert(fill.trade_id.as_str()) {
+            snapshot_qty = snapshot_qty.checked_add(fill.size)?;
+        }
     }
-    qty < expected_filled
+
+    let (mut side, mut qty, mut notional) = (None, Decimal::ZERO, Decimal::ZERO);
+    for &(fill_side, size, price) in observed.values() {
+        if fill_side != *side.get_or_insert(fill_side) {
+            return None;
+        }
+        qty = qty.checked_add(size)?;
+        notional = notional.checked_add(size.checked_mul(price)?)?;
+    }
+    (qty <= expected_filled).then_some(snapshot_qty)
 }
 
 fn classify_arcus_fills_fetch_err(err: &anyhow::Error) -> (bool, &'static str) {
