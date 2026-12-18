@@ -6,6 +6,21 @@ use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::VenuePort;
 use crate::strategy::pair_basis::PairBasisCoordinator;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+/// True when at least one slot requires authoritative reconcile verification and neither of its
+/// venues is still in transient/429 cooldown.
+pub(super) fn has_ready_pending_reconcile<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+    telemetry: &PortfolioTelemetry,
+    now_ms: u64,
+) -> bool {
+    coords.iter().any(|c| {
+        c.has_pending_position_confirmation()
+            && !telemetry.venue_in_cooldown(c.config().primary.venue.as_str(), now_ms)
+            && !telemetry.venue_in_cooldown(c.config().hedge.venue.as_str(), now_ms)
+    })
+}
 
 pub(super) fn clear_retry_backoff_for_confirmed_residuals<P: VenuePort, H: VenuePort>(
     coords: &[PairBasisCoordinator<P, H>],
@@ -51,7 +66,12 @@ pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
         }
         return Ok(false);
     }
-    *consecutive_reconcile_err = 0;
+    if !coords
+        .iter()
+        .any(PairBasisCoordinator::has_pending_position_confirmation)
+    {
+        *consecutive_reconcile_err = 0;
+    }
     if let Err(err) =
         portfolio_daily_loss.check(telemetry.total_equity_usd(), utc_day_from_ms(rec_now))
     {
@@ -61,7 +81,86 @@ pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
         return Err(format!("portfolio_daily_loss_halt:{err}"));
     }
     telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
-    Ok(step.resumed)
+    Ok(step.queried_any && (step.resumed || step.pending_only))
+}
+
+pub(super) struct ReconcileLoopTick {
+    pub(super) urgent_imbalance: bool,
+    pub(super) resumed_clean_completion: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_reconcile_if_due<P, H, F, S>(
+    portfolio_id: &str,
+    reconcile_sweep: &mut ReconcileSweepState,
+    coords: &mut [PairBasisCoordinator<P, H>],
+    telemetry: &mut PortfolioTelemetry,
+    portfolio_daily_loss: &mut DailyLossGuard,
+    slot_retry_after_ms: &mut [u64],
+    last_reconcile: &mut Instant,
+    reconcile_interval_ms: u64,
+    consecutive_reconcile_err: &mut u32,
+    extra_backoff_ms: &mut u64,
+    max_consecutive_reconcile_failures: u32,
+    mut sample_now: F,
+    should_stop: S,
+) -> Result<ReconcileLoopTick, String>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut() -> u64,
+    S: FnMut() -> bool,
+{
+    let active = reconcile_sweep.is_active();
+    let full_due = last_reconcile.elapsed() >= Duration::from_millis(reconcile_interval_ms);
+    let ready_pending = !active && has_ready_pending_reconcile(coords, telemetry, sample_now());
+    if !(active || full_due || ready_pending) {
+        return Ok(ReconcileLoopTick {
+            urgent_imbalance: false,
+            resumed_clean_completion: false,
+        });
+    }
+    let step = if active || full_due {
+        reconcile_sweep
+            .advance(coords, telemetry, &mut sample_now, should_stop)
+            .await
+    } else {
+        reconcile_sweep
+            .advance_pending(coords, telemetry, &mut sample_now, should_stop)
+            .await
+    };
+    let urgent_imbalance = step.urgent_imbalance;
+    if urgent_imbalance {
+        clear_retry_backoff_for_confirmed_residuals(coords, slot_retry_after_ms);
+    }
+    if step.halted || coords.iter().any(PairBasisCoordinator::is_halted) {
+        let err_str = step
+            .first_err
+            .unwrap_or_else(|| "coordinator_halted_during_reconcile".to_owned());
+        return Err(format!("reconcile_halt:{err_str}"));
+    }
+    let mut resumed_clean_completion = false;
+    if step.completed {
+        if !step.pending_only {
+            *last_reconcile = Instant::now();
+        }
+        let rec_now = sample_now();
+        resumed_clean_completion = handle_completed_reconcile_step(
+            portfolio_id,
+            step,
+            coords,
+            telemetry,
+            portfolio_daily_loss,
+            consecutive_reconcile_err,
+            extra_backoff_ms,
+            rec_now,
+            max_consecutive_reconcile_failures,
+        )?;
+    }
+    Ok(ReconcileLoopTick {
+        urgent_imbalance,
+        resumed_clean_completion,
+    })
 }
 
 /// Persistent sweep progress held across ticks of the portfolio loop.
@@ -76,6 +175,8 @@ pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
 #[derive(Debug, Default)]
 pub(super) struct ReconcileSweepState {
     next_slot_idx: Option<usize>,
+    pending_only: bool,
+    queried_any: bool,
     failed_venues: BTreeSet<&'static str>,
     first_err: Option<String>,
     rate_limited: bool,
@@ -84,6 +185,8 @@ pub(super) struct ReconcileSweepState {
 #[derive(Debug)]
 pub(super) struct ReconcileSweepStep {
     pub(super) resumed: bool,
+    pub(super) pending_only: bool,
+    pub(super) queried_any: bool,
     pub(super) completed: bool,
     pub(super) urgent_imbalance: bool,
     pub(super) first_err: Option<String>,
@@ -101,14 +204,52 @@ impl ReconcileSweepState {
         self.next_slot_idx
     }
 
-    /// Start a new sweep (if idle) or resume from `next_slot_idx`, yielding immediately when any
-    /// slot confirms an unplanned residual or halts, or when `should_stop()` fires.
+    /// Start a new full sweep (if idle) or resume an interrupted sweep from `next_slot_idx`,
+    /// yielding immediately when any slot confirms an unplanned residual or halts, or when
+    /// `should_stop()` fires.
     pub(super) async fn advance<P, H, F, S>(
+        &mut self,
+        coords: &mut [PairBasisCoordinator<P, H>],
+        telemetry: &mut PortfolioTelemetry,
+        sample_now: F,
+        should_stop: S,
+    ) -> ReconcileSweepStep
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut() -> u64,
+        S: FnMut() -> bool,
+    {
+        self.advance_inner(coords, telemetry, sample_now, should_stop, false)
+            .await
+    }
+
+    /// Start a targeted post-cooldown recovery sweep visiting only uncooled slots marked pending
+    /// reconcile verification, or resume an already-active sweep from `next_slot_idx`.
+    pub(super) async fn advance_pending<P, H, F, S>(
+        &mut self,
+        coords: &mut [PairBasisCoordinator<P, H>],
+        telemetry: &mut PortfolioTelemetry,
+        sample_now: F,
+        should_stop: S,
+    ) -> ReconcileSweepStep
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut() -> u64,
+        S: FnMut() -> bool,
+    {
+        self.advance_inner(coords, telemetry, sample_now, should_stop, true)
+            .await
+    }
+
+    async fn advance_inner<P, H, F, S>(
         &mut self,
         coords: &mut [PairBasisCoordinator<P, H>],
         telemetry: &mut PortfolioTelemetry,
         mut sample_now: F,
         mut should_stop: S,
+        start_pending_only: bool,
     ) -> ReconcileSweepStep
     where
         P: VenuePort,
@@ -120,6 +261,8 @@ impl ReconcileSweepState {
         let mut idx = if let Some(next) = self.next_slot_idx {
             next
         } else {
+            self.pending_only = start_pending_only;
+            self.queried_any = false;
             self.failed_venues.clear();
             self.first_err = None;
             self.rate_limited = false;
@@ -132,14 +275,29 @@ impl ReconcileSweepState {
             if should_stop() {
                 break;
             }
+            if self.pending_only && !coords[idx].has_pending_position_confirmation() {
+                idx += 1;
+                continue;
+            }
             let (pv, hv) = (
                 coords[idx].config().primary.venue.as_str(),
                 coords[idx].config().hedge.venue.as_str(),
             );
             if self.failed_venues.contains(pv) || self.failed_venues.contains(hv) {
+                coords[idx].mark_reconcile_unverified();
                 idx += 1;
                 continue;
             }
+            if self.pending_only {
+                let check_now = sample_now();
+                if telemetry.venue_in_cooldown(pv, check_now)
+                    || telemetry.venue_in_cooldown(hv, check_now)
+                {
+                    idx += 1;
+                    continue;
+                }
+            }
+            self.queried_any = true;
             let res = coords[idx]
                 .reconcile_from_venues_sampled(&mut sample_now)
                 .await;
@@ -194,9 +352,13 @@ impl ReconcileSweepState {
         let completed = !halted && idx >= coords.len();
         if completed {
             self.next_slot_idx = None;
+            let pending_only = std::mem::take(&mut self.pending_only);
+            let queried_any = std::mem::take(&mut self.queried_any);
             self.failed_venues.clear();
             ReconcileSweepStep {
                 resumed,
+                pending_only,
+                queried_any,
                 completed: true,
                 urgent_imbalance,
                 first_err: self.first_err.take(),
@@ -207,6 +369,8 @@ impl ReconcileSweepState {
             self.next_slot_idx = Some(idx);
             ReconcileSweepStep {
                 resumed,
+                pending_only: self.pending_only,
+                queried_any: self.queried_any,
                 completed: false,
                 urgent_imbalance,
                 first_err: self.first_err.clone(),

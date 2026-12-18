@@ -178,6 +178,7 @@ pub(crate) fn lock_journals<'a>(
         .collect()
 }
 
+#[cfg(test)]
 use reconcile::clear_retry_backoff_for_confirmed_residuals;
 
 /// Core exchange-agnostic guarded multi-symbol portfolio loop over arbitrary [`VenuePort`] pairs.
@@ -392,6 +393,9 @@ where
         }
         if draining
             && !sweep_active
+            && !coords
+                .iter()
+                .any(PairBasisCoordinator::has_pending_position_confirmation)
             && coords
                 .iter()
                 .all(|c| c.core().inv_primary().is_zero() && c.core().inv_hedge().is_zero())
@@ -404,6 +408,8 @@ where
             break "max_duration_elapsed".to_owned();
         }
         let now_ms = SystemClock.now_unix_ms();
+        let ready_pending_reconcile =
+            !sweep_active && reconcile::has_ready_pending_reconcile(&coords, &telemetry, now_ms);
 
         // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
         let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
@@ -417,8 +423,9 @@ where
             let is_confirmed_residual = coords[idx]
                 .confirmed_unplanned_residual_since_ms()
                 .is_some();
-            if sweep_active && !is_confirmed_residual {
-                // Immediately resume an interrupted reconcile sweep before stepping un-reconciled slots.
+            if (sweep_active || ready_pending_reconcile) && !is_confirmed_residual {
+                // Immediately resume an interrupted sweep or recover post-cooldown pending slots
+                // before stepping ordinary slots.
                 break;
             }
             let now_ms = SystemClock.now_unix_ms();
@@ -566,49 +573,35 @@ where
             consecutive_step_err = 0;
         }
 
-        let mut urgent_imbalance = false;
-        let mut resumed_clean_completion = false;
-        if !urgent_reservice
-            && (reconcile_sweep.is_active()
-                || last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms))
-        {
-            let step = reconcile_sweep
-                .advance(
-                    &mut coords,
-                    &mut telemetry,
-                    || SystemClock.now_unix_ms(),
-                    || shutdown.is_triggered(),
-                )
-                .await;
-            urgent_imbalance = step.urgent_imbalance;
-            if urgent_imbalance {
-                clear_retry_backoff_for_confirmed_residuals(&coords, &mut slot_retry_after_ms);
+        let rec_tick = if urgent_reservice {
+            reconcile::ReconcileLoopTick {
+                urgent_imbalance: false,
+                resumed_clean_completion: false,
             }
-            if step.halted || coords.iter().any(PairBasisCoordinator::is_halted) {
-                let err_str = step
-                    .first_err
-                    .unwrap_or_else(|| "coordinator_halted_during_reconcile".to_owned());
-                break format!("reconcile_halt:{err_str}");
+        } else {
+            match reconcile::run_reconcile_if_due(
+                portfolio_id,
+                &mut reconcile_sweep,
+                &mut coords,
+                &mut telemetry,
+                &mut portfolio_daily_loss,
+                &mut slot_retry_after_ms,
+                &mut last_reconcile,
+                opts.reconcile_interval_ms,
+                &mut consecutive_reconcile_err,
+                &mut extra_backoff_ms,
+                MAX_CONSECUTIVE_RECONCILE_FAILURES,
+                || SystemClock.now_unix_ms(),
+                || shutdown.is_triggered(),
+            )
+            .await
+            {
+                Ok(tick) => tick,
+                Err(halt_reason) => break halt_reason,
             }
-            if step.completed {
-                last_reconcile = Instant::now();
-                let rec_now = SystemClock.now_unix_ms();
-                match reconcile::handle_completed_reconcile_step(
-                    portfolio_id,
-                    step,
-                    &coords,
-                    &mut telemetry,
-                    &mut portfolio_daily_loss,
-                    &mut consecutive_reconcile_err,
-                    &mut extra_backoff_ms,
-                    rec_now,
-                    MAX_CONSECUTIVE_RECONCILE_FAILURES,
-                ) {
-                    Ok(resumed) => resumed_clean_completion = resumed,
-                    Err(halt_reason) => break halt_reason,
-                }
-            }
-        }
+        };
+        let urgent_imbalance = rec_tick.urgent_imbalance;
+        let resumed_clean_completion = rec_tick.resumed_clean_completion;
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
             last_heartbeat = Instant::now();
             let open_slots = coords
@@ -786,6 +779,9 @@ pub async fn run_portfolio_live_canary(
     res
 }
 
+#[cfg(test)]
+#[path = "pair_basis_portfolio_reconcile_cooldown_tests.rs"]
+mod reconcile_cooldown_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_sweep_tests.rs"]
 mod sweep_tests;

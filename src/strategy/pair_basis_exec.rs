@@ -45,6 +45,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     seq_counter: u64,
     halted: bool,
     pub(super) pending_position_confirmation: bool,
+    pub(super) pending_reconcile_verification: bool,
     entry_cooldown_until_ms: u64,
     pub(super) book_order: metrics::BookOrderState,
     metrics: PairBasisMetrics,
@@ -176,6 +177,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             seq_counter: 0,
             halted: false,
             pending_position_confirmation: false,
+            pending_reconcile_verification: false,
             entry_cooldown_until_ms: 0,
             book_order: metrics::BookOrderState::default(),
             metrics: PairBasisMetrics::default(),
@@ -219,7 +221,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn has_pending_position_confirmation(&self) -> bool {
-        self.pending_position_confirmation
+        self.pending_position_confirmation || self.pending_reconcile_verification
     }
 
     pub fn confirmed_unplanned_residual_since_ms(&self) -> Option<u64> {
@@ -260,20 +262,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn open_valuation_valid_window(&self) -> Option<(u64, u64)> {
-        if self.pending_position_confirmation {
+        if self.has_pending_position_confirmation() {
             return None;
         }
         if !self.has_open_position() {
             return Some((0, u64::MAX));
         }
         self.book_order.last_mid.valid_window(self.core.config())
-    }
-
-    pub fn open_valuation_fresh_at(&self, now_ms: u64) -> bool {
-        now_ms > 0
-            && self
-                .open_valuation_valid_window()
-                .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
     }
 
     pub(crate) fn slot_valuation(&self) -> entry::SlotValuation {
@@ -399,7 +394,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let fx_block_reason = fx_entry_blocked_reason
             .as_ref()
             .map(|_| FX_ENTRY_HOLD_REASON);
-        let entry_block_reason = if self.pending_position_confirmation {
+        let entry_block_reason = if self.has_pending_position_confirmation() {
             Some("pending_position_confirmation")
         } else {
             fx_block_reason

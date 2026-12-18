@@ -226,6 +226,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         tokio::time::timeout(timeout, fut).await.ok().flatten()
     }
 
+    pub fn open_valuation_fresh_at(&self, now_ms: u64) -> bool {
+        now_ms > 0
+            && self
+                .open_valuation_valid_window()
+                .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
+    }
+
+    /// Mark this coordinator as requiring an authoritative dual-leg account read before new
+    /// entries/scale-ins are allowed (e.g. after a shared-venue `429` skipped this slot in a
+    /// portfolio reconcile sweep). Preserves any already-confirmed unplanned residual fast path.
+    pub fn mark_reconcile_unverified(&mut self) {
+        self.pending_reconcile_verification = true;
+    }
+
     /// Reconcile authoritative positions from both venues using a live clock sampler.
     ///
     /// Guards against single-snapshot upstream REST glitches (e.g. an empty position map during
@@ -239,33 +253,52 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<(VenueAccountState, VenueAccountState)> {
         let fetch_now = sample_now();
         let mut latest_now = fetch_now;
-        let (mut p_acct, mut h_acct) = if self.pending_position_confirmation {
+        let (mut p_acct, mut h_acct) = if self.pending_position_confirmation
+            || self.pending_reconcile_verification
+        {
             let verify_fence = Instant::now();
             let (vp_res, vh_res) = tokio::join!(
                 self.primary.fetch_account_since(fetch_now, verify_fence),
                 self.hedge.fetch_account_since(fetch_now, verify_fence)
             );
-            (
-                vp_res
-                    .context("failed to confirm primary venue account on pending confirmation")?,
-                vh_res.context("failed to confirm hedge venue account on pending confirmation")?,
-            )
+            match (vp_res, vh_res) {
+                (Ok(p), Ok(h)) => (p, h),
+                (Err(err), _) => {
+                    self.pending_reconcile_verification = true;
+                    return Err(err).context(
+                        "failed to confirm primary venue account on pending confirmation",
+                    );
+                }
+                (_, Err(err)) => {
+                    self.pending_reconcile_verification = true;
+                    return Err(err)
+                        .context("failed to confirm hedge venue account on pending confirmation");
+                }
+            }
         } else {
             let (p_res, h_res) = tokio::join!(
                 self.primary.fetch_account(fetch_now),
                 self.hedge.fetch_account(fetch_now)
             );
-            (
-                p_res.context("failed to query primary venue account")?,
-                h_res.context("failed to query hedge venue account")?,
-            )
+            match (p_res, h_res) {
+                (Ok(p), Ok(h)) => (p, h),
+                (Err(err), _) => {
+                    self.pending_reconcile_verification = true;
+                    return Err(err).context("failed to query primary venue account");
+                }
+                (_, Err(err)) => {
+                    self.pending_reconcile_verification = true;
+                    return Err(err).context("failed to query hedge venue account");
+                }
+            }
         };
-        ensure!(
-            p_acct.is_authoritative && h_acct.is_authoritative,
-            "cannot reconcile from non-authoritative account state"
-        );
+        if !(p_acct.is_authoritative && h_acct.is_authoritative) {
+            self.pending_reconcile_verification = true;
+            bail!("cannot reconcile from non-authoritative account state");
+        }
         if p_acct.open_orders_count != 0 || h_acct.open_orders_count != 0 {
             self.halted = true;
+            self.pending_reconcile_verification = true;
             bail!(
                 "unexpected open orders during IOC reconciliation: primary={}, hedge={}",
                 p_acct.open_orders_count,
@@ -310,6 +343,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
         }
         self.pending_position_confirmation = false;
+        self.pending_reconcile_verification = false;
         let post_now = sample_now().max(latest_now);
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);

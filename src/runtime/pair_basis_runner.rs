@@ -241,6 +241,7 @@ where
 
     let started = Instant::now();
     let mut last_reconcile = started;
+    let mut reconcile_retry_after: Option<Instant> = None;
     let mut last_snapshot = started;
     let mut consecutive_reconcile_err: u32 = 0;
     let mut consecutive_step_err: u32 = 0;
@@ -268,55 +269,63 @@ where
             }
         };
         let was_confirmed_residual = coord.confirmed_unplanned_residual_since_ms().is_some();
+        let ready_pending_reconcile =
+            !was_confirmed_residual && reconcile_retry_after.is_some_and(|at| Instant::now() >= at);
         let mut urgent_reservice = false;
-        match coord
-            .step_live(clock, |_, _, ts| fx_provider(ts), blocked)
-            .await
-        {
-            Ok(outcome) => {
-                consecutive_step_err = 0;
-                if coord.is_halted() {
-                    emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
-                    break "coordinator_halted".to_owned();
+        if !ready_pending_reconcile {
+            match coord
+                .step_live(clock, |_, _, ts| fx_provider(ts), blocked)
+                .await
+            {
+                Ok(outcome) => {
+                    consecutive_step_err = 0;
+                    if coord.is_halted() {
+                        emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
+                        break "coordinator_halted".to_owned();
+                    }
+                    if was_confirmed_residual
+                        && coord.confirmed_unplanned_residual_since_ms().is_some()
+                        && matches!(
+                            outcome,
+                            PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
+                        )
+                    {
+                        urgent_reservice = true;
+                    }
                 }
-                if was_confirmed_residual
-                    && coord.confirmed_unplanned_residual_since_ms().is_some()
-                    && matches!(
-                        outcome,
-                        PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
-                    )
-                {
-                    urgent_reservice = true;
-                }
-            }
-            Err(err) => {
-                consecutive_step_err = consecutive_step_err.saturating_add(1);
-                tracing::warn!(
-                    pair_id = %cfg.pair_id,
-                    consecutive_step_err,
-                    error = %err,
-                    "pair_basis tick failed"
-                );
-                if coord.is_halted() {
-                    emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
-                    break format!("coordinator_halted:{err}");
-                }
-                if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
-                    break format!("step_error_limit:{err}");
+                Err(err) => {
+                    consecutive_step_err = consecutive_step_err.saturating_add(1);
+                    tracing::warn!(
+                        pair_id = %cfg.pair_id,
+                        consecutive_step_err,
+                        error = %err,
+                        "pair_basis tick failed"
+                    );
+                    if coord.is_halted() {
+                        emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
+                        break format!("coordinator_halted:{err}");
+                    }
+                    if consecutive_step_err >= MAX_CONSECUTIVE_STEP_FAILURES {
+                        break format!("step_error_limit:{err}");
+                    }
                 }
             }
         }
 
         let mut urgent_imbalance = false;
-        if !urgent_reservice
-            && last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms)
-        {
-            last_reconcile = Instant::now();
+        let reconcile_due = if let Some(at) = reconcile_retry_after {
+            Instant::now() >= at
+        } else {
+            last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms)
+        };
+        if !urgent_reservice && reconcile_due {
             match coord
                 .reconcile_from_venues_sampled(|| clock.now_unix_ms())
                 .await
             {
                 Ok((pa, ha)) => {
+                    reconcile_retry_after = None;
+                    last_reconcile = Instant::now();
                     consecutive_reconcile_err = 0;
                     last_equity = pa.equity_usd + ha.equity_usd;
                     last_avail = pa.available_margin_usd + ha.available_margin_usd;
@@ -324,10 +333,20 @@ where
                 }
                 Err(err) => {
                     consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
+                    let err_str = format!("{err:#}");
+                    let rl = crate::runtime::venue_port::looks_like_rate_limit(&err_str);
+                    let shift = consecutive_reconcile_err.saturating_sub(1).min(6);
+                    let base = if rl { 2_000_u64 } else { 250_u64 };
+                    let retry_ms = base
+                        .saturating_mul(1_u64 << shift)
+                        .min(15_000)
+                        .min(opts.reconcile_interval_ms);
+                    reconcile_retry_after = Some(Instant::now() + Duration::from_millis(retry_ms));
                     tracing::warn!(
                         pair_id = %cfg.pair_id,
                         consecutive_reconcile_err,
-                        error = %err,
+                        retry_ms,
+                        error = %err_str,
                         "periodic account reconciliation failed"
                     );
                     if coord.is_halted()
