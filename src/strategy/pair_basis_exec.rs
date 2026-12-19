@@ -541,6 +541,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &hedge_book,
                         admission,
                         now_ms,
+                        decision.regime,
                         clock,
                         Some(entry::Guard {
                             decision,
@@ -625,6 +626,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &hedge_book,
                         admission,
                         now_ms,
+                        decision.regime,
                         clock,
                         None,
                     )
@@ -670,15 +672,12 @@ mod timeout_guard_tests {
     }
 
     fn mk_book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
-        NormalizedLegBook::from_l1(
-            ts,
-            ts,
+        let (b, a, s) = (
             bid.parse().unwrap(),
-            Decimal::new(50, 0),
             ask.parse().unwrap(),
             Decimal::new(50, 0),
-        )
-        .unwrap()
+        );
+        NormalizedLegBook::from_l1(ts, ts, b, s, a, s).unwrap()
     }
 
     #[tokio::test]
@@ -716,6 +715,7 @@ mod timeout_guard_tests {
             passive_exit_improve_inside_spread: false,
             passive_exit_cancel_edge_floor_bps: 0.5,
             passive_exit_ioc_bypass_edge_bp: None,
+            passive_exit_disable_during_us_rth: false,
             orphan_unwind_cooldown_ms: 0,
             exit_taper_start_ms: None,
             exit_taper_floor_bp: None,

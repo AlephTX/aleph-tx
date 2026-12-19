@@ -4,6 +4,7 @@
 use super::LegQuoteOrder;
 use crate::runtime::venue_port::LegRole;
 use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
+use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::{PairBasisConfig, PairBasisMetrics};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -215,20 +216,40 @@ pub(in super::super) fn l2_crossing_exit_edge_bps(eval: PassiveExitEval<'_>) -> 
     edge_bp.is_finite().then_some(edge_bp)
 }
 
+/// Shared eligibility predicate for passive `PostOnly` Leg-1 exits.
+///
+/// Used by both [`should_use_passive_leg1_exit`] and the paired-execution telemetry counter so
+/// US RTH IOC routing (`passive_exit_disable_during_us_rth`) never inflates
+/// `passive_exit_ioc_bypasses`.
+#[must_use]
+pub(in super::super) fn is_passive_leg1_exit_eligible(
+    cfg: &PairBasisConfig,
+    reduce_only: bool,
+    timed_out: bool,
+    regime: SessionRegime,
+) -> bool {
+    reduce_only
+        && !timed_out
+        && cfg.passive_exit_wait_ms > 0
+        && !(cfg.passive_exit_disable_during_us_rth && regime == SessionRegime::UsRth)
+}
+
 /// Decide whether a paired order should rest a passive `PostOnly` Leg-1 exit quote instead of
 /// crossing immediately via IOC.
 ///
-/// Always returns `false` for entries, timed-out exits, or when `passive_exit_wait_ms == 0`.
-/// When `passive_exit_ioc_bypass_edge_bp` is configured, uses [`l2_crossing_exit_edge_bps`] so
-/// passive `PostOnly` is bypassed into immediate dual-IOC only when BOTH legs carry full L2 depth
-/// AND the true VWAP crossing exit edge is `>= threshold` (preventing thin L1 top-of-book mirages
-/// from triggering costly L2 sweep slippage).
+/// Always returns `false` when [`is_passive_leg1_exit_eligible`] is `false` (entries, timed-out
+/// exits, `passive_exit_wait_ms == 0`, or US RTH when `passive_exit_disable_during_us_rth` is
+/// enabled). When `passive_exit_ioc_bypass_edge_bp` is configured, uses
+/// [`l2_crossing_exit_edge_bps`] so passive `PostOnly` is bypassed into immediate dual-IOC only
+/// when BOTH legs carry full L2 depth AND the true VWAP crossing exit edge is `>= threshold`
+/// (preventing thin L1 top-of-book mirages from triggering costly L2 sweep slippage).
 #[must_use]
 pub(in super::super) fn should_use_passive_leg1_exit(
     cfg: &PairBasisConfig,
     eval: PassiveExitEval<'_>,
+    regime: SessionRegime,
 ) -> bool {
-    if !eval.reduce_only || eval.timed_out || cfg.passive_exit_wait_ms == 0 {
+    if !is_passive_leg1_exit_eligible(cfg, eval.reduce_only, eval.timed_out, regime) {
         return false;
     }
     let Some(bypass_bp) = cfg
@@ -398,4 +419,177 @@ pub(in super::super) fn is_exit_leg2_candidate_admissible(
         && book.source_ms == state.source_ms
         && !state.same_source_conflicted
         && check_leg_entry_admission(order, dispatch_ms, max_age_ms, reasons).is_ok()
+}
+
+#[cfg(test)]
+mod passive_rth_gate_tests {
+    use super::*;
+    use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+
+    fn test_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
+        VenueMarketSpec {
+            venue,
+            market: market.to_owned(),
+            asset_class: "equity".to_owned(),
+            tier: "growth".to_owned(),
+            settlement_currency: Some("USDC".to_owned()),
+            maker_fee_bps: 0.30,
+            taker_fee_bps: 0.90,
+            maker_delay_ms: 0,
+            taker_delay_ms: 0,
+            step_size: Decimal::new(1, 2),
+            min_order_size: Decimal::new(1, 2),
+            min_order_notional_usd: 10.0,
+            shm_exchange_id: None,
+            shm_symbol_id: None,
+        }
+    }
+
+    fn test_cfg(disable_rth: bool, bypass_bp: Option<f64>) -> PairBasisConfig {
+        PairBasisConfig {
+            pair_id: "rth_gate_test".to_owned(),
+            primary: test_spec(VenueKind::Arcus, "NVDA-USD"),
+            hedge: test_spec(VenueKind::TradeXyz, "xyz:NVDA"),
+            entry_bp: 6.0,
+            exit_bp: 0.0,
+            max_entry_bp: 80.0,
+            persist_ms: 0,
+            post_trade_refresh_lock: true,
+            clip_usd: 20.0,
+            max_notional_usd: 40.0,
+            max_order_usd: 50.0,
+            max_total_notional_usd: 40.0,
+            max_hold_ms: 3_600_000,
+            max_book_age_ms: 5_000,
+            max_venue_clock_skew_ms: 5_000,
+            slippage_bps: 8.0,
+            orphan_unwind_slippage_bps: 25.0,
+            daily_loss_limit_pct: 0.05,
+            first_leg_override: None,
+            dual_taker_required: true,
+            cross_stablecoin_max_depeg_bps: 30.0,
+            cross_stablecoin_max_fx_age_ms: 60_000,
+            dry_run: false,
+            shm_bbo_path: None,
+            shm_depth_path: None,
+            leg1_edge_bounded_min_net_bps: None,
+            passive_exit_wait_ms: 3_500,
+            passive_exit_improve_inside_spread: true,
+            passive_exit_cancel_edge_floor_bps: 1.5,
+            passive_exit_ioc_bypass_edge_bp: bypass_bp,
+            passive_exit_disable_during_us_rth: disable_rth,
+            orphan_unwind_cooldown_ms: 0,
+            exit_taper_start_ms: None,
+            exit_taper_floor_bp: None,
+            timeout_exit_min_edge_bp: None,
+            spread_cost_entry_coeff: 0.0,
+            toxicity_guard: Default::default(),
+        }
+    }
+
+    fn l1_book(bid: &str, ask: &str) -> NormalizedLegBook {
+        NormalizedLegBook::from_l1(
+            1_700_000_000_000,
+            1_700_000_000_000,
+            bid.parse().unwrap(),
+            Decimal::from(10),
+            ask.parse().unwrap(),
+            Decimal::from(10),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn passive_exit_us_rth_gate_disables_only_us_rth_and_syncs_eligibility() {
+        let p_marginal = l1_book("100.005", "100.015");
+        let h_book = l1_book("99.99", "100.00");
+        let eval = PassiveExitEval {
+            first_leg: LegRole::Hedge,
+            first_buy: true,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &p_marginal,
+            hedge_book: &h_book,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10004, 2),
+            primary_price_scale: Decimal::ONE,
+        };
+
+        // Default (`false`): passive exit stays eligible and active across all 4 regimes.
+        let cfg_default = test_cfg(false, Some(2.5));
+        for regime in [
+            SessionRegime::UsRth,
+            SessionRegime::PreMarket,
+            SessionRegime::PostMarket,
+            SessionRegime::OffHours,
+        ] {
+            assert!(is_passive_leg1_exit_eligible(
+                &cfg_default,
+                true,
+                false,
+                regime
+            ));
+            assert!(should_use_passive_leg1_exit(&cfg_default, eval, regime));
+        }
+
+        // Enabled (`true`): UsRth disables both eligibility and passive execution; non-RTH stays active.
+        let cfg_rth_off = test_cfg(true, Some(2.5));
+        assert!(!is_passive_leg1_exit_eligible(
+            &cfg_rth_off,
+            true,
+            false,
+            SessionRegime::UsRth
+        ));
+        assert!(!should_use_passive_leg1_exit(
+            &cfg_rth_off,
+            eval,
+            SessionRegime::UsRth
+        ));
+        for non_rth in [
+            SessionRegime::PreMarket,
+            SessionRegime::PostMarket,
+            SessionRegime::OffHours,
+        ] {
+            assert!(is_passive_leg1_exit_eligible(
+                &cfg_rth_off,
+                true,
+                false,
+                non_rth
+            ));
+            assert!(should_use_passive_leg1_exit(&cfg_rth_off, eval, non_rth));
+        }
+
+        // Deep convergence outside US RTH remains passive-eligible (so bypass counter increments)
+        // while still bypassing passive ALO into IOC.
+        let p_deep = l1_book("100.035", "100.045");
+        let deep_eval = PassiveExitEval {
+            primary_book: &p_deep,
+            ..eval
+        };
+        assert!(is_passive_leg1_exit_eligible(
+            &cfg_rth_off,
+            true,
+            false,
+            SessionRegime::OffHours
+        ));
+        assert!(!should_use_passive_leg1_exit(
+            &cfg_rth_off,
+            deep_eval,
+            SessionRegime::OffHours
+        ));
+        // Entries and timed-out exits are never passive-eligible in any regime.
+        assert!(!is_passive_leg1_exit_eligible(
+            &cfg_rth_off,
+            false,
+            false,
+            SessionRegime::OffHours
+        ));
+        assert!(!is_passive_leg1_exit_eligible(
+            &cfg_rth_off,
+            true,
+            true,
+            SessionRegime::OffHours
+        ));
+    }
 }

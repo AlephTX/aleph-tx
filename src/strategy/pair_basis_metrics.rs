@@ -16,7 +16,8 @@ use eval::{
 pub(super) use eval::{
     PassiveExitEval, combine_fill_vwap, compute_realized_pair_edge_bps, estimate_cycle_fees,
     hedge_valuation_floor_px, is_book_future_skewed_at_receipt, is_exit_leg2_candidate_admissible,
-    l2_crossing_exit_edge_bps, record_trusted_book_observation, should_use_passive_leg1_exit,
+    is_passive_leg1_exit_eligible, l2_crossing_exit_edge_bps, record_trusted_book_observation,
+    should_use_passive_leg1_exit,
 };
 
 /// Last validated hedge-leg mid price and original freshness timestamps used for open-position valuation.

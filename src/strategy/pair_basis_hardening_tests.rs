@@ -12,7 +12,8 @@ use crate::runtime::venue_port::{
     LegRole, VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
     VenuePort,
 };
-use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::basis_core::{NormalizedLegBook, session_regime_at};
+use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::{FxQuote, PairBasisConfig, PairStepOutcome};
 use aleph_domain::VirtualClock;
 use anyhow::Result;
@@ -91,6 +92,7 @@ fn mk_cfg(
         passive_exit_improve_inside_spread: false,
         passive_exit_cancel_edge_floor_bps: 0.5,
         passive_exit_ioc_bypass_edge_bp: None,
+        passive_exit_disable_during_us_rth: false,
         orphan_unwind_cooldown_ms: 0,
         exit_taper_start_ms: None,
         exit_taper_floor_bp: None,
@@ -644,6 +646,115 @@ async fn unwind_dust_remainder_does_not_false_halt_coordinator() {
         "dust unwind remainder must not false-halt: {out:?}"
     );
     assert!(!c.is_halted());
+}
+
+#[tokio::test]
+async fn passive_exit_disable_during_us_rth_routes_ioc_without_inflating_bypass_counter() {
+    // 2026-12-18T16:00:00Z (Fri 11:00 EST -> UsRth) and 2026-12-19T04:00:00Z (Fri 23:00 EST -> OffHours).
+    let us_rth_ms: u64 = 1_797_609_600_000;
+    let off_hours_ms: u64 = 1_797_652_800_000;
+    assert_eq!(session_regime_at(us_rth_ms), SessionRegime::UsRth);
+    assert_eq!(session_regime_at(off_hours_ms), SessionRegime::OffHours);
+
+    let run_exit = |exit_ts: u64,
+                    p_exit: (&'static str, &'static str),
+                    h_exit: (&'static str, &'static str)| async move {
+        let p_spec = mk_spec(VenueKind::TradeXyz, "xyz:RTH", "0.01", "0.01", 10.0);
+        let h_spec = mk_spec(VenueKind::Entropy, "io:RTH", "0.01", "0.01", 10.0);
+        let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone(), LegRole::Hedge, 50.0);
+        cfg.post_trade_refresh_lock = false;
+        cfg.passive_exit_wait_ms = 500;
+        cfg.passive_exit_improve_inside_spread = true;
+        cfg.passive_exit_ioc_bypass_edge_bp = Some(2.5);
+        cfg.passive_exit_disable_during_us_rth = true;
+        let p_sim = SimVenuePort::new(p_spec, 500.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec, 500.0).unwrap();
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            p_sim.clone(),
+            h_sim.clone(),
+            1_000.0,
+            utc_day_from_ms(exit_ts),
+            None,
+        )
+        .unwrap();
+
+        // Enter symmetrically before the exit timestamp.
+        let enter_ts = exit_ts - 2_000;
+        p_sim.push_outcome(SimOrderOutcome::FillFull);
+        h_sim.push_outcome(SimOrderOutcome::FillFull);
+        p_sim.set_book(mk_book(enter_ts, "99.98", "100.00"));
+        h_sim.set_book(mk_book(enter_ts, "100.25", "100.27"));
+        let ent = c
+            .step_live(&VirtualClock::new(enter_ts), fx_one, |_| None)
+            .await
+            .unwrap();
+        assert!(matches!(ent, PairStepOutcome::PairedExecuted { .. }));
+
+        // Execute exit at `exit_ts` with the supplied convergence books.
+        p_sim.push_outcome(SimOrderOutcome::FillFull);
+        h_sim.push_outcome(SimOrderOutcome::FillFull);
+        p_sim.set_book(mk_book(exit_ts, p_exit.0, p_exit.1));
+        h_sim.set_book(mk_book(exit_ts, h_exit.0, h_exit.1));
+        let out = c
+            .step_live(&VirtualClock::new(exit_ts), fx_one, |_| None)
+            .await
+            .unwrap();
+        (out, c.metrics().clone())
+    };
+
+    // 1. US RTH marginal convergence (+0.5 bp < 2.5 bp): routes IOC with 0 bypass increments.
+    let (rth_out, rth_m) = run_exit(us_rth_ms, ("100.005", "100.015"), ("99.99", "100.00")).await;
+    assert!(
+        matches!(
+            rth_out,
+            PairStepOutcome::PairedExecuted {
+                first_leg_passive: false,
+                ..
+            }
+        ),
+        "US RTH exit must route IOC when passive_exit_disable_during_us_rth=true: {rth_out:?}"
+    );
+    assert_eq!(rth_m.executed_exits, 1);
+    assert_eq!(rth_m.passive_exit_fills, 0);
+    assert_eq!(
+        rth_m.passive_exit_ioc_bypasses, 0,
+        "US RTH IOC routing must not inflate passive_exit_ioc_bypasses"
+    );
+
+    // 2. OffHours same marginal convergence (+0.5 bp): passive ALO remains active.
+    let (off_out, off_m) =
+        run_exit(off_hours_ms, ("100.005", "100.015"), ("99.99", "100.00")).await;
+    assert!(
+        matches!(
+            off_out,
+            PairStepOutcome::PairedExecuted {
+                first_leg_passive: true,
+                ..
+            }
+        ),
+        "OffHours marginal exit must remain passive ALO: {off_out:?}"
+    );
+    assert_eq!(off_m.executed_exits, 1);
+    assert_eq!(off_m.passive_exit_fills, 1);
+    assert_eq!(off_m.passive_exit_ioc_bypasses, 0);
+
+    // 3. OffHours deep convergence (+3.5 bp >= 2.5 bp): bypasses into IOC and increments counter.
+    let (deep_out, deep_m) =
+        run_exit(off_hours_ms, ("100.035", "100.045"), ("99.99", "100.00")).await;
+    assert!(
+        matches!(
+            deep_out,
+            PairStepOutcome::PairedExecuted {
+                first_leg_passive: false,
+                ..
+            }
+        ),
+        "OffHours deep convergence must bypass passive into IOC: {deep_out:?}"
+    );
+    assert_eq!(deep_m.executed_exits, 1);
+    assert_eq!(deep_m.passive_exit_fills, 0);
+    assert_eq!(deep_m.passive_exit_ioc_bypasses, 1);
 }
 
 #[path = "pair_basis_hardening_r3_tests.rs"]

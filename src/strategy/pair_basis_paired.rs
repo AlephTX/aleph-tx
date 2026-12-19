@@ -4,6 +4,7 @@ use super::leg2::ForeseeablePairArgs;
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
+use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::ids::OrderPurpose;
 use crate::strategy::pair_basis::{PairLimitContext, PairStepOutcome, protective_unwind_price};
 use aleph_domain::Clock;
@@ -60,6 +61,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         hedge_book: &NormalizedLegBook,
         admission: metrics::BookAdmission,
         now_ms: u64,
+        regime: SessionRegime,
         clock: &impl Clock,
         entry: Option<super::entry::Guard<'_>>,
     ) -> Result<PairStepOutcome> {
@@ -113,7 +115,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 primary_book,
             ),
         };
-        let passive_eligible = reduce_only && !timed_out && self.cfg.passive_exit_wait_ms > 0;
+        let passive_eligible =
+            metrics::is_passive_leg1_exit_eligible(&self.cfg, reduce_only, timed_out, regime);
         let use_passive_first_leg = metrics::should_use_passive_leg1_exit(
             &self.cfg,
             metrics::PassiveExitEval {
@@ -128,6 +131,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 hedge_limit_px,
                 primary_price_scale,
             },
+            regime,
         );
         let eval_primary_limit = primary_native_limit * primary_price_scale;
         let mk_args = |wire_px: Decimal| ForeseeablePairArgs {

@@ -56,6 +56,8 @@ pub struct PairPortfolioSlotOverride {
     #[serde(default)]
     pub passive_exit_ioc_bypass_edge_bp: Option<f64>,
     #[serde(default)]
+    pub passive_exit_disable_during_us_rth: Option<bool>,
+    #[serde(default)]
     pub exit_taper_start_ms: Option<u64>,
     #[serde(default)]
     pub exit_taper_floor_bp: Option<f64>,
@@ -201,6 +203,9 @@ impl PairPortfolioConfig {
             }
             if let Some(v) = slot.passive_exit_ioc_bypass_edge_bp {
                 cfg.passive_exit_ioc_bypass_edge_bp = Some(v);
+            }
+            if let Some(v) = slot.passive_exit_disable_during_us_rth {
+                cfg.passive_exit_disable_during_us_rth = v;
             }
             if let Some(v) = slot.exit_taper_start_ms {
                 cfg.exit_taper_start_ms = Some(v);
@@ -408,11 +413,35 @@ first_leg_override = "primary"
             c.passive_exit_wait_ms == cfg.base.passive_exit_wait_ms
                 && c.passive_exit_improve_inside_spread
                     == cfg.base.passive_exit_improve_inside_spread
+                && c.passive_exit_disable_during_us_rth
+                    == cfg.base.passive_exit_disable_during_us_rth
                 && (c.passive_exit_cancel_edge_floor_bps
                     - cfg.base.passive_exit_cancel_edge_floor_bps)
                     .abs()
                     < 1e-12
         }));
+    }
+
+    #[test]
+    fn per_slot_passive_exit_disable_during_us_rth_inherits_and_overrides() {
+        let toml_str = sample_portfolio_toml(
+            "passive_exit_disable_during_us_rth = true",
+            "passive_exit_wait_ms = 0",
+        );
+        let mut cfg: PairPortfolioConfig = toml::from_str(&toml_str).unwrap();
+        let expanded = cfg.expand_and_validate().unwrap();
+        assert!(!expanded[0].0.passive_exit_disable_during_us_rth);
+        assert!(expanded[1].0.passive_exit_disable_during_us_rth);
+        assert!(!expanded[2].0.passive_exit_disable_during_us_rth);
+
+        // When [base] disables US RTH passive exits, slots inherit `true` unless explicitly `false`.
+        cfg.base.passive_exit_disable_during_us_rth = true;
+        cfg.pairs[0].passive_exit_disable_during_us_rth = Some(false);
+        cfg.pairs[1].passive_exit_disable_during_us_rth = None;
+        let expanded2 = cfg.expand_and_validate().unwrap();
+        assert!(!expanded2[0].0.passive_exit_disable_during_us_rth);
+        assert!(expanded2[1].0.passive_exit_disable_during_us_rth);
+        assert!(expanded2[2].0.passive_exit_disable_during_us_rth);
     }
 
     #[test]

@@ -246,6 +246,11 @@ pub struct PairBasisConfig {
     /// in deep convergence profit and rapidly recycle capital (`None` disables bypass).
     #[serde(default)]
     pub passive_exit_ioc_bypass_edge_bp: Option<f64>,
+    /// When `true`, disable passive `PostOnly` Leg-1 exits during [`SessionRegime::UsRth`] and
+    /// route directly to IOC (without incrementing `passive_exit_ioc_bypasses`), keeping passive
+    /// exits active outside US RTH.
+    #[serde(default)]
+    pub passive_exit_disable_during_us_rth: bool,
     /// Per-slot entry cooldown (ms) armed after an entry experiences an orphan unwind so toxic or
     /// thin-book symbols do not bleed via immediate repeat re-entries (`0` disables; exits exempt).
     #[serde(default = "default_orphan_unwind_cooldown_ms")]
@@ -674,6 +679,7 @@ mod toxicity_wiring_tests {
             passive_exit_improve_inside_spread: false,
             passive_exit_cancel_edge_floor_bps: 0.5,
             passive_exit_ioc_bypass_edge_bp: None,
+            passive_exit_disable_during_us_rth: false,
             orphan_unwind_cooldown_ms: 0,
             exit_taper_start_ms: None,
             exit_taper_floor_bp: None,

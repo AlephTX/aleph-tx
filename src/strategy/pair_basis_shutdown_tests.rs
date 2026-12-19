@@ -80,6 +80,7 @@ fn mk_test_cfg(
         passive_exit_improve_inside_spread: false,
         passive_exit_cancel_edge_floor_bps: 0.5,
         passive_exit_ioc_bypass_edge_bp: None,
+        passive_exit_disable_during_us_rth: false,
         orphan_unwind_cooldown_ms: 0,
         exit_taper_start_ms: None,
         exit_taper_floor_bp: None,
@@ -248,6 +249,7 @@ async fn passive_exit_bypasses_alo_into_ioc_on_deep_convergence_and_rests_on_mar
             hedge_limit_px: Decimal::new(10004, 2),
             primary_price_scale: Decimal::ONE,
         },
+        SessionRegime::OffHours,
     ));
     let marginal_p = book(t0, "100.005", "100.015");
     assert!(should_use_passive_leg1_exit(
@@ -264,6 +266,7 @@ async fn passive_exit_bypasses_alo_into_ioc_on_deep_convergence_and_rests_on_mar
             hedge_limit_px: Decimal::new(10004, 2),
             primary_price_scale: Decimal::ONE,
         },
+        SessionRegime::OffHours,
     ));
     cfg.passive_exit_ioc_bypass_edge_bp = Some(f64::NAN);
     assert!(cfg.validate().is_err());
@@ -729,6 +732,7 @@ fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
             hedge_limit_px: Decimal::new(10010, 2),
             primary_price_scale: Decimal::ONE,
         },
+        SessionRegime::OffHours,
     ));
     // Insufficient L2 depth within limit must also keep passive ALO.
     assert!(should_use_passive_leg1_exit(
@@ -745,6 +749,7 @@ fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
             hedge_limit_px: Decimal::new(10002, 2),
             primary_price_scale: Decimal::ONE,
         },
+        SessionRegime::OffHours,
     ));
     // When full 0.20 size clears L2 VWAP >= 2.0 bp (with FX scale applied), IOC bypass fires.
     let deep_hedge = book(t0, "99.98", "100.00");
@@ -762,6 +767,7 @@ fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
             hedge_limit_px: Decimal::new(10004, 2),
             primary_price_scale: Decimal::ONE,
         },
+        SessionRegime::OffHours,
     ));
     // Adverse FX scale compressing VWAP edge below 2.0 bp must keep passive ALO.
     assert!(should_use_passive_leg1_exit(
@@ -778,5 +784,6 @@ fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
             hedge_limit_px: Decimal::new(10004, 2),
             primary_price_scale: Decimal::new(9997, 4),
         },
+        SessionRegime::OffHours,
     ));
 }
