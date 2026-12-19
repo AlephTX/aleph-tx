@@ -9,7 +9,10 @@
 use crate::daily_loss::DailyLossSnapshot;
 use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::venue_port::{VenueAccountState, VenuePort};
-pub(super) use crate::runtime::venue_port::{looks_like_rate_limit, transient_error_backoff_ms};
+pub(super) use crate::runtime::venue_port::{
+    looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms,
+    transient_error_backoff_ms,
+};
 use crate::strategy::pair_basis::{FxQuote, PairBasisCoordinator, PairStepOutcome};
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
 use rust_decimal::Decimal;
@@ -304,7 +307,7 @@ impl PortfolioTelemetry {
         now_ms: u64,
     ) -> u64 {
         let lower = err_str.to_ascii_lowercase();
-        let rl = looks_like_rate_limit(&lower);
+        let outage = looks_like_transient_outage(&lower);
         let p_hit = lower.contains(p_venue) || lower.contains("primary");
         let h_hit = lower.contains(h_venue) || lower.contains("hedge");
         let targets: &[&'static str] = match (p_hit, h_hit) {
@@ -316,7 +319,11 @@ impl PortfolioTelemetry {
         for &v in targets {
             let entry = self.venue_cooldowns.entry(v).or_insert((0, 0));
             entry.0 = entry.0.saturating_add(1);
-            let bo = transient_error_backoff_ms(entry.0, rl);
+            let bo = if outage {
+                outage_backoff_ms(entry.0)
+            } else {
+                transient_error_backoff_ms(entry.0, false)
+            };
             entry.1 = entry.1.max(now_ms.saturating_add(bo));
             max_backoff = max_backoff.max(bo);
         }

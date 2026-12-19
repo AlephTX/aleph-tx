@@ -1,10 +1,193 @@
 //! Coalesce authoritative, post-write account reads without using the trading TTL cache.
 
-use super::super::verification_error;
-use anyhow::{Result, ensure};
+use super::super::{looks_like_transient_outage, outage_backoff_ms, verification_error};
+use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const REST_BOOK_BACKOFF_CAP_MS: u64 = 15_000;
+const REST_BOOK_QUIET_DECAY: Duration = Duration::from_secs(60);
+const REST_BOOK_BURST_TOKENS: f64 = 4.0;
+const REST_BOOK_REFILL_PER_SEC: f64 = 4.0;
+
+pub(super) static SHARED_REST_BOOK_GUARD: RestBookFallbackGuard = RestBookFallbackGuard::new();
+
+fn is_rest_book_outage_error(err: &anyhow::Error) -> bool {
+    if let Some(http) = err.downcast_ref::<reqwest::Error>() {
+        if let Some(status) = http.status() {
+            return status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status.is_server_error();
+        }
+        return http.is_timeout() || http.is_connect() || http.is_request() || http.is_body();
+    }
+    looks_like_transient_outage(&format!("{err:#}"))
+}
+
+struct RestBookBackoff {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_failure_at: Option<Instant>,
+    probe_in_flight: bool,
+    tokens: f64,
+    tokens_updated_at: Instant,
+}
+
+impl RestBookBackoff {
+    fn new(now: Instant) -> Self {
+        Self {
+            consecutive_failures: 0,
+            cooldown_until: None,
+            last_failure_at: None,
+            probe_in_flight: false,
+            tokens: REST_BOOK_BURST_TOKENS,
+            tokens_updated_at: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.tokens_updated_at);
+        if !elapsed.is_zero() {
+            self.tokens = (self.tokens + elapsed.as_secs_f64() * REST_BOOK_REFILL_PER_SEC)
+                .min(REST_BOOK_BURST_TOKENS);
+            self.tokens_updated_at = now;
+        }
+    }
+
+    fn decay_stale_failures(&mut self, now: Instant) {
+        if !self.probe_in_flight
+            && self
+                .last_failure_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) >= REST_BOOK_QUIET_DECAY)
+        {
+            self.consecutive_failures = 0;
+            self.cooldown_until = None;
+            self.last_failure_at = None;
+        }
+    }
+}
+
+/// Shared endpoint-level circuit breaker and token bucket for public REST `fetch_book` fallbacks
+/// when SHM is unavailable (e.g. feeder reconnecting during or after a Hyperliquid 502/429 outage).
+///
+/// Prevents `N` portfolio slots from blasting unthrottled REST book requests per tick into a
+/// degraded or recovering endpoint and exhausting the IP rate-limit bucket needed by
+/// reconciliation, cancels, and execution. Never runs on the SHM hit path.
+pub(super) struct RestBookFallbackGuard {
+    endpoints: Mutex<BTreeMap<String, RestBookBackoff>>,
+}
+
+struct ProbeInFlightGuard<'a> {
+    guard: &'a RestBookFallbackGuard,
+    endpoint: String,
+    armed: bool,
+}
+
+impl Drop for ProbeInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self
+            .guard
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.endpoint) {
+            entry.probe_in_flight = false;
+            entry.decay_stale_failures(now);
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            let bo_ms = outage_backoff_ms(entry.consecutive_failures).min(REST_BOOK_BACKOFF_CAP_MS);
+            entry.cooldown_until = Some(now + Duration::from_millis(bo_ms));
+            entry.last_failure_at = Some(now);
+        }
+    }
+}
+
+impl RestBookFallbackGuard {
+    pub(super) const fn new() -> Self {
+        Self {
+            endpoints: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) async fn fetch_book<T, F, Fut>(&self, endpoint: &str, fetch: F) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let now = Instant::now();
+        let mut acquired_probe = false;
+        {
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry(endpoint.to_owned())
+                .or_insert_with(|| RestBookBackoff::new(now));
+            entry.refill(now);
+            entry.decay_stale_failures(now);
+            if entry.probe_in_flight {
+                bail!("REST book fallback cooling down (probe in flight)");
+            }
+            if let Some(until) = entry.cooldown_until
+                && now < until
+            {
+                let rem_ms = until.saturating_duration_since(now).as_millis();
+                bail!("REST book fallback cooling down ({rem_ms}ms remaining)");
+            }
+            if entry.tokens < 1.0 {
+                bail!("REST book fallback cooling down (rate budget)");
+            }
+            entry.tokens -= 1.0;
+            if entry.consecutive_failures > 0 {
+                entry.probe_in_flight = true;
+                acquired_probe = true;
+            }
+        }
+        let mut drop_guard = ProbeInFlightGuard {
+            guard: self,
+            endpoint: endpoint.to_owned(),
+            armed: acquired_probe,
+        };
+        let res = fetch().await;
+        drop_guard.armed = false;
+        let done_at = Instant::now();
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        match res {
+            Ok(val) => {
+                if let Some(entry) = map.get_mut(endpoint) {
+                    entry.refill(done_at);
+                    entry.consecutive_failures = 0;
+                    entry.cooldown_until = None;
+                    entry.last_failure_at = None;
+                    entry.probe_in_flight = false;
+                    if entry.tokens >= REST_BOOK_BURST_TOKENS - 1e-9 {
+                        map.remove(endpoint);
+                    }
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                if is_rest_book_outage_error(&err) {
+                    let entry = map
+                        .entry(endpoint.to_owned())
+                        .or_insert_with(|| RestBookBackoff::new(done_at));
+                    entry.probe_in_flight = false;
+                    entry.decay_stale_failures(done_at);
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    let bo_ms =
+                        outage_backoff_ms(entry.consecutive_failures).min(REST_BOOK_BACKOFF_CAP_MS);
+                    entry.cooldown_until = Some(done_at + Duration::from_millis(bo_ms));
+                    entry.last_failure_at = Some(done_at);
+                } else if let Some(entry) = map.get_mut(endpoint) {
+                    entry.probe_in_flight = false;
+                }
+                Err(err)
+            }
+        }
+    }
+}
 
 struct TtlEntry<T> {
     generation: u64,
@@ -292,6 +475,222 @@ pub(super) mod tests {
                 .read(1, 13, Instant::now(), async { Ok(1) })
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_book_fallback_guard_blocks_outage_stampede_isolates_endpoints_and_recovers() {
+        let guard = RestBookFallbackGuard::new();
+        let hits_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // 1. Transient HTTP 502 trips endpoint A cooldown; sibling callers fast-fail with 0 hits.
+        let h_a = Arc::clone(&hits_a);
+        let err1 = guard
+            .fetch_book("https://hl.example", || async move {
+                h_a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err::<u8, _>(anyhow::anyhow!("HTTP 502 Bad Gateway"))
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{err1:#}").contains("502"));
+        assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for _ in 0..10 {
+            let h_a = Arc::clone(&hits_a);
+            let cooled = guard
+                .fetch_book("https://hl.example", || async move {
+                    h_a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<u8, _>(1)
+                })
+                .await
+                .unwrap_err();
+            assert!(format!("{cooled:#}").contains("REST book fallback cooling down"));
+        }
+        assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Endpoint B stays unaffected; non-outage single-market errors do NOT trip B cooldown.
+        for _ in 0..3 {
+            let h_b = Arc::clone(&hits_b);
+            let err = guard
+                .fetch_book("https://arcus.example", || async move {
+                    h_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<u8, _>(anyhow::anyhow!("Arcus BBO missing bid"))
+                })
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("missing bid"));
+        }
+        assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 3. Cancelled in-flight probe cleans up probe_in_flight and backs off instead of locking.
+        {
+            let mut map = guard.endpoints.lock().unwrap();
+            let entry = map.get_mut("https://hl.example").unwrap();
+            entry.cooldown_until = Some(Instant::now() - Duration::from_millis(1));
+        }
+        {
+            let pending_probe = guard.fetch_book("https://hl.example", || async {
+                std::future::pending::<Result<u8>>().await
+            });
+            tokio::pin!(pending_probe);
+            assert!(futures::poll!(&mut pending_probe).is_pending());
+            let concurrent_err = guard
+                .fetch_book("https://hl.example", || async { Ok::<u8, _>(9) })
+                .await
+                .unwrap_err();
+            assert!(format!("{concurrent_err:#}").contains("probe in flight"));
+        }
+        // After dropping cancelled probe, cooldown is re-armed (probe_in_flight cleared).
+        let after_drop = guard
+            .fetch_book("https://hl.example", || async { Ok::<u8, _>(9) })
+            .await
+            .unwrap_err();
+        assert!(format!("{after_drop:#}").contains("ms remaining"));
+
+        // 4. Once cooldown expires, successful fetch clears failure state while preserving
+        //    token-bucket pacing so sibling markets cannot stampede 200 OK REST calls.
+        {
+            let mut map = guard.endpoints.lock().unwrap();
+            let entry = map.get_mut("https://hl.example").unwrap();
+            entry.cooldown_until = Some(Instant::now() - Duration::from_millis(1));
+            entry.tokens = REST_BOOK_BURST_TOKENS;
+        }
+        for i in 0..4 {
+            let ok = guard
+                .fetch_book("https://hl.example", || async move { Ok::<u8, _>(40 + i) })
+                .await
+                .unwrap();
+            assert_eq!(ok, 40 + i);
+        }
+        let paced = guard
+            .fetch_book("https://hl.example", || async { Ok::<u8, _>(99) })
+            .await
+            .unwrap_err();
+        assert!(format!("{paced:#}").contains("rate budget"), "{paced:#}");
+        {
+            let map = guard.endpoints.lock().unwrap();
+            let entry = map.get("https://hl.example").unwrap();
+            assert_eq!(entry.consecutive_failures, 0);
+            assert!(entry.cooldown_until.is_none());
+            assert!(!entry.probe_in_flight);
+        }
+
+        // 5. Real reqwest HTTP 404 / JSON decode errors must NOT trip venue-wide cooldown,
+        //    whereas HTTP 502 MUST trip it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for reply in [
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let r404 = guard
+            .fetch_book(&base, || async {
+                client
+                    .get(format!("{base}/missing"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                Ok::<u8, anyhow::Error>(1)
+            })
+            .await;
+        assert!(r404.is_err());
+        assert_eq!(
+            guard
+                .endpoints
+                .lock()
+                .unwrap()
+                .get(&base)
+                .unwrap()
+                .consecutive_failures,
+            0,
+            "single-market HTTP 404 must not trip endpoint breaker"
+        );
+        let r_decode = guard
+            .fetch_book(&base, || async {
+                let _parsed: u64 = client
+                    .get(format!("{base}/null"))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                Ok::<u8, anyhow::Error>(1)
+            })
+            .await;
+        assert!(r_decode.is_err());
+        assert_eq!(
+            guard
+                .endpoints
+                .lock()
+                .unwrap()
+                .get(&base)
+                .unwrap()
+                .consecutive_failures,
+            0,
+            "single-market JSON decode error must not trip endpoint breaker"
+        );
+        let r502 = guard
+            .fetch_book(&base, || async {
+                client
+                    .get(format!("{base}/down"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                Ok::<u8, anyhow::Error>(1)
+            })
+            .await;
+        assert!(r502.is_err());
+        assert_eq!(
+            guard
+                .endpoints
+                .lock()
+                .unwrap()
+                .get(&base)
+                .unwrap()
+                .consecutive_failures,
+            1,
+            "HTTP 502 must trip endpoint breaker"
+        );
+
+        // 6. Quiet decay resets stale failure count on cancelled probe drop.
+        {
+            let mut map = guard.endpoints.lock().unwrap();
+            let entry = map.get_mut(&base).unwrap();
+            entry.consecutive_failures = 4;
+            entry.last_failure_at =
+                Some(Instant::now() - REST_BOOK_QUIET_DECAY - Duration::from_secs(1));
+            entry.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+            entry.tokens = REST_BOOK_BURST_TOKENS;
+            entry.probe_in_flight = false;
+        }
+        {
+            let mut guard_drop = ProbeInFlightGuard {
+                guard: &guard,
+                endpoint: base.clone(),
+                armed: true,
+            };
+            guard_drop.armed = true;
+        }
+        assert_eq!(
+            guard
+                .endpoints
+                .lock()
+                .unwrap()
+                .get(&base)
+                .unwrap()
+                .consecutive_failures,
+            1,
+            "stale failure streak >60s must decay before incrementing on probe cancel"
         );
     }
 }

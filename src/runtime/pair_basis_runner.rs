@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
+const MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES: u32 = 14;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 
@@ -244,6 +245,7 @@ where
     let mut reconcile_retry_after: Option<Instant> = None;
     let mut last_snapshot = started;
     let mut consecutive_reconcile_err: u32 = 0;
+    let mut consecutive_hard_reconcile_err: u32 = 0;
     let mut consecutive_step_err: u32 = 0;
 
     // Main loop NEVER early-returns via `?` so fail-closed shutdown ALWAYS executes.
@@ -334,6 +336,7 @@ where
                     reconcile_retry_after = None;
                     last_reconcile = Instant::now();
                     consecutive_reconcile_err = 0;
+                    consecutive_hard_reconcile_err = 0;
                     last_equity = pa.equity_usd + ha.equity_usd;
                     last_avail = pa.available_margin_usd + ha.available_margin_usd;
                     urgent_imbalance = coord.confirmed_unplanned_residual_since_ms().is_some();
@@ -341,21 +344,33 @@ where
                 Err(err) => {
                     consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
                     let err_str = format!("{err:#}");
-                    let rl = crate::runtime::venue_port::looks_like_rate_limit(&err_str);
-                    let retry_ms = crate::runtime::venue_port::transient_error_backoff_ms(
-                        consecutive_reconcile_err,
-                        rl,
-                    );
+                    let transient =
+                        crate::runtime::venue_port::looks_like_transient_outage(&err_str);
+                    if !transient {
+                        consecutive_hard_reconcile_err =
+                            consecutive_hard_reconcile_err.saturating_add(1);
+                    }
+                    let retry_ms = if transient {
+                        crate::runtime::venue_port::outage_backoff_ms(consecutive_reconcile_err)
+                    } else {
+                        crate::runtime::venue_port::transient_error_backoff_ms(
+                            consecutive_reconcile_err,
+                            false,
+                        )
+                    };
                     reconcile_retry_after = Some(Instant::now() + Duration::from_millis(retry_ms));
                     tracing::warn!(
                         pair_id = %cfg.pair_id,
                         consecutive_reconcile_err,
+                        consecutive_hard_reconcile_err,
+                        transient_outage = transient,
                         retry_ms,
                         error = %err_str,
                         "periodic account reconciliation failed"
                     );
                     if coord.is_halted()
-                        || consecutive_reconcile_err >= MAX_CONSECUTIVE_RECONCILE_FAILURES
+                        || consecutive_hard_reconcile_err >= MAX_CONSECUTIVE_RECONCILE_FAILURES
+                        || consecutive_reconcile_err >= MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES
                     {
                         emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
                         break format!("reconcile_halt:{err}");

@@ -2,11 +2,14 @@
 //! immediate yield on confirmed unplanned residuals.
 
 use super::PortfolioLiveSlotReport;
-use super::telemetry::{PortfolioTelemetry, looks_like_rate_limit, transient_error_backoff_ms};
+use super::telemetry::{
+    PortfolioTelemetry, looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms,
+    transient_error_backoff_ms,
+};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::VenuePort;
 use crate::strategy::pair_basis::{PairBasisCoordinator, fresh_monotonic_fence};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// True when at least one slot requires authoritative reconcile verification and neither of its
@@ -42,6 +45,59 @@ pub(super) fn clear_retry_backoff_for_confirmed_residuals<P: VenuePort, H: Venue
     }
 }
 
+/// Group venues that share a single upstream API outage domain (all Hyperliquid DEXs share
+/// `api.hyperliquid.xyz`) so staggered cooldown expiries across `hyperliquid`/`trade_xyz`/
+/// `entropy` cannot double-count a single gateway outage and burn the 14-strike budget early.
+pub(super) fn outage_domain(venue: &'static str) -> &'static str {
+    match venue {
+        "hyperliquid" | "trade_xyz" | "entropy" => "hyperliquid_family",
+        other => other,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DomainReconcileStreak {
+    pub(super) total: u32,
+    pub(super) hard: u32,
+    pub(super) next_transient_count_after_ms: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ReconcileErrorStreak {
+    pub(super) domains: BTreeMap<&'static str, DomainReconcileStreak>,
+}
+
+impl ReconcileErrorStreak {
+    pub(super) fn max_total(&self) -> u32 {
+        self.domains.values().map(|d| d.total).max().unwrap_or(0)
+    }
+
+    pub(super) fn max_hard(&self) -> u32 {
+        self.domains.values().map(|d| d.hard).max().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_clear(&self) -> bool {
+        self.domains.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReconcileFailureLimits {
+    pub(super) hard: u32,
+    pub(super) transient: u32,
+}
+
+impl ReconcileFailureLimits {
+    pub(super) const fn new(hard: u32, transient: u32) -> Self {
+        Self {
+            hard,
+            transient: if transient < hard { hard } else { transient },
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
     portfolio_id: &str,
@@ -54,23 +110,116 @@ pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
     rec_now: u64,
     max_consecutive_reconcile_failures: u32,
 ) -> Result<bool, String> {
-    if let Some(err_str) = step.first_err {
-        *consecutive_reconcile_err = consecutive_reconcile_err.saturating_add(1);
-        if !telemetry.any_slot_uncooled(coords, rec_now) {
-            *extra_backoff_ms = (*extra_backoff_ms).max(transient_error_backoff_ms(
-                *consecutive_reconcile_err,
-                step.rate_limited,
-            ));
+    let mut streak = ReconcileErrorStreak::default();
+    if *consecutive_reconcile_err > 0 {
+        for &domain in step.failed_domains.keys() {
+            streak.domains.insert(
+                domain,
+                DomainReconcileStreak {
+                    total: *consecutive_reconcile_err,
+                    hard: 0,
+                    next_transient_count_after_ms: 0,
+                },
+            );
         }
+        if streak.domains.is_empty() {
+            streak.domains.insert(
+                "hyperliquid_family",
+                DomainReconcileStreak {
+                    total: *consecutive_reconcile_err,
+                    hard: 0,
+                    next_transient_count_after_ms: 0,
+                },
+            );
+        }
+    }
+    let res = handle_completed_reconcile_step_with_limits(
+        portfolio_id,
+        step,
+        coords,
+        telemetry,
+        portfolio_daily_loss,
+        &mut streak,
+        extra_backoff_ms,
+        rec_now,
+        ReconcileFailureLimits::new(
+            max_consecutive_reconcile_failures,
+            max_consecutive_reconcile_failures,
+        ),
+    );
+    *consecutive_reconcile_err = streak.max_total();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_completed_reconcile_step_with_limits<P: VenuePort, H: VenuePort>(
+    portfolio_id: &str,
+    step: ReconcileSweepStep,
+    coords: &[PairBasisCoordinator<P, H>],
+    telemetry: &mut PortfolioTelemetry,
+    portfolio_daily_loss: &mut DailyLossGuard,
+    reconcile_err_streak: &mut ReconcileErrorStreak,
+    extra_backoff_ms: &mut u64,
+    rec_now: u64,
+    limits: ReconcileFailureLimits,
+) -> Result<bool, String> {
+    // Clear any domain whose slots have all cleanly reconciled (zero pending slots on that domain).
+    reconcile_err_streak.domains.retain(|&domain, _| {
+        step.failed_domains.contains_key(domain)
+            || coords.iter().any(|c| {
+                c.has_pending_position_confirmation()
+                    && (outage_domain(c.config().primary.venue.as_str()) == domain
+                        || outage_domain(c.config().hedge.venue.as_str()) == domain)
+            })
+    });
+
+    if let Some(err_str) = step.first_err {
+        let mut worst_domain_total = 0_u32;
+        for (&domain, &saw_hard) in &step.failed_domains {
+            let entry = reconcile_err_streak.domains.entry(domain).or_default();
+            if saw_hard {
+                entry.total = entry.total.saturating_add(1);
+                entry.hard = entry.hard.saturating_add(1);
+            } else if rec_now >= entry.next_transient_count_after_ms {
+                entry.total = entry.total.saturating_add(1);
+                let bo = outage_backoff_ms(entry.total);
+                entry.next_transient_count_after_ms = rec_now.saturating_add(bo);
+            }
+            worst_domain_total = worst_domain_total.max(entry.total);
+        }
+        if step.failed_domains.is_empty() {
+            let entry = reconcile_err_streak.domains.entry("unknown").or_default();
+            entry.total = entry.total.saturating_add(1);
+            if !step.transient_outage {
+                entry.hard = entry.hard.saturating_add(1);
+            }
+            worst_domain_total = entry.total;
+        }
+        if !telemetry.any_slot_uncooled(coords, rec_now) {
+            let bo = if step.transient_outage {
+                outage_backoff_ms(worst_domain_total)
+            } else {
+                transient_error_backoff_ms(worst_domain_total, step.rate_limited)
+            };
+            *extra_backoff_ms = (*extra_backoff_ms).max(bo);
+        }
+        let max_total = reconcile_err_streak.max_total();
+        let max_hard = reconcile_err_streak.max_hard();
         tracing::warn!(
             portfolio_id,
-            consecutive_reconcile_err = *consecutive_reconcile_err,
+            consecutive_reconcile_err = max_total,
+            consecutive_hard_reconcile_err = max_hard,
+            transient_outage = step.transient_outage,
             rate_limited = step.rate_limited,
             backoff_ms = *extra_backoff_ms,
             error = %err_str,
             "pair_basis_portfolio reconcile error"
         );
-        if *consecutive_reconcile_err >= max_consecutive_reconcile_failures {
+        if reconcile_err_streak
+            .domains
+            .values()
+            .any(|d| d.hard >= limits.hard || d.total >= limits.transient)
+        {
             return Err(format!("reconcile_halt:{err_str}"));
         }
         return Ok(false);
@@ -79,7 +228,7 @@ pub(super) fn handle_completed_reconcile_step<P: VenuePort, H: VenuePort>(
         .iter()
         .any(PairBasisCoordinator::has_pending_position_confirmation)
     {
-        *consecutive_reconcile_err = 0;
+        reconcile_err_streak.domains.clear();
     }
     if let Err(err) =
         portfolio_daily_loss.check(telemetry.total_equity_usd(), utc_day_from_ms(rec_now))
@@ -99,6 +248,7 @@ pub(super) struct ReconcileLoopTick {
     pub(super) resumed_clean_completion: bool,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_reconcile_if_due<P, H, F, S>(
     portfolio_id: &str,
@@ -112,6 +262,66 @@ pub(super) async fn run_reconcile_if_due<P, H, F, S>(
     consecutive_reconcile_err: &mut u32,
     extra_backoff_ms: &mut u64,
     max_consecutive_reconcile_failures: u32,
+    sample_now: F,
+    should_stop: S,
+) -> Result<ReconcileLoopTick, String>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut() -> u64,
+    S: FnMut() -> bool,
+{
+    let mut streak = ReconcileErrorStreak::default();
+    if *consecutive_reconcile_err > 0 {
+        for c in coords.iter() {
+            if c.has_pending_position_confirmation() {
+                streak.domains.insert(
+                    outage_domain(c.config().primary.venue.as_str()),
+                    DomainReconcileStreak {
+                        total: *consecutive_reconcile_err,
+                        hard: 0,
+                        next_transient_count_after_ms: 0,
+                    },
+                );
+            }
+        }
+    }
+    let res = run_reconcile_if_due_with_limits(
+        portfolio_id,
+        reconcile_sweep,
+        coords,
+        telemetry,
+        portfolio_daily_loss,
+        slot_retry_after_ms,
+        last_reconcile,
+        reconcile_interval_ms,
+        &mut streak,
+        extra_backoff_ms,
+        ReconcileFailureLimits::new(
+            max_consecutive_reconcile_failures,
+            max_consecutive_reconcile_failures,
+        ),
+        sample_now,
+        should_stop,
+    )
+    .await;
+    *consecutive_reconcile_err = streak.max_total();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_reconcile_if_due_with_limits<P, H, F, S>(
+    portfolio_id: &str,
+    reconcile_sweep: &mut ReconcileSweepState,
+    coords: &mut [PairBasisCoordinator<P, H>],
+    telemetry: &mut PortfolioTelemetry,
+    portfolio_daily_loss: &mut DailyLossGuard,
+    slot_retry_after_ms: &mut [u64],
+    last_reconcile: &mut Instant,
+    reconcile_interval_ms: u64,
+    reconcile_err_streak: &mut ReconcileErrorStreak,
+    extra_backoff_ms: &mut u64,
+    limits: ReconcileFailureLimits,
     mut sample_now: F,
     should_stop: S,
 ) -> Result<ReconcileLoopTick, String>
@@ -157,16 +367,16 @@ where
         let queried_any = step.queried_any;
         let had_err = step.first_err.is_some();
         let rec_now = sample_now();
-        let handled = handle_completed_reconcile_step(
+        let handled = handle_completed_reconcile_step_with_limits(
             portfolio_id,
             step,
             coords,
             telemetry,
             portfolio_daily_loss,
-            consecutive_reconcile_err,
+            reconcile_err_streak,
             extra_backoff_ms,
             rec_now,
-            max_consecutive_reconcile_failures,
+            limits,
         )?;
         resumed_clean_completion = handled || (ready_pending && queried_any && !had_err);
     }
@@ -191,8 +401,10 @@ pub(super) struct ReconcileSweepState {
     pending_only: bool,
     queried_any: bool,
     failed_venues: BTreeSet<&'static str>,
+    failed_domains: BTreeMap<&'static str, bool>,
     first_err: Option<String>,
     rate_limited: bool,
+    hard_err: bool,
     last_verify_fence: Option<Instant>,
 }
 
@@ -205,6 +417,8 @@ pub(super) struct ReconcileSweepStep {
     pub(super) urgent_imbalance: bool,
     pub(super) first_err: Option<String>,
     pub(super) rate_limited: bool,
+    pub(super) transient_outage: bool,
+    pub(super) failed_domains: BTreeMap<&'static str, bool>,
     pub(super) halted: bool,
 }
 
@@ -289,8 +503,10 @@ impl ReconcileSweepState {
             self.pending_only = start_pending_only;
             self.queried_any = false;
             self.failed_venues.clear();
+            self.failed_domains.clear();
             self.first_err = None;
             self.rate_limited = false;
+            self.hard_err = false;
             0
         };
         let mut urgent_imbalance = false;
@@ -347,21 +563,21 @@ impl ReconcileSweepState {
                     let slot_now = sample_now();
                     let detail = format!("{err:#}");
                     let lower = detail.to_ascii_lowercase();
+                    let is_hard = !looks_like_transient_outage(&lower);
                     self.rate_limited |= looks_like_rate_limit(&lower);
+                    self.hard_err |= is_hard;
                     let _ = telemetry.record_pair_error(pv, hv, &detail, slot_now);
                     let p_hit = lower.contains(pv) || lower.contains("primary");
                     let h_hit = lower.contains(hv) || lower.contains("hedge");
-                    match (p_hit, h_hit) {
-                        (true, false) => {
-                            self.failed_venues.insert(pv);
-                        }
-                        (false, true) => {
-                            self.failed_venues.insert(hv);
-                        }
-                        _ => {
-                            self.failed_venues.insert(pv);
-                            self.failed_venues.insert(hv);
-                        }
+                    let implicated: &[&'static str] = match (p_hit, h_hit) {
+                        (true, false) => &[pv],
+                        (false, true) => &[hv],
+                        _ => &[pv, hv],
+                    };
+                    for &v in implicated {
+                        self.failed_venues.insert(v);
+                        let dom = self.failed_domains.entry(outage_domain(v)).or_insert(false);
+                        *dom |= is_hard;
                     }
                     if self.first_err.is_none() {
                         self.first_err = Some(format!("{}:{detail}", coords[cur].config().pair_id));
@@ -381,14 +597,19 @@ impl ReconcileSweepState {
             let pending_only = std::mem::take(&mut self.pending_only);
             let queried_any = std::mem::take(&mut self.queried_any);
             self.failed_venues.clear();
+            let failed_domains = std::mem::take(&mut self.failed_domains);
+            let first_err = self.first_err.take();
+            let hard_err = std::mem::take(&mut self.hard_err);
             ReconcileSweepStep {
                 resumed,
                 pending_only,
                 queried_any,
                 completed: true,
                 urgent_imbalance,
-                first_err: self.first_err.take(),
+                transient_outage: first_err.is_some() && !hard_err,
+                first_err,
                 rate_limited: std::mem::take(&mut self.rate_limited),
+                failed_domains,
                 halted: false,
             }
         } else {
@@ -399,8 +620,10 @@ impl ReconcileSweepState {
                 queried_any: self.queried_any,
                 completed: false,
                 urgent_imbalance,
+                transient_outage: self.first_err.is_some() && !self.hard_err,
                 first_err: self.first_err.clone(),
                 rate_limited: self.rate_limited,
+                failed_domains: self.failed_domains.clone(),
                 halted,
             }
         }

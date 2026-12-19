@@ -60,6 +60,7 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 
 const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
+const MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES: u32 = 14;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 
@@ -376,7 +377,7 @@ where
     let started = Instant::now();
     let mut last_reconcile = started;
     let mut last_heartbeat = started;
-    let mut consecutive_reconcile_err = 0_u32;
+    let mut reconcile_err_streak = reconcile::ReconcileErrorStreak::default();
     let mut consecutive_step_err = 0_u32;
     let mut slot_retry_after_ms = vec![0_u64; coords.len()];
     let mut reconcile_sweep = reconcile::ReconcileSweepState::with_initial_fence(account_fence);
@@ -423,6 +424,7 @@ where
         let mut tick_had_err = false;
         let mut tick_systemic_err = false;
         let mut tick_rate_limited = false;
+        let mut tick_transient_outage = false;
         let mut halted_reason: Option<String> = None;
         let mut urgent_reservice = false;
         let mut residual_retry_yield = false;
@@ -552,6 +554,7 @@ where
                     }
                     let err_str = format!("{err:#}");
                     tick_rate_limited |= telemetry::looks_like_rate_limit(&err_str);
+                    tick_transient_outage |= telemetry::looks_like_transient_outage(&err_str);
                     let venue_bo = telemetry.record_pair_error(p_venue, h_venue, &err_str, now_ms);
                     let still_residual = coords[idx]
                         .confirmed_unplanned_residual_since_ms()
@@ -589,8 +592,11 @@ where
                 break "step_error_limit".to_owned();
             }
             if all_cooled {
-                extra_backoff_ms =
-                    telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited);
+                extra_backoff_ms = if tick_transient_outage {
+                    telemetry::outage_backoff_ms(consecutive_step_err)
+                } else {
+                    telemetry::transient_error_backoff_ms(consecutive_step_err, tick_rate_limited)
+                };
             }
         } else if !tick_had_err && tick_ran_any_slot {
             consecutive_step_err = 0;
@@ -603,7 +609,7 @@ where
                 resumed_clean_completion: false,
             }
         } else {
-            match reconcile::run_reconcile_if_due(
+            match reconcile::run_reconcile_if_due_with_limits(
                 portfolio_id,
                 &mut reconcile_sweep,
                 &mut coords,
@@ -612,9 +618,12 @@ where
                 &mut slot_retry_after_ms,
                 &mut last_reconcile,
                 opts.reconcile_interval_ms,
-                &mut consecutive_reconcile_err,
+                &mut reconcile_err_streak,
                 &mut extra_backoff_ms,
-                MAX_CONSECUTIVE_RECONCILE_FAILURES,
+                reconcile::ReconcileFailureLimits::new(
+                    MAX_CONSECUTIVE_RECONCILE_FAILURES,
+                    MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES,
+                ),
                 || SystemClock.now_unix_ms(),
                 || shutdown.is_triggered(),
             )
@@ -758,6 +767,9 @@ pub async fn run_portfolio_live_canary(
     res
 }
 
+#[cfg(test)]
+#[path = "pair_basis_portfolio_outage_tests.rs"]
+mod outage_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_prod_readiness_tests.rs"]
 mod prod_readiness_tests;

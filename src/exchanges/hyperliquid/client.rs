@@ -34,6 +34,10 @@ impl HyperliquidInfo {
         })
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_url(mut self, base_url: String) -> Self {
         self.client = Client::builder()

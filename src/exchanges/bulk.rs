@@ -130,6 +130,10 @@ impl BulkInfo {
         })
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.api_base
+    }
+
     pub async fn markets(&self) -> Result<Vec<Market>> {
         self.get("/exchangeInfo", &[]).await
     }

@@ -14,8 +14,8 @@ use super::super::{
     VenueOrderStatus, VenuePort,
 };
 use super::{
-    TtlAccountCache, VerificationReads, classify_arcus_order_lookup, env_val, hydrate_spec_sizing,
-    quantize_qty_for_step,
+    SHARED_REST_BOOK_GUARD, TtlAccountCache, VerificationReads, classify_arcus_order_lookup,
+    env_val, hydrate_spec_sizing, quantize_qty_for_step,
 };
 use crate::exchanges::arcus::{
     Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, ExecutionError as ArcusExecErr,
@@ -588,7 +588,9 @@ impl VenuePort for ArcusLivePort {
         {
             return Ok(book);
         }
-        let book = self.info.bbo(&self.spec.market).await?;
+        let book = SHARED_REST_BOOK_GUARD
+            .fetch_book(self.info.base_url(), || self.info.bbo(&self.spec.market))
+            .await?;
         let bid = book.best_bid.context("Arcus BBO missing bid")?;
         let ask = book.best_ask.context("Arcus BBO missing ask")?;
         let source_ms = if book.timestamp > 10_000_000_000_000 {

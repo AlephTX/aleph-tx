@@ -1,8 +1,8 @@
 //! Live [`VenuePort`] adapter backed by BULK Exchange (`BulkInfo` + optional signed `BulkTrading`).
 
 use super::{
-    TtlAccountCache, VerificationReads, env_val, hydrate_spec_sizing, quantize_price_for_tick,
-    quantize_qty_for_step,
+    SHARED_REST_BOOK_GUARD, TtlAccountCache, VerificationReads, env_val, hydrate_spec_sizing,
+    quantize_price_for_tick, quantize_qty_for_step,
 };
 use crate::exchanges::bulk::{
     BulkFullAccount, BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus,
@@ -312,7 +312,9 @@ impl VenuePort for BulkLivePort {
         {
             return Ok(book);
         }
-        let bbo = self.info.bbo(&self.spec.market).await?;
+        let bbo = SHARED_REST_BOOK_GUARD
+            .fetch_book(self.info.base_url(), || self.info.bbo(&self.spec.market))
+            .await?;
         let bid = bbo.bid.context("BULK BBO missing bid")?;
         let ask = bbo.ask.context("BULK BBO missing ask")?;
         NormalizedLegBook::from_l1(bbo.timestamp_ms, now_ms, bid.px, bid.sz, ask.px, ask.sz)

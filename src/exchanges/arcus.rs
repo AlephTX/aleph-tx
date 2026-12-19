@@ -87,6 +87,10 @@ impl ArcusInfo {
         })
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub async fn bbo(&self, market: &str) -> Result<Book> {
         ensure!(
             !market.is_empty()

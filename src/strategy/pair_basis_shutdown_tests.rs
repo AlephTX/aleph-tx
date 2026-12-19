@@ -643,7 +643,7 @@ async fn p0_4_flatten_for_shutdown_flattens_hedge_even_when_primary_uncertain_an
 }
 
 #[tokio::test]
-async fn flatten_for_shutdown_flattens_healthy_hedge_when_primary_account_query_fails() {
+async fn flatten_for_shutdown_preserves_balanced_hedge_when_primary_account_query_fails() {
     let t0 = 1_700_000_000_000_u64;
     let primary = spec(VenueKind::TradeXyz, "xyz:NVDA");
     let hedge = spec(VenueKind::Entropy, "io:NVDA");
@@ -662,12 +662,14 @@ async fn flatten_for_shutdown_flattens_healthy_hedge_when_primary_account_query_
     coord
         .core
         .reconcile_positions(Decimal::new(2, 1), Decimal::new(-2, 1), t0, t0, t0);
-    // Primary fetch_account fails -> flatten_for_shutdown returns Err AND halts,
-    // yet MUST STILL flatten the healthy Hedge leg instead of abandoning it!
+    // Primary fetch_account fails while both legs hold a balanced opposite-sign hedge ->
+    // flatten_for_shutdown returns Err AND halts, and MUST preserve the healthy Hedge leg
+    // instead of creating naked directional exposure on the unreachable Primary venue.
     assert!(coord.flatten_for_shutdown(t0).await.is_err());
     assert!(coord.is_halted());
-    assert_eq!(h.position(), Decimal::ZERO);
-    assert_eq!(coord.core().inv_hedge(), Decimal::ZERO);
+    assert_eq!(h.position(), Decimal::new(-2, 1));
+    assert!(h.submitted_orders().is_empty());
+    assert_eq!(coord.core().inv_hedge(), Decimal::new(-2, 1));
     assert_eq!(coord.core().inv_primary(), Decimal::new(2, 1));
 }
 

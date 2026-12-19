@@ -11,9 +11,9 @@ use super::super::{
     VenueOrderResult, VenueOrderStatus, VenuePort,
 };
 use super::{
-    LiveVenuePort, classify_hl_exec_status_for_tif, classify_hl_order_lookup,
-    classify_hl_order_lookup_with_fill_px_policy, derive_hl_cloid, env_val, hydrate_spec_sizing,
-    parse_hl_market_position,
+    LiveVenuePort, SHARED_REST_BOOK_GUARD, classify_hl_exec_status_for_tif,
+    classify_hl_order_lookup, classify_hl_order_lookup_with_fill_px_policy, derive_hl_cloid,
+    env_val, hydrate_spec_sizing, parse_hl_market_position,
 };
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, CancelAction, CancelByCloidAction, CancelByCloidWire,
@@ -564,7 +564,11 @@ impl VenuePort for HyperliquidLivePort {
         {
             return Ok(book);
         }
-        let book = self.info.l2_book(&self.spec.market).await?;
+        let book = SHARED_REST_BOOK_GUARD
+            .fetch_book(self.info.base_url(), || {
+                self.info.l2_book(&self.spec.market)
+            })
+            .await?;
         Ok(NormalizedLegBook {
             source_ms: book.bbo.timestamp_ms,
             receipt_ms: now_ms,

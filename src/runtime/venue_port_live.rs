@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, time::Instant};
-use verification::{TtlAccountCache, VerificationReads};
+use verification::{SHARED_REST_BOOK_GUARD, TtlAccountCache, VerificationReads};
 
 /// Parse one or more `KEY=VALUE` `.env` files into a merged map without printing secret values.
 pub fn load_env_files(paths: &[String]) -> Result<BTreeMap<String, String>> {

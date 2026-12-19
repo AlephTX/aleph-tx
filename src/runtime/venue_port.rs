@@ -44,11 +44,65 @@ pub(crate) fn quantize_price_for_tick(px: Decimal, tick: Decimal, is_buy: bool) 
 
 /// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
 pub(crate) fn looks_like_rate_limit(msg: &str) -> bool {
+    crate::order_budget::looks_like_rate_limit_error(msg) || msg.contains("(429")
+}
+
+/// True when `lower` (already ASCII-lowercased) contains an explicit HTTP status label in `500..600`
+/// (including Cloudflare 520–530 origin outage codes) or `408` Request Timeout.
+fn mentions_transient_http_status(lower: &str) -> bool {
+    for prefix in ["http ", "status server error (", "status client error ("] {
+        for tail in lower.split(prefix).skip(1) {
+            let digits = tail
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            if digits.len() == 3
+                && let Ok(code) = digits.parse::<u16>()
+                && (code == 408 || (500..600).contains(&code))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect transient exchange/transport outage errors (429, 408, HTTP 5xx including Cloudflare
+/// 520–530, timeouts, connection resets) so reconciliation and REST book fallbacks back off
+/// gracefully instead of hair-trigger halting during routine exchange gateway blips, while
+/// hard/auth/schema errors still fail fast.
+pub(crate) fn looks_like_transient_outage(msg: &str) -> bool {
+    if looks_like_rate_limit(msg) {
+        return true;
+    }
     let lower = msg.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("too many requests")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
+    if mentions_transient_http_status(&lower) {
+        return true;
+    }
+    [
+        "500 internal",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "timeout",
+        "timed out",
+        "connection failed",
+        "connection reset",
+        "connection error",
+        "connection closed before message completed",
+        "error reading a body from connection",
+        "error sending request",
+        "broken pipe",
+        "unexpected eof",
+        "temporarily unavailable",
+        "goaway",
+        "http2 error",
+        "dns error",
+        "network unreachable",
+        "rest book fallback cooling down",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Shared exponential backoff (`2s -> 4s -> 8s -> 15s` on 429; `250ms -> 500ms -> 1s -> ... -> 15s`
@@ -60,27 +114,38 @@ pub(crate) fn transient_error_backoff_ms(consecutive_errs: u32, rate_limited: bo
     base.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_MS)
 }
 
+/// Non-regressive exponential backoff for venue-level 429 / HTTP 5xx / transport outages
+/// (`2s -> 4s -> 8s -> 15s -> 30s`).
+pub(crate) fn outage_backoff_ms(consecutive_errs: u32) -> u64 {
+    match consecutive_errs {
+        0 | 1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        4 => 15_000,
+        _ => 30_000,
+    }
+}
+
 /// Only a fixed category or validated numeric HTTP status may cross the private
 /// account boundary. Exchange errors can contain credentials, account URLs or bodies.
 pub(crate) fn verification_error(err: &anyhow::Error) -> String {
     let detail = format!("{err:#}");
     let http = err.downcast_ref::<reqwest::Error>();
-    if http.and_then(reqwest::Error::status) == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
-        || looks_like_rate_limit(&detail)
-    {
+    if let Some(status) = http.and_then(reqwest::Error::status) {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return "account verification rate limited (HTTP 429)".into();
+        }
+        return format!("account verification HTTP {}", status.as_u16());
+    }
+    if looks_like_rate_limit(&detail) {
         return "account verification rate limited (HTTP 429)".into();
     }
-    let status = http
-        .and_then(reqwest::Error::status)
-        .map(|s| s.as_u16())
-        .or_else(|| {
-            detail.split("HTTP ").skip(1).find_map(|tail| {
-                let code = tail.split(|c: char| !c.is_ascii_digit()).next()?;
-                code.parse::<u16>()
-                    .ok()
-                    .filter(|n| code.len() == 3 && (400..600).contains(n))
-            })
-        });
+    let status = detail.split("HTTP ").skip(1).find_map(|tail| {
+        let code = tail.split(|c: char| !c.is_ascii_digit()).next()?;
+        code.parse::<u16>()
+            .ok()
+            .filter(|n| code.len() == 3 && (400..600).contains(n))
+    });
     if let Some(status) = status {
         return format!("account verification HTTP {status}");
     }
@@ -95,7 +160,14 @@ pub(crate) fn verification_error(err: &anyhow::Error) -> String {
         || lower.contains("json")
     {
         "account verification JSON decode failed"
-    } else if http.is_some_and(reqwest::Error::is_connect) || lower.contains("connection failed") {
+    } else if http.is_some_and(|e| e.is_connect() || e.is_request() || e.is_body())
+        || lower.contains("connection failed")
+        || lower.contains("connection reset")
+        || lower.contains("connection error")
+        || lower.contains("http2 error")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+    {
         "account verification connection failed"
     } else if lower.contains("page reached its limit") {
         "account verification page reached its limit"

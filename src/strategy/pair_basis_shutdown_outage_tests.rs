@@ -1,0 +1,480 @@
+use super::{PairBasisCoordinator, safe_single_leg_flatten_qty};
+use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
+use crate::runtime::venue_port::{
+    BeforeSend, VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
+    VenuePort,
+};
+use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::pair_basis::PairBasisConfig;
+use aleph_domain::JournalNs;
+use aleph_exec::journal::ExecutionJournal;
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const T0: u64 = 1_700_000_000_000;
+
+fn spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
+    VenueMarketSpec {
+        venue,
+        market: market.to_owned(),
+        asset_class: "equity".to_owned(),
+        tier: "growth_mode".to_owned(),
+        settlement_currency: Some("USDC".to_owned()),
+        maker_fee_bps: 0.30,
+        taker_fee_bps: 0.90,
+        maker_delay_ms: 0,
+        taker_delay_ms: 0,
+        step_size: Decimal::new(1, 2),
+        min_order_size: Decimal::new(1, 2),
+        min_order_notional_usd: 10.0,
+        shm_exchange_id: None,
+        shm_symbol_id: None,
+    }
+}
+
+fn book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
+    NormalizedLegBook::from_l1(
+        ts,
+        ts,
+        bid.parse().unwrap(),
+        Decimal::new(50, 0),
+        ask.parse().unwrap(),
+        Decimal::new(50, 0),
+    )
+    .unwrap()
+}
+
+fn cfg_for(pair_id: &str, primary: VenueMarketSpec, hedge: VenueMarketSpec) -> PairBasisConfig {
+    PairBasisConfig {
+        pair_id: pair_id.to_owned(),
+        primary,
+        hedge,
+        entry_bp: 10.0,
+        exit_bp: 0.0,
+        max_entry_bp: 80.0,
+        persist_ms: 0,
+        post_trade_refresh_lock: false,
+        clip_usd: 20.0,
+        max_notional_usd: 40.0,
+        max_order_usd: 20.0,
+        max_total_notional_usd: 40.0,
+        max_hold_ms: 3_600_000,
+        max_book_age_ms: 5_000,
+        max_venue_clock_skew_ms: 5_000,
+        slippage_bps: 8.0,
+        orphan_unwind_slippage_bps: 25.0,
+        daily_loss_limit_pct: 0.05,
+        first_leg_override: None,
+        dual_taker_required: true,
+        cross_stablecoin_max_depeg_bps: 30.0,
+        cross_stablecoin_max_fx_age_ms: 60_000,
+        dry_run: false,
+        shm_bbo_path: None,
+        shm_depth_path: None,
+        leg1_edge_bounded_min_net_bps: None,
+        passive_exit_wait_ms: 0,
+        passive_exit_improve_inside_spread: false,
+        passive_exit_cancel_edge_floor_bps: 0.5,
+        passive_exit_ioc_bypass_edge_bp: None,
+        passive_exit_disable_during_us_rth: false,
+        orphan_unwind_cooldown_ms: 0,
+        exit_taper_start_ms: None,
+        exit_taper_floor_bp: None,
+        timeout_exit_min_edge_bp: None,
+        spread_cost_entry_coeff: 0.0,
+        toxicity_guard: Default::default(),
+    }
+}
+
+struct FailBookOrSubmitPort {
+    inner: SimVenuePort,
+    fail_book: Arc<AtomicBool>,
+    fail_pre_send: Arc<AtomicBool>,
+    book_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl VenuePort for FailBookOrSubmitPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.inner.spec()
+    }
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        self.book_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_book.load(Ordering::SeqCst) {
+            bail!("HTTP 502 Bad Gateway");
+        }
+        self.inner.fetch_book(now_ms).await
+    }
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        self.inner.fetch_account(now_ms).await
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        if self.fail_pre_send.load(Ordering::SeqCst) {
+            bail!("local signer failure before wire");
+        }
+        self.inner.submit_order(req).await
+    }
+    async fn submit_with_journal(
+        &self,
+        req: &VenueOrderReq,
+        before_send: &mut BeforeSend<'_>,
+    ) -> Result<VenueOrderResult> {
+        if self.fail_pre_send.load(Ordering::SeqCst) {
+            bail!("local signer failure before wire");
+        }
+        self.inner.submit_with_journal(req, before_send).await
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        self.inner.cancel_all().await
+    }
+}
+
+#[test]
+fn safe_single_leg_flatten_qty_truth_table() {
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    // Balanced opposite-sign hedges -> preserve 100%
+    assert_eq!(safe_single_leg_flatten_qty(d("-0.16"), d("0.16")), d("0"));
+    assert_eq!(safe_single_leg_flatten_qty(d("0.16"), d("-0.16")), d("0"));
+    // Under-hedged healthy leg -> preserve 100%
+    assert_eq!(safe_single_leg_flatten_qty(d("-0.10"), d("0.16")), d("0"));
+    // Excess on healthy leg -> flatten ONLY unhedged excess
+    assert_eq!(
+        safe_single_leg_flatten_qty(d("-0.30"), d("0.16")),
+        d("0.14")
+    );
+    assert_eq!(
+        safe_single_leg_flatten_qty(d("0.35"), d("-0.20")),
+        d("0.15")
+    );
+    // Unhedged (other leg flat) -> flatten full healthy leg
+    assert_eq!(safe_single_leg_flatten_qty(d("-0.16"), d("0")), d("0.16"));
+    // Same-sign double directional exposure -> flatten full healthy leg
+    assert_eq!(
+        safe_single_leg_flatten_qty(d("-0.16"), d("-0.16")),
+        d("0.16")
+    );
+    assert_eq!(safe_single_leg_flatten_qty(d("0.16"), d("0.05")), d("0.16"));
+    // Flat healthy leg -> 0
+    assert_eq!(safe_single_leg_flatten_qty(d("0"), d("0.16")), d("0"));
+}
+
+#[tokio::test]
+async fn incident_0933z_hl_502_outage_preserves_arcus_hedge_instead_of_creating_naked_exposure() {
+    let primary = spec(VenueKind::Arcus, "CBRS-USD");
+    let hedge = spec(VenueKind::TradeXyz, "xyz:CBRS");
+    let cfg = cfg_for("arcus_xyz_cbrs", primary.clone(), hedge.clone());
+    let p = SimVenuePort::new(primary, 100.0).unwrap();
+    let h = SimVenuePort::new(hedge, 100.0).unwrap();
+    p.set_book(book(T0, "142.50", "142.60"));
+    h.set_book(book(T0, "142.50", "142.60"));
+    p.set_position(Decimal::new(-16, 2));
+    h.set_position(Decimal::new(16, 2));
+    let mut coord =
+        PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 200.0, 20_000, None).unwrap();
+    coord
+        .core
+        .reconcile_positions(Decimal::new(-16, 2), Decimal::new(16, 2), T0, T0, T0);
+
+    // Exact 09:33Z replay: Arcus cancel+account succeed (-0.16), HL pre-cancel listing returns 502.
+    let (dispatched, res) = coord
+        .flatten_prepared_for_shutdown(
+            T0 + 1_000,
+            &(
+                Ok(0),
+                Err(anyhow::anyhow!("Hyperliquid pre-cancel listing")),
+            ),
+            &(
+                Ok(p.fetch_account(T0 + 1_000).await.unwrap()),
+                Err(anyhow::anyhow!("Hyperliquid DEX account verification")),
+            ),
+        )
+        .await;
+    assert!(!dispatched, "must NOT dispatch Arcus flatten into HL 502");
+    assert!(res.is_err());
+    assert!(coord.is_halted());
+    assert_eq!(p.position(), Decimal::new(-16, 2));
+    assert!(p.submitted_orders().is_empty());
+    assert_eq!(coord.core().inv_primary(), Decimal::new(-16, 2));
+    assert_eq!(coord.core().inv_hedge(), Decimal::new(16, 2));
+}
+
+#[tokio::test]
+async fn outage_shutdown_flattens_only_excess_on_healthy_leg_and_full_unhedged_or_same_sign() {
+    let primary = spec(VenueKind::Arcus, "MRNA-USD");
+    let hedge = spec(VenueKind::TradeXyz, "xyz:MRNA");
+
+    // 1. Excess unhedged short on Arcus (-0.30 vs HL +0.16): closes ONLY 0.14, keeping -0.16/+0.16.
+    {
+        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p.set_book(book(T0, "239.70", "239.80"));
+        p.set_position(Decimal::new(-30, 2));
+        h.set_position(Decimal::new(16, 2));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("excess_mrna", primary.clone(), hedge.clone()),
+            p.clone(),
+            h.clone(),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        coord
+            .core
+            .reconcile_positions(Decimal::new(-30, 2), Decimal::new(16, 2), T0, T0, T0);
+        let (dispatched, res) = coord
+            .flatten_prepared_for_shutdown(
+                T0 + 100,
+                &(Ok(0), Err(anyhow::anyhow!("HL 502"))),
+                &(
+                    Ok(p.fetch_account(T0 + 100).await.unwrap()),
+                    Err(anyhow::anyhow!("HL 502")),
+                ),
+            )
+            .await;
+        assert!(dispatched);
+        assert!(res.is_err());
+        assert_eq!(p.submitted_orders().len(), 1);
+        assert_eq!(p.submitted_orders()[0].qty, Decimal::new(14, 2));
+        assert_eq!(p.position(), Decimal::new(-16, 2));
+        assert_eq!(p.position() + h.position(), Decimal::ZERO);
+    }
+
+    // 2. Unhedged healthy leg (other leg locally flat) -> still flattens full 0.16 to 0.
+    // 3. Same-sign double directional exposure (-0.16 / -0.16) -> still flattens full 0.16 to 0.
+    for (name, other_local) in [
+        ("unhedged_flat", Decimal::ZERO),
+        ("same_sign", Decimal::new(-16, 2)),
+    ] {
+        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p.set_book(book(T0, "239.70", "239.80"));
+        p.set_position(Decimal::new(-16, 2));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for(name, primary.clone(), hedge.clone()),
+            p.clone(),
+            h.clone(),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        coord
+            .core
+            .reconcile_positions(Decimal::new(-16, 2), other_local, T0, T0, T0);
+        let (dispatched, res) = coord
+            .flatten_prepared_for_shutdown(
+                T0 + 100,
+                &(Ok(0), Err(anyhow::anyhow!("HL 502"))),
+                &(
+                    Ok(p.fetch_account(T0 + 100).await.unwrap()),
+                    Err(anyhow::anyhow!("HL 502")),
+                ),
+            )
+            .await;
+        assert!(dispatched, "{name}");
+        assert!(res.is_err(), "{name}");
+        assert_eq!(p.position(), Decimal::ZERO, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn dual_prep_ok_but_hedge_book_502_or_primary_reject_or_partial_fill_never_breaks_hedge() {
+    let primary = spec(VenueKind::Arcus, "AVGO-USD");
+    let hedge = spec(VenueKind::TradeXyz, "xyz:AVGO");
+
+    // 1. Both preps OK, Hedge fetch_book returns 502 -> NEITHER leg dispatched, hedge intact.
+    {
+        let p_sim = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h_sim = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p_sim.set_book(book(T0, "390.00", "390.10"));
+        h_sim.set_book(book(T0, "390.00", "390.10"));
+        p_sim.set_position(Decimal::new(-20, 2));
+        h_sim.set_position(Decimal::new(20, 2));
+        let p = FailBookOrSubmitPort {
+            inner: p_sim.clone(),
+            fail_book: Arc::new(AtomicBool::new(false)),
+            fail_pre_send: Arc::new(AtomicBool::new(false)),
+            book_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let h = FailBookOrSubmitPort {
+            inner: h_sim.clone(),
+            fail_book: Arc::new(AtomicBool::new(true)),
+            fail_pre_send: Arc::new(AtomicBool::new(false)),
+            book_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("avgo_book_502", primary.clone(), hedge.clone()),
+            p,
+            h,
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        assert!(coord.flatten_for_shutdown(T0).await.is_err());
+        assert!(coord.is_halted());
+        assert!(p_sim.submitted_orders().is_empty());
+        assert!(h_sim.submitted_orders().is_empty());
+        assert_eq!(p_sim.position() + h_sim.position(), Decimal::ZERO);
+    }
+
+    // 2. Both preps & books OK, Primary IOC Rejected (filled=0) -> Hedge MUST NOT flatten.
+    {
+        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p.set_book(book(T0, "390.00", "390.10"));
+        h.set_book(book(T0, "390.00", "390.10"));
+        p.set_position(Decimal::new(-20, 2));
+        h.set_position(Decimal::new(20, 2));
+        p.push_outcome(SimOrderOutcome::Reject("venue_reject".to_owned()));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("avgo_p_rej", primary.clone(), hedge.clone()),
+            p.clone(),
+            h.clone(),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        assert!(coord.flatten_for_shutdown(T0).await.is_err());
+        assert!(coord.is_halted());
+        assert_eq!(p.position(), Decimal::new(-20, 2));
+        assert_eq!(h.position(), Decimal::new(20, 2));
+        assert!(h.submitted_orders().is_empty());
+    }
+
+    // 3. Both preps & books OK, Primary PartialFill (0.08 of 0.20) with asymmetric Hedge (+0.35):
+    //    Hedge closes ONLY 0.23 (0.08 matching Primary fill + 0.15 excess), leaving -0.12 / +0.12.
+    {
+        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p.set_book(book(T0, "390.00", "390.10"));
+        h.set_book(book(T0, "390.00", "390.10"));
+        p.set_position(Decimal::new(-20, 2));
+        h.set_position(Decimal::new(35, 2));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::new(4, 1)));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("avgo_p_partial", primary.clone(), hedge.clone()),
+            p.clone(),
+            h.clone(),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        assert!(coord.flatten_for_shutdown(T0).await.is_err());
+        assert!(coord.is_halted());
+        assert_eq!(p.position(), Decimal::new(-12, 2));
+        assert_eq!(h.position(), Decimal::new(12, 2));
+        assert_eq!(h.submitted_orders().len(), 1);
+        assert_eq!(h.submitted_orders()[0].qty, Decimal::new(23, 2));
+        assert_eq!(p.position() + h.position(), Decimal::ZERO);
+    }
+
+    // 4. Journaled pre-send failure on Primary (no IntentPendingCreate written) -> Hedge preserved.
+    {
+        let dir = std::env::temp_dir().join(format!("pb-sd-presend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpath = dir.join("avgo_presend.journal.jsonl");
+        let mut journal = ExecutionJournal::open_and_check_restart(&jpath).unwrap();
+        journal
+            .write_session_start("arcus_trade_xyz", "test", "avgo_presend", JournalNs(1))
+            .unwrap();
+        let p_sim = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h_sim = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p_sim.set_book(book(T0, "390.00", "390.10"));
+        h_sim.set_book(book(T0, "390.00", "390.10"));
+        p_sim.set_position(Decimal::new(-20, 2));
+        h_sim.set_position(Decimal::new(20, 2));
+        let p = FailBookOrSubmitPort {
+            inner: p_sim.clone(),
+            fail_book: Arc::new(AtomicBool::new(false)),
+            fail_pre_send: Arc::new(AtomicBool::new(true)),
+            book_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("avgo_presend", primary, hedge),
+            p,
+            h_sim.clone(),
+            200.0,
+            20_000,
+            Some(journal),
+        )
+        .unwrap();
+        assert!(coord.flatten_for_shutdown(T0).await.is_err());
+        assert!(coord.is_halted());
+        assert!(h_sim.submitted_orders().is_empty());
+        assert_eq!(h_sim.position(), Decimal::new(20, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn unhedged_case3_reject_halts_and_substep_primary_dust_does_not_block_hedge_flatten() {
+    // 1. P1-5: Unhedged single-leg (Case 3) Rejected IOC must return Err and set self.halted = true.
+    {
+        let primary = spec(VenueKind::Arcus, "AVGO-USD");
+        let hedge = spec(VenueKind::TradeXyz, "xyz:AVGO");
+        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p.set_book(book(T0, "390.00", "390.10"));
+        h.set_book(book(T0, "390.00", "390.10"));
+        p.set_position(Decimal::new(-10, 2));
+        h.set_position(Decimal::ZERO);
+        p.push_outcome(SimOrderOutcome::Reject("ioc_rejected".to_owned()));
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("case3_rej", primary, hedge),
+            p.clone(),
+            h,
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        assert!(coord.flatten_for_shutdown(T0).await.is_err());
+        assert!(coord.is_halted());
+        assert_eq!(p.position(), Decimal::new(-10, 2));
+    }
+
+    // 2. P2-6: Primary has -0.055 (step 0.01 -> fills full 0.05 leaving -0.005 unclosable dust)
+    //    and Hedge has +0.05 (larger step 0.05): Hedge MUST still flatten full 0.05 instead of
+    //    quantizing 0.045 down to 0 and leaving +0.045 naked exposure.
+    {
+        let mut primary = spec(VenueKind::Arcus, "DUST-USD");
+        let mut hedge = spec(VenueKind::TradeXyz, "xyz:DUST");
+        primary.step_size = Decimal::new(1, 2); // 0.01
+        primary.min_order_size = Decimal::new(1, 2);
+        hedge.step_size = Decimal::new(5, 2); // 0.05
+        hedge.min_order_size = Decimal::new(5, 2);
+        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p.set_book(book(T0, "100.00", "100.10"));
+        h.set_book(book(T0, "100.00", "100.10"));
+        p.set_position(Decimal::new(-55, 3)); // -0.055
+        h.set_position(Decimal::new(50, 3)); // +0.050
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("dust_step", primary, hedge),
+            p.clone(),
+            h.clone(),
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        coord.flatten_for_shutdown(T0).await.unwrap();
+        assert_eq!(p.position(), Decimal::new(-5, 3));
+        assert_eq!(h.position(), Decimal::ZERO);
+        assert_eq!(h.submitted_orders().len(), 1);
+        assert_eq!(h.submitted_orders()[0].qty, Decimal::new(50, 3));
+    }
+}

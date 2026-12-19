@@ -1,13 +1,16 @@
 //! Graceful journaled shutdown flatten and strict fail-closed shutdown verification for
 //! [`PairBasisCoordinator`].
 
+#[path = "pair_basis_shutdown_flatten.rs"]
+mod flatten;
+
+#[cfg(test)]
+pub(crate) use flatten::safe_single_leg_flatten_qty;
+
 use super::PairBasisCoordinator;
 use crate::daily_loss::utc_day_from_ms;
-use crate::runtime::venue_port::{
-    LegRole, OrderTimeInForce, VenueAccountState, VenueOrderResult, VenueOrderStatus, VenuePort,
-};
-use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
-use crate::strategy::pair_basis::ids::OrderPurpose;
+use crate::runtime::venue_port::{LegRole, VenueAccountState, VenueOrderResult, VenuePort};
+use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::protective_unwind_price;
 use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
@@ -15,7 +18,6 @@ use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
 
-const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 const UNWIND_BOOK_FETCH_TIMEOUT_MS: u64 = 300;
 
 /// Return a strictly monotonic `Instant` greater than `prev` (if any) so coalesced
@@ -30,54 +32,6 @@ pub(crate) fn fresh_monotonic_fence(prev: Option<Instant>) -> Instant {
         }
     }
     now
-}
-
-async fn prep_leg_for_shutdown<V: VenuePort>(
-    port: &V,
-    leg: LegRole,
-    local_open: bool,
-    now_ms: u64,
-) -> Result<Decimal> {
-    if local_open {
-        port.cancel_all()
-            .await
-            .map_err(|e| anyhow::anyhow!("{} shutdown cancel_all failed: {e}", leg.as_str()))?;
-        let acct = port
-            .fetch_account(now_ms)
-            .await
-            .map_err(|e| anyhow::anyhow!("{} shutdown fetch_account failed: {e}", leg.as_str()))?;
-        ensure!(
-            acct.is_authoritative,
-            "non-authoritative {} account during shutdown flatten",
-            leg.as_str()
-        );
-        return Ok(acct.position_qty);
-    }
-    let a0 = port
-        .fetch_account(now_ms)
-        .await
-        .map_err(|e| anyhow::anyhow!("{} shutdown fetch_account failed: {e}", leg.as_str()))?;
-    ensure!(
-        a0.is_authoritative,
-        "non-authoritative {} account during shutdown flatten",
-        leg.as_str()
-    );
-    if a0.position_qty.is_zero() && a0.open_orders_count == 0 {
-        return Ok(Decimal::ZERO);
-    }
-    port.cancel_all()
-        .await
-        .map_err(|e| anyhow::anyhow!("{} shutdown cancel_all failed: {e}", leg.as_str()))?;
-    let a1 = port
-        .fetch_account(now_ms)
-        .await
-        .map_err(|e| anyhow::anyhow!("{} shutdown fetch_account failed: {e}", leg.as_str()))?;
-    ensure!(
-        a1.is_authoritative,
-        "non-authoritative {} account during shutdown flatten",
-        leg.as_str()
-    );
-    Ok(a1.position_qty)
 }
 
 pub(in crate::strategy::pair_basis) struct ReduceOnlyLeg2Repricing {
@@ -386,202 +340,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok((p_acct, h_acct))
     }
 
-    /// Gracefully flatten open non-halted live legs using ONE journaled `reduce_only` IOC order
-    /// per leg before [`Self::verify_clean_shutdown`].
-    ///
-    /// Never fires orders in `dry_run`, never auto-flattens an already-halted uncertain slot
-    /// (operator must run explicit `--portfolio-flatten-once`), never skips authoritative venue
-    /// queries merely because local inventory reads zero, and never abandons the Hedge leg if the
-    /// Primary flatten hits `UncertainTimeout` or a submit error.
-    pub async fn flatten_for_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        if self.cfg.dry_run || self.halted {
-            return Ok(());
-        }
-        let p_local_open = !self.core.inv_primary().is_zero();
-        let h_local_open = !self.core.inv_hedge().is_zero();
-        let (p_prep, h_prep) = tokio::join!(
-            prep_leg_for_shutdown(&self.primary, LegRole::Primary, p_local_open, now_ms),
-            prep_leg_for_shutdown(&self.hedge, LegRole::Hedge, h_local_open, now_ms),
-        );
-        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep)
-            .await
-            .1
-    }
-
-    /// Flatten open non-halted live legs using pre-fetched coalesced shutdown cancel & account
-    /// results, returning `(dispatched_any_order, result)` so portfolio shutdown can avoid a
-    /// redundant second cancel/account sweep when zero flatten orders were submitted.
-    pub async fn flatten_prepared_for_shutdown(
-        &mut self,
-        now_ms: u64,
-        cancels: &(Result<usize>, Result<usize>),
-        accts: &(Result<VenueAccountState>, Result<VenueAccountState>),
-    ) -> (bool, Result<()>) {
-        if self.cfg.dry_run || self.halted {
-            return (false, Ok(()));
-        }
-        let prep = |leg: LegRole,
-                    cancel: &Result<usize>,
-                    acct: &Result<VenueAccountState>|
-         -> Result<Decimal> {
-            if let Err(err) = cancel {
-                bail!("{} shutdown cancel_all failed: {err}", leg.as_str());
-            }
-            let st = acct.as_ref().map_err(|err| {
-                anyhow::anyhow!("{} shutdown fetch_account failed: {err}", leg.as_str())
-            })?;
-            ensure!(
-                st.is_authoritative,
-                "non-authoritative {} account during shutdown flatten",
-                leg.as_str()
-            );
-            Ok(st.position_qty)
-        };
-        let p_prep = prep(LegRole::Primary, &cancels.0, &accts.0);
-        let h_prep = prep(LegRole::Hedge, &cancels.1, &accts.1);
-        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep)
-            .await
-    }
-
-    async fn flatten_with_prepared_positions(
-        &mut self,
-        now_ms: u64,
-        p_prep: Result<Decimal>,
-        h_prep: Result<Decimal>,
-    ) -> (bool, Result<()>) {
-        let mut dispatched_any = false;
-        let mut first_err: Option<anyhow::Error> = None;
-        let mut p_inv = match p_prep {
-            Ok(pos) => Some(pos),
-            Err(err) => {
-                self.halted = true;
-                first_err = Some(err);
-                None
-            }
-        };
-        let mut h_inv = match h_prep {
-            Ok(pos) => Some(pos),
-            Err(err) => {
-                self.halted = true;
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-                None
-            }
-        };
-        let slip = self
-            .cfg
-            .orphan_unwind_slippage_bps
-            .max(MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS);
-        for (leg, pos_opt, step) in [
-            (LegRole::Primary, p_inv, self.cfg.primary.step_size),
-            (LegRole::Hedge, h_inv, self.cfg.hedge.step_size),
-        ] {
-            let Some(pos) = pos_opt else {
-                continue;
-            };
-            if pos.is_zero() {
-                continue;
-            }
-            if pos.abs() < step {
-                first_err.get_or_insert_with(|| {
-                    anyhow::anyhow!("{} nonzero residual below reduction step", leg.as_str())
-                });
-                continue;
-            }
-            let book = match leg {
-                LegRole::Primary => self.primary.fetch_book(now_ms).await,
-                LegRole::Hedge => self.hedge.fetch_book(now_ms).await,
-            };
-            let book = match book {
-                Ok(b) => b,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    continue;
-                }
-            };
-            let is_buy = pos < Decimal::ZERO;
-            let qty = match quantize_step_qty(pos.abs(), step) {
-                Ok(q) => q,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    continue;
-                }
-            };
-            if qty <= Decimal::ZERO {
-                continue;
-            }
-            let limit_px = match protective_unwind_price(&book, is_buy, slip) {
-                Ok(px) => px,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    continue;
-                }
-            };
-            dispatched_any = true;
-            let res = match self
-                .dispatch_leg(
-                    leg,
-                    OrderPurpose::Shutdown,
-                    is_buy,
-                    qty,
-                    limit_px,
-                    OrderTimeInForce::Ioc,
-                    true,
-                    now_ms,
-                    None,
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    self.halted = true;
-                    self.metrics.uncertain_halts += 1;
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    continue;
-                }
-            };
-            if res.status == VenueOrderStatus::UncertainTimeout {
-                self.halted = true;
-                self.metrics.uncertain_halts += 1;
-                continue;
-            }
-            let delta = if is_buy {
-                res.filled_qty
-            } else {
-                -res.filled_qty
-            };
-            match leg {
-                LegRole::Primary => {
-                    if let Some(ref mut v) = p_inv {
-                        *v += delta;
-                    }
-                }
-                LegRole::Hedge => {
-                    if let Some(ref mut v) = h_inv {
-                        *v += delta;
-                    }
-                }
-            }
-        }
-        let final_p = p_inv.unwrap_or_else(|| self.core.inv_primary());
-        let final_h = h_inv.unwrap_or_else(|| self.core.inv_hedge());
-        self.core
-            .reconcile_positions(final_p, final_h, 0, 0, now_ms);
-        if let Some(err) = first_err {
-            return (dispatched_any, Err(err));
-        }
-        (dispatched_any, Ok(()))
-    }
-
     pub async fn cancel_orders_for_shutdown(
         &self,
         now_ms: u64,
@@ -700,3 +458,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 #[cfg(test)]
 #[path = "pair_basis_shutdown_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pair_basis_shutdown_outage_tests.rs"]
+mod outage_tests;
