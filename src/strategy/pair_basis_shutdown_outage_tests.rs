@@ -478,3 +478,152 @@ async fn unhedged_case3_reject_halts_and_substep_primary_dust_does_not_block_hed
         assert_eq!(h.submitted_orders()[0].qty, Decimal::new(50, 3));
     }
 }
+
+#[tokio::test]
+async fn shutdown_flatten_paces_local_rate_budget_but_fails_fast_on_outage_cooldown() {
+    struct ScriptedBookPort {
+        inner: SimVenuePort,
+        err_msg: &'static str,
+        fail_times: usize,
+        calls: Arc<AtomicUsize>,
+        seen_ts: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    #[async_trait]
+    impl VenuePort for ScriptedBookPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            self.inner.spec()
+        }
+        async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+            self.seen_ts.lock().unwrap().push(now_ms);
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_times {
+                anyhow::bail!("{}", self.err_msg);
+            }
+            self.inner.fetch_book(now_ms).await
+        }
+        async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+            self.inner.fetch_account(now_ms).await
+        }
+        async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+            self.inner.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            self.inner.cancel_all().await
+        }
+    }
+
+    // 1. Local rate-budget throttle retries cleanly, advances timestamp monotonically, and flattens both legs.
+    {
+        let primary = spec(VenueKind::Arcus, "AVGO-USD");
+        let hedge = spec(VenueKind::TradeXyz, "xyz:AVGO");
+        let p_sim = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h_sim = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p_sim.set_book(book(T0, "390.00", "390.10"));
+        h_sim.set_book(book(T0, "390.00", "390.10"));
+        p_sim.set_position(Decimal::new(-10, 2));
+        h_sim.set_position(Decimal::new(10, 2));
+        p_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_ts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h_port = ScriptedBookPort {
+            inner: h_sim.clone(),
+            err_msg: "REST book fallback cooling down (rate budget)",
+            fail_times: 2,
+            calls: Arc::clone(&calls),
+            seen_ts: Arc::clone(&seen_ts),
+        };
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("sd_paced_ok", primary, hedge),
+            p_sim.clone(),
+            h_port,
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        coord.flatten_for_shutdown(T0).await.unwrap();
+        assert!(!coord.is_halted());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let ts = seen_ts.lock().unwrap().clone();
+        assert_eq!(ts.len(), 3);
+        assert_eq!(ts[0], T0);
+        assert!(ts[2] >= ts[1] && ts[1] >= ts[0]);
+        assert_eq!(p_sim.position(), Decimal::ZERO);
+        assert_eq!(h_sim.position(), Decimal::ZERO);
+    }
+
+    // 2. Real outage cooldown (5xx/429 backoff) MUST fail fast on attempt 1 and preserve healthy hedge.
+    {
+        let primary = spec(VenueKind::Arcus, "AVGO-USD");
+        let hedge = spec(VenueKind::TradeXyz, "xyz:AVGO");
+        let p_sim = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+        let h_sim = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+        p_sim.set_book(book(T0, "390.00", "390.10"));
+        h_sim.set_book(book(T0, "390.00", "390.10"));
+        p_sim.set_position(Decimal::new(-10, 2));
+        h_sim.set_position(Decimal::new(10, 2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let h_port = ScriptedBookPort {
+            inner: h_sim.clone(),
+            err_msg: "REST book fallback cooling down (2000ms remaining)",
+            fail_times: 5,
+            calls: Arc::clone(&calls),
+            seen_ts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let mut coord = PairBasisCoordinator::new(
+            cfg_for("sd_outage_fast", primary, hedge),
+            p_sim.clone(),
+            h_port,
+            200.0,
+            20_000,
+            None,
+        )
+        .unwrap();
+        assert!(coord.flatten_for_shutdown(T0).await.is_err());
+        assert!(coord.is_halted());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(p_sim.submitted_orders().is_empty());
+        assert_eq!(p_sim.position(), Decimal::new(-10, 2));
+        assert_eq!(h_sim.position(), Decimal::new(10, 2));
+    }
+}
+
+#[tokio::test]
+async fn asymmetric_primary_partial_fill_preserves_hedge_without_spurious_zero_qty_error() {
+    let primary = spec(VenueKind::Arcus, "AVGO-USD");
+    let hedge = spec(VenueKind::TradeXyz, "xyz:AVGO");
+    let p_sim = SimVenuePort::new(primary.clone(), 100.0).unwrap();
+    let h_sim = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
+    p_sim.set_book(book(T0, "390.00", "390.10"));
+    h_sim.set_book(book(T0, "390.00", "390.10"));
+    // Primary -0.20, Hedge +0.10; Primary fills 25% (+0.05) -> Primary remains -0.15,
+    // so safe_single_leg_flatten_qty(+0.10, -0.15) == 0 (Hedge must stay fully open).
+    p_sim.set_position(Decimal::new(-20, 2));
+    h_sim.set_position(Decimal::new(10, 2));
+    p_sim.push_outcome(SimOrderOutcome::FillRatio(Decimal::new(25, 2)));
+    let mut coord = PairBasisCoordinator::new(
+        cfg_for("sd_asym_zero_target", primary, hedge),
+        p_sim.clone(),
+        h_sim.clone(),
+        200.0,
+        20_000,
+        None,
+    )
+    .unwrap();
+    let err = coord.flatten_for_shutdown(T0).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("primary shutdown flatten incomplete"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        !msg.contains("raw_qty"),
+        "must not invoke quantize_step_qty(0): {msg}"
+    );
+    assert!(coord.is_halted());
+    assert_eq!(p_sim.position(), Decimal::new(-15, 2));
+    assert_eq!(h_sim.position(), Decimal::new(10, 2));
+    assert!(h_sim.submitted_orders().is_empty());
+}

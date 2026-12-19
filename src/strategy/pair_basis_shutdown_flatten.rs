@@ -17,6 +17,18 @@ use rust_decimal::Decimal;
 
 const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 
+async fn fetch_shutdown_book<V: VenuePort>(
+    port: &V,
+    base_now_ms: u64,
+) -> Result<NormalizedLegBook> {
+    let started = std::time::Instant::now();
+    crate::runtime::venue_port::live::fetch_book_paced_with_clock(port, || {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        base_now_ms.saturating_add(elapsed_ms)
+    })
+    .await
+}
+
 /// Maximum `reduce_only` quantity to flatten on `healthy_pos` without breaking an active
 /// opposite-sign hedge against `other_pos` (which remains open on the opposing leg).
 pub(crate) fn safe_single_leg_flatten_qty(healthy_pos: Decimal, other_pos: Decimal) -> Decimal {
@@ -281,8 +293,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     && p_pos.is_sign_positive() != h_pos.is_sign_positive() =>
             {
                 let (p_book, h_book) = tokio::join!(
-                    self.primary.fetch_book(now_ms),
-                    self.hedge.fetch_book(now_ms),
+                    fetch_shutdown_book(&self.primary, now_ms),
+                    fetch_shutdown_book(&self.hedge, now_ms),
                 );
                 let p_plan =
                     self.plan_shutdown_leg(LegRole::Primary, p_pos, p_pos.abs(), p_book, slip);
@@ -330,47 +342,53 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                                 safe_single_leg_flatten_qty(h_pos, effective_p_rem).min(h_qty)
                             }
                         };
-                        match quantize_step_qty(h_target, self.cfg.hedge.step_size) {
-                            Ok(adj_qty) if adj_qty > Decimal::ZERO => {
-                                if let ShutdownLegDispatch::FilledOrTerminal { filled_qty, status } =
-                                    self.dispatch_shutdown_leg(
-                                        LegRole::Hedge,
-                                        h_buy,
-                                        adj_qty,
-                                        h_px,
-                                        now_ms,
-                                        &mut h_inv,
-                                        &mut dispatched_any,
-                                        &mut first_err,
-                                    )
-                                    .await
-                                    && filled_qty < adj_qty
-                                {
+                        if h_target.is_zero() {
+                            tracing::warn!(
+                                pair_id = %self.cfg.pair_id,
+                                %h_pos,
+                                p_rem = %p_inv.unwrap_or(p_pos),
+                                "preserving hedge leg during shutdown because primary leg remained open"
+                            );
+                        } else {
+                            match quantize_step_qty(h_target, self.cfg.hedge.step_size) {
+                                Ok(adj_qty) if adj_qty > Decimal::ZERO => {
+                                    if let ShutdownLegDispatch::FilledOrTerminal {
+                                        filled_qty,
+                                        status,
+                                    } = self
+                                        .dispatch_shutdown_leg(
+                                            LegRole::Hedge,
+                                            h_buy,
+                                            adj_qty,
+                                            h_px,
+                                            now_ms,
+                                            &mut h_inv,
+                                            &mut dispatched_any,
+                                            &mut first_err,
+                                        )
+                                        .await
+                                        && filled_qty < adj_qty
+                                    {
+                                        self.halted = true;
+                                        first_err.get_or_insert_with(|| {
+                                            anyhow::anyhow!(
+                                                "hedge shutdown flatten incomplete ({status:?})"
+                                            )
+                                        });
+                                    }
+                                }
+                                Ok(_) => {
                                     self.halted = true;
                                     first_err.get_or_insert_with(|| {
                                         anyhow::anyhow!(
-                                            "hedge shutdown flatten incomplete ({status:?})"
+                                            "hedge unhedged excess below reduction step"
                                         )
                                     });
                                 }
-                            }
-                            Ok(_) if !h_target.is_zero() => {
-                                self.halted = true;
-                                first_err.get_or_insert_with(|| {
-                                    anyhow::anyhow!("hedge unhedged excess below reduction step")
-                                });
-                            }
-                            Ok(_) => {
-                                tracing::warn!(
-                                    pair_id = %self.cfg.pair_id,
-                                    %h_pos,
-                                    p_rem = %p_inv.unwrap_or(p_pos),
-                                    "preserving hedge leg during shutdown because primary leg remained open"
-                                );
-                            }
-                            Err(err) => {
-                                self.halted = true;
-                                first_err.get_or_insert(err);
+                                Err(err) => {
+                                    self.halted = true;
+                                    first_err.get_or_insert(err);
+                                }
                             }
                         }
                     }
@@ -378,7 +396,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         self.halted = true;
                         first_err.get_or_insert(h_err);
                         let excess = safe_single_leg_flatten_qty(p_pos, h_pos);
-                        if let Ok(q) = quantize_step_qty(excess, self.cfg.primary.step_size)
+                        if excess.is_zero() {
+                            tracing::warn!(
+                                pair_id = %self.cfg.pair_id,
+                                %p_pos,
+                                %h_pos,
+                                "preserving primary leg hedge during shutdown because hedge leg planning failed"
+                            );
+                        } else if let Ok(q) = quantize_step_qty(excess, self.cfg.primary.step_size)
                             && q > Decimal::ZERO
                         {
                             let _ = self
@@ -399,7 +424,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         self.halted = true;
                         first_err.get_or_insert(p_err);
                         let excess = safe_single_leg_flatten_qty(h_pos, p_pos);
-                        if let Ok(q) = quantize_step_qty(excess, self.cfg.hedge.step_size)
+                        if excess.is_zero() {
+                            tracing::warn!(
+                                pair_id = %self.cfg.pair_id,
+                                %h_pos,
+                                %p_pos,
+                                "preserving hedge leg during shutdown because primary leg planning failed"
+                            );
+                        } else if let Ok(q) = quantize_step_qty(excess, self.cfg.hedge.step_size)
                             && q > Decimal::ZERO
                         {
                             let _ = self
@@ -446,8 +478,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 } else {
                     let book_res = match leg {
-                        LegRole::Primary => self.primary.fetch_book(now_ms).await,
-                        LegRole::Hedge => self.hedge.fetch_book(now_ms).await,
+                        LegRole::Primary => fetch_shutdown_book(&self.primary, now_ms).await,
+                        LegRole::Hedge => fetch_shutdown_book(&self.hedge, now_ms).await,
                     };
                     match self.plan_shutdown_leg(leg, pos, target_qty, book_res, slip) {
                         Ok(Some((is_buy, qty, limit_px))) => {
@@ -492,8 +524,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         continue;
                     }
                     let book_res = match leg {
-                        LegRole::Primary => self.primary.fetch_book(now_ms).await,
-                        LegRole::Hedge => self.hedge.fetch_book(now_ms).await,
+                        LegRole::Primary => fetch_shutdown_book(&self.primary, now_ms).await,
+                        LegRole::Hedge => fetch_shutdown_book(&self.hedge, now_ms).await,
                     };
                     match self.plan_shutdown_leg(leg, pos, pos.abs(), book_res, slip) {
                         Ok(Some((is_buy, qty, limit_px))) => {

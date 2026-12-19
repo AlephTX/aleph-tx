@@ -1,6 +1,7 @@
 //! Coalesce authoritative, post-write account reads without using the trading TTL cache.
 
-use super::super::{looks_like_transient_outage, outage_backoff_ms, verification_error};
+use super::super::{VenuePort, looks_like_transient_outage, outage_backoff_ms, verification_error};
+use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -10,8 +11,36 @@ const REST_BOOK_BACKOFF_CAP_MS: u64 = 15_000;
 const REST_BOOK_QUIET_DECAY: Duration = Duration::from_secs(60);
 const REST_BOOK_BURST_TOKENS: f64 = 12.0;
 const REST_BOOK_REFILL_PER_SEC: f64 = 6.0;
+const CONTROL_RATE_BUDGET_RETRY_DELAY: Duration = Duration::from_millis(200);
+const CONTROL_RATE_BUDGET_MAX_RETRIES: usize = 10;
+
+pub(crate) const REST_BOOK_RATE_BUDGET_ERR: &str = "REST book fallback cooling down (rate budget)";
 
 pub(super) static SHARED_REST_BOOK_GUARD: RestBookFallbackGuard = RestBookFallbackGuard::new();
+
+/// Fetch a book for non-hot-path control operations (`--portfolio-preflight`,
+/// `--portfolio-flatten-once`, graceful shutdown flatten), pacing cleanly past local
+/// [`RestBookFallbackGuard`] rate-budget throttles without ever bypassing real endpoint outage
+/// cooldowns (5xx / 429 / in-flight probes).
+pub(crate) async fn fetch_book_paced_with_clock<V: VenuePort + ?Sized>(
+    port: &V,
+    mut sample_now: impl FnMut() -> u64,
+) -> Result<NormalizedLegBook> {
+    for attempt in 0..=CONTROL_RATE_BUDGET_MAX_RETRIES {
+        let now_ms = sample_now();
+        match port.fetch_book(now_ms).await {
+            Ok(book) => return Ok(book),
+            Err(err)
+                if attempt < CONTROL_RATE_BUDGET_MAX_RETRIES
+                    && format!("{err:#}").contains(REST_BOOK_RATE_BUDGET_ERR) =>
+            {
+                tokio::time::sleep(CONTROL_RATE_BUDGET_RETRY_DELAY).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
 
 fn is_rest_book_outage_error(err: &anyhow::Error) -> bool {
     if let Some(http) = err.downcast_ref::<reqwest::Error>() {
@@ -137,7 +166,7 @@ impl RestBookFallbackGuard {
                 bail!("REST book fallback cooling down ({rem_ms}ms remaining)");
             }
             if entry.tokens < 1.0 {
-                bail!("REST book fallback cooling down (rate budget)");
+                bail!("{REST_BOOK_RATE_BUDGET_ERR}");
             }
             entry.tokens -= 1.0;
             if entry.consecutive_failures > 0 {

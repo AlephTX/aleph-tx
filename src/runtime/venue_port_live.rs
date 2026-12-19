@@ -37,6 +37,7 @@ use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, time::Instant};
+pub(crate) use verification::fetch_book_paced_with_clock;
 use verification::{SHARED_REST_BOOK_GUARD, TtlAccountCache, VerificationReads};
 
 /// Parse one or more `KEY=VALUE` `.env` files into a merged map without printing secret values.

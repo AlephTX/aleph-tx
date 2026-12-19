@@ -6,28 +6,14 @@ use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_exec::ExecutionJournalRecord;
 use std::{collections::BTreeMap, path::Path};
 
-const CONTROL_RATE_BUDGET_RETRY_DELAY: Duration = Duration::from_millis(200);
-const CONTROL_RATE_BUDGET_MAX_RETRIES: usize = 10;
-
 /// Fetch a book for non-hot-path control operations (`--portfolio-preflight`,
 /// `--portfolio-flatten-once`), pacing cleanly past local `RestBookFallbackGuard` rate-budget
 /// throttles without ever bypassing real endpoint outage cooldowns (5xx / 429).
 pub(super) async fn fetch_book_paced<V: VenuePort + ?Sized>(port: &V) -> Result<NormalizedLegBook> {
-    for attempt in 0..=CONTROL_RATE_BUDGET_MAX_RETRIES {
-        let now_ms = SystemClock.now_unix_ms();
-        match port.fetch_book(now_ms).await {
-            Ok(book) => return Ok(book),
-            Err(err)
-                if attempt < CONTROL_RATE_BUDGET_MAX_RETRIES
-                    && format!("{err:#}")
-                        .contains("REST book fallback cooling down (rate budget)") =>
-            {
-                tokio::time::sleep(CONTROL_RATE_BUDGET_RETRY_DELAY).await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    unreachable!("loop returns on final attempt")
+    crate::runtime::venue_port::live::fetch_book_paced_with_clock(port, || {
+        SystemClock.now_unix_ms()
+    })
+    .await
 }
 
 pub(super) async fn flat_accounts<P: VenuePort, H: VenuePort>(
