@@ -110,8 +110,7 @@ async fn reduce_leg(
         );
         let (attempt, index) =
             order.context("pending recovery requires verification before another reduction")?;
-        let now = SystemClock.now_unix_ms();
-        let book = port.fetch_book(now).await?;
+        let book = super::startup::fetch_book_paced(port).await?;
         let is_buy = init.position_qty < Decimal::ZERO;
         let req = VenueOrderReq {
             client_order_id: attempt.ids[index].clone(),

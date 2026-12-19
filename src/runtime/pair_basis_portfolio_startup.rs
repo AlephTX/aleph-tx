@@ -2,8 +2,33 @@
 
 use super::*;
 use crate::runtime::venue_port::VenueAccountState;
+use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_exec::ExecutionJournalRecord;
 use std::{collections::BTreeMap, path::Path};
+
+const CONTROL_RATE_BUDGET_RETRY_DELAY: Duration = Duration::from_millis(200);
+const CONTROL_RATE_BUDGET_MAX_RETRIES: usize = 10;
+
+/// Fetch a book for non-hot-path control operations (`--portfolio-preflight`,
+/// `--portfolio-flatten-once`), pacing cleanly past local `RestBookFallbackGuard` rate-budget
+/// throttles without ever bypassing real endpoint outage cooldowns (5xx / 429).
+pub(super) async fn fetch_book_paced<V: VenuePort + ?Sized>(port: &V) -> Result<NormalizedLegBook> {
+    for attempt in 0..=CONTROL_RATE_BUDGET_MAX_RETRIES {
+        let now_ms = SystemClock.now_unix_ms();
+        match port.fetch_book(now_ms).await {
+            Ok(book) => return Ok(book),
+            Err(err)
+                if attempt < CONTROL_RATE_BUDGET_MAX_RETRIES
+                    && format!("{err:#}")
+                        .contains("REST book fallback cooling down (rate budget)") =>
+            {
+                tokio::time::sleep(CONTROL_RATE_BUDGET_RETRY_DELAY).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
 
 pub(super) async fn flat_accounts<P: VenuePort, H: VenuePort>(
     cfg: &PairBasisConfig,
@@ -236,7 +261,6 @@ pub async fn run_portfolio_preflight(
         .map(|root| read_history(root, scope, expanded.iter().map(|s| &s.0), false))
         .transpose()?;
     let env_map = load_env_files(env_files)?;
-    let now_ms = SystemClock.now_unix_ms();
     let mut rows = Vec::with_capacity(expanded.len());
     let mut venue_equities = std::collections::BTreeMap::new();
     let mut connected_ports = Vec::with_capacity(expanded.len());
@@ -249,11 +273,12 @@ pub async fn run_portfolio_preflight(
                 &scope.namespace(&pcfg).session_venue([&p_port, &h_port]),
             )?;
         }
+        let slot_now = SystemClock.now_unix_ms();
         let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
-            p_port.fetch_account(now_ms),
-            h_port.fetch_account(now_ms),
-            p_port.fetch_book(now_ms),
-            h_port.fetch_book(now_ms),
+            p_port.fetch_account(slot_now),
+            h_port.fetch_account(slot_now),
+            fetch_book_paced(&p_port),
+            fetch_book_paced(&h_port),
         )?;
         venue_equities.insert(
             pcfg.primary.venue.as_str(),

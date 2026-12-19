@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 const REST_BOOK_BACKOFF_CAP_MS: u64 = 15_000;
 const REST_BOOK_QUIET_DECAY: Duration = Duration::from_secs(60);
-const REST_BOOK_BURST_TOKENS: f64 = 4.0;
-const REST_BOOK_REFILL_PER_SEC: f64 = 4.0;
+const REST_BOOK_BURST_TOKENS: f64 = 12.0;
+const REST_BOOK_REFILL_PER_SEC: f64 = 6.0;
 
 pub(super) static SHARED_REST_BOOK_GUARD: RestBookFallbackGuard = RestBookFallbackGuard::new();
 
@@ -556,7 +556,7 @@ pub(super) mod tests {
             entry.cooldown_until = Some(Instant::now() - Duration::from_millis(1));
             entry.tokens = REST_BOOK_BURST_TOKENS;
         }
-        for i in 0..4 {
+        for i in 0..12 {
             let ok = guard
                 .fetch_book("https://hl.example", || async move { Ok::<u8, _>(40 + i) })
                 .await

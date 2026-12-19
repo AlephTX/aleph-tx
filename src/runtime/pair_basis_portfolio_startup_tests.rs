@@ -538,3 +538,87 @@ async fn cleanup_failure_pending_and_changed_account_each_keep_their_slot_blocke
     f.assert_no_dispatch();
     Ok(())
 }
+
+#[tokio::test]
+async fn fetch_book_paced_retries_local_rate_budget_but_never_bypasses_outage_cooldown() {
+    use crate::runtime::venue_port::{
+        VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PacedTestPort {
+        spec: VenueMarketSpec,
+        calls: AtomicUsize,
+        err_msg: &'static str,
+        fail_times: usize,
+    }
+
+    #[async_trait]
+    impl VenuePort for PacedTestPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            &self.spec
+        }
+        async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_times {
+                bail!("{}", self.err_msg);
+            }
+            NormalizedLegBook::from_l1(
+                now_ms,
+                now_ms,
+                Decimal::new(10_000, 2),
+                Decimal::ONE,
+                Decimal::new(10_002, 2),
+                Decimal::ONE,
+            )
+        }
+        async fn fetch_account(&self, _now_ms: u64) -> Result<VenueAccountState> {
+            bail!("unused")
+        }
+        async fn submit_order(&self, _req: &VenueOrderReq) -> Result<VenueOrderResult> {
+            bail!("unused")
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    let spec = VenueMarketSpec {
+        venue: VenueKind::TradeXyz,
+        market: "xyz:SNDK".to_owned(),
+        asset_class: "equity".to_owned(),
+        tier: "growth_mode".to_owned(),
+        settlement_currency: Some("USDC".to_owned()),
+        maker_fee_bps: 0.3,
+        taker_fee_bps: 0.9,
+        maker_delay_ms: 0,
+        taker_delay_ms: 0,
+        step_size: Decimal::new(1, 2),
+        min_order_size: Decimal::new(1, 2),
+        min_order_notional_usd: 10.0,
+        shm_exchange_id: None,
+        shm_symbol_id: None,
+    };
+
+    // 1. Local rate-budget throttle retries cleanly and succeeds on attempt 3.
+    let budget_port = PacedTestPort {
+        spec: spec.clone(),
+        calls: AtomicUsize::new(0),
+        err_msg: "REST book fallback cooling down (rate budget)",
+        fail_times: 2,
+    };
+    let book = fetch_book_paced(&budget_port).await.unwrap();
+    assert_eq!(book.bid_px, Decimal::new(10_000, 2));
+    assert_eq!(budget_port.calls.load(Ordering::SeqCst), 3);
+
+    // 2. Real outage cooldown (502/429 backoff) fails fast immediately on attempt 1.
+    let outage_port = PacedTestPort {
+        spec,
+        calls: AtomicUsize::new(0),
+        err_msg: "REST book fallback cooling down (2000ms remaining)",
+        fail_times: 5,
+    };
+    assert!(fetch_book_paced(&outage_port).await.is_err());
+    assert_eq!(outage_port.calls.load(Ordering::SeqCst), 1);
+}
