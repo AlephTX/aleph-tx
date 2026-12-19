@@ -284,7 +284,11 @@ impl<K: Ord + Clone, T> TtlAccountCache<K, T> {
             }
             entry.generation
         };
-        let value = Arc::new(fetch.await?);
+        let value = Arc::new(
+            fetch
+                .await
+                .map_err(|err| anyhow::Error::msg(verification_error(&err)))?,
+        );
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.entry(key).or_default();
         if entry.generation == gen_before {
@@ -721,5 +725,57 @@ pub(super) mod tests {
             1,
             "stale failure streak >60s must decay before incrementing on probe cancel"
         );
+    }
+
+    #[tokio::test]
+    async fn ttl_account_cache_redacts_account_urls_while_preserving_outage_categories() {
+        let cache = TtlAccountCache::<u8, u8>::new();
+        let cases = [
+            (
+                anyhow::anyhow!(
+                    "error sending request for url (https://api.arcus.xyz/v1/positions?address=0xdeadbeef1234&accountIndex=0): http2 error: connection error received: not a result of an error"
+                ),
+                "connection failed",
+                true,
+            ),
+            (
+                anyhow::anyhow!(
+                    "HTTP status client error (429 Too Many Requests) for url (https://api.arcus.xyz/v1/positions?address=0xdeadbeef1234&accountIndex=0)"
+                ),
+                "429",
+                true,
+            ),
+            (
+                anyhow::anyhow!(
+                    "HTTP 502 Bad Gateway for https://api.arcus.xyz/v1/positions?address=0xdeadbeef1234&accountIndex=0"
+                ),
+                "HTTP 502",
+                true,
+            ),
+            (
+                anyhow::anyhow!(
+                    "HTTP 401 Unauthorized for https://api.arcus.xyz/v1/account?address=0xdeadbeef1234&accountIndex=0"
+                ),
+                "HTTP 401",
+                false,
+            ),
+        ];
+        for (i, (raw_err, expected_cat, expected_transient)) in cases.into_iter().enumerate() {
+            let err = cache
+                .get_or_fetch(i as u8, Duration::from_secs(5), async { Err(raw_err) })
+                .await
+                .unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(rendered.contains(expected_cat), "got: {rendered}");
+            assert!(
+                !rendered.contains("0xdeadbeef1234") && !rendered.contains("accountIndex"),
+                "leaked private account URL: {rendered}"
+            );
+            assert_eq!(
+                looks_like_transient_outage(&rendered),
+                expected_transient,
+                "outage classification mismatch for {rendered}"
+            );
+        }
     }
 }

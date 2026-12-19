@@ -694,8 +694,7 @@ impl ArcusInfo {
             .pop_if_empty()
             .push(order_id);
         let response = self
-            .account_query(self.client.get(url), account)
-            .send()
+            .send_read_only_get(|| self.account_query(self.client.get(url.clone()), account))
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -809,8 +808,9 @@ impl ArcusInfo {
             orders: Vec<Order>,
         }
         Ok(self
-            .scoped_orders_request(path, account, window, market_id, statuses)
-            .send()
+            .send_read_only_get(|| {
+                self.scoped_orders_request(path, account, window, market_id, statuses)
+            })
             .await?
             .error_for_status()?
             .json::<Response>()
@@ -833,23 +833,24 @@ impl ArcusInfo {
         struct Response {
             fills: Vec<Fill>,
         }
-        Ok(apply_list_scope(
-            self.account_get("/v1/fills", account).query(window),
-            market_id,
-            &[],
-        )
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Response>()
-        .await?
-        .fills)
+        Ok(self
+            .send_read_only_get(|| {
+                apply_list_scope(
+                    self.account_get("/v1/fills", account).query(window),
+                    market_id,
+                    &[],
+                )
+            })
+            .await?
+            .error_for_status()?
+            .json::<Response>()
+            .await?
+            .fills)
     }
 
     pub async fn account(&self, account: &Account) -> Result<AccountSummary> {
         let summary: AccountSummary = self
-            .account_get("/v1/account", account)
-            .send()
+            .send_read_only_get(|| self.account_get("/v1/account", account))
             .await?
             .error_for_status()?
             .json()
@@ -864,8 +865,7 @@ impl ArcusInfo {
 
     pub async fn positions(&self, account: &Account) -> Result<BTreeMap<u16, Position>> {
         Ok(self
-            .account_get("/v1/positions", account)
-            .send()
+            .send_read_only_get(|| self.account_get("/v1/positions", account))
             .await?
             .error_for_status()?
             .json::<PositionsResponse>()
@@ -878,12 +878,14 @@ impl ArcusInfo {
     pub async fn rate_limit(&self, address: &str, account_index: u32) -> Result<RateLimitSnapshot> {
         super::super::hyperliquid::validate_hex(address, 20)?;
         let normalized_address = address.to_ascii_lowercase();
+        let url = format!("{}/v1/rateLimit", self.base_url);
         let snapshot: RateLimitSnapshot = self
-            .client
-            .get(format!("{}/v1/rateLimit", self.base_url))
-            .query(&[("address", normalized_address.as_str())])
-            .query(&[("accountIndex", account_index)])
-            .send()
+            .send_read_only_get(|| {
+                self.client
+                    .get(&url)
+                    .query(&[("address", normalized_address.as_str())])
+                    .query(&[("accountIndex", account_index)])
+            })
             .await?
             .error_for_status()?
             .json()

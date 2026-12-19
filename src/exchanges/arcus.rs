@@ -68,6 +68,32 @@ pub struct TickTier {
     pub up_to_price: Option<Decimal>,
 }
 
+/// True ONLY when an already-established pooled connection was gracefully recycled or dropped
+/// mid-request (e.g. upstream 3-hour HTTP/2 `GOAWAY(NO_ERROR)`), NEVER matching HTTP status
+/// responses, timeouts, connect failures, or JSON decode errors.
+fn is_retryable_stale_connection_error(err: &reqwest::Error) -> bool {
+    if err.status().is_some() || err.is_timeout() || err.is_connect() || err.is_decode() {
+        return false;
+    }
+    if !(err.is_request() || err.is_body()) {
+        return false;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("http2 error")
+            || lower.contains("connection closed before message completed")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected eof")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 pub struct ArcusInfo {
     client: reqwest::Client,
     base_url: String,
@@ -79,6 +105,7 @@ impl ArcusInfo {
             client: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .timeout(std::time::Duration::from_secs(10))
+                .pool_idle_timeout(std::time::Duration::from_secs(60))
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .user_agent("AlephTX/Arcus")
@@ -91,6 +118,19 @@ impl ArcusInfo {
         &self.base_url
     }
 
+    /// Execute a strictly read-only GET request, retrying AT MOST ONCE if an already-pooled
+    /// connection was gracefully recycled (e.g. HTTP/2 `GOAWAY(NO_ERROR)`) before a response.
+    pub(super) async fn send_read_only_get(
+        &self,
+        mut build: impl FnMut() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        match build().send().await {
+            Ok(resp) => Ok(resp),
+            Err(err) if is_retryable_stale_connection_error(&err) => Ok(build().send().await?),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub async fn bbo(&self, market: &str) -> Result<Book> {
         ensure!(
             !market.is_empty()
@@ -99,10 +139,9 @@ impl ArcusInfo {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
             "Invalid Arcus market name"
         );
+        let url = format!("{}/v1/bbo/{market}", self.base_url);
         let book: Book = self
-            .client
-            .get(format!("{}/v1/bbo/{market}", self.base_url))
-            .send()
+            .send_read_only_get(|| self.client.get(&url))
             .await?
             .error_for_status()?
             .json()
@@ -116,10 +155,9 @@ impl ArcusInfo {
         struct Response {
             markets: Vec<Market>,
         }
+        let url = format!("{}/v1/markets", self.base_url);
         Ok(self
-            .client
-            .get(format!("{}/v1/markets", self.base_url))
-            .send()
+            .send_read_only_get(|| self.client.get(&url))
             .await?
             .error_for_status()?
             .json::<Response>()

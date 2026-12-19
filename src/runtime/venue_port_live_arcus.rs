@@ -210,7 +210,9 @@ impl ArcusLivePort {
         } else {
             self.info
                 .complete_market_open_orders(&self.account, id, ARCUS_OPEN_ORDERS_PAGE_LIMIT)
-                .await?
+                .await
+                .map_err(|err| anyhow::Error::msg(super::super::verification_error(&err)))
+                .context("Arcus pre-cancel listing")?
                 .len()
         };
         // Always invalidate cached account/open-order snapshots before returning so
