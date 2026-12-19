@@ -4,7 +4,7 @@ pub mod trading;
 
 pub use trading::{
     BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus, BulkSigner, BulkTimeInForce,
-    BulkTrading, decode_base58, decode_base58_32, encode_base58,
+    BulkTrading,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 const API: &str = "https://mainnet-api1.bulk.trade/api/v1";
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Market {
     pub symbol: String,
@@ -229,6 +229,76 @@ impl BulkFullAccount {
     }
 }
 
+const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Encode arbitrary bytes into Bitcoin/Solana Base58.
+pub fn encode_base58(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let zeros = input.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(input.len() * 138 / 100 + 1);
+    for &byte in input {
+        let mut carry = u32::from(byte);
+        for d in &mut digits {
+            carry += u32::from(*d) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(zeros + digits.len());
+    for _ in 0..zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(B58_ALPHABET[usize::from(d)] as char);
+    }
+    out
+}
+
+/// Decode a Bitcoin/Solana Base58 string into raw bytes.
+pub fn decode_base58(raw: &str) -> Result<Vec<u8>> {
+    ensure!(!raw.is_empty(), "empty base58 string");
+    let zeros = raw.bytes().take_while(|&b| b == b'1').count();
+    let mut bytes: Vec<u8> = Vec::with_capacity(raw.len() * 733 / 1000 + 1);
+    for b in raw.bytes() {
+        let val = B58_ALPHABET
+            .iter()
+            .position(|&c| c == b)
+            .with_context(|| format!("invalid base58 character: '{}'", b as char))?
+            as u32;
+        let mut carry = val;
+        for out in &mut bytes {
+            carry += u32::from(*out) * 58;
+            *out = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let mut result = vec![0u8; zeros];
+    result.extend(bytes.into_iter().rev());
+    Ok(result)
+}
+
+pub fn decode_base58_32(raw: &str) -> Result<[u8; 32]> {
+    let decoded = decode_base58(raw)?;
+    ensure!(
+        decoded.len() == 32,
+        "expected 32-byte base58 key/hash, got {} bytes",
+        decoded.len()
+    );
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
 pub(crate) fn parse_decimal_val(v: &Value) -> Option<Decimal> {
     if let Some(s) = v.as_str() {
         Decimal::from_str(s).ok()
@@ -287,6 +357,7 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
         "non-finite margin values in BULK fullAccount"
     );
     let mut positions = Vec::new();
+    let mut seen_symbols = std::collections::HashSet::new();
     let supplied_positions = acct
         .get("positions")
         .and_then(Value::as_array)
@@ -297,6 +368,10 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .context("missing position symbol")?;
+        ensure!(
+            seen_symbols.insert(sym.trim().to_ascii_uppercase()),
+            "duplicate BULK position row for {sym}"
+        );
         let size = item
             .get("size")
             .and_then(parse_decimal_val)

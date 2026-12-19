@@ -18,6 +18,9 @@ pub(crate) mod ids;
 mod passive;
 
 #[cfg(test)]
+#[path = "pair_basis_prelaunch_tests.rs"]
+mod prelaunch_tests;
+#[cfg(test)]
 #[path = "pair_basis_tests.rs"]
 mod tests;
 

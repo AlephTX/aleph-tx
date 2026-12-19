@@ -765,3 +765,17 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
     );
     assert!((c.open_notional_usd() - 0.20 * 101.01).abs() < 1e-6);
 }
+
+#[test]
+fn s2_p2_2_sell_side_passive_price_matches_net_edge_denominator_at_zero_cancel_floor() {
+    let first = mk_book(1_797_300_000_000, "99.90", "100.20");
+    let second = mk_book(1_797_300_000_000, "99.98", "100.00");
+    let px =
+        compute_passive_post_only_price(false, &first, second.ask_px, Some(d("0.001")), true, 10.0);
+    assert_eq!(px, d("100.101"));
+    let edge = passive_leg1_net_edge_bps(false, px, &second, 0.0).unwrap();
+    assert!(
+        edge >= 10.0,
+        "sell passive price {px} must satisfy >=10.0bp net edge at zero cancel floor, got {edge}"
+    );
+}

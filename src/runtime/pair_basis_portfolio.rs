@@ -90,8 +90,12 @@ pub(crate) fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Op
     let Ok(Some(feed)) = SharedShmFeedHandle::open(&shm_cfg) else {
         return (None, None);
     };
-    let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone()).ok();
-    let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed).ok();
+    let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone())
+        .ok()
+        .map(|s| s.with_freshness(cfg.max_book_age_ms, cfg.max_venue_clock_skew_ms));
+    let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed)
+        .ok()
+        .map(|s| s.with_freshness(cfg.max_book_age_ms, cfg.max_venue_clock_skew_ms));
     (p, h)
 }
 

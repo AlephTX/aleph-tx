@@ -558,3 +558,49 @@ async fn arcus_vwap_never_stitches_disjoint_partial_snapshots_until_one_complete
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(actual, Some(Decimal::new(1015, 1)));
 }
+
+#[tokio::test]
+async fn s1_p0_1_receipt_poll_respects_wall_clock_budget_under_slow_responses() {
+    let address = format!("0x{}", "f7".repeat(20));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let port = live_arcus_port(&address, url);
+    let req = VenueOrderReq {
+        client_order_id: "cid-slow".to_owned(),
+        is_buy: true,
+        qty: Decimal::new(10, 2),
+        limit_price: Decimal::new(100, 0),
+        tif: OrderTimeInForce::Ioc,
+        reduce_only: false,
+    };
+    let t_start = Instant::now();
+    let outcome = vwap::poll_arcus_order_receipt_with_budget(
+        &port.info,
+        &port.account,
+        &req,
+        "oid-slow",
+        port.market.market_id,
+        req.qty,
+        req.limit_price,
+        &[0, 35, 75],
+        Duration::from_millis(80),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        vwap::ArcusReceiptPollOutcome::Uncertain("arcus_receipt_budget_exhausted")
+    );
+    assert!(
+        t_start.elapsed() < Duration::from_millis(350),
+        "shared receipt budget must abort slow HTTP poll quickly, elapsed={:?}",
+        t_start.elapsed()
+    );
+}

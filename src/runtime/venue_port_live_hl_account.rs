@@ -1,12 +1,22 @@
 //! Project one account and DEX snapshot onto the requested market.
 //! Forced verification and ordinary reconciliation never read or update one another's cache.
 
-use super::super::VerificationReads;
+use super::super::{TtlAccountCache, VerificationReads};
 use super::*;
 
 pub(super) type DexSnapshot = (HlAccountState, Vec<HlOpenOrder>);
+pub(super) static SHARED_HL_ACCOUNT_SNAP: TtlAccountCache<(String, String), DexSnapshot> =
+    TtlAccountCache::new();
+pub(super) static SHARED_HL_SPOT_SNAP: TtlAccountCache<String, SpotClearinghouseState> =
+    TtlAccountCache::new();
 static VERIFY_DEX: VerificationReads<(String, String), DexSnapshot> = VerificationReads::new();
 static VERIFY_SPOT: VerificationReads<String, SpotClearinghouseState> = VerificationReads::new();
+
+pub(super) async fn invalidate_hl_account_cache(account_address: &str, dex: &str) {
+    let addr = account_address.to_ascii_lowercase();
+    SHARED_HL_ACCOUNT_SNAP.invalidate(&(addr.clone(), dex.to_owned()));
+    SHARED_HL_SPOT_SNAP.invalidate(&addr);
+}
 
 impl HyperliquidLivePort {
     async fn read_dex(&self, dex: &str) -> Result<DexSnapshot> {
@@ -30,15 +40,9 @@ impl HyperliquidLivePort {
                 .await
                 .context("Hyperliquid DEX account verification");
         }
-        let cache = SHARED_HL_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-        let mut g = cache.lock().await;
-        if let Some((ts, snap)) = g.get(&key)
-            && ts.elapsed() < HL_ACCOUNT_SNAP_TTL
-        {
-            return Ok((now_ms, Arc::clone(snap)));
-        }
-        let snap = Arc::new(self.read_dex(dex).await?);
-        g.insert(key, (Instant::now(), Arc::clone(&snap)));
+        let snap = SHARED_HL_ACCOUNT_SNAP
+            .get_or_fetch(key, HL_ACCOUNT_SNAP_TTL, self.read_dex(dex))
+            .await?;
         Ok((now_ms, snap))
     }
 
@@ -61,21 +65,19 @@ impl HyperliquidLivePort {
             Arc::clone(&dex)
         };
         let spot = if unified {
+            let key = self.account_address.to_ascii_lowercase();
             let read = self.info.spot_clearinghouse_state(&self.account_address);
             Some(if let Some(fence) = fence {
                 let (ts, snapshot) = VERIFY_SPOT
-                    .read(
-                        self.account_address.to_ascii_lowercase(),
-                        now_ms,
-                        fence,
-                        read,
-                    )
+                    .read(key, now_ms, fence, read)
                     .await
                     .context("Hyperliquid spot account verification")?;
                 observed_at_ms = observed_at_ms.min(ts);
                 snapshot
             } else {
-                Arc::new(read.await?)
+                SHARED_HL_SPOT_SNAP
+                    .get_or_fetch(key, HL_ACCOUNT_SNAP_TTL, read)
+                    .await?
             })
         } else {
             None
@@ -102,5 +104,58 @@ impl HyperliquidLivePort {
             observed_at_ms,
             is_authoritative: true,
         })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn for_unified_test(
+        info: HyperliquidInfo,
+        user: &str,
+        venue: VenueKind,
+        dex: &str,
+        abstraction: &str,
+    ) -> Self {
+        Self {
+            spec: VenueMarketSpec {
+                venue,
+                market: format!("{dex}:TEST"),
+                asset_class: "equity".to_owned(),
+                tier: "growth_mode".to_owned(),
+                settlement_currency: Some("USDC".to_owned()),
+                maker_fee_bps: 0.3,
+                taker_fee_bps: 0.9,
+                maker_delay_ms: 0,
+                taker_delay_ms: 0,
+                step_size: Decimal::new(1, 2),
+                min_order_size: Decimal::new(1, 2),
+                min_order_notional_usd: 10.0,
+                shm_exchange_id: None,
+                shm_symbol_id: None,
+            },
+            info,
+            trading: None,
+            ws_exec: None,
+            private_ws: None,
+            account_address: user.to_owned(),
+            dex: dex.to_owned(),
+            user_abstraction: Some(abstraction.to_owned()),
+            market: HlMarket {
+                asset_id: 1,
+                asset: crate::exchanges::hyperliquid::PerpAsset {
+                    name: format!("{dex}:TEST"),
+                    sz_decimals: 2,
+                    max_leverage: 10,
+                    is_delisted: false,
+                    growth_mode: Some("enabled".to_owned()),
+                    deployer_fee_scale: None,
+                },
+                collateral_token: None,
+                mark_price: Decimal::from(100),
+                oracle_price: Decimal::from(100),
+                hourly_funding: Decimal::ZERO,
+                open_interest: Decimal::from(1000),
+            },
+            shm: None,
+            max_shm_age_ms: 0,
+        }
     }
 }

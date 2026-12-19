@@ -1,11 +1,12 @@
 //! Live [`VenuePort`] adapter backed by BULK Exchange (`BulkInfo` + optional signed `BulkTrading`).
 
 use super::{
-    VerificationReads, env_val, hydrate_spec_sizing, quantize_price_for_tick, quantize_qty_for_step,
+    TtlAccountCache, VerificationReads, env_val, hydrate_spec_sizing, quantize_price_for_tick,
+    quantize_qty_for_step,
 };
 use crate::exchanges::bulk::{
     BulkFullAccount, BulkInfo, BulkLimitOrder, BulkNetwork, BulkOrderReceipt, BulkOrderStatus,
-    BulkSigner, BulkTimeInForce, BulkTrading,
+    BulkSigner, BulkTimeInForce, BulkTrading, Market as BulkMarket,
 };
 use crate::runtime::venue_port::adapters::ShmBookPort;
 use crate::runtime::venue_port::{
@@ -17,10 +18,71 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+type BulkTradingKey = (String, String, String);
+type BulkMarketsCache = BTreeMap<String, (Instant, Vec<BulkMarket>)>;
 
 static VERIFY_BULK: VerificationReads<String, BulkFullAccount> = VerificationReads::new();
+static SHARED_BULK_ACCOUNT_SNAP: TtlAccountCache<String, BulkFullAccount> = TtlAccountCache::new();
+static SHARED_BULK_MARKETS: OnceLock<AsyncMutex<BulkMarketsCache>> = OnceLock::new();
+static SHARED_BULK_TRADING: OnceLock<StdMutex<BTreeMap<BulkTradingKey, Arc<BulkTrading>>>> =
+    OnceLock::new();
+
+const BULK_MARKETS_CACHE_TTL: Duration = Duration::from_secs(60);
+const BULK_ACCOUNT_SNAP_TTL: Duration = Duration::from_millis(1_500);
+
+fn invalidate_bulk_account_cache(account_pubkey: &str) {
+    SHARED_BULK_ACCOUNT_SNAP.invalidate(&account_pubkey.to_owned());
+}
+
+async fn cached_bulk_markets(info: &BulkInfo, api_key: &str) -> Result<Vec<BulkMarket>> {
+    let cache = SHARED_BULK_MARKETS.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut g = cache.lock().await;
+    if let Some((ts, mkts)) = g.get(api_key)
+        && ts.elapsed() < BULK_MARKETS_CACHE_TTL
+    {
+        return Ok(mkts.clone());
+    }
+    let mkts = info.markets().await?;
+    g.insert(api_key.to_owned(), (Instant::now(), mkts.clone()));
+    Ok(mkts)
+}
+
+async fn shared_bulk_trading(
+    account_pubkey: &str,
+    priv_key: &str,
+    api_override: Option<String>,
+) -> Result<Arc<BulkTrading>> {
+    let api_key = api_override.clone().unwrap_or_default();
+    let digest = hex::encode(Sha256::digest(priv_key.as_bytes()));
+    let key = (api_key, account_pubkey.to_owned(), digest);
+    if let Some(existing) = SHARED_BULK_TRADING
+        .get_or_init(|| StdMutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(existing);
+    }
+    let signer = BulkSigner::from_encoded(priv_key, BulkNetwork::Mainnet)?;
+    let client = Arc::new(BulkTrading::new(
+        account_pubkey.to_owned(),
+        signer,
+        api_override,
+    )?);
+    let _ = client.verify_signer_authorized().await?;
+    let mut g = SHARED_BULK_TRADING
+        .get_or_init(|| StdMutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(Arc::clone(g.entry(key).or_insert(client)))
+}
 
 /// Classify a BULK order receipt fail-closed: Resting and contradictory fills halt for reconcile.
 pub(crate) fn classify_bulk_order_receipt(
@@ -92,7 +154,7 @@ pub struct BulkLivePort {
     spec: VenueMarketSpec,
     info: BulkInfo,
     account_pubkey: String,
-    trading: Option<BulkTrading>,
+    trading: Option<Arc<BulkTrading>>,
     tick_size: Decimal,
     step_size: Decimal,
     shm: Option<ShmBookPort>,
@@ -115,10 +177,13 @@ impl BulkLivePort {
                 .await?
                 .open_orders_for(&self.spec.market)
         };
+        invalidate_bulk_account_cache(&self.account_pubkey);
         // BULK requires its own explicit cancellation ACK even for an empty listing.
-        trading
+        let res = trading
             .cancel_all(std::slice::from_ref(&self.spec.market))
-            .await?;
+            .await;
+        invalidate_bulk_account_cache(&self.account_pubkey);
+        res?;
         Ok(count)
     }
 
@@ -141,8 +206,9 @@ impl BulkLivePort {
         .context("missing BULK_ACCOUNT_PUBKEY / ALEPH_MONITOR_BULK_PUBKEY")?
         .to_owned();
         let api_override = env_val(env, &["BULK_API_URL"]).map(str::to_owned);
+        let api_key = api_override.clone().unwrap_or_default();
         let info = BulkInfo::with_base(api_override.clone())?;
-        let markets = info.markets().await?;
+        let markets = cached_bulk_markets(&info, &api_key).await?;
         let mkt = markets
             .into_iter()
             .find(|m| m.symbol == spec.market)
@@ -161,10 +227,7 @@ impl BulkLivePort {
                 "BULK_SIGNER_PRIVATE_KEY",
             ],
         ) {
-            let signer = BulkSigner::from_encoded(priv_key, BulkNetwork::Mainnet)?;
-            let client = BulkTrading::new(account_pubkey.clone(), signer, api_override)?;
-            let _ = client.verify_signer_authorized().await?;
-            Some(client)
+            Some(shared_bulk_trading(&account_pubkey, priv_key, api_override).await?)
         } else {
             ensure!(
                 !require_signer,
@@ -195,6 +258,25 @@ impl BulkLivePort {
     pub(crate) fn account_pubkey(&self) -> &str {
         &self.account_pubkey
     }
+    #[cfg(test)]
+    pub(super) fn for_test(
+        spec: VenueMarketSpec,
+        info: BulkInfo,
+        account_pubkey: String,
+        trading: Option<Arc<BulkTrading>>,
+    ) -> Self {
+        Self {
+            spec,
+            info,
+            account_pubkey,
+            trading,
+            tick_size: Decimal::new(1, 2),
+            step_size: Decimal::new(1, 2),
+            shm: None,
+            max_shm_age_ms: 0,
+        }
+    }
+
     pub fn has_signer(&self) -> bool {
         self.trading.is_some()
     }
@@ -226,8 +308,7 @@ impl VenuePort for BulkLivePort {
 
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         if let Some(shm) = &self.shm
-            && let Ok(book) = shm.try_read_sync()
-            && now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms
+            && let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms))
         {
             return Ok(book);
         }
@@ -238,7 +319,14 @@ impl VenuePort for BulkLivePort {
     }
 
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
-        Ok(self.project_account(&self.full_account().await?, now_ms))
+        let acct = SHARED_BULK_ACCOUNT_SNAP
+            .get_or_fetch(
+                self.account_pubkey.clone(),
+                BULK_ACCOUNT_SNAP_TTL,
+                self.full_account(),
+            )
+            .await?;
+        Ok(self.project_account(&acct, now_ms))
     }
 
     async fn fetch_account_since(
@@ -306,13 +394,31 @@ impl VenuePort for BulkLivePort {
             reduce_only: req.reduce_only,
             iso: false,
         };
+        invalidate_bulk_account_cache(&self.account_pubkey);
+        // Local signing/1e8-scaling failure cannot reach the exchange; reject before journaling.
+        let prepared = match trading.prepare_limit_order(&order) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(market = %self.spec.market, reduce_only = req.reduce_only, qty = %qty, error = %err, "bulk local prepare_limit_order rejected");
+                return Ok(VenueOrderResult {
+                    client_order_id: req.client_order_id.clone(),
+                    exchange_order_id: None,
+                    status: VenueOrderStatus::Rejected,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: None,
+                    reason: Some("bulk_local_prepare_failed".to_owned()),
+                });
+            }
+        };
         let actual = VenueOrderReq {
             qty,
             limit_price: px,
             ..req.clone()
         };
         before_send(&actual, None)?;
-        match trading.place_limit_order(&order).await {
+        let res = trading.submit_prepared_limit_order(prepared).await;
+        invalidate_bulk_account_cache(&self.account_pubkey);
+        match res {
             Ok(receipt) => Ok(classify_bulk_order_receipt(
                 &req.client_order_id,
                 qty,
@@ -350,9 +456,9 @@ impl VenuePort for BulkLivePort {
     }
 
     fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
-        let shm = self.shm.as_ref()?;
-        let book = shm.try_read_sync().ok()?;
-        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+        self.shm
+            .as_ref()?
+            .try_read_fresh(now_ms, Some(self.max_shm_age_ms))
     }
 }
 
@@ -401,9 +507,9 @@ mod tests {
                 .unwrap(),
                 info: BulkInfo::with_base(Some(url.clone())).unwrap(),
                 account_pubkey: account.clone(),
-                trading: Some(
+                trading: Some(Arc::new(
                     BulkTrading::new(account.clone(), signer.clone(), Some(url.clone())).unwrap(),
-                ),
+                )),
                 tick_size: Decimal::ONE,
                 step_size: Decimal::ONE,
                 shm: None,
@@ -491,7 +597,9 @@ mod tests {
             .unwrap(),
             info: BulkInfo::with_base(Some(url.clone())).unwrap(),
             account_pubkey: account.clone(),
-            trading: Some(BulkTrading::new(account, signer, Some(url)).unwrap()),
+            trading: Some(Arc::new(
+                BulkTrading::new(account, signer, Some(url)).unwrap(),
+            )),
             tick_size: Decimal::new(5, 2), // 0.05
             step_size: Decimal::new(1, 2), // 0.01
             shm: None,

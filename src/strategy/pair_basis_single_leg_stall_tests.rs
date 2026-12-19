@@ -607,3 +607,161 @@ async fn r95_p1_1_preserves_200ms_boundary_invalid_open_leg_flag_priority_and_du
     );
     assert!(c_sla.is_halted());
 }
+
+#[tokio::test]
+async fn r10_p0_material_breach_arms_sla_on_first_tick_book_error_stale_book_and_corrupt_fx() {
+    let mut p_spec = mk_spec(VenueKind::Arcus, "R10-USD");
+    let mut h_spec = mk_spec(VenueKind::TradeXyz, "xyz:R10");
+    p_spec.step_size = Decimal::new(1, 2);
+    p_spec.min_order_size = Decimal::new(1, 2);
+    p_spec.min_order_notional_usd = 5.0;
+    h_spec.step_size = Decimal::new(1, 2);
+    h_spec.min_order_size = Decimal::new(1, 2);
+    h_spec.min_order_notional_usd = 10.0;
+    let mut cfg = mk_cfg(p_spec.clone(), h_spec.clone());
+    cfg.max_order_usd = 50.0;
+    cfg.max_notional_usd = 100.0;
+    cfg.max_total_notional_usd = 100.0;
+
+    // Seed (-0.11, +0.20) (45% naked delta, $9 < $10 partial trim impossible) AFTER a healthy BBO
+    // tick has populated last_primary_bbo/last_hedge_bbo so has_active_adl_delta_breach() == false.
+    let seed_coord = |p_mode: BookDelayMode, h_mode: BookDelayMode| {
+        let p_sim = SimVenuePort::new(p_spec.clone(), 5_000.0).unwrap();
+        let h_sim = SimVenuePort::new(h_spec.clone(), 5_000.0).unwrap();
+        p_sim.set_book(book(T0 + 100, "100.00", "100.02"));
+        h_sim.set_book(book(T0 + 100, "100.00", "100.02"));
+        let c = PairBasisCoordinator::new(
+            cfg.clone(),
+            ControlledBookPort::new(p_sim.clone(), p_mode),
+            ControlledBookPort::new(h_sim.clone(), h_mode),
+            10_000.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        (p_sim, h_sim, c)
+    };
+
+    // 1. First tick after breach hits book fetch error -> arms SLA immediately and halts >200ms.
+    let (p1, h1, mut c1) = seed_coord(BookDelayMode::Immediate, BookDelayMode::Immediate);
+    c1.reconcile_from_venues(T0 + 50).await.unwrap();
+    let _ = c1
+        .step_live(&VirtualClock::new(T0 + 100), fx_one, |_| None)
+        .await
+        .unwrap();
+    p1.set_position(Decimal::new(-11, 2));
+    h1.set_position(Decimal::new(20, 2));
+    c1.reconcile_from_venues(T0 + 200).await.unwrap();
+    assert!(c1.confirmed_unplanned_residual_since_ms().is_none());
+    p1.clear_book();
+    let out1 = c1
+        .step_live(&VirtualClock::new(T0 + 300), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(matches!(out1, PairStepOutcome::Hold { .. }));
+    assert_eq!(c1.confirmed_unplanned_residual_since_ms(), Some(T0 + 300));
+    let out1b = c1
+        .step_live(&VirtualClock::new(T0 + 501), fx_one, |_| None)
+        .await
+        .unwrap();
+    assert!(matches!(out1b, PairStepOutcome::HaltedRisk { .. }));
+
+    // 2. First tick after breach hits stale book -> arms SLA immediately and halts >200ms.
+    let (p2, h2, mut c2) = seed_coord(BookDelayMode::Immediate, BookDelayMode::Immediate);
+    c2.reconcile_from_venues(T0 + 50).await.unwrap();
+    let _ = c2
+        .step_live(&VirtualClock::new(T0 + 100), fx_one, |_| None)
+        .await
+        .unwrap();
+    p2.set_position(Decimal::new(-11, 2));
+    h2.set_position(Decimal::new(20, 2));
+    c2.reconcile_from_venues(T0 + 200).await.unwrap();
+    p2.set_book(book(T0, "100.00", "100.02"));
+    h2.set_book(book(T0 + 300, "100.00", "100.02"));
+    assert!(matches!(
+        c2.step_live(&VirtualClock::new(T0 + 6_000), fx_one, |_| None)
+            .await
+            .unwrap(),
+        PairStepOutcome::Hold { .. }
+    ));
+    assert_eq!(c2.confirmed_unplanned_residual_since_ms(), Some(T0 + 6_000));
+    assert!(matches!(
+        c2.step_live(&VirtualClock::new(T0 + 6_201), fx_one, |_| None)
+            .await
+            .unwrap(),
+        PairStepOutcome::HaltedRisk { .. }
+    ));
+
+    // 3. First tick after breach hits scale_book_prices overflow -> corrupt_fx_fallback degrades
+    // to 1:1, arms SLA immediately, and halts past 200ms SLA.
+    let mut p3_spec = p_spec.clone();
+    let mut h3_spec = h_spec.clone();
+    p3_spec.settlement_currency = Some("USD1".to_owned());
+    h3_spec.settlement_currency = Some("USDC".to_owned());
+    let mut cfg3 = mk_cfg(p3_spec.clone(), h3_spec.clone());
+    cfg3.max_order_usd = 50.0;
+    cfg3.max_notional_usd = 100.0;
+    cfg3.max_total_notional_usd = 100.0;
+    let p3 = SimVenuePort::new(p3_spec, 5_000.0).unwrap();
+    let h3 = SimVenuePort::new(h3_spec, 5_000.0).unwrap();
+    p3.set_book(book(T0 + 100, "100.00", "100.02"));
+    h3.set_book(book(T0 + 100, "100.00", "100.02"));
+    let mut c3 = PairBasisCoordinator::new(
+        cfg3,
+        ControlledBookPort::new(p3.clone(), BookDelayMode::Immediate),
+        ControlledBookPort::new(h3.clone(), BookDelayMode::Immediate),
+        10_000.0,
+        utc_day_from_ms(T0),
+        None,
+    )
+    .unwrap();
+    assert!(c3.audit().requires_cross_stablecoin_peg);
+    c3.reconcile_from_venues(T0 + 50).await.unwrap();
+    let _ = c3
+        .step_live(&VirtualClock::new(T0 + 100), fx_one, |_| None)
+        .await
+        .unwrap();
+    p3.set_position(Decimal::new(-11, 2));
+    h3.set_position(Decimal::new(20, 2));
+    c3.reconcile_from_venues(T0 + 200).await.unwrap();
+    let mk_overflow_p = |ts: u64| {
+        NormalizedLegBook::from_l1(
+            ts,
+            ts,
+            Decimal::MAX - Decimal::ONE,
+            Decimal::from(10),
+            Decimal::MAX,
+            Decimal::from(10),
+        )
+        .unwrap()
+    };
+    let mk_thin_h = |ts: u64| {
+        NormalizedLegBook::from_l1(
+            ts,
+            ts,
+            "100.00".parse().unwrap(),
+            Decimal::new(1, 2),
+            "100.02".parse().unwrap(),
+            Decimal::new(1, 2),
+        )
+        .unwrap()
+    };
+    p3.set_book(mk_overflow_p(T0 + 300));
+    h3.set_book(mk_thin_h(T0 + 300));
+    let scale_fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.001, 1.0, ts));
+    assert!(matches!(
+        c3.step_live(&VirtualClock::new(T0 + 300), scale_fx, |_| None)
+            .await
+            .unwrap(),
+        PairStepOutcome::Hold { .. }
+    ));
+    assert_eq!(c3.confirmed_unplanned_residual_since_ms(), Some(T0 + 300));
+    p3.set_book(mk_overflow_p(T0 + 501));
+    h3.set_book(mk_thin_h(T0 + 501));
+    assert!(matches!(
+        c3.step_live(&VirtualClock::new(T0 + 501), scale_fx, |_| None)
+            .await
+            .unwrap(),
+        PairStepOutcome::HaltedRisk { .. }
+    ));
+}

@@ -61,7 +61,7 @@ fn protective_limit(touch_px: Decimal, is_buy: bool, slippage_bps: f64) -> Optio
     } else {
         Decimal::ONE - slip
     };
-    let px = touch_px * mult;
+    let px = touch_px.checked_mul(mult)?;
     (px > Decimal::ZERO).then_some(px)
 }
 
@@ -1196,6 +1196,7 @@ pub struct BasisCoreEngine {
     last_hedge_bbo: Option<(Decimal, Decimal)>,
     last_eff_slippage_bps: f64,
     paired_exit_venue_unfeasible: bool,
+    forced_paired_exit_blocked_since_ms: Option<u64>,
     pub counters: BasisCoreCounters,
 }
 
@@ -1247,6 +1248,7 @@ impl BasisCoreEngine {
             last_hedge_bbo: None,
             last_eff_slippage_bps,
             paired_exit_venue_unfeasible: false,
+            forced_paired_exit_blocked_since_ms: None,
             counters: BasisCoreCounters::default(),
         })
     }
@@ -1317,6 +1319,7 @@ impl BasisCoreEngine {
     ) {
         if inv_primary != self.inv_primary || inv_hedge != self.inv_hedge {
             self.paired_exit_venue_unfeasible = false;
+            self.forced_paired_exit_blocked_since_ms = None;
         }
         self.inv_primary = inv_primary;
         self.inv_hedge = inv_hedge;
@@ -1324,6 +1327,7 @@ impl BasisCoreEngine {
         let residual = (self.inv_primary + self.inv_hedge).abs();
         if residual <= self.dust_qty {
             self.residual_blocked_reason = None;
+            self.forced_paired_exit_blocked_since_ms = None;
         }
         if !self.has_active_adl_delta_breach() {
             self.unplanned_residual_since_ms = None;
@@ -1488,8 +1492,9 @@ impl BasisCoreEngine {
             };
 
         self.last_eff_slippage_bps = eff_slippage_bps;
-        if !ctx.corrupt_fx_fallback && ctx.quote_block_reason.is_none() && !ctx.hedge_quote_blocked
-        {
+        let bbo_quotes_ordered =
+            ctx.quote_block_reason.is_none() || ctx.exit_refresh_quotes_ordered;
+        if !ctx.corrupt_fx_fallback && bbo_quotes_ordered && !ctx.hedge_quote_blocked {
             self.last_primary_bbo = Some((primary.bid_px, primary.ask_px));
             self.last_hedge_bbo = Some((hedge.bid_px, hedge.ask_px));
             if !self.has_active_adl_delta_breach() {
@@ -1606,7 +1611,18 @@ impl BasisCoreEngine {
                 0.0
             };
             let eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
-            if timed_out || (close_edge_bp >= eff_exit_bp && refresh_ok) {
+            let forced_residual_exit = !ctx.corrupt_fx_fallback
+                && self.is_forced_paired_exit_for_adl_breach(primary, hedge, eff_slippage_bps);
+            if forced_residual_exit && !refresh_ok {
+                if let Some(halt) = self.record_blocked_forced_paired_exit(now_ms, net_residual) {
+                    return halt;
+                }
+                self.reset_persist();
+                return BasisCoreAction::Hold {
+                    reason: "forced_exit_awaiting_refresh",
+                };
+            }
+            if timed_out || forced_residual_exit || (close_edge_bp >= eff_exit_bp && refresh_ok) {
                 self.reset_persist();
                 let direction_primary_buy = pos_sign < 0;
                 let p_touch = if direction_primary_buy {
@@ -1622,6 +1638,12 @@ impl BasisCoreEngine {
                 let Some(primary_limit_px) =
                     protective_limit(p_touch, direction_primary_buy, eff_slippage_bps)
                 else {
+                    if forced_residual_exit
+                        && let Some(halt) =
+                            self.record_blocked_forced_paired_exit(now_ms, net_residual)
+                    {
+                        return halt;
+                    }
                     return BasisCoreAction::Hold {
                         reason: "invalid_exit_limit",
                     };
@@ -1629,6 +1651,12 @@ impl BasisCoreEngine {
                 let Some(hedge_limit_px) =
                     protective_limit(h_touch, !direction_primary_buy, eff_slippage_bps)
                 else {
+                    if forced_residual_exit
+                        && let Some(halt) =
+                            self.record_blocked_forced_paired_exit(now_ms, net_residual)
+                    {
+                        return halt;
+                    }
                     return BasisCoreAction::Hold {
                         reason: "invalid_exit_limit",
                     };
@@ -1650,6 +1678,12 @@ impl BasisCoreEngine {
                 if let Err(reason) =
                     self.validate_exit_qty(max_close, (primary, hedge), direction_primary_buy, lim)
                 {
+                    if forced_residual_exit
+                        && let Some(halt) =
+                            self.record_blocked_forced_paired_exit(now_ms, net_residual)
+                    {
+                        return halt;
+                    }
                     return BasisCoreAction::Hold { reason };
                 }
                 self.in_flight = true;
@@ -1659,7 +1693,7 @@ impl BasisCoreEngine {
                     qty: max_close,
                     primary_limit_px,
                     hedge_limit_px,
-                    timed_out,
+                    timed_out: timed_out || forced_residual_exit,
                 };
             }
         }

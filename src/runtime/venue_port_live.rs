@@ -5,6 +5,8 @@
 mod arcus;
 #[path = "venue_port_live_bulk.rs"]
 mod bulk;
+#[path = "venue_port_live_classify.rs"]
+mod classify;
 #[path = "venue_port_live_hl.rs"]
 mod hl;
 #[path = "venue_port_live_verification.rs"]
@@ -14,26 +16,28 @@ pub use arcus::ArcusLivePort;
 pub use bulk::BulkLivePort;
 #[cfg(test)]
 pub(crate) use bulk::classify_bulk_order_receipt;
+#[cfg(test)]
+pub(crate) use classify::classify_hl_exec_status;
+pub(crate) use classify::{
+    classify_arcus_order_lookup, classify_hl_exec_status_for_tif, classify_hl_order_lookup,
+    classify_hl_order_lookup_with_fill_px_policy, compute_arcus_order_vwap, is_arcus_order_open,
+    parse_hl_market_position, terminal_arcus_order_fill,
+};
 pub use hl::{HyperliquidLivePort, validate_hl_entry_leverage};
 pub(crate) use hl::{validate_hl_live_growth_mode, validate_hl_multi_dex_collateral};
 
 use super::adapters::ShmBookPort;
 use super::{
-    OrderTimeInForce, VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq,
-    VenueOrderResult, VenueOrderStatus, VenuePort,
+    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
 };
-use crate::exchanges::arcus::{Fill as ArcusFill, Order as ArcusOrder, Side as ArcusSide};
-use crate::exchanges::hyperliquid::{
-    AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, HlOrderStatusKind,
-    OrderLookup as HlOrderLookup, classify_hl_order_status_kind, validate_hex,
-};
+use crate::exchanges::hyperliquid::validate_hex;
 use crate::strategy::basis_core::NormalizedLegBook;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path, str::FromStr, time::Instant};
-use verification::VerificationReads;
+use std::{collections::BTreeMap, path::Path, time::Instant};
+use verification::{TtlAccountCache, VerificationReads};
 
 /// Parse one or more `KEY=VALUE` `.env` files into a merged map without printing secret values.
 pub fn load_env_files(paths: &[String]) -> Result<BTreeMap<String, String>> {
@@ -76,8 +80,16 @@ pub(crate) fn quantize_qty_for_step(qty: Decimal, step: Decimal) -> Decimal {
     if step <= Decimal::ZERO {
         return qty;
     }
-    let units = (qty / step).round_dp_with_strategy(0, RoundingStrategy::ToZero);
-    (units * step).normalize()
+    let Some(units) = qty
+        .checked_div(step)
+        .map(|v| v.round_dp_with_strategy(0, RoundingStrategy::ToZero))
+    else {
+        return Decimal::ZERO;
+    };
+    units
+        .checked_mul(step)
+        .map(|v| v.normalize())
+        .unwrap_or(Decimal::ZERO)
 }
 
 /// Tighten static TOML sizing bounds to live exchange metadata without ever loosening stricter caps.
@@ -103,432 +115,6 @@ pub(crate) fn derive_hl_cloid(client_order_id: &str) -> String {
     }
     let digest = Sha256::digest(client_order_id.as_bytes());
     format!("0x{}", hex::encode(&digest[..16]))
-}
-
-/// A directly looked up order only supplies a terminal fill count after its intent matches.
-pub(crate) fn terminal_arcus_order_fill(
-    order: &ArcusOrder,
-    req: &VenueOrderReq,
-    order_id: &str,
-    market_id: u16,
-    qty: Decimal,
-    price: Decimal,
-) -> Option<(VenueOrderStatus, Decimal)> {
-    let side = if req.is_buy {
-        ArcusSide::Buy
-    } else {
-        ArcusSide::Sell
-    };
-    if order.order_id != order_id
-        || order.market_id != market_id
-        || order
-            .client_id
-            .as_ref()
-            .is_some_and(|id| id != &req.client_order_id)
-        || order.side != side
-        || order.original_size != qty
-        || order.price != price
-        || qty <= Decimal::ZERO
-        || order.remaining_size < Decimal::ZERO
-        || order.remaining_size > qty
-    {
-        return None;
-    }
-    let filled = qty - order.remaining_size;
-    let status = match order.status.to_ascii_uppercase().as_str() {
-        "FILLED" if filled == qty => VenueOrderStatus::Filled,
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" if filled == Decimal::ZERO => {
-            VenueOrderStatus::Rejected
-        }
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" if filled < qty => {
-            VenueOrderStatus::PartialFill
-        }
-        "REJECTED" if filled == Decimal::ZERO => VenueOrderStatus::Rejected,
-        _ => return None,
-    };
-    Some((status, filled))
-}
-
-/// Verify an Arcus direct order lookup proves the intended order is actively resting on the book.
-pub(crate) fn is_arcus_order_open(
-    order: &ArcusOrder,
-    req: &VenueOrderReq,
-    order_id: &str,
-    market_id: u16,
-    qty: Decimal,
-    price: Decimal,
-) -> bool {
-    let side = if req.is_buy {
-        ArcusSide::Buy
-    } else {
-        ArcusSide::Sell
-    };
-    if order.order_id != order_id
-        || order.market_id != market_id
-        || order
-            .client_id
-            .as_ref()
-            .is_some_and(|id| id != &req.client_order_id)
-        || order.side != side
-        || order.original_size != qty
-        || order.price != price
-        || qty <= Decimal::ZERO
-        || order.remaining_size <= Decimal::ZERO
-        || order.remaining_size > qty
-    {
-        return false;
-    }
-    matches!(
-        order.status.to_ascii_uppercase().as_str(),
-        "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED"
-    )
-}
-
-/// Classify a directly queried Arcus order into a terminal [`VenueOrderResult`] (or `Ok(None)`
-/// while still resting), failing closed on identity mismatches, impossible quantities, or unknown
-/// exchange statuses.
-pub(crate) fn classify_arcus_order_lookup(
-    order: &ArcusOrder,
-    client_order_id: &str,
-    expected_order_id: Option<&str>,
-    market_id: u16,
-) -> Result<Option<VenueOrderResult>> {
-    ensure!(
-        order.market_id == market_id,
-        "Arcus order lookup market mismatch: expected {market_id}, got {}",
-        order.market_id
-    );
-    ensure!(
-        !order.order_id.trim().is_empty()
-            && expected_order_id.is_none_or(|oid| order.order_id == oid),
-        "Arcus order lookup exchange order ID mismatch"
-    );
-    ensure!(
-        order
-            .client_id
-            .as_deref()
-            .map_or(expected_order_id.is_some(), |cid| cid == client_order_id),
-        "Arcus order lookup client order ID missing or mismatched"
-    );
-    ensure!(
-        order.original_size > Decimal::ZERO
-            && order.remaining_size >= Decimal::ZERO
-            && order.remaining_size <= order.original_size,
-        "Arcus order lookup remaining size outside original quantity"
-    );
-    let filled = order.original_size - order.remaining_size;
-    let status_upper = order.status.to_ascii_uppercase();
-    match status_upper.as_str() {
-        "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED" => Ok(None),
-        "FILLED" => {
-            ensure!(
-                filled == order.original_size,
-                "Arcus FILLED order has non-zero remaining size {}",
-                order.remaining_size
-            );
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order.order_id.clone()),
-                status: VenueOrderStatus::Filled,
-                filled_qty: filled,
-                avg_fill_price: None,
-                reason: None,
-            }))
-        }
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" => {
-            let status = if filled.is_zero() {
-                VenueOrderStatus::Rejected
-            } else if filled < order.original_size {
-                VenueOrderStatus::PartialFill
-            } else {
-                VenueOrderStatus::Filled
-            };
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order.order_id.clone()),
-                status,
-                filled_qty: filled,
-                avg_fill_price: None,
-                reason: Some(order.status.clone()),
-            }))
-        }
-        "REJECTED" => {
-            ensure!(
-                filled.is_zero(),
-                "Arcus REJECTED order reported non-zero fill {filled}"
-            );
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order.order_id.clone()),
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some(order.status.clone()),
-            }))
-        }
-        other => bail!("Unhandled Arcus order lookup status '{other}'"),
-    }
-}
-
-/// Compute exact exchange-reported VWAP for an Arcus order strictly from deduplicated fill rows.
-/// Returns `None` if fills are not yet fully indexed (`sum(size) != expected_filled`) or invalid,
-/// never falling back to order limit prices.
-pub(crate) fn compute_arcus_order_vwap(
-    fills: &[ArcusFill],
-    order_id: &str,
-    market_id: u16,
-    expected_filled: Decimal,
-) -> Option<Decimal> {
-    if order_id.trim().is_empty() || expected_filled <= Decimal::ZERO {
-        return None;
-    }
-    let mut seen = std::collections::HashMap::new();
-    let (mut side, mut qty, mut notional) = (None, Decimal::ZERO, Decimal::ZERO);
-    for fill in fills
-        .iter()
-        .filter(|f| f.order_id == order_id && f.market_id == market_id)
-    {
-        let same = !fill.trade_id.trim().is_empty() && fill.side == *side.get_or_insert(fill.side);
-        if !same || fill.size <= Decimal::ZERO || fill.price <= Decimal::ZERO {
-            return None;
-        }
-        if let Some(prev) = seen.insert(fill.trade_id.as_str(), fill) {
-            if (prev.size, prev.price) != (fill.size, fill.price) {
-                return None;
-            }
-            continue;
-        }
-        qty = qty.checked_add(fill.size)?;
-        notional = notional.checked_add(fill.size.checked_mul(fill.price)?)?;
-    }
-    (qty == expected_filled).then(|| notional.checked_div(qty))?
-}
-
-/// Fail-closed parser for Hyperliquid market position rows: malformed or duplicate rows error.
-pub(crate) fn parse_hl_market_position(
-    positions: &[HlAssetPosition],
-    market: &str,
-) -> Result<Decimal> {
-    let mut found: Option<Decimal> = None;
-    for item in positions {
-        if item.position.coin != market {
-            continue;
-        }
-        ensure!(
-            found.is_none(),
-            "duplicate Hyperliquid position row for {market}"
-        );
-        let parsed = Decimal::from_str(&item.position.szi).with_context(|| {
-            format!(
-                "invalid Hyperliquid position size '{}' for {market}",
-                item.position.szi
-            )
-        })?;
-        found = Some(parsed);
-    }
-    Ok(found.unwrap_or(Decimal::ZERO))
-}
-
-/// Classify a Hyperliquid order submission status strictly, allowing [`VenueOrderStatus::Resting`]
-/// ONLY for explicit [`OrderTimeInForce::PostOnly`] orders while keeping unexpected IOC resting
-/// orders fail-closed as [`VenueOrderStatus::UncertainTimeout`].
-pub(crate) fn classify_hl_exec_status_for_tif(
-    client_order_id: &str,
-    expected_qty: Decimal,
-    status: Option<HlExecStatus>,
-    tif: OrderTimeInForce,
-) -> VenueOrderResult {
-    if tif == OrderTimeInForce::PostOnly
-        && let Some(HlExecStatus::Resting { order_id }) = status
-    {
-        return VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: Some(order_id.to_string()),
-            status: VenueOrderStatus::Resting,
-            filled_qty: Decimal::ZERO,
-            avg_fill_price: None,
-            reason: None,
-        };
-    }
-    classify_hl_exec_status(client_order_id, expected_qty, status)
-}
-
-/// Convert a Hyperliquid `orderStatus` or private-WS `orderUpdates` lookup into a terminal
-/// [`VenueOrderResult`] using canonical [`classify_hl_order_status_kind`].
-///
-/// Note: Hyperliquid's order lookup exposes `limit_px` rather than execution VWAP. This is exact
-/// for resting `PostOnly` maker fills (which execute at `limit_px`) and must not be used to infer
-/// execution VWAP for marketable IOC orders.
-///
-/// Returns `Ok(None)` while the order is still open or not yet indexed, and fails closed (`Err`)
-/// on unrelated orders, impossible sizes, or unknown Hyperliquid order statuses.
-pub(crate) fn classify_hl_order_lookup(
-    client_order_id: &str,
-    expected_market: &str,
-    expected_oid: Option<u64>,
-    lookup: HlOrderLookup,
-) -> Result<Option<VenueOrderResult>> {
-    let HlOrderLookup::Found(loc) = lookup else {
-        return Ok(None);
-    };
-    ensure!(
-        loc.order.coin == expected_market,
-        "Hyperliquid order lookup coin mismatch: expected {expected_market}, got {}",
-        loc.order.coin
-    );
-    ensure!(
-        loc.order.oid != 0 && expected_oid.is_none_or(|oid| oid == loc.order.oid),
-        "Hyperliquid order lookup exchange order ID mismatch"
-    );
-    ensure!(
-        loc.order
-            .cloid
-            .as_deref()
-            .map_or(expected_oid.is_some(), |cloid| {
-                cloid.eq_ignore_ascii_case(&derive_hl_cloid(client_order_id))
-            }),
-        "Hyperliquid order lookup client order ID missing or mismatched"
-    );
-    let kind = classify_hl_order_status_kind(&loc.status);
-    if kind == HlOrderStatusKind::Open {
-        return Ok(None);
-    }
-    let rem = Decimal::from_str_exact(&loc.order.sz).context("invalid HL order remaining sz")?;
-    let orig = Decimal::from_str_exact(
-        loc.order
-            .original_size
-            .as_deref()
-            .context("missing HL order origSz")?,
-    )
-    .context("invalid HL order origSz")?;
-    ensure!(
-        orig > Decimal::ZERO && rem >= Decimal::ZERO && rem <= orig,
-        "Hyperliquid order lookup remaining size outside original quantity"
-    );
-    let filled = orig - rem;
-    let maker_limit_px = Decimal::from_str(&loc.order.limit_px)
-        .ok()
-        .filter(|p| *p > Decimal::ZERO);
-    let oid_str = Some(loc.order.oid.to_string());
-    match kind {
-        HlOrderStatusKind::Open => Ok(None),
-        HlOrderStatusKind::TerminalFillOrCancel if loc.status == "filled" => {
-            ensure!(
-                filled > Decimal::ZERO,
-                "HL filled order reported zero filled qty"
-            );
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: oid_str,
-                status: if rem.is_zero() {
-                    VenueOrderStatus::Filled
-                } else {
-                    VenueOrderStatus::PartialFill
-                },
-                filled_qty: filled,
-                avg_fill_price: maker_limit_px,
-                reason: None,
-            }))
-        }
-        HlOrderStatusKind::TerminalFillOrCancel => Ok(Some(VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: oid_str,
-            status: if filled > Decimal::ZERO {
-                VenueOrderStatus::PartialFill
-            } else {
-                VenueOrderStatus::Rejected
-            },
-            filled_qty: filled,
-            avg_fill_price: (filled > Decimal::ZERO).then_some(maker_limit_px).flatten(),
-            reason: Some(loc.status),
-        })),
-        HlOrderStatusKind::ZeroFillRejected => {
-            ensure!(
-                filled.is_zero(),
-                "HL zero-fill rejected status '{}' reported non-zero fill {}",
-                loc.status,
-                filled
-            );
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: oid_str,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some(loc.status),
-            }))
-        }
-        HlOrderStatusKind::Unknown => bail!(
-            "Unhandled Hyperliquid orderStatus lookup status '{}'",
-            loc.status
-        ),
-    }
-}
-
-/// Classify a Hyperliquid order submission status strictly, isolating Resting and contradictory fills.
-pub(crate) fn classify_hl_exec_status(
-    client_order_id: &str,
-    expected_qty: Decimal,
-    status: Option<HlExecStatus>,
-) -> VenueOrderResult {
-    match status {
-        Some(HlExecStatus::Filled {
-            order_id,
-            total_size,
-            average_price,
-        }) => {
-            if expected_qty <= Decimal::ZERO
-                || total_size <= Decimal::ZERO
-                || total_size > expected_qty
-                || average_price <= Decimal::ZERO
-            {
-                return VenueOrderResult {
-                    client_order_id: client_order_id.to_owned(),
-                    exchange_order_id: Some(order_id.to_string()),
-                    status: VenueOrderStatus::UncertainTimeout,
-                    filled_qty: Decimal::ZERO,
-                    avg_fill_price: None,
-                    reason: Some("hl_contradictory_filled_status".to_owned()),
-                };
-            }
-            VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order_id.to_string()),
-                status: if total_size == expected_qty {
-                    VenueOrderStatus::Filled
-                } else {
-                    VenueOrderStatus::PartialFill
-                },
-                filled_qty: total_size,
-                avg_fill_price: Some(average_price),
-                reason: None,
-            }
-        }
-        Some(HlExecStatus::Rejected { reason }) => VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: None,
-            status: VenueOrderStatus::Rejected,
-            filled_qty: Decimal::ZERO,
-            avg_fill_price: None,
-            reason: Some(reason),
-        },
-        Some(HlExecStatus::Resting { order_id }) => VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: Some(order_id.to_string()),
-            status: VenueOrderStatus::UncertainTimeout,
-            filled_qty: Decimal::ZERO,
-            avg_fill_price: None,
-            reason: Some("hl_resting_order_requires_reconcile".to_owned()),
-        },
-        _ => VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: None,
-            status: VenueOrderStatus::UncertainTimeout,
-            filled_qty: Decimal::ZERO,
-            avg_fill_price: None,
-            reason: Some("hl_empty_or_unexpected_status".to_owned()),
-        },
-    }
 }
 
 /// Unified enum dispatching any live venue adapter behind [`VenuePort`].
@@ -657,6 +243,18 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
+    async fn submit_with_journal_urgent(
+        &self,
+        req: &VenueOrderReq,
+        before_send: &mut super::BeforeSend<'_>,
+    ) -> Result<VenueOrderResult> {
+        match self {
+            Self::Arcus(p) => p.submit_with_journal_urgent(req, before_send).await,
+            Self::Hyperliquid(p) => p.submit_with_journal_urgent(req, before_send).await,
+            Self::Bulk(p) => p.submit_with_journal_urgent(req, before_send).await,
+        }
+    }
+
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
         match self {
             Self::Arcus(p) => p.submit_order(req).await,
@@ -770,6 +368,39 @@ impl VenuePort for LiveVenuePort {
             }
         }
     }
+
+    async fn query_order_terminal_urgent(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        match self {
+            Self::Arcus(p) => {
+                p.query_order_terminal_urgent(client_order_id, exchange_order_id)
+                    .await
+            }
+            Self::Hyperliquid(p) => {
+                p.query_order_terminal_urgent(client_order_id, exchange_order_id)
+                    .await
+            }
+            Self::Bulk(p) => {
+                p.query_order_terminal_urgent(client_order_id, exchange_order_id)
+                    .await
+            }
+        }
+    }
+
+    async fn resolve_order_fill_vwap(
+        &self,
+        order_id: &str,
+        filled_qty: Decimal,
+    ) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
+            Self::Hyperliquid(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
+            Self::Bulk(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
+        }
+    }
 }
 
 /// Construct the appropriate live [`LiveVenuePort`] for any supported [`VenueKind`].
@@ -796,3 +427,7 @@ pub async fn connect_live_port(
         other => bail!("live VenuePort adapter not yet wired for venue {other}"),
     }
 }
+
+#[cfg(test)]
+#[path = "venue_port_live_prelaunch_tests.rs"]
+mod prelaunch_hardening_tests;

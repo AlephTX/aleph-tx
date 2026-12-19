@@ -69,7 +69,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         effective_exit_bp: f64,
         now_ms: u64,
         sample_now: &impl Fn() -> u64,
-    ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>)> {
+    ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>, u64)> {
         let initial = self
             .dispatch_leg(
                 first_leg,
@@ -115,18 +115,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &mut on_second_book,
         )
         .await?;
+        let wait_elapsed_ms = u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut passive_end_ms = sample_now().max(now_ms.saturating_add(wait_elapsed_ms));
+        if let Some((_, _, obs_ms)) = last_supervised {
+            passive_end_ms = passive_end_ms.max(obs_ms);
+        }
         if was_resting
             && !matches!(
                 settled.status,
                 VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
             )
         {
-            let settled_ms = sample_now().max(now_ms.saturating_add(
-                u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            ));
-            self.journal_terminal(&settled, settled_ms)?;
+            self.journal_terminal(&settled, passive_end_ms)?;
         }
-        Ok((settled, last_supervised))
+        Ok((settled, last_supervised, passive_end_ms))
     }
 }
 
@@ -293,11 +295,11 @@ pub(crate) fn compute_passive_post_only_price(
         if min_non_cross >= first_book.ask_px {
             return join_px;
         }
-        let factor = Decimal::ONE + edge_frac;
-        if factor <= Decimal::ZERO {
+        let denom = Decimal::ONE - edge_frac;
+        if denom <= Decimal::ZERO {
             return join_px;
         }
-        let econ_floor = second_touch_in_first_ccy * factor;
+        let econ_floor = second_touch_in_first_ccy / denom;
         let raw = min_non_cross.max(econ_floor).min(first_book.ask_px);
         let units = (raw / tick).round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity);
         let q = (units * tick).normalize();
@@ -337,7 +339,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         exit_bp,
         cancel_edge_floor_bps,
         now_ms,
-        &|| 0,
+        &|| now_ms,
         &mut noop,
     )
     .await
@@ -400,11 +402,12 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
         }
 
         if has_fast_book {
-            let Some(book) = second_port.try_read_fast_book(live_now_ms) else {
+            let book_now_ms = sample_now().max(live_now_ms);
+            let Some(book) = second_port.try_read_fast_book(book_now_ms) else {
                 cancel_reason = "alo_book_stale";
                 break;
             };
-            let obs_ms = sample_now().max(live_now_ms);
+            let obs_ms = sample_now().max(book_now_ms);
             let allow = hedge_book_allows_exit(
                 &book,
                 first_leg,
@@ -427,7 +430,7 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
         if terminal_poll.is_none() && loop_now >= next_terminal_poll {
             next_terminal_poll =
                 loop_now + Duration::from_millis(PASSIVE_TERMINAL_POLL_INTERVAL_MS);
-            terminal_poll = Some(first_port.query_order_terminal(&req.client_order_id, oid));
+            terminal_poll = Some(first_port.query_order_terminal_urgent(&req.client_order_id, oid));
         }
         // These read futures stay in flight between ticks. A slow response cannot
         // delay the fast-feed checks or move the configured cancel deadline.
@@ -492,7 +495,7 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
             return Ok(term);
         }
         if let Ok(Some(term)) = first_port
-            .query_order_terminal(&req.client_order_id, oid)
+            .query_order_terminal_urgent(&req.client_order_id, oid)
             .await
             && term.status != VenueOrderStatus::Resting
         {

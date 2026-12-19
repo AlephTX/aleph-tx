@@ -16,6 +16,7 @@ trading_units=(
   aleph-tx-arcus-rh.service
   aleph-tx-arcus-core-mu.service
   aleph-tx-xyz-lighter.service
+  aleph-tx-lighter-queue-mm.service
 )
 required_core_units=(
   aleph-tx-feeder.service

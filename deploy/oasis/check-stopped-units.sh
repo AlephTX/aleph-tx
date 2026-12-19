@@ -11,6 +11,7 @@ else
     aleph-tx-arcus-rh.service
     aleph-tx-arcus-core-mu.service
     aleph-tx-xyz-lighter.service
+    aleph-tx-lighter-queue-mm.service
   )
 fi
 for unit in "${units[@]}"; do

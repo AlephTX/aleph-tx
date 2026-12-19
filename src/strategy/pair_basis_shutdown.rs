@@ -130,7 +130,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         supervised_second: Option<&(NormalizedLegBook, super::metrics::LegQuoteOrder, u64)>,
     ) -> Result<ReduceOnlyLeg2Repricing> {
         let live_book = self
-            .fetch_fresh_leg_book_for_unwind(second_leg, post_leg1_ms)
+            .fetch_fresh_leg_book_for_unwind(second_leg, sample_now().max(post_leg1_ms))
             .await;
         let dispatch_ms = sample_now().max(latest_ms);
         let mut live_order = None;

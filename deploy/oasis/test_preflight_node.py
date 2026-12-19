@@ -1527,6 +1527,20 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis --canary \\
             self.assertTrue(rep_dormant["passed"], rep_dormant["violations"])
             self.assertIn("aleph-tx-pair-basis.service", rep_dormant["scanned"]["dormant_units"])
 
+            # 2b. Reverse migration: retiring arcus_xyz_basis.toml while keeping shared
+            #     arcus_xyz_basis.env for pair_basis MUST keep shipped aleph-tx-arcus-xyz.service
+            #     dormant (no false missing_strategy_toml auto-rollback during install.sh!).
+            arcus_unit_src = (oasis_dir / "aleph-tx-arcus-xyz.service").read_text(encoding="utf-8")
+            (sysd / "aleph-tx-arcus-xyz.service").write_text(
+                arcus_unit_src.replace("/etc/aleph-tx", str(etc)),
+                encoding="utf-8",
+            )
+            rep_migrated = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, var_lib_root=var_lib
+            )
+            self.assertTrue(rep_migrated["passed"], rep_migrated["violations"])
+            self.assertIn("aleph-tx-arcus-xyz.service", rep_migrated["scanned"]["dormant_units"])
+
             # 3. Once both arcus_xyz_portfolio AND pair_basis_portfolio are active on overlapping
             #    xyz:NVDA with the same Hyperliquid account, preflight MUST fail with cross_runner_stp_overlap!
             state_arc = var_lib / "aleph-tx-arcus-xyz"

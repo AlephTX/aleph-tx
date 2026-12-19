@@ -87,7 +87,7 @@ verify_release_sha256sums() {
     return 1
   fi
   local required_bin
-  for required_bin in feeder-app perp-capture arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm; do
+  for required_bin in feeder-app perp-capture arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm; do
     if [[ -L "$rel_dir/bin/$required_bin" || ! -f "$rel_dir/bin/$required_bin" ]]; then
       printf 'SHA256SUMS verification failed: missing required binary bin/%s in %s\n' "$required_bin" "$rel_dir" >&2
       return 1

@@ -130,7 +130,7 @@ impl Guard<'_> {
 }
 
 pub(super) enum BookFetchOutcome {
-    Both(NormalizedLegBook, NormalizedLegBook),
+    Both(NormalizedLegBook, NormalizedLegBook, u64, u64),
     Early(PairStepOutcome),
 }
 
@@ -184,11 +184,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         raw_primary: NormalizedLegBook,
         clock: &impl Clock,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> Inputs + Send),
+        floor_ms: u64,
         fallback_reason: Option<String>,
     ) -> Result<BookFetchOutcome> {
         self.core.reset_persist();
         let decision = sample(&self.audit);
-        let now_ms = decision.now_ms;
+        let now_ms = decision.now_ms.max(floor_ms);
         if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
             self.core.check_unplanned_residual_adl_halt(now_ms)
         {
@@ -269,10 +270,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &mut self,
         hedge_book: NormalizedLegBook,
         clock: &impl Clock,
+        floor_ms: u64,
         fallback_reason: Option<String>,
     ) -> Result<BookFetchOutcome> {
         self.core.reset_persist();
-        let h_now = clock.now_unix_ms();
+        let h_now = clock.now_unix_ms().max(floor_ms);
         let (h_order, maybe_hm) = metrics::record_surviving_hedge_quote(
             self.core.config(),
             h_now,
@@ -348,7 +350,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 reason,
             }));
         }
-        let allow_corrupt_fx_fallback = self.core.has_active_adl_delta_breach();
+        let allow_corrupt_fx_fallback = self.core.has_active_adl_delta_breach()
+            || self.core.is_material_paired_exit_adl_breach();
         let (primary_price_scale, fx_entry_blocked_reason, mut corrupt_fx_fallback) = match self
             .cfg
             .resolve_fx_scale(self.audit.requires_cross_stablecoin_peg, fx_quote, now_ms)
@@ -390,6 +393,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }))
     }
 
+    fn adl_halt_or_hold(&mut self, now_ms: u64, hold_reason: String) -> BookFetchOutcome {
+        if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
+            self.core.check_unplanned_residual_adl_halt(now_ms)
+        {
+            self.halted = true;
+            return BookFetchOutcome::Early(PairStepOutcome::HaltedRisk { reason });
+        }
+        if !self.core.has_active_adl_delta_breach()
+            && let Some(reason) = self.core.record_blocked_forced_exit_if_breach(now_ms)
+        {
+            self.halted = true;
+            return BookFetchOutcome::Early(PairStepOutcome::HaltedRisk { reason });
+        }
+        BookFetchOutcome::Early(PairStepOutcome::Hold {
+            reason: hold_reason,
+        })
+    }
+
     /// Fetch leg books; when an authoritatively confirmed unplanned residual is active, enforce
     /// the 200 ms ADL SLA BEFORE awaiting books, bound the target leg's fetch to the remaining SLA
     /// budget, and never initiate or await slow/hung non-target leg REST calls.
@@ -399,6 +420,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> Inputs + Send),
     ) -> Result<BookFetchOutcome> {
         let fetch_ms = clock.now_unix_ms();
+        let start_mono_ns = clock.now_monotonic_ns().0;
+        let sample_now = || {
+            let elapsed = clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) / 1_000_000;
+            clock.now_unix_ms().max(fetch_ms.saturating_add(elapsed))
+        };
         let residual_sla_timeout_ms = if let Some(since_ms) =
             self.confirmed_unplanned_residual_since_ms()
         {
@@ -419,15 +445,26 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     LegRole::Primary => {
                         let p_timed =
                             fetch_within_sla(self.primary.fetch_book(fetch_ms), timeout_ms).await;
-                        let post_ms = clock.now_unix_ms().max(fetch_ms);
+                        let post_ms = sample_now();
                         let h_local = self.hedge.try_read_local_book_nonblocking(post_ms);
                         match p_timed {
                             Ok(Ok(raw_primary)) => {
                                 if let Some(hedge_book) = h_local {
-                                    Ok(BookFetchOutcome::Both(raw_primary, hedge_book))
+                                    Ok(BookFetchOutcome::Both(
+                                        raw_primary,
+                                        hedge_book,
+                                        fetch_ms,
+                                        post_ms,
+                                    ))
                                 } else {
-                                    self.rescue_single_leg_primary(raw_primary, clock, sample, None)
-                                        .await
+                                    self.rescue_single_leg_primary(
+                                        raw_primary,
+                                        clock,
+                                        sample,
+                                        post_ms,
+                                        None,
+                                    )
+                                    .await
                                 }
                             }
                             Ok(Err(p_err)) => {
@@ -444,75 +481,46 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                                         self.core.record_hedge_mid_sample(post_ms, hm);
                                     }
                                 }
-                                if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                                    self.core.check_unplanned_residual_adl_halt(post_ms)
-                                {
-                                    self.halted = true;
-                                    return Ok(BookFetchOutcome::Early(
-                                        PairStepOutcome::HaltedRisk { reason },
-                                    ));
-                                }
-                                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                                    reason: format!("primary_book_error:{p_err}"),
-                                }))
+                                Ok(self.adl_halt_or_hold(
+                                    post_ms,
+                                    format!("primary_book_error:{p_err}"),
+                                ))
                             }
                             Err(()) => {
                                 self.core.reset_persist();
                                 self.metrics.book_errors += 1;
                                 let timeout_now = post_ms.max(fetch_ms.saturating_add(timeout_ms));
-                                if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                                    self.core.check_unplanned_residual_adl_halt(timeout_now)
-                                {
-                                    self.halted = true;
-                                    return Ok(BookFetchOutcome::Early(
-                                        PairStepOutcome::HaltedRisk { reason },
-                                    ));
-                                }
-                                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                                    reason: "primary_book_fetch_sla_timeout".to_owned(),
-                                }))
+                                Ok(self.adl_halt_or_hold(
+                                    timeout_now,
+                                    "primary_book_fetch_sla_timeout".to_owned(),
+                                ))
                             }
                         }
                     }
                     LegRole::Hedge => {
                         match fetch_within_sla(self.hedge.fetch_book(fetch_ms), timeout_ms).await {
                             Ok(Ok(hedge_book)) => {
-                                self.rescue_single_leg_hedge(hedge_book, clock, None).await
+                                let post_ms = sample_now();
+                                self.rescue_single_leg_hedge(hedge_book, clock, post_ms, None)
+                                    .await
                             }
                             Ok(Err(h_err)) => {
                                 self.core.reset_persist();
                                 self.metrics.book_errors += 1;
-                                let now_ms = clock.now_unix_ms();
-                                if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                                    self.core.check_unplanned_residual_adl_halt(now_ms)
-                                {
-                                    self.halted = true;
-                                    return Ok(BookFetchOutcome::Early(
-                                        PairStepOutcome::HaltedRisk { reason },
-                                    ));
-                                }
-                                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                                    reason: format!("hedge_book_error:{h_err}"),
-                                }))
+                                Ok(self.adl_halt_or_hold(
+                                    sample_now(),
+                                    format!("hedge_book_error:{h_err}"),
+                                ))
                             }
                             Err(()) => {
                                 self.core.reset_persist();
                                 self.metrics.book_errors += 1;
-                                let timeout_now = clock
-                                    .now_unix_ms()
-                                    .max(fetch_ms)
-                                    .max(fetch_ms.saturating_add(timeout_ms));
-                                if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                                    self.core.check_unplanned_residual_adl_halt(timeout_now)
-                                {
-                                    self.halted = true;
-                                    return Ok(BookFetchOutcome::Early(
-                                        PairStepOutcome::HaltedRisk { reason },
-                                    ));
-                                }
-                                Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                                    reason: "hedge_book_fetch_sla_timeout".to_owned(),
-                                }))
+                                let timeout_now =
+                                    sample_now().max(fetch_ms.saturating_add(timeout_ms));
+                                Ok(self.adl_halt_or_hold(
+                                    timeout_now,
+                                    "hedge_book_fetch_sla_timeout".to_owned(),
+                                ))
                             }
                         }
                     }
@@ -535,21 +543,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Err(()) => {
                     self.core.reset_persist();
                     self.metrics.book_errors += 1;
-                    let timeout_now = clock
-                        .now_unix_ms()
-                        .max(fetch_ms)
-                        .max(fetch_ms.saturating_add(timeout_ms));
-                    if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                        self.core.check_unplanned_residual_adl_halt(timeout_now)
-                    {
-                        self.halted = true;
-                        return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
-                            reason,
-                        }));
-                    }
-                    return Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                        reason: "dual_book_fetch_sla_timeout".to_owned(),
-                    }));
+                    let timeout_now = sample_now().max(fetch_ms.saturating_add(timeout_ms));
+                    return Ok(self
+                        .adl_halt_or_hold(timeout_now, "dual_book_fetch_sla_timeout".to_owned()));
                 }
             }
         } else {
@@ -559,12 +555,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             )
         };
         match (p_book_res, h_book_res) {
-            (Ok(raw_primary), Ok(hedge_book)) => {
-                Ok(BookFetchOutcome::Both(raw_primary, hedge_book))
-            }
+            (Ok(raw_primary), Ok(hedge_book)) => Ok(BookFetchOutcome::Both(
+                raw_primary,
+                hedge_book,
+                fetch_ms,
+                sample_now(),
+            )),
             (Ok(raw_primary), Err(h_err)) => {
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
+                let post_ms = sample_now();
                 if !self.pending_position_confirmation
                     && self.core.has_single_leg_residual_on(PairedLeg::Primary)
                 {
@@ -573,33 +573,30 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             raw_primary,
                             clock,
                             sample,
+                            post_ms,
                             Some(format!("hedge_book_error:{h_err}")),
                         )
                         .await;
                 }
-                let now_ms = clock.now_unix_ms();
+                let now_ms = post_ms;
                 metrics::record_primary_quote(
                     self.core.config(),
                     now_ms,
                     &raw_primary,
                     &mut self.book_order.primary_quote,
                 );
-                if !self.pending_position_confirmation
-                    && let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                        self.core.check_unplanned_residual_adl_halt(now_ms)
-                {
-                    self.halted = true;
-                    return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
-                        reason,
-                    }));
+                let hold = format!("hedge_book_error:{h_err}");
+                if !self.pending_position_confirmation {
+                    return Ok(self.adl_halt_or_hold(now_ms, hold));
                 }
                 Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                    reason: format!("hedge_book_error:{h_err}"),
+                    reason: hold,
                 }))
             }
             (Err(p_err), Ok(hedge_book)) => {
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
+                let h_now = sample_now();
                 if !self.pending_position_confirmation
                     && self.core.has_single_leg_residual_on(PairedLeg::Hedge)
                 {
@@ -607,11 +604,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         .rescue_single_leg_hedge(
                             hedge_book,
                             clock,
+                            h_now,
                             Some(format!("primary_book_error:{p_err}")),
                         )
                         .await;
                 }
-                let h_now = clock.now_unix_ms();
                 let (_, maybe_hm) = metrics::record_surviving_hedge_quote(
                     self.core.config(),
                     h_now,
@@ -621,35 +618,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 if let Some(hm) = maybe_hm {
                     self.core.record_hedge_mid_sample(h_now, hm);
                 }
-                if !self.pending_position_confirmation
-                    && let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                        self.core.check_unplanned_residual_adl_halt(h_now)
-                {
-                    self.halted = true;
-                    return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
-                        reason,
-                    }));
+                let hold = format!("primary_book_error:{p_err}");
+                if !self.pending_position_confirmation {
+                    return Ok(self.adl_halt_or_hold(h_now, hold));
                 }
                 Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                    reason: format!("primary_book_error:{p_err}"),
+                    reason: hold,
                 }))
             }
             (Err(p_err), Err(_)) => {
                 self.core.reset_persist();
                 self.metrics.book_errors += 1;
+                let hold = format!("primary_book_error:{p_err}");
                 if !self.pending_position_confirmation {
-                    let now_ms = clock.now_unix_ms();
-                    if let Some(BasisCoreAction::HaltAndFlatten { reason, .. }) =
-                        self.core.check_unplanned_residual_adl_halt(now_ms)
-                    {
-                        self.halted = true;
-                        return Ok(BookFetchOutcome::Early(PairStepOutcome::HaltedRisk {
-                            reason,
-                        }));
-                    }
+                    return Ok(self.adl_halt_or_hold(sample_now(), hold));
                 }
                 Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
-                    reason: format!("primary_book_error:{p_err}"),
+                    reason: hold,
                 }))
             }
         }
@@ -701,6 +686,36 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         tif: OrderTimeInForce,
         reduce_only: bool,
         now_ms: u64,
+        entry: Option<Guard<'_>>,
+    ) -> Result<VenueOrderResult> {
+        let urgent = !matches!(purpose, OrderPurpose::Hedge);
+        self.dispatch_leg_with_urgency(
+            leg,
+            purpose,
+            is_buy,
+            qty,
+            limit_price,
+            tif,
+            reduce_only,
+            now_ms,
+            urgent,
+            entry,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) async fn dispatch_leg_with_urgency(
+        &mut self,
+        leg: LegRole,
+        purpose: OrderPurpose,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        tif: OrderTimeInForce,
+        reduce_only: bool,
+        now_ms: u64,
+        urgent: bool,
         mut entry: Option<Guard<'_>>,
     ) -> Result<VenueOrderResult> {
         ensure!(
@@ -735,7 +750,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
             Ok(())
         };
-        super::super::dispatch::submit_journaled(port, &req, now_ms, |record| {
+        super::super::dispatch::submit_journaled_mode(port, &req, now_ms, urgent, |record| {
             let Some(gate) = entry
                 .as_mut()
                 .filter(|_| matches!(record, Record::IntentPendingCreate { .. }))

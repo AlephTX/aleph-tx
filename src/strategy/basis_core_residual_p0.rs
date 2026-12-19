@@ -227,7 +227,15 @@ impl BasisCoreEngine {
         now_ms: u64,
         net_residual: Decimal,
     ) -> Option<BasisCoreAction> {
-        let since_ms = self.unplanned_residual_since_ms?;
+        self.check_since_sla_halt(self.unplanned_residual_since_ms?, now_ms, net_residual)
+    }
+
+    pub(super) fn check_since_sla_halt(
+        &mut self,
+        since_ms: u64,
+        now_ms: u64,
+        net_residual: Decimal,
+    ) -> Option<BasisCoreAction> {
         if since_ms == 0 || since_ms > now_ms {
             self.reset_persist();
             self.counters.adl_halts_emitted += 1;
@@ -251,6 +259,59 @@ impl BasisCoreEngine {
             });
         }
         None
+    }
+
+    pub(super) fn record_blocked_forced_paired_exit(
+        &mut self,
+        now_ms: u64,
+        net_residual: Decimal,
+    ) -> Option<BasisCoreAction> {
+        let since_ms = *self
+            .forced_paired_exit_blocked_since_ms
+            .get_or_insert(now_ms);
+        self.check_since_sla_halt(since_ms, now_ms, net_residual)
+    }
+
+    /// True iff `|inv_primary + inv_hedge| > dust_qty` and [`evaluate_adl_delta_breaker`] exceeds
+    /// the `Balanced` (`<= 1%`) tolerance (even if a sub-min stub falls through to forced IOC exit).
+    pub fn is_emergency_adl_delta_breach(&self) -> bool {
+        let net_residual = self.inv_primary + self.inv_hedge;
+        if net_residual.abs() <= self.dust_qty {
+            return false;
+        }
+        let snap = NetDeltaSnapshot {
+            now_ms: 1,
+            unplanned_since_ms: None,
+            target_leg_base: self.inv_primary.to_f64().unwrap_or(f64::NAN),
+            hedge_leg_base: self.inv_hedge.to_f64().unwrap_or(f64::NAN),
+            reference_gross_base: self
+                .inv_primary
+                .abs()
+                .max(self.inv_hedge.abs())
+                .to_f64()
+                .unwrap_or(f64::NAN),
+        };
+        !matches!(
+            evaluate_adl_delta_breaker(&self.config.adl_delta_breaker, &snap),
+            Ok(AdlDeltaAction::Balanced { .. })
+        )
+    }
+
+    /// True iff a `> 1%` ADL breach fell through Priority 0 because partial single-leg trimming is
+    /// venue-impossible while a paired exit is structurally legal; Priority 1 must exit via
+    /// unconditional immediate IOC instead of waiting on basis edge or passive timers.
+    pub(super) fn is_forced_paired_exit_for_adl_breach(
+        &self,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+        eff_slippage_bps: f64,
+    ) -> bool {
+        self.is_material_paired_exit_adl_breach()
+            && self.is_paired_exitable_sub_min_stub(
+                Some((primary.bid_px, primary.ask_px)),
+                Some((hedge.bid_px, hedge.ask_px)),
+                eff_slippage_bps,
+            )
     }
 
     fn is_paired_exitable_sub_min_stub(
@@ -436,10 +497,14 @@ impl BasisCoreEngine {
                         Some((hedge.bid_px, hedge.ask_px)),
                         eff_slippage_bps,
                     );
-                    if unpairable
-                        && let Some(halt) = self.check_active_breach_sla_halt(now_ms, net_residual)
-                    {
-                        return Some(halt);
+                    if unpairable {
+                        if self.unplanned_residual_since_ms.is_none() {
+                            self.unplanned_residual_since_ms = Some(now_ms);
+                        }
+                        if let Some(halt) = self.check_active_breach_sla_halt(now_ms, net_residual)
+                        {
+                            return Some(halt);
+                        }
                     }
                     if let Some(pref) = self.excess_leg_for_residual(net_residual) {
                         let alt = other_leg(pref);
@@ -533,6 +598,16 @@ impl BasisCoreEngine {
                         {
                             return Some(action);
                         }
+                    }
+                    if self.unplanned_residual_since_ms.is_none() {
+                        self.unplanned_residual_since_ms = Some(now_ms);
+                    }
+                    if corrupt_fx_fallback && self.is_material_paired_exit_adl_breach() {
+                        self.forced_paired_exit_blocked_since_ms
+                            .get_or_insert(now_ms);
+                    }
+                    if let Some(halt) = self.check_active_breach_sla_halt(now_ms, net_residual) {
+                        return Some(halt);
                     }
                     self.reset_persist();
                     let reason = self.classify_residual_block_reason(

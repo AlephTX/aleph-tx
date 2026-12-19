@@ -227,10 +227,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub fn confirmed_unplanned_residual_since_ms(&self) -> Option<u64> {
-        if self.pending_position_confirmation || !self.core.has_active_adl_delta_breach() {
-            return None;
-        }
-        self.core.unplanned_residual_since_ms()
+        (!self.pending_position_confirmation)
+            .then(|| self.core.active_adl_sla_since_ms())
+            .flatten()
     }
 
     pub fn primary_port(&self) -> &P {
@@ -348,17 +347,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
 
-        let (raw_primary, hedge_book) =
+        let (raw_primary, hedge_book, fetch_ms, fetch_floor_ms) =
             match self.fetch_books_or_single_leg_rescue(clock, sample).await? {
-                entry::BookFetchOutcome::Both(p, h) => (p, h),
+                entry::BookFetchOutcome::Both(p, h, fms, floor) => (p, h, fms, floor),
                 entry::BookFetchOutcome::Early(out) => return Ok(out),
             };
 
-        let decision = sample(&self.audit);
+        let mut decision = sample(&self.audit);
+        let now_ms = decision.now_ms.max(fetch_floor_ms);
+        // Preserve NTP step-back detection for new entries without false rejects on FixedUnixClock.
+        decision.now_ms = decision.now_ms.max(fetch_ms);
         let entry::Inputs {
-            now_ms,
             regime,
             fx: fx_quote,
+            ..
         } = decision;
         let entry::ReadyPrimaryBook {
             scale: primary_price_scale,
@@ -569,6 +571,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     .map_or(0, |open_ms| now_ms.saturating_sub(open_ms));
                 let hard_timeout_cap_ms = self.cfg.max_hold_ms.saturating_mul(2);
                 if timed_out
+                    && !self.core.is_emergency_adl_delta_breach()
                     && hold_ms < hard_timeout_cap_ms
                     && let Some(min_timeout_edge_bp) = self.cfg.timeout_exit_min_edge_bp
                 {

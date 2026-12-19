@@ -4,7 +4,97 @@ use super::super::verification_error;
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+struct TtlEntry<T> {
+    generation: u64,
+    snapshot: Option<(Instant, Arc<T>)>,
+    fetch_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<T> Default for TtlEntry<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            snapshot: None,
+            fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+/// Per-key TTL snapshot cache with synchronous, non-blocking invalidation and generation fencing.
+///
+/// Network fetches serialize only per key (so distinct DEXs/accounts run concurrently) and never
+/// hold the outer map mutex across `.await`, so `invalidate()` never stalls on a slow HTTP call
+/// and an in-flight pre-order fetch can never repopulate the cache after invalidation.
+pub(super) struct TtlAccountCache<K, T> {
+    entries: Mutex<BTreeMap<K, TtlEntry<T>>>,
+}
+
+impl<K: Ord + Clone, T> TtlAccountCache<K, T> {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn invalidate(&self, key: &K) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.entry(key.clone()).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.snapshot = None;
+    }
+
+    pub(super) async fn get_or_fetch(
+        &self,
+        key: K,
+        ttl: Duration,
+        fetch: impl Future<Output = Result<T>>,
+    ) -> Result<Arc<T>> {
+        let fetch_lock = {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = g.entry(key.clone()).or_default();
+            if let Some((ts, snap)) = &entry.snapshot
+                && ts.elapsed() < ttl
+            {
+                return Ok(Arc::clone(snap));
+            }
+            Arc::clone(&entry.fetch_lock)
+        };
+        let _guard = fetch_lock.lock().await;
+        let gen_before = {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = g.entry(key.clone()).or_default();
+            if let Some((ts, snap)) = &entry.snapshot
+                && ts.elapsed() < ttl
+            {
+                return Ok(Arc::clone(snap));
+            }
+            entry.generation
+        };
+        let value = Arc::new(fetch.await?);
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.entry(key).or_default();
+        if entry.generation == gen_before {
+            entry.snapshot = Some((Instant::now(), Arc::clone(&value)));
+        }
+        Ok(value)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_cached_arc(&self, key: K, snap: Arc<T>) {
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.entry(key).or_default();
+        entry.snapshot = Some((Instant::now(), snap));
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_cached(&self, key: &K) -> Option<Arc<T>> {
+        let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(key)
+            .and_then(|entry| entry.snapshot.as_ref().map(|(_, s)| Arc::clone(s)))
+    }
+}
 
 type RoundResult<T> = Result<(u64, Arc<T>), String>;
 type RoundCell<T> = Arc<tokio::sync::Mutex<Option<RoundResult<T>>>>;

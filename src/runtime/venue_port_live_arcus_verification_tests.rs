@@ -192,8 +192,8 @@ async fn pair_basis_arcus_reads_once_per_round_including_errors_without_ttl_reus
             ("/v1/positions".into(), 7)
         ])
     );
-    let cache = SHARED_ARCUS_ACCOUNT_SNAP.get().unwrap().lock().await;
-    assert!(cache[&key].positions_by_market.is_empty());
+    let cached = SHARED_ARCUS_ACCOUNT_SNAP.get_cached(&key).unwrap();
+    assert!(cached.positions_by_market.is_empty());
 }
 
 mod recovery {
@@ -504,7 +504,6 @@ fn extract_arcus_market_account_state_isolates_positions_and_open_orders_per_mar
     let mut orders = BTreeMap::new();
     orders.insert(46, 2);
     let snap = CachedArcusAccountSnap {
-        observed_at: Instant::now(),
         equity_usd: 100.88,
         available_margin_usd: 82.40,
         positions_by_market: positions,
@@ -530,24 +529,17 @@ async fn invalidate_arcus_account_cache_clears_only_target_account_key() {
     let k1 = ("0xaaa_test_cache".to_owned(), 0_u8);
     let k2 = ("0xbbb_test_cache".to_owned(), 0_u8);
     let snap = CachedArcusAccountSnap {
-        observed_at: Instant::now(),
         equity_usd: 100.0,
         available_margin_usd: 90.0,
         positions_by_market: BTreeMap::new(),
         open_orders_by_market: BTreeMap::new(),
     };
-    {
-        let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-        let mut g = cache.lock().await;
-        g.insert(k1.clone(), snap.clone());
-        g.insert(k2.clone(), snap);
-    }
+    SHARED_ARCUS_ACCOUNT_SNAP.seed_cached_arc(k1.clone(), Arc::new(snap.clone()));
+    SHARED_ARCUS_ACCOUNT_SNAP.seed_cached_arc(k2.clone(), Arc::new(snap));
     invalidate_arcus_account_cache(&k1).await;
-    let cache = SHARED_ARCUS_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-    let mut g = cache.lock().await;
-    assert!(!g.contains_key(&k1));
-    assert!(g.contains_key(&k2));
-    g.remove(&k2);
+    assert!(SHARED_ARCUS_ACCOUNT_SNAP.get_cached(&k1).is_none());
+    assert!(SHARED_ARCUS_ACCOUNT_SNAP.get_cached(&k2).is_some());
+    invalidate_arcus_account_cache(&k2).await;
 }
 
 #[test]

@@ -589,6 +589,16 @@ pub trait VenuePort: Send + Sync {
         self.submit_order(req).await
     }
 
+    /// Submit an order on a latency-critical path where the caller still holds an unhedged leg or
+    /// remaining risk-reduction slices, signaling adapters to skip blocking telemetry retries.
+    async fn submit_with_journal_urgent(
+        &self,
+        req: &VenueOrderReq,
+        before_send: &mut BeforeSend<'_>,
+    ) -> Result<VenueOrderResult> {
+        self.submit_with_journal(req, before_send).await
+    }
+
     fn recovery_scope(&self) -> Option<String> {
         None
     }
@@ -687,5 +697,26 @@ pub trait VenuePort: Send + Sync {
         _exchange_order_id: Option<&str>,
     ) -> Result<Option<VenueOrderResult>> {
         Ok(None)
+    }
+
+    /// Urgent variant of [`Self::query_order_terminal`] used during active passive supervision
+    /// where blocking on post-fill telemetry lookups would delay hedging or trigger redundant cancels.
+    async fn query_order_terminal_urgent(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        self.query_order_terminal(client_order_id, exchange_order_id)
+            .await
+    }
+
+    /// Optional post-hedge fill VWAP backfill for urgent orders whose synchronous telemetry lookup
+    /// was deferred off the unhedged critical path.
+    async fn resolve_order_fill_vwap(
+        &self,
+        _order_id: &str,
+        _filled_qty: Decimal,
+    ) -> Option<Decimal> {
+        None
     }
 }

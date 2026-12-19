@@ -2046,6 +2046,7 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
                 "aleph-tx-arcus-rh.service",
                 "aleph-tx-arcus-core-mu.service",
                 "aleph-tx-xyz-lighter.service",
+                "aleph-tx-lighter-queue-mm.service",
             ):
                 self.assertIn(unit, calls)
 
@@ -2082,7 +2083,9 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
         self.assertIn("/etc/aleph-tx/prereg", install_src)
         self.assertIn("${ALEPH_VERIFY_PORTABLE_RPATH:-1}", install_src)
         self.assertIn("pair_basis", install_src)
+        self.assertIn("lighter_queue_mm", install_src)
         self.assertIn("aleph-tx-pair-basis.service", release_state_src)
+        self.assertIn("aleph-tx-lighter-queue-mm.service", release_state_src)
 
         live_unit = (oasis_dir / "aleph-tx-live.service").read_text(encoding="utf-8")
         arcus_unit = (oasis_dir / "aleph-tx-arcus-xyz.service").read_text(encoding="utf-8")

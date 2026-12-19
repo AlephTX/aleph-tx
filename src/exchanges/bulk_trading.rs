@@ -12,6 +12,7 @@
 mod tests;
 
 use super::{BulkFullAccount, fetch_full_account, parse_decimal_val};
+pub use super::{decode_base58, decode_base58_32, encode_base58};
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use rust_decimal::Decimal;
@@ -23,76 +24,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const SCALE_1E8: u64 = 100_000_000;
-
-/// Encode arbitrary bytes into Bitcoin/Solana Base58.
-pub fn encode_base58(input: &[u8]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let zeros = input.iter().take_while(|&&b| b == 0).count();
-    let mut digits: Vec<u8> = Vec::with_capacity(input.len() * 138 / 100 + 1);
-    for &byte in input {
-        let mut carry = u32::from(byte);
-        for d in &mut digits {
-            carry += u32::from(*d) << 8;
-            *d = (carry % 58) as u8;
-            carry /= 58;
-        }
-        while carry > 0 {
-            digits.push((carry % 58) as u8);
-            carry /= 58;
-        }
-    }
-    let mut out = String::with_capacity(zeros + digits.len());
-    for _ in 0..zeros {
-        out.push('1');
-    }
-    for &d in digits.iter().rev() {
-        out.push(B58_ALPHABET[usize::from(d)] as char);
-    }
-    out
-}
-
-/// Decode a Bitcoin/Solana Base58 string into raw bytes.
-pub fn decode_base58(raw: &str) -> Result<Vec<u8>> {
-    ensure!(!raw.is_empty(), "empty base58 string");
-    let zeros = raw.bytes().take_while(|&b| b == b'1').count();
-    let mut bytes: Vec<u8> = Vec::with_capacity(raw.len() * 733 / 1000 + 1);
-    for b in raw.bytes() {
-        let val = B58_ALPHABET
-            .iter()
-            .position(|&c| c == b)
-            .with_context(|| format!("invalid base58 character: '{}'", b as char))?
-            as u32;
-        let mut carry = val;
-        for out in &mut bytes {
-            carry += u32::from(*out) * 58;
-            *out = (carry & 0xff) as u8;
-            carry >>= 8;
-        }
-        while carry > 0 {
-            bytes.push((carry & 0xff) as u8);
-            carry >>= 8;
-        }
-    }
-    let mut result = vec![0u8; zeros];
-    result.extend(bytes.into_iter().rev());
-    Ok(result)
-}
-
-pub fn decode_base58_32(raw: &str) -> Result<[u8; 32]> {
-    let decoded = decode_base58(raw)?;
-    ensure!(
-        decoded.len() == 32,
-        "expected 32-byte base58 key/hash, got {} bytes",
-        decoded.len()
-    );
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&decoded);
-    Ok(out)
-}
 
 /// Network identity committed into every BULK Ed25519 transaction signature.
 #[repr(u8)]
@@ -454,6 +386,11 @@ impl fmt::Debug for BulkTrading {
     }
 }
 
+pub struct PreparedBulkLimitOrder {
+    payload: Value,
+    predicted_oid: String,
+}
+
 impl BulkTrading {
     pub fn new(
         account_pubkey: String,
@@ -527,15 +464,25 @@ impl BulkTrading {
         Ok(acct)
     }
 
-    pub async fn place_limit_order(&self, order: &BulkLimitOrder) -> Result<BulkOrderReceipt> {
+    pub fn prepare_limit_order(&self, order: &BulkLimitOrder) -> Result<PreparedBulkLimitOrder> {
         let nonce = self.next_nonce();
         let (payload, predicted_oid) =
             self.signer
                 .build_signed_limit_payload(order, &self.account_pubkey, nonce)?;
+        Ok(PreparedBulkLimitOrder {
+            payload,
+            predicted_oid,
+        })
+    }
+
+    pub async fn submit_prepared_limit_order(
+        &self,
+        prepared: PreparedBulkLimitOrder,
+    ) -> Result<BulkOrderReceipt> {
         let resp = match self
             .client
             .post(format!("{}/order", self.api_base))
-            .json(&payload)
+            .json(&prepared.payload)
             .send()
             .await
         {
@@ -546,9 +493,14 @@ impl BulkTrading {
         let bytes = resp.bytes().await.ok();
         Ok(classify_response_bytes(
             status_code,
-            predicted_oid,
+            prepared.predicted_oid,
             bytes.as_deref(),
         ))
+    }
+
+    pub async fn place_limit_order(&self, order: &BulkLimitOrder) -> Result<BulkOrderReceipt> {
+        let prepared = self.prepare_limit_order(order)?;
+        self.submit_prepared_limit_order(prepared).await
     }
 
     pub async fn cancel_all(&self, symbols: &[String]) -> Result<()> {
@@ -716,6 +668,22 @@ pub(crate) fn classify_http_error_status(
     receipt
 }
 
+fn receipt(
+    order_id: Option<String>,
+    status: BulkOrderStatus,
+    filled_qty: Decimal,
+    avg_price: Option<Decimal>,
+    reason: Option<String>,
+) -> BulkOrderReceipt {
+    BulkOrderReceipt {
+        order_id,
+        status,
+        filled_qty,
+        avg_price,
+        reason,
+    }
+}
+
 fn parse_order_response(body: &Value, predicted_oid: String) -> BulkOrderReceipt {
     let Ok(oid) = response_oid(body) else {
         return uncertain(Some(local_blocker(&predicted_oid)), "conflicting_bulk_oid");
@@ -750,13 +718,13 @@ fn parse_order_response(body: &Value, predicted_oid: String) -> BulkOrderReceipt
         .is_some_and(|s| !s.trim().is_empty())
         && oid.is_none()
     {
-        return BulkOrderReceipt {
-            order_id: None,
-            status: BulkOrderStatus::Rejected,
-            filled_qty: Decimal::ZERO,
-            avg_price: None,
-            reason: Some("bulk_action_rejected".into()),
-        };
+        return receipt(
+            None,
+            BulkOrderStatus::Rejected,
+            Decimal::ZERO,
+            None,
+            Some("bulk_action_rejected".into()),
+        );
     }
     if let Some(filled) = st.get("filled") {
         let qty = filled
@@ -771,22 +739,10 @@ fn parse_order_response(body: &Value, predicted_oid: String) -> BulkOrderReceipt
         if qty <= Decimal::ZERO || filled.get("oid").is_none() {
             return blocked();
         }
-        return BulkOrderReceipt {
-            order_id: oid,
-            status: BulkOrderStatus::Filled,
-            filled_qty: qty,
-            avg_price,
-            reason: None,
-        };
+        return receipt(oid, BulkOrderStatus::Filled, qty, avg_price, None);
     }
     if st.get("resting").and_then(|r| r.get("oid")).is_some() {
-        return BulkOrderReceipt {
-            order_id: oid,
-            status: BulkOrderStatus::Resting,
-            filled_qty: Decimal::ZERO,
-            avg_price: None,
-            reason: None,
-        };
+        return receipt(oid, BulkOrderStatus::Resting, Decimal::ZERO, None, None);
     }
     blocked()
 }

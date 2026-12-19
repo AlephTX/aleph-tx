@@ -11,77 +11,6 @@ use anyhow::Result;
 use rust_decimal::Decimal;
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
-    /// Record (for `supervised`) and constrain hedge valuation at `dispatch_ms` for a single
-    /// confirmed fill that may have both a decision-time `base` book and a later `supervised`
-    /// book, preserving advancing `base -> supervised` pin promotion while preventing a fresher
-    /// companion from clobbering an active `unverified_pinned_source`.
-    #[allow(clippy::too_many_arguments)]
-    fn constrain_hedge_fill_with_supervised(
-        &mut self,
-        leg: LegRole,
-        base: (&NormalizedLegBook, metrics::LegQuoteOrder, u64),
-        supervised: Option<&(NormalizedLegBook, metrics::LegQuoteOrder, u64)>,
-        dispatch_ms: u64,
-        fill_confirm_ms: u64,
-        fill_px: Option<Decimal>,
-        rec_primary_rx: &mut u64,
-        rec_hedge_rx: &mut u64,
-    ) {
-        let Some((sup_book, sup_order, sup_obs_ms)) = supervised else {
-            self.book_order.constrain_hedge_valuation_from_fill(
-                self.core.config(),
-                leg,
-                base.0,
-                base.1,
-                dispatch_ms,
-                fill_confirm_ms,
-                fill_px,
-            );
-            return;
-        };
-        let base_fresh = leg != LegRole::Hedge
-            || self
-                .book_order
-                .is_hedge_book_fresh_at(self.core.config(), base.0, base.1, base.2);
-        let sup_fresh = leg != LegRole::Hedge
-            || self.book_order.is_hedge_book_fresh_at(
-                self.core.config(),
-                sup_book,
-                *sup_order,
-                dispatch_ms,
-            );
-        if leg == LegRole::Hedge && !base_fresh {
-            self.book_order.constrain_hedge_valuation_from_fill(
-                self.core.config(),
-                leg,
-                base.0,
-                base.1,
-                dispatch_ms,
-                fill_confirm_ms,
-                fill_px,
-            );
-        }
-        self.book_order.record_traded_book(
-            leg,
-            sup_book,
-            *sup_order,
-            *sup_obs_ms,
-            rec_primary_rx,
-            rec_hedge_rx,
-        );
-        if leg == LegRole::Hedge && (!sup_fresh || base_fresh) {
-            self.book_order.constrain_hedge_valuation_from_fill(
-                self.core.config(),
-                leg,
-                sup_book,
-                *sup_order,
-                dispatch_ms,
-                fill_confirm_ms,
-                fill_px,
-            );
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_confirmed_deltas(
         &mut self,
@@ -265,9 +194,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.core
                     .mark_paired_exit_venue_unfeasible(now_ms, qty, eval_primary, hedge_book);
             }
-            return Ok(PairStepOutcome::Hold {
-                reason: "pair_order_unfeasible_under_venue_limits".to_owned(),
-            });
+            return Ok(self.hold_or_forced_exit_halt(
+                reduce_only,
+                now_ms,
+                "pair_order_unfeasible_under_venue_limits".to_owned(),
+            ));
         };
         if passive_eligible && !use_passive_first_leg {
             self.metrics.passive_exit_ioc_bypasses += 1;
@@ -279,7 +210,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let elapsed = clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) / 1_000_000;
             clock.now_unix_ms().max(now_ms.saturating_add(elapsed))
         };
-        let (leg1_res, supervised_second) = if use_passive_first_leg {
+        let (leg1_res, supervised_second, passive_end_ms) = if use_passive_first_leg {
             match self
                 .dispatch_passive_leg1_exit(
                     first_leg,
@@ -294,18 +225,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 )
                 .await
             {
-                Ok((res, sup)) => (Ok(res), sup),
-                Err(err) => (Err(err), None),
+                Ok((res, sup, end_ms)) => (Ok(res), sup, end_ms),
+                Err(err) => (Err(err), None, now_ms),
             }
         } else {
+            let purpose = if reduce_only {
+                OrderPurpose::Exit
+            } else {
+                OrderPurpose::Entry
+            };
             (
                 self.dispatch_leg(
                     first_leg,
-                    if reduce_only {
-                        OrderPurpose::Exit
-                    } else {
-                        OrderPurpose::Entry
-                    },
+                    purpose,
                     first_buy,
                     effective_qty,
                     effective_first_wire_px,
@@ -316,8 +248,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 )
                 .await,
                 None,
+                now_ms,
             )
         };
+        let sample_now = || sample_now().max(passive_end_ms);
         let post_leg1_ms = sample_now();
         let mut latest_ms = post_leg1_ms;
         let leg1 = match leg1_res {
@@ -349,9 +283,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         if leg1.filled_qty <= Decimal::ZERO {
             self.clear_in_flight_no_fill(post_leg1_ms);
-            return Ok(PairStepOutcome::Hold {
-                reason: format!("leg1_{}_zero_fill", first_leg.as_str()),
-            });
+            return Ok(self.hold_or_forced_exit_halt(
+                reduce_only,
+                post_leg1_ms,
+                format!("leg1_{}_zero_fill", first_leg.as_str()),
+            ));
         }
 
         let mut rec_primary_rx = metrics::bounded_receipt_ms(primary_book.receipt_ms, now_ms);
@@ -377,6 +313,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let hedge_qty = quantize_step_qty(leg1.filled_qty, second_step).unwrap_or(Decimal::ZERO);
         let mut second_filled = Decimal::ZERO;
         let mut second_avg_px = None;
+        let mut second_slices = Vec::new();
         let mut repricing: Option<super::shutdown::ReduceOnlyLeg2Repricing> = None;
         let mut leg2_dispatch_ms = post_leg1_ms;
         if hedge_qty > Decimal::ZERO {
@@ -433,16 +370,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     "leg2_uncertain",
                 )
                 .await;
-            let (post_leg2_ms, leg2_filled, leg2_avg_px, leg2_err, halt_out) = match leg2_out {
-                Ok(out) => {
-                    let (ms, f, px, halt) = out.into_parts(second_leg);
-                    (ms, f, px, None, halt)
-                }
-                Err((err, filled, avg_px, post_ms)) => (post_ms, filled, avg_px, Some(err), None),
-            };
+            let (post_leg2_ms, leg2_filled, leg2_avg_px, leg2_slices, leg2_err, halt_out) =
+                match leg2_out {
+                    Ok(out) => {
+                        let (ms, f, px, sl, halt) = out.into_parts_with_slices(second_leg);
+                        (ms, f, px, sl, None, halt)
+                    }
+                    Err((err, filled, avg_px, post_ms)) => {
+                        (post_ms, filled, avg_px, Vec::new(), Some(err), None)
+                    }
+                };
             latest_ms = post_leg2_ms;
             second_filled = leg2_filled;
             second_avg_px = leg2_avg_px;
+            second_slices = leg2_slices;
             if second_filled > Decimal::ZERO {
                 let (t_book, t_order, t_obs_ms, t_sup) = repricing.as_ref().map_or(
                     (
@@ -743,11 +684,31 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
 
         let exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let net_first = leg1.filled_qty - first_leg_unwound;
+        let (first_avg_px, second_avg_px) = self
+            .backfill_paired_vwaps_if_hedged(
+                (
+                    first_leg,
+                    first_buy,
+                    net_first,
+                    leg1.filled_qty,
+                    leg1.exchange_order_id.as_deref(),
+                    leg1.avg_fill_price,
+                ),
+                (
+                    second_leg,
+                    second_buy,
+                    second_filled,
+                    &second_slices,
+                    second_avg_px,
+                ),
+            )
+            .await;
         let done_ms = sample_now().max(latest_ms);
         let realized_edge_bps = metrics::compute_realized_pair_edge_bps(
             first_leg,
             first_buy,
-            leg1.avg_fill_price,
+            first_avg_px,
             second_avg_px,
             primary_price_scale,
         );
@@ -756,17 +717,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             first_leg,
             use_passive_first_leg,
             (leg1.filled_qty, second_filled, first_leg_unwound),
-            (
-                leg1.avg_fill_price,
-                second_avg_px,
-                self.book_order.last_mid.mid_px,
-            ),
+            (first_avg_px, second_avg_px, self.book_order.last_mid.mid_px),
         );
         self.metrics.total_est_fees_usd += est_fee_usd;
         if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {
             self.metrics.passive_exit_fills += 1;
         }
-        let net_first = leg1.filled_qty - first_leg_unwound;
         self.apply_confirmed_deltas(
             first_leg,
             first_buy,
@@ -786,7 +742,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             second_filled,
             orphan_unwound,
             residual,
-            first_avg_px: leg1.avg_fill_price,
+            first_avg_px,
             second_avg_px,
             realized_edge_bps,
             est_cycle_fee_bps,

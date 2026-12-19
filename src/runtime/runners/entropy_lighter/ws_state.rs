@@ -9,8 +9,8 @@ use crate::exchange::{
     BatchAction, OrderParams as LighterOrderParams, OrderResult as LighterOrderResult,
 };
 use crate::exchanges::hyperliquid::{
-    HyperliquidInfo, HyperliquidWsExecSession, LocatedOrder, Network as HlNetwork, OrderLookup,
-    UserFill,
+    HlOrderStatusKind, HyperliquidInfo, HyperliquidWsExecSession, LocatedOrder,
+    Network as HlNetwork, OrderLookup, UserFill, classify_hl_order_status_kind,
     private_ws::{HyperliquidPrivateWs, HyperliquidPrivateWsConfig, HyperliquidPrivateWsEvent},
 };
 use crate::exchanges::lighter::position::position_ws_or_rest;
@@ -78,6 +78,15 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, Vec<V>> {
 
 #[path = "hl_fill_cache.rs"]
 mod hl_fill_cache;
+
+pub(crate) fn should_replace_hl_order(existing: &LocatedOrder, incoming: &LocatedOrder) -> bool {
+    let cur_open = classify_hl_order_status_kind(&existing.status) == HlOrderStatusKind::Open;
+    let new_open = classify_hl_order_status_kind(&incoming.status) == HlOrderStatusKind::Open;
+    if !cur_open && new_open {
+        return false;
+    }
+    (cur_open && !new_open) || incoming.status_timestamp >= existing.status_timestamp
+}
 
 #[derive(Default)]
 struct HlWsCache {
@@ -172,14 +181,27 @@ impl SharedHlPrivateWs {
                                 continue;
                             }
                             if let Some(ref cloid) = loc.order.cloid {
-                                g.orders_by_cloid.insert(
-                                    MAX_HL_CACHED_ORDERS,
-                                    cloid.clone(),
-                                    loc.clone(),
-                                );
+                                let key = cloid.to_ascii_lowercase();
+                                if g.orders_by_cloid
+                                    .map
+                                    .get(&key)
+                                    .is_none_or(|cur| should_replace_hl_order(cur, &loc))
+                                {
+                                    g.orders_by_cloid.insert(
+                                        MAX_HL_CACHED_ORDERS,
+                                        key,
+                                        loc.clone(),
+                                    );
+                                }
                             }
                             let oid_key = loc.order.oid;
-                            g.orders_by_oid.insert(MAX_HL_CACHED_ORDERS, oid_key, loc);
+                            if g.orders_by_oid
+                                .map
+                                .get(&oid_key)
+                                .is_none_or(|cur| should_replace_hl_order(cur, &loc))
+                            {
+                                g.orders_by_oid.insert(MAX_HL_CACHED_ORDERS, oid_key, loc);
+                            }
                         }
                     }
                     HyperliquidPrivateWsEvent::FillConflicts { order_ids } => {
@@ -218,11 +240,14 @@ impl SharedHlPrivateWs {
 
     pub(crate) fn lookup_order(&self, cloid: &str, oid: u64) -> Option<LocatedOrder> {
         let g = self.cache.lock();
-        g.orders_by_cloid
-            .map
-            .get(cloid)
-            .or_else(|| g.orders_by_oid.map.get(&oid))
-            .cloned()
+        let by_cloid = g.orders_by_cloid.map.get(&cloid.to_ascii_lowercase());
+        let by_oid = (oid != 0).then(|| g.orders_by_oid.map.get(&oid)).flatten();
+        match (by_cloid, by_oid) {
+            (Some(a), Some(b)) => Some(if should_replace_hl_order(a, b) { b } else { a }.clone()),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        }
     }
 
     /// A whole-order markout uses the last constituent fill of the confirmed total.

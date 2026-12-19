@@ -283,15 +283,83 @@ impl BasisCoreEngine {
         Some((is_buy, qty, limit_price, reduce_only))
     }
 
+    /// True iff `is_emergency_adl_delta_breach()` holds AND the residual is NOT merely a benign
+    /// single-lot (`<= shared_step`) rounding stub within `5x` the ADL tolerance on a paired-exitable
+    /// position (e.g. `(-0.52, +0.53)` in `carbon_r5_p0_1` / `carbon_r6_p1_1`).
+    pub fn is_material_paired_exit_adl_breach(&self) -> bool {
+        if !self.is_emergency_adl_delta_breach() {
+            return false;
+        }
+        let net_abs = (self.inv_primary + self.inv_hedge).abs();
+        let gross = self.inv_primary.abs().max(self.inv_hedge.abs());
+        let shared_step = super::shared_step_lcm(
+            self.constraints.primary_step_size,
+            self.constraints.hedge_step_size,
+        )
+        .unwrap_or_else(|_| {
+            self.constraints
+                .primary_step_size
+                .max(self.constraints.hedge_step_size)
+        });
+        let single_lot_tail = shared_step > Decimal::ZERO && net_abs <= shared_step;
+        let ratio = net_abs
+            .to_f64()
+            .zip(gross.to_f64())
+            .filter(|&(_, g)| g > 0.0)
+            .map_or(f64::INFINITY, |(n, g)| n / g);
+        let benign_cap = (self.config.adl_delta_breaker.max_unplanned_delta_ratio * 5.0).max(0.05);
+        !(single_lot_tail && ratio <= benign_cap)
+    }
+
+    pub fn has_blocked_forced_paired_exit(&self) -> bool {
+        self.forced_paired_exit_blocked_since_ms.is_some()
+            && self.is_material_paired_exit_adl_breach()
+    }
+
+    pub fn active_adl_sla_since_ms(&self) -> Option<u64> {
+        let earliest = match (
+            self.unplanned_residual_since_ms,
+            self.forced_paired_exit_blocked_since_ms,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if self.has_active_adl_delta_breach() {
+            earliest
+        } else {
+            self.is_material_paired_exit_adl_breach()
+                .then_some(earliest)
+                .flatten()
+        }
+    }
+
+    pub fn record_blocked_forced_exit_if_breach(&mut self, now_ms: u64) -> Option<String> {
+        if self.in_flight || now_ms == 0 {
+            return None;
+        }
+        let net = self
+            .is_material_paired_exit_adl_breach()
+            .then(|| self.inv_primary + self.inv_hedge)?;
+        match self.record_blocked_forced_paired_exit(now_ms, net) {
+            Some(BasisCoreAction::HaltAndFlatten { reason, .. }) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Evaluate the ADL delta breaker for an unplanned residual; returns `Some(HaltAndFlatten)`
     /// whenever the 200 ms SLA is breached or delta state is invalid, even when books are down.
     pub fn check_unplanned_residual_adl_halt(&mut self, now_ms: u64) -> Option<BasisCoreAction> {
-        if self.in_flight || now_ms == 0 || !self.has_active_adl_delta_breach() {
+        if self.in_flight || now_ms == 0 {
             return None;
         }
         let net_residual = self.inv_primary + self.inv_hedge;
         if net_residual.abs() <= self.dust_qty {
             return None;
+        }
+        if !self.has_active_adl_delta_breach() {
+            return self
+                .active_adl_sla_since_ms()
+                .and_then(|since| self.check_since_sla_halt(since, now_ms, net_residual));
         }
         match self.evaluate_adl_delta(now_ms) {
             Err(err) => {
@@ -449,7 +517,18 @@ impl BasisCoreEngine {
         } else if self.has_single_leg_residual_on(PairedLeg::Hedge) {
             self.on_single_leg_residual_book(now_ms, PairedLeg::Hedge, hedge)
         } else {
-            self.check_unplanned_residual_adl_halt(now_ms)
+            if let Some(halt) = self.check_unplanned_residual_adl_halt(now_ms) {
+                return Some(halt);
+            }
+            if !self.has_active_adl_delta_breach()
+                && !self.in_flight
+                && now_ms > 0
+                && self.is_material_paired_exit_adl_breach()
+            {
+                let net = self.inv_primary + self.inv_hedge;
+                return self.record_blocked_forced_paired_exit(now_ms, net);
+            }
+            None
         }
     }
 }

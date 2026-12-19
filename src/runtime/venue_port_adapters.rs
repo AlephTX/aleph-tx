@@ -80,11 +80,39 @@ impl SharedShmFeedHandle {
     }
 }
 
+const DEFAULT_SHM_MAX_AGE_MS: u64 = 5_000;
+const DEFAULT_SHM_MAX_CLOCK_SKEW_MS: u64 = 5_000;
+
+/// Fail-closed SHM book freshness predicate aligned with `BasisCoreConfig` receipt/source bounds.
+///
+/// Rejects future `receipt_ms > now_ms` (never saturating to zero), expired receipt age,
+/// future-skewed `source_ms > receipt_ms + max_skew_ms`, and frozen stale `source_ms` snapshots
+/// that were re-stamped with a fresh feeder receipt timestamp.
+pub(crate) fn shm_book_is_fresh(
+    book: &NormalizedLegBook,
+    now_ms: u64,
+    max_age_ms: u64,
+    max_skew_ms: u64,
+) -> bool {
+    if now_ms == 0 || book.receipt_ms == 0 || book.receipt_ms > now_ms {
+        return false;
+    }
+    if now_ms - book.receipt_ms > max_age_ms {
+        return false;
+    }
+    if book.source_ms == 0 || book.source_ms > book.receipt_ms.saturating_add(max_skew_ms) {
+        return false;
+    }
+    now_ms.saturating_sub(book.source_ms) <= max_age_ms.saturating_add(max_skew_ms)
+}
+
 /// Read-only shared-memory book port wrapping [`SharedShmFeedHandle`] (`Send + Sync`, zero `unsafe`).
 pub struct ShmBookPort {
     spec: VenueMarketSpec,
     exchange_id: u8,
     feed: SharedShmFeedHandle,
+    max_shm_age_ms: u64,
+    max_clock_skew_ms: u64,
 }
 
 impl ShmBookPort {
@@ -99,6 +127,8 @@ impl ShmBookPort {
             spec,
             exchange_id,
             feed,
+            max_shm_age_ms: DEFAULT_SHM_MAX_AGE_MS,
+            max_clock_skew_ms: DEFAULT_SHM_MAX_CLOCK_SKEW_MS,
         })
     }
 
@@ -112,7 +142,16 @@ impl ShmBookPort {
             spec,
             exchange_id,
             feed,
+            max_shm_age_ms: DEFAULT_SHM_MAX_AGE_MS,
+            max_clock_skew_ms: DEFAULT_SHM_MAX_CLOCK_SKEW_MS,
         })
+    }
+
+    #[must_use]
+    pub fn with_freshness(mut self, max_shm_age_ms: u64, max_clock_skew_ms: u64) -> Self {
+        self.max_shm_age_ms = max_shm_age_ms;
+        self.max_clock_skew_ms = max_clock_skew_ms;
+        self
     }
 
     #[cfg(test)]
@@ -129,6 +168,40 @@ impl ShmBookPort {
         })?;
         NormalizedLegBook::try_from(&snap)
     }
+
+    fn is_fresh_book(
+        &self,
+        book: &NormalizedLegBook,
+        now_ms: u64,
+        max_age_override_ms: Option<u64>,
+    ) -> bool {
+        let max_age = max_age_override_ms.unwrap_or(self.max_shm_age_ms);
+        // When live callers sample `now_ms` just before a cross-core SHM write crosses a 1 ms
+        // integer boundary, re-sample host wall time post-read (bounded to `[now_ms, now_ms+1s]`)
+        // so fresh live ticks are never dropped while VirtualClock tests & corrupt future books
+        // remain strictly fail-closed.
+        let eval_now_ms = if now_ms > 0 && book.receipt_ms > now_ms {
+            let wall_ms = aleph_domain::Clock::now_unix_ms(&aleph_domain::SystemClock);
+            if wall_ms >= now_ms && wall_ms.saturating_sub(now_ms) <= 1_000 {
+                wall_ms
+            } else {
+                now_ms
+            }
+        } else {
+            now_ms
+        };
+        shm_book_is_fresh(book, eval_now_ms, max_age, self.max_clock_skew_ms)
+    }
+
+    pub fn try_read_fresh(
+        &self,
+        now_ms: u64,
+        max_age_override_ms: Option<u64>,
+    ) -> Option<NormalizedLegBook> {
+        let book = self.try_read_sync().ok()?;
+        self.is_fresh_book(&book, now_ms, max_age_override_ms)
+            .then_some(book)
+    }
 }
 
 #[async_trait]
@@ -137,8 +210,16 @@ impl VenuePort for ShmBookPort {
         &self.spec
     }
 
-    async fn fetch_book(&self, _now_ms: u64) -> Result<NormalizedLegBook> {
-        self.try_read_sync()
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        let book = self.try_read_sync()?;
+        if !self.is_fresh_book(&book, now_ms, None) {
+            bail!(
+                "SHM book stale or future for {} (exchange_id={})",
+                self.spec.venue,
+                self.exchange_id
+            );
+        }
+        Ok(book)
     }
 
     async fn fetch_account(&self, _now_ms: u64) -> Result<VenueAccountState> {
@@ -157,8 +238,8 @@ impl VenuePort for ShmBookPort {
         true
     }
 
-    fn try_read_fast_book(&self, _now_ms: u64) -> Option<NormalizedLegBook> {
-        self.try_read_sync().ok()
+    fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
+        self.try_read_fresh(now_ms, None)
     }
 }
 
@@ -470,8 +551,7 @@ impl VenuePort for HybridBookPort {
 
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         if let Some(shm) = &self.shm
-            && let Ok(book) = shm.try_read_sync()
-            && now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms
+            && let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms))
         {
             self.shm_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(book);
@@ -497,8 +577,8 @@ impl VenuePort for HybridBookPort {
     }
 
     fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
-        let shm = self.shm.as_ref()?;
-        let book = shm.try_read_sync().ok()?;
-        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+        self.shm
+            .as_ref()?
+            .try_read_fresh(now_ms, Some(self.max_shm_age_ms))
     }
 }

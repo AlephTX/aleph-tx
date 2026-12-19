@@ -11,8 +11,9 @@ use super::super::{
     VenueOrderResult, VenueOrderStatus, VenuePort,
 };
 use super::{
-    LiveVenuePort, classify_hl_exec_status_for_tif, classify_hl_order_lookup, derive_hl_cloid,
-    env_val, hydrate_spec_sizing, parse_hl_market_position,
+    LiveVenuePort, classify_hl_exec_status_for_tif, classify_hl_order_lookup,
+    classify_hl_order_lookup_with_fill_px_policy, derive_hl_cloid, env_val, hydrate_spec_sizing,
+    parse_hl_market_position,
 };
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, CancelAction, CancelByCloidAction, CancelByCloidWire,
@@ -39,7 +40,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 type HlAbstractionCache = BTreeMap<String, (Instant, String)>;
 type HlMarketsCache = BTreeMap<String, (Instant, Vec<HlMarket>)>;
-type HlAccountSnapCache = BTreeMap<(String, String), (Instant, Arc<account::DexSnapshot>)>;
 
 static CANCEL_ORDERS: super::VerificationReads<(String, String), Vec<HlOpenOrder>> =
     super::VerificationReads::new();
@@ -54,20 +54,12 @@ static SHARED_HL_VALIDATED_AGENTS: OnceLock<AsyncMutex<BTreeMap<(String, String)
     OnceLock::new();
 static SHARED_HL_ABSTRACTION: OnceLock<AsyncMutex<HlAbstractionCache>> = OnceLock::new();
 static SHARED_HL_MARKETS: OnceLock<AsyncMutex<HlMarketsCache>> = OnceLock::new();
-static SHARED_HL_ACCOUNT_SNAP: OnceLock<AsyncMutex<HlAccountSnapCache>> = OnceLock::new();
 
 const HL_META_CACHE_TTL: Duration = Duration::from_secs(60);
 const HL_AGENT_CACHE_TTL: Duration = Duration::from_secs(300);
 const HL_ACCOUNT_SNAP_TTL: Duration = Duration::from_millis(1_500);
 
-async fn invalidate_hl_account_cache(account_address: &str, dex: &str) {
-    let key = (account_address.to_ascii_lowercase(), dex.to_owned());
-    let mut g = SHARED_HL_ACCOUNT_SNAP
-        .get_or_init(|| AsyncMutex::new(BTreeMap::new()))
-        .lock()
-        .await;
-    g.remove(&key);
-}
+use account::invalidate_hl_account_cache;
 
 async fn cached_validate_agent(
     info: &HyperliquidInfo,
@@ -541,10 +533,14 @@ impl HyperliquidLivePort {
                 )? == req.qty,
             "HL recovery request mismatch"
         );
-        Ok(
-            classify_hl_order_lookup(&req.client_order_id, &self.spec.market, oid, lookup)?
-                .map_or(RecoveryLookup::Inconclusive, RecoveryLookup::Terminal),
-        )
+        Ok(classify_hl_order_lookup_with_fill_px_policy(
+            &req.client_order_id,
+            &self.spec.market,
+            oid,
+            lookup,
+            req.tif == OrderTimeInForce::PostOnly,
+        )?
+        .map_or(RecoveryLookup::Inconclusive, RecoveryLookup::Terminal))
     }
 
     pub fn account_address(&self) -> &str {
@@ -564,8 +560,7 @@ impl VenuePort for HyperliquidLivePort {
 
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         if let Some(shm) = &self.shm
-            && let Ok(book) = shm.try_read_sync()
-            && now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms
+            && let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms))
         {
             return Ok(book);
         }
@@ -708,9 +703,9 @@ impl VenuePort for HyperliquidLivePort {
     }
 
     fn try_read_fast_book(&self, now_ms: u64) -> Option<NormalizedLegBook> {
-        let shm = self.shm.as_ref()?;
-        let book = shm.try_read_sync().ok()?;
-        (now_ms.saturating_sub(book.receipt_ms) <= self.max_shm_age_ms).then_some(book)
+        self.shm
+            .as_ref()?
+            .try_read_fresh(now_ms, Some(self.max_shm_age_ms))
     }
 
     fn has_fast_terminal_feed(&self) -> bool {
@@ -755,14 +750,15 @@ impl VenuePort for HyperliquidLivePort {
         }])?
         .with_fast(true);
         invalidate_hl_account_cache(&self.account_address, &self.dex).await;
-        let _ = cancel_hl_by_cloid_ws_or_rest_traced(
+        let res = cancel_hl_by_cloid_ws_or_rest_traced(
             self.ws_exec.as_ref(),
             trading,
             &action,
             Some(&SystemClock),
         )
-        .await?;
+        .await;
         invalidate_hl_account_cache(&self.account_address, &self.dex).await;
+        let _ = res?;
         Ok(())
     }
 

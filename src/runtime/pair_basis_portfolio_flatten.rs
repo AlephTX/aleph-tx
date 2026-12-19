@@ -10,7 +10,7 @@ use crate::runtime::venue_port::{
     OrderTimeInForce, VenueAccountState, VenueOrderReq, VenuePort, verification_error,
 };
 use crate::strategy::basis_core::quantize_step_qty;
-use crate::strategy::pair_basis::{OrderIdentityScope, dispatch::submit_journaled};
+use crate::strategy::pair_basis::{OrderIdentityScope, dispatch::submit_journaled_urgent};
 use crate::strategy::pair_basis::{PairBasisConfig, protective_unwind_price};
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
@@ -125,7 +125,7 @@ async fn reduce_leg(
             tif: OrderTimeInForce::Ioc,
             reduce_only: true,
         };
-        let result = submit_journaled(port, &req, SystemClock.now_unix_ms(), |record| {
+        let result = submit_journaled_urgent(port, &req, SystemClock.now_unix_ms(), |record| {
             attempt.append(record)
         })
         .await?;

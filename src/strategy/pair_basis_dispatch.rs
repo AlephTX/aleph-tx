@@ -7,48 +7,72 @@ use aleph_domain::JournalNs;
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 use anyhow::{Result, ensure};
 
+#[cfg(test)]
 pub(crate) async fn submit_journaled(
     port: &dyn VenuePort,
     req: &VenueOrderReq,
     now_ms: u64,
+    append: impl FnMut(Record) -> Result<()> + Send,
+) -> Result<VenueOrderResult> {
+    submit_journaled_mode(port, req, now_ms, false, append).await
+}
+
+pub(crate) async fn submit_journaled_urgent(
+    port: &dyn VenuePort,
+    req: &VenueOrderReq,
+    now_ms: u64,
+    append: impl FnMut(Record) -> Result<()> + Send,
+) -> Result<VenueOrderResult> {
+    submit_journaled_mode(port, req, now_ms, true, append).await
+}
+
+pub(crate) async fn submit_journaled_mode(
+    port: &dyn VenuePort,
+    req: &VenueOrderReq,
+    now_ms: u64,
+    urgent: bool,
     mut append: impl FnMut(Record) -> Result<()> + Send,
 ) -> Result<VenueOrderResult> {
     let mut pending = false;
     let spec = port.spec();
-    let result = port
-        .submit_with_journal(req, &mut |wire, market_id| {
-            ensure!(
-                !pending && wire.client_order_id == req.client_order_id,
-                "unexpected prepared order identity"
-            );
-            let tif = match wire.tif {
-                OrderTimeInForce::Ioc => "ioc",
-                OrderTimeInForce::PostOnly => "post_only",
-                OrderTimeInForce::Gtc => "gtc",
-            };
-            let kind = if wire.reduce_only {
-                "reduce_only"
-            } else {
-                "basis"
-            };
-            append(Record::IntentPendingCreate {
-                client_id: wire.client_order_id.clone(),
-                venue: spec.venue.as_str().to_owned(),
-                market_id: market_id.unwrap_or_default(),
-                side: if wire.is_buy { "buy" } else { "sell" }.to_owned(),
-                qty: wire.qty.to_string(),
-                price: wire.limit_price.to_string(),
-                journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
-                kind: Some(format!(
-                    "{kind}:{tif}:{}:{}",
-                    port.recovery_scope().as_deref().unwrap_or("-"),
-                    spec.market
-                )),
-            })?;
-            pending = true;
-            Ok(())
-        })
-        .await?;
+    let mut before_send = |wire: &VenueOrderReq, market_id: Option<u32>| {
+        ensure!(
+            !pending && wire.client_order_id == req.client_order_id,
+            "unexpected prepared order identity"
+        );
+        let tif = match wire.tif {
+            OrderTimeInForce::Ioc => "ioc",
+            OrderTimeInForce::PostOnly => "post_only",
+            OrderTimeInForce::Gtc => "gtc",
+        };
+        let kind = if wire.reduce_only {
+            "reduce_only"
+        } else {
+            "basis"
+        };
+        append(Record::IntentPendingCreate {
+            client_id: wire.client_order_id.clone(),
+            venue: spec.venue.as_str().to_owned(),
+            market_id: market_id.unwrap_or_default(),
+            side: if wire.is_buy { "buy" } else { "sell" }.to_owned(),
+            qty: wire.qty.to_string(),
+            price: wire.limit_price.to_string(),
+            journal_ns: JournalNs(now_ms.saturating_mul(1_000_000)),
+            kind: Some(format!(
+                "{kind}:{tif}:{}:{}",
+                port.recovery_scope().as_deref().unwrap_or("-"),
+                spec.market
+            )),
+        })?;
+        pending = true;
+        Ok(())
+    };
+    let result = if urgent {
+        port.submit_with_journal_urgent(req, &mut before_send)
+            .await?
+    } else {
+        port.submit_with_journal(req, &mut before_send).await?
+    };
     ensure!(
         result.client_order_id == req.client_order_id,
         "venue returned a mismatched client id"

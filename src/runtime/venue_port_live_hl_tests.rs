@@ -57,22 +57,25 @@ fn shared_nonce_pool_reuses_same_monotonic_pool_per_signer_address() {
 #[tokio::test]
 async fn account_cache_invalidation_evicts_target_dex_only() {
     let addr = "0xdeadbeef00000000000000000000000000000001";
-    let cache = SHARED_HL_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
-    {
-        let mut g = cache.lock().await;
-        g.insert(
-            (addr.to_owned(), "xyz".to_owned()),
-            (Instant::now(), Arc::new((acct("50.0", "0.0"), Vec::new()))),
-        );
-        g.insert(
-            (addr.to_owned(), "io".to_owned()),
-            (Instant::now(), Arc::new((acct("22.0", "0.0"), Vec::new()))),
-        );
-    }
+    account::SHARED_HL_ACCOUNT_SNAP.seed_cached_arc(
+        (addr.to_owned(), "xyz".to_owned()),
+        Arc::new((acct("50.0", "0.0"), Vec::new())),
+    );
+    account::SHARED_HL_ACCOUNT_SNAP.seed_cached_arc(
+        (addr.to_owned(), "io".to_owned()),
+        Arc::new((acct("22.0", "0.0"), Vec::new())),
+    );
     invalidate_hl_account_cache(addr, "xyz").await;
-    let g = cache.lock().await;
-    assert!(!g.contains_key(&(addr.to_owned(), "xyz".to_owned())));
-    assert!(g.contains_key(&(addr.to_owned(), "io".to_owned())));
+    assert!(
+        account::SHARED_HL_ACCOUNT_SNAP
+            .get_cached(&(addr.to_owned(), "xyz".to_owned()))
+            .is_none()
+    );
+    assert!(
+        account::SHARED_HL_ACCOUNT_SNAP
+            .get_cached(&(addr.to_owned(), "io".to_owned()))
+            .is_some()
+    );
 }
 
 #[test]
@@ -386,12 +389,8 @@ async fn pair_basis_hl_verification_shares_only_matching_dex_round_and_extra_rea
     let xyz = make_port(VenueKind::TradeXyz, "xyz", "disabled");
     let io = make_port(VenueKind::Entropy, "io", "disabled");
     let key = (user.clone(), "xyz".to_owned());
-    let cache = SHARED_HL_ACCOUNT_SNAP.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
     let stale = Arc::new((acct("0", "0"), Vec::new()));
-    cache
-        .lock()
-        .await
-        .insert(key.clone(), (Instant::now(), Arc::clone(&stale)));
+    account::SHARED_HL_ACCOUNT_SNAP.seed_cached_arc(key.clone(), Arc::clone(&stale));
     for round in 1..=6 {
         let fence = Instant::now();
         let legs = (0..45).map(|i| if i < 34 { &xyz } else { &io });
@@ -415,7 +414,10 @@ async fn pair_basis_hl_verification_shares_only_matching_dex_round_and_extra_rea
             }
         }
     }
-    assert!(Arc::ptr_eq(&cache.lock().await[&key].1, &stale));
+    assert!(Arc::ptr_eq(
+        &account::SHARED_HL_ACCOUNT_SNAP.get_cached(&key).unwrap(),
+        &stale
+    ));
     {
         let mut counts = calls.lock().unwrap();
         assert_eq!(counts.len(), 4);

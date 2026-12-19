@@ -4,7 +4,6 @@ Wants=network-online.target
 After=network-online.target
 OnFailure=aleph-tx-alert@%n.service
 ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.toml
-ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.env
 
 [Service]
 # MiFID II RTS 6 Art. 15(3): Automated trading systems must remain disabled after

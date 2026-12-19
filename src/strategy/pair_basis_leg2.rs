@@ -1,6 +1,8 @@
 //! Cap-compliant balanced order slicing and wire-price quantization for paired Leg-2 hedges and
 //! orphan unwinds in [`super::PairBasisCoordinator`].
 
+#[path = "pair_basis_backfill.rs"]
+mod backfill;
 #[path = "pair_basis_slices.rs"]
 mod slices;
 
@@ -40,11 +42,14 @@ use slices::{
     plan_cap_compliant_slices,
 };
 
+pub(super) type FillSlice = (Option<String>, Decimal, Option<Decimal>);
+
 pub(super) enum CappedDispatchOutcome {
     Done {
         filled: Decimal,
         avg_px: Option<Decimal>,
         post_ms: u64,
+        slices: Vec<FillSlice>,
     },
     HaltedUncertain {
         client_order_id: String,
@@ -66,12 +71,27 @@ impl CappedDispatchOutcome {
         self,
         leg: LegRole,
     ) -> (u64, Decimal, Option<Decimal>, Option<PairStepOutcome>) {
+        let (ms, f, px, _, halt) = self.into_parts_with_slices(leg);
+        (ms, f, px, halt)
+    }
+
+    pub(super) fn into_parts_with_slices(
+        self,
+        leg: LegRole,
+    ) -> (
+        u64,
+        Decimal,
+        Option<Decimal>,
+        Vec<FillSlice>,
+        Option<PairStepOutcome>,
+    ) {
         match self {
             Self::Done {
                 filled,
                 avg_px,
                 post_ms,
-            } => (post_ms, filled, avg_px, None),
+                slices,
+            } => (post_ms, filled, avg_px, slices, None),
             Self::HaltedUncertain {
                 client_order_id,
                 reason,
@@ -82,6 +102,7 @@ impl CappedDispatchOutcome {
                 post_ms,
                 filled,
                 avg_px,
+                Vec::new(),
                 Some(PairStepOutcome::HaltedUncertain {
                     client_order_id,
                     leg,
@@ -97,6 +118,7 @@ impl CappedDispatchOutcome {
                 post_ms,
                 filled,
                 avg_px,
+                Vec::new(),
                 Some(PairStepOutcome::HaltedRisk { reason }),
             ),
         }
@@ -424,6 +446,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     filled: Decimal::ZERO,
                     avg_px: None,
                     post_ms: initial_dispatch_ms,
+                    slices: Vec::new(),
                 });
             }
             return Ok(CappedDispatchOutcome::HaltedRisk {
@@ -450,6 +473,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         filled: Decimal::ZERO,
                         avg_px: None,
                         post_ms: initial_dispatch_ms,
+                        slices: Vec::new(),
                     });
                 }
                 return Ok(CappedDispatchOutcome::HaltedRisk {
@@ -463,6 +487,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut remaining_leg_pos = leg_pos;
         let mut acc_filled = Decimal::ZERO;
         let mut acc_avg_px = None;
+        let mut slices = Vec::with_capacity(plan.slices.len());
         let mut last_ms = initial_dispatch_ms;
         for (idx, slice_qty) in plan.slices.into_iter().enumerate() {
             if !is_slice_venue_legal(slice_qty, remaining_leg_pos, &plan_req) {
@@ -479,7 +504,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 sample_now().max(last_ms)
             };
             let res = self
-                .dispatch_leg(
+                .dispatch_leg_with_urgency(
                     leg,
                     purpose,
                     is_buy,
@@ -488,6 +513,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     OrderTimeInForce::Ioc,
                     reduce_only,
                     slice_dispatch_ms,
+                    true,
                     None,
                 )
                 .await;
@@ -509,6 +535,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 });
             }
             if fill.filled_qty > Decimal::ZERO {
+                slices.push((
+                    fill.exchange_order_id.clone(),
+                    fill.filled_qty,
+                    fill.avg_fill_price,
+                ));
                 acc_avg_px = metrics::combine_fill_vwap(
                     acc_filled,
                     acc_avg_px,
@@ -545,6 +576,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             filled: acc_filled,
             avg_px: acc_avg_px,
             post_ms: last_ms,
+            slices,
         })
     }
 
@@ -662,9 +694,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         match out {
             Ok(CappedDispatchOutcome::Done {
                 filled,
-                avg_px,
-                post_ms,
+                mut avg_px,
+                mut post_ms,
+                slices,
             }) => {
+                if leg == LegRole::Hedge && filled > Decimal::ZERO && avg_px.is_none() {
+                    let d = if is_buy { filled } else { -filled };
+                    if (self.core.inv_primary() + self.core.inv_hedge() + d).abs() <= self.dust_qty
+                    {
+                        avg_px = self.backfill_slice_vwaps(leg, &slices, avg_px).await;
+                        post_ms = sample_now().max(post_ms);
+                    }
+                }
                 record_fill(self, filled, avg_px, post_ms);
                 Ok(PairStepOutcome::SingleLegReduced { leg, filled })
             }
