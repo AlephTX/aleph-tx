@@ -591,6 +591,53 @@ class DualReplayTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(json.loads(result.stdout), {"status": "invalid_evidence"})
 
+    def test_deferred_anchor_late_cancel_side_and_anchored_post_flat_print(self):
+        # 1) Same-route anchored submission deferred past decision_ms must record gap.
+        data = tape()
+        data["requests_per_second"] = 3
+        later = event(data, 1200)
+        later["books"]["s0"] = pair(later["ms"])
+        later["poll"] = ["s0"]
+        t = Tape(data)
+        roots = []
+        Arm(t, False, "visible_ahead", roots=roots).run()
+        self.assertEqual(len(roots), 1)
+        roots[0].requests = [NOW - 10, NOW - 5]
+        deferred = Arm(t, False, "visible_ahead", anchor=roots[0]).run()
+        self.assertEqual(deferred.first_route, "post_only")
+        self.assertEqual(deferred.first_actual, "post_only")
+        self.assertIn("first_submission_deferred", deferred.gaps)
+
+        # 2) At cancel due tie (ms == o.due = NOW + 3700), same-side/non-marketable print is ignored;
+        #    marketable opposite-side print flags late_cancel_print AND halts the arm.
+        benign = tape()
+        trade(benign, 3700, qty="1", px="99.98", side="buy")  # same aggressor as resting buy -> non-marketable
+        event(benign, 3700)["prints"][0]["source_ms"] = NOW + 3650
+        benign_arm = visible(benign)["portfolio_A"]
+        self.assertNotIn("late_cancel_print", benign_arm["gaps"])
+        self.assertIsNotNone(benign_arm["longest_unpaired_ms"])
+
+        adverse = tape()
+        trade(adverse, 3700, qty="1", px="99.98", side="sell")  # marketable against resting buy @ 99.98
+        event(adverse, 3700)["prints"][0]["source_ms"] = NOW + 3650
+        adverse_arm = visible(adverse)["portfolio_A"]
+        self.assertIn("late_cancel_print", adverse_arm["gaps"])
+        self.assertIsNone(adverse_arm["longest_unpaired_ms"])
+
+        # 3) Anchored arm that cancels ALO then exits flat via IOC must still catch a later delayed print.
+        post_flat = tape()
+        poll2 = event(post_flat, 4000)
+        poll2["books"]["s0"] = pair(poll2["ms"], p_bid="100.03", p_ask="100.04")  # bypass -> immediate IOC close
+        poll2["poll"] = ["s0"]
+        trade(post_flat, 5000, qty="1", px="99.98", side="sell")
+        event(post_flat, 5000)["prints"][0]["source_ms"] = NOW + 3650
+        pt = Tape(post_flat)
+        proots = []
+        Arm(pt, False, "visible_ahead", roots=proots).run()
+        anchored = Arm(pt, False, "visible_ahead", anchor=proots[0]).run()
+        self.assertIn("late_cancel_print", anchored.gaps)
+        self.assertTrue(anchored.halted)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -378,3 +378,54 @@ class NativeLedgerTests(unittest.TestCase):
         s["accounts"][1]["complete"] = False
         with self.assertRaises(ValueError):
             reconcile_native(s)
+
+    def test_hl_self_match_allowed_and_partial_sz_decimals_rejected(self):
+        # HL self-match shares trade_id across two distinct order_ids in the same account.
+        s = sample()
+        slot = s["slots"][0]
+        trade(slot, False)
+        for i, a in enumerate(s["accounts"]):
+            order2, term2 = slot["journal"][5 + 2 * i : 7 + 2 * i]
+            cid2 = order2["client_id"]
+            a["fills"].append(
+                {
+                    "trade_id": "trade1" if i else "trade2",
+                    "order_id": term2["order_id"],
+                    "market": slot["hedge" if i else "primary"]["market"],
+                    "wire_id": "0x" + hashlib.sha256(cid2.encode()).hexdigest()[:32] if i else cid2,
+                    "size": "1",
+                    "side": order2["side"],
+                    "time_ms": START + 800,
+                    "fee": "0.02",
+                    "fee_currency": a["quote"],
+                    "price": order2["price"],
+                    "closed_pnl": "-1" if i else "2.98",
+                    "maker": not i,
+                }
+            )
+            a["positions"] = []
+            a["funding"] = []
+            a["ending_equity"] = "198.96" if i else "202.96"
+            a["net_quote_balance"] = "202.96"
+        self.assertEqual(reconcile_native(s)["status"], "NATIVE_BALANCED")
+        # Duplicate trade_id on Arcus across different order_ids still fails closed.
+        s["accounts"][0]["fills"][1]["trade_id"] = "trade1"
+        with self.assertRaisesRegex(ValueError, "repeated_fill"):
+            reconcile_native(s)
+        # Partial sz_decimals across two HL markets in one account fails closed.
+        s2 = sample()
+        slot2 = make_slot(2)
+        slot2["primary"]["quote"] = "USDG"
+        slot2["hedge"]["quote"] = "USDC"
+        slot2["hedge"]["sz_decimals"] = 3
+        s2["slots"].append(slot2)
+        s2["slot_count"] = 2
+        with self.assertRaisesRegex(ValueError, "partial_sz_decimals"):
+            reconcile_native(s2)
+        s2["slots"][0]["hedge"]["sz_decimals"] = 3
+        slot2["hedge"]["sz_decimals"] = None
+        with self.assertRaisesRegex(ValueError, "partial_sz_decimals"):
+            reconcile_native(s2)
+        slot2["hedge"]["sz_decimals"] = 9
+        with self.assertRaisesRegex(ValueError, "invalid_sz_decimals"):
+            reconcile_native(s2)

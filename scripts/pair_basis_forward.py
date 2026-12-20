@@ -127,8 +127,32 @@ def _bootstrap(days: list[Decimal], block: int, seed: int, family: int) -> tuple
     return values[order - 1], values[-order]
 
 
-def _breaker(report: dict, gaps: set[str], rejects: set[str]) -> None:
-    summary = report.get("summary", {})
+def _breaker(report: Any, m: dict, tape: str, case: dict, gaps: set[str], rejects: set[str]) -> None:
+    if not isinstance(report, dict):
+        gaps.add("inconsistent_breaker")
+        return
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        gaps.add("inconsistent_breaker")
+        return
+    try:
+        breaker_windows = _windows(report.get("windows"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        breaker_windows = None
+    expected_windows = _windows(m["allowed_windows"])
+    raw_summary_windows = summary.get("windows")
+    if (
+        report.get("family") != m["family"]
+        or report.get("tape_digest") != tape
+        or report.get("policy_digest") != case.get("policy_digest")
+        or report.get("queue") != case.get("queue")
+        or breaker_windows != expected_windows
+        or (
+            raw_summary_windows is not None
+            and (type(raw_summary_windows) is not int or raw_summary_windows != len(expected_windows))
+        )
+    ):
+        gaps.add("breaker_binding_mismatch")
     if (
         report.get("schema") != "alephtx_quant_breaker_report_v1"
         or report.get("strict") is not True
@@ -138,11 +162,15 @@ def _breaker(report: dict, gaps: set[str], rejects: set[str]) -> None:
         or summary.get("funding_evidence_complete") is not True
     ):
         gaps.add("breaker_coverage")
-    attacks = report.get("attacks", {})
-    if set(attacks) != ATTACKS or report.get("not_evaluated_attacks") != []:
+    attacks = report.get("attacks")
+    if not isinstance(attacks, dict) or set(attacks) != ATTACKS or report.get("not_evaluated_attacks") != []:
         gaps.add("missing_attack")
+        return
     killed = []
     for name, attack in attacks.items():
+        if not isinstance(attack, dict):
+            gaps.add("inconsistent_breaker")
+            continue
         if attack.get("attack") != name:
             gaps.add("inconsistent_breaker")
         if attack.get("status") == "BREAKER_KILLED":
@@ -151,8 +179,15 @@ def _breaker(report: dict, gaps: set[str], rejects: set[str]) -> None:
                 gaps.add("breaker_missing_evidence")
         elif attack.get("status") != "SURVIVED" or attack.get("passed") is not True or attack.get("counterexamples"):
             gaps.add("unevaluated_attack")
+    raw_killed = report.get("killed_attacks")
+    killed_list = (
+        raw_killed
+        if isinstance(raw_killed, list) and all(isinstance(item, str) for item in raw_killed)
+        else None
+    )
     if (
-        sorted(killed) != sorted(report.get("killed_attacks", []))
+        killed_list is None
+        or sorted(killed) != sorted(killed_list)
         or report.get("verdict") != ("BREAKER_KILLED" if killed else "SURVIVED")
         or bool(report.get("counterexamples")) != bool(killed)
         or summary.get("attacks_passed") != len(ATTACKS) - len(killed)
@@ -160,7 +195,7 @@ def _breaker(report: dict, gaps: set[str], rejects: set[str]) -> None:
         or summary.get("attacks_not_evaluated") != 0
     ):
         gaps.add("inconsistent_breaker")
-    if killed:
+    if killed and killed_list is not None:
         if _evidence_rejection(report) is not None:
             gaps.add("breaker_missing_evidence")
         else:
@@ -226,6 +261,11 @@ def _daily(arm: dict, m: dict, tape: str, gaps: set[str]) -> tuple[list[Decimal]
             "longest_exposure_ms",
         )
     }
+    for extra in ("longest_unpaired_ms", "peak_gross_usd"):
+        if arm.get(extra) is None:
+            gaps.add("inconsistent_risk")
+        else:
+            risk[extra] = amount(arm[extra])
     require(all(v >= 0 for v in risk.values()) and risk["max_drawdown_usd"] >= drawdown, "inconsistent_risk")
     if days:
         n = math.ceil(len(days) / 20)
@@ -265,7 +305,7 @@ def _case(case: dict, m: dict, tape: str, gaps: set[str], rejects: set[str], uns
         gaps.add("insufficient_independent_blocks")
     if (len(a) // block_days) // 20 < m["min_tail_blocks"]:
         gaps.add("insufficient_tail")
-    if any(rb[k] > value for k, value in ra.items()):
+    if any(k in rb and rb[k] > value for k, value in ra.items()):
         rejects.add("risk_deteriorated")
     usd_delta = [y - x for x, y in zip(a, b, strict=True)]
     slot_delta = [b_slots[s] - v for s, v in a_slots.items()]
@@ -370,7 +410,7 @@ def _evaluate(bundle: dict) -> dict:
         if root_hash is not None and root_hash != roots:
             gaps.add("different_roots")
         root_hash = roots
-        _breaker(case.get("breaker", {}), gaps, rejects)
+        _breaker(case.get("breaker", {}), m, tape, case, gaps, rejects)
         comparison = _case(case, m, tape, gaps, rejects, unstable)
         report["scenarios"].append(dict(comparison, queue=m["scenarios"][name]["queue"]))
     if not gaps:

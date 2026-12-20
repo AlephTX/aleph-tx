@@ -457,3 +457,84 @@ class PortfolioAttributionTests(unittest.TestCase):
             with patch("sys.stdin", io.StringIO(data)), patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 self.assertEqual(run_stdin(attribute_portfolio), code)
                 self.assertNotRegex(stdout.getvalue(), "test_0|sensitive|client_id|demo|FAKE")
+
+    def test_flatten_journal_checks_primary_clean_shutdown_and_terminal_ordering(self):
+        bundle = capture()
+        slot = bundle["slots"][-1]  # still open (+1 primary, -1 hedge)
+        # Move terminal timestamp of last primary intent forward by 50ms.
+        term_ns = slot["journal"][-1]["journal_ns"] + 50_000_000
+        slot["journal"][-1]["journal_ns"] = term_ns
+        # Primary journal falsely claims clean_shutdown while still open.
+        slot["journal"].append({"event": "clean_shutdown", "session_epoch": 1, "journal_ns": term_ns + 1_000_000})
+        ns, venue = identity("demo", slot)
+        # Emergency flatten journal flattens both legs to 0 after primary journal.
+        slot["flatten_epoch"] = 2
+        f_start = term_ns + 10_000_000
+        slot["flatten_journal"] = [
+            {
+                "event": "session_start",
+                "venue": venue,
+                "symbol": slot["pair_id"],
+                "session_epoch": 2,
+                "journal_ns": f_start,
+                "track": "pair_basis_flatten",
+            },
+            {
+                "event": "intent_pending_create",
+                "venue": slot["primary"]["venue"],
+                "market_id": slot["primary"]["market_id"],
+                "kind": f"reduce_only:ioc:{slot['primary']['scope']}:{slot['primary']['market']}",
+                "client_id": f"pf-{ns}0002pf{1:010x}",
+                "side": "sell",
+                "qty": "1",
+                "price": "102",
+                "journal_ns": f_start + 1_000_000,
+            },
+            {
+                "event": "intent_terminal",
+                "client_id": f"pf-{ns}0002pf{1:010x}",
+                "order_id": "fp1",
+                "status": "filled",
+                "filled_qty": "1",
+                "avg_price": "102",
+                "journal_ns": f_start + 2_000_000,
+            },
+            {
+                "event": "intent_pending_create",
+                "venue": slot["hedge"]["venue"],
+                "market_id": slot["hedge"]["market_id"],
+                "kind": f"reduce_only:ioc:{slot['hedge']['scope']}:{slot['hedge']['market']}",
+                "client_id": f"pf-{ns}0002hf{2:010x}",
+                "side": "buy",
+                "qty": "1",
+                "price": "100",
+                "journal_ns": f_start + 3_000_000,
+            },
+            {
+                "event": "intent_terminal",
+                "client_id": f"pf-{ns}0002hf{2:010x}",
+                "order_id": "fh2",
+                "status": "filled",
+                "filled_qty": "1",
+                "avg_price": "100",
+                "journal_ns": f_start + 4_000_000,
+            },
+            {"event": "clean_shutdown", "session_epoch": 2, "journal_ns": f_start + 5_000_000},
+        ]
+        slot["primary"]["ending_qty"] = "0"
+        slot["hedge"]["ending_qty"] = "0"
+        report = attribute_portfolio(bundle)
+        self.assertIn("inventory_mismatch", report["unknown_reasons"])
+        # Placing flatten_journal start before primary's terminal/shutdown timestamp must fail closed.
+        slot["flatten_journal"][0]["journal_ns"] = term_ns - 1
+        with self.assertRaises(ValueError):
+            attribute_portfolio(bundle)
+        # Post-hoc recovery_reconciled written to primary journal AFTER flatten finishes is allowed.
+        slot["flatten_journal"][0]["journal_ns"] = f_start
+        slot["journal"].pop()  # remove false clean_shutdown
+        slot["journal"].append(
+            {"event": "recovery_reconciled", "recovered_epoch": 1, "journal_ns": f_start + 9_000_000}
+        )
+        rec_report = attribute_portfolio(bundle)
+        self.assertIn("recovery_requires_separate_evidence", rec_report["unknown_reasons"])
+        self.assertNotIn("inventory_mismatch", rec_report["unknown_reasons"])

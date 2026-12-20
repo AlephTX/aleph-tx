@@ -15,6 +15,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .lakehouse_grid import assert_no_sealed_reference
+else:
+    from lakehouse_grid import assert_no_sealed_reference
+
+_SEALED_QUERY_RE = re.compile(r"(?<![a-z0-9])(?:sealed|vault)(?![a-z0-9])", re.IGNORECASE)
+
 DEFAULT_INVENTORY_REL = Path(".agent-state/research/methodology_inventory.ndjson")
 
 BLOCKED_STATUSES = frozenset(
@@ -46,6 +53,7 @@ CANONICAL_KILLED_FAMILIES: dict[str, dict[str, Any]] = {
     "b0_simultaneous_taker": {
         "family": "B0_simultaneous_taker",
         "status": "DEAD",
+        "execution_mode": "taker",
         "kill_reason": "Simultaneous taker cross-venue execution fails fee and settling breakeven hurdle.",
         "source": "builtin",
     },
@@ -70,12 +78,15 @@ CANONICAL_KILLED_FAMILIES: dict[str, dict[str, Any]] = {
     "track01_lead_lag_defense_exp_c": {
         "family": "track01_lead_lag_defense_exp_c",
         "status": "DEAD",
+        "track": "01",
         "kill_reason": "Track 01 lead-lag defense Experiment C falsified in continuous 10h validation.",
         "source": "builtin",
     },
     "track01_lead_lag_eth_sol_ioc330_w45_w48_zero_incentive": {
         "family": "track01_lead_lag_eth_sol_ioc330_w45_w48_zero_incentive",
         "status": "FALSIFIED",
+        "track": "01",
+        "execution_mode": "ioc",
         "kill_reason": (
             "Frozen ETH/SOL IOC entry at 330 ms with zero incentive failed after latency and L1 "
             "spread in both development pairs of windows and both registered exits. No exit search."
@@ -86,12 +97,15 @@ CANONICAL_KILLED_FAMILIES: dict[str, dict[str, Any]] = {
     "track02_arcus_x_lighter": {
         "family": "track02_arcus_x_lighter",
         "status": "DEAD",
+        "track": "02",
+        "venues": ["arcus", "lighter"],
         "kill_reason": "Track 02 Arcus x Lighter arbitrage falsified by fee, latency, and liquidity bounds.",
         "source": "builtin",
     },
     "track03_g4_high_freq_250rpm": {
         "family": "track03_g4_high_freq_250rpm",
         "status": "DEAD",
+        "track": "03",
         "kill_reason": "Track 03 G4 high-frequency 250+ rpm turnover regime breaches L1 quota and queue bounds.",
         "source": "builtin",
     },
@@ -165,12 +179,30 @@ def _failure_tags(fields: dict[str, Any]) -> list[str]:
     return []
 
 
+def _contains_sealed_reference(value: Any) -> bool:
+    try:
+        assert_no_sealed_reference(value, field="research_memory")
+    except ValueError:
+        return True
+    if isinstance(value, str):
+        return bool(_SEALED_QUERY_RE.search(value))
+    if isinstance(value, dict):
+        return any(_contains_sealed_reference(k) or _contains_sealed_reference(v) for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_sealed_reference(item) for item in value)
+    return False
+
+
 def _signature(record: dict[str, Any]) -> dict[str, Any]:
     nested = record.get("structural_signature")
     fields = {**record, **nested} if isinstance(nested, dict) else record
-    venues = fields.get("venues") or fields.get("venue") or [
-        fields.get("primary_venue"), fields.get("hedge_venue"),
-    ]
+    venues = fields.get("venues") or fields.get("venue")
+    if not venues:
+        venues = [
+            v
+            for v in (fields.get("primary_venue"), fields.get("hedge_venue"))
+            if v is not None and (not isinstance(v, str) or v.strip())
+        ]
     return {
         "track": _track(fields.get("track")),
         "venues": _labels(venues),
@@ -242,6 +274,7 @@ def _normalize_record(raw: dict[str, Any], line_no: int) -> dict[str, Any] | Non
         "line_no": line_no,
         "envelope_keys": len(raw),
         "signature": _signature(merged),
+        "_holdout_blocked": _contains_sealed_reference(merged),
     }
 
 
@@ -322,6 +355,10 @@ def query_research_memory(
         raise ValueError("limit must be an integer from 1 to 50")
     fields = {"track": track, "regime": regime, "execution_mode": execution_mode,
               "cost_model": cost_model, "evidence_version": evidence_version}
+    if _contains_sealed_reference(
+        {"fields": fields, "venues": venues, "failure_tags": failure_tags, "keywords": keywords}
+    ):
+        raise ValueError("Sealed holdout references are forbidden in query_research_memory")
     selectors = {key: _label(value) for key, value in fields.items() if value is not None}
     if None in selectors.values():
         raise ValueError("Invalid research label")
@@ -350,12 +387,15 @@ def query_research_memory(
         records = load_inventory_records(path) if available else []
     except (OSError, UnicodeError) as exc:
         raise ValueError("Research inventory unavailable") from exc
-    current = _merge_family_registry(records)
-    history = [*reversed(records), *CANONICAL_KILLED_FAMILIES.values()]
+    visible_records = [r for r in records if not r.get("_holdout_blocked")]
+    current = _merge_family_registry(visible_records)
+    history = [*reversed(visible_records), *CANONICAL_KILLED_FAMILIES.values()]
     matches: list[dict[str, Any]] = []
     total = 0
     for item in history:
         if item["status"] not in BLOCKED_STATUSES:
+            continue
+        if item.get("_holdout_blocked") or ("_holdout_blocked" not in item and _contains_sealed_reference(item)):
             continue
         sig = item.get("signature") or _signature(item)
         if any(sig[k] != v for k, v in selectors.items()):

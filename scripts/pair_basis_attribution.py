@@ -46,9 +46,19 @@ def _count_intent(o: Intent, counts: Counter) -> None:
             counts["passive_fills" if o.filled else "passive_zero_fills"] += 1
 
 
-def _inventory(slot: dict, orders: list[Intent], gaps: set[str]) -> dict[str, Decimal]:
+def _inventory(
+    slot: dict,
+    orders: list[Intent],
+    gaps: set[str],
+    *,
+    primary_count: int | None = None,
+) -> dict[str, Decimal]:
     inv = {leg: amount(slot[leg]["opening_qty"]) for leg in LEGS}
-    for order in orders:
+    split = len(orders) if primary_count is None else primary_count
+    primary_end: dict[str, Decimal] | None = None
+    for idx, order in enumerate(orders):
+        if idx == split:
+            primary_end = dict(inv)
         leg, change = order.leg, order.side * order.filled
         if order.terminal is None:
             gaps.add("unresolved_intent")
@@ -56,12 +66,18 @@ def _inventory(slot: dict, orders: list[Intent], gaps: set[str]) -> dict[str, De
             gaps.add("external_position_change")
         inv[leg] += change
         order.inventory = (inv["primary"], inv["hedge"])
+    if primary_end is None:
+        primary_end = dict(inv)
     for leg in LEGS:
         if slot[leg].get("ending_qty") is None:
             gaps.add("unverified_inventory")
         elif inv[leg] != amount(slot[leg]["ending_qty"]):
             gaps.add("inventory_mismatch")
-    if any(inv.values()) and any(r["event"] == "clean_shutdown" for r in slot.get("flatten_journal", slot["journal"])):
+    if any(primary_end.values()) and any(r["event"] == "clean_shutdown" for r in slot["journal"]):
+        gaps.add("inventory_mismatch")
+    if "flatten_journal" in slot and any(inv.values()) and any(
+        r["event"] == "clean_shutdown" for r in slot["flatten_journal"]
+    ):
         gaps.add("inventory_mismatch")
     return inv
 
@@ -172,12 +188,16 @@ def _account_slot(slot: dict, bundle: dict, total: Totals) -> None:
         amount(spec["multiplier"], positive=True)
     args = (slot, bundle["portfolio_id"], start, end, counts, gaps)
     orders = read_journal(*args)
+    primary_count = len(orders)
     if "flatten_journal" in slot:
         emergency = read_journal(*args, emergency=True)
-        if orders:
-            require(slot["flatten_journal"][0]["journal_ns"] >= max(o.pending["journal_ns"] for o in orders))
+        last_primary_ns = max(
+            natural(r["journal_ns"]) for r in slot["journal"] if r["event"] != "recovery_reconciled"
+        )
+        first_flatten_ns = min(natural(r["journal_ns"]) for r in slot["flatten_journal"])
+        require(first_flatten_ns >= last_primary_ns)
         orders.extend(emergency)
-    inv = _inventory(slot, orders, gaps)
+    inv = _inventory(slot, orders, gaps, primary_count=primary_count)
     associate(orders, slot, counts, gaps)
     verify_routes(orders, slot, counts, gaps, start, end)
     statements = _index(slot.get("settlements", []), "client_id")

@@ -354,6 +354,34 @@ class DeadHypothesisGateTests(unittest.TestCase):
             self.assertEqual(reg["zombie_fam"]["status"], "DEAD")
             self.assertEqual(reg["zombie_fam"]["kill_reason"], "negative_oos")
 
+    def test_query_research_memory_blocks_sealed_inputs_and_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / ".agent-state" / "research" / "methodology_inventory.ndjson"
+            inv.parent.mkdir(parents=True)
+            rows = [
+                {"family": "safe_case", "status": "DEAD", "track": "02", "primary_venue": "arcus"},
+                {"family": "safe_case", "status": "PASSED", "reopen_reason": "w41 eval",
+                 "split_role": "sealed_holdout"},
+                {"family": "leak_w41_case", "status": "DEAD", "track": "02", "primary_venue": "arcus"},
+                {"family": "sealed_vault_case", "status": "DEAD", "track": "02", "primary_venue": "arcus"},
+                {"family": "hidden_note_case", "status": "DEAD", "track": "02", "primary_venue": "arcus",
+                 "kill_reason": "touched w042 holdout"},
+            ]
+            inv.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            for bad_kw in ("w41", "w042", "W43", "sealed_holdout", "vault"):
+                with self.subTest(bad_kw=bad_kw), self.assertRaisesRegex(ValueError, "Sealed holdout"):
+                    query_research_memory(root, keywords=[bad_kw])
+            for bad_track in ("track02_w41", "01_sealed", "02_w042", "track03_vault"):
+                with self.subTest(bad_track=bad_track), self.assertRaisesRegex(ValueError, "Sealed holdout"):
+                    query_research_memory(root, track=bad_track)
+            res = query_research_memory(root, track="02", venues=["arcus"])
+            self.assertEqual(res["match_count"], 1)
+            self.assertEqual([m["family"] for m in res["matches"]], ["safe_case"])
+            self.assertEqual(res["matches"][0]["current_status"], "DEAD")
+            builtin = query_research_memory(root, track="02", venues=["lighter", "arcus"])
+            self.assertIn("track02_arcus_x_lighter", [m["family"] for m in builtin["matches"]])
+
 
 if __name__ == "__main__":
     unittest.main()

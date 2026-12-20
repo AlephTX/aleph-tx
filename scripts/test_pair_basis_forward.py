@@ -109,8 +109,10 @@ def portfolio(improved, trace="2"):
         "branch_trace_verified": True,
         "max_drawdown_usd": "0.5",
         "peak_net_exposure_usd": "1",
+        "longest_unpaired_ms": 500,
         "ending_open_notional_usd": "2",
         "longest_exposure_ms": 90_000,
+        "peak_gross_usd": "200",
         "days": [
             {"day_ms": FIRST + i * DAY_MS, "net_usd": "2" if improved else "1", "by_slot": dict(values)}
             for i in range(40)
@@ -197,6 +199,11 @@ def experiment():
                 "portfolio_B": portfolio(True),
                 "breaker": {
                     "schema": "alephtx_quant_breaker_report_v1",
+                    "family": m["family"],
+                    "windows": list(m["allowed_windows"]),
+                    "tape_digest": TAPE,
+                    "policy_digest": cfg["policy_digest"],
+                    "queue": cfg["queue"],
                     "strict": True,
                     "coverage_sufficient_10h": True,
                     "window_tape_binding_required": True,
@@ -479,3 +486,52 @@ class PairBasisForwardTests(unittest.TestCase):
         data["evidence"]["scenarios"]["a"]["portfolio_B"]["days"][1]["day_ms"] = FIRST
         with self.assertRaises(ValueError):
             checked(data)
+
+    def test_breaker_binding_and_extended_risk_margin(self):
+        for field, value in (
+            ("family", "other_family"),
+            ("windows", ["w81"]),
+            ("tape_digest", "9" * 64),
+            ("policy_digest", "8" * 64),
+            ("queue", "visible_ahead"),
+        ):
+            with self.subTest(field=field):
+                data = experiment()
+                data["evidence"]["scenarios"]["a"]["breaker"][field] = value
+                report = checked(data)
+                self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                self.assertIn("breaker_binding_mismatch", report["reasons"])
+        for risk_field, worse in (("longest_unpaired_ms", 501), ("peak_gross_usd", "200.01")):
+            with self.subTest(risk_field=risk_field):
+                data = experiment()
+                data["evidence"]["scenarios"]["a"]["portfolio_B"][risk_field] = worse
+                report = checked(data)
+                self.assertEqual(report["status"], "REJECT")
+                self.assertIn("risk_deteriorated", report["reasons"])
+                data["evidence"]["scenarios"]["a"]["portfolio_B"][risk_field] = None
+                missing = checked(data)
+                self.assertEqual(missing["status"], "INCOMPLETE_EVIDENCE")
+                self.assertIn("inconsistent_risk", missing["reasons"])
+        for bad_breaker in (
+            None,
+            [],
+            {"summary": None},
+            {"summary": {}, "attacks": None},
+            {"summary": {}, "attacks": []},
+        ):
+            with self.subTest(bad_breaker=bad_breaker):
+                data = experiment()
+                data["evidence"]["scenarios"]["a"]["breaker"] = bad_breaker
+                self.assertEqual(checked(data)["status"], "INCOMPLETE_EVIDENCE")
+        for bad_killed in (123, [{}]):
+            with self.subTest(bad_killed=bad_killed):
+                data = experiment()
+                brk = data["evidence"]["scenarios"]["a"]["breaker"]
+                brk["attacks"]["attack_1_loso"].update(
+                    status="BREAKER_KILLED", passed=False, counterexamples=[{"reason": "drop"}]
+                )
+                brk["killed_attacks"] = bad_killed
+                self.assertEqual(checked(data)["status"], "INCOMPLETE_EVIDENCE")
+        data = experiment()
+        data["evidence"]["scenarios"]["a"]["breaker"]["summary"]["windows"] = True
+        self.assertIn("breaker_binding_mismatch", checked(data)["reasons"])

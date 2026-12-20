@@ -125,10 +125,14 @@ def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Dec
         for order in batch:
             require(order.oid is not None and order.oid not in orders, "missing_or_duplicate_oid")
             orders[label(order.oid)] = (market, order)
+    if not arcus and any("sz_decimals" in v[0] for v in markets.values()):
+        require(all(v[0].get("sz_decimals") is not None for v in markets.values()), "partial_sz_decimals")
+        for v in markets.values():
+            require(natural(v[0]["sz_decimals"], zero=True) <= 6, "invalid_sz_decimals")
     sizes: dict[str, Decimal] = defaultdict(Decimal)
     notionals: dict[str, Decimal] = defaultdict(Decimal)
     ranges: dict[str, tuple[Decimal, Decimal]] = {}
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     bridge: dict[str, Decimal] = defaultdict(Decimal)
     segment: dict[str, Decimal] = defaultdict(Decimal)
     reported_delta: dict[str, Decimal] = defaultdict(Decimal)
@@ -137,9 +141,10 @@ def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Dec
     trade_cash = realized = ZERO
     for row in sorted(_rows(a, "fills"), key=lambda r: natural(r["time_ms"])):
         trade = label(row["trade_id"])
-        require(trade not in seen, "repeated_fill")
-        seen.add(trade)
         oid = label(row["order_id"])
+        fill_key = (trade, "" if arcus else oid)
+        require(fill_key not in seen, "repeated_fill")
+        seen.add(fill_key)
         require(oid in orders, "unknown_fill")
         market, order = orders[oid]
         pending = order.pending

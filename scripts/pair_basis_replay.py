@@ -323,7 +323,7 @@ class Arm:
         self.counts["exit_attempts" if closing else "entry_attempts"] += 1
         self.active = Order(s, closing, d, qty, limits, route, limit, ms, ms + self.t.latency)
         if self.anchor and not self.first_actual:
-            if self.first_route != route:
+            if self.first_route != route or ms > self.start:
                 self.gaps.add("first_submission_deferred")
             self.first_actual = route
         return True
@@ -500,8 +500,9 @@ class Arm:
         if not o or o.slot != s or o.phase not in ("resting", "cancel") or source < o.posted:
             return
         if o.phase == "cancel" and ms >= o.due:
-            if source < o.due:
+            if source < o.due and o.direction == -aggressor and o.direction * (px - o.limit) <= 0:
                 self.gaps.add("late_cancel_print")
+                self.halted = True
             return
         if o.direction == -aggressor and o.direction * (px - o.limit) < 0:
             self.gaps.add("unmodeled_through_trade")
@@ -569,6 +570,12 @@ class Arm:
             ms = frame["ms"]
             self._advance(ms - 1)
             if anchor and not self.active and not any(self.slots[anchor.slot.name].positions):
+                s = self.slots[anchor.slot.name]
+                if s.cancelled and not self.halted:
+                    for later in self.t.frames[idx:]:
+                        for trade in later["prints"]:
+                            if trade["slot"] == anchor.slot.name and not self.halted:
+                                self._trade(s, later["ms"], trade)
                 break
             for k, pair in frame["books"].items():
                 if k in self.slots:
