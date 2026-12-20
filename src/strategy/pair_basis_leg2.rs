@@ -4,7 +4,7 @@
 #[path = "pair_basis_backfill.rs"]
 mod backfill;
 #[path = "pair_basis_slices.rs"]
-mod slices;
+pub(super) mod slices;
 
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{
@@ -181,7 +181,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_slice_plan_request(
+    pub(super) fn build_slice_plan_request(
         &self,
         leg: LegRole,
         total_qty: Decimal,
@@ -638,6 +638,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         );
         let target_qty =
             adjust_clipped_single_reduce_qty(qty, reducible_abs, self.dust_qty, base_req);
+        let confirmed_ms = self.confirmed_unplanned_residual_since_ms();
+        let start = std::time::Instant::now();
         let out = self
             .dispatch_cap_compliant_slices(
                 leg,
@@ -653,6 +655,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 "uncertain_timeout",
             )
             .await;
+        if let Some(since) = confirmed_ms {
+            tracing::info!(pair_id=%self.cfg.pair_id,leg=leg.as_str(),confirmed_ms=since,
+                decision_ms=now_ms,confirm_to_decision_ms=now_ms.saturating_sub(since),
+                dispatch_elapsed_us=start.elapsed().as_micros() as u64,
+                "pair_basis_residual_dispatch_timing");
+        }
         let record_fill =
             |this: &mut Self, filled: Decimal, avg_px: Option<Decimal>, post_ms: u64| {
                 let delta = if is_buy { filled } else { -filled };

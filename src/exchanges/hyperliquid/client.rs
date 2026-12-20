@@ -63,6 +63,9 @@ impl HyperliquidInfo {
     }
 
     pub(crate) fn info_request(&self, query: serde_json::Value) -> reqwest::RequestBuilder {
+        if self.base_url == self.network.base_url() {
+            crate::order_budget::rest_load::hl_info(query["type"].as_str().unwrap_or(""));
+        }
         self.client
             .post(format!("{}/info", self.base_url))
             .json(&query)
@@ -741,6 +744,10 @@ impl HyperliquidTrading {
 
 impl PreparedSubmission<'_> {
     pub async fn send(self) -> Result<Vec<ExecutionStatus>> {
+        let info = &self.client.info;
+        if info.base_url == info.network.base_url() {
+            crate::order_budget::rest_load::hl_action(self.expected);
+        }
         let response = self
             .client
             .info

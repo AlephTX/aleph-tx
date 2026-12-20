@@ -1,14 +1,15 @@
 //! Resumable periodic portfolio account reconciliation with per-sweep venue deduplication and
 //! immediate yield on confirmed unplanned residuals.
 
-use super::PortfolioLiveSlotReport;
 use super::telemetry::{
     PortfolioTelemetry, looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms,
     transient_error_backoff_ms,
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::VenuePort;
-use crate::strategy::pair_basis::{PairBasisCoordinator, fresh_monotonic_fence};
+use crate::strategy::pair_basis::{
+    PairBasisCoordinator, ReconcileReadError, fresh_monotonic_fence,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -309,6 +310,21 @@ where
     res
 }
 
+// Keep the nominal cadence even when a cancellation or account read overruns
+// a checkpoint. Missed periods coalesce into one sweep, never a catch-up burst.
+pub(super) fn completed_period_anchor(
+    last: Instant,
+    interval_ms: u64,
+    completed: Instant,
+) -> Instant {
+    if interval_ms == 0 {
+        return completed;
+    }
+    let elapsed = completed.saturating_duration_since(last).as_millis();
+    let elapsed_ms = u64::try_from(elapsed).unwrap_or(u64::MAX);
+    last + Duration::from_millis(elapsed_ms - elapsed_ms % interval_ms)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_reconcile_if_due_with_limits<P, H, F, S>(
     portfolio_id: &str,
@@ -333,22 +349,43 @@ where
 {
     let active = reconcile_sweep.is_active();
     let full_due = last_reconcile.elapsed() >= Duration::from_millis(reconcile_interval_ms);
+    let held_due = !active && reconcile_sweep.take_held_checkpoint(Instant::now(), full_due);
     let ready_pending = !active && has_ready_pending_reconcile(coords, telemetry, sample_now());
-    if !(active || full_due || ready_pending) {
+    if !(active || full_due || ready_pending || held_due) {
         return Ok(ReconcileLoopTick {
             urgent_imbalance: false,
             resumed_clean_completion: false,
         });
     }
+    let started = Instant::now();
+    let overdue = started
+        .saturating_duration_since(*last_reconcile)
+        .saturating_sub(Duration::from_millis(reconcile_interval_ms));
     let step = if active || full_due {
         reconcile_sweep
             .advance(coords, telemetry, &mut sample_now, should_stop)
+            .await
+    } else if held_due {
+        reconcile_sweep
+            .advance_held(coords, telemetry, &mut sample_now, should_stop)
             .await
     } else {
         reconcile_sweep
             .advance_pending(coords, telemetry, &mut sample_now, should_stop)
             .await
     };
+    tracing::debug!(
+        portfolio_id,
+        active,
+        full_due,
+        held_due,
+        ready_pending,
+        overdue_ms = overdue.as_millis() as u64,
+        elapsed_us = started.elapsed().as_micros() as u64,
+        completed = step.completed,
+        urgent = step.urgent_imbalance,
+        "pair_basis_reconcile_timing"
+    );
     let urgent_imbalance = step.urgent_imbalance;
     if urgent_imbalance {
         clear_retry_backoff_for_confirmed_residuals(coords, slot_retry_after_ms);
@@ -362,7 +399,8 @@ where
     let mut resumed_clean_completion = false;
     if step.completed {
         if !step.pending_only {
-            *last_reconcile = Instant::now();
+            *last_reconcile =
+                completed_period_anchor(*last_reconcile, reconcile_interval_ms, Instant::now());
         }
         let queried_any = step.queried_any;
         let had_err = step.first_err.is_some();
@@ -386,6 +424,14 @@ where
     })
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SweepScope {
+    #[default]
+    Full,
+    Pending,
+    HeldOrPending,
+}
+
 /// Persistent sweep progress held across ticks of the portfolio loop.
 ///
 /// When slot `i` confirms an unplanned residual, [`Self::advance`] immediately yields execution so
@@ -398,7 +444,12 @@ where
 #[derive(Debug, Default)]
 pub(super) struct ReconcileSweepState {
     next_slot_idx: Option<usize>,
-    pending_only: bool,
+    scope: SweepScope,
+    held_checkpoint: Option<Instant>,
+    // A fresh second phase is coalesced across all held slots, not per market.
+    // Preserve it across urgent yields. Failed venues remain blocked in both phases.
+    need_recheck: bool,
+    rechecking: bool,
     queried_any: bool,
     failed_venues: BTreeSet<&'static str>,
     failed_domains: BTreeMap<&'static str, bool>,
@@ -423,6 +474,37 @@ pub(super) struct ReconcileSweepStep {
 }
 
 impl ReconcileSweepState {
+    // An early cancellation moves the original account read forward. Preserve
+    // coverage of the shortened interval, once per *regular* checkpoint. Neither
+    // this follow-up nor a cooldown retry can schedule another one.
+    pub(super) fn record_passive_end(
+        &mut self,
+        end: Option<Instant>,
+        due: Instant,
+        last: Instant,
+        interval: Duration,
+    ) {
+        if let Some(end) = end
+            && last.checked_add(interval) == Some(due)
+            && due.checked_add(interval).is_some_and(|next| end < next)
+        {
+            self.held_checkpoint = Some(end);
+        }
+    }
+
+    pub(super) fn checkpoint_at(&self, ordinary: Instant) -> Instant {
+        self.held_checkpoint
+            .map_or(ordinary, |held| held.min(ordinary))
+    }
+
+    pub(super) fn take_held_checkpoint(&mut self, now: Instant, full_due: bool) -> bool {
+        if self.held_checkpoint.is_some_and(|due| due <= now) {
+            self.held_checkpoint = None;
+            return !full_due;
+        }
+        false
+    }
+
     pub(super) fn with_initial_fence(fence: Instant) -> Self {
         Self {
             last_verify_fence: Some(fence),
@@ -459,7 +541,7 @@ impl ReconcileSweepState {
         F: FnMut() -> u64,
         S: FnMut() -> bool,
     {
-        self.advance_inner(coords, telemetry, sample_now, should_stop, false)
+        self.advance_inner(coords, telemetry, sample_now, should_stop, SweepScope::Full)
             .await
     }
 
@@ -478,8 +560,31 @@ impl ReconcileSweepState {
         F: FnMut() -> u64,
         S: FnMut() -> bool,
     {
-        self.advance_inner(coords, telemetry, sample_now, should_stop, true)
-            .await
+        self.advance_inner(
+            coords,
+            telemetry,
+            sample_now,
+            should_stop,
+            SweepScope::Pending,
+        )
+        .await
+    }
+
+    pub(super) async fn advance_held<P: VenuePort, H: VenuePort>(
+        &mut self,
+        coords: &mut [PairBasisCoordinator<P, H>],
+        telemetry: &mut PortfolioTelemetry,
+        sample_now: impl FnMut() -> u64,
+        should_stop: impl FnMut() -> bool,
+    ) -> ReconcileSweepStep {
+        self.advance_inner(
+            coords,
+            telemetry,
+            sample_now,
+            should_stop,
+            SweepScope::HeldOrPending,
+        )
+        .await
     }
 
     async fn advance_inner<P, H, F, S>(
@@ -488,7 +593,7 @@ impl ReconcileSweepState {
         telemetry: &mut PortfolioTelemetry,
         mut sample_now: F,
         mut should_stop: S,
-        start_pending_only: bool,
+        scope: SweepScope,
     ) -> ReconcileSweepStep
     where
         P: VenuePort,
@@ -500,24 +605,37 @@ impl ReconcileSweepState {
         let mut idx = if let Some(next) = self.next_slot_idx {
             next
         } else {
-            self.pending_only = start_pending_only;
-            self.queried_any = false;
-            self.failed_venues.clear();
-            self.failed_domains.clear();
-            self.first_err = None;
-            self.rate_limited = false;
-            self.hard_err = false;
+            *self = Self {
+                scope,
+                held_checkpoint: self.held_checkpoint,
+                last_verify_fence: self.last_verify_fence,
+                ..Self::default()
+            };
             0
         };
         let mut urgent_imbalance = false;
         let mut halted = false;
         let mut sweep_verify_fence = fresh_monotonic_fence(self.last_verify_fence);
 
-        while idx < coords.len() {
+        loop {
+            if idx == coords.len() {
+                if !self.need_recheck {
+                    break;
+                }
+                self.rechecking = true;
+                self.need_recheck = false;
+                idx = 0;
+                sweep_verify_fence = fresh_monotonic_fence(Some(sweep_verify_fence));
+            }
             if should_stop() {
                 break;
             }
-            if self.pending_only && !coords[idx].has_pending_position_confirmation() {
+            let in_scope = match self.scope {
+                SweepScope::Full => true,
+                SweepScope::Pending => false,
+                SweepScope::HeldOrPending => coords[idx].has_open_position(),
+            };
+            if (!in_scope || self.rechecking) && !coords[idx].has_pending_position_confirmation() {
                 idx += 1;
                 continue;
             }
@@ -540,12 +658,16 @@ impl ReconcileSweepState {
             }
             self.queried_any = true;
             let res = coords[idx]
-                .reconcile_from_venues_sampled_with_fence(&mut sample_now, &mut sweep_verify_fence)
+                .reconcile_account_round(&mut sample_now, &mut sweep_verify_fence, !self.rechecking)
                 .await;
             let cur = idx;
             idx += 1;
             match res {
                 Ok((p_acct, h_acct)) => {
+                    if coords[cur].has_pending_position_confirmation() {
+                        self.need_recheck = true;
+                        continue;
+                    }
                     let slot_now = sample_now();
                     telemetry.record_venue_account(pv, &p_acct);
                     telemetry.record_venue_account(hv, &h_acct);
@@ -562,22 +684,25 @@ impl ReconcileSweepState {
                 Err(err) => {
                     let slot_now = sample_now();
                     let detail = format!("{err:#}");
-                    let lower = detail.to_ascii_lowercase();
-                    let is_hard = !looks_like_transient_outage(&lower);
-                    self.rate_limited |= looks_like_rate_limit(&lower);
-                    self.hard_err |= is_hard;
-                    let _ = telemetry.record_pair_error(pv, hv, &detail, slot_now);
-                    let p_hit = lower.contains(pv) || lower.contains("primary");
-                    let h_hit = lower.contains(hv) || lower.contains("hedge");
-                    let implicated: &[&'static str] = match (p_hit, h_hit) {
-                        (true, false) => &[pv],
-                        (false, true) => &[hv],
-                        _ => &[pv, hv],
-                    };
-                    for &v in implicated {
+                    // Attribute each read separately. A 429 on one leg must
+                    // neither vanish behind the other nor mask its hard error.
+                    // Pair-level validation failures still implicate both legs.
+                    let failures = err
+                        .downcast_ref::<ReconcileReadError>()
+                        .map_or([Some(detail.as_str()); 2], |e| {
+                            e.legs.each_ref().map(Option::as_deref)
+                        });
+                    for (v, failure) in [pv, hv].into_iter().zip(failures) {
+                        let Some(failure) = failure else {
+                            continue;
+                        };
+                        let outage = looks_like_transient_outage(failure);
+                        self.rate_limited |= looks_like_rate_limit(failure);
+                        self.hard_err |= !outage;
+                        telemetry.record_venue_error(v, outage, slot_now);
                         self.failed_venues.insert(v);
                         let dom = self.failed_domains.entry(outage_domain(v)).or_insert(false);
-                        *dom |= is_hard;
+                        *dom |= !outage;
                     }
                     if self.first_err.is_none() {
                         self.first_err = Some(format!("{}:{detail}", coords[cur].config().pair_id));
@@ -591,123 +716,36 @@ impl ReconcileSweepState {
         }
 
         self.last_verify_fence = Some(sweep_verify_fence);
-        let completed = !halted && idx >= coords.len();
-        if completed {
-            self.next_slot_idx = None;
-            let pending_only = std::mem::take(&mut self.pending_only);
-            let queried_any = std::mem::take(&mut self.queried_any);
-            self.failed_venues.clear();
-            let failed_domains = std::mem::take(&mut self.failed_domains);
-            let first_err = self.first_err.take();
-            let hard_err = std::mem::take(&mut self.hard_err);
-            ReconcileSweepStep {
-                resumed,
-                pending_only,
-                queried_any,
-                completed: true,
-                urgent_imbalance,
-                transient_outage: first_err.is_some() && !hard_err,
-                first_err,
-                rate_limited: std::mem::take(&mut self.rate_limited),
-                failed_domains,
-                halted: false,
-            }
-        } else {
-            self.next_slot_idx = Some(idx);
-            ReconcileSweepStep {
-                resumed,
-                pending_only: self.pending_only,
-                queried_any: self.queried_any,
-                completed: false,
-                urgent_imbalance,
-                transient_outage: self.first_err.is_some() && !self.hard_err,
-                first_err: self.first_err.clone(),
-                rate_limited: self.rate_limited,
-                failed_domains: self.failed_domains.clone(),
-                halted,
-            }
+        let completed = !halted && idx >= coords.len() && !self.need_recheck;
+        self.next_slot_idx = (!completed).then_some(idx);
+        ReconcileSweepStep {
+            resumed,
+            pending_only: self.scope != SweepScope::Full,
+            queried_any: self.queried_any,
+            completed,
+            urgent_imbalance,
+            transient_outage: self.first_err.is_some() && !self.hard_err,
+            rate_limited: self.rate_limited,
+            halted,
+            first_err: if completed {
+                self.first_err.take()
+            } else {
+                self.first_err.clone()
+            },
+            failed_domains: if completed {
+                std::mem::take(&mut self.failed_domains)
+            } else {
+                self.failed_domains.clone()
+            },
         }
     }
 }
 
-/// Two-phase shared-fence coalesced portfolio shutdown flatten + strict verification.
-///
-/// Shares one `cancel_fence` and one strictly-later `acct_fence` across all `N` slots so
-/// 38-pair live shutdown issues ~10 coalesced HTTP calls when flat (~20 when flattening open
-/// slots) instead of ~255–400 sequential uncached HTTP requests.
-pub(super) async fn shutdown_and_verify_portfolio<P: VenuePort, H: VenuePort>(
-    coords: &mut [PairBasisCoordinator<P, H>],
-    prev_verify_fence: Option<Instant>,
-    now_ms: impl Fn() -> u64,
-) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
-    let cancel_fence = fresh_monotonic_fence(prev_verify_fence);
-    let mut cancels = Vec::with_capacity(coords.len());
-    for c in coords.iter() {
-        cancels.push(
-            c.cancel_orders_for_shutdown(now_ms(), Some(cancel_fence))
-                .await,
-        );
-    }
-    let acct_fence = fresh_monotonic_fence(Some(cancel_fence));
-    let mut accts = Vec::with_capacity(coords.len());
-    for c in coords.iter() {
-        accts.push(
-            c.fetch_accounts_for_shutdown(now_ms(), Some(acct_fence))
-                .await,
-        );
-    }
-    let mut any_flatten_dispatched = false;
-    for (idx, c) in coords.iter_mut().enumerate() {
-        let (dispatched, res) = c
-            .flatten_prepared_for_shutdown(now_ms(), &cancels[idx], &accts[idx])
-            .await;
-        any_flatten_dispatched |= dispatched;
-        if let Err(err) = res {
-            tracing::warn!(
-                pair_id = %c.config().pair_id,
-                error = %err,
-                "pair_basis_portfolio shutdown flatten error; proceeding to fail-closed verification"
-            );
-        }
-    }
-    let (verify_cancels, verify_accts) = if any_flatten_dispatched {
-        let final_cancel_fence = fresh_monotonic_fence(Some(acct_fence));
-        let mut fc = Vec::with_capacity(coords.len());
-        for c in coords.iter() {
-            fc.push(
-                c.cancel_orders_for_shutdown(now_ms(), Some(final_cancel_fence))
-                    .await,
-            );
-        }
-        let final_verify_fence = fresh_monotonic_fence(Some(final_cancel_fence));
-        let mut fa = Vec::with_capacity(coords.len());
-        for c in coords.iter() {
-            fa.push(
-                c.fetch_accounts_for_shutdown(now_ms(), Some(final_verify_fence))
-                    .await,
-            );
-        }
-        (fc, fa)
-    } else {
-        (cancels, accts)
-    };
-    let mut unverified_errs = Vec::new();
-    let mut slot_reports = Vec::with_capacity(coords.len());
-    for ((c, slot_cancels), slot_accts) in coords.iter_mut().zip(verify_cancels).zip(verify_accts) {
-        let res = c.finalize_clean_shutdown_verification(now_ms(), slot_cancels, slot_accts);
-        if let Err(err) = &res {
-            unverified_errs.push(format!("{}: {err}", c.config().pair_id));
-        }
-        slot_reports.push(PortfolioLiveSlotReport {
-            pair_id: c.config().pair_id.clone(),
-            final_primary_position: c.core().inv_primary().to_string(),
-            final_hedge_position: c.core().inv_hedge().to_string(),
-            clean_shutdown_verified: res.is_ok(),
-            metrics: c.metrics().clone(),
-        });
-    }
-    (slot_reports, unverified_errs)
-}
+#[path = "pair_basis_portfolio_shutdown.rs"]
+mod shutdown;
+#[cfg(test)]
+pub(super) use shutdown::shutdown_and_verify_portfolio;
+pub(super) use shutdown::shutdown_and_verify_portfolio_since;
 
 /// One-shot helper for unit tests calling a single sweep pass at fixed timestamp `rec_now`.
 #[cfg(test)]

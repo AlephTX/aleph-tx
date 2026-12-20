@@ -4,13 +4,16 @@
 //! (`/dev/shm/aleph-depth`) into neutral [`NormalizedBookSnapshot`] structs with
 //! zero dependencies on any specific exchange client (`crate::exchanges::*`).
 
+#[path = "shm_book_depth.rs"]
+mod depth;
 use crate::shm_depth_reader::ShmDepthReader;
+use crate::shm_reader::ShmBboMessage;
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, ShmReader};
 use anyhow::{Result, ensure};
+use depth::{BookReadStats, DepthOutcome, validated_fast_depth_levels};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum L2 depth levels decoded per side on the stack (matches [`ShmDepthSnapshot`]).
 pub const MAX_SHM_DEPTH_LEVELS: usize = 5;
@@ -321,7 +324,8 @@ pub struct GenericShmBookFeed {
     bbo: ShmReader,
     depth: Option<ShmDepthReader>,
     depth_status: DepthStatus,
-    depth_fallback_count: AtomicU64,
+    depth_fallback_count: u64,
+    reads: [BookReadStats; NUM_EXCHANGES],
     symbol_id: u16,
     primary_exchange_id: u8,
     hedge_exchange_id: u8,
@@ -349,7 +353,8 @@ impl GenericShmBookFeed {
             bbo,
             depth,
             depth_status,
-            depth_fallback_count: AtomicU64::new(0),
+            depth_fallback_count: 0,
+            reads: [BookReadStats::default(); NUM_EXCHANGES],
             symbol_id,
             primary_exchange_id: cfg.primary_exchange_id,
             hedge_exchange_id: cfg.hedge_exchange_id,
@@ -363,49 +368,87 @@ impl GenericShmBookFeed {
 
     /// Count of reads where depth was attached yet degraded to L1 BBO.
     pub fn depth_fallback_count(&self) -> u64 {
-        self.depth_fallback_count.load(Ordering::Relaxed)
+        self.depth_fallback_count
     }
 
-    /// Synchronously read a paired `[primary, hedge]` book snapshot without holding `!Send` across `.await`.
+    pub(crate) fn emit_read_totals(&mut self, reader: u64) {
+        for (exchange_id, stats) in self.reads.iter_mut().enumerate() {
+            stats.emit_if_changed(self.symbol_id, exchange_id, reader);
+        }
+    }
+
+    /// The reader reports missing, empty, and torn BBO slots as unavailable.
+    fn read_bbo(&mut self, exchange_id: u8) -> Option<ShmBboMessage> {
+        let stats = self.reads.get_mut(usize::from(exchange_id))?;
+        let msg = self.bbo.read_slot(self.symbol_id, exchange_id);
+        if msg.is_none() {
+            stats.failed += 1;
+        }
+        msg
+    }
+
+    /// Capture both BBOs before decoding depth. Do not attribute a skipped
+    /// decode to bad data in the slot whose peer failed.
+    fn read_both<T>(
+        &mut self,
+        convert: impl Fn(FastBookSnapshot, &mut DepthOutcome) -> Option<T>,
+    ) -> Option<(T, T)> {
+        let (p, h) = (self.primary_exchange_id, self.hedge_exchange_id);
+        let primary = self.read_bbo(p)?;
+        let Some(hedge) = self.read_bbo(h) else {
+            self.reads[usize::from(p)].peer_skipped += 1;
+            return None;
+        };
+        let Some(first) = self.decode(primary, p, &convert) else {
+            self.reads[usize::from(h)].peer_skipped += 1;
+            return None;
+        };
+        Some((first, self.decode(hedge, h, convert)?))
+    }
+
+    /// Read both slots without holding the reader across an await.
     pub fn read_pair(&mut self) -> Option<(NormalizedBookSnapshot, NormalizedBookSnapshot)> {
-        let primary_msg = self
-            .bbo
-            .read_slot(self.symbol_id, self.primary_exchange_id)?;
-        let hedge_msg = self.bbo.read_slot(self.symbol_id, self.hedge_exchange_id)?;
-        let primary = self.decode_msg(primary_msg, self.primary_exchange_id)?;
-        let hedge = self.decode_msg(hedge_msg, self.hedge_exchange_id)?;
-        Some((primary, hedge))
+        self.read_both(Self::normalize)
     }
 
-    /// Synchronously read a single exchange slot as a normalized L1/L2 book snapshot.
     pub fn read_exchange(&mut self, exchange_id: u8) -> Option<NormalizedBookSnapshot> {
-        let msg = self.bbo.read_slot(self.symbol_id, exchange_id)?;
-        self.decode_msg(msg, exchange_id)
+        let msg = self.read_bbo(exchange_id)?;
+        self.decode(msg, exchange_id, Self::normalize)
     }
 
-    /// Synchronously read a paired `[primary, hedge]` zero-allocation `f64` snapshot.
     pub fn read_pair_fast(&mut self) -> Option<(FastBookSnapshot, FastBookSnapshot)> {
-        let primary_msg = self
-            .bbo
-            .read_slot(self.symbol_id, self.primary_exchange_id)?;
-        let hedge_msg = self.bbo.read_slot(self.symbol_id, self.hedge_exchange_id)?;
-        let primary = self.decode_msg_fast(primary_msg, self.primary_exchange_id)?;
-        let hedge = self.decode_msg_fast(hedge_msg, self.hedge_exchange_id)?;
-        Some((primary, hedge))
+        self.read_both(|fast, _| Some(fast))
     }
 
-    /// Synchronously read a single exchange zero-allocation `f64` snapshot.
     pub fn read_exchange_fast(&mut self, exchange_id: u8) -> Option<FastBookSnapshot> {
-        let msg = self.bbo.read_slot(self.symbol_id, exchange_id)?;
-        self.decode_msg_fast(msg, exchange_id)
+        let msg = self.read_bbo(exchange_id)?;
+        self.decode(msg, exchange_id, |fast, _| Some(fast))
     }
 
-    fn decode_msg(
-        &self,
-        msg: crate::shm_reader::ShmBboMessage,
+    #[inline(always)]
+    fn decode<T>(
+        &mut self,
+        msg: ShmBboMessage,
         exchange_id: u8,
+        convert: impl FnOnce(FastBookSnapshot, &mut DepthOutcome) -> Option<T>,
+    ) -> Option<T> {
+        let mut outcome = DepthOutcome::Valid;
+        let book = self
+            .decode_msg_fast(msg, exchange_id, &mut outcome)
+            .and_then(|fast| convert(fast, &mut outcome));
+        let stats = &mut self.reads[usize::from(exchange_id)];
+        if book.is_some() {
+            stats.observe(&msg, outcome);
+        } else {
+            stats.failed += 1;
+        }
+        book
+    }
+
+    fn normalize(
+        fast: FastBookSnapshot,
+        outcome: &mut DepthOutcome,
     ) -> Option<NormalizedBookSnapshot> {
-        let fast = self.decode_msg_fast(msg, exchange_id)?;
         let bid_px = decimal_from_pos_f64(fast.bid_px)?;
         let bid_sz = decimal_from_pos_f64(fast.bid_sz)?;
         let ask_px = decimal_from_pos_f64(fast.ask_px)?;
@@ -464,6 +507,7 @@ impl GenericShmBookFeed {
             || asks[0].0 != ask_px
             || bids[0].0 >= asks[0].0
         {
+            *outcome = DepthOutcome::Decimal;
             bids = FixedPriceLevels::from_l1(bid_px, bid_sz);
             asks = FixedPriceLevels::from_l1(ask_px, ask_sz);
         }
@@ -480,10 +524,12 @@ impl GenericShmBookFeed {
         })
     }
 
+    #[inline(always)]
     fn decode_msg_fast(
-        &self,
-        msg: crate::shm_reader::ShmBboMessage,
+        &mut self,
+        msg: ShmBboMessage,
         exchange_id: u8,
+        outcome: &mut DepthOutcome,
     ) -> Option<FastBookSnapshot> {
         if msg.timestamp_ns == 0
             || msg.msg_type != 1
@@ -518,27 +564,31 @@ impl GenericShmBookFeed {
             Some(depth_reader) => {
                 let depth_snap = depth_reader.read_depth(self.symbol_id, exchange_id);
                 let depth_ts_ns = depth_snap.as_ref().map(|s| s.timestamp_ns);
-                if let Some(levels) = depth_snap
-                    .as_ref()
-                    .and_then(|snap| validated_fast_depth_levels(snap, &msg))
-                {
-                    levels
-                } else {
-                    let count = self.depth_fallback_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count == 1 || count.is_multiple_of(50_000) {
-                        tracing::warn!(
-                            symbol_id = self.symbol_id,
-                            exchange_id,
-                            bbo_ts_ns = msg.timestamp_ns,
-                            ?depth_ts_ns,
-                            depth_fallback_count = count,
-                            "SHM L2 depth degraded to L1 BBO fallback"
-                        );
+                match validated_fast_depth_levels(depth_snap.as_ref(), &msg) {
+                    Ok(levels) => levels,
+                    Err(reason) => {
+                        *outcome = reason;
+                        self.depth_fallback_count += 1;
+                        let count = self.depth_fallback_count;
+                        if count == 1 || count.is_multiple_of(50_000) {
+                            tracing::warn!(
+                                symbol_id = self.symbol_id,
+                                exchange_id,
+                                bbo_ts_ns = msg.timestamp_ns,
+                                ?depth_ts_ns,
+                                ?reason,
+                                depth_fallback_count = count,
+                                "SHM L2 depth degraded to L1 BBO fallback"
+                            );
+                        }
+                        l1_fallback()
                     }
-                    l1_fallback()
                 }
             }
-            None => l1_fallback(),
+            None => {
+                *outcome = DepthOutcome::Detached;
+                l1_fallback()
+            }
         };
 
         Some(FastBookSnapshot {
@@ -552,61 +602,6 @@ impl GenericShmBookFeed {
             asks,
         })
     }
-}
-
-fn parse_fast_depth_side(
-    levels: &[crate::shm_depth_reader::PriceLevel],
-    descending: bool,
-) -> Option<FastPriceLevels> {
-    let mut out = FastPriceLevels::default();
-    let mut saw_zero_tail = false;
-    for lvl in levels {
-        if lvl.price == 0.0 && lvl.size == 0.0 {
-            saw_zero_tail = true;
-            continue;
-        }
-        if saw_zero_tail {
-            return None;
-        }
-        if !lvl.price.is_finite() || !lvl.size.is_finite() || lvl.price <= 0.0 || lvl.size <= 0.0 {
-            return None;
-        }
-        if let Some(prev) = out.last() {
-            let monotonic = if descending {
-                prev.price > lvl.price
-            } else {
-                prev.price < lvl.price
-            };
-            if !monotonic {
-                return None;
-            }
-        }
-        out.push(lvl.price, lvl.size)?;
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn validated_fast_depth_levels(
-    snap: &crate::shm_depth_reader::ShmDepthSnapshot,
-    bbo: &crate::shm_reader::ShmBboMessage,
-) -> Option<(FastPriceLevels, FastPriceLevels)> {
-    if snap.symbol_id != bbo.symbol_id
-        || snap.exchange_id != bbo.exchange_id
-        || snap.timestamp_ns == 0
-        || snap.timestamp_ns.abs_diff(bbo.timestamp_ns) > MAX_DEPTH_BBO_SKEW_NS
-    {
-        return None;
-    }
-    let bids = parse_fast_depth_side(&snap.bids, true)?;
-    let asks = parse_fast_depth_side(&snap.asks, false)?;
-    if bids[0].price != bbo.bid_price
-        || asks[0].price != bbo.ask_price
-        || bids[0].size != bbo.bid_size
-        || asks[0].size != bbo.ask_size
-    {
-        return None;
-    }
-    Some((bids, asks))
 }
 
 fn decimal_from_pos_f64(val: f64) -> Option<Decimal> {
@@ -829,6 +824,10 @@ mod tests {
         assert_eq!(current.bids.len(), 1);
         assert_eq!(current.bids[0].size, 5.0);
         assert_eq!(feed.depth_fallback_count(), before_fb + 2);
+        let h = &feed.reads[10];
+        assert_eq!((h.l2, h.l1(), h.failed, h.bbo_frames_seen), (1, 4, 0, 1));
+        assert_eq!((h.ladder, h.skew, h.touch_size), (2, 1, 1));
+        assert_eq!(feed.reads[7].unreadable, 2);
     }
 
     #[test]

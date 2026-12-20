@@ -109,6 +109,7 @@ fn l1_book(ts: u64, bid_cents: i64, ask_cents: i64) -> NormalizedLegBook {
 struct FaultPort {
     sim: SimVenuePort,
     fail_msg: Arc<Mutex<Option<String>>>,
+    fail_since_msg: Arc<Mutex<Option<String>>>,
     non_auth: Arc<AtomicBool>,
     since_calls: Arc<AtomicUsize>,
 }
@@ -118,6 +119,7 @@ impl FaultPort {
         Self {
             sim,
             fail_msg: Arc::new(Mutex::new(None)),
+            fail_since_msg: Arc::new(Mutex::new(None)),
             non_auth: Arc::new(AtomicBool::new(false)),
             since_calls: Arc::new(AtomicUsize::new(0)),
         }
@@ -149,6 +151,9 @@ impl VenuePort for FaultPort {
     ) -> Result<VenueAccountState> {
         anyhow::ensure!(Instant::now() >= min_fresh_at);
         self.since_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(msg) = self.fail_since_msg.lock().unwrap().clone() {
+            anyhow::bail!(msg);
+        }
         self.fetch_account(now_ms).await
     }
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
@@ -353,7 +358,8 @@ async fn r95a_independent_venue_exits_during_cooldown_and_pending_recovery_skips
     assert!(coords[0].has_pending_position_confirmation());
     assert!(coords[1].has_pending_position_confirmation());
     assert!(!coords[2].has_pending_position_confirmation());
-    assert_eq!((bp.account_queries(), cp.account_queries()), (1, 2));
+    // Healthy C has inventory, so the full sweep checks it again using the shared fence.
+    assert_eq!((bp.account_queries(), cp.account_queries()), (1, 3));
 
     // During trade_xyz cooldown: independent Arcus/Bulk slot C MUST still exit, MUST NOT enter.
     let mid_ts = T0 + 500;
@@ -408,7 +414,7 @@ async fn r95a_independent_venue_exits_during_cooldown_and_pending_recovery_skips
             .iter()
             .any(PairBasisCoordinator::has_pending_position_confirmation)
     );
-    assert_eq!(cp.account_queries(), 2, "healthy Arcus/Bulk not re-queried");
+    assert_eq!(cp.account_queries(), 3, "healthy Arcus/Bulk not re-queried");
     assert!(
         !SiblingBudgetSnapshot::capture(&coords, 2, "arcus", "bulk").pending_position_confirmation
     );
@@ -670,4 +676,85 @@ async fn r95a_run_reconcile_if_due_recovers_pending_slot_well_inside_30s_interva
         Some(T0 + 2_101)
     );
     assert!(bp.account_queries() >= 3);
+}
+
+#[tokio::test]
+async fn simultaneous_account_failures_preserve_each_leg_and_dedup_shared_429() {
+    for phase in [
+        "account query",
+        "pending account confirmation",
+        "imbalance confirmation",
+    ] {
+        for (pc, hc) in [(500, 429), (429, 500), (401, 429), (500, 0), (0, 429)] {
+            let hard = pc == 401;
+            let (mut a, ap, _, p) = if hard {
+                mk_slot("A", VenueKind::Arcus, "A-USD", VenueKind::Entropy, "io:A")
+            } else {
+                mk_slot(
+                    "A",
+                    VenueKind::TradeXyz,
+                    "xyz:A",
+                    VenueKind::Entropy,
+                    "io:A",
+                )
+            };
+            let (b, bp, bh, _) =
+                mk_slot("B", VenueKind::Hyperliquid, "B", VenueKind::Entropy, "io:B");
+            let pv = a.config().primary.venue.as_str();
+            if phase == "pending account confirmation" {
+                a.mark_reconcile_unverified();
+            } else if phase == "imbalance confirmation" {
+                ap.set_position(Decimal::ONE);
+            }
+            for (port, code) in [(&p, pc), (a.hedge_port(), hc)] {
+                if code > 0 {
+                    let target = if phase == "imbalance confirmation" {
+                        &port.fail_since_msg
+                    } else {
+                        &port.fail_msg
+                    };
+                    *target.lock().unwrap() = Some(format!("HTTP {code} synthetic_private_marker"));
+                }
+            }
+            let mut coords = vec![a, b];
+            let mut tele = telemetry::PortfolioTelemetry::from_env("dual_error", T0);
+            let mut sweep = reconcile::ReconcileSweepState::default();
+            let step = sweep.advance(&mut coords, &mut tele, || T0, || false).await;
+            let msg = step.first_err.unwrap();
+            assert!(
+                msg.contains(phase) && !msg.contains("synthetic_private_marker"),
+                "{msg}"
+            );
+            assert_eq!(step.rate_limited, pc == 429 || hc == 429);
+            assert_eq!(step.transient_outage, !hard);
+            assert!(step.completed && !step.urgent_imbalance);
+            assert!(coords[0].has_pending_position_confirmation());
+            assert_eq!(coords[1].has_pending_position_confirmation(), hc != 0);
+            for (v, leg, code) in [(pv, "primary", pc), ("entropy", "hedge", hc)] {
+                assert_eq!(msg.contains(leg), code > 0);
+                if code > 0 {
+                    assert!(msg.contains(&format!("{leg} account verification")));
+                    assert!(msg.contains(&format!("HTTP {code}")));
+                    assert_eq!(
+                        step.failed_domains[reconcile::outage_domain(v)],
+                        code == 401
+                    );
+                }
+                assert_eq!(tele.venue_in_cooldown(v, T0 + 1), code > 0);
+                assert_eq!(tele.venue_in_cooldown(v, T0 + 1999), code >= 429);
+                assert!(!tele.venue_in_cooldown(v, T0 + 2000));
+            }
+            assert!(!tele.venue_in_cooldown("hyperliquid", T0 + 1));
+            let reads = usize::from(hc == 0);
+            assert_eq!((bp.account_queries(), bh.account_queries()), (reads, reads));
+            let next = sweep
+                .advance(&mut coords, &mut tele, || T0 + 75, || false)
+                .await;
+            assert!(next.completed && next.first_err.is_none());
+            assert_eq!(
+                (bp.account_queries(), bh.account_queries()),
+                (2 * reads, 2 * reads)
+            );
+        }
+    }
 }

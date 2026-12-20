@@ -61,10 +61,20 @@ impl SharedShmFeedHandle {
                         return;
                     }
                 };
+                // Emit cumulative per-key counters off the trading thread, only
+                // after returning the requested book. No extra IPC per read.
+                static NEXT_READER: AtomicU64 = AtomicU64::new(1);
+                let reader = NEXT_READER.fetch_add(1, Ordering::Relaxed);
+                let mut reported = std::time::Instant::now();
                 while let Ok((exchange_id, resp_tx)) = req_rx.recv() {
                     let snap = feed.read_exchange(exchange_id);
                     let _ = resp_tx.send(snap);
+                    if reported.elapsed() >= Duration::from_secs(60) {
+                        feed.emit_read_totals(reader);
+                        reported = std::time::Instant::now();
+                    }
                 }
+                feed.emit_read_totals(reader);
             })
             .context("spawning SHM port reader thread")?;
         init_rx

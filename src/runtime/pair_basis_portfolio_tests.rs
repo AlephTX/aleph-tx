@@ -530,7 +530,8 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
     base.exit_bp = 50.0;
     base.clip_usd = 20.0;
     base.max_notional_usd = 40.0;
-    base.max_order_usd = 20.0;
+    // Two $20 clips must be closable by a single protected shutdown order.
+    base.max_order_usd = 50.0;
     base.max_total_notional_usd = 40.0;
 
     let mk_slot =

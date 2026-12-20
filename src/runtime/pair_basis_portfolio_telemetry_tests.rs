@@ -6,6 +6,7 @@ use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::PairBasisConfig;
 use aleph_domain::{Clock, SystemClock};
+use rust_decimal::Decimal;
 
 fn blank_tel() -> PortfolioTelemetry {
     PortfolioTelemetry {
@@ -300,16 +301,18 @@ async fn venue_reconcile_fault_cools_faulted_venue_without_stalling_healthy_venu
         sim_spec(VenueKind::TradeXyz, "xyz:RKLB", "USDC", 0.9),
         10.0,
         sim_book(now, 9999, 10000),
-        sim_book(now, 10015, 10016),
+        sim_book(now, 10000, 10001),
     );
-    let s_io = sim_slot(
+    let mut s_io = sim_slot(
         "xyz_io_ewy",
         sim_spec(VenueKind::TradeXyz, "xyz:EWY", "USDC", 0.9),
         sim_spec(VenueKind::Entropy, "io:EWY", "USDC", 0.9),
         6.0,
         sim_book(now, 9999, 10000),
-        sim_book(now, 10015, 10016),
+        sim_book(now, 10000, 10001),
     );
+    // Isolate the venue cooldown from stop-time rejection of a two-clip position.
+    s_io.0.max_order_usd = 50.;
     let arc_port = s_arc.1.clone();
     let state_dir = std::env::temp_dir().join(format!("pb-iso-{}", uuid::Uuid::new_v4()));
     let opts = PairBasisRunOptions {
@@ -317,17 +320,16 @@ async fn venue_reconcile_fault_cools_faulted_venue_without_stalling_healthy_venu
         state_dir: state_dir.clone(),
         confirm_live_canary: true,
         poll_ms: 5,
-        reconcile_interval_ms: 15,
-        max_duration_secs: Some(1),
+        reconcile_interval_ms: 40,
+        max_duration_secs: Some(3),
     };
     let latch = ShutdownLatch::new();
     let latch_c = latch.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(8)).await;
-        arc_port.fail_next_account_queries(1);
-        tokio::time::sleep(Duration::from_millis(55)).await;
-        latch_c.trigger();
-    });
+    let io_port = s_io.1.clone();
+    let io_hedge = s_io.2.clone();
+    let mut injected = false;
+    let mut progressed_during_cooldown = false;
+    let mut resumed_after_verification = false;
     let rep = run_guarded_portfolio_loop_with_caps(
         "venue_iso",
         PortfolioRiskCaps {
@@ -338,10 +340,28 @@ async fn venue_reconcile_fault_cools_faulted_venue_without_stalling_healthy_venu
         vec![s_arc, s_io],
         &opts,
         latch,
-        |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
+        |_, _, ts| {
+            // Drive the fault from the first post-startup tick, not elapsed fsync time.
+            // Make the healthy slot profitable only after the first failed sweep.
+            let n = arc_port.account_queries();
+            if !injected {
+                assert_eq!(n, 1);
+                arc_port.fail_next_account_queries(1);
+                injected = true;
+            } else if n == 2 {
+                assert!(io_port.submitted_orders().is_empty());
+                progressed_during_cooldown |= io_port.account_queries() >= 3;
+                io_hedge.set_book(sim_book(ts, 10015, 10016));
+            } else if n >= 3 && !io_port.position().is_zero() {
+                resumed_after_verification = true;
+                latch_c.trigger();
+            }
+            Some(FxQuote::new(1.0, 1.0, ts))
+        },
     )
     .await
     .unwrap();
+    assert!(injected && progressed_during_cooldown && resumed_after_verification);
     assert!(rep.all_clean_shutdown_verified);
     assert!(rep.pairs[1].metrics.executed_entries >= 1);
     let _ = std::fs::remove_dir_all(&state_dir);

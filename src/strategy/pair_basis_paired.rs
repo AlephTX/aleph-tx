@@ -1,12 +1,12 @@
 //! Paired two-leg and single-leg emergency execution methods for [`super::PairBasisCoordinator`].
 
-use super::leg2::ForeseeablePairArgs;
+use super::route::PairPlan;
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::ids::OrderPurpose;
-use crate::strategy::pair_basis::{PairLimitContext, PairStepOutcome, protective_unwind_price};
+use crate::strategy::pair_basis::{PairStepOutcome, protective_unwind_price};
 use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
@@ -71,126 +71,73 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => (admission.primary_order, admission.hedge_order),
             LegRole::Hedge => (admission.hedge_order, admission.primary_order),
         };
-        let effective_exit_bp = self.effective_exit_bp(now_ms);
-        let (primary_limit_px, hedge_limit_px) = self.cfg.bound_pair_limits(PairLimitContext {
-            first_leg,
-            direction_primary_buy,
-            reduce_only,
-            timed_out,
-            effective_exit_bp,
-            eval_primary,
-            hedge_book,
-            primary_price_scale,
-            primary_native_limit,
-            hedge_native_limit,
-        });
-        let (
+        let decision = super::route::exit_calendar(
+            &self.cfg,
+            now_ms,
+            regime,
+            reduce_only && self.route.live_calendar,
+        );
+        let PairPlan {
             first_buy,
-            first_px,
             first_step,
             second_buy,
             second_px,
             second_step,
             first_book,
             second_book,
-        ) = match first_leg {
-            LegRole::Primary => (
-                direction_primary_buy,
-                primary_limit_px,
-                self.cfg.primary.step_size,
-                !direction_primary_buy,
-                hedge_limit_px,
-                self.cfg.hedge.step_size,
-                primary_book,
-                hedge_book,
-            ),
-            LegRole::Hedge => (
-                !direction_primary_buy,
-                hedge_limit_px,
-                self.cfg.hedge.step_size,
-                direction_primary_buy,
-                primary_limit_px,
-                self.cfg.primary.step_size,
-                hedge_book,
-                primary_book,
-            ),
-        };
-        let passive_eligible =
-            metrics::is_passive_leg1_exit_eligible(&self.cfg, reduce_only, timed_out, regime);
-        let use_passive_first_leg = metrics::should_use_passive_leg1_exit(
-            &self.cfg,
-            metrics::PassiveExitEval {
-                first_leg,
-                first_buy,
-                reduce_only,
-                timed_out,
-                qty,
-                primary_book,
-                hedge_book,
-                primary_limit_px,
-                hedge_limit_px,
-                primary_price_scale,
-            },
-            regime,
-        );
-        let eval_primary_limit = primary_native_limit * primary_price_scale;
-        let mk_args = |wire_px: Decimal| ForeseeablePairArgs {
+            effective_exit_bp,
+            passive_eligible,
+            bypass,
+            reason,
+            resolved,
+        } = self.plan_pair(
             first_leg,
-            first_buy,
-            second_buy,
+            direction_primary_buy,
             qty,
-            first_wire_px: wire_px,
-            second_px,
-            first_book,
-            second_book,
+            primary_native_limit,
+            hedge_native_limit,
             reduce_only,
+            timed_out,
             primary_price_scale,
-        };
-        let try_resolve = |wire_px: Decimal| {
-            self.resolve_feasible_pair_qty(
-                mk_args(wire_px),
-                direction_primary_buy,
-                eval_primary,
-                hedge_book,
-                eval_primary_limit,
-                hedge_native_limit,
-            )
-        };
-        let passive_px = use_passive_first_leg
-            .then(|| {
-                self.passive_leg1_wire_price(
-                    first_leg,
-                    first_buy,
-                    first_book,
-                    second_book,
-                    primary_price_scale,
-                    effective_exit_bp,
-                )
-            })
-            .flatten();
-        let ioc_px = self.quantize_leg_limit_price(first_leg, first_px, first_buy);
-        // Precedence: (1) full `qty` passive, (2) full `qty` IOC, (3) stepped-down passive,
-        // (4) stepped-down IOC. Preserves full-size IOC fallback when passive breaches cap/min,
-        // while still stepping down on `shared_step` before holding on hard time-stop exits.
-        let resolved = if let Some(px) = passive_px
-            && self.foreseeable_pair_legs_feasible(mk_args(px))
-        {
-            Some((qty, px, true))
-        } else if let Some(px) = ioc_px
-            && self.foreseeable_pair_legs_feasible(mk_args(px))
-        {
-            Some((qty, px, false))
-        } else if let Some(px) = passive_px
-            && let Some(q) = try_resolve(px)
-        {
-            Some((q, px, true))
-        } else if let Some(px) = ioc_px
-            && let Some(q) = try_resolve(px)
-        {
-            Some((q, px, false))
-        } else {
-            None
-        };
+            primary_book,
+            eval_primary,
+            hedge_book,
+            now_ms,
+            decision.regime,
+        );
+        self.route.candidate = Some(super::route::Candidate {
+            now_ms,
+            kind,
+            first_leg,
+            calendar: decision,
+            reason,
+            eligible: passive_eligible,
+            timed_out,
+            bypass,
+            plan: resolved.map(|(_, _, passive)| if passive { "post_only" } else { "ioc" }),
+            quantity: qty,
+            levels: [
+                if first_buy {
+                    first_book.asks.len()
+                } else {
+                    first_book.bids.len()
+                },
+                if second_buy {
+                    second_book.asks.len()
+                } else {
+                    second_book.bids.len()
+                },
+            ],
+        });
+        if self.cfg.dry_run {
+            self.clear_in_flight_no_fill(now_ms);
+            return Ok(PairStepOutcome::ShadowSignal {
+                action_kind: "exit_pair_ioc",
+                raw_edge_bp: None,
+                req_edge_bp: None,
+                qty: Some(qty),
+            });
+        }
         let Some((effective_qty, effective_first_wire_px, use_passive_first_leg)) = resolved else {
             self.core.reset_persist();
             self.core.clear_undispatched_in_flight();

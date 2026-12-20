@@ -34,10 +34,12 @@ except ModuleNotFoundError:  # pragma: no cover
 if __package__:
     from .alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
     from .archive_health import archive_progress
+    from .quote_consumption import invocation_digest, source_digest
     from .telemetry_store import TelemetryStore
 else:
     from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
     from archive_health import archive_progress
+    from quote_consumption import invocation_digest, source_digest
     from telemetry_store import TelemetryStore
 
 ROOT = Path(__file__).resolve().parent
@@ -297,14 +299,20 @@ def depth_books(config_path: str | Path | None = None) -> list[dict[str, Any]]:
 
 
 
-def configured_markets(config_path=None):
+def configured_markets(config_path=None, *, strict=False):
     target = Path(FEEDER_CONFIG if config_path is None else config_path)
     if tomllib is None or not target.is_file():
+        if strict:
+            raise ValueError("no feeder config")
         return [(venue, sym, exch, sym_id, False) for venue, sym, exch, sym_id in MARKETS]
     try:
         cfg = tomllib.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        if strict:
+            raise
         return [(venue, sym, exch, sym_id, False) for venue, sym, exch, sym_id in MARKETS]
+    if strict and not isinstance(cfg.get("symbols"), dict):
+        raise ValueError("no feeder symbols")
     symbols = cfg.get("symbols") or {"BTC": 1001, "ETH": 1002}
     rows = []
     seen = set()
@@ -317,23 +325,28 @@ def configured_markets(config_path=None):
         merged.update(primary_syms)
         for ticker in sorted(merged):
             sym_id = symbols.get(ticker)
-            if isinstance(sym_id, int) and 0 < sym_id < NUM_SYMBOLS and (exch_id, sym_id) not in seen:
+            if type(sym_id) is int and 0 < sym_id < NUM_SYMBOLS and (exch_id, sym_id) not in seen:
                 seen.add((exch_id, sym_id))
                 is_optional = section not in ("lighter", "hyperliquid", "binance") or ticker not in primary_syms
                 rows.append((label, ticker, exch_id, sym_id, is_optional))
+    if strict and not rows:
+        raise ValueError("no configured markets")
     return rows or [(venue, sym, exch, sym_id, False) for venue, sym, exch, sym_id in MARKETS]
 
 
-def markets(config_path: str | Path | None = None) -> list[dict[str, Any]]:
+def markets(config_path: str | Path | None = None, *, for_alerts: bool = False) -> list[dict[str, Any]]:
     fd = None
     try:
         fd = os.open(MATRIX, os.O_RDONLY)
     except FileNotFoundError:
-        pass
+        if for_alerts:
+            raise
     try:
+        if for_alerts and fd is not None and os.fstat(fd).st_size < NUM_SYMBOLS * (8 + NUM_EXCHANGES * BBO.size):
+            raise ValueError("truncated quote matrix")
         clock = time.time_ns()
         out: list[dict[str, Any]] = []
-        for venue, symbol, exchange_id, symbol_id, is_optional in configured_markets(config_path):
+        for venue, symbol, exchange_id, symbol_id, is_optional in configured_markets(config_path, strict=for_alerts):
             entry: dict[str, Any] = {
                 "venue": venue,
                 "symbol": symbol,
@@ -344,6 +357,8 @@ def markets(config_path: str | Path | None = None) -> list[dict[str, Any]]:
             }
             if is_optional:
                 entry["optional"] = True
+            if for_alerts:
+                entry.update(exchange_id=exchange_id, symbol_id=symbol_id)
             out.append(entry)
         return out
     finally:
@@ -688,8 +703,10 @@ def research_coverage(path_override: str | Path | None = None) -> dict[str, Any]
     return out
 
 
-def services():
+def services(*, for_alerts=False):
     keys = ("Id", "LoadState", "ActiveState", "SubState", "NRestarts", "MainPID", "Result")
+    if for_alerts:
+        keys += ("InvocationID",)
     try:
         proc = subprocess.run(["systemctl", "show", "--no-pager", "--property=" + ",".join(keys),
                                *(name + ".service" for name in SERVICES)], capture_output=True,
@@ -699,6 +716,10 @@ def services():
     entries = (dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
                for block in proc.stdout.strip().split("\n\n"))
     by_id = {entry.get("Id", "").removesuffix(".service"): entry for entry in entries}
+    if for_alerts:
+        for entry in by_id.values():
+            if invocation := invocation_digest(entry.pop("InvocationID", None)):
+                entry["invocation"] = invocation
     return {name: by_id.get(name, {"ActiveState": "unknown"}) for name in SERVICES}
 
 
@@ -1245,9 +1266,14 @@ def ingest_loop(store, on_beat=None):
 
 
 def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
+    try:
+        rows = markets(for_alerts=True)
+    except (OSError, ValueError, TypeError, AttributeError):
+        rows = []  # Hold prior market warnings; keep independent risk and service checks running.
     status = {
-        "services": services(),
-        "markets": markets(),
+        "services": services(for_alerts=True),
+        "markets": rows,
+        "quote_source": source_digest(MATRIX, DEPTH),
         "accounts": accounts.snapshots.copy() if accounts is not None else {},
         "disk": disk_status(),
         "flywheel": flywheel_status(),

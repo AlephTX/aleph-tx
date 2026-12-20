@@ -34,7 +34,7 @@ pub(in super::super) struct Guard<'a> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("undispatched entry: {reason}")]
+#[error("undispatched order: {reason}")]
 pub(super) struct Blocked {
     pub reason: String,
     now_ms: u64,
@@ -658,6 +658,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<PairStepOutcome> {
         self.step_sampled(
             clock,
+            true,
             &mut |audit| {
                 let now_ms = clock.now_unix_ms();
                 Inputs {
@@ -722,16 +723,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             matches!(purpose, OrderPurpose::Entry) == entry.is_some(),
             "entry guard mismatch"
         );
-        let epoch = self
-            .journal
-            .as_ref()
-            .map_or(1, ExecutionJournal::session_epoch);
-        let seq = self
-            .seq_counter
-            .checked_add(1)
-            .context("pair sequence exhausted")?;
-        let client_order_id = self.namespace.client_id(epoch, leg, purpose, seq)?;
-        self.seq_counter = seq;
+        let client_order_id = self.allocate_id(leg, purpose)?;
         let req = VenueOrderReq {
             client_order_id,
             is_buy,
@@ -744,20 +736,30 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => &self.primary,
             LegRole::Hedge => &self.hedge,
         };
-        let mut append = |record: &Record| {
+        let mut append = |record: &Record| -> Result<()> {
             if let Some(journal) = &mut self.journal {
                 journal.append(record)?;
             }
             Ok(())
         };
         super::super::dispatch::submit_journaled_mode(port, &req, now_ms, urgent, |record| {
-            let Some(gate) = entry
-                .as_mut()
-                .filter(|_| matches!(record, Record::IntentPendingCreate { .. }))
-            else {
+            if !matches!(record, Record::IntentPendingCreate { .. }) {
                 return append(&record);
-            };
+            }
             let mut check = || {
+                if matches!(purpose, OrderPurpose::PassiveExit | OrderPurpose::Entry)
+                    && self
+                        .passive_reconcile_at
+                        .is_some_and(|due| tokio::time::Instant::now() >= due)
+                {
+                    return Err(Blocked {
+                        reason: "reconcile_due".into(),
+                        now_ms,
+                    });
+                }
+                let Some(gate) = entry.as_mut() else {
+                    return Ok(());
+                };
                 gate.check(
                     &self.cfg,
                     self.core.config(),
@@ -778,6 +780,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 })?;
                 return Err(block.into());
             }
+            self.route.note_submission(tif);
             Ok(())
         })
         .await

@@ -13,6 +13,7 @@ use super::super::{
     OrderTimeInForce, VenueAccountState, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
     VenueOrderStatus, VenuePort,
 };
+use super::classify::{arcus_private_error, classify_arcus_submit_err};
 use super::{
     SHARED_REST_BOOK_GUARD, TtlAccountCache, VerificationReads, classify_arcus_order_lookup,
     env_val, hydrate_spec_sizing, quantize_qty_for_step,
@@ -138,11 +139,11 @@ async fn read_arcus_account_snap(
     info: &ArcusInfo,
     account: &ArcusAccount,
 ) -> Result<CachedArcusAccountSnap> {
-    let (summary_res, pos_res, orders_res) = tokio::join!(
-        info.account(account),
-        info.positions(account),
-        read_open_counts(info, account),
-    );
+    let (summary_res, pos_res, orders_res) = tokio::try_join!(
+        super::watch_quota(info.account(account)),
+        super::watch_quota(info.positions(account)),
+        super::watch_quota(read_open_counts(info, account)),
+    )?;
     let summary = summary_res?;
     let positions = pos_res?;
     let open_orders_by_market = orders_res?;
@@ -211,7 +212,7 @@ impl ArcusLivePort {
             self.info
                 .complete_market_open_orders(&self.account, id, ARCUS_OPEN_ORDERS_PAGE_LIMIT)
                 .await
-                .map_err(|err| anyhow::Error::msg(super::super::verification_error(&err)))
+                .map_err(arcus_private_error)
                 .context("Arcus pre-cancel listing")?
                 .len()
         };
@@ -223,7 +224,7 @@ impl ArcusLivePort {
                 .cancel_all_acknowledged(Some(self.market.market_id))
                 .await;
             invalidate_arcus_account_cache(&self.cache_key).await;
-            res?;
+            res.map_err(arcus_private_error)?;
         }
         Ok(count)
     }
@@ -311,7 +312,13 @@ impl ArcusLivePort {
             "Arcus recovery market mismatch"
         );
         let (order, can_prove_absence) = if let Some(id) = oid {
-            (self.info.order(&self.account, id).await?, false)
+            (
+                self.info
+                    .order(&self.account, id)
+                    .await
+                    .map_err(arcus_private_error)?,
+                false,
+            )
         } else {
             let Some(rows) = self
                 .info
@@ -321,7 +328,8 @@ impl ArcusLivePort {
                     intent_ns,
                     SystemClock.now_unix_ns(),
                 )
-                .await?
+                .await
+                .map_err(arcus_private_error)?
             else {
                 return Ok(RecoveryLookup::Inconclusive);
             };
@@ -452,8 +460,8 @@ impl ArcusLivePort {
         // non-delivery from the text of an error after submit_limit begins.
         let prepared = match trading.prepare_limit(&self.market, order) {
             Ok(p) => p,
-            Err(err) => {
-                tracing::warn!(market = %self.spec.market, reduce_only = req.reduce_only, qty = %qty, error = %err, "arcus local prepare_limit rejected");
+            Err(_) => {
+                tracing::warn!("arcus local prepare_limit rejected");
                 return Ok(VenueOrderResult {
                     client_order_id: req.client_order_id.clone(),
                     exchange_order_id: None,
@@ -503,7 +511,9 @@ impl ArcusLivePort {
                                 status,
                                 filled_qty: filled,
                                 avg_fill_price,
-                                reason: receipt.rejection_reason,
+                                reason: receipt
+                                    .rejection_reason
+                                    .map(|_| "arcus_rejected".to_owned()),
                             });
                         }
                         vwap::ArcusReceiptPollOutcome::Resting => {
@@ -550,7 +560,12 @@ impl ArcusLivePort {
         let oid = exchange_order_id
             .filter(|s| !s.trim().is_empty())
             .context("Arcus order terminal lookup requires exchange order ID")?;
-        let Some(ord) = self.info.order(&self.account, oid).await? else {
+        let Some(ord) = self
+            .info
+            .order(&self.account, oid)
+            .await
+            .map_err(arcus_private_error)?
+        else {
             return Ok(None);
         };
         let mut res =
@@ -570,7 +585,6 @@ impl ArcusLivePort {
             &self.info,
             &self.account,
             self.market.market_id,
-            &self.spec.market,
             order_id,
             filled_qty,
         )
@@ -723,7 +737,7 @@ impl VenuePort for ArcusLivePort {
             {
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => Err(arcus_private_error(err)),
         }
     }
 
@@ -751,33 +765,6 @@ impl VenuePort for ArcusLivePort {
         filled_qty: Decimal,
     ) -> Option<Decimal> {
         self.resolve_fill_vwap(order_id, filled_qty).await
-    }
-}
-
-/// Classify an Arcus order submission error fail-closed: deterministic exchange rejections and
-/// explicit `OrderTransmissionFailed` (guaranteed not delivered to engine) map to `Rejected`;
-/// ambiguous transport/timeout errors map to `UncertainTimeout`.
-fn classify_arcus_submit_err(client_order_id: &str, err: anyhow::Error) -> VenueOrderResult {
-    match err.downcast_ref::<ArcusExecErr>() {
-        Some(
-            ArcusExecErr::Rejected { message, .. }
-            | ArcusExecErr::TransmissionFailed { message, .. },
-        ) => VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: None,
-            status: VenueOrderStatus::Rejected,
-            filled_qty: Decimal::ZERO,
-            avg_fill_price: None,
-            reason: Some(message.clone()),
-        },
-        _ => VenueOrderResult {
-            client_order_id: client_order_id.to_owned(),
-            exchange_order_id: None,
-            status: VenueOrderStatus::UncertainTimeout,
-            filled_qty: Decimal::ZERO,
-            avg_fill_price: None,
-            reason: Some(err.to_string()),
-        },
     }
 }
 

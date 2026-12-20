@@ -26,7 +26,7 @@ use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, time::Instant};
 
 /// Conservatively align a limit price onto `tick` (`<= px` for buys, `>= px` for sells).
 pub(crate) fn quantize_price_for_tick(px: Decimal, tick: Decimal, is_buy: bool) -> Decimal {
@@ -641,13 +641,20 @@ pub trait VenuePort: Send + Sync {
     async fn fetch_account_since(
         &self,
         now_ms: u64,
-        min_fresh_at: std::time::Instant,
+        min_fresh_at: Instant,
     ) -> Result<VenueAccountState> {
-        ensure!(
-            std::time::Instant::now() >= min_fresh_at,
-            "account verification fence is in the future"
-        );
+        ensure!(Instant::now() >= min_fresh_at, "future account fence");
         self.fetch_account(now_ms).await
+    }
+
+    /// Fresh (observation ms, quantity) for a lost receipt. Never usable as collateral.
+    async fn shutdown_position(&self, ms: u64, fence: Instant) -> Result<(u64, Decimal)> {
+        let a = self.fetch_account_since(ms, fence).await?;
+        ensure!(
+            a.is_authoritative && a.open_orders_count == 0,
+            "unsafe inventory"
+        );
+        Ok((a.observed_at_ms, a.position_qty))
     }
 
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult>;
@@ -661,8 +668,7 @@ pub trait VenuePort: Send + Sync {
         self.submit_order(req).await
     }
 
-    /// Submit an order on a latency-critical path where the caller still holds an unhedged leg or
-    /// remaining risk-reduction slices, signaling adapters to skip blocking telemetry retries.
+    /// Skip blocking telemetry retries while a leg is unhedged or reductions remain.
     async fn submit_with_journal_urgent(
         &self,
         req: &VenueOrderReq,
@@ -689,11 +695,7 @@ pub trait VenuePort: Send + Sync {
 
     /// Cancel only this market's orders. Ports sharing an account can use a single
     /// authoritative listing for the sweep. Verification must use a later fence.
-    async fn cancel_all_since(
-        &self,
-        _now_ms: u64,
-        _min_fresh_at: std::time::Instant,
-    ) -> Result<usize> {
+    async fn cancel_all_since(&self, _now_ms: u64, _min_fresh_at: Instant) -> Result<usize> {
         self.cancel_all().await
     }
 

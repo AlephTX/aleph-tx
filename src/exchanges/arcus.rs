@@ -2,6 +2,7 @@
 mod cancel_lease;
 pub(crate) mod history;
 pub mod private_ws;
+mod read;
 mod rest;
 mod scheduled_cancel;
 mod ticks;
@@ -68,32 +69,6 @@ pub struct TickTier {
     pub up_to_price: Option<Decimal>,
 }
 
-/// True ONLY when an already-established pooled connection was gracefully recycled or dropped
-/// mid-request (e.g. upstream 3-hour HTTP/2 `GOAWAY(NO_ERROR)`), NEVER matching HTTP status
-/// responses, timeouts, connect failures, or JSON decode errors.
-fn is_retryable_stale_connection_error(err: &reqwest::Error) -> bool {
-    if err.status().is_some() || err.is_timeout() || err.is_connect() || err.is_decode() {
-        return false;
-    }
-    if !(err.is_request() || err.is_body()) {
-        return false;
-    }
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        let lower = e.to_string().to_ascii_lowercase();
-        if lower.contains("http2 error")
-            || lower.contains("connection closed before message completed")
-            || lower.contains("connection reset")
-            || lower.contains("broken pipe")
-            || lower.contains("unexpected eof")
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
-}
-
 pub struct ArcusInfo {
     client: reqwest::Client,
     base_url: String,
@@ -116,19 +91,6 @@ impl ArcusInfo {
 
     pub(crate) fn base_url(&self) -> &str {
         &self.base_url
-    }
-
-    /// Execute a strictly read-only GET request, retrying AT MOST ONCE if an already-pooled
-    /// connection was gracefully recycled (e.g. HTTP/2 `GOAWAY(NO_ERROR)`) before a response.
-    pub(super) async fn send_read_only_get(
-        &self,
-        mut build: impl FnMut() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response> {
-        match build().send().await {
-            Ok(resp) => Ok(resp),
-            Err(err) if is_retryable_stale_connection_error(&err) => Ok(build().send().await?),
-            Err(err) => Err(err.into()),
-        }
     }
 
     pub async fn bbo(&self, market: &str) -> Result<Book> {

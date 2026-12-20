@@ -35,6 +35,11 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, overload
 
+if __package__:
+    from .quote_consumption import PAIR_ROUTE, PAIR_UNIT, record_consumption
+else:
+    from quote_consumption import PAIR_ROUTE, PAIR_UNIT, record_consumption
+
 EPS = 1e-12
 MAX_RECORD_BYTES = 16 * 1024 * 1024  # Includes the terminating newline.
 ARCUS_XYZ_EXCHANGES = ("arcus_xyz_basis", "arcus_xyz_portfolio")
@@ -87,6 +92,7 @@ CREATE TABLE IF NOT EXISTS ingest_offsets (
 CREATE TABLE IF NOT EXISTS ingest_records (
   session_id TEXT NOT NULL, offset INTEGER NOT NULL,
   PRIMARY KEY (session_id, offset)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quote_consumption (session_id TEXT PRIMARY KEY, manifest TEXT);
 CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY, network TEXT, exchange TEXT, symbol TEXT,
   market_id INTEGER, account INTEGER, hedge_account TEXT,
@@ -726,6 +732,8 @@ class TelemetryStore:
                  record.get("market_id"), record.get("account"), record.get("hedge_account"), ts, ts,
                  record.get("systemd_unit"), basis_account_id(record.get("exchange"), record.get("primary_account_id")),
                  basis_id(record.get("primary_market_id")), basis_id(record.get("hedge_market_id"))))
+            if record.get("exchange") == PAIR_ROUTE:
+                record_consumption(self.db, sid, record)
             return
         if kind == "basis_fill":
             self._apply_basis_fill(sid, offset, ts, record)
@@ -1341,6 +1349,16 @@ class TelemetryStore:
         now_ms = now_ms or int(time.time() * 1000)
         payload = self.summary(now_ms=now_ms)
         payload["unit_sessions"] = self.unit_summaries(now_ms=now_ms)
+        pair = payload["unit_sessions"].get(PAIR_UNIT)
+        if pair and pair["session"]:
+            row = self.db.execute(
+                "SELECT manifest FROM quote_consumption WHERE session_id=?", (pair["session"]["session_id"],)
+            ).fetchone()
+            if row and row["manifest"]:
+                try:
+                    pair["quote_consumption"] = json.loads(row["manifest"])
+                except (TypeError, ValueError):
+                    pass  # The rules report unknown coverage instead of resolving prior warnings.
         return payload
 
     @locked
@@ -1495,6 +1513,7 @@ class TelemetryStore:
                 if not (self.source_dir / f"{sid}.jsonl").is_file():
                     self.db.execute("DELETE FROM ingest_offsets WHERE file=?", (f"{sid}.jsonl",))
                 self.db.execute("DELETE FROM basis_fill_history WHERE session_id=?", (sid,))
+                self.db.execute("DELETE FROM quote_consumption WHERE session_id=?", (sid,))
                 cur = self.db.execute("DELETE FROM sessions WHERE session_id=?", (sid,))
                 counts["sessions"] += cur.rowcount
             cur = self.db.execute(

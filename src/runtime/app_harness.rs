@@ -66,6 +66,7 @@ fn ensure_env_file_not_shared_writable(_path: &Path) -> Result<()> {
 #[derive(Clone, Debug)]
 pub struct ShutdownLatch {
     triggered: Arc<AtomicBool>,
+    triggered_at: Arc<OnceLock<Instant>>,
 }
 
 impl Default for ShutdownLatch {
@@ -78,20 +79,30 @@ impl ShutdownLatch {
     /// Construct an untriggered shutdown latch.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            triggered: Arc::new(AtomicBool::new(false)),
-        }
+        Self::from_flag(Arc::new(AtomicBool::new(false)))
     }
 
     /// Construct a latch wrapping an existing shared flag.
     #[must_use]
     pub fn from_flag(triggered: Arc<AtomicBool>) -> Self {
-        Self { triggered }
+        Self {
+            triggered,
+            triggered_at: Arc::default(),
+        }
     }
 
     /// Signal all waiters to stop cleanly.
     pub fn trigger(&self) {
+        self.triggered_at.get_or_init(Instant::now);
         self.triggered.store(true, Ordering::Release);
+    }
+
+    /// First cooperative stop signal. Legacy external flags have no signal timestamp.
+    pub(crate) fn shutdown_start(&self) -> Instant {
+        self.triggered_at
+            .get()
+            .copied()
+            .unwrap_or_else(Instant::now)
     }
 
     /// Return `true` once shutdown has been requested.

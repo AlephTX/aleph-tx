@@ -90,7 +90,6 @@ pub(super) async fn resolve_fill_vwap(
     info: &ArcusInfo,
     account: &ArcusAccount,
     market_id: u16,
-    market_label: &str,
     order_id: &str,
     filled_qty: Decimal,
 ) -> Option<Decimal> {
@@ -98,7 +97,6 @@ pub(super) async fn resolve_fill_vwap(
         info,
         account,
         market_id,
-        market_label,
         order_id,
         filled_qty,
         &ARCUS_FILL_VWAP_POLL_BACKOFF_MS,
@@ -107,12 +105,10 @@ pub(super) async fn resolve_fill_vwap(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_fill_vwap_with_backoff(
     info: &ArcusInfo,
     account: &ArcusAccount,
     market_id: u16,
-    market_label: &str,
     order_id: &str,
     filled_qty: Decimal,
     backoff_ms: &[u64],
@@ -180,8 +176,6 @@ pub(super) async fn resolve_fill_vwap_with_backoff(
         }
     }
     tracing::warn!(
-        market = market_label,
-        filled_qty = %filled_qty,
         attempts,
         reason,
         "arcus fill VWAP unavailable; preserving fail-closed avg_fill_price=None"

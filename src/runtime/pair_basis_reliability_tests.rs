@@ -86,9 +86,18 @@ async fn independent_slot_journals_produce_distinct_first_orders_and_cloids() ->
                 .requires_cross_stablecoin_peg
                 .then(|| FxQuote::new(1.0, 1.0, ts))
         };
-        coord.step(T0, fx(T0), SessionRegime::UsRth).await?;
-        assert!(primary.submitted_orders().is_empty() && hedge.submitted_orders().is_empty());
-        let outcome = coord.step(now, fx(now), SessionRegime::UsRth).await?;
+        assert_eq!(now - T0, 250);
+        for (at, expected) in [(T0, "persistence_arming"), (now - 1, "persistence_waiting")] {
+            let tick = coord.step_virtual(at, fx(at), SessionRegime::UsRth).await?;
+            assert!(
+                matches!(&tick, PairStepOutcome::Hold { reason } if reason == expected),
+                "expected {expected}, got {tick:?}"
+            );
+            assert!(primary.submitted_orders().is_empty() && hedge.submitted_orders().is_empty());
+        }
+        let outcome = coord
+            .step_virtual(now, fx(now), SessionRegime::UsRth)
+            .await?;
         assert!(
             matches!(outcome, PairStepOutcome::PairedExecuted {
                 kind: "enter", first_leg: LegRole::Hedge, first_filled, second_filled, ..

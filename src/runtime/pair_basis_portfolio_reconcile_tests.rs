@@ -166,7 +166,9 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         state_dir: state_dir.clone(),
         confirm_live_canary: true,
         poll_ms: 5,
-        reconcile_interval_ms: 1,
+        // Keep cycling well inside the cooldown, but allow time to fsync
+        // an entry before the next checkpoint once verification recovers.
+        reconcile_interval_ms: 15,
         max_duration_secs: Some(6),
     };
     let mid_probe = Arc::new(Mutex::new(None::<(usize, usize, usize)>));
@@ -184,7 +186,10 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
     });
     // One stable FX observation throughout this test, independent of how often it is read.
     let fx = FxQuote::new(1.0, 1.0, SystemClock.now_unix_ms());
-    let rep = run_guarded_portfolio_loop_with_caps(
+    let s0_orders = s0_p.order_calls.clone();
+    let s1_primary = s1_p.inner.state.clone();
+    let s1_hedge = s1_h.inner.state.clone();
+    let result = run_guarded_portfolio_loop_with_caps(
         "reconcile_429_iso",
         PortfolioRiskCaps {
             portfolio_max_notional_usd: 100.0,
@@ -196,13 +201,12 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         latch,
         |_, _, _| Some(fx),
     )
-    .await
-    .unwrap();
+    .await;
     let (mid_s0_h, mid_s1_p, mid_s1_orders) =
         mid_probe.lock().unwrap().expect("mid-cooldown probe");
     assert_eq!(
         mid_s0_h, 2,
-        "cooled TradeXYZ hedge must NOT be retried early during 2s cooldown despite 1ms interval"
+        "cooled TradeXYZ hedge must NOT be retried early during 2s cooldown"
     );
     assert!(
         mid_s1_p >= 4,
@@ -212,11 +216,24 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         mid_s1_orders, 0,
         "new portfolio entries must remain fail-closed until unverified sibling c0 reconciles"
     );
-    assert!(rep.all_clean_shutdown_verified);
-    assert_eq!(rep.pairs[0].metrics.executed_entries, 0);
+    assert_eq!(s0_orders.load(Ordering::SeqCst), 0);
     assert!(
-        rep.pairs[1].metrics.executed_entries >= 1,
+        s1_p_orders.load(Ordering::SeqCst) >= 1,
         "healthy Arcus<->BULK slot must enter once TradeXYZ cooldown expires and c0 verifies"
+    );
+    // The latch fires immediately after the healthy slot enters. BULK
+    // has no automatic lookup, so stop must not break this hedge.
+    let err = result.expect_err("BULK paired inventory requires explicit recovery");
+    let reason = err.to_string();
+    assert!(reason.contains("arcus_bulk_sol: shutdown_unverified"));
+    let qty = s1_primary.lock().unwrap().2;
+    assert!(qty > Decimal::ZERO);
+    assert_eq!(s1_hedge.lock().unwrap().2, -qty);
+    let ledger = state_dir.join("arcus_bulk_sol.journal.jsonl");
+    assert!(ledger.is_file() && ExecutionJournal::check_clean_restart(&ledger).is_err());
+    assert!(
+        ExecutionJournal::check_clean_restart(&state_dir.join("arcus_xyz_rklb.journal.jsonl"))
+            .is_ok()
     );
     let _ = std::fs::remove_dir_all(&state_dir);
 }

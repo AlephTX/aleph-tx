@@ -204,6 +204,15 @@ async fn r337_portfolio_resumable_sweep_4_case_matrix_and_partial_reservice() {
             self.all[self.slot].spec()
         }
         async fn fetch_book(&self, t: u64) -> Result<NormalizedLegBook> {
+            // Establish exactly one initial clip per slot. A slow journal can
+            // push its sibling's first entry past a checkpoint. Hold the
+            // already paired slot at a neutral spread until both are ready.
+            if self.slot % 2 == 1
+                && !self.seen.lock().unwrap().started
+                && !self.all[self.slot].state.lock().unwrap().pos.is_zero()
+            {
+                return Ok(l1_book(t, 10000, 10002));
+            }
             self.all[self.slot].fetch_book(t).await
         }
         async fn fetch_account(&self, t: u64) -> Result<VenueAccountState> {
@@ -315,8 +324,9 @@ async fn r337_portfolio_resumable_sweep_4_case_matrix_and_partial_reservice() {
             env_files: vec![],
             state_dir: dir.clone(),
             confirm_live_canary: true,
-            poll_ms: 8,
-            reconcile_interval_ms: 1,
+            // Allow room for fsync without relying on its exact duration.
+            poll_ms: 25,
+            reconcile_interval_ms: 25,
             max_duration_secs: Some(3),
         };
         let out = run_guarded_portfolio_loop_with_caps(

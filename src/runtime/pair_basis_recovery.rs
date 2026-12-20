@@ -1,8 +1,8 @@
 //! Journal inspection and evidence collection. Never infer delivery from a flat balance.
 use super::flatten::PairPortfolioFlattenOptions;
 use crate::runtime::venue_port::{
-    LegRole, OrderTimeInForce, RecoveryLookup, VenueKind, VenueOrderReq, VenueOrderStatus,
-    VenuePort, verification_error,
+    LegRole, OrderTimeInForce, RecoveryLookup, VenueKind, VenueOrderReq, VenuePort,
+    verification_error,
 };
 use crate::strategy::pair_basis::{
     OrderIdentityScope, PairBasisConfig,
@@ -342,18 +342,7 @@ impl Prior {
             match observation {
                 RecoveryLookup::Terminal(result) => {
                     ensure!(
-                        result.client_order_id == *cid
-                            && oid.is_none_or(
-                                |order| Some(order) == result.exchange_order_id.as_deref()
-                            )
-                            && match result.status {
-                                VenueOrderStatus::Filled => result.filled_qty == req.qty,
-                                VenueOrderStatus::PartialFill =>
-                                    result.filled_qty > rust_decimal::Decimal::ZERO
-                                        && result.filled_qty < req.qty,
-                                VenueOrderStatus::Rejected => result.filled_qty.is_zero(),
-                                _ => false,
-                            },
+                        crate::strategy::pair_basis::dispatch::terminal_matches(&req, oid, &result),
                         "contradictory terminal evidence"
                     );
                     evidence.push(serde_json::json!({"cid":cid,"source":"venue","status":result.status,"filled":result.filled_qty,"oid":result.exchange_order_id}));

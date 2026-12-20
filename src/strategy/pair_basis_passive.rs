@@ -26,6 +26,17 @@ pub(super) type SupervisedSecondBook =
     (NormalizedLegBook, super::exec::metrics::LegQuoteOrder, u64);
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    /// Only the portfolio loop supplies a deadline. Never drop the write future
+    /// or skip terminal confirmation when the account checkpoint becomes due.
+    pub(crate) fn set_passive_reconcile_at(&mut self, at: Option<Instant>) {
+        self.passive_reconcile_at = at;
+    }
+
+    pub(crate) fn finish_passive_checkpoint(&mut self) -> Option<std::time::Instant> {
+        self.passive_reconcile_at = None;
+        self.truncated_passive_end.take().map(Instant::into_std)
+    }
+
     pub(super) fn passive_leg1_wire_price(
         &self,
         first_leg: LegRole,
@@ -108,6 +119,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             reduce_only,
             primary_price_scale,
             self.cfg.passive_exit_wait_ms,
+            self.passive_reconcile_at
+                .map(|due| (due, &mut self.truncated_passive_end)),
             effective_exit_bp,
             self.cfg.passive_exit_cancel_edge_floor_bps,
             now_ms,
@@ -115,6 +128,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &mut on_second_book,
         )
         .await?;
+        // Model the displaced account observation, including the measured
+        // cancel/terminal tail. A slow settlement that already spans the
+        // original wait needs no additional delay.
+        if let (Some(end), Some(due)) = (&mut self.truncated_passive_end, self.passive_reconcile_at)
+        {
+            let settled_at = Instant::now();
+            if settled_at < *end {
+                *end += settled_at.saturating_duration_since(due.max(wait_started));
+            }
+        }
         let wait_elapsed_ms = u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut passive_end_ms = sample_now().max(now_ms.saturating_add(wait_elapsed_ms));
         if let Some((_, _, obs_ms)) = last_supervised {
@@ -183,6 +206,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     reduce_only: bool,
     primary_price_scale: Decimal,
     wait_ms: u64,
+    reconcile_at: Option<(Instant, &mut Option<Instant>)>,
     exit_bp: f64,
     cancel_edge_floor_bps: f64,
     now_ms: u64,
@@ -210,6 +234,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 first_leg,
                 primary_price_scale,
                 wait_ms,
+                reconcile_at,
                 exit_bp,
                 cancel_edge_floor_bps,
                 now_ms,
@@ -227,6 +252,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 first_leg,
                 primary_price_scale,
                 wait_ms,
+                reconcile_at,
                 exit_bp,
                 cancel_edge_floor_bps,
                 now_ms,
@@ -336,6 +362,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         first_leg,
         primary_price_scale,
         wait_ms,
+        None,
         exit_bp,
         cancel_edge_floor_bps,
         now_ms,
@@ -354,6 +381,7 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     first_leg: LegRole,
     primary_price_scale: Decimal,
     wait_ms: u64,
+    reconcile_at: Option<(Instant, &mut Option<Instant>)>,
     exit_bp: f64,
     cancel_edge_floor_bps: f64,
     now_ms: u64,
@@ -375,7 +403,10 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
         LegRole::Hedge => req.limit_price,
     };
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(wait_ms);
+    let configured = started + Duration::from_millis(wait_ms);
+    let deadline = reconcile_at
+        .as_ref()
+        .map_or(configured, |(due, _)| (*due).min(configured));
     let mut next_terminal_poll = if first_port.has_fast_terminal_feed() {
         started + Duration::from_millis(PASSIVE_TERMINAL_POLL_INTERVAL_MS)
     } else {
@@ -398,6 +429,13 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
             return Ok(term);
         }
         if loop_now >= deadline {
+            if deadline < configured {
+                if let Some((_, end)) = reconcile_at {
+                    *end = Some(configured);
+                }
+                cancel_reason = "alo_reconcile_due";
+                tracing::info!(wait_ms, elapsed_ms, "pair_basis_passive_reconcile_due");
+            }
             break;
         }
 

@@ -302,6 +302,28 @@ The runner never sets leverage on connection or during recovery.
    `operator_unwitnessed_ioc_v1` evidence and `manual_attestations` count.
    Halt on any contradictory evidence, including a late fill.
 
+#### Interpreting a bounded portfolio stop
+
+Before a planned upgrade confirm flat accounts, no open orders and no
+unresolved intents. Never use a service restart to obtain those conditions.
+An emergency stop can finish with matched inventory. The runner reserves
+time and venue request weight before breaking a pair. When evidence,
+valid quotes or capacity are missing, it can leave the matched portion
+untouched and reduce only a proven excess. Treat every remaining position
+as a failed flat verification, even if no order was sent.
+
+If a receipt is lost, retain the pending record until the exact terminal
+and both authoritative positions agree. The last verification sweep cannot
+prove a missing order terminal on its own. Preserve the release, state root
+and evidence, inspect outstanding orders and actual exposure, and escalate
+for separately authorized recovery. Never retry an unknown order blindly.
+
+The application accounts for its own recent REST attempts. Other clients
+sharing the IP consume the same venue quota. Check their traffic and
+recovery headroom separately. A reconciliation checkpoint can shorten a
+resting passive exit. Review cancellation, late fill and confirmation
+timings separately. The 200 ms protection window starts at confirmation.
+
 #### Choosing the recovery command
 
 Both commands can place live orders. Run only the one covered by the

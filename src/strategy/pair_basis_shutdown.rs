@@ -1,24 +1,79 @@
 //! Graceful journaled shutdown flatten and strict fail-closed shutdown verification for
 //! [`PairBasisCoordinator`].
 
+#[path = "pair_basis_shutdown_budget.rs"]
+mod budget;
 #[path = "pair_basis_shutdown_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_shutdown_proof.rs"]
+mod proof;
+pub(crate) use budget::ShutdownBudget;
+pub(super) use proof::StopState;
 
 #[cfg(test)]
 pub(crate) use flatten::safe_single_leg_flatten_qty;
 
 use super::PairBasisCoordinator;
 use crate::daily_loss::utc_day_from_ms;
-use crate::runtime::venue_port::{LegRole, VenueAccountState, VenueOrderResult, VenuePort};
+use crate::runtime::venue_port::{
+    LegRole, VenueAccountState, VenueOrderResult, VenuePort, looks_like_transient_outage,
+    verification_error,
+};
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::protective_unwind_price;
 use aleph_domain::JournalNs;
 use aleph_exec::journal::{ExecutionJournal, ExecutionJournalRecord};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
 
 const UNWIND_BOOK_FETCH_TIMEOUT_MS: u64 = 300;
+
+/// Keep failures from both completed reads. Never retain the underlying
+/// exchange error, which may include an account URL or a response body.
+#[derive(Debug)]
+pub(crate) struct ReconcileReadError {
+    phase: &'static str,
+    pub(crate) legs: [Option<String>; 2],
+}
+
+impl std::fmt::Display for ReconcileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed", self.phase)?;
+        for (leg, failure) in ["primary", "hedge"].into_iter().zip(&self.legs) {
+            if let Some(detail) = failure {
+                write!(f, ", {leg} {detail}")?;
+            }
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for ReconcileReadError {}
+
+fn account_pair(
+    phase: &'static str,
+    reads: (Result<VenueAccountState>, Result<VenueAccountState>),
+) -> Result<(VenueAccountState, VenueAccountState)> {
+    match reads {
+        (Ok(p), Ok(h)) => Ok((p, h)),
+        (p, h) => Err(ReconcileReadError {
+            phase,
+            legs: [p, h].map(|r| {
+                r.err().map(|e| {
+                    let safe = verification_error(&e);
+                    if safe == "account verification read failed"
+                        && looks_like_transient_outage(&format!("{e:#}"))
+                    {
+                        "account verification temporarily unavailable".into()
+                    } else {
+                        safe
+                    }
+                })
+            }),
+        }
+        .into()),
+    }
+}
 
 /// Return a strictly monotonic `Instant` greater than `prev` (if any) so coalesced
 /// `VerificationReads` rounds never collide with an earlier fence or fail with
@@ -230,50 +285,44 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// the fresh Read-2 snapshot instead of failing with `"account verification round superseded"`.
     pub async fn reconcile_from_venues_sampled_with_fence<F: FnMut() -> u64>(
         &mut self,
+        sample_now: F,
+        sweep_verify_fence: &mut Instant,
+    ) -> Result<(VenueAccountState, VenueAccountState)> {
+        self.reconcile_account_round(sample_now, sweep_verify_fence, false)
+            .await
+    }
+
+    /// An unchanged-looking account may have been captured before an external reduction.
+    /// The portfolio defers accepting a balanced held slot until a second, shared round.
+    pub(crate) async fn reconcile_account_round<F: FnMut() -> u64>(
+        &mut self,
         mut sample_now: F,
         sweep_verify_fence: &mut Instant,
+        recheck_held: bool,
     ) -> Result<(VenueAccountState, VenueAccountState)> {
         let fetch_now = sample_now();
         let mut latest_now = fetch_now;
-        let (mut p_acct, mut h_acct) = if self.pending_position_confirmation
-            || self.pending_reconcile_verification
-        {
-            let verify_fence = *sweep_verify_fence;
-            let (vp_res, vh_res) = tokio::join!(
-                self.primary.fetch_account_since(fetch_now, verify_fence),
-                self.hedge.fetch_account_since(fetch_now, verify_fence)
-            );
-            match (vp_res, vh_res) {
-                (Ok(p), Ok(h)) => (p, h),
-                (Err(err), _) => {
-                    self.pending_reconcile_verification = true;
-                    return Err(err).context(
-                        "failed to confirm primary venue account on pending confirmation",
-                    );
-                }
-                (_, Err(err)) => {
-                    self.pending_reconcile_verification = true;
-                    return Err(err)
-                        .context("failed to confirm hedge venue account on pending confirmation");
-                }
-            }
-        } else {
-            let (p_res, h_res) = tokio::join!(
-                self.primary.fetch_account(fetch_now),
-                self.hedge.fetch_account(fetch_now)
-            );
-            match (p_res, h_res) {
-                (Ok(p), Ok(h)) => (p, h),
-                (Err(err), _) => {
-                    self.pending_reconcile_verification = true;
-                    return Err(err).context("failed to query primary venue account");
-                }
-                (_, Err(err)) => {
-                    self.pending_reconcile_verification = true;
-                    return Err(err).context("failed to query hedge venue account");
-                }
-            }
-        };
+        let (phase, reads) =
+            if self.pending_position_confirmation || self.pending_reconcile_verification {
+                let verify_fence = *sweep_verify_fence;
+                (
+                    "pending account confirmation",
+                    tokio::join!(
+                        self.primary.fetch_account_since(fetch_now, verify_fence),
+                        self.hedge.fetch_account_since(fetch_now, verify_fence)
+                    ),
+                )
+            } else {
+                (
+                    "account query",
+                    tokio::join!(
+                        self.primary.fetch_account(fetch_now),
+                        self.hedge.fetch_account(fetch_now)
+                    ),
+                )
+            };
+        let (mut p_acct, mut h_acct) = account_pair(phase, reads)
+            .inspect_err(|_| self.pending_reconcile_verification = true)?;
         if !(p_acct.is_authoritative && h_acct.is_authoritative) {
             self.pending_reconcile_verification = true;
             bail!("cannot reconcile from non-authoritative account state");
@@ -287,12 +336,22 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 h_acct.open_orders_count
             );
         }
+        let was_pending = self.pending_position_confirmation;
         let prev_residual = (self.core.inv_primary() + self.core.inv_hedge()).abs();
         let new_residual = (p_acct.position_qty + h_acct.position_qty).abs();
-        if !self.pending_position_confirmation
+        let suspected = prev_residual <= self.dust_qty && new_residual > self.dust_qty;
+        if recheck_held
+            && self.has_open_position()
+            && !was_pending
+            && !suspected
             && prev_residual <= self.dust_qty
-            && new_residual > self.dust_qty
         {
+            // Do not commit a possible false-flat or reset the holding clock. The
+            // follow-up goes through the ordinary fresh + independent ADL confirmation.
+            self.mark_reconcile_unverified();
+            return Ok((p_acct, h_acct));
+        }
+        if !was_pending && suspected {
             self.pending_position_confirmation = true;
             tracing::warn!(
                 pair_id = %self.cfg.pair_id,
@@ -310,8 +369,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.primary.fetch_account_since(verify_now, verify_fence),
                 self.hedge.fetch_account_since(verify_now, verify_fence)
             );
-            p_acct = vp_res.context("failed to confirm primary venue account on imbalance")?;
-            h_acct = vh_res.context("failed to confirm hedge venue account on imbalance")?;
+            (p_acct, h_acct) = account_pair("imbalance confirmation", (vp_res, vh_res))?;
             ensure!(
                 p_acct.is_authoritative && h_acct.is_authoritative,
                 "cannot confirm imbalance from non-authoritative account state"
@@ -330,6 +388,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let post_now = sample_now().max(latest_now);
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);
+        if !self.has_open_position() {
+            self.route
+                .end_deferral(post_now, &self.cfg.pair_id, "reconciled_flat");
+        }
+        if suspected || was_pending {
+            tracing::info!(pair_id=%self.cfg.pair_id, read_started_ms=fetch_now,
+                detected_ms=(!was_pending).then_some(latest_now), verified_ms=post_now,
+                confirmed_since_ms=self.confirmed_unplanned_residual_since_ms(),
+                "pair_basis_imbalance_verification");
+        }
         if !self.portfolio_managed_daily_loss {
             let total_eq = p_acct.equity_usd + h_acct.equity_usd;
             if let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now)) {
@@ -381,8 +449,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// Never reuses cached zero state: requires FRESH authoritative account queries from BOTH
     /// venues proving zero open orders, zero position, and zero unresolved journal intents.
     pub async fn verify_clean_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        let cancels = self.cancel_orders_for_shutdown(now_ms, None).await;
-        let accts = self.fetch_accounts_for_shutdown(now_ms, None).await;
+        let fence = fresh_monotonic_fence(None);
+        let cancels = self.cancel_orders_for_shutdown(now_ms, Some(fence)).await;
+        let accts = self
+            .fetch_accounts_for_shutdown(now_ms, Some(fresh_monotonic_fence(Some(fence))))
+            .await;
         self.finalize_clean_shutdown_verification(now_ms, cancels, accts)
     }
 
@@ -392,7 +463,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         (c1, c2): (Result<usize>, Result<usize>),
         (a1, a2): (Result<VenueAccountState>, Result<VenueAccountState>),
     ) -> Result<()> {
+        self.route
+            .end_deferral(now_ms, &self.cfg.pair_id, "shutdown");
+        ensure!(
+            !self.shutdown_state.journal_error,
+            "shutdown_unverified: journal failure"
+        );
         let mut failures: Vec<String> = Vec::new();
+        if self.shutdown_state.unverified {
+            failures.push("uncertain_shutdown_dispatch".to_owned());
+        }
         if let Err(err) = c1 {
             failures.push(format!("primary_cancel_failed:{err}"));
         }

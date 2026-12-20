@@ -59,12 +59,21 @@ fn mk_spec(venue: VenueKind, market: &str, min_ntl: f64) -> VenueMarketSpec {
 async fn mock_http_exchange(
     handler: impl Fn(&str, Value) -> (&'static str, Value, u64) + Send + Sync + 'static,
 ) -> String {
+    mock_exchange_with_account_rounds(0, handler).await
+}
+
+async fn mock_exchange_with_account_rounds(
+    rounds: usize,
+    handler: impl Fn(&str, Value) -> (&'static str, Value, u64) + Send + Sync + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handler = Arc::new(handler);
+    let batch = Arc::new((AtomicUsize::new(0), tokio::sync::Barrier::new(3)));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let handler = Arc::clone(&handler);
+            let batch = Arc::clone(&batch);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream);
                 let mut req_line = String::new();
@@ -97,6 +106,12 @@ async fn mock_http_exchange(
                 }
                 let data = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let (status, payload, delay_ms) = handler(&path, data);
+                // watch_quota cancels sibling reads on the first 429. Force
+                // all three requests onto the wire before releasing replies
+                // when asserting exact coalesced counts under mixed failures.
+                if rounds > 0 && batch.0.fetch_add(1, Ordering::SeqCst) < 3 * rounds {
+                    batch.1.wait().await;
+                }
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
@@ -110,6 +125,22 @@ async fn mock_http_exchange(
         }
     });
     url
+}
+
+fn loopback_arcus_port(addr: String, url: String) -> LiveVenuePort {
+    let signer = ArcusSigner::new(SigningKey::from_bytes(&[7; 32]), &addr, 1).unwrap();
+    LiveVenuePort::Arcus(ArcusLivePort::for_test(
+        mk_spec(VenueKind::Arcus, "TEST-USD", 5.0),
+        ArcusInfo::new(ArcusNetwork::Testnet)
+            .unwrap()
+            .with_test_url(url.clone()),
+        Some(Arc::new(
+            ArcusTrading::new(ArcusNetwork::Testnet, signer)
+                .unwrap()
+                .with_test_url(url),
+        )),
+        ArcusAccount::new(&addr, 1).unwrap(),
+    ))
 }
 
 #[tokio::test]
@@ -169,20 +200,7 @@ async fn s1_p0_1_and_p0_2_arcus_receipt_429_budget_urgent_vwap_and_cancel_401() 
     })
     .await;
 
-    let signer = ArcusSigner::new(SigningKey::from_bytes(&[7; 32]), &addr, 1).unwrap();
-    let port = LiveVenuePort::Arcus(ArcusLivePort::for_test(
-        mk_spec(VenueKind::Arcus, "TEST-USD", 5.0),
-        ArcusInfo::new(ArcusNetwork::Testnet)
-            .unwrap()
-            .with_test_url(url.clone()),
-        Some(Arc::new(
-            ArcusTrading::new(ArcusNetwork::Testnet, signer)
-                .unwrap()
-                .with_test_url(url),
-        )),
-        ArcusAccount::new(&addr, 1).unwrap(),
-    ));
-
+    let port = loopback_arcus_port(addr, url);
     let mk_req = |cid: &str| VenueOrderReq {
         client_order_id: cid.to_owned(),
         is_buy: true,
@@ -503,4 +521,232 @@ async fn s1_p2_9_bulk_local_prepare_failure_rejects_before_journaling_and_caches
         let _ = port.fetch_account(T0 + i).await.unwrap();
     }
     assert_eq!(acct_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn arcus_private_failures_never_forward_query_body_or_order_identifier() {
+    let addr = format!("0x{}", "8f".repeat(20));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let url = mock_exchange_with_account_rounds(2, {
+        let hits = hits.clone();
+        move |path, _| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let code = match path {
+                "/v1/account" | "/v1/positions" => "500 Internal Server Error",
+                "/v1/order/lookup-marker" | "/v1/orders" => "502 Bad Gateway",
+                "/v1/cancelOrder" | "/v1/placeOrder" => "401 Unauthorized",
+                _ => "429 Too Many Requests",
+            };
+            (code, json!({"error":"internal-body-marker"}), 0)
+        }
+    })
+    .await;
+    let port = loopback_arcus_port(addr.clone(), url);
+    let request = VenueOrderReq {
+        client_order_id: "client-marker".into(),
+        is_buy: true,
+        qty: d("0.1"),
+        limit_price: d("100"),
+        tif: OrderTimeInForce::Ioc,
+        reduce_only: false,
+    };
+    let check = |err: anyhow::Error, category: &str| {
+        let rendered = format!("{err} {err:#} {err:?}");
+        for private in [
+            &addr[..],
+            "address=",
+            "accountIndex",
+            "lookup-marker",
+            "client-marker",
+            "internal-body-marker",
+            "http://",
+        ] {
+            assert!(
+                !rendered.contains(private),
+                "private value reached error chain"
+            );
+        }
+        assert!(rendered.contains(category), "missing {category}");
+        assert_eq!(
+            super::super::looks_like_transient_outage(&rendered),
+            category != "401"
+        );
+    };
+    let oid = Some("lookup-marker");
+    check(port.fetch_account(T0).await.unwrap_err(), "429");
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let fence = std::time::Instant::now();
+    for _ in 0..38 {
+        check(
+            port.fetch_account_since(T0, fence).await.unwrap_err(),
+            "429",
+        );
+        check(port.cancel_all_since(T0, fence).await.unwrap_err(), "429");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 7);
+    check(port.cancel_all().await.unwrap_err(), "429");
+    check(
+        port.query_order_terminal("client-marker", oid)
+            .await
+            .unwrap_err(),
+        "502",
+    );
+    check(
+        port.query_order_terminal_urgent("client-marker", oid)
+            .await
+            .unwrap_err(),
+        "502",
+    );
+    for id in [oid, None] {
+        let intent = aleph_domain::JournalNs(1_700_000_000_000_000_000);
+        check(
+            port.recovery_lookup(&request, id, 53, intent)
+                .await
+                .unwrap_err(),
+            "502",
+        );
+    }
+    check(
+        port.cancel_order("client-marker", oid).await.unwrap_err(),
+        "401",
+    );
+    let result = port
+        .submit_with_journal(&request, &mut |_, _| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(result.status, VenueOrderStatus::Rejected);
+    assert_eq!(result.reason.as_deref(), Some("Arcus rejected HTTP 401"));
+    assert_eq!(hits.load(Ordering::SeqCst), 14);
+}
+
+#[tokio::test]
+async fn shutdown_hl_position_reads_own_dex_only_and_never_skips_orders() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let url = mock_http_exchange({
+        let calls = calls.clone();
+        let resting = resting.clone();
+        move |path, body| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(path, "/info");
+            if body["type"] == "orderStatus" {
+                return ("200 OK", json!({"status":"unknownOid"}), 0);
+            }
+            assert_eq!(body["dex"], "xyz");
+            let value = match body["type"].as_str().unwrap() {
+                "clearinghouseState" => json!({
+                    "marginSummary":{"accountValue":"100","totalNtlPos":"0","totalMarginUsed":"0"},
+                    "withdrawable":"100","assetPositions":[],"time":T0
+                }),
+                "openOrders" if resting.load(Ordering::SeqCst) => json!([{
+                    "coin":"xyz:TEST","side":"B","limitPx":"100","sz":"0.1","oid":42,"timestamp":T0
+                }]),
+                "openOrders" => json!([]),
+                _ => panic!("unexpected extra proof endpoint"),
+            };
+            ("200 OK", value, 0)
+        }
+    })
+    .await;
+    let port = LiveVenuePort::Hyperliquid(HyperliquidLivePort::for_unified_test(
+        HyperliquidInfo::new(HlNetwork::Testnet)
+            .unwrap()
+            .with_test_url(url),
+        &format!("0x{}", "f1".repeat(20)),
+        VenueKind::TradeXyz,
+        "xyz",
+        "unifiedAccount",
+    ));
+    let req = VenueOrderReq {
+        client_order_id: "proof".into(),
+        is_buy: true,
+        qty: d("0.10"),
+        limit_price: d("100"),
+        tif: OrderTimeInForce::Ioc,
+        reduce_only: true,
+    };
+    let lookup = port
+        .recovery_lookup(&req, None, 1, aleph_domain::JournalNs(T0 * 1_000_000))
+        .await
+        .unwrap();
+    assert_eq!(lookup, super::super::RecoveryLookup::NotFound);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for round in 1..=2 {
+        let fence = Instant::now();
+        resting.store(round == 2, Ordering::SeqCst);
+        for pos in
+            futures::future::join_all((0..38).map(|_| port.shutdown_position(T0, fence))).await
+        {
+            if round == 1 {
+                assert_eq!(pos.unwrap(), (T0, Decimal::ZERO));
+            } else {
+                assert!(pos.is_err());
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1 + 2 * round);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_arcus_proof_bounds_history_and_deduplicates_account_reads() {
+    let addr = format!("0x{}", "df".repeat(20));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pages = Arc::new(AtomicUsize::new(0));
+    let url = mock_http_exchange({
+        let addr = addr.clone();
+        let calls = calls.clone();
+        let pages = pages.clone();
+        move |path, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let response = match path {
+                "/v1/orders" => {
+                    let end = 5_000 - pages.fetch_add(1, Ordering::SeqCst) * 999;
+                    let rows=(end-999..=end).rev().map(|id| json!({
+                        "orderId":id.to_string(),"marketId":53,"marketDisplayName":"TEST-USD",
+                        "address":addr,"accountIndex":1,"clientId":format!("other-{id}"),
+                        "side":"BUY","status":"CANCELED","price":"10","originalSize":"1",
+                        "remainingSize":"1","updatedAt":1_700_000_000_000_000u64+id as u64
+                    })).collect::<Vec<_>>();
+                    json!({"orders":rows})
+                }
+                "/v1/account" => json!({"address":addr,"accountIndex":1,"netQuoteBalance":"5",
+                    "equity":"15","freeCollateral":"8","sequenceNumber":1}),
+                "/v1/positions" => json!({"positions":{"53":{"marketId":53,
+                    "marketDisplayName":"TEST-USD","side":"buy","size":"1"}}}),
+                "/v1/openOrders" => json!({"orders":[]}),
+                _ => panic!("unexpected extra proof endpoint"),
+            };
+            ("200 OK", response, 0)
+        }
+    })
+    .await;
+    let port = loopback_arcus_port(addr, url);
+    let req = VenueOrderReq {
+        client_order_id: "proof".into(),
+        is_buy: true,
+        qty: d("0.10"),
+        limit_price: d("100"),
+        tif: OrderTimeInForce::Ioc,
+        reduce_only: true,
+    };
+    let lookup = port
+        .recovery_lookup(
+            &req,
+            None,
+            53,
+            aleph_domain::JournalNs(1_700_000_000_000_000_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lookup, super::super::RecoveryLookup::Inconclusive);
+    assert_eq!(pages.load(Ordering::SeqCst), 4);
+    for round in 1..=2 {
+        let fence = Instant::now();
+        for pos in
+            futures::future::join_all((0..38).map(|_| port.shutdown_position(T0, fence))).await
+        {
+            assert_eq!(pos.unwrap(), (T0, Decimal::ONE));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4 + 3 * round);
+    }
 }

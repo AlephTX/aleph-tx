@@ -13,22 +13,28 @@ pub(super) use crate::runtime::venue_port::{
     looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms,
     transient_error_backoff_ms,
 };
-use crate::strategy::pair_basis::{FxQuote, PairBasisCoordinator, PairStepOutcome};
+use crate::strategy::pair_basis::{
+    FxQuote, PairBasisConfig, PairBasisCoordinator, PairStepOutcome,
+};
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[path = "pair_basis_quote_consumption.rs"]
+mod consumption;
+
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Sleep up to `total_ms` while waking promptly (`<= 50 ms`) if shutdown is requested.
-pub(super) async fn sleep_interruptible(shutdown: &ShutdownLatch, total_ms: u64) {
-    let mut rem = total_ms;
-    while rem > 0 && !shutdown.is_triggered() {
-        let step = rem.min(50);
-        tokio::time::sleep(Duration::from_millis(step)).await;
-        rem = rem.saturating_sub(step);
+/// Bound total sleep by a monotonic checkpoint even if individual timers wake late.
+pub(super) async fn sleep_interruptible(shutdown: &ShutdownLatch, duration: Duration) {
+    let start = tokio::time::Instant::now();
+    while !shutdown.is_triggered() {
+        let rem = duration.saturating_sub(start.elapsed());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
     }
 }
 
@@ -268,8 +274,17 @@ pub(super) struct PortfolioTelemetry {
 }
 
 impl PortfolioTelemetry {
-    pub(super) fn from_env(safe_portfolio: &str, start_ms: u64) -> Self {
-        let sink = TelemetrySink::from_env(&SessionInfo {
+    #[cfg(test)]
+    pub(super) fn from_env(_portfolio: &str, _start_ms: u64) -> Self {
+        Self::with_sink(None)
+    }
+
+    pub(super) fn from_slots<P: VenuePort, H: VenuePort>(
+        safe_portfolio: &str,
+        start_ms: u64,
+        slots: &[(PairBasisConfig, P, H)],
+    ) -> Self {
+        let session = SessionInfo {
             session_id: format!("pair-basis-{safe_portfolio}-{start_ms}"),
             network: "mainnet".to_owned(),
             exchange: "pair_basis_portfolio".to_owned(),
@@ -277,7 +292,12 @@ impl PortfolioTelemetry {
             market_id: 0,
             account: 0,
             hedge_account: Some("multi_venue".to_owned()),
-        });
+        };
+        let header = consumption::PortfolioSession::new(&session, slots);
+        Self::with_sink(TelemetrySink::from_env_record(&session.session_id, &header))
+    }
+
+    fn with_sink(sink: Option<TelemetrySink>) -> Self {
         Self {
             sink,
             venue_accounts: BTreeMap::new(),
@@ -315,19 +335,28 @@ impl PortfolioTelemetry {
             (false, true) => &[h_venue],
             _ => &[p_venue, h_venue],
         };
-        let mut max_backoff = 0_u64;
-        for &v in targets {
-            let entry = self.venue_cooldowns.entry(v).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(1);
-            let bo = if outage {
-                outage_backoff_ms(entry.0)
-            } else {
-                transient_error_backoff_ms(entry.0, false)
-            };
-            entry.1 = entry.1.max(now_ms.saturating_add(bo));
-            max_backoff = max_backoff.max(bo);
-        }
-        max_backoff
+        targets
+            .iter()
+            .map(|&v| self.record_venue_error(v, outage, now_ms))
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record_venue_error(
+        &mut self,
+        venue: &'static str,
+        outage: bool,
+        now_ms: u64,
+    ) -> u64 {
+        let entry = self.venue_cooldowns.entry(venue).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        let bo = if outage {
+            outage_backoff_ms(entry.0)
+        } else {
+            transient_error_backoff_ms(entry.0, false)
+        };
+        entry.1 = entry.1.max(now_ms.saturating_add(bo));
+        bo
     }
 
     pub(super) fn record_venue_healthy(&mut self, venue: &'static str, now_ms: u64) {
@@ -342,6 +371,59 @@ impl PortfolioTelemetry {
         self.venue_cooldowns
             .get(venue)
             .is_some_and(|&(_, until)| now_ms < until)
+    }
+
+    /// A pending slot may retry only after both venues cool down. The earliest
+    /// such retry and the normal periodic sweep bound passive wait and idle poll.
+    pub(super) fn checkpoint_at<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        last: Instant,
+        interval: Duration,
+        now_ms: u64,
+    ) -> Instant {
+        let now = Instant::now();
+        let mut wait = interval.saturating_sub(now.saturating_duration_since(last));
+        let until = |v| self.venue_cooldowns.get(v).map_or(0, |&(_, t)| t);
+        for c in coords
+            .iter()
+            .filter(|c| c.has_pending_position_confirmation())
+        {
+            let cfg = c.config();
+            let retry = until(cfg.primary.venue.as_str()).max(until(cfg.hedge.venue.as_str()));
+            wait = wait.min(Duration::from_millis(retry.saturating_sub(now_ms)));
+        }
+        now.checked_add(wait).unwrap_or(now)
+    }
+
+    pub(super) fn entry_budget_block(
+        &self,
+        siblings: SiblingBudgetSnapshot,
+        slot: crate::strategy::pair_basis::SlotValuation,
+        ts: u64,
+        clip: f64,
+        venues: (&'static str, &'static str),
+        caps: super::PortfolioRiskCaps,
+    ) -> Option<&'static str> {
+        let (window, total, p, h) = siblings.with_slot(slot);
+        let allowed = |venue, open| {
+            self.venue_allows_entry(
+                venue,
+                open,
+                clip,
+                caps.max_venue_margin_util,
+                caps.max_venue_leverage,
+            )
+        };
+        portfolio_notional_entry_block_reason(
+            window,
+            ts,
+            total,
+            clip,
+            caps.portfolio_max_notional_usd,
+            allowed(venues.0, p),
+            allowed(venues.1, h),
+        )
     }
 
     pub(super) fn any_slot_uncooled<P: VenuePort, H: VenuePort>(
@@ -397,15 +479,23 @@ impl PortfolioTelemetry {
         venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
     }
 
-    pub(super) fn record_step_outcome(
+    pub(super) fn record_step_outcome<P: VenuePort, H: VenuePort>(
         &self,
-        pair_id: &str,
+        coord: &PairBasisCoordinator<P, H>,
         outcome: &PairStepOutcome,
-        inv_primary: Decimal,
-        inv_hedge: Decimal,
-        open_notional_usd: f64,
-        cooldown_blocks: u64,
     ) {
+        let pair_id = coord.config().pair_id.as_str();
+        if matches!(
+            outcome,
+            PairStepOutcome::Hold { .. } | PairStepOutcome::ShadowSignal { .. }
+        ) {
+            return;
+        }
+        let inv_primary = coord.core().inv_primary();
+        let inv_hedge = coord.core().inv_hedge();
+        let open_notional_usd = coord.open_notional_usd();
+        let cooldown_blocks = coord.metrics().cooldown_blocks;
+        let (decision_seq, session_epoch, seq_start, seq_end) = coord.decision_range();
         match outcome {
             PairStepOutcome::PairedExecuted {
                 kind,
@@ -425,7 +515,7 @@ impl PortfolioTelemetry {
                 let net_edge_bps =
                     realized_edge_bps.map(|g| ((g - est_cycle_fee_bps) * 100.0).round() / 100.0);
                 tracing::info!(
-                    pair_id, kind, first_leg = first_leg.as_str(), first_leg_passive,
+                    pair_id, kind, decision_seq,session_epoch,seq_start,seq_end, first_leg = first_leg.as_str(), first_leg_passive,
                     first_filled = %first_filled, second_filled = %second_filled,
                     orphan_unwound = %orphan_unwound, residual = %residual,
                     first_avg_px = ?first_avg_px.map(|p| p.to_string()),
@@ -441,7 +531,7 @@ impl PortfolioTelemetry {
             }
             PairStepOutcome::SingleLegReduced { leg, filled } => {
                 tracing::info!(
-                    pair_id,
+                    pair_id,decision_seq,session_epoch,seq_start,seq_end,
                     leg = leg.as_str(),
                     filled = %filled,
                     inv_primary = %inv_primary,

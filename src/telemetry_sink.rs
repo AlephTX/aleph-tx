@@ -273,7 +273,7 @@ impl TelemetrySink {
         Self::from_env_record(&session.session_id, session)
     }
 
-    fn from_env_record(session_id: &str, session: &impl Serialize) -> Option<Self> {
+    pub(crate) fn from_env_record(session_id: &str, session: &impl Serialize) -> Option<Self> {
         let dir = std::env::var_os(TELEMETRY_DIR_ENV)?;
         match Self::open_record(Path::new(&dir), session_id, session) {
             Ok(sink) => Some(sink),

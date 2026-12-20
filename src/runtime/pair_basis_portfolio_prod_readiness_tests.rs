@@ -647,6 +647,8 @@ async fn prod_p1_38_slot_portfolio_shutdown_coalesces_flat_open_and_blocks_halte
             if [0, 3, 14, 15, 37].contains(&i) {
                 p.sim.set_position(d("0.10"));
                 h.sim.set_position(d("-0.10"));
+                p.sim.set_book(mk_book(T0 + 20_000, "100.00", "100.02"));
+                h.sim.set_book(mk_book(T0 + 20_000, "100.00", "100.02"));
             }
             sims.push((p.sim, h.sim));
             coords.push(c);
@@ -792,3 +794,6 @@ async fn carbon_r6_p1_1_boundary_tail_unfeasible_handoff_and_thin_book_guard() {
         (d("-0.03"), d("0.04"))
     );
 }
+
+#[path = "pair_basis_portfolio_stop_tests.rs"]
+mod stop_tests;

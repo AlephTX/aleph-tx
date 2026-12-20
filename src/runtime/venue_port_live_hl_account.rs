@@ -20,10 +20,10 @@ pub(super) async fn invalidate_hl_account_cache(account_address: &str, dex: &str
 
 impl HyperliquidLivePort {
     async fn read_dex(&self, dex: &str) -> Result<DexSnapshot> {
-        let (state, orders) = tokio::join!(
-            self.info.account_state_for_dex(&self.account_address, dex),
-            self.info.open_orders_for_dex(&self.account_address, dex),
-        );
+        let (state, orders) = tokio::try_join!(
+            super::super::watch_quota(self.info.account_state_for_dex(&self.account_address, dex)),
+            super::super::watch_quota(self.info.open_orders_for_dex(&self.account_address, dex)),
+        )?;
         Ok((state?, orders?))
     }
 
@@ -44,6 +44,20 @@ impl HyperliquidLivePort {
             .get_or_fetch(key, HL_ACCOUNT_SNAP_TTL, self.read_dex(dex))
             .await?;
         Ok((now_ms, snap))
+    }
+
+    /// Lost receipt checks need the market's own authoritative DEX position
+    /// and open orders, not unified equity. Final verification still reads both.
+    pub(super) async fn dex_position(&self, now_ms: u64, fence: Instant) -> Result<(u64, Decimal)> {
+        let (ts, snap) = self.dex_snapshot(&self.dex, now_ms, Some(fence)).await?;
+        ensure!(
+            !snap.1.iter().any(|o| o.coin == self.spec.market),
+            "pending orders on shutdown market"
+        );
+        Ok((
+            ts,
+            parse_hl_market_position(&snap.0.asset_positions, &self.spec.market)?,
+        ))
     }
 
     pub(super) async fn account_snapshot(

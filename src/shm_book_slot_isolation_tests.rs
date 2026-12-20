@@ -90,6 +90,13 @@ fn targeted_slot_reads_ignore_unrelated_stuck_exchange_seqlocks() {
     assert_eq!(e7.source_ms, now_ms);
     assert_eq!(e10.bid_px, 100.1);
     assert_eq!(feed.bbo.exhausted_spins(), 0);
+    assert!(feed.read_exchange_fast(9).is_none());
+    assert_eq!(feed.reads[9].failed, 1);
+    for idx in [7, 10] {
+        let stats = feed.reads[idx];
+        assert_eq!((stats.l2, stats.detached, stats.bbo_frames_seen), (0, 3, 1));
+        assert_eq!((stats.l1(), stats.failed), (3, 0));
+    }
     assert!(
         elapsed < std::time::Duration::from_millis(20),
         "targeted slot reads should never stall on unrelated stuck slots, took {elapsed:?}"

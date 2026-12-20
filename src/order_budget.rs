@@ -1347,6 +1347,7 @@ impl VenueOrderBudget {
 }
 
 mod rate_limit;
+pub(crate) mod rest_load;
 pub use rate_limit::looks_like_rate_limit_error;
 pub(crate) use rate_limit::mentions_http_status;
 

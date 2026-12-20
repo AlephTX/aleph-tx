@@ -186,7 +186,8 @@ class EvaluateTest(unittest.TestCase):
                 }
             }
         }
-        self.assertEqual(evaluate(st_active, hedged, NOW), [])
+        # A legacy session has no invocation-bound SHM consumption manifest.
+        self.assertEqual(keys(evaluate(st_active, hedged, NOW)), ["pair_basis_quote_scope"])
         unhedged = {
             "unit_sessions": {
                 "aleph-tx-pair-basis": {
@@ -202,7 +203,7 @@ class EvaluateTest(unittest.TestCase):
         }
         self.assertEqual(
             keys(evaluate(st_active, unhedged, NOW)),
-            ["pair_basis_defense_regime", "pair_basis_hedge_imbalance"],
+            ["pair_basis_defense_regime", "pair_basis_hedge_imbalance", "pair_basis_quote_scope"],
         )
         st_failed = {**status(live="inactive"), "services": {
             **status(live="inactive")["services"],

@@ -40,6 +40,44 @@ use std::{collections::BTreeMap, path::Path, time::Instant};
 pub(crate) use verification::fetch_book_paced_with_clock;
 use verification::{SHARED_REST_BOOK_GUARD, TtlAccountCache, VerificationReads};
 
+/// Only a confirmed rate limit short-circuits the other read-only requests
+/// for the same snapshot. Preserve ordinary failures until all peers reply,
+/// so a fast 500 cannot hide a sibling 429, even if a third read stalls.
+async fn watch_quota<T>(read: impl Future<Output = Result<T>>) -> Result<Result<T>> {
+    let result = read.await;
+    if let Err(err) = &result {
+        let category = super::verification_error(err);
+        if super::looks_like_rate_limit(&category) {
+            bail!("{category}");
+        }
+    }
+    Ok(result)
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_quota_error_survives_other_failures_and_stalls() {
+    use std::future::{pending, ready};
+    let failure = || ready(Err::<(), _>(anyhow::anyhow!("HTTP 500")));
+    let limited = || async {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        Err::<(), _>(anyhow::anyhow!("HTTP 429 omit-private-details"))
+    };
+    let mixed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::try_join!(
+            watch_quota(failure()),
+            watch_quota(pending::<Result<()>>()),
+            watch_quota(limited())
+        )
+    })
+    .await
+    .unwrap();
+    let message = mixed.unwrap_err().to_string();
+    assert!(super::looks_like_rate_limit(&message) && !message.contains("omit-private-details"));
+    let (one, two) = tokio::try_join!(watch_quota(failure()), watch_quota(ready(Ok(2)))).unwrap();
+    assert!(one.is_err());
+    assert_eq!(two.unwrap(), 2);
+}
+
 /// Parse one or more `KEY=VALUE` `.env` files into a merged map without printing secret values.
 pub fn load_env_files(paths: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
@@ -229,6 +267,14 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
             Self::Hyperliquid(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
             Self::Bulk(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
+        }
+    }
+
+    async fn shutdown_position(&self, ms: u64, fence: Instant) -> Result<(u64, Decimal)> {
+        match self {
+            Self::Arcus(p) => p.shutdown_position(ms, fence).await,
+            Self::Hyperliquid(p) => p.shutdown_position(ms, fence).await,
+            Self::Bulk(p) => p.shutdown_position(ms, fence).await,
         }
     }
 

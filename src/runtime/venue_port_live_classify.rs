@@ -2,7 +2,9 @@
 
 use super::super::{OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus};
 use super::derive_hl_cloid;
-use crate::exchanges::arcus::{Fill as ArcusFill, Order as ArcusOrder, Side as ArcusSide};
+use crate::exchanges::arcus::{
+    ExecutionError as ArcusExecErr, Fill as ArcusFill, Order as ArcusOrder, Side as ArcusSide,
+};
 use crate::exchanges::hyperliquid::{
     AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, HlOrderStatusKind,
     OrderLookup as HlOrderLookup, classify_hl_order_status_kind,
@@ -10,6 +12,40 @@ use crate::exchanges::hyperliquid::{
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use std::str::FromStr;
+
+/// Keep exchange bodies and account URLs out of both the reason and the error chain.
+pub(super) fn arcus_private_error(err: anyhow::Error) -> anyhow::Error {
+    match err.downcast_ref::<ArcusExecErr>() {
+        Some(ArcusExecErr::Rejected { status, .. }) => {
+            anyhow::anyhow!("Arcus rejected HTTP {}", status.as_u16())
+        }
+        Some(ArcusExecErr::TransmissionFailed { .. }) => {
+            anyhow::anyhow!("order not delivered to engine")
+        }
+        Some(ArcusExecErr::RateLimited { .. }) => anyhow::anyhow!("Arcus rate limited (HTTP 429)"),
+        _ => anyhow::Error::msg(super::super::verification_error(&err)),
+    }
+}
+
+pub(super) fn classify_arcus_submit_err(
+    client_order_id: &str,
+    err: anyhow::Error,
+) -> VenueOrderResult {
+    let status = match err.downcast_ref::<ArcusExecErr>() {
+        Some(ArcusExecErr::Rejected { .. } | ArcusExecErr::TransmissionFailed { .. }) => {
+            VenueOrderStatus::Rejected
+        }
+        _ => VenueOrderStatus::UncertainTimeout,
+    };
+    VenueOrderResult {
+        client_order_id: client_order_id.to_owned(),
+        exchange_order_id: None,
+        status,
+        filled_qty: Decimal::ZERO,
+        avg_fill_price: None,
+        reason: Some(arcus_private_error(err).to_string()),
+    }
+}
 
 /// A directly looked up order only supplies a terminal fill count after its intent matches.
 pub(crate) fn terminal_arcus_order_fill(
@@ -104,8 +140,7 @@ pub(crate) fn classify_arcus_order_lookup(
 ) -> Result<Option<VenueOrderResult>> {
     ensure!(
         order.market_id == market_id,
-        "Arcus order lookup market mismatch: expected {market_id}, got {}",
-        order.market_id
+        "Arcus order lookup market mismatch"
     );
     ensure!(
         !order.order_id.trim().is_empty()
@@ -132,8 +167,7 @@ pub(crate) fn classify_arcus_order_lookup(
         "FILLED" => {
             ensure!(
                 filled == order.original_size,
-                "Arcus FILLED order has non-zero remaining size {}",
-                order.remaining_size
+                "Arcus FILLED order has non-zero remaining size"
             );
             Ok(Some(VenueOrderResult {
                 client_order_id: client_order_id.to_owned(),
@@ -164,7 +198,7 @@ pub(crate) fn classify_arcus_order_lookup(
         "REJECTED" => {
             ensure!(
                 filled.is_zero(),
-                "Arcus REJECTED order reported non-zero fill {filled}"
+                "Arcus REJECTED order reported non-zero fill"
             );
             Ok(Some(VenueOrderResult {
                 client_order_id: client_order_id.to_owned(),
@@ -175,7 +209,7 @@ pub(crate) fn classify_arcus_order_lookup(
                 reason: Some(order.status.clone()),
             }))
         }
-        other => bail!("Unhandled Arcus order lookup status '{other}'"),
+        _ => bail!("Unhandled Arcus order lookup status"),
     }
 }
 

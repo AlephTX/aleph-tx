@@ -10,6 +10,9 @@ use tokio::time::{Instant, timeout_at};
 #[error("{0}")]
 struct Incomplete(&'static str);
 
+/// The shutdown pre-dispatch reservation must cover every possible history request.
+pub(crate) const MAX_HISTORY_PAGES: u32 = 4;
+
 /// Arcus returns newest first, with both microsecond bounds inclusive. Reconcile only
 /// complete windows: ties at a full boundary cannot be resolved by guessing the next time.
 pub(crate) async fn complete_window<T, F, Fut>(
@@ -29,7 +32,7 @@ where
     ensure!(limit > 0, "invalid Arcus page limit");
     let mut rows = Vec::new();
     let mut extra_deadline = None;
-    for _ in 0..4 {
+    for _ in 0..MAX_HISTORY_PAGES {
         let request = fetch(window.clone());
         let page = if let Some(deadline) = extra_deadline {
             timeout_at(deadline, request).await??
@@ -101,11 +104,9 @@ impl ArcusInfo {
         market: &Market,
         window: HistoryWindow,
     ) -> Result<Vec<(Order, Option<usize>)>> {
-        let response = self
-            .scoped_orders_request("/v1/orders", account, &window, Some(market.market_id), &[])
-            .send()
-            .await?
-            .error_for_status()?;
+        let request =
+            self.scoped_orders_request("/v1/orders", account, &window, Some(market.market_id), &[]);
+        let response = Self::read_once(request).await?.error_for_status()?;
         ensure!(
             response.status() == reqwest::StatusCode::OK
                 && !response

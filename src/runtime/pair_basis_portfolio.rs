@@ -34,7 +34,9 @@ pub use shadow::{
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
 };
 
-pub(crate) use telemetry::{SiblingBudgetSnapshot, portfolio_notional_entry_block_reason};
+pub(crate) use telemetry::SiblingBudgetSnapshot;
+#[cfg(test)]
+pub(crate) use telemetry::portfolio_notional_entry_block_reason;
 
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
@@ -64,30 +66,28 @@ const MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES: u32 = 14;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 
+fn shm_config(cfg: &PairBasisConfig) -> Option<ShmPairFeedConfig> {
+    Some(ShmPairFeedConfig {
+        enabled: true,
+        bbo_shm_path: cfg.shm_bbo_path.clone()?,
+        depth_shm_path: cfg.shm_depth_path.clone()?,
+        symbol_id: cfg.primary.shm_symbol_id.or(cfg.hedge.shm_symbol_id)?,
+        primary_exchange_id: cfg
+            .primary
+            .shm_exchange_id
+            .unwrap_or_else(|| cfg.primary.venue.default_shm_exchange_id()),
+        hedge_exchange_id: cfg
+            .hedge
+            .shm_exchange_id
+            .unwrap_or_else(|| cfg.hedge.venue.default_shm_exchange_id()),
+    })
+}
+
 pub(crate) fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
-    let (Some(bbo), Some(depth), Some(sym)) = (
-        cfg.shm_bbo_path.as_deref(),
-        cfg.shm_depth_path.as_deref(),
-        cfg.primary.shm_symbol_id.or(cfg.hedge.shm_symbol_id),
-    ) else {
+    let Some(shm_cfg) = shm_config(cfg) else {
         return (None, None);
     };
-    let p_ex = cfg
-        .primary
-        .shm_exchange_id
-        .unwrap_or_else(|| cfg.primary.venue.default_shm_exchange_id());
-    let h_ex = cfg
-        .hedge
-        .shm_exchange_id
-        .unwrap_or_else(|| cfg.hedge.venue.default_shm_exchange_id());
-    let shm_cfg = ShmPairFeedConfig {
-        enabled: true,
-        bbo_shm_path: bbo.to_owned(),
-        depth_shm_path: depth.to_owned(),
-        symbol_id: sym,
-        primary_exchange_id: p_ex,
-        hedge_exchange_id: h_ex,
-    };
+    let (p_ex, h_ex) = (shm_cfg.primary_exchange_id, shm_cfg.hedge_exchange_id);
     let Ok(Some(feed)) = SharedShmFeedHandle::open(&shm_cfg) else {
         return (None, None);
     };
@@ -302,7 +302,8 @@ where
 
     let start_ms = SystemClock.now_unix_ms();
     let today = utc_day_from_ms(start_ms);
-    let mut telemetry = telemetry::PortfolioTelemetry::from_env(&safe_portfolio, start_ms);
+    let mut telemetry =
+        telemetry::PortfolioTelemetry::from_slots(&safe_portfolio, start_ms, &slots);
     let mut ready = Vec::with_capacity(slots.len());
     let mut portfolio_dl_limit_pct = f64::INFINITY;
     let account_fence = Instant::now();
@@ -382,6 +383,10 @@ where
     let mut slot_retry_after_ms = vec![0_u64; coords.len()];
     let mut reconcile_sweep = reconcile::ReconcileSweepState::with_initial_fence(account_fence);
     let mut drain_logged = false;
+    // Keep progress across a periodic sweep. Always re-rank the remaining slots
+    // and let an urgent residual run even if its slot already ran in this pass.
+    let mut visited = vec![false; coords.len()];
+    let interval = Duration::from_millis(opts.reconcile_interval_ms);
 
     let stop_reason = loop {
         if shutdown.is_triggered() {
@@ -413,8 +418,12 @@ where
             break "max_duration_elapsed".to_owned();
         }
         let now_ms = SystemClock.now_unix_ms();
-        let ready_pending_reconcile =
-            !sweep_active && reconcile::has_ready_pending_reconcile(&coords, &telemetry, now_ms);
+        let due = reconcile_sweep.checkpoint_at(telemetry.checkpoint_at(
+            &coords,
+            last_reconcile,
+            interval,
+            now_ms,
+        ));
 
         // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
         let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
@@ -428,17 +437,28 @@ where
         let mut halted_reason: Option<String> = None;
         let mut urgent_reservice = false;
         let mut residual_retry_yield = false;
+        let mut yield_to_sweep = false;
         for idx in order {
             let is_confirmed_residual = coords[idx]
                 .confirmed_unplanned_residual_since_ms()
                 .is_some();
-            if (any_confirmed_residual
-                || urgent_reservice
-                || sweep_active
-                || ready_pending_reconcile)
+            if (any_confirmed_residual || urgent_reservice || sweep_active)
                 && !is_confirmed_residual
             {
                 break;
+            }
+            if shutdown.is_triggered() {
+                break;
+            }
+            if !is_confirmed_residual {
+                if visited[idx] {
+                    continue;
+                }
+                if Instant::now() >= due {
+                    yield_to_sweep = true;
+                    break;
+                }
+                visited[idx] = true;
             }
             let now_ms = SystemClock.now_unix_ms();
             if now_ms < slot_retry_after_ms[idx] {
@@ -446,10 +466,8 @@ where
             }
             tick_ran_any_slot = true;
             let clip = coords[idx].config().clip_usd;
-            let (p_venue, h_venue) = (
-                coords[idx].config().primary.venue.as_str(),
-                coords[idx].config().hedge.venue.as_str(),
-            );
+            let cfg = coords[idx].config();
+            let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
             let siblings = SiblingBudgetSnapshot::capture(&coords, idx, p_venue, h_venue);
             // Sibling positions and account snapshots cannot change while this slot
             // has the loop. Fold the active slot's post-book valuation into each gate check.
@@ -486,40 +504,17 @@ where
                 {
                     return Some("portfolio_daily_loss_halt");
                 }
-                let (open_valuation_window, agg_notional, p_open, h_open) =
-                    siblings.with_slot(slot_val);
-                let allowed = |venue, open| {
-                    telemetry.venue_allows_entry(
-                        venue,
-                        open,
-                        clip,
-                        caps.max_venue_margin_util,
-                        caps.max_venue_leverage,
-                    )
-                };
-                portfolio_notional_entry_block_reason(
-                    open_valuation_window,
-                    ts,
-                    agg_notional,
-                    clip,
-                    portfolio_max_notional_usd,
-                    allowed(p_venue, p_open),
-                    allowed(h_venue, h_open),
-                )
+                telemetry.entry_budget_block(siblings, slot_val, ts, clip, (p_venue, h_venue), caps)
             };
-            match coords[idx]
+            coords[idx].set_passive_reconcile_at(Some(due.into()));
+            let step = coords[idx]
                 .step_live_with_valuation(&SystemClock, &mut fx_provider, blocked)
-                .await
-            {
+                .await;
+            let truncated = coords[idx].finish_passive_checkpoint();
+            reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
+            match step {
                 Ok(outcome) => {
-                    telemetry.record_step_outcome(
-                        &coords[idx].config().pair_id,
-                        &outcome,
-                        coords[idx].core().inv_primary(),
-                        coords[idx].core().inv_hedge(),
-                        coords[idx].open_notional_usd(),
-                        coords[idx].metrics().cooldown_blocks,
-                    );
+                    telemetry.record_step_outcome(&coords[idx], &outcome);
                     if coords[idx].is_halted() {
                         halted_reason = Some(format!(
                             "coordinator_halted:{}",
@@ -633,17 +628,20 @@ where
                 Err(halt_reason) => break halt_reason,
             }
         };
-        let urgent_imbalance = rec_tick.urgent_imbalance;
-        let resumed_clean_completion = rec_tick.resumed_clean_completion;
+
         if last_heartbeat.elapsed() >= Duration::from_secs(60) {
             last_heartbeat = Instant::now();
             telemetry.log_heartbeat(portfolio_id, draining, &coords);
         }
         telemetry.maybe_emit_snapshot(&coords);
-        if urgent_reservice
-            || urgent_imbalance
+        if !yield_to_sweep && !sweep_active && !any_confirmed_residual {
+            visited.fill(false);
+        }
+        if (yield_to_sweep && extra_backoff_ms == 0)
+            || urgent_reservice
+            || rec_tick.urgent_imbalance
             || (reconcile_sweep.is_active() && !(residual_retry_yield || any_residual_now))
-            || resumed_clean_completion
+            || rec_tick.resumed_clean_completion
         {
             continue;
         }
@@ -652,15 +650,29 @@ where
         } else {
             opts.poll_ms.max(extra_backoff_ms)
         };
-        telemetry::sleep_interruptible(&shutdown, sleep_ms).await;
+        let sleep = Duration::from_millis(sleep_ms);
+        let deadline =
+            telemetry.checkpoint_at(&coords, last_reconcile, interval, SystemClock.now_unix_ms());
+        let until = if residual_retry_yield || any_residual_now {
+            sleep
+        } else {
+            sleep.min(
+                reconcile_sweep
+                    .checkpoint_at(deadline)
+                    .saturating_duration_since(Instant::now()),
+            )
+        };
+        telemetry::sleep_interruptible(&shutdown, until).await;
     };
 
     // Gracefully flatten open non-halted live slots, then enforce fail-closed shutdown verification
     // with shared-fence coalesced cancels & account snapshots across all slots.
-    let (slot_reports, unverified_errs) = reconcile::shutdown_and_verify_portfolio(
+    let (slot_reports, unverified_errs) = reconcile::shutdown_and_verify_portfolio_since(
         &mut coords,
         reconcile_sweep.last_verify_fence(),
         || SystemClock.now_unix_ms(),
+        shutdown.shutdown_start(),
+        Some(&telemetry),
     )
     .await;
     let all_clean = unverified_errs.is_empty();

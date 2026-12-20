@@ -41,6 +41,7 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "monitor.py",
             "telemetry_store.py",
             "alerts.py",
+            "quote_consumption.py",
             "archive_health.py",
             "sync_monitor_env.py",
             "preflight_node.py",
@@ -271,7 +272,8 @@ else:
                 "aleph-tx-pair-basis.service",
             ):
                 (good_dir / "systemd" / legacy_trading).write_text(
-                    f"[Unit]\nDescription=legacy {legacy_trading}\n[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
+                    f"[Unit]\nDescription=legacy {legacy_trading}\n"
+                    "[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
                     encoding="utf-8",
                 )
             (good_dir / ".verified").write_text(good_rel + "\n", encoding="utf-8")
@@ -561,6 +563,7 @@ else:
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             gw_installed = p["opt_root"] / "current" / "scripts" / "aleph_sealed_eval_gateway.py"
             self.assertTrue(gw_installed.is_file())
+            self.assertTrue((p["opt_root"] / "current" / "quote_consumption.py").is_file())
             self.assertTrue(
                 (p["opt_root"] / "current" / "scripts" / "dead_hypothesis_gate.py").is_file()
             )
@@ -1244,7 +1247,7 @@ sys.exit(0)
                 "aleph-tx-pair-basis.service",
             ):
                 (dir_leg / "systemd" / legacy_trading).write_text(
-                    f"[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
+                    "[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
                     encoding="utf-8",
                 )
             (dir_leg / "SHA256SUMS").write_text(("0" * 64) + "  bin/feeder-app\n", encoding="utf-8")
@@ -1621,7 +1624,6 @@ sys.exit(0)
             env = self._base_env(p, mode_file)
             env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
             sysd = p["systemd_dir"]
-            run_sysd = p["runtime_systemd_dir"]
 
             # State-aware fake systemctl respecting /etc and /run masks + restart_fail_42.
             _make_exe(
@@ -1674,14 +1676,17 @@ sys.exit(0)
                 "aleph-perp-capture-bulk.service",
             ]
             for u in pre_units:
-                body = f"[Unit]\nDescription=pre-295741b3 {u}\n[Service]\nExecStart=/opt/aleph-tx/current/bin/feeder-app\n"
+                body = (
+                    f"[Unit]\nDescription=pre-295741b3 {u}\n"
+                    "[Service]\nExecStart=/opt/aleph-tx/current/bin/feeder-app\n"
+                )
                 (dir_pre / "systemd" / u).write_text(body, encoding="utf-8")
                 (sysd / u).write_text(body, encoding="utf-8")
             (dir_pre / "release.json").write_text(json.dumps({"id": r_pre}) + "\n", encoding="utf-8")
             (dir_pre / ".verified").write_text(r_pre + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(dir_pre)
 
-            # A1: Failed upgrade auto-rolls back cleanly, backfills systemd-SHA256SUMS, and removes newly added pair-basis!
+            # Failed upgrades must restore the manifest and remove the newly added pair service.
             r_fail = "20261204-bbbbbbbbbbbb"
             mode_file.write_text("restart_fail_42", encoding="utf-8")
             up_fail = self._install(p, env, r_fail, sha="b")

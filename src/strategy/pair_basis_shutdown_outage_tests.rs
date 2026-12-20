@@ -59,7 +59,9 @@ fn cfg_for(pair_id: &str, primary: VenueMarketSpec, hedge: VenueMarketSpec) -> P
         post_trade_refresh_lock: false,
         clip_usd: 20.0,
         max_notional_usd: 40.0,
-        max_order_usd: 20.0,
+        // These fixtures exercise outages and partial fills up to 0.35 × $390.
+        // The shutdown proof matrix separately asserts refusal at the $20 cap.
+        max_order_usd: 150.0,
         max_total_notional_usd: 40.0,
         max_hold_ms: 3_600_000,
         max_book_age_ms: 5_000,
@@ -456,8 +458,8 @@ async fn unhedged_case3_reject_halts_and_substep_primary_dust_does_not_block_hed
         hedge.min_order_size = Decimal::new(5, 2);
         let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
         let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
-        p.set_book(book(T0, "100.00", "100.10"));
-        h.set_book(book(T0, "100.00", "100.10"));
+        p.set_book(book(T0, "250.00", "250.10"));
+        h.set_book(book(T0, "250.00", "250.10"));
         p.set_position(Decimal::new(-55, 3)); // -0.055
         h.set_position(Decimal::new(50, 3)); // +0.050
         p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));

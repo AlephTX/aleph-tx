@@ -13,6 +13,25 @@ use std::time::Duration;
 
 const T0: u64 = 1_797_200_000_000;
 
+impl PairBasisCoordinator<SimVenuePort, SimVenuePort> {
+    /// Freeze both clocks for exact persistence boundaries. Live clock and
+    /// slow-port paths below deliberately keep measuring elapsed time.
+    pub(crate) async fn step_virtual(
+        &mut self,
+        now_ms: u64,
+        fx: Option<FxQuote>,
+        regime: SessionRegime,
+    ) -> Result<PairStepOutcome> {
+        self.step_sampled(
+            &VirtualClock::new(now_ms),
+            false,
+            &mut |_| Inputs { now_ms, regime, fx },
+            &mut |_, _| None,
+        )
+        .await
+    }
+}
+
 fn fx_one(_: &str, _: &str, ts: u64) -> Option<FxQuote> {
     Some(FxQuote::new(1.0, 1.0, ts))
 }

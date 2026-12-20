@@ -12,11 +12,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 if __package__:
-    from . import alerts, monitor, telemetry_store
+    from . import alerts, monitor, sync_monitor_env, telemetry_store
     from .telemetry_store import TelemetryStore, apply_fill, prune_telemetry_dir
 else:
     import alerts
     import monitor
+    import sync_monitor_env
     import telemetry_store
     from telemetry_store import TelemetryStore, apply_fill, prune_telemetry_dir
 
@@ -1344,8 +1345,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
     def test_sync_monitor_env_extracts_public_ids_and_preserves_operational_keys(self):
         import os
 
-        import sync_monitor_env
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / ".env.private"
@@ -1406,8 +1405,6 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
     def test_sync_monitor_env_dry_run_redacts_tokens_and_webhooks(self):
         import subprocess
         import sys
-
-        import sync_monitor_env
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

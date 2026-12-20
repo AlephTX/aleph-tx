@@ -613,17 +613,17 @@ async fn substep_residual_blocks_shutdown_without_sending_a_zero_quantity_order(
 }
 
 #[tokio::test]
-async fn p0_4_flatten_for_shutdown_flattens_hedge_even_when_primary_uncertain_and_catches_desync() {
+async fn shutdown_unknown_primary_preserves_hedge_even_when_local_inventory_is_flat() {
     let t0 = 1_700_000_000_000_u64;
     let primary = spec(VenueKind::TradeXyz, "xyz:NVDA");
     let hedge = spec(VenueKind::Entropy, "io:NVDA");
     let cfg = mk_test_cfg("nvda_sd", primary.clone(), hedge.clone(), false);
     let p = SimVenuePort::new(primary, 100.0).unwrap();
     let h = SimVenuePort::new(hedge, 100.0).unwrap();
-    p.set_book(book(t0, "100.00", "100.02"));
-    h.set_book(book(t0, "100.00", "100.02"));
+    p.set_book(book(t0, "90.00", "90.02"));
+    h.set_book(book(t0, "90.00", "90.02"));
     // Simulate local core reading 0 while BOTH venues hold live positions (desynced local state),
-    // and Primary flatten returns UncertainTimeout: Hedge MUST STILL be flattened!
+    // and Primary flatten returns UncertainTimeout. Never infer a fill from a lost response.
     p.set_position(Decimal::new(2, 1));
     h.set_position(Decimal::new(-2, 1));
     p.push_outcome(SimOrderOutcome::UncertainTimeout);
@@ -631,15 +631,18 @@ async fn p0_4_flatten_for_shutdown_flattens_hedge_even_when_primary_uncertain_an
 
     let mut coord =
         PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 200.0, 20_000, None).unwrap();
-    coord.flatten_for_shutdown(t0).await.unwrap();
+    let flatten = coord.flatten_for_shutdown(t0).await;
+    assert_eq!(p.submitted_orders().len(), 1);
     assert!(coord.is_halted());
-    assert_eq!(
-        h.position(),
-        Decimal::ZERO,
-        "hedge leg must not be abandoned"
-    );
-    assert_eq!(coord.core().inv_hedge(), Decimal::ZERO);
+    assert!(h.submitted_orders().is_empty());
+    assert_eq!(h.position(), Decimal::new(-2, 1));
+    assert_eq!(coord.core().inv_hedge(), Decimal::new(-2, 1));
     assert_eq!(coord.core().inv_primary(), Decimal::new(2, 1));
+    assert!(flatten.is_err());
+    // Later flat balances alone cannot resolve a lost acknowledgement, even without a journal.
+    p.set_position(Decimal::ZERO);
+    h.set_position(Decimal::ZERO);
+    assert!(coord.verify_clean_shutdown(t0 + 1).await.is_err());
 }
 
 #[tokio::test]
@@ -789,3 +792,9 @@ fn passive_exit_ioc_bypass_uses_l2_vwap_and_rejects_thin_l1_mirages() {
         SessionRegime::OffHours,
     ));
 }
+
+#[path = "pair_basis_shutdown_proof_tests.rs"]
+mod proof;
+
+#[path = "pair_basis_route_tests.rs"]
+mod route_contract;

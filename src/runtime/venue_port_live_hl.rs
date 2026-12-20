@@ -593,6 +593,9 @@ impl VenuePort for HyperliquidLivePort {
         self.account_snapshot(now_ms, Some(min_fresh_at)).await
     }
 
+    async fn shutdown_position(&self, ms: u64, fence: Instant) -> Result<(u64, Decimal)> {
+        self.dex_position(ms, fence).await
+    }
     async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
         self.submit_with_journal(req, &mut |_, _| Ok(())).await
     }

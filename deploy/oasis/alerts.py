@@ -19,8 +19,10 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 if __package__:
     from .archive_health import stalled_archive_alerts
+    from .quote_consumption import quote_alerts
 else:
     from archive_health import stalled_archive_alerts
+    from quote_consumption import quote_alerts
 
 CRITICAL, WARNING = "critical", "warning"
 HEARTBEAT_DEFAULT_INTERVAL_SEC = 60.0
@@ -45,11 +47,12 @@ def _alert(key, severity, message):
 class AlertEvaluation(list):
     """Alert list carrying unavailable hold keys/prefixes and observed target identifiers."""
 
-    def __init__(self, alerts=(), *, hold_keys=(), hold_prefixes=(), observed_targets=None):
+    def __init__(self, alerts=(), *, hold_keys=(), hold_prefixes=(), observed_targets=None, quote_consumers=()):
         super().__init__(alerts)
         self.hold_keys = frozenset(hold_keys)
         self.hold_prefixes = tuple(hold_prefixes)
         self.observed_targets = dict(observed_targets or {})
+        self.quote_consumers = frozenset(quote_consumers)
 
 
 def _normalize_base_symbol(symbol):
@@ -270,13 +273,8 @@ def evaluate(status, summary, now_ms):
             alerts.append(_alert(key, CRITICAL,
                                  f"{label}异常退出 ({svc.get('Result', 'unknown')})"))
 
-    for market in (status or {}).get("markets", []):
-        if market.get("optional"):
-            continue
-        state, venue, symbol = market.get("state"), market.get("venue"), market.get("symbol")
-        if live_active and state in ("stale", "waiting"):
-            alerts.append(_alert(f"quote_{venue}_{symbol}", WARNING,
-                                 f"{venue} {symbol} 行情{('过期' if state == 'stale' else '缺失')}"))
+    quote_warnings, hold_prefixes, consumers = quote_alerts(status or {}, summary or {})
+    alerts.extend(_alert(key, WARNING, message) for key, message in quote_warnings.items())
 
     unit_sessions = (summary or {}).get("unit_sessions")
     if isinstance(unit_sessions, dict):
@@ -324,7 +322,6 @@ def evaluate(status, summary, now_ms):
         )
 
     hold_keys = set()
-    hold_prefixes = set()
     observed_targets = {}
     status_dict = status or {}
     _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, status_dict.get("accounts"))
@@ -446,6 +443,7 @@ def evaluate(status, summary, now_ms):
         hold_keys=hold_keys,
         hold_prefixes=hold_prefixes,
         observed_targets=observed_targets,
+        quote_consumers=consumers,
     )
 
 
@@ -458,6 +456,7 @@ class Alerter:
         self.clock = clock
         self.active = {}
         self._targets = {}
+        self._quote_consumers = frozenset()
         self._delivered = {}
         self.lock = threading.Lock()
         self._delivery_lock = threading.Lock()
@@ -505,6 +504,7 @@ class Alerter:
                     next_targets[key] = prev_target
             self.active = current
             self._targets = next_targets
+            self._quote_consumers = getattr(alerts, "quote_consumers", frozenset())
             snapshot = sorted(self.active.values(),
                               key=lambda a: (a["severity"] != CRITICAL, a["key"]))
         if self.webhook:
@@ -515,13 +515,16 @@ class Alerter:
         with self._delivery_lock:
             with self.lock:
                 current = self.active.copy()
+                consumers = self._quote_consumers
             changed = [alert for key, alert in current.items()
                        if key not in self._delivered or self._delivered[key]["severity"] != alert["severity"]]
-            resolved = [alert for key, alert in self._delivered.items() if key not in current]
+            resolved = {key: alert for key, alert in self._delivered.items() if key not in current}
             if not (changed or resolved):
                 return
             lines = [f"[{a['severity']}] {a['message']}" for a in changed]
-            lines += [f"[resolved] {a['message']}" for a in resolved]
+            for key, alert in resolved.items():
+                action = "retired" if key.startswith("quote_") and key not in consumers else "resolved"
+                lines.append(f"[{action}] {alert['message']}")
             try:
                 self.post(self.webhook, {"text": "AlephTX\n" + "\n".join(lines)})
             except Exception as exc:  # notification failure must not stop monitoring

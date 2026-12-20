@@ -346,7 +346,16 @@ where
                     let err_str = format!("{err:#}");
                     let transient =
                         crate::runtime::venue_port::looks_like_transient_outage(&err_str);
-                    if !transient {
+                    // A mixed 401/429 counts toward the hard limit while
+                    // retaining the longer retry delay required by the 429.
+                    let mixed_hard = err
+                        .downcast_ref::<crate::strategy::pair_basis::ReconcileReadError>()
+                        .is_some_and(|e| {
+                            e.legs.iter().flatten().any(|msg| {
+                                !crate::runtime::venue_port::looks_like_transient_outage(msg)
+                            })
+                        });
+                    if !transient || mixed_hard {
                         consecutive_hard_reconcile_err =
                             consecutive_hard_reconcile_err.saturating_add(1);
                     }
@@ -400,14 +409,28 @@ where
     };
 
     // Gracefully flatten non-halted live legs, then enforce fail-closed shutdown verification.
-    if let Err(err) = coord.flatten_for_shutdown(clock.now_unix_ms()).await {
+    let mut budget = crate::strategy::pair_basis::ShutdownBudget::new(shutdown.shutdown_start());
+    if let Err(err) = coord
+        .flatten_for_shutdown_in(clock.now_unix_ms(), &mut budget)
+        .await
+    {
         tracing::warn!(
             pair_id = %cfg.pair_id,
             error = %err,
             "pair_basis shutdown flatten error; proceeding to fail-closed verification"
         );
     }
-    let shutdown_res = coord.verify_clean_shutdown(clock.now_unix_ms()).await;
+    let shutdown_res = if Instant::now() >= budget.verify_until {
+        Err(anyhow::anyhow!("shutdown verification deadline"))
+    } else {
+        tokio::time::timeout_at(
+            budget.verify_until.into(),
+            coord.verify_clean_shutdown(clock.now_unix_ms()),
+        )
+        .await
+        .context("shutdown verification deadline")
+        .and_then(|r| r)
+    };
     emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
     if let Some(sink) = &telemetry_sink
         && let Err(err) = sink.stopped().await

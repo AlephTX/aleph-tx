@@ -11,7 +11,7 @@ pub(crate) mod dispatch;
 #[path = "pair_basis_exec.rs"]
 mod exec;
 pub(crate) use exec::entry::SlotValuation;
-pub(crate) use exec::fresh_monotonic_fence;
+pub(crate) use exec::{ReconcileReadError, ShutdownBudget, fresh_monotonic_fence};
 #[path = "pair_basis_ids.rs"]
 pub(crate) mod ids;
 #[path = "pair_basis_passive.rs"]
