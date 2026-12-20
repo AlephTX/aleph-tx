@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused 8-tool read-only local MCP server for AlephTX quantitative audits.
+"""Read-only local MCP server for AlephTX quantitative audits and research history.
 
 Pure Python stdlib (`python3 -S` safe, zero external MCP/scientific dependencies).
 Speaks JSON-RPC 2.0 over stdio and wraps AlephTX's audited math modules:
@@ -14,6 +14,7 @@ import json
 import math
 import sys
 import traceback
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -35,6 +36,7 @@ from audit_multiple_testing_overfitting import (  # noqa: E402
     series_moments,
     stationary_block_bootstrap,
 )
+from dead_hypothesis_gate import query_research_memory  # noqa: E402
 from portfolio_risk_budget import (  # noqa: E402
     capped_fractional_kelly,
     corr_matrix_diagnostics,
@@ -49,11 +51,12 @@ from portfolio_risk_budget import (  # noqa: E402
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "aleph-quant-audit"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 
 INSTRUCTIONS = (
     "AlephTX read-only quantitative audit tools (pure Python stdlib, per-10h decision unit). "
-    "Use these 8 tools instead of mental arithmetic for DSR/N_eff/MinTRL/CSCV/HAC, "
+    "Consult query_research_memory before proposing a hypothesis. Results are advisory only. "
+    "Use the quantitative tools for DSR/N_eff/MinTRL/CSCV/HAC, "
     "PSD correlation diagnostics, Ledoit-Wolf shrinkage, empirical ES/Kelly, cointegration, "
     "perp turnover wear ($/M), funding conversion, and square-root capacity estimates."
 )
@@ -418,9 +421,11 @@ def _tool_spec(
 
 
 def build_tools() -> dict[str, dict[str, Any]]:
-    """Build the exact 8-tool registry for AlephTX quantitative audits."""
+    """Build the read-only registry for AlephTX quantitative audits."""
     num_arr = {"type": "array", "items": {"type": "number"}}
     mat_arr = {"type": "array", "items": num_arr}
+    label = {"type": "string", "minLength": 1, "maxLength": 96}
+    labels = {"type": "array", "items": label, "minItems": 1, "maxItems": 16}
     specs = [
         _tool_spec(
             audit_series_stats,
@@ -566,6 +571,22 @@ def build_tools() -> dict[str, dict[str, Any]]:
                 "y": {"type": "number", "default": 1.0},
             },
             ["sigma_daily", "order_size_usd", "daily_volume_usd"],
+        ),
+        _tool_spec(
+            partial(query_research_memory, SCRIPT_DIR.parent),
+            "query_research_memory",
+            "AlephTX Research Failure History",
+            (
+                "Require one or more filters. Exact categorical filters, unordered venue set, "
+                "all requested failure tags, and keyword fragments of structured labels are combined. "
+                "Absent legacy fields remain unknown. Related failures never override the exact family gate."
+            ),
+            {
+                "track": label, "venues": labels, "regime": label, "execution_mode": label,
+                "cost_model": label, "failure_tags": labels, "keywords": labels, "evidence_version": label,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+            },
+            [],
         ),
     ]
     return {item["tool"]["name"]: item for item in specs}
