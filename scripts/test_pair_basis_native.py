@@ -106,14 +106,14 @@ class NativeLedgerTests(unittest.TestCase):
     def test_integer_quotient_is_diagnostic_only(self):
         s = sample()
         spec = s["slots"][0]["hedge"]
-        spec["sz_decimals"] = 2
+        spec["sz_decimals"] = 3
         a = s["accounts"][1]
         fill = a["fills"][0]
-        fill["size"] = "0.4"
-        a["fills"].append(dict(fill, trade_id="other", fee="0", price="101.0003", size="0.6"))
-        a["ending_equity"] = "200.95018"
-        a["positions"][0]["unrealized_pnl"] = "1.00018"
-        for price, expected in (("101.0001", 1), ("101.0002", 0)):
+        fill["size"] = "0.401"
+        a["fills"].append(dict(fill, trade_id="other", fee="0", price="101.01", size="0.599"))
+        a["ending_equity"] = "200.95599"
+        a["positions"][0]["unrealized_pnl"] = "1.00599"
+        for price, expected in (("101.005", 1), ("101.006", 0)):
             s["slots"][0]["journal"][4]["avg_price"] = s["slots"][0]["cycles"][0]["second_avg_px"] = price
             result = reconcile_native(s)
             self.assertEqual(result["counts"].get("trade_xyz_receipt_matches_integer_quotient", 0), expected)
@@ -126,10 +126,16 @@ class NativeLedgerTests(unittest.TestCase):
         spec["sz_decimals"] = 0
         with self.assertRaisesRegex(ValueError, "off_quantum"):
             reconcile_native(s)
+        spec["sz_decimals"] = 3
+        a["fills"][1]["price"] = "101.001"
+        with self.assertRaisesRegex(ValueError, "fill_significant_digits"):
+            reconcile_native(s)
 
     def test_public_matches_never_replace_private_statement(self):
         s = sample()
         a = s["accounts"][0]
+        spec = s["slots"][0]["primary"]
+        spec.update(step_size="0.0000001", tick_size="0.01")
         fill = a["fills"][0]
         fill["time_us"] = fill["time_ms"] * 1000 + 123
         leg = dict(
@@ -141,12 +147,20 @@ class NativeLedgerTests(unittest.TestCase):
             side="buy",
             maker=False,
             price="100",
-            size="0.5",
+            size="0.9999999",
         )
-        second = dict(leg, trade_id="public-two")
+        second = dict(leg, trade_id="public-two", size="0.0000001")
         fill["matches"] = [leg, second]
         self.assertEqual(reconcile_native(s)["status"], "NATIVE_BALANCED")
-        second["price"] = "99.999999998"
+        del spec["step_size"]
+        with self.assertRaisesRegex(ValueError, "missing_match_units"):
+            reconcile_native(s)
+        spec["step_size"] = "0.0000001"
+        fill["matches"] = [dict(leg, size="0.04000005"), dict(second, size="0.95999995")]
+        with self.assertRaisesRegex(ValueError, "off_match_grid"):
+            reconcile_native(s)
+        fill["matches"] = [leg, second]
+        second["price"] = "99.99"
         result = reconcile_native(s)
         self.assertEqual(result["gaps"], ["arcus_match_notional"])
         self.assertEqual(result["counts"]["arcus_public_net_le_1e-9"], 1)

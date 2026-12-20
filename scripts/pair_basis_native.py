@@ -69,10 +69,13 @@ def _integer(x: Decimal) -> int:
     return int(x)
 
 
-def _match_notional(a: dict, fill: dict, order: Intent, seen: set, counts: Counter) -> Decimal:
+def _match_notional(spec: dict, fill: dict, order: Intent, seen: set, counts: Counter) -> Decimal:
     """Arcus public executions have their own IDs. Bind the relevant side, never zip two feeds."""
     t = natural(fill["time_us"])
     require(t // 1000 == fill["time_ms"], "match_fill_time")
+    require("step_size" in spec and "tick_size" in spec, "missing_match_units")
+    step, tick = amount(spec["step_size"], positive=True), amount(spec["tick_size"], positive=True)
+    require(step * tick == Decimal("1e-9"), "wrong_match_units")
     qty = total = ZERO
     rows = _rows(fill, "matches")
     for row in rows:
@@ -82,7 +85,7 @@ def _match_notional(a: dict, fill: dict, order: Intent, seen: set, counts: Count
         seen.add((mid, trade))
         require(
             mid == order.pending["market_id"]
-            and row["scope"] == a["scope"]
+            and row["scope"] == spec["scope"]
             and row["order_id"] == fill["order_id"]
             and natural(row["time_us"]) == t
             and row["maker"] is fill["maker"]
@@ -91,7 +94,7 @@ def _match_notional(a: dict, fill: dict, order: Intent, seen: set, counts: Count
         )
         px, size = amount(row["price"], positive=True), amount(row["size"], positive=True)
         require(order.side * (px - amount(order.pending["price"])) <= ZERO, "match_outside_limit")
-        _integer(px * size * 10**9)
+        require(px % tick == ZERO and size % step == ZERO, "off_match_grid")
         qty += size
         total += px * size
     require(qty == amount(fill["size"]), "match_quantity")
@@ -153,10 +156,12 @@ def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Dec
         if not arcus and "sz_decimals" in spec:
             d = natural(spec["sz_decimals"], zero=True)
             require(d <= 6, "invalid_sz_decimals")
+            valid_px = px == px.to_integral_value() or len(px.normalize().as_tuple().digits) <= 5
+            require(valid_px, "fill_significant_digits")
             _integer(px * 10 ** (6 - d))
             _integer(size * 10**d)
         if compare:
-            notional = _match_notional(a, row, order, match_ids, counts)
+            notional = _match_notional(spec, row, order, match_ids, counts)
             if notional != size * px:
                 gaps.add("arcus_match_notional")
                 counts["arcus_match_notional_conflicts"] += 1

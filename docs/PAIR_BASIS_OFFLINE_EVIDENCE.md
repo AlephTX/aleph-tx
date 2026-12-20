@@ -35,8 +35,8 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 
 #### 多档成交的独立对照
 
-1. HL 系列可以在每腿附同市场元数据的整数 `sz_decimals=d`。按 [价格与数量精度](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) 校验每笔价格和数量。逐笔金额合计乘一百万，将其除以整手数得到商和余数。仅当余数非零且直接回执按 `10^(6-d)` 换算后恰等于商，才计入 `<venue>_receipt_matches_integer_quotient`。此计数不证明交易所采用某种舍入规则，原始逐笔和回执之间的差异仍阻断核销。
-2. Arcus 可逐账户给每条私有成交附上微秒 `time_us` 和非空 `matches`。采集端须查完整的[公开撮合记录](https://docs.arcus.xyz/api-reference/public/get-recent-public-trades.md)，核对对应 maker 或 taker 地址、私有子账户与委托归属，归一到该账户的 `scope`、`order_id`、`maker`、`side`，保留公开 `trade_id`、`market_id`、`time_us`、`price` 和 `size`。禁止将两个接口的成交 ID 直接等同。截断、同一撮合多重归属或无法确定地址时拒收整份对照。工具复验绑定、时间、限价、最小记账单位和数量，手续费仍按私有成交只扣一次。
+1. HL 系列可以在每腿附同市场元数据的整数 `sz_decimals=d`。按 [价格与数量精度](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) 校验每笔价格和数量。逐笔非整数价最多五位有效数字，整数价不受此限。此条不用于回执均价。逐笔金额合计乘一百万，将其除以整手数得到商和余数。仅当余数非零且直接回执按 `10^(6-d)` 换算后恰等于商，才计入 `<venue>_receipt_matches_integer_quotient`。此计数不证明交易所采用某种舍入规则，原始逐笔和回执之间的差异仍阻断核销。
+2. Arcus 可逐账户给每条私有成交附上微秒 `time_us` 和非空 `matches`。每个涉及的市场必须在腿配置附同一交易期的 `step_size` 和 `tick_size`，使用[市场元数据](https://docs.arcus.xyz/api-reference/public/get-markets.md)中的基础刻度。两者乘积必须为 `1e-9`，公开成交的数量与价格须分别整除各自刻度。采集端须查完整的[公开撮合记录](https://docs.arcus.xyz/api-reference/public/get-recent-public-trades.md)，核对对应 maker 或 taker 地址、私有子账户与委托归属，归一到该账户的 `scope`、`order_id`、`maker`、`side`，保留公开 `trade_id`、`market_id`、`time_us`、`price` 和 `size`。禁止将两个接口的成交 ID 直接等同。截断、同一撮合多重归属或无法确定地址时拒收整份对照。工具复验绑定、时间、限价、最小记账单位和数量，手续费仍按私有成交只扣一次。
 3. `arcus_public_market_bridges` 计按公开成交价重算后持仓损益与成本相符的市场，分母为 `arcus_public_markets`。`arcus_public_net_exact` 单独核对净现金。任何一条公开成交合计与对应私有成交价额不等都会新增 `arcus_match_notional`，反向差异互抵也不放行。对照结果不能替代原始账单、冲销尾差或证明美元收益。
 
 #### 差异定位
