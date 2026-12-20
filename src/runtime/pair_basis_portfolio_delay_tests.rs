@@ -9,6 +9,7 @@ const SIZE: &str = "0.15";
 #[derive(Default, Debug)]
 struct Events {
     first: Option<Instant>,
+    first_slot: Option<usize>,
     first_attempts: usize,
     cancel: Option<Instant>,
     second: Option<Instant>,
@@ -34,7 +35,12 @@ impl VenuePort for LoopLeg {
         self.sim.spec()
     }
     async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
-        self.sim.fetch_book(now).await
+        // Model a live feed. Journal fsync during setup must not age the
+        // fixture before either passive order has a chance to run.
+        let mut b = self.sim.fetch_book(now).await?;
+        b.source_ms = now;
+        b.receipt_ms = now;
+        Ok(b)
     }
     async fn fetch_account(&self, now: u64) -> Result<VenueAccountState> {
         if self.sim.account_queries() == 1 && matches!(self.idx, 0 | 1 | B) {
@@ -73,16 +79,28 @@ impl VenuePort for LoopLeg {
         if self.is_primary && !self.shutdown.is_triggered() {
             let mut e = self.events.lock().unwrap();
             match (self.idx, req.tif) {
-                (0, OrderTimeInForce::PostOnly) => {
-                    assert_eq!(self.b_hedge.position(), -d(SIZE));
-                    if self.inject {
-                        self.b_hedge.set_position(Decimal::ZERO);
+                (0 | 1, OrderTimeInForce::PostOnly) => {
+                    // A checkpoint can interrupt the initial flat scan at any
+                    // index. Anchor the fault to the first actual ALO, then
+                    // require the other slot to wait for the urgent reduction.
+                    let first = *e.first_slot.get_or_insert(self.idx) == self.idx;
+                    if first {
+                        assert_eq!(self.b_hedge.position(), -d(SIZE));
+                        if self.inject {
+                            self.b_hedge.set_position(Decimal::ZERO);
+                        }
+                        e.first.get_or_insert_with(Instant::now);
+                        e.first_attempts += 1;
+                    } else {
+                        e.second.get_or_insert_with(Instant::now);
                     }
-                    e.first.get_or_insert_with(Instant::now);
-                    e.first_attempts += 1;
-                }
-                (1, OrderTimeInForce::PostOnly) => {
-                    e.second.get_or_insert_with(Instant::now);
+                    self.sim.push_outcome(SimOrderOutcome::RestUntilCanceled {
+                        fill_on_cancel_ratio: if first && !self.inject {
+                            Decimal::ZERO
+                        } else {
+                            Decimal::ONE
+                        },
+                    });
                 }
                 (B, OrderTimeInForce::Ioc) if req.reduce_only => {
                     e.reduce.get_or_insert_with(Instant::now);
@@ -99,12 +117,11 @@ impl VenuePort for LoopLeg {
         self.sim.cancel_all().await
     }
     async fn cancel_order(&self, id: &str, oid: Option<&str>) -> Result<()> {
-        if self.is_primary && self.idx == 0 {
-            self.events
-                .lock()
-                .unwrap()
-                .cancel
-                .get_or_insert_with(Instant::now);
+        if self.is_primary {
+            let mut e = self.events.lock().unwrap();
+            if e.first_slot == Some(self.idx) {
+                e.cancel.get_or_insert_with(Instant::now);
+            }
         }
         self.sim.cancel_order(id, oid).await
     }
@@ -123,23 +140,12 @@ async fn run_serial_handoff(inject: bool, stale: bool) -> Result<()> {
     let shutdown = ShutdownLatch::new();
     let events = Arc::new(Mutex::new(Events::default()));
     let mut pairs = Vec::new();
-    let now = SystemClock.now_unix_ms();
     for (idx, (coord, p, h)) in portfolio.into_iter().enumerate() {
         let mut cfg = coord.config().clone();
         if idx < 2 {
             cfg.passive_exit_wait_ms = if stale { 3500 } else { 60 };
-            p.sim.set_book(mk_book(now, "100.005", "100.025"));
-            h.sim.set_book(mk_book(now, "99.99", "100.00"));
-            p.sim.push_outcome(SimOrderOutcome::RestUntilCanceled {
-                fill_on_cancel_ratio: if !inject && idx == 0 {
-                    Decimal::ZERO
-                } else {
-                    Decimal::ONE
-                },
-            });
-        } else {
-            p.sim.set_book(mk_book(now, "100.00", "100.02"));
-            h.sim.set_book(mk_book(now, "100.00", "100.02"));
+            p.sim.set_book(mk_book(T0, "100.005", "100.025"));
+            h.sim.set_book(mk_book(T0, "99.99", "100.00"));
         }
         let leg = |sim, is_primary| LoopLeg {
             sim,
@@ -182,36 +188,27 @@ async fn run_serial_handoff(inject: bool, stale: bool) -> Result<()> {
     assert!(report.all_clean_shutdown_verified);
     let e = events.lock().unwrap();
     assert_eq!(e.first_attempts, 1, "A0 was revisited before A1: {e:?}");
+    assert!(
+        e.first.is_some() && e.cancel >= e.first && e.second >= e.cancel,
+        "{e:?}"
+    );
     if !inject {
         assert!(e.second > e.first);
         assert!(e.reduce.is_none());
         return Ok(());
     }
-    let elapsed = |t: Option<Instant>| {
-        t.unwrap_or_else(|| panic!("missing milestone: {e:?}"))
-            .duration_since(e.first.unwrap())
-            .as_micros()
-    };
-    let timeline = [
-        elapsed(e.discovered),
-        elapsed(e.confirmed),
-        elapsed(e.reduce),
-        elapsed(e.second),
-    ];
-    assert!(elapsed(e.cancel) <= timeline[0]);
-    if stale {
-        assert!(
-            elapsed(e.cancel) < 3_500_000,
-            "must yield before ordinary 3500 ms expiry"
-        );
-    }
-    eprintln!(
-        "stale={stale} relative to A0 submission (µs), B read1/read2/reduce, A1 submission: {timeline:?}"
-    );
+    let first = e.first.unwrap();
+    let timeline = [e.cancel, e.discovered, e.confirmed, e.reduce, e.second]
+        .map(|t| t.unwrap_or_else(|| panic!("missing milestone: {e:?}")));
     assert!(
-        timeline.windows(2).all(|pair| pair[0] <= pair[1]),
-        "periodic sweep due during A0, yet next passive order preceded urgent reduction: {timeline:?}"
+        timeline.is_sorted(),
+        "passive exit preceded urgent reduction: {e:?}"
     );
+    if stale {
+        assert!(timeline[0] - first < Duration::from_millis(3500));
+    }
+    let micros = timeline.map(|t| (t - first).as_micros());
+    eprintln!("stale={stale} from first ALO (µs), cancel/read1/read2/reduce/second: {micros:?}");
     Ok(())
 }
 
