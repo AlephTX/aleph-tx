@@ -263,24 +263,35 @@ impl HyperliquidWsExecSession {
                 "Hyperliquid WS submit queue failed: {err:#}"
             )));
         }
+        let weight_items = expected.max(1);
+        let mut weight_recorded = false;
 
         let deadline = tokio::time::Instant::now() + self.submit_timeout;
         let mut assigned: Option<(u64, u64)> = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
+                if !weight_recorded {
+                    trading.record_live_action_weight(weight_items);
+                }
                 return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
                     "Hyperliquid WS post reply timeout"
                 )));
             }
             match tokio::time::timeout(deadline - now, self.rx.recv()).await {
                 Err(_) => {
+                    if !weight_recorded {
+                        trading.record_live_action_weight(weight_items);
+                    }
                     return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
                         "Hyperliquid WS post reply timeout"
                     )));
                 }
                 Ok(None) => {
                     self.connected = false;
+                    if !weight_recorded {
+                        trading.record_live_action_weight(weight_items);
+                    }
                     return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
                         "Hyperliquid WS event channel closed"
                     )));
@@ -299,6 +310,10 @@ impl HyperliquidWsExecSession {
                     } => {
                         if ev_trace[0] == token && assigned.is_none() {
                             assigned = Some((connection_epoch, id));
+                            if !weight_recorded {
+                                trading.record_live_action_weight(weight_items);
+                                weight_recorded = true;
+                            }
                             if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock)
                                 && let Some(ns) = c.monotonic_at(written_at)
                             {
@@ -349,6 +364,13 @@ impl HyperliquidWsExecSession {
                             expected,
                             trading,
                         );
+                        // Pre-wire NotSent falls back to REST which charges its own weight.
+                        if !weight_recorded
+                            && (assigned.is_some()
+                                || !matches!(classified, Err(HlWsSubmitError::NotSent(_))))
+                        {
+                            trading.record_live_action_weight(weight_items);
+                        }
                         if has_ack
                             && !matches!(
                                 classified,

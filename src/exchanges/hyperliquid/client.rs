@@ -742,12 +742,17 @@ impl HyperliquidTrading {
     }
 }
 
+impl HyperliquidTrading {
+    pub(super) fn record_live_action_weight(&self, items: usize) {
+        if self.info.base_url == self.info.network.base_url() {
+            crate::order_budget::rest_load::hl_action(items);
+        }
+    }
+}
+
 impl PreparedSubmission<'_> {
     pub async fn send(self) -> Result<Vec<ExecutionStatus>> {
-        let info = &self.client.info;
-        if info.base_url == info.network.base_url() {
-            crate::order_budget::rest_load::hl_action(self.expected);
-        }
+        self.client.record_live_action_weight(self.expected);
         let response = self
             .client
             .info

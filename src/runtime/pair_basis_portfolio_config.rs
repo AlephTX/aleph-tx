@@ -295,6 +295,23 @@ fn apply_leg_override(
     }
 }
 
+pub(super) fn shm_config(cfg: &PairBasisConfig) -> Option<crate::shm_book::ShmPairFeedConfig> {
+    Some(crate::shm_book::ShmPairFeedConfig {
+        enabled: true,
+        bbo_shm_path: cfg.shm_bbo_path.clone()?,
+        depth_shm_path: cfg.shm_depth_path.clone()?,
+        symbol_id: cfg.primary.shm_symbol_id.or(cfg.hedge.shm_symbol_id)?,
+        primary_exchange_id: cfg
+            .primary
+            .shm_exchange_id
+            .unwrap_or_else(|| cfg.primary.venue.default_shm_exchange_id()),
+        hedge_exchange_id: cfg
+            .hedge
+            .shm_exchange_id
+            .unwrap_or_else(|| cfg.hedge.venue.default_shm_exchange_id()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

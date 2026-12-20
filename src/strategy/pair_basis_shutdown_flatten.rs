@@ -75,37 +75,106 @@ impl PreparedLeg {
     }
 }
 
-async fn prep_leg_for_shutdown<V: VenuePort>(
+enum InitialLegPrep {
+    Done(PreparedLeg),
+    NeedsCancel { unavailable: PreparedLeg },
+}
+
+async fn prep_leg_initial<V: VenuePort>(
     port: &V,
     local_open: bool,
     now_ms: u64,
-) -> PreparedLeg {
-    let snapshot = || port.fetch_account_since(now_ms, super::fresh_monotonic_fence(None));
-    if !local_open {
-        let Ok(st) = snapshot().await else {
-            return PreparedLeg::Unavailable;
+    init_fence: Instant,
+) -> InitialLegPrep {
+    if local_open {
+        return InitialLegPrep::NeedsCancel {
+            unavailable: PreparedLeg::Unavailable,
         };
-        if !st.is_authoritative {
-            return PreparedLeg::Unsafe;
-        }
-        if st.position_qty.is_zero() && st.open_orders_count == 0 {
-            return PreparedLeg::Ready(Decimal::ZERO);
-        }
+    }
+    let Ok(st) = port.fetch_account_since(now_ms, init_fence).await else {
+        return InitialLegPrep::Done(PreparedLeg::Unavailable);
+    };
+    if !st.is_authoritative {
+        return InitialLegPrep::Done(PreparedLeg::Unsafe);
+    }
+    if st.position_qty.is_zero() && st.open_orders_count == 0 {
+        return InitialLegPrep::Done(PreparedLeg::Ready(Decimal::ZERO));
     }
     // Once an unexpected live position or resting order was observed, never
     // replace it with a locally flat position after a failed refresh.
-    let unavailable = if local_open {
-        PreparedLeg::Unavailable
-    } else {
-        PreparedLeg::Unsafe
-    };
-    if port.cancel_all().await.is_err() {
-        return unavailable;
+    InitialLegPrep::NeedsCancel {
+        unavailable: PreparedLeg::Unsafe,
     }
-    match snapshot().await {
-        Ok(st) => PreparedLeg::checked(&st),
-        Err(_) => unavailable,
+}
+
+async fn prep_both_legs_for_shutdown<P: VenuePort, H: VenuePort>(
+    primary: &P,
+    hedge: &H,
+    p_local_open: bool,
+    h_local_open: bool,
+    now_ms: u64,
+    prev_fence: Option<Instant>,
+) -> (PreparedLeg, PreparedLeg, Instant) {
+    let init_fence = super::fresh_monotonic_fence(prev_fence);
+    let (p_init, h_init) = tokio::join!(
+        prep_leg_initial(primary, p_local_open, now_ms, init_fence),
+        prep_leg_initial(hedge, h_local_open, now_ms, init_fence),
+    );
+    let (p_cancel, h_cancel) = tokio::join!(
+        async {
+            match p_init {
+                InitialLegPrep::Done(leg) => Ok(leg),
+                InitialLegPrep::NeedsCancel { unavailable } => {
+                    if primary.cancel_all().await.is_ok() {
+                        Err(unavailable)
+                    } else {
+                        Ok(unavailable)
+                    }
+                }
+            }
+        },
+        async {
+            match h_init {
+                InitialLegPrep::Done(leg) => Ok(leg),
+                InitialLegPrep::NeedsCancel { unavailable } => {
+                    if hedge.cancel_all().await.is_ok() {
+                        Err(unavailable)
+                    } else {
+                        Ok(unavailable)
+                    }
+                }
+            }
+        },
+    );
+    if p_cancel.is_ok() && h_cancel.is_ok() {
+        return (
+            p_cancel.ok().unwrap_or(PreparedLeg::Unavailable),
+            h_cancel.ok().unwrap_or(PreparedLeg::Unavailable),
+            init_fence,
+        );
     }
+    let post_fence = super::fresh_monotonic_fence(Some(init_fence));
+    let (p_final, h_final) = tokio::join!(
+        async {
+            match p_cancel {
+                Ok(leg) => leg,
+                Err(unavailable) => match primary.fetch_account_since(now_ms, post_fence).await {
+                    Ok(st) => PreparedLeg::checked(&st),
+                    Err(_) => unavailable,
+                },
+            }
+        },
+        async {
+            match h_cancel {
+                Ok(leg) => leg,
+                Err(unavailable) => match hedge.fetch_account_since(now_ms, post_fence).await {
+                    Ok(st) => PreparedLeg::checked(&st),
+                    Err(_) => unavailable,
+                },
+            }
+        },
+    );
+    (p_final, h_final, post_fence)
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
@@ -133,23 +202,28 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let p_local_open = !self.core.inv_primary().is_zero();
         let h_local_open = !self.core.inv_hedge().is_zero();
         let start = Instant::now();
-        let prep = async {
-            tokio::join!(
-                prep_leg_for_shutdown(&self.primary, p_local_open, now_ms),
-                prep_leg_for_shutdown(&self.hedge, h_local_open, now_ms),
-            )
-        };
+        let prev_fence = budget.last_fence;
+        let prep = prep_both_legs_for_shutdown(
+            &self.primary,
+            &self.hedge,
+            p_local_open,
+            h_local_open,
+            now_ms,
+            prev_fence,
+        );
         if start >= budget.write_until {
             self.shutdown_state.unverified = true;
             self.halted = true;
             bail!("single pair shutdown prepare deadline");
         }
-        let Ok((p_prep, h_prep)) = tokio::time::timeout_at(budget.write_until.into(), prep).await
+        let Ok((p_prep, h_prep, prep_fence)) =
+            tokio::time::timeout_at(budget.write_until.into(), prep).await
         else {
             self.shutdown_state.unverified = true;
             self.halted = true;
             bail!("single pair shutdown prepare timeout");
         };
+        budget.last_fence = Some(budget.last_fence.map_or(prep_fence, |f| f.max(prep_fence)));
         let now_ms = now_ms.saturating_add(start.elapsed().as_millis() as u64);
         self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget)
             .await
@@ -429,8 +503,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let primary_ready = matches!(pp, Ok(Some(_)));
             match (pp, hp) {
                 (Ok(Some(mut primary)), Ok(Some(mut hedge))) => {
-                    pass.budget
-                        .admit_pair(self.cfg.primary.venue, self.cfg.hedge.venue)?;
+                    if let Err(err) = pass
+                        .budget
+                        .admit_pair(self.cfg.primary.venue, self.cfg.hedge.venue)
+                    {
+                        let (leg, pos, other, plan) = if p.abs() > h.abs() {
+                            (LegRole::Primary, p, h, primary)
+                        } else {
+                            (LegRole::Hedge, h, p, hedge)
+                        };
+                        let excess = safe_single_leg_flatten_qty(pos, other);
+                        if !excess.is_zero() {
+                            let qty = quantize_step_qty(excess, self.leg_spec(leg).step_size)?;
+                            ensure!(qty > Decimal::ZERO, "shutdown excess below reduction step");
+                            self.send_reduction(leg, LegPlan { qty, ..plan }, positions, pass)
+                                .await?;
+                        }
+                        return Err(err);
+                    }
                     // Reject a known impossible hedge before taking down the primary.
                     self.checked_stop_plan(LegRole::Hedge, h, hedge)?;
                     primary.valid_until_ms = primary.valid_until_ms.min(hedge.valid_until_ms);
@@ -448,6 +538,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     };
                     let target = safe_single_leg_flatten_qty(h, against).min(hedge.qty);
                     if !target.is_zero() {
+                        pass.start_hedge();
                         if recovered || pass.now() > hedge.valid_until_ms {
                             let now = pass.now();
                             let book = pass
@@ -468,7 +559,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                                 "hedge excess below reduction step"
                             );
                         }
-                        pass.start_hedge();
                         let (h_full, _) = self
                             .send_reduction(LegRole::Hedge, hedge, positions, pass)
                             .await?;

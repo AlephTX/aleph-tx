@@ -47,6 +47,7 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
         );
     }
     let acct_fence = fresh_monotonic_fence(Some(cancel_fence));
+    budget.last_fence = Some(acct_fence);
     let mut accts = Vec::with_capacity(coords.len());
     for c in coords.iter() {
         accts.push(

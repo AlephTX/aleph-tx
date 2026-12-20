@@ -128,3 +128,52 @@ async fn shutdown_price_expiry_during_prepare_or_normal_ack() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn shutdown_hedge_reprice_uses_standby_budget_after_slow_leg1_proof() -> Result<()> {
+    // Leg-1 proof consumes ~680 ms of its 750 ms half; Leg-2 reprice takes 160 ms.
+    // Releasing standby before repricing keeps Leg-2 from timing out and stranding naked exposure.
+    let (cfg, p, h) = matched_pair()?;
+    p.set_position(Decimal::new(3, 1));
+    h.set_position(Decimal::new(-3, 1));
+    let mut c = PairBasisCoordinator::new(
+        cfg,
+        lose(&p, &h, "slow_proof"),
+        lose(&h, &p, "slow_reprice"),
+        400.,
+        20_000,
+        None,
+    )?;
+    let mut budget = ShutdownBudget::new(Instant::now());
+    c.flatten_for_shutdown_in(T, &mut budget).await?;
+    assert_eq!(p.submitted_orders().len(), 1);
+    assert_eq!(h.submitted_orders().len(), 1);
+    assert_eq!(h.book_queries(), 2);
+    assert_eq!((p.position(), h.position()), (Decimal::ZERO, Decimal::ZERO));
+    c.verify_clean_shutdown(T + 1_000).await
+}
+
+#[tokio::test]
+async fn shutdown_single_leg_probe_respects_final_sweep_reserve() -> Result<()> {
+    for (recent, expect_ok) in [((1073, 1333), false), ((900, 900), true)] {
+        let (cfg, p, h) = matched_pair()?;
+        p.set_position(Decimal::new(3, 1));
+        h.set_position(Decimal::ZERO);
+        let mut c =
+            PairBasisCoordinator::new(cfg, lose(&p, &h, "ok"), h.clone(), 400., 20_000, None)?;
+        let mut budget = ShutdownBudget::new(Instant::now());
+        budget.set_recent_load(recent);
+        let res = c.flatten_for_shutdown_in(T, &mut budget).await;
+        assert_eq!(res.is_ok(), expect_ok, "recent={recent:?}: {res:?}");
+        if !expect_ok {
+            assert!(
+                format!("{:#}", res.unwrap_err()).contains("insufficient recent REST headroom")
+            );
+            assert_eq!(p.account_queries(), 2);
+        } else {
+            assert_eq!(p.position(), Decimal::ZERO);
+            c.verify_clean_shutdown(T + 1).await?;
+        }
+    }
+    Ok(())
+}

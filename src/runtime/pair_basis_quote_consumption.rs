@@ -90,7 +90,11 @@ impl Consumption {
         Self {
             version: 1,
             invocation: invocation
-                .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                .filter(|v| {
+                    v.len() == 32
+                        && v.bytes().all(|b| b.is_ascii_hexdigit())
+                        && v.bytes().any(|b| b != b'0')
+                })
                 .map(|v| hex::encode(Sha256::digest(v.to_ascii_lowercase()))),
             legs: slots.len() * 2,
             rest_legs,
@@ -155,6 +159,11 @@ mod tests {
         assert_eq!(
             manifest.invocation.as_deref(),
             Some("cc75443d8979fe5cdbdf2de55b822ec8b63bc55348c2e451b46b19f4746885ca")
+        );
+        assert!(
+            Consumption::capture(&slots, Some("00000000000000000000000000000000"))
+                .invocation
+                .is_none()
         );
         slots.reverse();
         let reversed = Consumption::capture(&slots, Some("1234567890abcdef1234567890abcdef"));

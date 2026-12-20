@@ -224,6 +224,7 @@ impl HyperliquidTrading {
         err_label: &'static str,
     ) -> Result<()> {
         let prepared = self.prepare(action, "default", 0, None).await?;
+        self.record_live_action_weight(1);
         let unc = |e: reqwest::Error| SubmissionError::Uncertain(e.to_string());
         let response = prepared
             .client

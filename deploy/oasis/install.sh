@@ -32,21 +32,26 @@ source "$script_dir/release-state.sh"
 generate_release_sha256sums() {
   local rel_dir=$1
   local -a targets=()
-  local entry rel_path
+  local entry base
   if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" ]]; then
     printf 'Invalid release bin directory in %s\n' "$rel_dir" >&2
     return 1
   fi
-  for entry in "$rel_dir"/bin/*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    if [[ -L "$entry" || ! -f "$entry" ]]; then
-      printf 'Non-regular or symlinked release binary: %s\n' "$entry" >&2
+  while IFS= read -r -d '' entry; do
+    base="${entry#"$rel_dir/bin/"}"
+    if [[ ! "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$base" == *$'\n'* || "$base" == *".."* || -L "$entry" || ! -f "$entry" ]]; then
+      printf 'Invalid, hidden, non-regular, or symlinked release binary: %s\n' "$entry" >&2
       return 1
     fi
-  done
-  while IFS= read -r rel_path; do
-    targets+=("$rel_path")
-  done < <(cd "$rel_dir" && LC_ALL=C find bin -maxdepth 1 -type f -print | LC_ALL=C sort)
+    targets+=("bin/$base")
+  done < <(LC_ALL=C find "$rel_dir/bin" -maxdepth 1 -mindepth 1 -print0)
+  if [[ ${#targets[@]} -gt 0 ]]; then
+    local -a sorted_targets=()
+    while IFS= read -r entry; do
+      [[ -n "$entry" ]] && sorted_targets+=("$entry")
+    done < <(printf '%s\n' "${targets[@]}" | LC_ALL=C sort)
+    targets=("${sorted_targets[@]}")
+  fi
   if [[ -L "$rel_dir/lib" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
     printf 'Missing or symlinked native signer in %s/lib\n' "$rel_dir" >&2
     return 1
@@ -74,13 +79,25 @@ verify_release_ldd() {
     return 1
   fi
   local -a check_targets=()
-  local bin_path ldd_out ldd_rc
-  for bin_path in "$rel_dir"/bin/*; do
-    [[ -e "$bin_path" || -L "$bin_path" ]] || continue
+  local bin_path base ldd_out ldd_rc
+  if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" ]]; then
+    printf 'ldd check failed: missing or symlinked bin directory in %s\n' "$rel_dir" >&2
+    return 1
+  fi
+  while IFS= read -r -d '' bin_path; do
+    base="${bin_path#"$rel_dir/bin/"}"
+    if [[ ! "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$base" == *$'\n'* || "$base" == *".."* || -L "$bin_path" || ! -f "$bin_path" ]]; then
+      printf 'ldd check failed: invalid, hidden, non-regular, or symlinked target %s\n' "$bin_path" >&2
+      return 1
+    fi
     check_targets+=("$bin_path")
-  done
+  done < <(LC_ALL=C find "$rel_dir/bin" -maxdepth 1 -mindepth 1 -print0)
   if [[ -e "$rel_dir/lib/lighter-signer-linux-amd64.so" || -L "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
     check_targets+=("$rel_dir/lib/lighter-signer-linux-amd64.so")
+  fi
+  if [[ ${#check_targets[@]} -eq 0 ]]; then
+    printf 'ldd check failed: no binaries or signer found in %s\n' "$rel_dir" >&2
+    return 1
   fi
   for bin_path in "${check_targets[@]}"; do
     if [[ -L "$bin_path" || ! -f "$bin_path" ]]; then

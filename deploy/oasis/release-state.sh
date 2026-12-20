@@ -73,8 +73,8 @@ sha256_check() {
 verify_release_sha256sums() {
   local rel_dir=$1
   local sums_path="$rel_dir/SHA256SUMS"
-  local -a required_bins=(feeder-app perp-capture arcus_xyz_basis entropy_lighter_basis
-    arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm)
+  local -a required_bins=(feeder-app perp-capture cross_venue lighter_inventory_mm)
+  local -a manifest_bins=(arcus_xyz_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover)
   local layout=current
   if [[ "${2:-}" == archive ]]; then
     # Binary manifests predate pair_basis. A later systemd-SHA256SUMS
@@ -99,33 +99,29 @@ else:
 ' "$rel_dir") || return 1
   fi
   case "$layout" in
-    current) required_bins+=(pair_basis lighter_queue_mm) ;;
-    queue) required_bins+=(lighter_queue_mm) ;;
+    current) required_bins+=("${manifest_bins[@]}" pair_basis lighter_queue_mm) ;;
+    queue) required_bins+=("${manifest_bins[@]}" lighter_queue_mm) ;;
     early)
-      # Before b4cd4823 there was no binary manifest. If present, always
-      # verify the entire manifest, including all additional binaries.
-      if [[ ! -e "$sums_path" && ! -L "$sums_path" ]]; then return 0; fi ;;
+      if [[ -e "$sums_path" || -L "$sums_path" ]]; then
+        required_bins+=("${manifest_bins[@]}")
+      fi
+      ;;
     *) return 1 ;;
   esac
-  if [[ -L "$sums_path" || ! -f "$sums_path" || ! -s "$sums_path" ]]; then
-    printf 'Missing, symlinked, or empty SHA256SUMS in %s\n' "$rel_dir" >&2
-    return 1
-  fi
   if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" || -L "$rel_dir/lib" || ! -d "$rel_dir/lib" ]]; then
     printf 'Missing or symlinked release bin/lib directory in %s\n' "$rel_dir" >&2
     return 1
   fi
   local entry base
   local -a expected_targets=()
-  for entry in "$rel_dir"/bin/*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    if [[ -L "$entry" || ! -f "$entry" ]]; then
-      printf 'SHA256SUMS verification failed: non-regular or symlinked binary %s\n' "$entry" >&2
+  while IFS= read -r -d '' entry; do
+    base="${entry#"$rel_dir/bin/"}"
+    if [[ ! "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$base" == *$'\n'* || "$base" == *".."* || -L "$entry" || ! -f "$entry" ]]; then
+      printf 'SHA256SUMS verification failed: invalid, hidden, non-regular, or symlinked binary %s\n' "$entry" >&2
       return 1
     fi
-    base=$(basename -- "$entry")
     expected_targets+=("bin/$base")
-  done
+  done < <(LC_ALL=C find "$rel_dir/bin" -maxdepth 1 -mindepth 1 -print0)
   if [[ ${#expected_targets[@]} -eq 0 ]]; then
     printf 'SHA256SUMS verification failed: no binaries in %s/bin\n' "$rel_dir" >&2
     return 1
@@ -142,6 +138,15 @@ else:
     return 1
   fi
   expected_targets+=("lib/lighter-signer-linux-amd64.so")
+  if [[ "$layout" == early && ! -e "$sums_path" && ! -L "$sums_path" ]]; then
+    # Before b4cd4823 there was no binary manifest. Core bin/lib integrity above
+    # still applies; when SHA256SUMS is present, verify every entry below.
+    return 0
+  fi
+  if [[ -L "$sums_path" || ! -f "$sums_path" || ! -s "$sums_path" ]]; then
+    printf 'Missing, symlinked, or empty SHA256SUMS in %s\n' "$rel_dir" >&2
+    return 1
+  fi
 
   local expected_sorted listed_raw listed_sorted listed_unique line fname
   expected_sorted=$(printf '%s\n' "${expected_targets[@]}" | LC_ALL=C sort)

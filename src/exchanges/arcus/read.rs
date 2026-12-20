@@ -52,18 +52,36 @@ impl ArcusInfo {
         client.execute(request).await
     }
 
+    async fn read_once_get(builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let (client, request) = builder.build_split();
+        let request = request?;
+        anyhow::ensure!(
+            request.method() == reqwest::Method::GET,
+            "send_read_only_get refuses non-GET method {}",
+            request.method()
+        );
+        if request.url().scheme() == "https" {
+            rest_load::arcus(weight(request.url().path()));
+        }
+        Ok(client.execute(request).await?)
+    }
+
     /// Execute a strictly read-only GET request, retrying AT MOST ONCE if an already-pooled
     /// connection was gracefully recycled (e.g. HTTP/2 `GOAWAY(NO_ERROR)`) before a response.
     pub(in crate::exchanges) async fn send_read_only_get(
         &self,
         mut build: impl FnMut() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        match Self::read_once(build()).await {
+        match Self::read_once_get(build()).await {
             Ok(resp) => Ok(resp),
-            Err(err) if is_retryable_stale_connection_error(&err) => {
-                Ok(Self::read_once(build()).await?)
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(is_retryable_stale_connection_error) =>
+            {
+                Self::read_once_get(build()).await
             }
-            Err(err) => Err(err.into()),
+            Err(err) => Err(err),
         }
     }
 }
@@ -81,4 +99,13 @@ fn arcus_read_weights_charge_bounded_list_pages() {
     ] {
         assert_eq!(weight(path), cost);
     }
+}
+
+#[tokio::test]
+async fn send_read_only_get_refuses_non_get_method() {
+    let client = reqwest::Client::new();
+    let err = ArcusInfo::read_once_get(client.post("http://127.0.0.1:9/v1/order"))
+        .await
+        .expect_err("POST must be refused by read_once_get");
+    assert!(format!("{err:#}").contains("refuses non-GET method POST"));
 }

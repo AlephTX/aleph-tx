@@ -28,6 +28,9 @@ impl VenuePort for LostReply {
         if self.fault == "book_429" {
             bail!("synthetic HTTP 429");
         }
+        if self.fault == "slow_reprice" && self.inner.book_queries() >= 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        }
         self.inner.fetch_book(now).await
     }
     async fn fetch_account(&self, now: u64) -> Result<VenueAccountState> {
@@ -65,7 +68,7 @@ impl VenuePort for LostReply {
         let mut ack = self.inner.submit_order(req).await?;
         *self.response.lock().unwrap() = Some(ack.clone());
         match self.fault {
-            "normal" => return Ok(ack),
+            "normal" | "slow_reprice" => return Ok(ack),
             "slow_ack" | "slow_stale" => {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 if self.fault == "slow_ack" {
@@ -147,6 +150,7 @@ impl VenuePort for LostReply {
             "oid" => actual.exchange_order_id = None,
             "over" => actual.filled_qty += Decimal::ONE,
             "not_terminal" => actual.status = VenueOrderStatus::Resting,
+            "slow_proof" => tokio::time::sleep(std::time::Duration::from_millis(680)).await,
             _ => (),
         }
         Ok(RecoveryLookup::Terminal(actual))

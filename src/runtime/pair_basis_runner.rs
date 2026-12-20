@@ -425,7 +425,7 @@ where
     } else {
         tokio::time::timeout_at(
             budget.verify_until.into(),
-            coord.verify_clean_shutdown(clock.now_unix_ms()),
+            coord.verify_clean_shutdown_since(clock.now_unix_ms(), budget.last_fence),
         )
         .await
         .context("shutdown verification deadline")

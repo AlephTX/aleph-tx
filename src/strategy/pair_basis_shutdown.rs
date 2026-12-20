@@ -449,7 +449,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// Never reuses cached zero state: requires FRESH authoritative account queries from BOTH
     /// venues proving zero open orders, zero position, and zero unresolved journal intents.
     pub async fn verify_clean_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        let fence = fresh_monotonic_fence(None);
+        self.verify_clean_shutdown_since(now_ms, None).await
+    }
+
+    pub(crate) async fn verify_clean_shutdown_since(
+        &mut self,
+        now_ms: u64,
+        prev_fence: Option<Instant>,
+    ) -> Result<()> {
+        let fence = fresh_monotonic_fence(prev_fence);
         let cancels = self.cancel_orders_for_shutdown(now_ms, Some(fence)).await;
         let accts = self
             .fetch_accounts_for_shutdown(now_ms, Some(fresh_monotonic_fence(Some(fence))))

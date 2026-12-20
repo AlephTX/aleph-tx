@@ -92,24 +92,51 @@ pub(crate) struct ShutdownBudget {
     remaining: Duration,
     reads: Reads,
     pub(crate) last_fence: Option<Instant>,
+    #[cfg(test)]
+    recent_override: Option<(u32, u32)>,
 }
 impl ShutdownBudget {
+    // Core and both HIP-3 DEXes (including list + account) plus unified spot.
+    const HL_SWEEP_RESERVE: u32 = 3 * (20 + 22) + 2;
+    // Arcus final cancel list + account + positions (each can retry once).
+    const ARCUS_SWEEP_RESERVE: u32 = 2
+        * (2 * ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX
+            + ARCUS_IP_WEIGHT_ACCOUNT
+            + ARCUS_IP_WEIGHT_POSITIONS);
+
     /// A separate admission check on actual adapter traffic. The per-stop
     /// proof cap alone could spend the same quota as a recent account sweep.
     /// Leave room for the final shared cancel list, account verification and
     /// the current pair's ordinary dispatch before spending recovery weight.
     fn fits_recent(cost: Reads, (hl, arcus): (u32, u32)) -> bool {
-        // Core and both HIP-3 DEXes (including list + account), unified spot,
-        // and two single actions. Arcus list + account can each retry once;
-        // the ordinary IOC receipt path polls up to six times per leg.
-        const HL_FINISH: u32 = 3 * (20 + 22) + 2 + 2;
-        const ARCUS_FINISH: u32 = 2
-            * (2 * ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX
-                + ARCUS_IP_WEIGHT_ACCOUNT
-                + ARCUS_IP_WEIGHT_POSITIONS)
-            + 2 * 6 * 2 * ARCUS_IP_WEIGHT_ORDER;
+        // Reserve two single HL actions and up to six Arcus IOC polls per leg
+        // (with one retry each) on top of the final cancel/verify sweep.
+        const HL_FINISH: u32 = ShutdownBudget::HL_SWEEP_RESERVE + 2;
+        const ARCUS_FINISH: u32 =
+            ShutdownBudget::ARCUS_SWEEP_RESERVE + 2 * 6 * 2 * ARCUS_IP_WEIGHT_ORDER;
         (cost.hl == 0 || hl.saturating_add(cost.hl) <= 1200 - HL_FINISH)
             && (cost.arcus == 0 || arcus.saturating_add(cost.arcus) <= 1500 - ARCUS_FINISH)
+    }
+
+    /// Guard every live proof probe (including single-leg and excess-only
+    /// reductions that bypass `admit_pair`) from spending the final sweep reserve.
+    fn fits_recent_probe(cost: Reads, (hl, arcus): (u32, u32)) -> bool {
+        (cost.hl == 0 || hl.saturating_add(cost.hl) <= 1200 - Self::HL_SWEEP_RESERVE)
+            && (cost.arcus == 0
+                || arcus.saturating_add(cost.arcus) <= 1500 - Self::ARCUS_SWEEP_RESERVE)
+    }
+
+    fn recent_load(&self) -> (u32, u32) {
+        #[cfg(test)]
+        if let Some(load) = self.recent_override {
+            return load;
+        }
+        crate::order_budget::rest_load::recent()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recent_load(&mut self, load: (u32, u32)) {
+        self.recent_override = Some(load);
     }
 
     pub(crate) fn new(start: Instant) -> Self {
@@ -119,6 +146,8 @@ impl ShutdownBudget {
             remaining: TOTAL,
             reads: Reads::LIMIT,
             last_fence: None,
+            #[cfg(test)]
+            recent_override: None,
         }
     }
     pub(super) fn begin_slot(&self) -> Duration {
@@ -136,7 +165,7 @@ impl ShutdownBudget {
             "insufficient shutdown read budget for paired reduction"
         );
         ensure!(
-            Self::fits_recent(cost, crate::order_budget::rest_load::recent()),
+            Self::fits_recent(cost, self.recent_load()),
             "insufficient recent REST headroom for paired reduction"
         );
         Ok(())
@@ -174,6 +203,10 @@ impl ShutdownBudget {
         let limit = self.write_until.min(start + (*slot).min(self.remaining));
         ensure!(start < limit, "shutdown proof budget exhausted");
         ensure!(self.reads.covers(cost), "shutdown read budget exhausted");
+        ensure!(
+            Self::fits_recent_probe(cost, self.recent_load()),
+            "insufficient recent REST headroom for shutdown proof"
+        );
         self.reads.hl -= cost.hl;
         self.reads.arcus -= cost.arcus;
         let result = tokio::time::timeout_at(limit.into(), work).await;
@@ -213,6 +246,17 @@ mod tests {
         assert!(!ShutdownBudget::fits_recent(cross, (979, 862)));
         assert!(!ShutdownBudget::fits_recent(cross, (978, 863)));
         assert!(!ShutdownBudget::fits_recent(cross, (0, u32::MAX)));
+    }
+    #[test]
+    fn probe_recent_load_preserves_final_sweep_reserve() {
+        let hl = Reads { hl: 1, arcus: 0 };
+        let arcus = Reads { hl: 0, arcus: 1 };
+        assert!(ShutdownBudget::fits_recent_probe(hl, (1071, 1500)));
+        assert!(!ShutdownBudget::fits_recent_probe(hl, (1072, 0)));
+        assert!(ShutdownBudget::fits_recent_probe(arcus, (1200, 1331)));
+        assert!(!ShutdownBudget::fits_recent_probe(arcus, (0, 1332)));
+        assert!(!ShutdownBudget::fits_recent_probe(hl, (u32::MAX, 0)));
+        assert!(!ShutdownBudget::fits_recent_probe(arcus, (0, u32::MAX)));
     }
     #[tokio::test]
     async fn timeout_charges_other_slots_and_reserves_verification_time() {

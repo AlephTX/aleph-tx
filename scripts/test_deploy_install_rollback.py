@@ -222,6 +222,7 @@ else:
             legacy_rel = "20261202-aaaaaaaaaaaa"
             legacy_dir = p["opt_root"] / "releases" / legacy_rel
             legacy_dir.mkdir(parents=True)
+            self._seed_early_payload(legacy_dir)
             (legacy_dir / "release.json").write_text(json.dumps({"id": legacy_rel}) + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(legacy_dir)
             legacy_unit = p["systemd_dir"] / "aleph-tx-monitor.service"
@@ -277,6 +278,7 @@ else:
                     encoding="utf-8",
                 )
             (good_dir / ".verified").write_text(good_rel + "\n", encoding="utf-8")
+            self._seed_early_payload(good_dir)
             (good_dir / "release.json").write_text(json.dumps({"id": good_rel}) + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(good_dir)
 
@@ -406,6 +408,13 @@ else:
             self.assertEqual(rb_explicit_ok.returncode, 0, msg=rb_explicit_ok.stderr)
             self.assertIn(f"target={good_dir}", rb_explicit_ok.stdout)
 
+    def _seed_early_payload(self, rel_dir: Path) -> None:
+        (rel_dir / "bin").mkdir(parents=True, exist_ok=True)
+        for name in ("feeder-app", "perp-capture", "cross_venue", "lighter_inventory_mm"):
+            (rel_dir / "bin" / name).write_bytes(b"#!/bin/sh\n")
+        (rel_dir / "lib").mkdir(parents=True, exist_ok=True)
+        (rel_dir / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
+
     def _install(self, p, env, release, sha="b"):
         return subprocess.run(
             ["bash", str(p["repo"] / "deploy/oasis/install.sh"), release, sha * 64, "c" * 12],
@@ -424,6 +433,7 @@ else:
                 parent = "failed-releases" if mode == "archived_current" else "releases"
                 current = p["opt_root"] / parent / current_id
                 (current / "systemd").mkdir(parents=True)
+                self._seed_early_payload(current)
                 (current / "release.json").write_text(json.dumps({"id": current_id}))
                 (p["opt_root"] / "current").symlink_to(current)
                 for unit in ("aleph-tx-feeder.service", "aleph-tx-monitor.service"):
@@ -1328,6 +1338,7 @@ sys.exit(0)
             (dir_anc / "systemd" / "aleph-tx-feeder.service").write_text("# ancient feeder\n", encoding="utf-8")
             (dir_anc / "systemd" / "aleph-tx-monitor.service").write_text("# ancient monitor\n", encoding="utf-8")
             (dir_anc / "release.json").write_text(json.dumps({"id": r_ancient}) + "\n", encoding="utf-8")
+            self._seed_early_payload(dir_anc)
             (dir_anc / ".verified").write_text(r_ancient + "\n", encoding="utf-8")
             feeder_before_anc = (sysd / "aleph-tx-feeder.service").read_bytes()
             for args in (["--dry-run", r_ancient], [r_ancient]):
@@ -1747,6 +1758,7 @@ sys.exit(0)
                 (dir_pre / "systemd" / u).write_text(body, encoding="utf-8")
                 (sysd / u).write_text(body, encoding="utf-8")
             (dir_pre / "release.json").write_text(json.dumps({"id": r_pre}) + "\n", encoding="utf-8")
+            self._seed_early_payload(dir_pre)
             (dir_pre / ".verified").write_text(r_pre + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(dir_pre)
 
@@ -1785,6 +1797,7 @@ sys.exit(0)
                 (pb["systemd_dir"] / "aleph-tx-feeder.service").write_text("# feeder drifted\n", encoding="utf-8")
                 (pb["systemd_dir"] / "aleph-tx-monitor.service").write_text("# monitor archived\n", encoding="utf-8")
                 (dir_d / "release.json").write_text(json.dumps({"id": r_drift}) + "\n", encoding="utf-8")
+                self._seed_early_payload(dir_d)
                 (dir_d / ".verified").write_text(r_drift + "\n", encoding="utf-8")
                 (pb["opt_root"] / "current").symlink_to(dir_d)
                 (pb["etc_dir"] / "monitor.env").unlink()
@@ -1824,6 +1837,7 @@ sys.exit(0)
                 (pc["systemd_dir"] / "aleph-tx-arcus-xyz.service").write_bytes(b"")
                 (pc["runtime_systemd_dir"] / "aleph-tx-pair-basis.service").symlink_to("/dev/null")
                 (dir_m / "release.json").write_text(json.dumps({"id": r_masked}) + "\n", encoding="utf-8")
+                self._seed_early_payload(dir_m)
                 (dir_m / ".verified").write_text(r_masked + "\n", encoding="utf-8")
                 (pc["opt_root"] / "current").symlink_to(dir_m)
 
@@ -1910,6 +1924,67 @@ sys.exit(0)
                 self.assertNotEqual(inc_res.returncode, 0)
                 self.assertIn("cannot be resumed", inc_res.stderr)
                 self.assertTrue((p2["opt_root"] / ".pending_install").is_file())
+
+    def test_early_archive_payload_and_hidden_bin_dotfiles_fail_closed(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "0"
+
+            r1 = "20261203-aaaaaaaaaaaa"
+            self.assertEqual(self._install(p, env, r1, sha="a").returncode, 0)
+            rel1 = p["opt_root"] / "releases" / r1
+
+            # Hidden dotfile placed inside bin/ MUST fail verify_release_sha256sums on upgrade.
+            hidden = rel1 / "bin" / ".evil"
+            hidden.write_bytes(b"#!/bin/sh\n")
+            up_hidden = self._install(p, env, "20261204-bbbbbbbbbbbb", sha="b")
+            self.assertNotEqual(up_hidden.returncode, 0)
+            self.assertIn("hidden, non-regular, or symlinked binary", up_hidden.stderr)
+            hidden.unlink()
+
+            # Pre-manifest early archive without SHA256SUMS MUST still verify bin/, lib/,
+            # core binaries, signer, and absence of hidden dotfiles.
+            r_early = "20261201-eeeeeeeeeeee"
+            early_dir = p["opt_root"] / "releases" / r_early
+            (early_dir / "systemd").mkdir(parents=True)
+            (early_dir / "systemd" / "aleph-tx-feeder.service").write_text("# feeder\n", encoding="utf-8")
+            (early_dir / "systemd" / "aleph-tx-monitor.service").write_text("# monitor\n", encoding="utf-8")
+            (early_dir / "release.json").write_text(json.dumps({"id": r_early}) + "\n", encoding="utf-8")
+            (early_dir / ".verified").write_text(r_early + "\n", encoding="utf-8")
+
+            def run_verify() -> subprocess.CompletedProcess[str]:
+                cmd = (
+                    f'set -euo pipefail; python_bin="{sys.executable}"; '
+                    f'source "{p["repo"] / "deploy/oasis/release-state.sh"}"; '
+                    f'verify_release_sha256sums "{early_dir}" archive'
+                )
+                return subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, check=False)
+
+            self.assertNotEqual(run_verify().returncode, 0)  # missing bin/lib
+            self._seed_early_payload(early_dir)
+            self.assertEqual(run_verify().returncode, 0)
+            (early_dir / "bin" / "feeder-app").unlink()
+            self.assertNotEqual(run_verify().returncode, 0)
+            (early_dir / "bin" / "feeder-app").write_bytes(b"#!/bin/sh\n")
+            (early_dir / "lib" / "lighter-signer-linux-amd64.so").unlink()
+            self.assertNotEqual(run_verify().returncode, 0)
+            (early_dir / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
+            (early_dir / "bin" / ".hidden").write_bytes(b"#!/bin/sh\n")
+            self.assertNotEqual(run_verify().returncode, 0)
+            (early_dir / "bin" / ".hidden").unlink()
+            # Embedded newline or space in bin/ entry MUST also fail closed (no find -print split bypass).
+            nl_symlink = early_dir / "bin" / "feeder-app\n"
+            nl_symlink.symlink_to("/dev/null")
+            self.assertNotEqual(run_verify().returncode, 0)
+            nl_symlink.unlink()
+            space_bin = early_dir / "bin" / "foo bar"
+            space_bin.write_bytes(b"#!/bin/sh\n")
+            self.assertNotEqual(run_verify().returncode, 0)
+            space_bin.unlink()
+            self.assertEqual(run_verify().returncode, 0)
 
 
 if __name__ == "__main__":

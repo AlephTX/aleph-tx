@@ -48,7 +48,6 @@ use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, 
 use crate::runtime::venue_port::live::{
     LiveVenuePort, connect_live_port, load_env_files, validate_live_ports_hl_safety,
 };
-use crate::shm_book::ShmPairFeedConfig;
 use crate::strategy::pair_basis::{
     FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
     PairStepOutcome,
@@ -57,6 +56,7 @@ use aleph_domain::{Clock, JournalNs, SystemClock};
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use config::sanitize_id;
+use config::shm_config;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -65,23 +65,6 @@ const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
 const MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES: u32 = 14;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
-
-fn shm_config(cfg: &PairBasisConfig) -> Option<ShmPairFeedConfig> {
-    Some(ShmPairFeedConfig {
-        enabled: true,
-        bbo_shm_path: cfg.shm_bbo_path.clone()?,
-        depth_shm_path: cfg.shm_depth_path.clone()?,
-        symbol_id: cfg.primary.shm_symbol_id.or(cfg.hedge.shm_symbol_id)?,
-        primary_exchange_id: cfg
-            .primary
-            .shm_exchange_id
-            .unwrap_or_else(|| cfg.primary.venue.default_shm_exchange_id()),
-        hedge_exchange_id: cfg
-            .hedge
-            .shm_exchange_id
-            .unwrap_or_else(|| cfg.hedge.venue.default_shm_exchange_id()),
-    })
-}
 
 pub(crate) fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
     let Some(shm_cfg) = shm_config(cfg) else {
@@ -515,6 +498,12 @@ where
             match step {
                 Ok(outcome) => {
                     telemetry.record_step_outcome(&coords[idx], &outcome);
+                    if matches!(&outcome, PairStepOutcome::Hold { reason } if reason == "reconcile_due")
+                    {
+                        visited[idx] = false;
+                        yield_to_sweep = true;
+                        break;
+                    }
                     if coords[idx].is_halted() {
                         halted_reason = Some(format!(
                             "coordinator_halted:{}",
@@ -634,7 +623,12 @@ where
             telemetry.log_heartbeat(portfolio_id, draining, &coords);
         }
         telemetry.maybe_emit_snapshot(&coords);
-        if !yield_to_sweep && !sweep_active && !any_confirmed_residual {
+        if !yield_to_sweep
+            && !sweep_active
+            && !any_confirmed_residual
+            && !urgent_reservice
+            && !any_residual_now
+        {
             visited.fill(false);
         }
         if (yield_to_sweep && extra_backoff_ms == 0)

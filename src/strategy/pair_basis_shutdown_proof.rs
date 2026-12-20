@@ -58,7 +58,7 @@ pub(super) struct StopPass<'a> {
 }
 impl StopPass<'_> {
     /// Keep half the slot proof time for a second lost receipt. Unspent
-    /// first-leg allowance rolls forward after the hedge is repriced.
+    /// first-leg allowance rolls forward when transitioning to the hedge leg.
     pub fn reserve_pair(&mut self) {
         self.paired = true;
         self.standby = self.allowance / 2;

@@ -1705,6 +1705,11 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             shutil.copy2(oasis_dir / "release-state.sh", standalone_dir / "release-state.sh")
             (rel_old / ".verified").write_text(f"{rel_old.name}\n", encoding="utf-8")
             (rel_old / "release.json").write_text(json.dumps({"id": rel_old.name}), encoding="utf-8")
+            (rel_old / "bin").mkdir(exist_ok=True)
+            for bname in ("feeder-app", "perp-capture", "cross_venue", "lighter_inventory_mm"):
+                (rel_old / "bin" / bname).write_bytes(b"#!/bin/sh\n")
+            (rel_old / "lib").mkdir(exist_ok=True)
+            (rel_old / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
             (root / "current").symlink_to(rel_new)
 
             for overrides, ok in [
@@ -2059,6 +2064,11 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             (rel2 / ".verified").write_text("20261202-bbbbbbbbbbbb\n", encoding="utf-8")
             (rel1 / "systemd" / "aleph-tx-feeder.service").write_text("[Unit]\n", encoding="utf-8")
             (rel1 / "release.json").write_text(json.dumps({"id": rel1.name}), encoding="utf-8")
+            (rel1 / "bin").mkdir(exist_ok=True)
+            for bname in ("feeder-app", "perp-capture", "cross_venue", "lighter_inventory_mm"):
+                (rel1 / "bin" / bname).write_bytes(b"#!/bin/sh\n")
+            (rel1 / "lib").mkdir(exist_ok=True)
+            (rel1 / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
             (oasis_root / "current").symlink_to(rel2)
 
             rollback_script = Path(__file__).with_name("rollback.sh")
