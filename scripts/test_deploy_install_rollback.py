@@ -650,6 +650,37 @@ else:
             self.assertIn("symlinked", resumed_sym.stderr)
             self.assertFalse((retry_dir / ".verified").exists())
 
+    def test_archived_pre_pair_binaries_verify_against_their_own_manifest(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok")
+            env = self._base_env(p, mode_file)
+            rid = "20261201-aaaaaaaaaaaa"
+            installed = self._install(p, env, rid)
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            release = p["opt_root"] / "releases" / rid
+            (release / "release.json").write_text(json.dumps({"id": rid}))
+            (release / "systemd-SHA256SUMS").unlink()
+            manifest = release / "SHA256SUMS"
+            for name in ("bin/pair_basis", "bin/lighter_queue_mm"):
+                (release / name).unlink()
+                lines = [line for line in manifest.read_text().splitlines() if not line.endswith("  " + name)]
+                manifest.write_text("\n".join(lines) + "\n")
+                verify = [
+                    "bash", "-c", 'source "$1"; verify_release_sha256sums "$2" archive',
+                    "_", str(release / "release-state.sh"), str(release),
+                ]
+                valid = subprocess.run(verify, env=env, capture_output=True, text=True)
+                self.assertEqual(valid.returncode, 0, valid.stderr)
+                feeder = release / "bin" / "feeder-app"
+                original = feeder.read_bytes()
+                feeder.write_bytes(original + b"!")
+                bad = subprocess.run(verify, env=env, capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("SHA256SUMS verification failed", bad.stderr)
+                feeder.write_bytes(original)
+
     def test_install_ldd_gate_fails_closed_on_missing_shared_library_before_switching_current(self) -> None:
         with exec_safe_tempdir() as tmp:
             p = self._prepare_fixture(Path(tmp))
@@ -1201,6 +1232,24 @@ sys.exit(0)
                 self.assertEqual((sysd / "aleph-tx-pair-basis.service").read_bytes(), pb_b, label)
                 self.assertFalse((p["opt_root"] / ".pending_rollback").exists(), label)
 
+            for name in ("bin/pair_basis", "lib/lighter-signer-linux-amd64.so"):
+                binary = dir_a / name
+                original = binary.read_bytes()
+                binary.write_bytes(original + b"!")
+                assert_corrupt_rejected(name)
+                binary.write_bytes(original)
+
+            manifest = dir_a / "SHA256SUMS"
+            original_sums = manifest.read_bytes()
+            manifest.unlink()
+            assert_corrupt_rejected("missing binary manifest")
+            manifest.symlink_to(p["opt_root"] / "current" / "SHA256SUMS")
+            assert_corrupt_rejected("symlinked binary manifest")
+            manifest.unlink()
+            manifest.write_bytes(original_sums + original_sums)
+            assert_corrupt_rejected("duplicate binary manifest entries")
+            manifest.write_bytes(original_sums)
+
             pb_a = dir_a / "systemd" / "aleph-tx-pair-basis.service"
             # 1) Deleted archived unit
             pb_a.unlink()
@@ -1250,7 +1299,9 @@ sys.exit(0)
                     "[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
                     encoding="utf-8",
                 )
-            (dir_leg / "SHA256SUMS").write_text(("0" * 64) + "  bin/feeder-app\n", encoding="utf-8")
+            for folder in ("bin", "lib"):
+                shutil.copytree(dir_a / folder, dir_leg / folder)
+            shutil.copy2(dir_a / "SHA256SUMS", dir_leg / "SHA256SUMS")
             (dir_leg / "release.json").write_text(json.dumps({"id": r_leg}) + "\n", encoding="utf-8")
             (dir_leg / ".verified").write_text(r_leg + "\n", encoding="utf-8")
             rb_leg = subprocess.run(
@@ -1407,6 +1458,19 @@ sys.exit(0)
             orig_sums = (dir_a / "systemd-SHA256SUMS").read_bytes()
             orig_rj = (dir_a / "release.json").read_bytes()
             feeder_a = (sysd / "aleph-tx-feeder.service").read_bytes()
+
+            binary = dir_a / "bin" / "pair_basis"
+            original = binary.read_bytes()
+            binary.write_bytes(original + b"!")
+            for rel, sha in ((r_a, "a"), (r_b, "b")):
+                failed = self._install(p, env, rel, sha=sha)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn("SHA256SUMS verification failed", failed.stderr)
+                self.assertEqual((p["opt_root"] / "current").resolve(), dir_a.resolve())
+                self.assertFalse((p["opt_root"] / "releases" / r_b).exists())
+                self.assertFalse((p["opt_root"] / ".pending_rollback").exists())
+                self.assertEqual((sysd / "aleph-tx-feeder.service").read_bytes(), feeder_a)
+            binary.write_bytes(original)
 
             # P1-2: Corrupt active release A (deleted archived unit) MUST fail BOTH same-release re-verify
             # AND upgrade to B BEFORE staging B or mutating systemd/current!

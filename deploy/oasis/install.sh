@@ -60,72 +60,6 @@ generate_release_sha256sums() {
   run_priv chmod 0644 "$rel_dir/SHA256SUMS"
 }
 
-verify_release_sha256sums() {
-  local rel_dir=$1
-  local sums_path="$rel_dir/SHA256SUMS"
-  if [[ -L "$sums_path" || ! -f "$sums_path" || ! -s "$sums_path" ]]; then
-    printf 'Missing, symlinked, or empty SHA256SUMS in %s\n' "$rel_dir" >&2
-    return 1
-  fi
-  if [[ -L "$rel_dir/bin" || ! -d "$rel_dir/bin" || -L "$rel_dir/lib" || ! -d "$rel_dir/lib" ]]; then
-    printf 'Missing or symlinked release bin/lib directory in %s\n' "$rel_dir" >&2
-    return 1
-  fi
-  local entry base
-  local -a expected_targets=()
-  for entry in "$rel_dir"/bin/*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    if [[ -L "$entry" || ! -f "$entry" ]]; then
-      printf 'SHA256SUMS verification failed: non-regular or symlinked binary %s\n' "$entry" >&2
-      return 1
-    fi
-    base=$(basename -- "$entry")
-    expected_targets+=("bin/$base")
-  done
-  if [[ ${#expected_targets[@]} -eq 0 ]]; then
-    printf 'SHA256SUMS verification failed: no binaries in %s/bin\n' "$rel_dir" >&2
-    return 1
-  fi
-  local required_bin
-  for required_bin in feeder-app perp-capture arcus_xyz_basis pair_basis entropy_lighter_basis arcus_lighter_basis arcus_rh_turnover cross_venue lighter_inventory_mm lighter_queue_mm; do
-    if [[ -L "$rel_dir/bin/$required_bin" || ! -f "$rel_dir/bin/$required_bin" ]]; then
-      printf 'SHA256SUMS verification failed: missing required binary bin/%s in %s\n' "$required_bin" "$rel_dir" >&2
-      return 1
-    fi
-  done
-  if [[ -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
-    printf 'SHA256SUMS verification failed: missing or symlinked native signer in %s\n' "$rel_dir" >&2
-    return 1
-  fi
-  expected_targets+=("lib/lighter-signer-linux-amd64.so")
-
-  local expected_sorted listed_raw listed_sorted listed_unique line fname
-  expected_sorted=$(printf '%s\n' "${expected_targets[@]}" | LC_ALL=C sort)
-  listed_raw=""
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ ! "$line" =~ ^[0-9a-f]{64}[[:space:]][[:space:]](bin/[A-Za-z0-9._-]+|lib/lighter-signer-linux-amd64\.so)$ ]]; then
-      printf 'SHA256SUMS verification failed: invalid entry format in %s\n' "$sums_path" >&2
-      return 1
-    fi
-    fname="${BASH_REMATCH[1]}"
-    if [[ "$fname" == *".."* || "$fname" == /* ]]; then
-      printf 'SHA256SUMS verification failed: unsafe path %s in %s\n' "$fname" "$sums_path" >&2
-      return 1
-    fi
-    listed_raw+="${fname}"$'\n'
-  done < "$sums_path"
-  listed_sorted=$(printf '%s' "$listed_raw" | LC_ALL=C sort)
-  listed_unique=$(printf '%s' "$listed_raw" | LC_ALL=C sort -u)
-  if [[ "$listed_sorted" != "$listed_unique" || "$listed_sorted" != "$expected_sorted" ]]; then
-    printf 'SHA256SUMS verification failed: file manifest mismatch in %s\n' "$rel_dir" >&2
-    return 1
-  fi
-  if ! (cd "$rel_dir" && LC_ALL=C sha256_check "SHA256SUMS"); then
-    printf 'SHA256SUMS verification failed in %s\n' "$rel_dir" >&2
-    return 1
-  fi
-}
-
 verify_release_ldd() {
   local rel_dir=$1
   local default_check_ldd=0
@@ -185,6 +119,7 @@ activate_release() {
       printf 'Previous release %s is unverified.\n' "$prev_name" >&2
       exit 1
     }
+    verify_release_sha256sums "$prev_release" archive || exit 1
     validate_unit_archive "$prev_release" "$systemd_dir" "$dest/systemd" || {
       printf 'Previous release %s failed rollback-candidate archive verification.\n' "$prev_name" >&2
       exit 1
@@ -310,6 +245,9 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
     printf 'Invalid current release or manifest.\n' >&2
     exit 1
   fi
+  # Verify the active payload before same-ID acceptance, legacy marker repair
+  # or staging a new release that depends on this rollback target.
+  verify_release_sha256sums "$prev_release" archive || exit 1
   if [[ "$prev_name" == "$release" ]]; then
     if ! matches_snapshot "$dest" "$release" "$source_sha" "$commit"; then
       printf 'Release ID already in use for different source metadata.\n' >&2

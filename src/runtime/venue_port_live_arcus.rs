@@ -305,6 +305,18 @@ impl ArcusLivePort {
         market_id: u32,
         intent_ns: aleph_domain::JournalNs,
     ) -> Result<super::super::RecoveryLookup> {
+        self.lookup_with_budget(req, oid, market_id, intent_ns, false)
+            .await
+    }
+
+    pub(super) async fn lookup_with_budget(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+        market_id: u32,
+        intent_ns: aleph_domain::JournalNs,
+        stop: bool,
+    ) -> Result<super::super::RecoveryLookup> {
         use super::super::RecoveryLookup;
         use aleph_domain::{Clock, SystemClock};
         ensure!(
@@ -327,6 +339,7 @@ impl ArcusLivePort {
                     &self.market,
                     intent_ns,
                     SystemClock.now_unix_ns(),
+                    stop,
                 )
                 .await
                 .map_err(arcus_private_error)?

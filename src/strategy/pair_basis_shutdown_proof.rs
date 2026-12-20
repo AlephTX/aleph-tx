@@ -210,7 +210,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Reads::lookup(venue, oid.is_some())?,
                 async {
                     let RecoveryLookup::Terminal(res) = port
-                        .recovery_lookup(
+                        .shutdown_lookup(
                             &wire,
                             oid,
                             market,

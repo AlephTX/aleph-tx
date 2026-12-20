@@ -2,7 +2,10 @@ use super::*;
 
 #[tokio::test]
 async fn shutdown_38_slots_one_or_all_unknown_receipts_and_expired_window() {
-    for failures in [0, 1, 38] {
+    // Sweep both venue families, including the first Arcus order followed
+    // by 22 healthy pairs that must still fit the shared proof allowance.
+    for lost in [0..0, 0..38].into_iter().chain((0..38).map(|i| i..i + 1)) {
+        let failures = lost.len();
         let shared = Arc::new(SharedVenueFenceBook::default());
         let mut coords = Vec::new();
         let mut sims = Vec::new();
@@ -12,7 +15,7 @@ async fn shutdown_38_slots_one_or_all_unknown_receipts_and_expired_window() {
         {
             p.sim.set_position(d("0.10"));
             h.sim.set_position(d("-0.10"));
-            if i < failures {
+            if lost.contains(&i) {
                 p.sim.push_outcome(SimOrderOutcome::UncertainTimeout);
             }
             coords.push(c);
@@ -31,7 +34,8 @@ async fn shutdown_38_slots_one_or_all_unknown_receipts_and_expired_window() {
             // allowance. Further paired reductions must stop before leg one.
             let can_dispatch = failures != 38 || i < 2;
             assert_eq!(p.submitted_orders().len(), usize::from(can_dispatch));
-            assert_eq!(h.submitted_orders().len(), usize::from(i >= failures));
+            assert_eq!(h.submitted_orders().len(), usize::from(!lost.contains(&i)));
+            assert_eq!(reports[i].clean_shutdown_verified, !lost.contains(&i));
             assert_eq!(p.position() + h.position(), Decimal::ZERO);
             if !can_dispatch {
                 assert_eq!(p.position(), d("0.10"));

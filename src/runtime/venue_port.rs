@@ -1,9 +1,4 @@
-//! Exchange-agnostic venue port abstraction and capability auditor.
-//!
-//! Decouples cross-venue strategies and runtimes from exchange-specific types so any
-//! `(Primary, Hedge)` venue pair — `Arcus`, `TradeXYZ`, `Entropy`, `Hyperliquid`,
-//! `BULK`, `Lighter`, `Extended`, `Binance`, or future venues — plugs into the same
-//! execution, risk, journaling, and shutdown-verification pipeline.
+//! Shared execution, risk, journaling and shutdown verification for cross-venue pairs.
 
 #[path = "venue_port_adapters.rs"]
 pub mod adapters;
@@ -67,10 +62,7 @@ fn mentions_transient_http_status(lower: &str) -> bool {
     false
 }
 
-/// Detect transient exchange/transport outage errors (429, 408, HTTP 5xx including Cloudflare
-/// 520–530, timeouts, connection resets) so reconciliation and REST book fallbacks back off
-/// gracefully instead of hair-trigger halting during routine exchange gateway blips, while
-/// hard/auth/schema errors still fail fast.
+/// Back off on transport failures and transient HTTP responses. Fail fast on auth/schema errors.
 pub(crate) fn looks_like_transient_outage(msg: &str) -> bool {
     if looks_like_rate_limit(msg) {
         return true;
@@ -689,6 +681,17 @@ pub trait VenuePort: Send + Sync {
         _intent_ns: aleph_domain::JournalNs,
     ) -> Result<RecoveryLookup> {
         Ok(RecoveryLookup::Inconclusive)
+    }
+
+    /// Automatic stop. Paginated ports must cap requests at the reserved stop budget.
+    async fn shutdown_lookup(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+        market_id: u32,
+        intent_ns: aleph_domain::JournalNs,
+    ) -> Result<RecoveryLookup> {
+        self.recovery_lookup(req, oid, market_id, intent_ns).await
     }
 
     async fn cancel_all(&self) -> Result<usize>;

@@ -234,6 +234,22 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
+    async fn shutdown_lookup(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+        market_id: u32,
+        intent_ns: aleph_domain::JournalNs,
+    ) -> Result<super::RecoveryLookup> {
+        match self {
+            Self::Arcus(p) => {
+                p.lookup_with_budget(req, oid, market_id, intent_ns, true)
+                    .await
+            }
+            _ => self.recovery_lookup(req, oid, market_id, intent_ns).await,
+        }
+    }
+
     fn spec(&self) -> &VenueMarketSpec {
         match self {
             Self::Arcus(p) => p.spec(),

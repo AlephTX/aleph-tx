@@ -1,7 +1,7 @@
 //! Envelope for **incremental** shutdown proof traffic. Initial and final
 //! cancel/account sweeps, normal books and writes keep their existing paths.
 //! These counters never assume a venue's shared IP bucket is full.
-use crate::exchanges::arcus::history::MAX_HISTORY_PAGES;
+use crate::exchanges::arcus::history::STOP_HISTORY_PAGES;
 use crate::order_budget::{
     ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, ARCUS_IP_WEIGHT_ORDER,
     ARCUS_IP_WEIGHT_ORDERS_MAX, ARCUS_IP_WEIGHT_POSITIONS,
@@ -43,12 +43,11 @@ impl Reads {
         }
     }
     pub(super) fn lookup(v: VenueKind, known_oid: bool) -> Result<Self> {
-        // Direct GET can retry once. History bypasses that retry and instead
-        // makes up to MAX_HISTORY_PAGES inclusive, overlap-checked reads.
+        // Direct GET can retry once. Stop history bypasses connection retries.
         let arcus = if known_oid {
             2 * ARCUS_IP_WEIGHT_ORDER
         } else {
-            MAX_HISTORY_PAGES * ARCUS_IP_WEIGHT_ORDERS_MAX
+            STOP_HISTORY_PAGES * ARCUS_IP_WEIGHT_ORDERS_MAX
         };
         Self::venue(v, 2, arcus)
     }
@@ -209,9 +208,10 @@ mod tests {
         assert!(ShutdownBudget::fits_recent(both, (888, 1500)));
         assert!(!ShutdownBudget::fits_recent(both, (889, 0)));
         let cross = Reads::pair(Arcus, TradeXyz).unwrap();
-        assert!(ShutdownBudget::fits_recent(cross, (978, 652)));
-        assert!(!ShutdownBudget::fits_recent(cross, (979, 652)));
-        assert!(!ShutdownBudget::fits_recent(cross, (978, 653)));
+        assert_eq!(cross.arcus, 422);
+        assert!(ShutdownBudget::fits_recent(cross, (978, 862)));
+        assert!(!ShutdownBudget::fits_recent(cross, (979, 862)));
+        assert!(!ShutdownBudget::fits_recent(cross, (978, 863)));
         assert!(!ShutdownBudget::fits_recent(cross, (0, u32::MAX)));
     }
     #[tokio::test]

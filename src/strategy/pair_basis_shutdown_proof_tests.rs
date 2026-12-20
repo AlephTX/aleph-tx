@@ -518,8 +518,8 @@ async fn shutdown_38_loss_capacity_reserves_both_legs_before_each_pair() -> Resu
         (VenueKind::TradeXyz, "ok", "normal", 9),
         (VenueKind::TradeXyz, "normal", "ok", 10),
         (VenueKind::TradeXyz, "ok", "ok", 5),
-        (VenueKind::Arcus, "ok", "normal", 2),
-        (VenueKind::Arcus, "no_oid", "normal", 1),
+        (VenueKind::Arcus, "ok", "normal", 4),
+        (VenueKind::Arcus, "no_oid", "normal", 3),
     ] {
         let mut budget = super::super::ShutdownBudget::new(std::time::Instant::now());
         let mut verified = 0;

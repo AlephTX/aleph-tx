@@ -10,15 +10,30 @@ use tokio::time::{Instant, timeout_at};
 #[error("{0}")]
 struct Incomplete(&'static str);
 
-/// The shutdown pre-dispatch reservation must cover every possible history request.
-pub(crate) const MAX_HISTORY_PAGES: u32 = 4;
+const MAX_HISTORY_PAGES: u32 = 4;
+/// Automatic Pair Basis stop shares a fixed proof pool across slots.
+/// A full final page is always inconclusive, even with a matching order.
+pub(crate) const STOP_HISTORY_PAGES: u32 = 1;
 
 /// Arcus returns newest first, with both microsecond bounds inclusive. Reconcile only
 /// complete windows: ties at a full boundary cannot be resolved by guessing the next time.
 pub(crate) async fn complete_window<T, F, Fut>(
+    window: HistoryWindow,
+    fetch: F,
+    timestamp: impl Fn(&T) -> u64,
+) -> Result<Vec<T>>
+where
+    F: FnMut(HistoryWindow) -> Fut,
+    Fut: Future<Output = Result<Vec<T>>>,
+{
+    bounded_window(window, fetch, timestamp, MAX_HISTORY_PAGES).await
+}
+
+async fn bounded_window<T, F, Fut>(
     mut window: HistoryWindow,
     mut fetch: F,
     timestamp: impl Fn(&T) -> u64,
+    max_pages: u32,
 ) -> Result<Vec<T>>
 where
     F: FnMut(HistoryWindow) -> Fut,
@@ -32,7 +47,7 @@ where
     ensure!(limit > 0, "invalid Arcus page limit");
     let mut rows = Vec::new();
     let mut extra_deadline = None;
-    for _ in 0..MAX_HISTORY_PAGES {
+    for _ in 0..max_pages {
         let request = fetch(window.clone());
         let page = if let Some(deadline) = extra_deadline {
             timeout_at(deadline, request).await??
@@ -159,15 +174,21 @@ impl ArcusInfo {
         market: &Market,
         intent_ns: aleph_domain::JournalNs,
         now_ns: u64,
+        stop: bool,
     ) -> Result<Option<Vec<Order>>> {
         let Some(window) = recovery_window(intent_ns, now_ns) else {
             return Ok(None);
         };
         let limit = usize::from(window.limit.unwrap_or_default());
-        let result = complete_window(
+        let result = bounded_window(
             window,
             |window| self.recovery_page(account, market, window),
             |(row, _)| row.updated_at,
+            if stop {
+                STOP_HISTORY_PAGES
+            } else {
+                MAX_HISTORY_PAGES
+            },
         )
         .await;
         match result {

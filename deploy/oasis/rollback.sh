@@ -132,6 +132,7 @@ check_stopped_units() {
 }
 
 check_stopped_units
+verify_release_sha256sums "$target" archive
 validate_unit_archive "$target" "$systemd_dir"
 plan_unit_archive
 

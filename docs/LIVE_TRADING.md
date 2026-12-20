@@ -357,9 +357,13 @@ one minute beyond the lookup clock. The padding tolerates clock skew and
 does not guarantee delivery. Invalid or future intent times cannot establish
 absence.
 
-Each full page needs a follow-up at the oldest timestamp with all boundary
-rows accounted for. The budget is four pages of up to 1,000 rows, with two
-extra seconds in total after the first full page. Arcus documents `total`
+An automatic stop permits one history page of up to 1,000 rows per lost
+receipt. A full or truncated page leaves the result unresolved even if it
+contains a matching terminal. This preserves proof capacity for other slots.
+
+Explicit recovery permits four pages of up to 1,000 rows, with two extra
+seconds in total after the first full page. Each full page needs a follow-up
+at the oldest timestamp with all boundary rows accounted for. Arcus documents `total`
 as a page count. If a full page reports a larger count, the distinct orders
 in that window must account for it after de-duplication. A short page must
 match its count when present. Conflicting results, missing overlap or an

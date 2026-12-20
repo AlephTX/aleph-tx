@@ -700,14 +700,21 @@ async fn shutdown_arcus_proof_bounds_history_and_deduplicates_account_reads() {
             calls.fetch_add(1, Ordering::SeqCst);
             let response = match path {
                 "/v1/orders" => {
-                    let end = 5_000 - pages.fetch_add(1, Ordering::SeqCst) * 999;
-                    let rows=(end-999..=end).rev().map(|id| json!({
+                    let page = pages.fetch_add(1, Ordering::SeqCst);
+                    let end = 5_000 - page.saturating_sub(3) * 999;
+                    let mut rows=(end-999..=end).rev().map(|id| json!({
                         "orderId":id.to_string(),"marketId":53,"marketDisplayName":"TEST-USD",
                         "address":addr,"accountIndex":1,"clientId":format!("other-{id}"),
                         "side":"BUY","status":"CANCELED","price":"10","originalSize":"1",
                         "remainingSize":"1","updatedAt":1_700_000_000_000_000u64+id as u64
                     })).collect::<Vec<_>>();
-                    json!({"orders":rows})
+                    // Even a matching terminal cannot rescue a truncated window.
+                    rows[0]["clientId"] = json!("proof");
+                    if page == 1 || page == 2 {
+                        rows.truncate(1);
+                    }
+                    let total = if page == 1 { 2 } else { rows.len() };
+                    json!({"orders":rows,"total":total})
                 }
                 "/v1/account" => json!({"address":addr,"accountIndex":1,"netQuoteBalance":"5",
                     "equity":"15","freeCollateral":"8","sequenceNumber":1}),
@@ -724,22 +731,26 @@ async fn shutdown_arcus_proof_bounds_history_and_deduplicates_account_reads() {
     let req = VenueOrderReq {
         client_order_id: "proof".into(),
         is_buy: true,
-        qty: d("0.10"),
-        limit_price: d("100"),
+        qty: Decimal::ONE,
+        limit_price: d("10"),
         tif: OrderTimeInForce::Ioc,
         reduce_only: true,
     };
-    let lookup = port
-        .recovery_lookup(
-            &req,
-            None,
-            53,
-            aleph_domain::JournalNs(1_700_000_000_000_000_000),
-        )
-        .await
-        .unwrap();
-    assert_eq!(lookup, super::super::RecoveryLookup::Inconclusive);
-    assert_eq!(pages.load(Ordering::SeqCst), 4);
+    use super::super::RecoveryLookup;
+    let intent = aleph_domain::JournalNs(1_700_000_000_000_000_000);
+    // Full, short-but-truncated and complete short pages each cost one attempt.
+    for n in 1..=3 {
+        let lookup = port.shutdown_lookup(&req, None, 53, intent).await.unwrap();
+        if n < 3 {
+            assert_eq!(lookup, RecoveryLookup::Inconclusive);
+        } else {
+            assert!(matches!(lookup, RecoveryLookup::Terminal(_)));
+        }
+        assert_eq!(pages.load(Ordering::SeqCst), n);
+    }
+    let lookup = port.recovery_lookup(&req, None, 53, intent).await.unwrap();
+    assert_eq!(lookup, RecoveryLookup::Inconclusive);
+    assert_eq!(pages.load(Ordering::SeqCst), 3 + 4);
     for round in 1..=2 {
         let fence = Instant::now();
         for pos in
@@ -747,6 +758,6 @@ async fn shutdown_arcus_proof_bounds_history_and_deduplicates_account_reads() {
         {
             assert_eq!(pos.unwrap(), (T0, Decimal::ONE));
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 4 + 3 * round);
+        assert_eq!(calls.load(Ordering::SeqCst), 3 + 4 + 3 * round);
     }
 }
