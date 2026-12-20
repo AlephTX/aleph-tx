@@ -11,6 +11,7 @@ struct Events {
     first: Option<Instant>,
     first_slot: Option<usize>,
     first_attempts: usize,
+    next_slot: Option<usize>,
     cancel: Option<Instant>,
     second: Option<Instant>,
     discovered: Option<Instant>,
@@ -35,8 +36,14 @@ impl VenuePort for LoopLeg {
         self.sim.spec()
     }
     async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
-        // Model a live feed. Journal fsync during setup must not age the
-        // fixture before either passive order has a chance to run.
+        // A visit can end at the post-WAL deadline without a wire order.
+        if self.is_primary && self.idx < 2 && !self.inject && !self.shutdown.is_triggered() {
+            let mut e = self.events.lock().unwrap();
+            if e.cancel.is_some() {
+                e.next_slot.get_or_insert(self.idx);
+            }
+        }
+        // Model a live feed even when setup fsync is slow.
         let mut b = self.sim.fetch_book(now).await?;
         b.source_ms = now;
         b.receipt_ms = now;
@@ -80,9 +87,7 @@ impl VenuePort for LoopLeg {
             let mut e = self.events.lock().unwrap();
             match (self.idx, req.tif) {
                 (0 | 1, OrderTimeInForce::PostOnly) => {
-                    // A checkpoint can interrupt the initial flat scan at any
-                    // index. Anchor the fault to the first actual ALO, then
-                    // require the other slot to wait for the urgent reduction.
+                    // Anchor the fault to the first actual ALO in either slot.
                     let first = *e.first_slot.get_or_insert(self.idx) == self.idx;
                     if first {
                         assert_eq!(self.b_hedge.position(), -d(SIZE));
@@ -187,17 +192,16 @@ async fn run_serial_handoff(inject: bool, stale: bool) -> Result<()> {
     assert_eq!(report.stop_reason, "shutdown_signal");
     assert!(report.all_clean_shutdown_verified);
     let e = events.lock().unwrap();
-    assert_eq!(e.first_attempts, 1, "A0 was revisited before A1: {e:?}");
-    assert!(
-        e.first.is_some() && e.cancel >= e.first && e.second >= e.cancel,
-        "{e:?}"
-    );
+    let first = e.first.expect("first passive order");
+    let cancel = e.cancel.expect("first cancellation");
+    let second = e.second.expect("other slot's passive order");
+    assert!(first <= cancel && cancel <= second, "{e:?}");
     if !inject {
-        assert!(e.second > e.first);
-        assert!(e.reduce.is_none());
+        assert_eq!(e.next_slot, Some(1 - e.first_slot.unwrap()), "{e:?}");
+        assert!(second > first && e.reduce.is_none(), "{e:?}");
         return Ok(());
     }
-    let first = e.first.unwrap();
+    assert_eq!(e.first_attempts, 1, "repeated fault injection: {e:?}");
     let timeline = [e.cancel, e.discovered, e.confirmed, e.reduce, e.second]
         .map(|t| t.unwrap_or_else(|| panic!("missing milestone: {e:?}")));
     assert!(
