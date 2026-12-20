@@ -79,10 +79,17 @@ class DeadHypothesisGateTests(unittest.TestCase):
             self.assertFalse(result["inventory_available"])
             self.assertEqual(result["matches"][0]["source"], "builtin")
             self.assertFalse(list(root.iterdir()))
-            for args in ({"limit": False}, {"limit": 51}, {"track": " "}, {"venues": [""]},
-                         {"keywords": ["ab"] * 17}, {"regime": "X" * 97}):
-                with self.assertRaises(ValueError):
-                    query_research_memory(root, **args)
+            for limit in (False, 51):
+                with self.subTest(limit=limit), self.assertRaises(ValueError):
+                    query_research_memory(root, limit=limit)
+            with self.assertRaises(ValueError):
+                query_research_memory(root, track=" ")
+            with self.assertRaises(ValueError):
+                query_research_memory(root, venues=[""])
+            with self.assertRaises(ValueError):
+                query_research_memory(root, keywords=["ab"] * 17)
+            with self.assertRaises(ValueError):
+                query_research_memory(root, regime="X" * 97)
             (root / ".agent-state").symlink_to(root / "synthetic", target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "Inventory links"):
                 query_research_memory(root, track="02")
