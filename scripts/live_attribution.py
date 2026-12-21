@@ -17,14 +17,15 @@ and public multi-venue BBO recordings to answer three institutional diagnostics:
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_left, bisect_right
 import gzip
 import json
 import math
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
+from bisect import bisect_left, bisect_right
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 try:
@@ -63,7 +64,7 @@ def _bbo_raw_source(venue: str, domain: str) -> str | None:
         or venue.startswith("hyperliquid_")
     ):
         return "hyperliquid"
-    mapping = {
+    mapping: dict[tuple[str, str], str] = {
         ("binance", "usdm"): "binance",
         ("lighter", "core"): "lighter",
         ("lighter_robinhood", "robinhood"): "lighter_robinhood",
@@ -136,6 +137,8 @@ def load_session_telemetry(db_path: Path, *, session_id: str | None = None) -> d
         if row is None:
             raise ValueError("no matching session found in telemetry database")
         sess = dict(row)
+        if sess.get("exchange") == "pair_basis_portfolio":
+            raise ValueError("Pair Basis snapshots lack fills. Use --pair-basis with an offline capture bundle.")
         sid = sess["session_id"]
 
         fills = [
@@ -201,7 +204,8 @@ def load_bbo_series_from_ndjson(
                      and 0 < bid < ask and bid <= mid <= ask)
             wall_ns = row.get("available_wall_ns")
             available_ns = max(avail * NS_PER_MS, wall_ns) if type(wall_ns) is int else avail * NS_PER_MS
-            record = {"available_at_ms": avail, "available_ns": available_ns, "sequence": identity[1], "source_time_ms": row.get("source_time_ms"),
+            record = {"available_at_ms": avail, "available_ns": available_ns, "sequence": identity[1],
+                      "source_time_ms": row.get("source_time_ms"),
                       "bid_px_f64": bid, "ask_px_f64": ask, "mid_px_f64": mid if valid else None,
                       "spread_bps_f64": row.get("spread_bps_f64")}
             stored = grouped.setdefault(key, {}).setdefault(identity, record)
@@ -280,7 +284,10 @@ def generate_duckdb_asof_sql(
     """Generate exact DuckDB `ASOF JOIN` SQL for pre-fill lead/lag and post-fill markouts."""
     venue, domain, market = venue_key.split(":", 2)
     bbo_raw = _bbo_raw_source(venue, domain)
-    esc = lambda s: s.replace("'", "''")
+
+    def esc(s: str) -> str:
+        return s.replace("'", "''")
+
     fills_esc = esc(str(fills_json_path.resolve()))
 
     region_pred = (
@@ -447,7 +454,7 @@ def _run_duckdb_query_json(sql: str, *, db_path: Path | None = None) -> list[dic
         try:
             cur = conn.execute(sql)
             cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+            return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
         finally:
             conn.close()
     duck_bin = shutil.which("duckdb") or str(Path.home() / ".local" / "bin" / "duckdb")
@@ -516,25 +523,27 @@ def summarize_fill_metric(fills: list[dict], values: list[float | None]) -> dict
     """
     if len(fills) != len(values):
         raise ValueError("one metric value per fill is required")
-    valid = [v is not None and math.isfinite(v) for v in values]
+    valid = [v for v in values if v is not None and math.isfinite(v)]
     out = {
         "fill_count": len(fills),
-        "valid_label_count": sum(valid),
-        "label_coverage": sum(valid) / len(fills) if fills else None,
-        "equal_weight_bps": _mean_or_none([v for v, ok in zip(values, valid) if ok]),
+        "valid_label_count": len(valid),
+        "label_coverage": len(valid) / len(fills) if fills else None,
+        "equal_weight_bps": _mean_or_none(valid),
     }
     for name, field in (("quantity", "size"), ("notional", "notional")):
-        weights = [f.get(field) for f in fills]
-        known = [
-            isinstance(w, (int, float)) and not isinstance(w, bool)
-            and math.isfinite(w) and w > 0
-            for w in weights
-        ]
-        matched = [i for i in range(len(fills)) if valid[i] and known[i]]
-        denominator = math.fsum(weights[i] for i in matched)
-        total = math.fsum(weights) if all(known) else None
+        weights = []
+        matched = []
+        for fill, value in zip(fills, values, strict=True):
+            w = fill.get(field)
+            if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w <= 0:
+                continue
+            weights.append(w)
+            if value is not None and math.isfinite(value):
+                matched.append((value, w))
+        denominator = math.fsum(w for _, w in matched)
+        total = math.fsum(weights) if len(weights) == len(fills) else None
         out[f"{name}_weighted_bps"] = (
-            math.fsum(values[i] * (weights[i] / denominator) for i in matched)
+            math.fsum(value * (w / denominator) for value, w in matched)
             if denominator > 0 else None
         )
         out[f"valid_label_{name}"] = denominator
@@ -542,7 +551,7 @@ def summarize_fill_metric(fills: list[dict], values: list[float | None]) -> dict
         out[f"{name}_coverage"] = (
             denominator / total if total is not None and total > 0 else None
         )
-        out[f"unknown_{name}_count"] = len(fills) - sum(known)
+        out[f"unknown_{name}_count"] = len(fills) - len(weights)
     return out
 
 
@@ -609,7 +618,9 @@ def attribute_session(
     use_duck = False
     bbo_expr = ""
     lifecycle_expr: str | None = None
-    if prefer_duckdb and (_duckdb_mod is not None or shutil.which("duckdb") or (Path.home() / ".local" / "bin" / "duckdb").is_file()):
+    if prefer_duckdb and (
+        _duckdb_mod is not None or shutil.which("duckdb") or (Path.home() / ".local" / "bin" / "duckdb").is_file()
+    ):
         if duckdb_path is not None:
             use_duck = True
             bbo_expr = "v_bbo_quotes"
@@ -790,8 +801,8 @@ def attribute_session(
         local_markouts_lag = {f"{h}ms": local_m.get(f"markout_{h}ms_lag_ms") for h in horizons_ms}
         net_primary_markouts = {
             f"{h}ms": (
-                primary_m.get(f"markout_{h}ms_bps") - fee_bps
-                if (primary_m.get(f"markout_{h}ms_bps") is not None and fee_bps is not None)
+                gross - fee_bps
+                if (gross := primary_m.get(f"markout_{h}ms_bps")) is not None and fee_bps is not None
                 else None
             )
             for h in horizons_ms
@@ -912,18 +923,26 @@ def render_markdown_summary(report: dict) -> str:
         "",
         f"- **Engine**: `{report['engine']}`",
         f"- **Symbol / Venue**: `{report.get('symbol')}` on `{report.get('exchange')}`",
-        f"- **Total Fills**: `{report['fill_count']}` (fast `<250ms` sniped: `{report['fast_sniped_fills_lt_250ms']}`, `500ms < -2bps` toxic: `{report['toxic_fills_500ms_lt_minus_2bps']}`)",
+        f"- **Total Fills**: `{report['fill_count']}`"
+        f" (fast `<250ms` sniped: `{report['fast_sniped_fills_lt_250ms']}`,"
+        f" `500ms < -2bps` toxic: `{report['toxic_fills_500ms_lt_minus_2bps']}`)",
         "",
         "## Cross-Venue Lead/Lag & Realized Markouts (equal weight)",
         "",
-        "| Reference Market | Matched | At-Fill Edge (bps) | Lead vs Local (bps) | +100ms (bps) | +500ms (bps) | +5s (bps) |",
+        "| Reference Market | Matched | At-Fill Edge (bps) | Lead vs Local (bps) |"
+        " +100ms (bps) | +500ms (bps) | +5s (bps) |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    fmt = lambda v: "n/a" if v is None else f"{v:+.2f}"
+
+    def fmt(v: float | None) -> str:
+        return "n/a" if v is None else f"{v:+.2f}"
+
     for key, s in report["reference_summary"].items():
         m = s["mean_markouts_bps"]
         lines.append(
-            f"| `{key}` | {s['matched_fills']} | {fmt(s['mean_vs_fill_bps'])} | {fmt(s['mean_lead_vs_local_bps'])} | {fmt(m.get('100ms'))} | {fmt(m.get('500ms'))} | {fmt(m.get('5000ms'))} |"
+            f"| `{key}` | {s['matched_fills']} | {fmt(s['mean_vs_fill_bps'])} |"
+            f" {fmt(s['mean_lead_vs_local_bps'])} | {fmt(m.get('100ms'))} |"
+            f" {fmt(m.get('500ms'))} | {fmt(m.get('5000ms'))} |"
         )
     lines.extend([
         "", "## Markout Weighting & Coverage", "",
@@ -948,15 +967,32 @@ def render_markdown_summary(report: dict) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:] == ["--pair-basis"]:
+        if __package__:
+            from .pair_basis_attribution import attribute_portfolio
+            from .pair_basis_evidence import run_stdin
+        else:
+            from pair_basis_attribution import attribute_portfolio
+            from pair_basis_evidence import run_stdin
+        raise SystemExit(run_stdin(attribute_portfolio))
+
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Pair Basis portfolios use a separate mode: --pair-basis reads one offline capture JSON on stdin."
+    ))
     parser.add_argument("--telemetry-db", type=Path, required=True, help="Path to telemetry.sqlite3 or .sqlite3.gz")
     parser.add_argument("--session-id", default=None, help="Specific session_id (defaults to latest)")
     parser.add_argument("--duckdb", type=Path, default=None, help="Path to lakehouse.duckdb containing v_bbo_quotes")
     parser.add_argument("--parquet-bbo-glob", default=None, help="Optional Parquet glob for bbo_quotes")
     parser.add_argument("--bbo-ndjson", type=Path, default=None, help="Optional Silver staging bbo_quotes.ndjson.gz")
-    parser.add_argument("--lifecycle-ndjson", type=Path, default=None, help="Optional Silver staging feed_lifecycle.ndjson.gz")
+    parser.add_argument(
+        "--lifecycle-ndjson", type=Path, default=None,
+        help="Optional Silver staging feed_lifecycle.ndjson.gz",
+    )
     parser.add_argument("--parquet-lifecycle-glob", default=None, help="Optional Parquet glob for feed_lifecycle")
-    parser.add_argument("--collector-region", default=None, help="Collector region filter (required for --duckdb / --parquet-bbo-glob, e.g. tokyo)")
+    parser.add_argument(
+        "--collector-region", default=None,
+        help="Collector region filter (required for --duckdb / --parquet-bbo-glob, e.g. tokyo)",
+    )
     parser.add_argument("--campaign-id", default=None, help="Optional campaign_id filter")
     parser.add_argument("--local-market", required=True, help="venue:domain:market, e.g. lighter:core:0")
     parser.add_argument("--reference-markets", nargs="+", required=True, help="Reference venue:domain:market keys")

@@ -20,10 +20,80 @@ from dead_hypothesis_gate import (
     assert_hypothesis_allowed,
     build_family_registry,
     load_inventory_records,
+    query_research_memory,
 )
 
 
 class DeadHypothesisGateTests(unittest.TestCase):
+    def test_related_failures_do_not_change_family_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / ".agent-state" / "research" / "methodology_inventory.ndjson"
+            inv.parent.mkdir(parents=True)
+            signature = {
+                "track": "02", "venues": ["arcus", "trade_xyz"], "session_regime": "US_RTH",
+                "execution_mode": "ALO", "cost_model": "actual_fees", "evidence_version": "v2",
+            }
+            failures = [
+                {"family": "first", "status": "KILLED", **signature, "failure_mechanism": "adverse_selection"},
+                {"payload": {"strategy_family": "renamed", "verdict": "falsified",
+                             "failure_tags": ["adverse-selection", "queue_drag"],
+                             "structural_signature": signature, "evidence_sha256": "f" * 64}},
+                {"family": "renamed", "reopen_reason": "new data", "status": "REOPENED"},
+                {"family": "incomplete", "status": "INCOMPLETE_EVIDENCE", **signature,
+                 "failure_mechanism": "adverse_selection"},
+                {"family": "legacy", "kill_reason": "hypothesis was rejected"},
+                {"family": "runner", "status": "DEAD", "track": "02_hedge_arbitrage",
+                 "kill_reason": "killed=attack_1_loso,attack_4_cost_sweep; first_ce=fee_drag"},
+            ]
+            before = "\n".join(json.dumps(r) for r in failures)
+            inv.write_text(before)
+            result = query_research_memory(root, track="02", venues=["trade_xyz", "Arcus"], regime="us-rth",
+                                           execution_mode="alo", cost_model="actual_fees", evidence_version="v2",
+                                           failure_tags=["adverse_selection"])
+            self.assertEqual([r["family"] for r in result["matches"]], ["renamed", "first"])
+            self.assertEqual(result["matches"][0]["current_status"], "REOPENED")
+            self.assertEqual(result["matches"][0]["evidence_sha256"], "f" * 64)
+            self.assertEqual(result["matches"][1]["line_no"], 1)
+            limited = query_research_memory(root, failure_tags=["adverse_selection"], limit=1)
+            self.assertEqual(limited["match_count"], 2)
+            self.assertTrue(limited["truncated"])
+            self.assertEqual(len(limited["matches"]), 1)
+            legacy = query_research_memory(root, keywords=["legacy"])["matches"][0]
+            self.assertIsNone(legacy["signature"]["regime"])
+            self.assertIn("failure_tags", legacy["unknown_fields"])
+            self.assertIsNone(legacy["evidence_sha256"])
+            runner = query_research_memory(root, track="track02", failure_tags=["attack_1_loso", "fee_drag"])
+            self.assertEqual([r["family"] for r in runner["matches"]], ["runner"])
+            self.assertEqual(query_research_memory(root, keywords=["legacy"], regime="us_rth")["match_count"], 0)
+            self.assertTrue(assert_hypothesis_allowed("renamed", inventory_path=inv)["allowed"])
+            self.assertTrue(assert_hypothesis_allowed("another", inventory_path=inv)["allowed"])
+            with self.assertRaises(DeadHypothesisError):
+                assert_hypothesis_allowed("first", inventory_path=inv)
+            self.assertEqual(inv.read_text(), before)
+
+    def test_missing_inventory_and_unsafe_selectors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = query_research_memory(root, keywords=["simultaneous"])
+            self.assertFalse(result["inventory_available"])
+            self.assertEqual(result["matches"][0]["source"], "builtin")
+            self.assertFalse(list(root.iterdir()))
+            for limit in (False, 51):
+                with self.subTest(limit=limit), self.assertRaises(ValueError):
+                    query_research_memory(root, limit=limit)
+            with self.assertRaises(ValueError):
+                query_research_memory(root, track=" ")
+            with self.assertRaises(ValueError):
+                query_research_memory(root, venues=[""])
+            with self.assertRaises(ValueError):
+                query_research_memory(root, keywords=["ab"] * 17)
+            with self.assertRaises(ValueError):
+                query_research_memory(root, regime="X" * 97)
+            (root / ".agent-state").symlink_to(root / "synthetic", target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "Inventory links"):
+                query_research_memory(root, track="02")
+
     def test_blocked_family_needs_explicit_reopen_even_after_a_new_run(self) -> None:
         outcomes = {"INCOMPLETE_EVIDENCE", "REJECTED_INCOMPLETE_COVERAGE", "REJECTED_EXECUTION_CAPACITY"}
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,6 +353,34 @@ class DeadHypothesisGateTests(unittest.TestCase):
             reg = build_family_registry(inv)
             self.assertEqual(reg["zombie_fam"]["status"], "DEAD")
             self.assertEqual(reg["zombie_fam"]["kill_reason"], "negative_oos")
+
+    def test_query_research_memory_blocks_sealed_inputs_and_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / ".agent-state" / "research" / "methodology_inventory.ndjson"
+            inv.parent.mkdir(parents=True)
+            rows = [
+                {"family": "safe_case", "status": "DEAD", "track": "02", "primary_venue": "arcus"},
+                {"family": "safe_case", "status": "PASSED", "reopen_reason": "w41 eval",
+                 "split_role": "sealed_holdout"},
+                {"family": "leak_w41_case", "status": "DEAD", "track": "02", "primary_venue": "arcus"},
+                {"family": "sealed_vault_case", "status": "DEAD", "track": "02", "primary_venue": "arcus"},
+                {"family": "hidden_note_case", "status": "DEAD", "track": "02", "primary_venue": "arcus",
+                 "kill_reason": "touched w042 holdout"},
+            ]
+            inv.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            for bad_kw in ("w41", "w042", "W43", "sealed_holdout", "vault"):
+                with self.subTest(bad_kw=bad_kw), self.assertRaisesRegex(ValueError, "Sealed holdout"):
+                    query_research_memory(root, keywords=[bad_kw])
+            for bad_track in ("track02_w41", "01_sealed", "02_w042", "track03_vault"):
+                with self.subTest(bad_track=bad_track), self.assertRaisesRegex(ValueError, "Sealed holdout"):
+                    query_research_memory(root, track=bad_track)
+            res = query_research_memory(root, track="02", venues=["arcus"])
+            self.assertEqual(res["match_count"], 1)
+            self.assertEqual([m["family"] for m in res["matches"]], ["safe_case"])
+            self.assertEqual(res["matches"][0]["current_status"], "DEAD")
+            builtin = query_research_memory(root, track="02", venues=["lighter", "arcus"])
+            self.assertIn("track02_arcus_x_lighter", [m["family"] for m in builtin["matches"]])
 
 
 if __name__ == "__main__":

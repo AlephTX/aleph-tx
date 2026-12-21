@@ -9,8 +9,10 @@ import math
 import random
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -44,6 +46,7 @@ class AlephQuantMcpTests(unittest.TestCase):
                 "calc_turnover_and_fee_economics",
                 "calc_funding_rate_convert",
                 "calc_sqrt_impact_capacity",
+                "query_research_memory",
             ],
         )
 
@@ -74,7 +77,32 @@ class AlephQuantMcpTests(unittest.TestCase):
         self.assertFalse(res["isError"], msg=f"{name} failed: {res}")
         return res["structuredContent"]
 
-    def test_all_eight_tools_and_error_handling(self) -> None:
+    def test_query_research_memory_is_anchored_and_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / ".agent-state" / "research" / "methodology_inventory.ndjson"
+            inv.parent.mkdir(parents=True)
+            payload = {"family": "a_case", "status": "DEAD", "failure_tags": ["passive_drag"],
+                       "kill_reason": "synthetic_internal_detail"}
+            before = json.dumps(payload)
+            inv.write_text(before)
+            with mock.patch("aleph_quant_mcp.SCRIPT_DIR", root / "scripts"):
+                self.tools = build_tools()
+            name = "query_research_memory"
+            result = self._call(name, {"failure_tags": ["PASSIVE-DRAG"]})
+            self.assertTrue(result["advisory_only"])
+            self.assertEqual(result["matches"][0]["family"], "a_case")
+            self.assertNotIn("synthetic_internal_detail", json.dumps(result))
+            self.assertFalse(self.tools[name]["tool"]["inputSchema"]["additionalProperties"])
+            for bad_args in ({"inventory_path": "other"}, {"repo_root": "other"},
+                             {"keywords": ["../other"]}, {}, {"failure_tags": True}):
+                reply = handle(self.tools, {"jsonrpc": "2.0", "id": 98, "method": "tools/call",
+                                            "params": {"name": name, "arguments": bad_args}})
+                assert reply is not None
+                self.assertTrue(reply["result"]["isError"])
+            self.assertEqual(inv.read_text(), before)
+
+    def test_eight_numeric_tools_and_error_handling(self) -> None:
         rng = random.Random(7)
         pnls = [4.0 + rng.gauss(0.0, 1.5) for _ in range(16)]
         s1 = self._call("audit_series_stats", {"window_pnls": pnls, "m_cum": 100})
@@ -227,7 +255,7 @@ class AlephQuantMcpTests(unittest.TestCase):
         )
         replies = [json.loads(line) for line in proc.stdout.strip().splitlines()]
         self.assertEqual(len(replies), 3)
-        self.assertEqual(len(replies[1]["result"]["tools"]), 8)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 9)
         self.assertAlmostEqual(replies[2]["result"]["structuredContent"]["bps_per_hour"], 1.0, places=12)
 
 
