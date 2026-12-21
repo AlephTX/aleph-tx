@@ -556,12 +556,13 @@ async fn carbon_p1_3_single_leg_reduce_enforces_wire_cap_min_notional_and_non_ex
         assert!(hp.violations().is_empty());
     }
 
-    // Case 2: Coarse-tick single-leg SELL (+4.00, bid=5.01, tick=0.05 -> wire=5.05, cap=$20):
-    // splits 3.99 into [2.00, 1.99] ($10.10 + $10.0495 <= $20.00), ZERO cap breach.
+    // Case 2: Coarse-tick single-leg SELL (+4.00, bid=5.01, 8bp -> 5.005992, tick=0.05 -> wire=5.05,
+    // cap=$20): splits 3.99 into [2.00, 1.99] ($10.10 + $10.0495 <= $20.00), ZERO cap breach.
     {
         let p = mk_spec(VenueKind::Arcus, "SR2-USD", "0.01", "0.01", 5.0);
         let h = mk_spec(VenueKind::TradeXyz, "xyz:SR2", "0.01", "0.01", 5.0);
-        let cfg = mk_cfg(p.clone(), h.clone(), LegRole::Primary, 20.0);
+        let mut cfg = mk_cfg(p.clone(), h.clone(), LegRole::Primary, 20.0);
+        cfg.orphan_unwind_slippage_bps = 8.0;
         let ps = SimVenuePort::new(p, 500.0).unwrap();
         let hs = SimVenuePort::new(h, 500.0).unwrap();
         hs.set_position(d("4.00"));

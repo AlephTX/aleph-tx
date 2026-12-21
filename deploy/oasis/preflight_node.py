@@ -351,7 +351,8 @@ def parse_systemd_service(path: Path) -> dict[str, Any]:
         "protect_system": attrs.get("ProtectSystem", [""])[-1].lower(),
         "state_directories": [x for e in attrs.get("StateDirectory", []) for x in e.split()],
         "read_write_paths": rw_paths,
-        "exec_starts": attrs.get("ExecStart", []),
+        "exec_start_pre": exec_pre,
+        "exec_starts": exec_main,
         "toml_refs": list(dict.fromkeys(toml_refs)),
         "env_refs": list(dict.fromkeys(env_refs)),
     }
@@ -895,6 +896,124 @@ def _is_non_live_shadow_service(svc_info: dict[str, Any] | None) -> bool:
             continue
         return False
     return True
+
+
+def _extract_python_script_arg(tokens: list[str]) -> str | None:
+    """Return the script path passed to a Python interpreter invocation, if any."""
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"-c", "-m", "--"}:
+            return None
+        if tok in {"-W", "-X"}:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def _resolve_release_relpath(raw_token: str, prefixes: tuple[str, ...]) -> str | None:
+    for prefix in prefixes:
+        if raw_token.startswith(prefix):
+            return raw_token[len(prefix) :]
+    return None
+
+
+def check_release_executables(
+    service: dict[str, Any], release_dir: Path | None
+) -> list[dict[str, Any]]:
+    """Verify every `/opt/aleph-tx/current/...` executable or script in a unit exists in `release_dir`."""
+    if release_dir is None:
+        return []
+    release_root = release_dir.resolve(strict=False)
+    prefixes_list = ["/opt/aleph-tx/current/"]
+    if release_dir.parent.name == "releases":
+        alt = f"{release_dir.parent.parent}/current/"
+        if alt not in prefixes_list:
+            prefixes_list.append(alt)
+    prefixes = tuple(prefixes_list)
+
+    seen: set[tuple[str, bool]] = set()
+    targets: list[tuple[str, bool]] = []
+    commands = [*(service.get("exec_start_pre") or []), *(service.get("exec_starts") or [])]
+    for raw_cmd in commands:
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            continue
+        try:
+            tokens = shlex.split(raw_cmd)
+        except ValueError:
+            continue
+        if not tokens:
+            continue
+        first_exe = tokens[0].lstrip("-@:+!")
+        if first_exe:
+            rel = _resolve_release_relpath(first_exe, prefixes)
+            if rel is not None and (rel, True) not in seen:
+                seen.add((rel, True))
+                targets.append((rel, True))
+        unwrapped = _unwrap_exec_tokens(tokens)
+        if unwrapped is not tokens and unwrapped:
+            inner_exe = unwrapped[0].lstrip("-@:+!")
+            rel = _resolve_release_relpath(inner_exe, prefixes)
+            if rel is not None and (rel, True) not in seen:
+                seen.add((rel, True))
+                targets.append((rel, True))
+        active = unwrapped if unwrapped else tokens
+        active_exe = active[0].lstrip("-@:+!")
+        if active_exe and Path(active_exe).name.startswith("python"):
+            script_arg = _extract_python_script_arg(active)
+            if script_arg:
+                rel = _resolve_release_relpath(script_arg, prefixes)
+                if rel is not None and (rel, False) not in seen:
+                    seen.add((rel, False))
+                    targets.append((rel, False))
+
+    violations: list[dict[str, Any]] = []
+    for rel, require_exec in targets:
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            violations.append({
+                "check": "release_executables",
+                "code": "missing_release_binary",
+                "unit": service["unit"],
+                "path": rel,
+            })
+            continue
+        candidate = release_dir / rel
+        resolved = candidate.resolve(strict=False)
+        try:
+            resolved.relative_to(release_root)
+        except ValueError:
+            violations.append({
+                "check": "release_executables",
+                "code": "missing_release_binary",
+                "unit": service["unit"],
+                "path": rel,
+            })
+            continue
+        if not candidate.is_file():
+            violations.append({
+                "check": "release_executables",
+                "code": "missing_release_binary",
+                "unit": service["unit"],
+                "path": rel,
+            })
+            continue
+        if require_exec:
+            try:
+                mode = candidate.stat().st_mode
+            except OSError:
+                mode = 0
+            if (mode & 0o111) == 0:
+                violations.append({
+                    "check": "release_executables",
+                    "code": "non_executable_release_binary",
+                    "unit": service["unit"],
+                    "path": rel,
+                })
+    return violations
 
 
 def check_account_locks(service: dict[str, Any], var_lib_root: Path) -> list[dict[str, Any]]:
@@ -1487,6 +1606,7 @@ def run_preflight_node(
     feeder_toml: Path | None = None,
     service_user: str | None = None,
     var_lib_root: Path = Path("/var/lib"),
+    release_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run all node-wide preflight checks and return a redacted report dict."""
     violations: list[dict[str, Any]] = []
@@ -1534,6 +1654,7 @@ def run_preflight_node(
                 dormant_units.append(unit_path.name)
                 continue
             violations.extend(check_account_locks(info, var_lib_root))
+            violations.extend(check_release_executables(info, release_dir))
             if info["toml_refs"]:
                 scanned_units.append(unit_path.name)
             for ref in info["toml_refs"]:
@@ -1622,6 +1743,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--systemd-dir", type=Path, default=Path("/etc/systemd/system"))
     ap.add_argument("--feeder-toml", type=Path, default=None)
     ap.add_argument("--service-user", default=None)
+    ap.add_argument("--release-dir", type=Path, default=None)
     ap.add_argument("--check", action="store_true", help="Accepted for explicit read-only invocation parity")
     args = ap.parse_args(argv)
 
@@ -1630,6 +1752,7 @@ def main(argv: list[str] | None = None) -> int:
         systemd_dir=args.systemd_dir,
         feeder_toml=args.feeder_toml,
         service_user=args.service_user,
+        release_dir=args.release_dir,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["passed"] else 1

@@ -1654,6 +1654,62 @@ ExecStart=/opt/aleph-tx/current/bin/arcus_xyz_basis --canary {etc}/arcus_xyz_bas
             )
         )
 
+    def test_release_executables_guard_catches_missing_and_non_executable_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc = root / "etc"
+            sysd = root / "systemd"
+            rel = root / "opt" / "aleph-tx" / "releases" / "20261221-14f36f90027d"
+            (rel / "bin").mkdir(parents=True)
+            etc.mkdir()
+            sysd.mkdir()
+            (etc / "feeder.toml").write_text("[symbols]\n", encoding="utf-8")
+            (etc / "track03_shadow.toml").write_text(
+                "dry_run = true\nsymbol = \"NVDA\"\n", encoding="utf-8"
+            )
+            (sysd / "aleph-tx-track03-shadow.service").write_text(
+                "[Service]\n"
+                "ExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow --track 3 "
+                f"--config {etc}/track03_shadow.toml\n",
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-monitor.service").write_text(
+                "[Service]\n"
+                "ExecStart=/usr/bin/python3 -E -S -B /opt/aleph-tx/current/monitor.py\n",
+                encoding="utf-8",
+            )
+            (rel / "monitor.py").write_text("# monitor\n", encoding="utf-8")
+
+            # Missing track01_track02_shadow binary must fail closed when release_dir is audited.
+            rep_missing = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, release_dir=rel
+            )
+            self.assertFalse(rep_missing["passed"])
+            self.assertIn(
+                ("missing_release_binary", "aleph-tx-track03-shadow.service", "bin/track01_track02_shadow"),
+                {(v["code"], v.get("unit"), v.get("path")) for v in rep_missing["violations"]},
+            )
+
+            # Non-executable file at bin/track01_track02_shadow must also fail closed.
+            shadow_bin = rel / "bin" / "track01_track02_shadow"
+            shadow_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            shadow_bin.chmod(0o644)
+            rep_noexec = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, release_dir=rel
+            )
+            self.assertFalse(rep_noexec["passed"])
+            self.assertIn(
+                ("non_executable_release_binary", "aleph-tx-track03-shadow.service", "bin/track01_track02_shadow"),
+                {(v["code"], v.get("unit"), v.get("path")) for v in rep_noexec["violations"]},
+            )
+
+            # Once executable, release_executables passes (Python script monitor.py does not require +x).
+            shadow_bin.chmod(0o755)
+            rep_ok = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, release_dir=rel
+            )
+            self.assertTrue(rep_ok["passed"], rep_ok["violations"])
+
 
 if __name__ == "__main__":
     unittest.main()

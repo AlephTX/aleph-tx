@@ -2016,6 +2016,44 @@ sys.exit(0)
             space_bin.unlink()
             self.assertEqual(run_verify().returncode, 0)
 
+    def test_install_rolls_back_when_active_unit_missing_optional_release_binary(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode_file = Path(tmp) / "mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            env = self._base_env(p, mode_file)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "1"
+            (p["etc_dir"] / "feeder.toml").write_text("[symbols]\n", encoding="utf-8")
+            (p["etc_dir"] / "track03_shadow.toml").write_text(
+                "dry_run = true\nsymbol = \"NVDA\"\n", encoding="utf-8"
+            )
+            (p["systemd_dir"] / "aleph-tx-track03-shadow.service").write_text(
+                "[Service]\n"
+                "ExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow --track 3 "
+                f"--config {p['etc_dir']}/track03_shadow.toml\n",
+                encoding="utf-8",
+            )
+
+            # Release 1 includes optional track01_track02_shadow and installs cleanly.
+            shadow_bin = p["repo"] / "target" / "release" / "track01_track02_shadow"
+            _make_exe(shadow_bin, "#!/bin/sh\nexit 0\n")
+            r1 = "20261219-66550eb5d99d"
+            res1 = self._install(p, env, r1, sha="a")
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertTrue((p["opt_root"] / "current" / "bin" / "track01_track02_shadow").is_file())
+
+            # Release 2 omits track01_track02_shadow -> preflight catches missing_release_binary
+            # and install.sh auto-rolls back to Release 1 instead of leaving 203/EXEC in prod.
+            shadow_bin.unlink()
+            r2 = "20261221-14f36f90027d"
+            res2 = self._install(p, env, r2, sha="b")
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("missing_release_binary", res2.stderr)
+            self.assertIn("track01_track02_shadow", res2.stderr)
+            self.assertEqual((p["opt_root"] / "current").resolve().name, r1)
+            self.assertTrue((p["opt_root"] / "current" / "bin" / "track01_track02_shadow").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

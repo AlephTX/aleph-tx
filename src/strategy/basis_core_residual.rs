@@ -41,6 +41,18 @@ fn ceil_step_for_notional(
 }
 
 impl BasisCoreEngine {
+    /// Slippage cap used for emergency single-leg residual unwinds and matching feasibility checks.
+    ///
+    /// Honors `exit_reprice_slippage_bps` (configured from `orphan_unwind_slippage_bps`) when set so
+    /// emergency single-leg recovery never tightens its protective limit back down to normal entry
+    /// `slippage_bps` right before the 200 ms ADL SLA breaker.
+    pub(super) fn residual_slippage_bps(&self) -> f64 {
+        self.exit_reprice_slippage_bps
+            .map_or(self.config.slippage_bps, |s| {
+                s.max(self.config.slippage_bps)
+            })
+    }
+
     pub(super) fn classify_residual_block_reason(
         &self,
         leg: PairedLeg,
@@ -70,7 +82,8 @@ impl BasisCoreEngine {
             };
         let is_buy = target_delta < Decimal::ZERO;
         let touch = if is_buy { book.ask_px } else { book.bid_px };
-        let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps) else {
+        let Some(limit_price) = protective_limit(touch, is_buy, self.residual_slippage_bps())
+        else {
             return "invalid_hedge_limit";
         };
         let cons_px = touch.min(limit_price);
@@ -139,7 +152,7 @@ impl BasisCoreEngine {
             return None;
         }
         let touch = if is_buy { book.ask_px } else { book.bid_px };
-        let limit_price = protective_limit(touch, is_buy, self.config.slippage_bps)?;
+        let limit_price = protective_limit(touch, is_buy, self.residual_slippage_bps())?;
         let cons_px = touch.min(limit_price);
         let q_target = quantize_step_qty(eff_abs_delta, step_size).ok()?;
         let reduce_only_full = (is_buy && leg_pos < Decimal::ZERO && leg_pos.abs() >= q_target)
@@ -530,5 +543,126 @@ impl BasisCoreEngine {
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::BasisLegConstraints;
+    use super::super::wp1_shared_fixtures::shared_basis_core_config;
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).expect("valid decimal literal")
+    }
+
+    fn mk_engine(exit_reprice_bps: Option<f64>) -> BasisCoreEngine {
+        let mut cfg = shared_basis_core_config();
+        cfg.residual_policy = ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg;
+        cfg.max_order_usd = 100.0;
+        cfg.slippage_bps = 8.0;
+        cfg.persist_ms = 0;
+        let constraints = BasisLegConstraints {
+            primary_step_size: d("0.001"),
+            hedge_step_size: d("0.001"),
+            primary_min_order_size: d("0.001"),
+            hedge_min_order_size: d("0.001"),
+            primary_min_order_notional_usd: 5.0,
+            hedge_min_order_notional_usd: 10.0,
+            primary_full_close_min_size_exempt: false,
+            hedge_full_close_min_size_exempt: false,
+        };
+        let mut eng = BasisCoreEngine::new(cfg, constraints).expect("valid engine");
+        if let Some(bps) = exit_reprice_bps {
+            eng.set_exit_reprice_slippage_bps(bps);
+        }
+        eng
+    }
+
+    #[test]
+    fn single_leg_residual_uses_exit_reprice_slippage_and_sweeps_l2_depth() {
+        // Reproduces 2026-12-21 03:08Z arcus_xyz_tsla emergency residual: touch 403.25 with
+        // normal slippage_bps=8.0 (403.57) vs exit_reprice_slippage_bps=25.0 (404.258125).
+        let mut eng = mk_engine(Some(25.0));
+        eng.reconcile_positions(d("-0.038"), Decimal::ZERO, 1_000, 1_000, 1_000);
+        let book = NormalizedLegBook {
+            source_ms: 1_050,
+            receipt_ms: 1_050,
+            bid_px: d("403.00"),
+            bid_sz: d("1.0"),
+            ask_px: d("403.25"),
+            ask_sz: d("0.010"),
+            bids: vec![(d("403.00"), d("1.0"))],
+            asks: vec![(d("403.25"), d("0.010")), (d("404.00"), d("0.050"))],
+        };
+
+        let act = eng
+            .on_single_leg_residual_book(1_050, PairedLeg::Primary, &book)
+            .expect("must emit emergency reduce");
+        let expected_lim = protective_limit(d("403.25"), true, 25.0).expect("valid limit");
+        let tighter_lim = protective_limit(d("403.25"), true, 8.0).expect("valid limit");
+        assert!(expected_lim > tighter_lim);
+        match act {
+            BasisCoreAction::EmergencyReducePrimary {
+                is_buy,
+                qty,
+                limit_price,
+                reduce_only,
+            } => {
+                assert!(is_buy);
+                assert!(reduce_only);
+                assert_eq!(qty, d("0.038"));
+                assert_eq!(limit_price, expected_lim);
+            }
+            other => panic!("expected EmergencyReducePrimary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_leg_residual_falls_back_to_config_slippage_when_reprice_unset() {
+        let mut eng = mk_engine(None);
+        eng.reconcile_positions(d("-0.038"), Decimal::ZERO, 1_000, 1_000, 1_000);
+        let book =
+            NormalizedLegBook::from_l1(1_050, 1_050, d("403.00"), d("1.0"), d("403.25"), d("1.0"))
+                .expect("valid L1 book");
+
+        let act = eng
+            .on_single_leg_residual_book(1_050, PairedLeg::Primary, &book)
+            .expect("must emit emergency reduce");
+        let expected_lim = protective_limit(d("403.25"), true, 8.0).expect("valid limit");
+        match act {
+            BasisCoreAction::EmergencyReducePrimary { limit_price, .. } => {
+                assert_eq!(limit_price, expected_lim);
+            }
+            other => panic!("expected EmergencyReducePrimary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn residual_sell_cons_px_agrees_across_builder_classifier_and_trim_guard() {
+        // Long residual on Hedge (+0.100) with min_order_notional=10.0 and bid=100.15:
+        // At -8 bp: 100.15 * 0.9992 = 100.06988 -> 0.100 * 100.06988 = 10.006988 >= 10.0
+        // At -25 bp: 100.15 * 0.9975 = 99.899625 -> 0.100 * 99.899625 = 9.9899625 < 10.0
+        // Partial trim (inv_hedge = +1.100, target_delta = +0.100) must consistently reject
+        // across build_single_leg_residual, classify_residual_block_reason, and trim impossibility.
+        let mut eng = mk_engine(Some(25.0));
+        eng.reconcile_positions(d("-1.000"), d("1.100"), 1_000, 1_000, 1_000);
+        let hedge_book =
+            NormalizedLegBook::from_l1(1_050, 1_050, d("100.15"), d("5.0"), d("100.20"), d("5.0"))
+                .expect("valid hedge book");
+        assert!(
+            eng.build_single_leg_residual(PairedLeg::Hedge, &hedge_book, d("0.100"), false)
+                .is_none()
+        );
+        assert_eq!(
+            eng.classify_residual_block_reason(PairedLeg::Hedge, &hedge_book, d("0.100"), false),
+            "residual_below_hl_min_notional"
+        );
+        assert!(eng.is_partial_trim_venue_impossible(
+            PairedLeg::Hedge,
+            Some((d("100.15"), d("100.20"))),
+            d("0.100"),
+        ));
     }
 }

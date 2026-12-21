@@ -37,7 +37,7 @@ impl BasisCoreEngine {
         }
     }
 
-    fn is_partial_trim_venue_impossible(
+    pub(super) fn is_partial_trim_venue_impossible(
         &self,
         leg: PairedLeg,
         bbo: Option<(Decimal, Decimal)>,
@@ -69,8 +69,9 @@ impl BasisCoreEngine {
         }
         let is_buy = net_residual < Decimal::ZERO;
         let touch = if is_buy { ask_px } else { bid_px };
-        // Match `build_single_leg_residual`'s exact `self.config.slippage_bps` conservative price.
-        let Some(limit_price) = protective_limit(touch, is_buy, self.config.slippage_bps) else {
+        // Match `build_single_leg_residual`'s exact `self.residual_slippage_bps()` conservative price.
+        let Some(limit_price) = protective_limit(touch, is_buy, self.residual_slippage_bps())
+        else {
             return false;
         };
         let cons_px = touch.min(limit_price);

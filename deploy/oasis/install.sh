@@ -180,7 +180,7 @@ activate_release() {
   if [[ "${ALEPH_RUN_PREFLIGHT_CHECK:-1}" == "1" ]]; then
     local preflight_out
     if ! preflight_out=$(run_priv "$python_bin" -E -S -B "$dest/preflight_node.py" --check \
-        --etc-dir "$etc_dir" --systemd-dir "$systemd_dir" 2>&1); then
+        --etc-dir "$etc_dir" --systemd-dir "$systemd_dir" --release-dir "$dest" 2>&1); then
       printf '%s\n' "$preflight_out" >&2
       rollback_on_failure "preflight_node check failed"
     fi
