@@ -239,7 +239,7 @@ impl TelemetrySink {
         Self::open_record(dir, &session.session_id, session)
     }
 
-    fn open_record(
+    pub(crate) fn open_record(
         dir: &Path,
         session_id: &str,
         session: &impl Serialize,

@@ -86,20 +86,27 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "inventory_public_sources",
             "quant_lakehouse",
             "flywheel_sync",
-            "live_attribution",
             "perp_rolling_runner",
             "run_oos_validation_gate",
             "ant_rth_replay",
             "rth_ant_prereg_tool",
             "onboard_exchange_env",
             "verify_venue_readiness",
-            "dead_hypothesis_gate",
         ):
             _make_exe(repo / "scripts" / f"{s}.py", f"#!{sys.executable}\nprint('ok')\n")
-        shutil.copy2(
-            REPO_ROOT / "scripts" / "aleph_sealed_eval_gateway.py",
-            repo / "scripts" / "aleph_sealed_eval_gateway.py",
-        )
+        for real_script in (
+            "aleph_sealed_eval_gateway.py",
+            "dead_hypothesis_gate.py",
+            "lakehouse_grid.py",
+            "live_attribution.py",
+            "pair_basis_attribution.py",
+            "pair_basis_evidence.py",
+            "pair_basis_journal.py",
+        ):
+            shutil.copy2(
+                REPO_ROOT / "scripts" / real_script,
+                repo / "scripts" / real_script,
+            )
 
         opt_root = tmp_root / "opt" / "aleph-tx"
         etc_dir = tmp_root / "etc" / "aleph-tx"
@@ -577,6 +584,29 @@ else:
             self.assertTrue(
                 (p["opt_root"] / "current" / "scripts" / "dead_hypothesis_gate.py").is_file()
             )
+            for dep in (
+                "lakehouse_grid.py",
+                "live_attribution.py",
+                "pair_basis_attribution.py",
+                "pair_basis_evidence.py",
+                "pair_basis_journal.py",
+            ):
+                self.assertTrue((p["opt_root"] / "current" / "scripts" / dep).is_file(), msg=dep)
+            scripts_dir = p["opt_root"] / "current" / "scripts"
+            for check_argv in (
+                [sys.executable, "-E", "-S", "-B", str(scripts_dir / "dead_hypothesis_gate.py"), "--help"],
+                [sys.executable, "-E", "-S", "-B", str(scripts_dir / "live_attribution.py"), "--help"],
+                [
+                    sys.executable,
+                    "-E",
+                    "-S",
+                    "-B",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); import pair_basis_attribution",
+                ],
+            ):
+                smoke = subprocess.run(check_argv, capture_output=True, text=True, check=False)
+                self.assertEqual(smoke.returncode, 0, msg=f"{check_argv}: {smoke.stderr}")
             setup_sh = (REPO_ROOT / "deploy" / "sealed_holdout" / "setup_aleph_vault.sh").read_text(
                 encoding="utf-8"
             )

@@ -265,6 +265,7 @@ pub(crate) fn portfolio_notional_entry_block_reason(
 
 pub(super) struct PortfolioTelemetry {
     sink: Option<TelemetrySink>,
+    pending_session: Option<consumption::PortfolioSession>,
     venue_accounts: BTreeMap<&'static str, (f64, f64)>,
     venue_cooldowns: BTreeMap<&'static str, (u32, u64)>,
     session_start_equity: f64,
@@ -279,7 +280,7 @@ impl PortfolioTelemetry {
         Self::with_sink(None)
     }
 
-    pub(super) fn from_slots<P: VenuePort, H: VenuePort>(
+    pub(super) fn prepare_from_slots<P: VenuePort, H: VenuePort>(
         safe_portfolio: &str,
         start_ms: u64,
         slots: &[(PairBasisConfig, P, H)],
@@ -293,13 +294,31 @@ impl PortfolioTelemetry {
             account: 0,
             hedge_account: Some("multi_venue".to_owned()),
         };
-        let header = consumption::PortfolioSession::new(&session, slots);
-        Self::with_sink(TelemetrySink::from_env_record(&session.session_id, &header))
+        let header = consumption::PortfolioSession::new(session, slots);
+        let mut tel = Self::with_sink(None);
+        tel.pending_session = Some(header);
+        tel
+    }
+
+    /// Open the telemetry JSONL sink only after all startup checks, journal locks,
+    /// and early shutdown/drain guards succeed so aborted starts never leak unclosed sessions.
+    pub(super) fn open_session(&mut self) {
+        if let Some(header) = self.pending_session.take() {
+            self.sink = TelemetrySink::from_env_record(header.session_id(), &header);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_session_in_dir(&mut self, dir: &std::path::Path) {
+        if let Some(header) = self.pending_session.take() {
+            self.sink = TelemetrySink::open_record(dir, header.session_id(), &header).ok();
+        }
     }
 
     fn with_sink(sink: Option<TelemetrySink>) -> Self {
         Self {
             sink,
+            pending_session: None,
             venue_accounts: BTreeMap::new(),
             venue_cooldowns: BTreeMap::new(),
             session_start_equity: 0.0,

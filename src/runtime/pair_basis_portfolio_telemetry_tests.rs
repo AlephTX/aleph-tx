@@ -11,6 +11,7 @@ use rust_decimal::Decimal;
 fn blank_tel() -> PortfolioTelemetry {
     PortfolioTelemetry {
         sink: None,
+        pending_session: None,
         venue_accounts: BTreeMap::new(),
         venue_cooldowns: BTreeMap::new(),
         session_start_equity: 0.0,
@@ -521,4 +522,43 @@ async fn cross_venue_hedged_pnl_shift_does_not_false_halt_shared_venue_portfolio
     assert_eq!(rep.stop_reason, "shutdown_signal");
     assert!(rep.all_clean_shutdown_verified);
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn prepare_from_slots_defers_telemetry_file_creation_until_open_session() {
+    let now = SystemClock.now_unix_ms();
+    let dir = std::env::temp_dir().join(format!("pb-tel-defer-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_spec = sim_spec(VenueKind::Arcus, "NVDA-USD", "USDG", 0.9);
+    let h_spec = sim_spec(VenueKind::TradeXyz, "xyz:NVDA", "USDC", 0.9);
+    let slot = sim_slot(
+        "arcus_xyz_nvda",
+        p_spec,
+        h_spec,
+        50.0,
+        sim_book(now, 10000, 10001),
+        sim_book(now, 10000, 10001),
+    );
+    let slots = vec![slot];
+    let mut tel = PortfolioTelemetry::prepare_from_slots("defer_demo", now, &slots);
+    assert!(tel.sink.is_none());
+    assert!(tel.pending_session.is_some());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    tel.open_session_in_dir(&dir);
+    assert!(tel.sink.is_some());
+    assert!(tel.pending_session.is_none());
+    let empty: [PairBasisCoordinator<SimVenuePort, SimVenuePort>; 0] = [];
+    tel.finish(&empty).await;
+
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let content = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(content.contains("\"type\":\"session\""));
+    assert!(content.contains("\"quote_consumption\""));
+    assert!(content.contains("\"type\":\"stopped\""));
+    let _ = std::fs::remove_dir_all(&dir);
 }

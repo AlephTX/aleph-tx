@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(Serialize)]
-pub(super) struct PortfolioSession<'a> {
+pub(super) struct PortfolioSession {
     #[serde(flatten)]
-    session: &'a SessionInfo,
+    session: SessionInfo,
     quote_consumption: Consumption,
 }
 
@@ -31,9 +31,9 @@ struct Market {
     unavailable: usize,
 }
 
-impl<'a> PortfolioSession<'a> {
+impl PortfolioSession {
     pub(super) fn new<P: VenuePort, H: VenuePort>(
-        session: &'a SessionInfo,
+        session: SessionInfo,
         slots: &[(PairBasisConfig, P, H)],
     ) -> Self {
         let invocation = std::env::var("INVOCATION_ID").ok();
@@ -41,6 +41,10 @@ impl<'a> PortfolioSession<'a> {
             session,
             quote_consumption: Consumption::capture(slots, invocation.as_deref()),
         }
+    }
+
+    pub(super) fn session_id(&self) -> &str {
+        &self.session.session_id
     }
 }
 
@@ -194,7 +198,7 @@ mod tests {
             account: 0,
             hedge_account: None,
         };
-        let value = serde_json::to_value(PortfolioSession::new(&session, &slots)).unwrap();
+        let value = serde_json::to_value(PortfolioSession::new(session, &slots)).unwrap();
         assert_eq!(value["session_id"], "test");
         let manifest = &value["quote_consumption"];
         assert_eq!(manifest["version"], 1);

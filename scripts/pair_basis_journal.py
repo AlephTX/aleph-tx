@@ -148,6 +148,7 @@ def read_journal(
     require(started_ns >= start_ms * 1_000_000)
     owner: dict[tuple[str, str], str] = {}
     last_seq = 0
+    seen_seqs: set[int] = set()
     closed = False
     for row in rows:
         ns_time = natural(row["journal_ns"])
@@ -174,10 +175,16 @@ def read_journal(
         cid = row["client_id"]
         if event == "intent_pending_create":
             order = _pending(row, slot, ns, epoch, emergency)
-            require(cid not in orders and order.seq > last_seq, "conflicting_order_sequence")
-            if order.seq > last_seq + 1:
-                counts["unused_sequence_numbers"] += order.seq - last_seq - 1
-            last_seq = order.seq
+            if emergency:
+                # Emergency flatten dispatches primary (seq=1) and hedge (seq=2)
+                # concurrently under tokio::join!, so seq=2 may journal first.
+                require(cid not in orders and order.seq not in seen_seqs, "conflicting_order_sequence")
+                seen_seqs.add(order.seq)
+            else:
+                require(cid not in orders and order.seq > last_seq, "conflicting_order_sequence")
+                if order.seq > last_seq + 1:
+                    counts["unused_sequence_numbers"] += order.seq - last_seq - 1
+                last_seq = order.seq
             orders[cid] = order
             continue
         require(
@@ -195,6 +202,10 @@ def read_journal(
             order.accepted = True
         else:
             order.finish(row)
+    if emergency and seen_seqs:
+        unused = max(seen_seqs) - len(seen_seqs)
+        if unused > 0:
+            counts["unused_sequence_numbers"] += unused
     if closed:
         require(all(o.terminal for o in orders.values()), "false_clean_shutdown")
     return list(orders.values())
@@ -301,9 +312,20 @@ def associate(orders: list[Intent], slot: dict, counts: Counter, gaps: set[str])
             # all its x intents, including a first slice with zero fill.
             if "kind" not in row:
                 part = main[bisect_left(seq, start) : bisect_left(seq, end)]
+                if not part:
+                    # A pre-before_send local rejection on slice 0 allocates a
+                    # sequence number without journaling IntentPendingCreate and
+                    # emits SingleLegReduced with filled=0.
+                    require(
+                        row.get("leg") in LEGS and amount(row["filled"]) == ZERO,
+                        "inconsistent_single_reduction",
+                    )
+                    amount(row["inv_primary"])
+                    amount(row["inv_hedge"])
+                    counts["single_leg_reductions"] += 1
+                    continue
                 require(
-                    part
-                    and all(o.purpose == "x" and o.leg == row["leg"] and o.side == part[0].side for o in part)
+                    all(o.purpose == "x" and o.leg == row["leg"] and o.side == part[0].side for o in part)
                     and all(o.filled == o.requested for o in part[:-1])
                     and sum((o.filled for o in part), ZERO) == amount(row["filled"])
                     and part[-1].inventory == (amount(row["inv_primary"]), amount(row["inv_hedge"])),

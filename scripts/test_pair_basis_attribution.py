@@ -1,5 +1,6 @@
 """Synthetic execution records only. No production logs or external exchange calls."""
 
+import copy
 import io
 import json
 import sqlite3
@@ -538,3 +539,111 @@ class PortfolioAttributionTests(unittest.TestCase):
         rec_report = attribute_portfolio(bundle)
         self.assertIn("recovery_requires_separate_evidence", rec_report["unknown_reasons"])
         self.assertNotIn("inventory_mismatch", rec_report["unknown_reasons"])
+
+    def test_concurrent_emergency_flatten_allows_hedge_seq2_before_primary_seq1(self):
+        bundle = capture()
+        slot = bundle["slots"][-1]
+        term_ns = slot["journal"][-1]["journal_ns"]
+        ns, venue = identity("demo", slot)
+        slot["flatten_epoch"] = 2
+        f_start = term_ns + 10_000_000
+        # Hedge (seq=2) finishes fetch_book_paced and journals before Primary (seq=1).
+        slot["flatten_journal"] = [
+            {
+                "event": "session_start",
+                "venue": venue,
+                "symbol": slot["pair_id"],
+                "session_epoch": 2,
+                "journal_ns": f_start,
+                "track": "pair_basis_flatten",
+            },
+            {
+                "event": "intent_pending_create",
+                "venue": slot["hedge"]["venue"],
+                "market_id": slot["hedge"]["market_id"],
+                "kind": f"reduce_only:ioc:{slot['hedge']['scope']}:{slot['hedge']['market']}",
+                "client_id": f"pf-{ns}0002hf{2:010x}",
+                "side": "buy",
+                "qty": "1",
+                "price": "100",
+                "journal_ns": f_start + 1_000_000,
+            },
+            {
+                "event": "intent_pending_create",
+                "venue": slot["primary"]["venue"],
+                "market_id": slot["primary"]["market_id"],
+                "kind": f"reduce_only:ioc:{slot['primary']['scope']}:{slot['primary']['market']}",
+                "client_id": f"pf-{ns}0002pf{1:010x}",
+                "side": "sell",
+                "qty": "1",
+                "price": "102",
+                "journal_ns": f_start + 2_000_000,
+            },
+            {
+                "event": "intent_terminal",
+                "client_id": f"pf-{ns}0002hf{2:010x}",
+                "order_id": "fh2",
+                "status": "filled",
+                "filled_qty": "1",
+                "avg_price": "100",
+                "journal_ns": f_start + 3_000_000,
+            },
+            {
+                "event": "intent_terminal",
+                "client_id": f"pf-{ns}0002pf{1:010x}",
+                "order_id": "fp1",
+                "status": "filled",
+                "filled_qty": "1",
+                "avg_price": "102",
+                "journal_ns": f_start + 4_000_000,
+            },
+            {"event": "clean_shutdown", "session_epoch": 2, "journal_ns": f_start + 5_000_000},
+        ]
+        slot["primary"]["ending_qty"] = "0"
+        slot["hedge"]["ending_qty"] = "0"
+        report = attribute_portfolio(bundle)
+        self.assertNotIn("inventory_mismatch", report["unknown_reasons"])
+        self.assertEqual(report["counts"].get("unused_sequence_numbers", 0), 0)
+        # Duplicate emergency sequence must still fail closed.
+        dup = copy.deepcopy(bundle)
+        dup["slots"][-1]["flatten_journal"][2]["client_id"] = f"pf-{ns}0002pf{2:010x}"
+        dup["slots"][-1]["flatten_journal"][4]["client_id"] = f"pf-{ns}0002pf{2:010x}"
+        with self.assertRaisesRegex(ValueError, "conflicting_order_sequence"):
+            attribute_portfolio(dup)
+        # Non-emergency main journal must still reject out-of-order sequences.
+        bad_main = copy.deepcopy(capture())
+        m_slot = bad_main["slots"][-1]
+        p_cids = [r["client_id"] for r in m_slot["journal"] if r["event"] == "intent_pending_create"]
+        self.assertGreaterEqual(len(p_cids), 2)
+        c0, c1 = p_cids[0], p_cids[1]
+        for r in m_slot["journal"]:
+            if r.get("client_id") == c0:
+                r["client_id"] = c0[:-10] + f"{2:010x}"
+            elif r.get("client_id") == c1:
+                r["client_id"] = c1[:-10] + f"{1:010x}"
+        with self.assertRaisesRegex(ValueError, "conflicting_order_sequence"):
+            attribute_portfolio(bad_main)
+
+    def test_single_leg_reduced_local_reject_zero_fill_without_pending_intent(self):
+        bundle = capture()
+        slot = bundle["slots"][-1]
+        slot["cycles"] = [
+            {
+                "pair_id": slot["pair_id"],
+                "session_epoch": 1,
+                "decision_seq": 1,
+                "seq_start": 3,
+                "seq_end": 4,
+                "leg": "primary",
+                "filled": "0",
+                "inv_primary": "1",
+                "inv_hedge": "-1",
+            }
+        ]
+        report = attribute_portfolio(bundle)
+        self.assertEqual(report["counts"]["single_leg_reductions"], 1)
+        # Non-zero filled with no journaled intents must still fail closed.
+        bad = copy.deepcopy(bundle)
+        bad["slots"][-1]["cycles"][0]["filled"] = "0.1"
+        with self.assertRaisesRegex(ValueError, "inconsistent_single_reduction"):
+            attribute_portfolio(bad)

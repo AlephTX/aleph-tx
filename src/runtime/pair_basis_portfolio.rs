@@ -286,7 +286,7 @@ where
     let start_ms = SystemClock.now_unix_ms();
     let today = utc_day_from_ms(start_ms);
     let mut telemetry =
-        telemetry::PortfolioTelemetry::from_slots(&safe_portfolio, start_ms, &slots);
+        telemetry::PortfolioTelemetry::prepare_from_slots(&safe_portfolio, start_ms, &slots);
     let mut ready = Vec::with_capacity(slots.len());
     let mut portfolio_dl_limit_pct = f64::INFINITY;
     let account_fence = Instant::now();
@@ -355,6 +355,7 @@ where
         history.check_venue(coord.config(), &coord.session_venue())?;
     }
     startup::start_sessions(&mut coords, &shutdown, &drain).await?;
+    telemetry.open_session();
     telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
     telemetry.emit_snapshot_now(&coords);
 
