@@ -166,9 +166,10 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         state_dir: state_dir.clone(),
         confirm_live_canary: true,
         poll_ms: 5,
-        // Keep cycling well inside the cooldown, but allow time to fsync
-        // an entry before the next checkpoint once verification recovers.
-        reconcile_interval_ms: 15,
+        // Exercise 20 checkpoints during the 2 s cooldown. A 15 ms test
+        // interval can expire inside every intent fsync on a busy builder.
+        // The delay tests separately force a checkpoint during dispatch.
+        reconcile_interval_ms: 100,
         max_duration_secs: Some(6),
     };
     let mid_probe = Arc::new(Mutex::new(None::<(usize, usize, usize)>));
@@ -176,8 +177,12 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
     let s0_h_c = Arc::clone(&s0_h_calls);
     let s1_p_c = Arc::clone(&s1_p_calls);
     let s1_o_c = Arc::clone(&s1_p_orders);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let probe = tokio::spawn(async move {
+        // Start sampling from the injected failure, independent of startup I/O.
+        while s0_h_c.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(650)).await;
         *mid_probe_c.lock().unwrap() = Some((
             s0_h_c.load(Ordering::SeqCst),
             s1_p_c.load(Ordering::SeqCst),
@@ -202,6 +207,8 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         |_, _, _| Some(fx),
     )
     .await;
+    assert!(probe.is_finished(), "missing mid-cooldown observation");
+    probe.await.unwrap();
     let (mid_s0_h, mid_s1_p, mid_s1_orders) =
         mid_probe.lock().unwrap().expect("mid-cooldown probe");
     assert_eq!(

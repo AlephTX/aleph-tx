@@ -15,6 +15,7 @@ mod config;
 mod flatten;
 #[path = "pair_basis_portfolio_reconcile.rs"]
 mod reconcile;
+pub(super) use reconcile::completed_period_anchor;
 #[path = "pair_basis_recovery.rs"]
 pub(crate) mod recovery;
 #[path = "pair_basis_portfolio_shadow.rs"]
@@ -367,9 +368,7 @@ where
     let mut slot_retry_after_ms = vec![0_u64; coords.len()];
     let mut reconcile_sweep = reconcile::ReconcileSweepState::with_initial_fence(account_fence);
     let mut drain_logged = false;
-    // Keep progress across a periodic sweep. Always re-rank the remaining slots
-    // and let an urgent residual run even if its slot already ran in this pass.
-    let mut visited = vec![false; coords.len()];
+    let mut pass = telemetry::SlotPass::new(coords.len());
     let interval = Duration::from_millis(opts.reconcile_interval_ms);
 
     let stop_reason = loop {
@@ -410,7 +409,7 @@ where
         ));
 
         // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
-        let order = telemetry::prioritize_slot_indices(&coords, now_ms, &mut fx_provider);
+        let order = pass.order(&coords, now_ms, &mut fx_provider);
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let mut tick_ran_any_slot = false;
@@ -435,14 +434,14 @@ where
                 break;
             }
             if !is_confirmed_residual {
-                if visited[idx] {
+                if pass.visited(idx) {
                     continue;
                 }
                 if Instant::now() >= due {
                     yield_to_sweep = true;
                     break;
                 }
-                visited[idx] = true;
+                pass.visit(idx);
             }
             let now_ms = SystemClock.now_unix_ms();
             if now_ms < slot_retry_after_ms[idx] {
@@ -501,7 +500,7 @@ where
                     telemetry.record_step_outcome(&coords[idx], &outcome);
                     if matches!(&outcome, PairStepOutcome::Hold { reason } if reason == "reconcile_due")
                     {
-                        visited[idx] = false;
+                        pass.defer_once(idx);
                         yield_to_sweep = true;
                         break;
                     }
@@ -630,7 +629,7 @@ where
             && !urgent_reservice
             && !any_residual_now
         {
-            visited.fill(false);
+            pass.reset();
         }
         if (yield_to_sweep && extra_backoff_ms == 0)
             || urgent_reservice

@@ -131,6 +131,7 @@ rollback_on_failure() {
 }
 
 activate_release() {
+  local previous_has_manifest=0
   if [[ -n "$prev_name" ]]; then
     has_verified_release_markers "$prev_name" || {
       printf 'Previous release %s is unverified.\n' "$prev_name" >&2
@@ -141,6 +142,7 @@ activate_release() {
       printf 'Previous release %s failed rollback-candidate archive verification.\n' "$prev_name" >&2
       exit 1
     }
+    previous_has_manifest=$target_has_verified_unit_manifest
   fi
   verify_release_sha256sums "$dest" || exit 1
   verify_release_ldd "$dest" || exit 1
@@ -149,6 +151,12 @@ activate_release() {
   # (including ensuring required core units are unmasked) BEFORE any filesystem or pointer mutation.
   verify_stopped_trading_units || exit 1
   plan_unit_archive || exit 1
+  if [[ -n "$prev_name" ]]; then
+    # Rehearse the effective rollback units before publishing any recovery marker.
+    verify_release_unit_plan "$prev_release" "$dest" "$previous_has_manifest" || exit 1
+  fi
+  # Rehearse the incoming release's effective units before mutating /etc/systemd/system or current.
+  verify_release_unit_plan "$dest" "$prev_release" || exit 1
   local created_pending_install=0
   if [[ -n "$prev_name" ]]; then
     write_release_marker "$root/.previous_verified_release" "$prev_name"
@@ -244,6 +252,7 @@ if [[ -f "$root/.pending_install" ]]; then
     verify_release_sha256sums "$dest" || exit 1
     verify_release_ldd "$dest" || exit 1
     validate_unit_archive "$dest" "$systemd_dir" || exit 1
+    verify_release_unit_plan "$dest" || exit 1
     check_active_release "$release" || exit 1
     run_priv rm -f "$root/.pending_install"
     printf 'Verified current release %s.\n' "$release"
@@ -286,6 +295,7 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
     fi
     if has_verified_release_markers "$release"; then
       validate_unit_archive "$dest" "$systemd_dir" || exit 1
+      verify_release_unit_plan "$dest" || exit 1
       check_active_release "$release"
       printf 'Verified current release %s.\n' "$release"
       exit 0
@@ -340,6 +350,7 @@ if [[ -e "$root/current" || -L "$root/current" ]]; then
       printf 'Current release %s failed archive verification.\n' "$prev_name" >&2
       exit 1
     }
+    verify_release_unit_plan "$prev_release" || exit 1
     printf 'Verified current release %s.\n' "$release"
     exit 0
   fi
@@ -458,7 +469,7 @@ done
 "$python_bin" -E -S -B "$dest/scripts/dead_hypothesis_gate.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/live_attribution.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/preflight_node.py" --help >/dev/null
-"$dest/bin/perp-capture" -check -binance BTCUSDT -arcus-ws NVDA-USD -arcus-trades -arcus-funding-interval 5m \
+"$dest/bin/perp-capture" -check -duration 5m -binance BTCUSDT -arcus-ws NVDA-USD -arcus-trades -arcus-funding-interval 5m \
   -hyperliquid io:NVDA -hl-fast-book -hl-trades -hl-funding-interval 5m \
   -lighter 110 -lighter-trades -lighter-robinhood 15 -lighter-robinhood-trades -lighter-clock-refresh 4m >/dev/null
 

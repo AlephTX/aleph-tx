@@ -1,8 +1,85 @@
-use super::{HlWsCache, MAX_HL_CACHED_ORDERS, MAX_HL_SEEN_TIDS, UserFill};
+use super::{
+    HlWsCache, LocatedOrder, MAX_HL_CACHED_ORDERS, MAX_HL_SEEN_TIDS, UserFill,
+    should_replace_hl_order,
+};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 impl HlWsCache {
+    pub(super) fn cache_order(&mut self, mut loc: LocatedOrder) {
+        let oid = loc.order.oid;
+        let prior_cloid = self
+            .orders_by_oid
+            .map
+            .get(&oid)
+            .and_then(|cur| cur.order.cloid.clone());
+        let mut oid_cloid_conflict = false;
+        match (&prior_cloid, &loc.order.cloid) {
+            // A follow-up status update omitting cloid must never erase an
+            // existing oid -> cloid identity binding.
+            (Some(prior), None) => loc.order.cloid = Some(prior.clone()),
+            (Some(prior), Some(incoming)) if !prior.eq_ignore_ascii_case(incoming) => {
+                oid_cloid_conflict = true;
+                self.orders_by_cloid
+                    .insert(MAX_HL_CACHED_ORDERS, prior.to_ascii_lowercase(), None);
+                self.orders_by_cloid.insert(
+                    MAX_HL_CACHED_ORDERS,
+                    incoming.to_ascii_lowercase(),
+                    None,
+                );
+                // Keep the original binding so any unrelated third cloid is also rejected.
+                loc.order.cloid = Some(prior.clone());
+            }
+            _ => {}
+        }
+        let effective = if let Some(cur) = self.orders_by_oid.map.get_mut(&oid) {
+            if should_replace_hl_order(cur, &loc) {
+                *cur = loc;
+            } else if cur.order.cloid.is_none() && loc.order.cloid.is_some() {
+                // Late/out-of-order status with cloid backfills identity on an
+                // already-cached terminal order that arrived without cloid.
+                cur.order.cloid = loc.order.cloid;
+            }
+            cur.clone()
+        } else {
+            self.orders_by_oid
+                .insert(MAX_HL_CACHED_ORDERS, oid, loc.clone());
+            loc
+        };
+        if !oid_cloid_conflict && let Some(cloid) = &effective.order.cloid {
+            let key = cloid.to_ascii_lowercase();
+            let named = &mut self.orders_by_cloid;
+            match named.map.get_mut(&key) {
+                None => named.insert(MAX_HL_CACHED_ORDERS, key, Some(effective)),
+                Some(Some(cur))
+                    if cur.order.oid == effective.order.oid
+                        && cur.order.coin == effective.order.coin =>
+                {
+                    if should_replace_hl_order(cur, &effective) {
+                        *cur = effective;
+                    }
+                }
+                Some(value) => *value = None,
+            }
+        }
+    }
+
+    pub(super) fn matches_identity(&self, cloid: &str, oid: u64) -> bool {
+        let oid = match self.orders_by_cloid.map.get(&cloid.to_ascii_lowercase()) {
+            Some(None) => return false,
+            Some(Some(loc)) if oid != 0 && loc.order.oid != oid => return false,
+            Some(Some(loc)) => loc.order.oid,
+            None => oid,
+        };
+        oid == 0
+            || self
+                .orders_by_oid
+                .map
+                .get(&oid)
+                .and_then(|loc| loc.order.cloid.as_ref())
+                .is_none_or(|known| known.eq_ignore_ascii_case(cloid))
+    }
+
     pub(super) fn complete_fill_time_ms(
         &self,
         cloid: &str,
@@ -10,10 +87,11 @@ impl HlWsCache {
         is_buy: bool,
         size: Decimal,
     ) -> Option<u64> {
-        let named = self.fills_by_cloid.map.get(cloid);
+        let named = self.fills_by_cloid.map.get(&cloid.to_ascii_lowercase());
         let oid = oid.or_else(|| named?.first().map(|fill| fill.oid))?;
         if cloid.trim().is_empty()
             || oid == 0
+            || !self.matches_identity(cloid, oid)
             || size <= Decimal::ZERO
             || self.disputed_orders.map.contains_key(&oid)
             || named.is_some_and(|rows| {
@@ -32,7 +110,9 @@ impl HlWsCache {
         let expected_side = if is_buy { "B" } else { "A" };
         for f in rows {
             if f.tid == 0
-                || f.cloid.as_ref().is_some_and(|id| id != cloid)
+                || f.cloid
+                    .as_ref()
+                    .is_some_and(|id| !id.eq_ignore_ascii_case(cloid))
                 || f.side != expected_side
                 || !(1_000_000_000_000..10_000_000_000_000).contains(&f.time)
             {
@@ -104,7 +184,7 @@ impl HlWsCache {
         }
         if let Some(ref cloid) = f.cloid {
             self.fills_by_cloid
-                .push(MAX_HL_CACHED_ORDERS, cloid.clone(), f.clone());
+                .push(MAX_HL_CACHED_ORDERS, cloid.to_ascii_lowercase(), f.clone());
         }
         let f_oid = f.oid;
         self.fills_by_oid.push(MAX_HL_CACHED_ORDERS, f_oid, f);

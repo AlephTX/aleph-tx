@@ -233,6 +233,21 @@ class NativeLedgerTests(unittest.TestCase):
         self.assertEqual((c["intents"], c["terminal"], c["local_cancel"]), (3, 2, 1))
         self.assertEqual(c.get("passive_attempts", 0), 0)
 
+    def test_unlogged_reduction_requires_proof_and_unchanged_inventory(self):
+        data = sample()
+        slot = data["slots"][0]
+        row = dict(pair_id=slot["pair_id"], session_epoch=1, decision_seq=2, seq_start=3,
+                   seq_end=4, leg="primary", filled="0", inv_primary="1", inv_hedge="-1")
+        slot["cycles"].append(row)
+        self.assertEqual(reconcile_native(data)["gaps"], ["unverified_sequence_gap"])
+        data["sequence_gaps_verified"] = True
+        self.assertEqual(reconcile_native(data)["status"], "NATIVE_BALANCED")
+        for key in ("inv_primary", "inv_hedge"):
+            slot["cycles"][-1] = {**row, key: "999"}
+            result = reconcile_native(data)
+            self.assertEqual(result["status"], "INCOMPLETE_EVIDENCE")
+            self.assertEqual(result["gaps"], ["inconsistent_single_reduction"])
+
     def test_independent_equations_and_privacy(self):
         result = reconcile_native(sample())
         self.assertEqual(result["status"], "NATIVE_BALANCED")
@@ -379,8 +394,59 @@ class NativeLedgerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reconcile_native(s)
 
-    def test_hl_self_match_allowed_and_partial_sz_decimals_rejected(self):
-        # HL self-match shares trade_id across two distinct order_ids in the same account.
+    def test_hl_identical_print_cannot_balance_two_same_side_orders(self):
+        data = sample()
+        slot = data["slots"][0]
+        trade(slot, True)
+        for i, account in enumerate(data["accounts"]):
+            leg, qty = ("hedge", "-2") if i else ("primary", "2")
+            slot[leg]["ending_qty"] = slot["cycles"][1]["inv_" + leg] = qty
+            order, terminal = slot["journal"][5 + 2 * i : 7 + 2 * i]
+            cid = order["client_id"]
+            wire = "0x" + hashlib.sha256(cid.encode()).hexdigest()[:32] if i else cid
+            account["fills"].append(
+                dict(account["fills"][0], order_id=terminal["order_id"], wire_id=wire, trade_id="t2")
+            )
+            account["positions"][0].update(
+                qty=qty, signed_value="-200" if i else "204", unrealized_pnl="2" if i else "4"
+            )
+            account["ending_equity"] = "201.93" if i else "203.96"
+            if not i:
+                account["net_quote_balance"] = "-0.04"
+        self.assertEqual(reconcile_native(data)["status"], "NATIVE_BALANCED")
+        first, second = data["accounts"][1]["fills"]
+        second["trade_id"] = first["trade_id"]
+        with self.assertRaisesRegex(ValueError, "repeated_fill"):
+            reconcile_native(data)
+        second["time_ms"] += 1
+        self.assertEqual(reconcile_native(data)["status"], "NATIVE_BALANCED")
+
+    def test_hl_same_id_and_timestamp_on_different_markets(self):
+        data = sample()
+        extra = make_slot(2)
+        trade(extra, True)
+        data["slots"].append(extra)
+        data["slot_count"] = 2
+        for i, account in enumerate(data["accounts"]):
+            role = "hedge" if i else "primary"
+            extra[role]["quote"] = account["quote"]
+            market = extra[role]["market"]
+            pending, terminal = extra["journal"][1 + 2 * i : 3 + 2 * i]
+            terminal["order_id"] = f"extra{i}"
+            cid = pending["client_id"]
+            wire = "0x" + hashlib.sha256(cid.encode()).hexdigest()[:32] if i else cid
+            fill = dict(account["fills"][0], order_id=terminal["order_id"], wire_id=wire, market=market)
+            if not i:
+                fill["trade_id"] = "arcus_other"
+                account["net_quote_balance"] = "-0.04"
+            account["fills"].append(fill)
+            account["funding"].append(dict(account["funding"][0], market=market))
+            account["positions"].append(dict(account["positions"][0], market=market))
+            account["ending_equity"] = "201.90" if i else "203.96"
+        self.assertEqual(reconcile_native(data)["status"], "NATIVE_BALANCED")
+
+    def test_hl_id_reuse_at_different_times_and_partial_sz_decimals(self):
+        # A different timestamp and price do not establish a self-match.
         s = sample()
         slot = s["slots"][0]
         trade(slot, False)

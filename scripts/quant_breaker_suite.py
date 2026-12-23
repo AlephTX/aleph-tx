@@ -1775,6 +1775,13 @@ def run_breaker_suite(
 ) -> dict[str, Any]:
     """Run all 5 adversarial Breaker attacks deterministically and return full verdict JSON."""
     cfg = thresholds or BreakerThresholds()
+    binding = {}
+    pair_basis = isinstance(payload, Mapping) and "pair_basis_policy" in payload
+    if pair_basis:
+        from lakehouse_grid import assert_no_sealed_reference
+        assert_no_sealed_reference([payload, param_neighborhood, latency_cohorts])
+        if not cfg.strict or split_role == "sealed_holdout":
+            raise ValueError("Pair Basis requires strict development evidence")
     unwrapped, suite_siblings, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
     windows, symbol_nets, explicit_notional, explicit_max_drawdown = _extract_windows_and_symbols(
         payload,
@@ -1788,6 +1795,8 @@ def run_breaker_suite(
         split_role=split_role,
     )
     declared_track = str(track or (payload.get("track") if isinstance(payload, Mapping) else "") or "").lower()
+    if pair_basis and declared_track not in ("2", "02", "track02", "02_hedge_arbitrage"):
+        raise ValueError("Pair Basis requires Track 02 funding evidence")
     funding_ev = _inspect_funding_evidence(
         unwrapped, split_role=split_role,
         required=declared_track in ("2", "02", "track02", "02_hedge_arbitrage") if declared_track else None,
@@ -1849,6 +1858,9 @@ def run_breaker_suite(
                                        _first_finite(neighbor, ("perturbation_pct", "delta_pct", "pct")) == 0.0],
             )
         latency_variants = _strict_latency_items(raw_latency)
+        if pair_basis:
+            from pair_basis_breaker import bind_breaker
+            binding = bind_breaker(payload["pair_basis_policy"], center, [*neighbors, *latency_variants])
         if latency_variants:
             baseline, _ = _extract_latency_cohorts(
                 raw_latency, total_net_usd, carry_mode=cfg.funding_carry_mode, strict_window_scores=True,
@@ -1894,6 +1906,7 @@ def run_breaker_suite(
     verdict = "BREAKER_KILLED" if (killed_attacks or attacks_passed == 0) else "SURVIVED"
     return {
         "schema": "alephtx_quant_breaker_report_v1",
+        **binding,
         "verdict": verdict,
         "strict": cfg.strict,
         **({"window_tape_binding_required": True} if cfg.strict else {}),

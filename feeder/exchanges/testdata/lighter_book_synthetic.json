@@ -1,0 +1,41 @@
+[
+  {
+    "snapshot": true,
+    "book": {"nonce":10,"begin_nonce":0,"last_updated_at":1799999999999000,"bids":[{"price":"99.5","size":"1.25"},{"price":"100","size":"6"}],"asks":[{"price":"101","size":"4"}]},
+    "bids": [[100,6],[99.5,1.25]], "asks": [[101,4]]
+  },
+  {
+    "book": {"nonce":12,"begin_nonce":10,"last_updated_at":1800000000099000,"bids":[{"price":"100","size":"0"}],"asks":[{"price":"101","size":"2.25"}]},
+    "bids": [[99.5,1.25]], "asks": [[101,2.25]]
+  },
+  {
+    "book": {"nonce":12,"begin_nonce":10,"last_updated_at":1800000000099000,"bids":[{"price":"100","size":"7"}],"asks":[]},
+    "bids": [[99.5,1.25]], "asks": [[101,2.25]]
+  },
+  {
+    "book": {"nonce":14,"begin_nonce":13,"last_updated_at":1800000000299000,"bids":[],"asks":[]},
+    "bids": [], "asks": []
+  },
+  {
+    "book": {"nonce":15,"begin_nonce":14,"last_updated_at":1800000000399000,"bids":[{"price":"98","size":"3"}],"asks":[{"price":"103","size":"1"}]},
+    "bids": [], "asks": []
+  },
+  {
+    "snapshot": true,
+    "book": {"nonce":20,"begin_nonce":0,"last_updated_at":1800000000499000,"bids":[{"price":"100","size":"2"}],"asks":[{"price":"101","size":"1"}]},
+    "bids": [[100,2]], "asks": [[101,1]]
+  },
+  {
+    "book": {"nonce":21,"begin_nonce":20,"last_updated_at":1800000000599000,"bids":[{"price":"102","size":"3"}],"asks":[]},
+    "bids": [], "asks": []
+  },
+  {
+    "book": {"nonce":22,"begin_nonce":21,"last_updated_at":1800000000699000,"bids":[{"price":"102","size":"0"}],"asks":[]},
+    "bids": [], "asks": []
+  },
+  {
+    "snapshot": true,
+    "book": {"nonce":30,"begin_nonce":0,"last_updated_at":1800000000799000,"bids":[{"price":"97","size":"2"}],"asks":[{"price":"101","size":"1"},{"price":"102.5","size":"3.75"}]},
+    "bids": [[97,2]], "asks": [[101,1],[102.5,3.75]]
+  }
+]

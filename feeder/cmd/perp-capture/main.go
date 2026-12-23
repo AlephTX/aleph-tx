@@ -53,6 +53,7 @@ type subscription struct {
 	requests          []any
 	coins             []string
 	interval          time.Duration
+	fundingSchedule   *fundingSchedule
 	clockRefresh      time.Duration
 	firstClockRefresh time.Time
 	clockProbe        bool
@@ -220,6 +221,9 @@ func pollSnapshots(ctx context.Context, source subscription, emit func(record) e
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
+	if source.fundingSchedule != nil {
+		return pollSpacedFunding(ctx, source, client, emit)
+	}
 	if source.source == "arcus_funding" && source.interval > 0 {
 		return pollArcusFundingAndCtx(ctx, source, client, emit)
 	}
@@ -276,48 +280,56 @@ type snapshotPayload struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+func fetchSnapshotCoin(ctx context.Context, source subscription, coin string, client *http.Client, emit func(record) error) error {
+	sent := consistentNow().UnixMilli()
+	request, err := snapshotRequest(ctx, source, coin, sent)
+	if err != nil {
+		return err
+	}
+	traced, reportRows := traceEgress(request, source.source)
+	response, err := client.Do(traced)
+	if err != nil {
+		return fmt.Errorf("snapshot %s: %w", coin, err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+	receivedTime := consistentNow()
+	received := receivedTime.UnixMilli()
+	closeErr := response.Body.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return err
+	}
+	if response.StatusCode != http.StatusOK || len(body) > 1<<20 {
+		return fmt.Errorf("invalid %s for %s: HTTP %d", source.source, coin, response.StatusCode)
+	}
+	if source.source == "hyperliquid_funding" {
+		if err := emitHyperliquidFunding(source, coin, sent, received, body, reportRows, func(row record) error { row.received = receivedTime; return emit(row) }); err != nil {
+			return err
+		}
+	} else {
+		snapshot := snapshotPayload{Data: body}
+		if source.source == "hyperliquid_snapshot" {
+			snapshot.Channel = "l2Book"
+		} else {
+			// Arcus snapshots do not echo the symbol. Archive the requested market.
+			snapshot.Market = coin
+		}
+		payload, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		if err := emit(record{Source: source.source, Event: "message", ReceivedAt: received, received: receivedTime, Payload: payload}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func pollSnapshotCoin(ctx context.Context, source subscription, coin string, client *http.Client, emit func(record) error) error {
 	ticker := time.NewTicker(source.interval)
 	defer ticker.Stop()
 	for {
-		sent := consistentNow().UnixMilli()
-		request, err := snapshotRequest(ctx, source, coin, sent)
-		if err != nil {
+		if err := fetchSnapshotCoin(ctx, source, coin, client, emit); err != nil {
 			return err
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			return fmt.Errorf("snapshot %s: %w", coin, err)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
-		receivedTime := consistentNow()
-		received := receivedTime.UnixMilli()
-		closeErr := response.Body.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return err
-		}
-		if response.StatusCode != http.StatusOK || len(body) > 1<<20 {
-			return fmt.Errorf("invalid %s for %s: HTTP %d", source.source, coin, response.StatusCode)
-		}
-		if source.source == "hyperliquid_funding" {
-			if err := emitHyperliquidFunding(source, coin, sent, received, body, func(row record) error { row.received = receivedTime; return emit(row) }); err != nil {
-				return err
-			}
-		} else {
-			snapshot := snapshotPayload{Data: body}
-			if source.source == "hyperliquid_snapshot" {
-				snapshot.Channel = "l2Book"
-			} else {
-				// Arcus snapshots do not echo the symbol. Archive the requested market.
-				snapshot.Market = coin
-			}
-			payload, err := json.Marshal(snapshot)
-			if err != nil {
-				return err
-			}
-			if err := emit(record{Source: source.source, Event: "message", ReceivedAt: received, received: receivedTime, Payload: payload}); err != nil {
-				return err
-			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1044,6 +1056,9 @@ func runArgs(args []string, stdout io.Writer) error {
 	}
 	for i := range sources {
 		sources[i].readTimeout = resolvedReadTimeout
+	}
+	if err := configureFundingSchedule(sources, *duration, os.Getenv("ALEPH_SPREAD_FUNDING_HISTORY")); err != nil {
+		return err
 	}
 	if *staggerRefresh {
 		staggerLighterClockRefresh(sources, time.Now())

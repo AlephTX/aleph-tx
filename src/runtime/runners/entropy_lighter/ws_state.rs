@@ -93,7 +93,9 @@ struct HlWsCache {
     ready: bool,
     connection_epoch: u64,
     stream_lost_count: u64,
-    orders_by_cloid: BoundedCache<String, LocatedOrder>,
+    // None marks a reused client id. Keep the conflict until eviction so
+    // a late open or a replayed terminal cannot resolve it by arrival order.
+    orders_by_cloid: BoundedCache<String, Option<LocatedOrder>>,
     orders_by_oid: BoundedCache<u64, LocatedOrder>,
     // Vector index of the first order-scoped observation.
     seen_tids: HashMap<(u64, u64), usize>,
@@ -180,28 +182,7 @@ impl SharedHlPrivateWs {
                             if !all_coins && !loc.order.coin.eq_ignore_ascii_case(&coin) {
                                 continue;
                             }
-                            if let Some(ref cloid) = loc.order.cloid {
-                                let key = cloid.to_ascii_lowercase();
-                                if g.orders_by_cloid
-                                    .map
-                                    .get(&key)
-                                    .is_none_or(|cur| should_replace_hl_order(cur, &loc))
-                                {
-                                    g.orders_by_cloid.insert(
-                                        MAX_HL_CACHED_ORDERS,
-                                        key,
-                                        loc.clone(),
-                                    );
-                                }
-                            }
-                            let oid_key = loc.order.oid;
-                            if g.orders_by_oid
-                                .map
-                                .get(&oid_key)
-                                .is_none_or(|cur| should_replace_hl_order(cur, &loc))
-                            {
-                                g.orders_by_oid.insert(MAX_HL_CACHED_ORDERS, oid_key, loc);
-                            }
+                            g.cache_order(loc);
                         }
                     }
                     HyperliquidPrivateWsEvent::FillConflicts { order_ids } => {
@@ -240,7 +221,14 @@ impl SharedHlPrivateWs {
 
     pub(crate) fn lookup_order(&self, cloid: &str, oid: u64) -> Option<LocatedOrder> {
         let g = self.cache.lock();
-        let by_cloid = g.orders_by_cloid.map.get(&cloid.to_ascii_lowercase());
+        if !g.matches_identity(cloid, oid) {
+            return None;
+        }
+        let by_cloid = g
+            .orders_by_cloid
+            .map
+            .get(&cloid.to_ascii_lowercase())
+            .and_then(Option::as_ref);
         let by_oid = (oid != 0).then(|| g.orders_by_oid.map.get(&oid)).flatten();
         match (by_cloid, by_oid) {
             (Some(a), Some(b)) => Some(if should_replace_hl_order(a, b) { b } else { a }.clone()),
@@ -265,23 +253,30 @@ impl SharedHlPrivateWs {
 
     pub(crate) fn fills_for(&self, cloid: &str, oid: u64) -> Vec<UserFill> {
         let g = self.cache.lock();
-        if g.disputed_orders.map.contains_key(&oid) {
+        let named = g.fills_by_cloid.map.get(&cloid.to_ascii_lowercase());
+        let Some(oid) = (oid != 0)
+            .then_some(oid)
+            .or_else(|| named?.first().map(|f| f.oid))
+        else {
+            return Vec::new();
+        };
+        if !g.matches_identity(cloid, oid)
+            || g.disputed_orders.map.contains_key(&oid)
+            || named.is_some_and(|rows| rows.iter().any(|f| f.oid != oid))
+        {
             return Vec::new();
         }
-        let by_oid = g.fills_by_oid.map.get(&oid);
-        by_oid
-            .into_iter()
-            .flatten()
-            .chain(
-                g.fills_by_cloid
-                    .map
-                    .get(cloid)
-                    .into_iter()
-                    .flatten()
-                    .filter(|fill| by_oid.is_none() || fill.oid != oid),
-            )
-            .cloned()
-            .collect()
+        let rows = g.fills_by_oid.map.get(&oid).or(named);
+        if rows.is_some_and(|rows| {
+            rows.iter().any(|f| {
+                f.cloid
+                    .as_ref()
+                    .is_some_and(|id| !id.eq_ignore_ascii_case(cloid))
+            })
+        }) {
+            return Vec::new();
+        }
+        rows.cloned().unwrap_or_default()
     }
 
     #[cfg(test)]

@@ -2717,27 +2717,15 @@ impl Track03ArmRuntime {
         }
     }
 
-    fn activate_arrivals(&mut self, now_ms: u64, bb: f64, bsz: f64, ba: f64, asz: f64) {
+    fn activate_arrivals(&mut self, now_ms: u64, touch: Track03Touch, prior: Option<Track03Touch>) {
+        let (bb, ba) = (touch.bid, touch.ask);
         let tol_25 = self.cfg.strategy.tick_size * 0.25;
         let mut idx = 0;
         while idx < self.scratch_resting.len() {
             if self.resting_meta[idx].activated {
-                let ord = &self.scratch_resting[idx];
-                match ord.side {
-                    QuoteSide::Bid
-                        if (ord.price - bb).abs() <= tol_25
-                            && bsz < self.resting_meta[idx].queue_ahead =>
-                    {
-                        self.resting_meta[idx].queue_ahead = bsz;
-                    }
-                    QuoteSide::Ask
-                        if (ord.price - ba).abs() <= tol_25
-                            && asz < self.resting_meta[idx].queue_ahead =>
-                    {
-                        self.resting_meta[idx].queue_ahead = asz;
-                    }
-                    _ => {}
-                }
+                // A smaller displayed size may already reflect a not-yet-delivered
+                // print. Without an independent cancel event, advance FIFO on
+                // prints only, including while cancellation is in flight.
                 idx += 1;
                 continue;
             }
@@ -2757,12 +2745,23 @@ impl Track03ArmRuntime {
                 self.engine.on_alo_reject(side, now_ms);
                 continue;
             }
+            // No timer callback is required at activation. At an unchanged
+            // touch, seed from the size visible then. Keep the crossing check
+            // on the new prices and use the new image for exact arrival ties.
+            let arrival = self.resting_meta[idx].active_at_ms;
+            let old = prior.filter(|p| {
+                p.recv_ms <= arrival
+                    && arrival < touch.recv_ms
+                    && arrival - p.recv_ms <= self.cfg.strategy.max_book_age_ms
+            });
             let queue_ahead = match side {
-                QuoteSide::Bid if (px - bb).abs() <= tol_25 || px <= bb + tol_25 => {
-                    self.cfg.queue_ahead_fraction * bsz
+                QuoteSide::Bid if px <= bb + tol_25 => {
+                    self.cfg.queue_ahead_fraction
+                        * old.filter(|p| p.bid == bb).unwrap_or(touch).bid_sz
                 }
-                QuoteSide::Ask if (px - ba).abs() <= tol_25 || px >= ba - tol_25 => {
-                    self.cfg.queue_ahead_fraction * asz
+                QuoteSide::Ask if px >= ba - tol_25 => {
+                    self.cfg.queue_ahead_fraction
+                        * old.filter(|p| p.ask == ba).unwrap_or(touch).ask_sz
                 }
                 _ => 0.0,
             };
@@ -3733,7 +3732,7 @@ impl Track03ShadowSession {
             arm.scratch_book.source_ms = Some(recv_ms);
 
             arm.mature_markouts(target_touch.mid(), now_ms);
-            arm.activate_arrivals(now_ms, bb, bsz, ba, asz);
+            arm.activate_arrivals(now_ms, target_touch, prev_touch);
             arm.drain_pending_cancels(now_ms);
             ioc_exited
         };
@@ -4255,7 +4254,7 @@ impl Track03ShadowSession {
             };
             // Advance the lifecycle on receipt and flush any 429-deferred cancels
             // before matching this print against resting quotes.
-            arm.activate_arrivals(recv_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
+            arm.activate_arrivals(recv_ms, touch, None);
             arm.drain_pending_cancels(recv_ms);
         }
         let deferred_flushed = self.flush_deferred_cancels(idx, now_ms);
@@ -4403,7 +4402,7 @@ impl Track03ShadowSession {
                     }
                 }
             }
-            arm.activate_arrivals(now_ms, touch.bid, touch.bid_sz, touch.ask, touch.ask_sz);
+            arm.activate_arrivals(now_ms, touch, None);
             arm.drain_pending_cancels(now_ms);
 
             let taker_side = if is_buy_aggressor {
@@ -6657,6 +6656,10 @@ mod p0_tests;
 #[cfg(test)]
 #[path = "track_shadow_causality_tests.rs"]
 mod causality_tests;
+
+#[cfg(test)]
+#[path = "track_shadow_fifo_tests.rs"]
+mod fifo_tests;
 
 #[cfg(test)]
 #[path = "track_shadow_p1_tests.rs"]

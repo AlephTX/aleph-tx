@@ -15,11 +15,13 @@ from typing import Any
 
 if __package__:
     from .lakehouse_grid import assert_no_sealed_reference, parse_strict_window_id
+    from .pair_basis_breaker import tape_digest
     from .pair_basis_comparison import DAY_MS, ROUTES, _calendar, _regime, compare_exit_paths
     from .pair_basis_evidence import HEX64, amount, digest, label, natural, require, run_stdin
     from .quant_research_runner import _evidence_rejection
 else:
     from lakehouse_grid import assert_no_sealed_reference, parse_strict_window_id
+    from pair_basis_breaker import tape_digest
     from pair_basis_comparison import DAY_MS, ROUTES, _calendar, _regime, compare_exit_paths
     from pair_basis_evidence import HEX64, amount, digest, label, natural, require, run_stdin
     from quant_research_runner import _evidence_rejection
@@ -137,6 +139,9 @@ def _breaker(report: Any, m: dict, tape: str, case: dict, gaps: set[str], reject
         return
     try:
         breaker_windows = _windows(report.get("windows"))  # type: ignore[arg-type]
+        tapes = report.get("window_tapes", {})
+        if tape_digest(tapes) != tape or set(tapes) != breaker_windows:
+            gaps.add("breaker_binding_mismatch")
     except (TypeError, ValueError):
         breaker_windows = None
     expected_windows = _windows(m["allowed_windows"])
@@ -181,9 +186,7 @@ def _breaker(report: Any, m: dict, tape: str, case: dict, gaps: set[str], reject
             gaps.add("unevaluated_attack")
     raw_killed = report.get("killed_attacks")
     killed_list = (
-        raw_killed
-        if isinstance(raw_killed, list) and all(isinstance(item, str) for item in raw_killed)
-        else None
+        raw_killed if isinstance(raw_killed, list) and all(isinstance(item, str) for item in raw_killed) else None
     )
     if (
         killed_list is None
@@ -245,13 +248,12 @@ def _daily(arm: dict, m: dict, tape: str, gaps: set[str]) -> tuple[list[Decimal]
         gaps.add("daily_coverage")
     require(amount(arm["ending_equity_usd"]) == equity, "equity_bridge")
     fields = ("gross_cash_usd", "fees_usd", "funding_usd", "inventory_change_usd")
-    if any(key in arm for key in fields):
-        if not all(key in arm and arm[key] is not None for key in fields):
-            gaps.add("missing_cash_components")
-        else:
-            cash, fees, funding, inventory = (amount(arm[key]) for key in fields)
-            if capital + cash - fees + funding + inventory != equity:
-                gaps.add("inconsistent_cash_components")
+    if not all(key in arm and arm[key] is not None for key in fields):
+        gaps.add("missing_cash_components")
+    else:
+        cash, fees, funding, inventory = (amount(arm[key]) for key in fields)
+        if capital + cash - fees + funding + inventory != equity:
+            gaps.add("inconsistent_cash_components")
     risk = {
         name: amount(arm[name])
         for name in (
@@ -267,6 +269,10 @@ def _daily(arm: dict, m: dict, tape: str, gaps: set[str]) -> tuple[list[Decimal]
         else:
             risk[extra] = amount(arm[extra])
     require(all(v >= 0 for v in risk.values()) and risk["max_drawdown_usd"] >= drawdown, "inconsistent_risk")
+    if "peak_gross_usd" in risk and risk["peak_gross_usd"] < max(
+        risk["ending_open_notional_usd"], risk["peak_net_exposure_usd"]
+    ):
+        gaps.add("inconsistent_risk")
     if days:
         n = math.ceil(len(days) / 20)
         worst = sorted(max(-v, ZERO) for v in days)[-n:]

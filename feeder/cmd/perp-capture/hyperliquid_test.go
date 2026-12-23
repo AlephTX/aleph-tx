@@ -91,7 +91,7 @@ func TestHyperliquidFundingCapturePreservesQueryAndPublicationTimes(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = emitHyperliquidFunding(source, "ETH", sent, sent+123, raw, func(row record) error {
+	err = emitHyperliquidFunding(source, "ETH", sent, sent+123, raw, nil, func(row record) error {
 		if row.RequestSentAt != sent || row.ReceivedAt != sent+123 || row.Market != "ETH" ||
 			!strings.Contains(string(row.Payload), body) {
 			t.Error("funding response lost its request bracket or exact values")

@@ -312,6 +312,15 @@ valid quotes or capacity are missing, it can leave the matched portion
 untouched and reduce only a proven excess. Treat every remaining position
 as a failed flat verification, even if no order was sent.
 
+During a portfolio stop, cancellation requests run serially within each
+venue and concurrently across venues. The runner reserves half of the time
+remaining in each sweep for account reads and subsequent work. It starts
+a fresh verification round after cancellations. A timed-out request and
+any requests skipped in its lane lack proof. Healthy slots may verify
+independently. A partial success still fails the portfolio stop. The 30 s
+write deadline and 40 s final deadline both run from the original stop.
+These budgets describe application behavior and do not guarantee venue latency.
+
 If a receipt is lost, retain the pending record until the exact terminal
 and both authoritative positions agree. The last verification sweep cannot
 prove a missing order terminal on its own. Preserve the release, state root
@@ -323,6 +332,223 @@ sharing the IP consume the same venue quota. Check their traffic and
 recovery headroom separately. A reconciliation checkpoint can shorten a
 resting passive exit. Review cancellation, late fill and confirmation
 timings separately. The 200 ms protection window starts at confirmation.
+
+Both runners check the account deadline immediately before logging a
+new entry or passive exit and again before sending. At the deadline,
+reconcile first. A retry delay never extends permission to submit.
+Complete protective hedges, cancellations and confirmed residual work.
+After a sweep, a slot interrupted by the deadline retries once behind
+unvisited peers in the same priority class. Confirmed residuals go first.
+
+To reproduce the 38-slot admission matrix offline, run
+`cargo test --offline --locked -p aleph-tx --lib shared_ip_pressure_matrix_counts_admissions_only`.
+The matrix models 15 TradeXYZ/Entropy and 23 Arcus/TradeXYZ slots. It
+counts attempts admitted under assumed request weights. It cannot establish
+flatness or measure shared-IP traffic.
+
+Use `python3 -B -S scripts/pair_basis_stop_capacity.py` with a redacted
+`pair_basis_stop_capacity_v1` export on stdin. The synthetic fixture in
+`scripts/test_pair_basis_stop_capacity.py` documents the fields. Supply
+normal, lost receipt, rate limit, timeout and partial fill traces. Record
+every attempt, including retries and other clients, from 60 seconds before
+the stop through the final proof. Use monotonic offsets from the stop,
+the actual IP weight, and the affected slot, leg and fault when applicable.
+Keep the same redacted slot numbers across all five traces. For this
+portfolio, 15 primary legs and all hedges use the HL bucket (including
+TradeXYZ and Entropy). The other 23 primary legs use Arcus. Bind retries
+to the original leg and verify the mapping against the source configuration.
+The replay checks sliding windows including the boundary millisecond,
+terminal sweep reserves, last order time, final verification time and
+outstanding exposure. Each fault must appear in its own trace. A correct
+refusal can still leave the 38-slot capacity claim unproven. Verify source
+coverage and the measured load independently. `TRACES_CONSISTENT` covers
+only the supplied traces and grants no operational permission.
+
+#### Collecting evidence for a portfolio stop
+
+The production REST meter keeps process-local rolling totals. A heartbeat
+cannot reconstruct individual retries or other users of the same egress IP.
+Use an isolated exercise for fault injection. Never create positions, drop
+responses or provoke rate limits on a trading account to populate a trace.
+
+Run the following offline test for all 38 slots, both legs and four fault
+types per leg, plus a healthy control.
+
+```sh
+cargo test --offline --locked -p aleph-tx --lib stop_matrix_sweeps_every_leg -- --nocapture
+```
+
+The test measures simulated venue calls and local elapsed time. A refusal
+after a 429 can protect the remaining pairs while leaving inventory open.
+Keep the count of verified slots separate from the number of orders sent.
+
+For a controlled same-host capture, use the memory-only `AttemptRecorder`
+from `scripts/pair_basis_stop_capture.py` at the request boundary or
+provide equivalent redacted streams. The helper requires explicit
+instrumentation. Running the audit command alone captures no traffic.
+
+1. Inventory all processes sharing the egress first. Assign source 0 to the
+   runner and distinct positive numbers to all others. Start one recorder
+   per source at least 60 seconds before the stop. Use the same host's
+   monotonic nanosecond clock for every timestamp, including the original
+   signal and the end of authoritative verification. Never merge unrelated
+   process-relative clocks.
+2. Record every physical attempt including transport retries, with its
+   actual weight, bucket and kind. Mark other processes as `external`.
+   Bind each order to its redacted slot and leg. Use only numeric source
+   indices and the documented categories. Exclude URLs, payloads, market
+   names, account values, order IDs and credentials.
+3. After final verification, call `finish()` for every source including idle
+   ones. Keep the records private. Pair them with independent slot, order and
+   verification outcomes. The fixture in `scripts/test_pair_basis_stop_capture.py`
+   shows the `pair_basis_stop_capture_v1` envelope. Mark simulated runs as
+   `exercise`. Leave clock or roster verification false unless independently
+   checked. If other hosts share the IP and their measurements cannot be
+   aligned, coverage remains incomplete.
+4. Pipe the private envelope to `python3 -B -S scripts/pair_basis_stop_capture.py`.
+   Inspect the aggregate status, coverage gaps and per-case results. Exit
+   code zero means the input parsed. Even a complete exercise returns
+   `EXERCISE_ONLY`. Source completeness and the claimed origin still require
+   independent review. Never substitute an exercise for observed load.
+
+#### Measuring consumers on a shared Linux host
+
+Run `python3 -B -S scripts/pair_basis_egress_sample.py` for a read-only
+120-second survey of the six Tokyo services. It needs access to cgroup v2,
+`sudo -n ss` and the local monitor cache. Process columns give the number of
+samples with established port 443 connections, peak concurrent sockets and
+observed transmitted byte increments. First observations lack a baseline.
+Short connections can carry REST traffic even when the sampled byte
+delta is zero. Monitor timestamps count completed refreshes only. Discard interrupted
+windows and recheck the service roster. No address or account row is exported.
+
+For a separately controlled measurement, the Rust REST adapters, the
+perp-capture Go client and the Python monitor recognize `ALEPH_E4_SOCKET`
+at startup. Leave it unset outside that measurement. A running release
+without these hooks cannot supply past attempts. Updating binaries or
+restarting units requires the applicable maintenance authorization.
+
+1. Inventory all consumers, including those on other hosts. Use a private
+   local directory owned by the receiver with mode 0750, readable only by
+   its trusted group. Give producers access to the socket, never write
+   permission on its directory. Use an absolute path. For a diagnostic
+   run, pass the same path to
+   `python3 -B -S scripts/pair_basis_egress.py --socket PATH --seconds 320`.
+   The Linux receiver binds a new socket and uses kernel credentials to
+   match the sending process against the service roster. It never replaces
+   an existing socket. A changed roster invalidates the window.
+   During a separately authorized maintenance window, `--maintenance`
+   measures only the external consumers. It requires the trading service
+   to be inactive after a successful exit and marks the runner as missing.
+   It never starts or stops a service.
+2. Each nonblocking frame contains a sequence, host monotonic timestamp,
+   request category and weight. The Rust hooks cover adapter attempts
+   and explicit retries, Go observes HTTP write callbacks and Python
+   observes outgoing HTTPS requests including redirects. Their timing
+   boundaries differ. Check transport retries independently. Only known
+   fixed weights contribute to the displayed rolling peak. Reconcile list
+   charges against actual response sizes. Unpriced actions and history
+   requests, missing frames and clock regressions leave evidence incomplete.
+   WebSocket connections and REST requests have separate accounting.
+   The public collector sends a 25-byte `AE41` frame at each HTTP write.
+   For a validated funding history it can also send an `AE42` receipt
+   with the original write sequence and the number of returned rows.
+   A receipt never increments the attempt count. Join on process, sequence
+   and request type. Multiple writes, invalid responses and missing
+   receipts leave the charge unresolved. Earlier collectors omit receipts.
+   Upgrade the diagnostic receiver first. A new receipt is invalid input
+   to an earlier receiver.
+3. For the stop audit, retain the in-memory result of `collect` per case
+   and call `audit_observations(capture, sources, windows)` in
+   `scripts/pair_basis_egress.py`. Supply the independent stop envelope,
+   a verified service-label to numeric-source mapping and the per-case
+   results. Preserve the original producer timestamps in both streams.
+   The comparison includes simultaneous retries and missing tails.
+   Independently verify idle sources, terminal counts, pending intents and
+   the final sweep. The diagnostic CLI prints aggregates only. It cannot
+   recreate a stop envelope or authorize a release.
+
+#### History costs and isolated stop measurements
+
+The [Arcus rate table](https://docs.arcus.xyz/api-reference/rate-limits.md)
+charges `fundingRates` a base of 20 plus one unit per complete group of
+20 returned rows. Count rows before filtering or deduplication. The variable
+charge is applied after execution. For single order actions track the
+subaccount pools separately from their zero IP weight. One cancel-all
+draws 1,000 cancel units. Scheduled cancellation has additional quotas.
+Neither a zero IP charge nor a count of attempted units proves headroom.
+The receiver flags pool verification as outstanding.
+
+The [Hyperliquid rate table](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)
+assigns `fundingHistory` a base of 20 plus a charge per 20 returned rows.
+Keep both rounding scenarios for an incomplete group until independently
+confirmed. Do not round across multiple requests. Use the upper scenario
+in stress tests. The historical comparison in
+`scripts/pair_basis_egress_history.py` checks per-process counts against
+public response histograms from the same sampling interval. It cannot
+recover individual timestamps, billable transport retries or tail loss.
+The fixed-only peak excludes the variable histories. Keep their totals
+separate and never add unrelated minute peaks.
+
+To exercise the portfolio shutdown coordinator through an isolated HTTP
+server, run the following explicit test with synthetic positions.
+
+```sh
+cargo test --offline --locked -p aleph-tx --lib controlled_http_stop_five_cases -- --ignored --nocapture
+cargo test --offline --locked -p aleph-tx --lib funding_burst_pressure -- --nocapture
+cargo test --offline --locked -p aleph-tx --lib spread_history_pressure -- --nocapture
+cargo test --offline --locked -p aleph-tx --lib reduction_counts_each_stale_connection
+```
+
+The first command waits through a real 60-second pre-window. It uses
+loopback only, with proxies, redirects and automatic retries disabled.
+The server independently applies test fills and checks the attempt
+multiset against the client. Four cases inject a fault on one primary
+leg. Two further runs publish the missing terminal after an executed
+order loses its reply or times out. Both require an independent lookup
+and fresh snapshots of both legs before the hedge. Read the verified
+slots and residual legs even when the assertions pass.
+
+The pressure tests compare assumed background traffic, including the
+[Tokyo funding schedule](PERP_RECORDING.md), under the same admission
+rules. At six receipt attempts the spread case includes the initial
+sweep, up to seven HL and five Arcus funding requests per minute, and
+one affected leg at a time. The tests count slots admitted. They cannot
+establish fill, latency, headroom for concurrent faults or actual quotas.
+The final test counts physical GETs on stale connections. Reduce-only
+Arcus IOC receipt polling uses a single attempt per poll within the
+existing six-poll, two-second limit. The independent recovery lookup
+and original final sweep reserve remain in force.
+
+Keep these results in the exercise record. A controlled production stop
+requires its own independently observed streams and terminal evidence.
+
+For supervised Tokyo maintenance checks, use the original service user,
+primary group and supplementary market-data group. A manual invocation
+that omits the latter can silently fall back to REST for every book.
+Check both shared files under the actual child identity. Isolate the
+shadow check from external networking where possible. Verify SHM hits,
+zero REST fallbacks and the complete slot list before any account query.
+
+In the supervising Python process, wrap **one** synchronous check and
+its exit in `maintenance_window("shadow")` or
+`maintenance_window("preflight")` from
+`scripts/pair_basis_egress_checks.py`.
+Run the supervisor under the same identity as the child. It checks that
+the service is stopped and uses a separate host lock in the existing
+private locks directory. Propagate timeouts and nonzero exits. An
+interrupted check leaves an incomplete marker for operator review. A
+successful check blocks another participant through the last millisecond
+of the next 60 seconds. Direct binary invocations and other consumers
+do not acquire this lock. Verify their load and remaining budget as well.
+
+To investigate two already completed serial checks on the same host,
+use `audit_serial_checks` only when the supervisor independently bounded
+the entire interval including the gap to at most 60 seconds. Do not add
+unrelated rolling peaks. The receiver reports missing initial sequences
+separately from later gaps. Both invalidate coverage. The peak count of
+unresolved attempts is separate from the peak known weight. These peaks
+can occur at different times. Neither diagnostic grants admission.
 
 #### Choosing the recovery command
 

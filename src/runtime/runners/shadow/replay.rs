@@ -11,42 +11,73 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-fn read_replay_events(path: &Path) -> Result<Vec<ReplayEvent>> {
-    let file = fs::File::open(path).with_context(|| format!("open replay {}", path.display()))?;
-    parse_replay_events(BufReader::new(file))
-        .with_context(|| format!("read replay {}", path.display()))
+fn parse_line(
+    line_idx: usize,
+    line: std::io::Result<String>,
+    previous_dispatch: &mut Option<u64>,
+) -> Result<Option<ReplayEvent>> {
+    let line_number = line_idx + 1;
+    let line = line.with_context(|| format!("read line {line_number}"))?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let ev: ReplayEvent = serde_json::from_str(trimmed)
+        .with_context(|| format!("parse event at line {line_number}"))?;
+    let now_ms = ev.dispatch_ms();
+    if let ReplayEvent::Track3Print {
+        recv_ms,
+        venue_clock: Some(clock),
+        ..
+    } = &ev
+    {
+        clock
+            .aligned_ms(*recv_ms, now_ms)
+            .with_context(|| format!("invalid track3_print clock at line {line_number}"))?;
+    }
+    if previous_dispatch.is_some_and(|previous| now_ms < previous) {
+        bail!("replay dispatch time regressed at line {line_number}");
+    }
+    *previous_dispatch = Some(now_ms);
+    Ok(Some(ev))
 }
 
+fn replay_events(reader: impl BufRead) -> impl Iterator<Item = Result<ReplayEvent>> {
+    let mut previous = None;
+    reader
+        .lines()
+        .enumerate()
+        .filter_map(move |(idx, line)| parse_line(idx, line, &mut previous).transpose())
+}
+
+#[cfg(test)]
 fn parse_replay_events(reader: impl BufRead) -> Result<Vec<ReplayEvent>> {
-    let mut events = Vec::new();
-    let mut previous_dispatch = None;
-    for (line_idx, line) in reader.lines().enumerate() {
-        let line_number = line_idx + 1;
-        let line = line.with_context(|| format!("read line {line_number}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let ev: ReplayEvent = serde_json::from_str(trimmed)
-            .with_context(|| format!("parse event at line {line_number}"))?;
-        let now_ms = ev.dispatch_ms();
-        if let ReplayEvent::Track3Print {
-            recv_ms,
-            venue_clock: Some(clock),
-            ..
-        } = &ev
-        {
-            clock
-                .aligned_ms(*recv_ms, now_ms)
-                .with_context(|| format!("invalid track3_print clock at line {line_number}"))?;
-        }
-        if previous_dispatch.is_some_and(|previous| now_ms < previous) {
-            bail!("replay dispatch time regressed at line {line_number}");
-        }
-        previous_dispatch = Some(now_ms);
-        events.push(ev);
-    }
-    Ok(events)
+    replay_events(reader).collect()
+}
+
+type ReplayStream<'a> = Box<dyn Iterator<Item = Result<ReplayEvent>> + 'a>;
+
+fn open_replay<'a>(
+    path: &'a Path,
+    persistent: bool,
+    clock: &impl Clock,
+) -> Result<(i32, ReplayStream<'a>)> {
+    let file = fs::File::open(path).with_context(|| format!("open replay {}", path.display()))?;
+    let mut events = replay_events(BufReader::new(file))
+        .map(move |row| row.with_context(|| format!("read replay {}", path.display())));
+    let first = events.next().transpose()?;
+    let init_day = first.as_ref().map_or_else(
+        || utc_day_from_ms(clock.now_unix_ms()),
+        ReplayEvent::initial_utc_day,
+    );
+    let events = first.into_iter().map(Ok).chain(events);
+    // Ledger and daily-loss writes must never precede a late parse/clock failure.
+    let events: ReplayStream<'_> = if persistent {
+        Box::new(events.collect::<Result<Vec<_>>>()?.into_iter().map(Ok))
+    } else {
+        Box::new(events)
+    };
+    Ok((init_day, events))
 }
 
 /// Run deterministic JSONL replay for Track 01, 02, or 03 using `clock` for fallback UTC day.
@@ -67,41 +98,40 @@ pub fn run_replay_with_ledger<C: Clock>(
     clock: &C,
     ledger_out: Option<&Path>,
 ) -> Result<ShadowOutput> {
-    let events = read_replay_events(replay_path)?;
-    let init_day = events.first().map_or_else(
-        || utc_day_from_ms(clock.now_unix_ms()),
-        ReplayEvent::initial_utc_day,
-    );
-
+    if ledger_out.is_some() && !matches!(track, TrackKind::Track01) {
+        bail!("--ledger-out is only supported for Track 01");
+    }
+    let open = |persist| open_replay(replay_path, persist, clock);
     match track {
-        TrackKind::Track01 => replay_track01(config_path, events, init_day, ledger_out),
+        TrackKind::Track01 => {
+            let cfg: Track01ShadowConfig = load_toml(config_path)?;
+            let (day, events) = open(cfg.daily_loss_state_path.is_some() || ledger_out.is_some())?;
+            replay_track01(cfg, events, day, ledger_out)
+        }
         TrackKind::Track02 => {
-            if ledger_out.is_some() {
-                bail!("--ledger-out is only supported for Track 01");
-            }
-            replay_track02(config_path, events, init_day)
+            let cfg: Track02ShadowConfig = load_toml(config_path)?;
+            let (day, events) = open(cfg.daily_loss_state_path.is_some())?;
+            replay_track02(cfg, events, day)
         }
         TrackKind::Track03 => {
-            if ledger_out.is_some() {
-                bail!("--ledger-out is only supported for Track 01");
-            }
-            replay_track03(config_path, events, init_day)
+            let cfg: Track03ShadowConfig = load_toml(config_path)?;
+            let (day, events) = open(cfg.daily_loss_state_path.is_some())?;
+            replay_track03(cfg, events, day)
         }
     }
 }
 
 fn replay_track01(
-    config_path: &Path,
-    events: Vec<ReplayEvent>,
+    cfg: Track01ShadowConfig,
+    events: ReplayStream<'_>,
     init_day: i32,
     ledger_out: Option<&Path>,
 ) -> Result<ShadowOutput> {
-    let cfg: Track01ShadowConfig = load_toml(config_path)?;
     let mut session = Track01ShadowSession::new(cfg, init_day)?;
     if let Some(path) = ledger_out {
         session.attach_ledger(path)?;
     }
-    for (tape_event_index, ev) in events.into_iter().enumerate() {
+    for (tape_event_index, ev) in events.enumerate() {
         let ReplayEvent::Track1Bbo {
             symbol_id,
             now_ms,
@@ -117,7 +147,7 @@ fn replay_track01(
             tgt_bid_sz,
             tgt_ask_sz,
             utc_day,
-        } = ev
+        } = ev?
         else {
             bail!("Track 01 replay encountered non-Track1Bbo event");
         };
@@ -151,14 +181,13 @@ fn replay_track01(
 }
 
 fn replay_track02(
-    config_path: &Path,
-    events: Vec<ReplayEvent>,
+    cfg: Track02ShadowConfig,
+    events: ReplayStream<'_>,
     init_day: i32,
 ) -> Result<ShadowOutput> {
-    let cfg: Track02ShadowConfig = load_toml(config_path)?;
     let mut session = Track02ShadowSession::new(cfg, init_day)?;
     for ev in events {
-        match ev {
+        match ev? {
             ReplayEvent::Track2Ref {
                 symbol_id,
                 now_ms,
@@ -360,14 +389,13 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
 }
 
 fn replay_track03(
-    config_path: &Path,
-    events: Vec<ReplayEvent>,
+    cfg: Track03ShadowConfig,
+    events: ReplayStream<'_>,
     init_day: i32,
 ) -> Result<ShadowOutput> {
-    let cfg: Track03ShadowConfig = load_toml(config_path)?;
     let mut session = Track03ShadowSession::new(cfg, init_day)?;
     for ev in events {
-        dispatch_track03_event(&mut session, ev)?;
+        dispatch_track03_event(&mut session, ev?)?;
     }
     Ok(ShadowOutput::Track03(session.report()))
 }

@@ -15,9 +15,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 if __package__:
+    from .pair_basis_breaker import tape_digest
     from .pair_basis_evidence import HEX64, canonical, digest, natural, require, run_stdin
     from .pair_basis_forward import evaluate_forward, validate_registration
 else:
+    from pair_basis_breaker import tape_digest
     from pair_basis_evidence import HEX64, canonical, digest, natural, require, run_stdin
     from pair_basis_forward import evaluate_forward, validate_registration
 
@@ -27,6 +29,8 @@ PROGRAMS = (
     "../src/strategy/rwa_calendar.rs",
     "pair_basis_forward_job.py",
     "pair_basis_forward.py",
+    "pair_basis_breaker.py",
+    "quant_breaker_suite.py",
     "pair_basis_comparison.py",
     "pair_basis_evidence.py",
     "pair_basis_replay.py",
@@ -127,7 +131,7 @@ def _key(manifest: str, version: str, bundle: dict) -> str:
     windows = receipt["verified_windows"]
     require(set(windows) == set(plan["allowed_windows"]) == set(evidence["windows"]))
     require(len(windows) == len(evidence["windows"]) and all(HEX64.fullmatch(v) for v in windows.values()))
-    require(len(set(windows.values())) == len(windows), "reused_window")
+    require(tape_digest(windows) == evidence["tape_digest"], "window_receipt_mismatch")
     require(receipt["reviewer"] == plan["reviewer"])
     return digest({"registration": manifest, "receipt": digest(receipt), "program": version})
 

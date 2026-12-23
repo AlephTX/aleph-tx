@@ -3,7 +3,7 @@ use super::{
     ScheduledCancelReceipt, Side, SignedRequest,
 };
 use anyhow::{Context, Result, ensure};
-use reqwest::{RequestBuilder, StatusCode, Url};
+use reqwest::{RequestBuilder, StatusCode};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -330,6 +330,9 @@ impl ArcusTrading {
             .schedule_cancel(market_id, deadline_us, self.timestamp()?)?;
         let path = request.path;
         let uncertain = |message| ExecutionError::Uncertain { path, message };
+        if self.info.base_url.starts_with("https://") {
+            crate::order_budget::rest_load::arcus_action(path);
+        }
         let response = self
             .info
             .client
@@ -402,6 +405,9 @@ impl ArcusTrading {
     async fn submit(&self, request: SignedRequest) -> Result<OrderReceipt> {
         let path = request.path;
         let uncertain = |message| ExecutionError::Uncertain { path, message };
+        if self.info.base_url.starts_with("https://") {
+            crate::order_budget::rest_load::arcus_action(path);
+        }
         let response = self
             .info
             .client
@@ -682,26 +688,6 @@ impl ArcusInfo {
         self
     }
 
-    pub async fn order(&self, account: &Account, order_id: &str) -> Result<Option<Order>> {
-        super::validate_id(order_id)?;
-        ensure!(
-            order_id != "." && order_id != "..",
-            "Invalid Arcus order ID"
-        );
-        let mut url = Url::parse(&format!("{}/v1/order/", self.base_url))?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Arcus base URL"))?
-            .pop_if_empty()
-            .push(order_id);
-        let response = self
-            .send_read_only_get(|| self.account_query(self.client.get(url.clone()), account))
-            .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        Ok(Some(response.error_for_status()?.json().await?))
-    }
-
     pub async fn open_orders(
         &self,
         account: &Account,
@@ -906,7 +892,11 @@ impl ArcusInfo {
         self.account_query(self.client.get(format!("{}{path}", self.base_url)), account)
     }
 
-    fn account_query(&self, request: RequestBuilder, account: &Account) -> RequestBuilder {
+    pub(super) fn account_query(
+        &self,
+        request: RequestBuilder,
+        account: &Account,
+    ) -> RequestBuilder {
         request
             .query(&[("address", account.address.as_str())])
             .query(&[("accountIndex", account.index)])

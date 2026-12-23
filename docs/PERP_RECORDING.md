@@ -238,6 +238,23 @@ receipt order and checks that the context identifies the same market as the
 capture record. The request clock does not change when the publication becomes
 available to the strategy.
 
+The Tokyo RWA and crypto capture unit templates set
+`ALEPH_SPREAD_FUNDING_HISTORY=1`. This shares each five-minute interval
+across the configured markets. Arcus also schedules one markets request
+per interval. The first sample for a market can take up to one interval
+on a healthy stream. A slow response or failed request can delay the
+next sample. The cursor survives reconnects within a worker. A new process
+selects its first market from the current clock. Missed slots do not
+trigger a catch-up burst. Check coverage at each rotation and count
+actual HTTP attempts, including transport retries.
+
+Unset or `0` retains batch polling. Enabling the option requires at least
+one full interval of capture and a polling interval of at least one minute.
+For a rollout check the effective unit environment and running binary
+after a controlled rotation. An updated unit file alone does not change
+an active worker. From `feeder/`, exercise the full interval with
+`ALEPH_TEST_FUNDING_PERIOD=1 go test -mod=readonly -count=1 -run TestFundingScheduleFiveMinuteWindow -v ./cmd/perp-capture`.
+
 An invalid arrival-order error includes the capture record number and the
 failed clock or context check. The diagnostic omits the original payload.
 

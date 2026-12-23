@@ -50,7 +50,18 @@ pub(super) async fn poll_arcus_order_receipt_with_budget(
             }
             tokio::time::sleep(sleep_dur).await;
         }
-        let fetched = match timeout_at(deadline, info.order(account, oid)).await {
+        if Instant::now() >= deadline {
+            reason = "arcus_receipt_budget_exhausted";
+            break;
+        }
+        let lookup = async {
+            if req.reduce_only && req.tif == OrderTimeInForce::Ioc {
+                info.order_once(account, oid).await
+            } else {
+                info.order(account, oid).await
+            }
+        };
+        let fetched = match timeout_at(deadline, lookup).await {
             Ok(res) => res,
             Err(_) => {
                 reason = "arcus_receipt_budget_exhausted";

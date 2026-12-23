@@ -6,6 +6,8 @@ use super::SlidingWindowCounter;
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 use std::time::Instant;
+mod egress;
+use egress::Kind;
 
 static METER: LazyLock<Mutex<Meter>> = LazyLock::new(|| Mutex::new(Meter::default()));
 
@@ -41,12 +43,49 @@ pub(crate) fn recent() -> (u32, u32) {
     observe(0, 0)
 }
 
-pub(crate) fn arcus(weight: u32) {
+pub(crate) fn arcus(weight: u32, paged: bool) {
     observe(0, weight);
+    let (kind, wire_weight) = classify_arcus_read(weight, paged);
+    egress::emit(kind, wire_weight);
+}
+
+fn classify_arcus_read(weight: u32, paged: bool) -> (Kind, u32) {
+    match (weight, paged) {
+        (2 | 3 | 20, false) => (Kind::ArcusRead, weight),
+        (40 | 70, true) => (Kind::ArcusBound, weight),
+        _ => (Kind::ArcusUnknown, 0),
+    }
+}
+
+fn classify_hl_action(weight: u32) -> (Kind, u32) {
+    if (1..=3).contains(&weight) {
+        (Kind::HlAction, weight)
+    } else {
+        (Kind::HlUnknown, 0)
+    }
+}
+
+fn arcus_kind(path: &str) -> Kind {
+    match path {
+        "/v1/placeOrder" | "/v1/modifyOrder" => Kind::ArcusOrderPool,
+        "/v1/cancelOrder" => Kind::ArcusCancelPool,
+        "/v1/cancelAllOrders" => Kind::ArcusCancelAllPool,
+        "/v1/scheduleCancel" => Kind::ArcusSchedulePool,
+        _ => Kind::ArcusAction,
+    }
+}
+
+pub(crate) fn arcus_action(path: &str) {
+    // These individual actions draw on subaccount pools. Do not extend
+    // the IP exemption to unclassified or batched endpoints.
+    egress::emit(arcus_kind(path), 0);
 }
 
 pub(crate) fn hl_action(items: usize) {
-    observe(1 + (items / 40) as u32, 0);
+    let weight = 1 + (items / 40) as u32;
+    observe(weight, 0);
+    let (kind, wire_weight) = classify_hl_action(weight);
+    egress::emit(kind, wire_weight);
 }
 
 fn info_weight(method: &str) -> u32 {
@@ -67,12 +106,76 @@ fn info_weight(method: &str) -> u32 {
 }
 
 pub(crate) fn hl_info(method: &str) {
-    observe(info_weight(method), 0);
+    let weight = info_weight(method);
+    observe(weight, 0);
+    if weight == 1200 {
+        egress::emit(Kind::HlUnknown, 0);
+    } else {
+        egress::emit(Kind::HlRead, weight);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arcus_pool_charges_only_classify_documented_individual_actions() {
+        for path in ["/v1/placeOrder", "/v1/modifyOrder"] {
+            assert!(matches!(arcus_kind(path), Kind::ArcusOrderPool));
+        }
+        assert!(matches!(
+            arcus_kind("/v1/cancelOrder"),
+            Kind::ArcusCancelPool
+        ));
+        assert!(matches!(
+            arcus_kind("/v1/cancelAllOrders"),
+            Kind::ArcusCancelAllPool
+        ));
+        assert!(matches!(
+            arcus_kind("/v1/scheduleCancel"),
+            Kind::ArcusSchedulePool
+        ));
+        for path in ["/v1/batchPlaceOrders", "/v1/cancelAll", ""] {
+            assert!(matches!(arcus_kind(path), Kind::ArcusAction));
+        }
+    }
+
+    #[test]
+    fn wire_classifiers_match_egress_protocol_weights() {
+        assert!(matches!(
+            classify_arcus_read(2, false),
+            (Kind::ArcusRead, 2)
+        ));
+        assert!(matches!(
+            classify_arcus_read(3, false),
+            (Kind::ArcusRead, 3)
+        ));
+        assert!(matches!(
+            classify_arcus_read(20, false),
+            (Kind::ArcusRead, 20)
+        ));
+        assert!(matches!(
+            classify_arcus_read(40, true),
+            (Kind::ArcusBound, 40)
+        ));
+        assert!(matches!(
+            classify_arcus_read(70, true),
+            (Kind::ArcusBound, 70)
+        ));
+        assert!(matches!(
+            classify_arcus_read(15, true),
+            (Kind::ArcusUnknown, 0)
+        ));
+        assert!(matches!(
+            classify_arcus_read(70, false),
+            (Kind::ArcusUnknown, 0)
+        ));
+        assert!(matches!(classify_hl_action(1), (Kind::HlAction, 1)));
+        assert!(matches!(classify_hl_action(3), (Kind::HlAction, 3)));
+        assert!(matches!(classify_hl_action(4), (Kind::HlUnknown, 0)));
+        assert!(matches!(classify_hl_action(0), (Kind::HlUnknown, 0)));
+    }
 
     #[test]
     fn reconciliation_proof_and_retry_share_a_window_across_clients() {

@@ -21,6 +21,7 @@ import re
 import secrets
 import shlex
 import stat
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -276,12 +277,12 @@ def _extract_cli_env_refs(cmd: str) -> list[str]:
     return refs
 
 
-def parse_systemd_service(path: Path) -> dict[str, Any]:
+def parse_systemd_service(path: Path, *, dropins_root: Path | None = None) -> dict[str, Any]:
     """Parse merged `[Unit]`/`[Service]` directives from a unit and `.d/*.conf` drop-ins."""
     unit_attrs: dict[str, list[str]] = {}
     attrs: dict[str, list[str]] = {}
     unit_files = [path]
-    dropin_dir = path.parent / f"{path.name}.d"
+    dropin_dir = (dropins_root or path.parent) / f"{path.name}.d"
     if dropin_dir.is_dir():
         unit_files.extend(sorted(p for p in dropin_dir.glob("*.conf") if p.is_file()))
 
@@ -1006,7 +1007,7 @@ def check_release_executables(
                 mode = candidate.stat().st_mode
             except OSError:
                 mode = 0
-            if (mode & 0o111) == 0:
+            if (mode & 0o555) != 0o555:
                 violations.append({
                     "check": "release_executables",
                     "code": "non_executable_release_binary",
@@ -1599,6 +1600,66 @@ def check_advisory_warnings(
     return warnings
 
 
+_MANAGED_SERVICE_GLOBS = ("aleph-tx-*.service", "aleph-perp-capture-*.service")
+
+
+def _iter_managed_service_paths(systemd_dir: Path) -> list[Path]:
+    found = {
+        unit.name: unit
+        for pattern in _MANAGED_SERVICE_GLOBS
+        for unit in systemd_dir.glob(pattern)
+    }
+    return [found[name] for name in sorted(found)]
+
+
+def _service_for_preflight(
+    path: Path, systemd_dir: Path, violations: list[dict[str, Any]]
+) -> tuple[str, dict[str, Any] | None]:
+    if path.is_symlink():
+        if path.resolve(strict=False) == Path("/dev/null"):
+            return "dormant", None
+        if not path.exists():
+            violations.append({
+                "check": "systemd_alignment",
+                "code": "broken_systemd_unit_symlink",
+                "unit": path.name,
+            })
+            return "invalid", None
+    if not path.is_file():
+        return "invalid", None
+    if not path.stat().st_size:
+        return "dormant", None
+    info = parse_systemd_service(path, dropins_root=systemd_dir)
+    conditions = info["condition_paths"]
+    if conditions and all(not Path(p).resolve(strict=False).exists() for p in conditions):
+        return "dormant", None
+    return "active", info
+
+
+def check_release_unit_plan(
+    release_dir: Path, systemd_dir: Path, restore: list[str], remove: list[str], retain: list[Path]
+) -> list[dict[str, Any]]:
+    """Overlay planned templates on retained host units, including host drop-ins."""
+    if not systemd_dir.is_dir():
+        raise ValueError("missing systemd directory")
+    effective = {unit.name: unit for unit in _iter_managed_service_paths(systemd_dir)}
+    for name in remove:
+        effective.pop(name, None)
+    if any(Path(name).name != name for name in restore):
+        raise ValueError("invalid archived service name")
+    for path in [*retain, *(release_dir / "systemd" / name for name in restore)]:
+        if path.name.endswith(".service"):
+            if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+                raise ValueError("invalid archived service")
+            effective[path.name] = path
+    violations: list[dict[str, Any]] = []
+    for _, unit in sorted(effective.items()):
+        _, service = _service_for_preflight(unit, systemd_dir, violations)
+        if service is not None:
+            violations.extend(check_release_executables(service, release_dir))
+    return violations
+
+
 def run_preflight_node(
     *,
     etc_dir: Path,
@@ -1631,27 +1692,11 @@ def run_preflight_node(
     scanned_units: list[str] = []
     dormant_units: list[str] = []
     if systemd_dir is not None and systemd_dir.is_dir():
-        for unit_path in sorted(systemd_dir.glob("aleph-tx-*.service")):
-            if unit_path.is_symlink():
-                if os.readlink(unit_path) == "/dev/null" or str(unit_path.resolve(strict=False)) == "/dev/null":
+        for unit_path in _iter_managed_service_paths(systemd_dir):
+            state, info = _service_for_preflight(unit_path, systemd_dir, violations)
+            if info is None:
+                if state == "dormant":
                     dormant_units.append(unit_path.name)
-                    continue
-                if not unit_path.exists():
-                    violations.append({
-                        "check": "systemd_alignment",
-                        "code": "broken_systemd_unit_symlink",
-                        "unit": unit_path.name,
-                    })
-                    continue
-            if not unit_path.is_file():
-                continue
-            if unit_path.stat().st_size == 0:
-                dormant_units.append(unit_path.name)
-                continue
-            info = parse_systemd_service(unit_path)
-            cond_paths: list[str] = info["condition_paths"]
-            if cond_paths and all(not Path(p).resolve(strict=False).exists() for p in cond_paths):
-                dormant_units.append(unit_path.name)
                 continue
             violations.extend(check_account_locks(info, var_lib_root))
             violations.extend(check_release_executables(info, release_dir))
@@ -1745,7 +1790,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--service-user", default=None)
     ap.add_argument("--release-dir", type=Path, default=None)
     ap.add_argument("--check", action="store_true", help="Accepted for explicit read-only invocation parity")
+    ap.add_argument("--check-release-units", action="store_true")
+    ap.add_argument("--restore-unit", action="append", default=[])
+    ap.add_argument("--remove-unit", action="append", default=[])
+    ap.add_argument("--retain-template", type=Path, action="append", default=[])
     args = ap.parse_args(argv)
+    if args.check_release_units:
+        if args.release_dir is None or args.check:
+            ap.error("--check-release-units requires --release-dir and cannot replace --check")
+        try:
+            findings = check_release_unit_plan(
+                args.release_dir, args.systemd_dir, args.restore_unit, args.remove_unit, args.retain_template
+            )
+        except (OSError, RuntimeError, ValueError):
+            print("invalid_release_unit_plan", file=sys.stderr)
+            return 1
+        for finding in findings:
+            print(finding["code"], finding["unit"], finding.get("path", ""), file=sys.stderr)
+        return int(bool(findings))
 
     report = run_preflight_node(
         etc_dir=args.etc_dir,

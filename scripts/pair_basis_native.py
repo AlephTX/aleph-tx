@@ -46,7 +46,8 @@ def _orders(bundle: dict, counts: Counter, gaps: set[str]) -> dict:
         for order in orders:
             _count_intent(order, counts)
         counts["open_slots"] += any(inv.values())
-    if counts["unused_sequence_numbers"] and bundle.get("sequence_gaps_verified") is not True:
+    holes = counts["unused_sequence_numbers"] or counts["unlogged_reductions"]
+    if holes and bundle.get("sequence_gaps_verified") is not True:
         gaps.add("unverified_sequence_gap")
     return books
 
@@ -132,7 +133,7 @@ def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Dec
     sizes: dict[str, Decimal] = defaultdict(Decimal)
     notionals: dict[str, Decimal] = defaultdict(Decimal)
     ranges: dict[str, tuple[Decimal, Decimal]] = {}
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, int]] = set()
     bridge: dict[str, Decimal] = defaultdict(Decimal)
     segment: dict[str, Decimal] = defaultdict(Decimal)
     reported_delta: dict[str, Decimal] = defaultdict(Decimal)
@@ -142,11 +143,13 @@ def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Dec
     for row in sorted(_rows(a, "fills"), key=lambda r: natural(r["time_ms"])):
         trade = label(row["trade_id"])
         oid = label(row["order_id"])
-        fill_key = (trade, "" if arcus else oid)
-        require(fill_key not in seen, "repeated_fill")
-        seen.add(fill_key)
         require(oid in orders, "unknown_fill")
         market, order = orders[oid]
+        # This audit is already scoped to one account and venue. Binding a
+        # second order to the same venue print must not create extra cash.
+        fill_key = (trade, "", 0) if arcus else (trade, market, natural(row["time_ms"]))
+        require(fill_key not in seen, "repeated_fill")
+        seen.add(fill_key)
         pending = order.pending
         cid = pending["client_id"]
         expected = cid if arcus else "0x" + hashlib.sha256(cid.encode()).hexdigest()[:32]

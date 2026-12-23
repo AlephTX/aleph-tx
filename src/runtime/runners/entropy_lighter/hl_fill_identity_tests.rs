@@ -1,6 +1,191 @@
 use super::*;
 
 #[tokio::test]
+async fn hl_partial_ioc_late_open_reconnect_and_cloid_collision() {
+    use crate::exchanges::hyperliquid::{LocatedOrder, OpenOrder};
+    use HyperliquidPrivateWsEvent as Event;
+    let (tx, rx) = mpsc::channel(1);
+    let ws = SharedHlPrivateWs::from_rx_for_test(rx, "io:NVDA");
+    let fill = sample_fill(901, 5, "0xabcd", "0.4", "130", "0.01");
+    let update = |epoch, oid, status: &str, ts| Event::OrderUpdate {
+        connection_epoch: epoch,
+        is_snapshot: false,
+        orders: vec![LocatedOrder {
+            order: OpenOrder {
+                coin: fill.coin.clone(),
+                side: fill.side.clone(),
+                limit_px: fill.px.clone(),
+                sz: if status == "open" { "1" } else { "0.6" }.into(),
+                oid,
+                timestamp: 1_700_000_000_000,
+                cloid: Some("0xABCD".into()),
+                original_size: Some("1".into()),
+            },
+            status: status.into(),
+            status_timestamp: ts,
+        }],
+    };
+    let deliver = async |event| {
+        let observed = ws.notified();
+        tokio::pin!(observed);
+        observed.as_mut().enable();
+        tx.send(event).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), observed)
+            .await
+            .unwrap();
+    };
+    deliver(Event::Ready {
+        connection_epoch: 1,
+    })
+    .await;
+    deliver(Event::UserFills {
+        connection_epoch: 1,
+        is_snapshot: false,
+        fills: vec![fill.clone()],
+    })
+    .await;
+    // Fill stream may lead the order status stream.
+    assert!(ws.fills_for("0xabcd", 902).is_empty());
+    assert!(ws.fills_for("other", 901).is_empty());
+    assert_eq!(ws.fills_for("0xabcd", 0).len(), 1);
+    deliver(update(1, 901, "canceled", 100)).await;
+    deliver(update(1, 901, "open", 101)).await;
+    deliver(Event::StreamLost {
+        connection_epoch: 1,
+        reason: "synthetic gap".into(),
+    })
+    .await;
+    assert!(!ws.is_ready());
+    deliver(Event::Reconnected {
+        connection_epoch: 2,
+    })
+    .await;
+    deliver(Event::UserFills {
+        connection_epoch: 2,
+        is_snapshot: true,
+        fills: vec![fill.clone()],
+    })
+    .await;
+    let terminal = ws.lookup_order("0xabcd", 901).unwrap();
+    assert_eq!(terminal.status, "canceled");
+    assert_eq!(terminal.order.sz, "0.6");
+    assert_eq!(ws.fills_for("0xabcd", 901).len(), 1);
+    assert_eq!(
+        ws.latest_fill_time_ms("0xabcd", Some(901), true, dec("0.4")),
+        Some(fill.time)
+    );
+    // A known venue order id cannot borrow another order's terminal record.
+    assert!(ws.lookup_order("0xabcd", 902).is_none());
+    deliver(update(2, 902, "open", 102)).await;
+    assert!(ws.lookup_order("0xabcd", 0).is_none());
+    assert!(ws.lookup_order("0xabcd", 902).is_none());
+    assert!(ws.fills_for("0xabcd", 902).is_empty());
+    assert_eq!(
+        ws.latest_fill_time_ms("0xabcd", None, true, dec("0.4")),
+        None
+    );
+}
+
+#[tokio::test]
+async fn hl_cache_mixed_case_fills_and_cloid_none_binding_preservation() {
+    use crate::exchanges::hyperliquid::{LocatedOrder, OpenOrder};
+    use HyperliquidPrivateWsEvent as Event;
+    let (tx, rx) = mpsc::channel(1);
+    let ws = SharedHlPrivateWs::from_rx_for_test(rx, "io:NVDA");
+    let deliver = async |event| {
+        let observed = ws.notified();
+        tokio::pin!(observed);
+        observed.as_mut().enable();
+        tx.send(event).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), observed)
+            .await
+            .unwrap();
+    };
+    let order_event = |oid, cloid: Option<&str>, status: &str, ts| Event::OrderUpdate {
+        connection_epoch: 1,
+        is_snapshot: false,
+        orders: vec![LocatedOrder {
+            order: OpenOrder {
+                coin: "io:NVDA".into(),
+                side: "B".into(),
+                limit_px: "130".into(),
+                sz: "0.4".into(),
+                oid,
+                timestamp: 1_700_000_000_000,
+                cloid: cloid.map(str::to_owned),
+                original_size: Some("0.4".into()),
+            },
+            status: status.into(),
+            status_timestamp: ts,
+        }],
+    };
+    deliver(Event::Ready {
+        connection_epoch: 1,
+    })
+    .await;
+    // Mixed-case fill vs query must resolve consistently.
+    let fill = sample_fill(901, 11, "0xabcd", "0.4", "130", "0.01");
+    deliver(Event::UserFills {
+        connection_epoch: 1,
+        is_snapshot: false,
+        fills: vec![fill.clone()],
+    })
+    .await;
+    assert_eq!(ws.fills_for("0xABCD", 901).len(), 1);
+    assert_eq!(ws.fills_for("0xABCD", 0).len(), 1);
+    assert_eq!(
+        ws.latest_fill_time_ms("0xABCD", Some(901), true, dec("0.4")),
+        Some(fill.time)
+    );
+    assert_eq!(
+        ws.latest_fill_time_ms("0xABCD", None, true, dec("0.4")),
+        Some(fill.time)
+    );
+    // A newer OrderUpdate omitting cloid must NOT erase oid -> cloid binding.
+    deliver(order_event(901, Some("0xABCD"), "open", 100)).await;
+    deliver(order_event(901, None, "filled", 200)).await;
+    assert!(ws.lookup_order("0xWRONG", 901).is_none());
+    assert!(ws.fills_for("0xWRONG", 901).is_empty());
+    assert_eq!(
+        ws.lookup_order("0xabcd", 901).map(|o| o.status),
+        Some("filled".into())
+    );
+    // Reusing the same cloid across distinct oids in different cases must fail closed.
+    let collision_fill = sample_fill(902, 12, "0xABCD", "0.4", "130", "0.01");
+    deliver(Event::UserFills {
+        connection_epoch: 1,
+        is_snapshot: false,
+        fills: vec![collision_fill],
+    })
+    .await;
+    assert!(ws.fills_for("0xabcd", 901).is_empty());
+    assert!(ws.fills_for("0xABCD", 902).is_empty());
+    assert_eq!(
+        ws.latest_fill_time_ms("0xabcd", Some(901), true, dec("0.4")),
+        None
+    );
+    // Conflicting non-None cloids on the same oid must fail closed for all queries.
+    deliver(order_event(905, Some("0x1111"), "open", 300)).await;
+    deliver(order_event(905, Some("0x2222"), "filled", 400)).await;
+    assert!(ws.lookup_order("0x1111", 905).is_none());
+    assert!(ws.lookup_order("0x2222", 905).is_none());
+    assert!(ws.lookup_order("0x3333", 905).is_none());
+    // Terminal order arriving with cloid: None followed by late open with cloid: Some
+    // must backfill the oid -> cloid binding and preserve the terminal status.
+    deliver(order_event(906, None, "filled", 500)).await;
+    deliver(order_event(906, Some("0xFACE"), "open", 450)).await;
+    assert!(ws.lookup_order("0xWRONG", 906).is_none());
+    assert_eq!(
+        ws.lookup_order("0xface", 906).map(|o| o.status),
+        Some("filled".into())
+    );
+    assert_eq!(
+        ws.lookup_order("0xFACE", 0).map(|o| o.status),
+        Some("filled".into())
+    );
+}
+
+#[tokio::test]
 async fn shutdown_lighter_fills_require_exact_account_side_order_and_batch() {
     use crate::exchanges::lighter::private_ws::LighterWsFill;
 

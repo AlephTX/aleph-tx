@@ -7,6 +7,7 @@ require (
 	github.com/elliottech/lighter-go v1.0.13
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/tidwall/gjson v1.20.5
+	golang.org/x/sys v0.50.0
 )
 
 require (
@@ -23,5 +24,4 @@ require (
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.3.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
 )

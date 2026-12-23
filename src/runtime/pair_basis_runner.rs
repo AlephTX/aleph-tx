@@ -28,7 +28,8 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
 const MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES: u32 = 14;
@@ -241,7 +242,9 @@ where
     emit_snap(&telemetry_sink, &coord, last_equity, last_avail);
 
     let started = Instant::now();
-    let mut last_reconcile = started;
+    let interval = Duration::from_millis(opts.reconcile_interval_ms);
+    let mut due = started + interval;
+    let mut poll_at = started;
     let mut reconcile_retry_after: Option<Instant> = None;
     let mut last_snapshot = started;
     let mut consecutive_reconcile_err: u32 = 0;
@@ -271,15 +274,20 @@ where
             }
         };
         let was_confirmed_residual = coord.confirmed_unplanned_residual_since_ms().is_some();
-        let ready_pending_reconcile =
-            !was_confirmed_residual && reconcile_retry_after.is_some_and(|at| Instant::now() >= at);
+        let now = Instant::now();
+        let read_at = reconcile_retry_after.unwrap_or(due);
         let mut urgent_reservice = false;
         let mut residual_retry_yield = false;
-        if !ready_pending_reconcile {
-            match coord
+        // A retry moves the next read, never the expired submission fence.
+        // Do not interrupt an already dispatched leg or its protective follow-up.
+        if was_confirmed_residual || (now < read_at && now >= poll_at) {
+            coord.set_passive_reconcile_at(Some(due));
+            let step = coord
                 .step_live(clock, |_, _, ts| fx_provider(ts), blocked)
-                .await
-            {
+                .await;
+            coord.finish_passive_checkpoint();
+            poll_at = Instant::now() + Duration::from_millis(opts.poll_ms);
+            match step {
                 Ok(outcome) => {
                     consecutive_step_err = 0;
                     if coord.is_halted() {
@@ -322,19 +330,19 @@ where
         }
 
         let mut urgent_imbalance = false;
-        let reconcile_due = if let Some(at) = reconcile_retry_after {
-            Instant::now() >= at
-        } else {
-            last_reconcile.elapsed() >= Duration::from_millis(opts.reconcile_interval_ms)
-        };
-        if !(urgent_reservice || residual_retry_yield) && reconcile_due {
+        if !(urgent_reservice || residual_retry_yield) && Instant::now() >= read_at {
             match coord
                 .reconcile_from_venues_sampled(|| clock.now_unix_ms())
                 .await
             {
                 Ok((pa, ha)) => {
                     reconcile_retry_after = None;
-                    last_reconcile = Instant::now();
+                    let anchor = crate::runtime::pair_basis_portfolio::completed_period_anchor(
+                        (due - interval).into_std(),
+                        opts.reconcile_interval_ms,
+                        Instant::now().into_std(),
+                    );
+                    due = Instant::from_std(anchor) + interval;
                     consecutive_reconcile_err = 0;
                     consecutive_hard_reconcile_err = 0;
                     last_equity = pa.equity_usd + ha.equity_usd;
@@ -396,15 +404,13 @@ where
         if urgent_reservice || urgent_imbalance {
             continue;
         }
-        let mut rem = if residual_retry_yield {
-            opts.poll_ms.min(5)
+        let wake = if residual_retry_yield {
+            Instant::now() + Duration::from_millis(opts.poll_ms.min(5))
         } else {
-            opts.poll_ms
+            poll_at.min(reconcile_retry_after.unwrap_or(due))
         };
-        while rem > 0 && !shutdown.is_triggered() {
-            let step = rem.min(50);
-            tokio::time::sleep(Duration::from_millis(step)).await;
-            rem = rem.saturating_sub(step);
+        while !shutdown.is_triggered() && Instant::now() < wake {
+            tokio::time::sleep_until(wake.min(Instant::now() + Duration::from_millis(50))).await;
         }
     };
 
@@ -420,7 +426,7 @@ where
             "pair_basis shutdown flatten error; proceeding to fail-closed verification"
         );
     }
-    let shutdown_res = if Instant::now() >= budget.verify_until {
+    let shutdown_res = if std::time::Instant::now() >= budget.verify_until {
         Err(anyhow::anyhow!("shutdown verification deadline"))
     } else {
         tokio::time::timeout_at(

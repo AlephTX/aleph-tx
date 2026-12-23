@@ -2,6 +2,7 @@
 """Loopback dashboard API: feeder quotes, services, accounts, strategy telemetry, and stop control."""
 
 import hmac
+import itertools
 import json
 import math
 import os
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import BaseHandler, Request, build_opener, urlopen
 
 try:
     import tomllib
@@ -730,11 +731,55 @@ def live_units():
     return [{"unit": name, "label": LIVE_LABELS.get(name, name)} for name in names]
 
 
+class EgressHandler(BaseHandler):
+    """Opt-in diagnostic for account reads including redirects. No request data in frames."""
+
+    def __init__(self, path):
+        self.path = path
+        self.sequence = itertools.count(1)
+        self._lock = threading.Lock()
+        self.sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sender.setblocking(False)
+
+    def https_request(self, request):
+        parsed = urlsplit(request.full_url)
+        if parsed.hostname == "api.hyperliquid.xyz":
+            try:
+                state = (parsed.path == "/info" and request.get_method() == "POST"
+                         and json.loads(request.data or b"{}").get("type") == "clearinghouseState")
+            except (TypeError, ValueError, AttributeError):
+                state = False
+            kind, weight = (1, 2) if state else (3, 0)
+        elif parsed.hostname == "api.arcus.xyz":
+            kind, weight = (4, 2) if parsed.path == "/v1/positions" and request.get_method() == "GET" else (7, 0)
+        else:
+            return request
+        try:
+            with self._lock:
+                frame = struct.pack("!4sQQBI", b"AE41", next(self.sequence), time.monotonic_ns(), kind, weight)
+                self.sender.sendto(frame, self.path)
+        except (OSError, ValueError, OverflowError, struct.error):
+            pass  # A sequence gap invalidates measurement, never the monitor's account poll.
+        return request
+
+
+def egress_opener(path):
+    if os.path.isabs(path):
+        try:
+            return build_opener(EgressHandler(path)).open
+        except OSError:
+            pass
+    return None
+
+
+_egress_open = egress_opener(os.environ.get("ALEPH_E4_SOCKET", ""))
+
+
 def request_json(url, body=None):
     payload = None if body is None else json.dumps(body).encode()
     request = Request(url, data=payload, headers={"Content-Type": "application/json",
                                                   "User-Agent": "AlephTX-monitor/1.0"})
-    with urlopen(request, timeout=5) as response:
+    with (_egress_open or urlopen)(request, timeout=5) as response:
         return json.loads(response.read(2_000_000))
 
 

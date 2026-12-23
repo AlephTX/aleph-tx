@@ -1703,11 +1703,13 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             standalone_dir.mkdir()
             shutil.copy2(oasis_dir / "rollback.sh", standalone_dir / "rollback.sh")
             shutil.copy2(oasis_dir / "release-state.sh", standalone_dir / "release-state.sh")
+            shutil.copy2(oasis_dir / "preflight_node.py", standalone_dir / "preflight_node.py")
             (rel_old / ".verified").write_text(f"{rel_old.name}\n", encoding="utf-8")
             (rel_old / "release.json").write_text(json.dumps({"id": rel_old.name}), encoding="utf-8")
             (rel_old / "bin").mkdir(exist_ok=True)
             for bname in ("feeder-app", "perp-capture", "cross_venue", "lighter_inventory_mm"):
                 (rel_old / "bin" / bname).write_bytes(b"#!/bin/sh\n")
+                (rel_old / "bin" / bname).chmod(0o755)
             (rel_old / "lib").mkdir(exist_ok=True)
             (rel_old / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
             (root / "current").symlink_to(rel_new)
@@ -1745,6 +1747,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 env = {
                     **base_env,
                     "ALEPH_ROOT": str(root),
+                    "ALEPH_NO_SUDO": "1",
                     "ALEPH_PYTHON_BIN": sys.executable,
                     "FAKE_UNIT_OVERRIDES": json.dumps(overrides),
                 }
@@ -2067,11 +2070,15 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
             (rel1 / "bin").mkdir(exist_ok=True)
             for bname in ("feeder-app", "perp-capture", "cross_venue", "lighter_inventory_mm"):
                 (rel1 / "bin" / bname).write_bytes(b"#!/bin/sh\n")
+                (rel1 / "bin" / bname).chmod(0o755)
             (rel1 / "lib").mkdir(exist_ok=True)
             (rel1 / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
             (oasis_root / "current").symlink_to(rel2)
 
             rollback_script = Path(__file__).with_name("rollback.sh")
+            systemd_dir = root / "systemd"
+            systemd_dir.mkdir()
+            env.update(ALEPH_NO_SUDO="1", ALEPH_SYSTEMD_DIR=str(systemd_dir))
             dry_proc = subprocess.run(
                 ["bash", str(rollback_script), "--dry-run"],
                 env={**env, "ALEPH_ROOT": str(oasis_root), "ALEPH_PYTHON_BIN": sys.executable},

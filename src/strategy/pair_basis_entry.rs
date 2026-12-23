@@ -747,6 +747,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 return append(&record);
             }
             let mut check = || {
+                if let Some(gate) = entry.as_mut() {
+                    gate.check(
+                        &self.cfg,
+                        self.core.config(),
+                        &self.audit,
+                        self.daily_loss.risk_scale(),
+                        self.entry_cooldown_until_ms,
+                    )?;
+                }
                 if matches!(purpose, OrderPurpose::PassiveExit | OrderPurpose::Entry)
                     && self
                         .passive_reconcile_at
@@ -757,16 +766,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         now_ms,
                     });
                 }
-                let Some(gate) = entry.as_mut() else {
-                    return Ok(());
-                };
-                gate.check(
-                    &self.cfg,
-                    self.core.config(),
-                    &self.audit,
-                    self.daily_loss.risk_scale(),
-                    self.entry_cooldown_until_ms,
-                )
+                Ok(())
             };
             check()?;
             append(&record)?;

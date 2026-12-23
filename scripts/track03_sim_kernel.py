@@ -51,9 +51,9 @@ def admit_reference_books(
     qualify the venue only from its own availability onward.
     """
     scoped = [
-        row for row in books
-        if start_ms <= row[0] <= end_ms
-        and math.isfinite(row[1]) and math.isfinite(row[3]) and 0.0 < row[1] < row[3]
+        row
+        for row in books
+        if start_ms <= row[0] <= end_ms and math.isfinite(row[1]) and math.isfinite(row[3]) and 0.0 < row[1] < row[3]
     ]
     return len(scoped), scoped[199:]
 
@@ -99,11 +99,24 @@ def activate_resting_arrivals(
     cur_asz: float,
     tol_tick_25: float,
     queue_ahead_fraction: float,
+    previous: tuple[int, float, float, float, float] | None = None,
+    max_age_ms: int | None = None,
 ) -> tuple[Any, Any, int]:
-    """Activate resting bid/ask orders whose post delay elapsed, rejecting ALO crosses."""
+    """Seed FIFO once at activation. Later absolute sizes can already include
+    a delayed print, so only matching prints advance a resting queue.
+    """
     if not book_fresh:
         return bid_ord, ask_ord, 0
     alo_rejected = 0
+    # No timer callback is required at activation. Keep crossing checks on
+    # the incoming prices, but avoid seeding FIFO from a later depletion.
+    if previous is not None:
+        ts, bb, bsz, ba, asz = previous
+        end = min(now_ms - 1, ts + max_age_ms) if max_age_ms is not None else now_ms - 1
+        if bid_ord is not None and bb == cur_bb and ts <= bid_ord.active_at_ms <= end:
+            cur_bsz = bsz
+        if ask_ord is not None and ba == cur_ba and ts <= ask_ord.active_at_ms <= end:
+            cur_asz = asz
     if bid_ord is not None and not bid_ord.activated and now_ms >= bid_ord.active_at_ms:
         if bid_ord.price >= cur_ba - 1e-12:
             bid_ord = None

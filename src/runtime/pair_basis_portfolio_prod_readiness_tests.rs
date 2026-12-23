@@ -112,6 +112,7 @@ fn fx_one(_: &str, _: &str, ts: u64) -> Option<FxQuote> {
 /// venue network rounds for both `fetch_account_since` and `cancel_all_since`.
 #[derive(Default)]
 struct SharedVenueFenceBook {
+    blocked_cancel: Option<&'static str>,
     acct_fence: Mutex<BTreeMap<&'static str, Instant>>,
     acct_rounds: Mutex<BTreeMap<&'static str, usize>>,
     cancel_fence: Mutex<BTreeMap<&'static str, Instant>>,
@@ -144,19 +145,14 @@ impl SharedVenueFenceBook {
         label: &str,
     ) -> Result<()> {
         let mut g = fences.lock().unwrap();
-        match g.get(&venue).copied() {
-            Some(prev) => {
-                ensure!(fence >= prev, "{label} verification round superseded");
-                if fence > prev {
-                    g.insert(venue, fence);
-                    *rounds.lock().unwrap().entry(venue).or_insert(0) += 1;
-                }
-            }
-            None => {
-                g.insert(venue, fence);
-                *rounds.lock().unwrap().entry(venue).or_insert(0) += 1;
+        if let Some(&prev) = g.get(&venue) {
+            ensure!(fence >= prev, "{label} verification round superseded");
+            if fence == prev {
+                return Ok(());
             }
         }
+        g.insert(venue, fence);
+        *rounds.lock().unwrap().entry(venue).or_insert(0) += 1;
         Ok(())
     }
 
@@ -253,6 +249,9 @@ impl VenuePort for FenceCoalescingPort {
     async fn cancel_all_since(&self, _now_ms: u64, min_fresh_at: Instant) -> Result<usize> {
         let venue = self.sim.spec().venue.as_str();
         self.shared.record_cancel_fence(venue, min_fresh_at)?;
+        if self.shared.blocked_cancel == Some(venue) {
+            std::future::pending::<()>().await;
+        }
         self.sim.cancel_all().await
     }
 }

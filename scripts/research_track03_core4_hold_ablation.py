@@ -649,7 +649,7 @@ def simulate_core4_arm(
             pos_qty = 0.0
         _record_exposure(ts_ms, abs(pos_qty) * mid_now, force=True)
 
-    def activate_arrivals(now_ms: int) -> None:
+    def activate_arrivals(now_ms: int, previous: tuple[int, float, float, float, float] | None = None) -> None:
         nonlocal bid_ord, ask_ord, alo_rejected
         bid_ord, ask_ord, rejected = activate_resting_arrivals(
             bid_ord,
@@ -662,6 +662,8 @@ def simulate_core4_arm(
             cur_asz=cur_asz,
             tol_tick_25=tol_tick_25,
             queue_ahead_fraction=arm.queue_ahead_fraction,
+            previous=previous,
+            max_age_ms=max_book_age_ms,
         )
         alo_rejected += rejected
 
@@ -1017,14 +1019,11 @@ def simulate_core4_arm(
         maybe_queue_exit_ioc(ts)
 
         if kind == 0:
+            prior = (last_book_ts, cur_bb, cur_bsz, cur_ba, cur_asz) if last_book_ts is not None else None
             cur_bb, cur_bsz, cur_ba, cur_asz = c2, c3, c4, c5
             has_book = True
             last_book_ts = ts
-            activate_arrivals(ts)
-            if bid_ord is not None and bid_ord.activated and abs(bid_ord.price - cur_bb) <= tol_tick_25 and cur_bsz < bid_ord.queue_ahead:
-                bid_ord.queue_ahead = cur_bsz
-            if ask_ord is not None and ask_ord.activated and abs(ask_ord.price - cur_ba) <= tol_tick_25 and cur_asz < ask_ord.queue_ahead:
-                ask_ord.queue_ahead = cur_asz
+            activate_arrivals(ts, prior)
 
             mid_now = 0.5 * (cur_bb + cur_ba)
             if mid_now > 0.0:

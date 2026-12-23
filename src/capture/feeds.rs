@@ -1,3 +1,5 @@
+mod depth;
+
 use super::{LegConfig, LighterClockAudit};
 use crate::strategy::relative_value::{Book, Level, MarketTerms, Oracle, OracleMode};
 use anyhow::{Context, Result, ensure};
@@ -435,6 +437,7 @@ impl<'a> LegFeed<'a> {
                 let change = self.depth.apply(update.last_updated_at, update, snapshot)?;
                 match change {
                     Change::Book => {
+                        self.depth.check_lighter_touch()?;
                         let time = match self.lighter_time(raw_time, checked_time, received) {
                             Ok(time) => time,
                             Err(change) => {
@@ -755,56 +758,6 @@ struct LighterDepth {
     nonce: Option<u64>,
     time: u64, // Continuity uses the venue's precision (Lighter µs, Extended ms).
     sides: [BTreeMap<Decimal, Decimal>; 2],
-}
-
-impl LighterDepth {
-    fn apply(&mut self, time: u64, update: LighterUpdate, snapshot: bool) -> Result<Change> {
-        ensure!(update.nonce > 0, "invalid Lighter nonce");
-        if !snapshot {
-            if self.nonce.is_none() {
-                return Ok(Change::Other);
-            }
-            if self.nonce.is_some_and(|nonce| update.nonce <= nonce) {
-                return Ok(Change::Other);
-            }
-            if self.nonce != Some(update.begin_nonce) || time < self.time {
-                *self = Self::default();
-                return Ok(Change::Gap);
-            }
-        } else {
-            *self = Self::default();
-        }
-        for (side, levels) in self.sides.iter_mut().zip([update.bids, update.asks]) {
-            for raw in levels {
-                let level = parse_level(&raw.price, &raw.size, true)?;
-                if level.contracts.is_zero() {
-                    side.remove(&level.price);
-                } else {
-                    side.insert(level.price, level.contracts);
-                }
-            }
-            ensure!(
-                side.len() <= MAX_LIGHTER_LEVELS,
-                "Lighter reconstructed depth exceeds limit"
-            );
-        }
-        self.nonce = Some(update.nonce);
-        self.time = time;
-        Ok(Change::Book)
-    }
-
-    fn levels(&self) -> [Vec<Level>; 2] {
-        let to_level = |(&price, &contracts)| Level { price, contracts };
-        [
-            self.sides[0]
-                .iter()
-                .rev()
-                .take(LEVELS)
-                .map(to_level)
-                .collect(),
-            self.sides[1].iter().take(LEVELS).map(to_level).collect(),
-        ]
-    }
 }
 
 pub(super) fn coinbase(payload: &Value, product: &str, received: u64) -> Result<Option<Oracle>> {

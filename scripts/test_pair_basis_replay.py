@@ -134,6 +134,23 @@ def visible(data) -> dict:
 
 
 class DualReplayTests(unittest.TestCase):
+    def test_maker_arrival_tie_is_ambiguous_even_in_arrival_frame(self):
+        for src, recv in ((99, 101), (100, 100), (100, 101), (101, 101)):
+            data = tape()
+            trade(data, recv, "3")
+            event(data, recv)["prints"][0]["source_ms"] = NOW + src
+            for case in replay(data)["scenarios"].values():
+                arm = case["portfolio_A"]
+                self.assertEqual("ambiguous_print_at_arrival" in arm["gaps"], src == 100)
+                self.assertEqual(case["model_delta_bp"] is None, src == 100)
+                self.assertEqual(arm["open_slots"], int(src <= 100))
+                self.assertNotIn("ambiguous_print_at_arrival", case["portfolio_B"]["gaps"])
+
+        for px, side in (("99.99", "sell"), ("99.98", "buy")):
+            data = tape()
+            trade(data, 100, "3", px, side)
+            self.assertFalse(visible(data)["portfolio_A"]["gaps"])
+
     def test_maker_event_time_and_knowledge_time(self):
         for kind in ("funding", "fx", "ordinary"):
             data = tape()
@@ -590,6 +607,35 @@ class DualReplayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "")
         self.assertEqual(json.loads(result.stdout), {"status": "invalid_evidence"})
+
+    def test_indexed_late_print_replay_matches_scanning_the_whole_tail(self):
+        from unittest.mock import patch
+
+        def scan(t, slot, ms):
+            for row in t.frames:
+                if row["ms"] >= ms:
+                    for item in row["prints"]:
+                        if item["slot"] == slot:
+                            yield row["ms"], item
+
+        data = tape(2)
+        second = event(data, 4000)
+        second["books"]["s0"] = pair(second["ms"], p_bid="100.03", p_ask="100.04")
+        second["poll"] = ["s0"]
+        for offset in (50, 3500, 5000, 5010):
+            trade(data, offset, "1", side="buy")
+            rows = event(data, offset)["prints"]
+            rows.insert(0, dict(rows[0], slot="s1"))
+        for late in (False, True):
+            if late:
+                trade(data, 5010, "1")
+                event(data, 5010)["prints"][-1].update(seq=5011, source_ms=NOW + 3650)
+            with patch.object(Tape, "prints_from", scan):
+                reference = replay(data)
+            self.assertEqual(replay(data), reference)
+            t = Tape(data)
+            for offset in (0, 5000, 5001, 5010, 5011):
+                self.assertEqual(list(t.prints_from("s0", NOW + offset)), list(scan(t, "s0", NOW + offset)))
 
     def test_deferred_anchor_late_cancel_side_and_anchored_post_flat_print(self):
         # 1) Same-route anchored submission deferred past decision_ms must record gap.

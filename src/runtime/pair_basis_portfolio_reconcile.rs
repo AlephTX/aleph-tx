@@ -312,7 +312,7 @@ where
 
 // Keep the nominal cadence even when a cancellation or account read overruns
 // a checkpoint. Missed periods coalesce into one sweep, never a catch-up burst.
-pub(super) fn completed_period_anchor(
+pub(crate) fn completed_period_anchor(
     last: Instant,
     interval_ms: u64,
     completed: Instant,

@@ -1,0 +1,365 @@
+"""Synthetic sockets only. No production units, process IDs or account snapshots."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pair_basis_egress as wire
+import pair_basis_egress_checks as checks
+import pair_basis_egress_history as history
+import pair_basis_egress_sample as sample
+from test_pair_basis_stop_capture import capture
+
+NAMES = {("/synthetic", 71): "one", ("/synthetic", 72): "two"}
+ROW = "dummy pid=71, sk:abc cgroup:/synthetic bytes_sent:10"
+START = 10_000_000_000
+
+
+def data(seq=1, offset=0, code=1, cost=2):
+    return wire.FRAME.pack(b"AE41", seq, START + offset, code, cost)
+
+
+class Sampler(unittest.TestCase):
+    def test_maintenance_requires_inactive_success_and_full_external_roster(self):
+        def show(*args):
+            if "list-units" in args:
+                return "\n".join(f"{unit}.service loaded active running" for unit in sample.UNITS[1:])
+            if args[-1] == "aleph-tx-pair-basis.service":
+                return "ActiveState=inactive\nSubState=dead\nResult=success\nMainPID=0\nRestart=no"
+            return f"ControlGroup=/system.slice/{args[-1]}\nInvocationID={'1' * 32}\nMainPID=7"
+
+        with patch.object(sample, "command", side_effect=show):
+            self.assertEqual(set(sample.inventory(maintenance=True)), set(sample.UNITS[1:]))
+            with self.assertRaisesRegex(ValueError, "service set changed"):
+                sample.inventory()
+        for change in ("MainPID=1", "Result=failed", "ActiveState=active", "Restart=always"):
+            query = show("aleph-tx-pair-basis.service").splitlines()
+            invalid = "\n".join(x if x.split("=")[0] != change.split("=")[0] else change for x in query)
+            with patch.object(sample, "command", return_value=invalid), self.assertRaisesRegex(ValueError, "stopped"):
+                sample.inventory(maintenance=True)
+
+    def test_ambiguous_or_missing_socket_attribution(self):
+        rows = (ROW, ROW + " pid=72", ROW.replace("pid=71", "pid=1"), "raw sensitive")
+        self.assertEqual(sample.counters("\n".join(rows), NAMES), ({("one", "abc"): 10}, 3))
+        with self.assertRaises(ValueError):
+            sample.counters(ROW + "\n" + ROW, NAMES)
+        self.assertNotIn("sensitive", json.dumps(sample.failure(ValueError("sensitive"))))
+
+    def test_baselines_socket_churn_resets_and_no_foreign_output(self):
+        with patch.object(sample, "inventory", return_value={}), patch.object(sample, "members", return_value=NAMES), \
+                patch.object(sample, "command", side_effect=[ROW, ROW.replace(":10", ":35"), ROW, ""]), \
+                patch.object(sample, "monitor_stamps", return_value={"Arcus": ("private", "ready")}), \
+                patch.object(sample.time, "monotonic", side_effect=[0, 0, 0, 2, 2, 4, 4, 6, 6]), \
+                patch.object(sample.time, "sleep"):
+            result = sample.sample(6)
+        self.assertEqual(result["processes"], {"one": [3, 1, 25], "two": [0, 0, 0]})
+        self.assertEqual(result["counter_resets"], 1)
+        self.assertEqual(result["missing_monitor_polls"], 1)
+        self.assertEqual(result["socket_disappearances"], 1)
+        self.assertEqual(result["sampled_peak_bytes_60s"]["one"], 25)
+        self.assertFalse(result["shared_ip_complete"])
+        for raw in ("private", "pid", "abc", "synthetic"):
+            self.assertNotIn(raw, json.dumps(result))
+
+    def test_restart_interrupts_observation(self):
+        with patch.object(sample, "inventory", return_value={}), \
+                patch.object(sample, "members", side_effect=[NAMES, {}]):
+            with self.assertRaisesRegex(ValueError, "process roster changed"):
+                sample.sample(2)
+
+
+class WireTests(unittest.TestCase):
+    def test_history_sensitivity_replays_simultaneous_attempts_only(self):
+        rows = [(START, "x", 1, 60), (START + wire.WINDOW + 1_000_000, "x", 8, 0),
+                (START + wire.WINDOW + 1_000_000, "x", 1, 60),
+                (START + 1_000_000, "y", 10, 0), (START + wire.WINDOW + 1_000_000, "y", 4, 20)]
+        sensitivity = wire.replay_history_burst(rows)
+        self.assertEqual(sensitivity["mode"], "ASSUMED_ROW_COUNTS")
+        self.assertEqual(sensitivity["modeled_peak"]["lower"], {"hl": 80, "arcus": 41})
+        self.assertEqual(sensitivity["modeled_peak"]["upper"], {"hl": 81, "arcus": 41})
+        self.assertFalse(sensitivity["live_authorized"])
+        with self.assertRaises(ValueError):
+            wire.replay_history_burst([*rows, (START, "z", 5, 40)])
+
+    def test_zero_ip_cost_cannot_clear_unverified_subaccount_limits(self):
+        obs = wire.Observation(NAMES, START)
+        for i, code in enumerate((12, 12, 13, 14, 15, 6), 1):
+            obs.accept(71, data(i, i, code, 0), START + 12)
+        result = obs.summary(START + wire.WINDOW)
+        self.assertEqual(result["arcus_pool_attempts"], dict(order=2, cancel=1001, schedule_calls=1))
+        self.assertEqual(result["errors"], dict(unverified_subaccount_pool=5, unpriced_or_bounded=1))
+        self.assertEqual(result["unresolved_attempts_peak_60s"], {"arcus": 1})
+        self.assertFalse(result["live_authorized"])
+
+    def test_funding_receipts_follow_attempts_not_response_order(self):
+        obs = wire.Observation(NAMES, START)
+        now = START + 12
+        for pid, seq, code in ((71, 1, 8), (71, 2, 8), (72, 1, 10)):
+            obs.accept(pid, data(seq, seq, code, 0), now)
+        for pid, seq, code, rows in ((72, 1, 10, 24), (71, 2, 8, 3)):
+            obs.accept(pid, wire.FRAME.pack(b"AE42", seq, now, code, rows), now)
+        obs.accept(71, data(3, 12, 1, 2), now)
+        result = obs.summary(START + wire.WINDOW)
+        self.assertEqual(result["received"], 4)
+        self.assertEqual(result["history_missing_receipts"], 1)
+        self.assertEqual(result["errors"], {"unpriced_or_bounded": 3})
+        self.assertEqual(result["fixed_weight_peak_60s"], {"hl": 2})
+        self.assertEqual(result["history_totals"]["arcus"], dict(responses=1, weight_min=21, weight_max=21,
+                                                                 rounding_unconfirmed=0))
+        self.assertEqual(result["history_totals"]["hl"], dict(responses=1, weight_min=20, weight_max=21,
+                                                              rounding_unconfirmed=1))
+        self.assertFalse(result["live_authorized"])
+
+    def test_reject_unmatched_duplicate_malformed_and_late_history_receipts(self):
+        obs = wire.Observation(NAMES, START)
+        now = START + 12
+        obs.accept(71, data(1, 5, 10, 0), now)
+        for pid, seq, ns, code, rows in ((72, 1, 6, 10, 2), (71, 2, 6, 10, 0), (71, 1, 6, 8, 0),
+                                         (71, 1, 4, 10, 0), (71, 1, 13, 10, 2), (71, 1, 6, 10, 1001),
+                                         (71, 1, 6, 10, 0), (71, 1, 7, 10, 24)):
+            obs.accept(pid, wire.FRAME.pack(b"AE42", seq, START + ns, code, rows), now)
+        self.assertEqual(obs.summary(now)["errors"]["invalid_history_receipt"], 7)
+        self.assertEqual(obs.summary(now)["history_totals"]["arcus"]["weight_max"], 20)
+        self.assertEqual(obs.summary(START + 5)["errors"]["receipt_after_window"], 1)
+        self.assertEqual(obs.summary(START + 5)["history_missing_receipts"], 1)
+
+    def test_row_charge_boundaries_and_aggregate_only(self):
+        for n in (0, 1, 3, 19, 20, 21, 24, 999, 1000):
+            self.assertEqual(history.charge("arcus", n), (20 + n // 20,) * 2)
+            self.assertEqual(history.charge("hl", n), (20 + n // 20, 20 + (n + 19) // 20))
+        for bad in json.loads("[true,-1,1001,3.0]"):
+            with self.assertRaises(ValueError):
+                history.charge("hl", bad)
+        streams = ("rwa", "crypto")
+        counts = {"aleph-perp-capture-" + k + "/child-1": {"hl_history": 1, "arcus_history": 2}
+                  for k in streams}
+        histograms = {k + "_" + v: {str(n): m} for k in streams for v, n, m in
+                      (("hl", 3, 1), ("arcus", 24, 2))}
+        meter = dict(processes=counts, schema="pair_basis_egress_v1", duration_ms=61_000,
+                     errors={"runner_not_observed": 1})
+        archive = dict(response_histograms=histograms, near_boundary={}, elapsed_ms=62_000, unique_public_responses=6)
+        sample_data = dict(observation=meter, responses=archive)
+        review = history.audit_history(sample_data)
+        self.assertEqual(review["history"]["arcus"]["weight_max"], 84)
+        self.assertFalse(review["individual_attempts_verified"])
+        self.assertFalse(review["live_authorized"])
+        for error in ("roster_change", "overflow", "clock_or_order", "sequence_gap_or_reordering"):
+            with self.assertRaisesRegex(ValueError, "invalid_sample"):
+                history.audit_history(dict(observation=meter | {"errors": {error: 1}}, responses=archive))
+        # Non-child-1 process labels (e.g. during rotation when another child holds a lower PID) must aggregate.
+        shifted = {k.replace("/child-1", "/child-2"): v for k, v in counts.items()}
+        review_shifted = history.audit_history(dict(observation=meter | {"processes": shifted}, responses=archive))
+        self.assertEqual(review_shifted["history"]["arcus"]["weight_max"], 84)
+        for fields in (dict(near_boundary={"hl": 1}), dict(elapsed_ms=60000), dict(unique_public_responses=7)):
+            with self.assertRaises(ValueError):
+                history.audit_history(dict(observation=meter, responses=archive | fields))
+        histograms["rwa_hl"]["3"] = 2
+        with self.assertRaisesRegex(ValueError, "count_mismatch"):
+            history.audit_history(sample_data)
+
+    def test_independent_tail_loss_cannot_hide_behind_contiguous_sequences(self):
+        data_set = capture()
+        trial = data_set["trials"]["normal"]
+        roles = {"one": 0, "two": 1}
+        # A deliberately incomplete stop. The counter cross-check itself
+        # should distinguish an intact pair of streams from a lost tail.
+        obs = wire.Observation(NAMES, trial["stop_ns"] - wire.WINDOW)
+        end = trial["verified_ns"]
+        for i, stream in enumerate(trial["streams"]):
+            stream["events"] = []
+            stream["count"] = 2
+            for seq in (1, 2):
+                ns = end - 2 + seq
+                kind = "external" if i else "runner"
+                stream["events"].append(dict(seq=seq, ns=ns, kind=kind, venue="hl", weight=2))
+                obs.accept(71 + i, wire.FRAME.pack(b"AE41", seq, ns, 1, 2), end)
+        windows = {"normal": (obs, end)}
+        result = wire.audit_observations(data_set, roles, windows)
+        self.assertEqual(result["coverage_gaps"]["normal"], [])
+        self.assertIn("missing_observation", result["coverage_gaps"]["timeout"])
+        obs.rows.pop()  # No following frame to expose the missing sequence.
+        result = wire.audit_observations(data_set, roles, windows)
+        self.assertIn("attempt_mismatch", result["coverage_gaps"]["normal"])
+        self.assertEqual(result["status"], "INCOMPLETE_EVIDENCE")
+        with self.assertRaises(ValueError):
+            wire.audit_observations(data_set, {"one": 0, "two": 0}, windows)
+
+    def test_no_observed_pass_based_on_synthetic_streams_alone(self):
+        data_set = capture()
+        data_set["origin"] = "observed"
+        result = wire.audit_observations(data_set, {"one": 0, "two": 1}, {})
+        self.assertEqual(result["status"], "INCOMPLETE_EVIDENCE")
+        self.assertTrue(all("missing_observation" in gap for gap in result["coverage_gaps"].values()))
+
+    def test_merge_inclusive_window_and_non_authorization(self):
+        obs = wire.Observation(NAMES, START)
+        end = START + wire.WINDOW + 1_000_000
+        obs.accept(71, data(1, wire.WINDOW), end)
+        obs.accept(72, data(1, 0, 1, 20), end)
+        obs.accept(71, data(2, wire.WINDOW + 1_000_000), end)
+        report = obs.summary(end)
+        self.assertEqual(report["fixed_weight_peak_60s"], {"hl": 22})
+        self.assertEqual(report["errors"], {})
+        self.assertFalse(report["live_authorized"])
+        self.assertFalse(report["attempts_complete"])
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+
+    def test_per_source_loss_bounds_unpriced_and_skew(self):
+        obs = wire.Observation(NAMES, START, capacity=4)
+        now = START + 5
+        obs.accept(71, data(2, 1, 5, 40), now)
+        obs.accept(71, data(3, 2, 8, 0), now)
+        obs.accept(71, data(4, 0), now)
+        obs.accept(71, data(4, 6), now)
+        obs.accept(71, data(4, 3, 6, 0), now)
+        obs.accept(71, data(5, 4, 4, 2), now)
+        obs.accept(71, data(6, 5, 4, 2), now)
+        report = obs.summary(now)
+        self.assertEqual(report["no_frames"], ["two"])
+        self.assertEqual(report["fixed_weight_peak_60s"], {"arcus": 2})
+        self.assertEqual(report["errors"], dict(short_window=1, unpriced_or_bounded=3, overflow=1,
+                                               missing_prefix=1, clock_or_order=2))
+        self.assertEqual(report["unresolved_attempts_peak_60s"], {"hl": 1, "arcus": 2})
+
+    def test_prefix_and_later_loss_stay_distinct_with_inclusive_unresolved_window(self):
+        obs = wire.Observation(NAMES, START)
+        end = START + wire.WINDOW + 1_000_000
+        for seq, offset in ((10, 0), (12, wire.WINDOW), (13, wire.WINDOW + 1_000_000)):
+            obs.accept(71, data(seq, offset, 5, 40), end)
+        obs.accept(72, data(1, wire.WINDOW, 4, 20), end)
+        report = obs.summary(end)
+        self.assertEqual(report["errors"], dict(missing_prefix=1, sequence_gap_or_reordering=1,
+                                               unpriced_or_bounded=3))
+        self.assertEqual(report["unresolved_attempts_peak_60s"], {"arcus": 2})
+        self.assertEqual(report["fixed_weight_peak_60s"], {"arcus": 20})
+
+    def test_invalid_source_or_forged_weight_and_overload(self):
+        obs = wire.Observation(NAMES, START)
+        obs.accept(73, data(), START)
+        obs.accept(71, b"private", START)
+        obs.accept(71, data(cost=1), START)
+        obs.accept(71, data(code=11), START)
+        for seq in range(1, 19):
+            obs.accept(71, data(seq, cost=60), START)
+        report = obs.summary(START + wire.WINDOW)
+        self.assertEqual(report["reserve_exceeded_by_fixed_only"], ["hl"])
+        self.assertEqual(report["errors"], {"invalid_frame": 2, "unattributed_or_truncated": 2})
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_duplicate_or_regressed_seq_does_not_regress_state_or_double_count(self):
+        obs = wire.Observation(NAMES, START)
+        end = START + wire.WINDOW
+        obs.accept(71, data(1, 0, 1, 20), end)
+        obs.accept(71, data(3, 1, 1, 20), end)
+        # Out-of-order / duplicate sequence must NOT regress last_seq or double-count weight.
+        obs.accept(71, data(2, 2, 1, 20), end)
+        obs.accept(71, data(3, 3, 1, 20), end)
+        obs.accept(71, data(4, 4, 1, 20), end)
+        report = obs.summary(end)
+        self.assertEqual(report["received"], 3)
+        self.assertEqual(report["fixed_weight_peak_60s"], {"hl": 60})
+        self.assertEqual(report["errors"], {"sequence_gap_or_reordering": 3})
+
+    def test_post_window_frames_do_not_inflate_sources_or_missing_receipts(self):
+        obs = wire.Observation(NAMES, START)
+        end = START + wire.WINDOW
+        obs.accept(71, data(1, wire.WINDOW + 1_000_000, 8, 0), end + 2_000_000)
+        report = obs.summary(end)
+        self.assertEqual(report["errors"], {"after_window": 1})
+        self.assertEqual(report["processes"]["one"], {})
+        self.assertEqual(report["no_frames"], ["one", "two"])
+        self.assertEqual(report["history_missing_receipts"], 0)
+
+
+class ReadOnlyChecks(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        for name in ("aleph-matrix", "aleph-depth"):
+            (self.root / name).write_bytes(b"feed")
+        for item in (patch.object(checks, "FEED", self.root), patch.object(checks, "LOCKS", self.root),
+                     patch.object(checks, "check_runner_stopped")):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_busy_and_inclusive_cooldown_across_phases(self):
+        with patch.object(checks.time, "monotonic_ns", return_value=START):
+            with checks.maintenance_window("shadow"):
+                with self.assertRaises(BlockingIOError), checks.maintenance_window("preflight"):
+                    self.fail("overlap")
+        with patch.object(checks.time, "monotonic_ns", return_value=START + wire.WINDOW + 999_999):
+            with self.assertRaisesRegex(ValueError, "busy"), checks.maintenance_window("preflight"):
+                self.fail("inclusive boundary")
+        with patch.object(checks.time, "monotonic_ns", return_value=START + wire.WINDOW + 1_000_000):
+            with checks.maintenance_window("preflight"):
+                pass
+
+    def test_failed_child_and_missing_feed_block_reentry(self):
+        feed = self.root / "aleph-depth"
+        feed.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "feed_unreadable"), checks.maintenance_window("shadow"):
+            self.fail("REST fallback")
+        feed.write_bytes(b"feed")
+        with self.assertRaises(TimeoutError), checks.maintenance_window("preflight"):
+            raise TimeoutError
+        with self.assertRaisesRegex(ValueError, "interrupted"), checks.maintenance_window("shadow"):
+            self.fail("abandoned child")
+
+    def test_wrong_phase_and_unsafe_lock(self):
+        with self.assertRaises(ValueError), checks.maintenance_window("canary"):
+            self.fail("unexpected phase")
+        (self.root / "pair-basis-read-check.window").symlink_to(self.root / "aleph-matrix")
+        with self.assertRaises(OSError), checks.maintenance_window("preflight"):
+            self.fail("symlink")
+
+    def test_serial_window_catches_combined_attempts_and_retains_bounds(self):
+        def report(role):
+            obs = wire.Observation({("/dummy", 71): role}, START)
+            for seq in range(1, 36):
+                obs.accept(71, data(seq, 0, 1, 20), START)
+            if role == "preflight":
+                obs.accept(71, data(36, 0, 5, 40), START)
+            return obs.summary(START + 2_000_000_000)
+        first, second = report("shadow"), report("preflight")
+        self.assertFalse(first["reserve_exceeded_by_fixed_only"] or second["reserve_exceeded_by_fixed_only"])
+        audit = checks.audit_serial_checks(first, second, elapsed_upper_ms=60_000)
+        self.assertEqual(audit["fixed_weight_observed"], {"hl": 1400})
+        self.assertEqual(audit["limit_exceeded_by_fixed_only"], ["hl"])
+        self.assertEqual(audit["unresolved_attempts"], 1)
+        self.assertFalse(audit["live_authorized"])
+        for bound in (60_001, 3999, True):
+            with self.assertRaises(ValueError):
+                checks.audit_serial_checks(first, second, elapsed_upper_ms=bound)
+        with self.assertRaises(ValueError):
+            checks.audit_serial_checks(first, first, elapsed_upper_ms=5000)
+        second["errors"]["missing_prefix"] = 1
+        with self.assertRaises(ValueError):
+            checks.audit_serial_checks(first, second, elapsed_upper_ms=5000)
+        # A 60_000ms single phase risks 1ms eviction inside Observation.summary.
+        long_phase = dict(first, duration_ms=60_000)
+        with self.assertRaisesRegex(ValueError, "phase_exceeds_window"):
+            checks.audit_serial_checks(long_phase, second, elapsed_upper_ms=60_000)
+
+    def test_reboot_with_new_boot_id_clears_monotonic_lockout(self):
+        boot_a = "11111111-2222-3333-4444-555555555555"
+        boot_b = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with patch.object(checks, "_boot_id", return_value=boot_a), \
+                patch.object(checks.time, "monotonic_ns", return_value=10_000_000_000_000):
+            with checks.maintenance_window("shadow"):
+                pass
+        # Same boot with lower/nearby monotonic clock still blocks.
+        with patch.object(checks, "_boot_id", return_value=boot_a), \
+                patch.object(checks.time, "monotonic_ns", return_value=10_000_030_000_000):
+            with self.assertRaisesRegex(ValueError, "shared_window_busy"), \
+                    checks.maintenance_window("preflight"):
+                self.fail("same boot cooldown")
+        # Verified reboot resets the monotonic clock domain cleanly.
+        with patch.object(checks, "_boot_id", return_value=boot_b), \
+                patch.object(checks.time, "monotonic_ns", return_value=5_000_000_000):
+            with checks.maintenance_window("preflight"):
+                pass

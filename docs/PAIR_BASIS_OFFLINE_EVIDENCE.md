@@ -29,7 +29,7 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 
 1. 取同一组合一个稳定的启动会话，核对实际账户、市场清单、期初空仓与权益。记录共同的 `start_ms`、`cutoff_ms`、`slot_count`，确认所有日志在取样前后属于同一会话。逐槽提供下节的订单、周期、库存与身份字段。本入口只接受空仓开始的单位线性合约，不合并额外恢复会话。
 2. 将账户按 `scope,venue` 唯一分组。每组的 `fills`、`funding`、`positions`、`open_orders`、`opening_equity`、`ending_equity` 必须来自独立的完整账单及实际快照。核实分页、并发变仓和起止余额后方可声明 `complete`。取价期间出现变仓或结算应重取截面。资金划转或利息另计，当前有此类记录直接拒收。
-3. 按市场、委托 ID、线缆 ID、方向、时间、限价和流动性角色核对。逐委托合计数量及成交额，要求与日志或唯一关联的周期 VWAP 相等。首开或同向加仓不能产生价格损益。每次回到零仓时逐市场闭合已实现损益，禁止前后两段相抵。资金费必须对应结算时仍在的仓位。成交和结算同毫秒不能定序时记缺口。
+3. 按市场、委托 ID、线缆 ID、方向、时间、限价和流动性角色核对。每组账单内 Arcus 按 `trade_id` 去重，HL 系列按原始 `market, time_ms, trade_id` 去重。市场和时间必须保留成交源语义。不同订单号不能让同一成交重复入账，归属冲突时拒收这一组账单，保留原始记录待核。逐委托合计数量及成交额，要求与日志或唯一关联的周期 VWAP 相等。首开或同向加仓不能产生价格损益。每次回到零仓时逐市场闭合已实现损益，禁止前后两段相抵。资金费必须对应结算时仍在的仓位。成交和结算同毫秒不能定序时记缺口。
 4. 买入现金为负，卖出为正，扣除手续费净支出。原币期末权益应同时等于“期初权益 + 交易现金 + 已入账资金费 + 期末库存带符号市值”和“期初权益 + 扣费后已实现损益 + 已入账资金费 + 未实现损益”。逐市场再核对现金和库存桥。使用 [Arcus 成交](https://docs.arcus.xyz/api-reference/public/get-fills.md)时此导出规定 `closed_pnl` 已含费用，另用[账户余额](https://docs.arcus.xyz/api-reference/public/get-account.md)复核现金。逐仓核对最后变仓后尚未进入余额的 `since_change`，从资金费累计中扣除待结部分。使用 [HL 成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint)时此导出规定 `closed_pnl` 为价格损益，另扣费用一次。上游口径改变必须重验两式。
 5. `NATIVE_BALANCED` 只证明本次导出的原币账务关系。检查 `open_slots`、`position_rows` 和 `open_orders`，不得据此判断可重启。只读核对不改变交易日志。缺少对应时刻汇率不得假设稳定币等价，`usd_verified` 和 `live_authorized` 恒为假。
 
@@ -48,6 +48,14 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 - 新采集的 Arcus 仓位应逐行传入 `borrowed_capital`，取自 [Arcus account](https://docs.arcus.xyz/api-reference/public/get-account.md) 的 borrowedCapital。多仓为负，空仓为正。核对它与带符号市值之和是否等于浮盈、交易现金扣除已实现部分后是否与它相符，以及期初加已实现净额、已入账资金费和借入资本之和是否等于净报价余额。任一仓位提供此字段后必须全部提供。旧快照全缺时沿用基础核对，不能声称完成资本核对。
 - 误差统计按场所和等式分组，`le_1e-4` 等标签表示绝对差额所属原币数量级的上界，仅用于定位。任何非零差额都阻断完整核销。不能根据退出码单独判定通过。
 
+#### 原截面与新截面的独立结算复核
+
+用 `python3 -B -S scripts/pair_basis_settlement.py` 从标准输入接收 `pair_basis_settlement_v1`。参见 `scripts/test_pair_basis_settlement.py`。分别提供同组合、同账户组的 `original` 及更晚的 `current` 两份完整原币导出。可以是同一启动会话的新截面，或之后另一个空仓启动的稳定会话。两个截面都重新核销，逐行提供资金费仓量，Arcus 未平仓还需借入资本。
+
+- HL 系列多档委托在账户的 `order_costs` 提供独立成本明细，按市场和委托核对 `size` 与未扣费的 `gross_notional`。没有场所精度证明时仍保留 `unverified_vwap`。禁止把整数商或账单自身的合计当作独立凭证。
+- Arcus 在账户的 `postings` 按过账次序记录每次变仓的成交号、市场、毫秒时间、变动前后净报价余额、此次实际入账资金费与账户累计入账资金费。用独立结算流水的 `opening_posted_funding` 与 `ending_posted_funding` 封住首尾。每笔单独核对前一仓段累计、本次实记和余额连续性。资金费指数必须先通过已核实的场所口径转换为实际入账金额。缺少凭证不得按差额反推。
+- `NATIVE_STATEMENTS_CONSISTENT` 只描述两份输入的原币关系。账单来源、凭证独立性、时点汇率、当前验平和运行授权仍须分别核验。
+
 ### 第二步　按成交时点归因
 
 运行 `python3 -B -S scripts/live_attribution.py --pair-basis`。输入由 [capture](../scripts/test_pair_basis_attribution.py) 展示。组合在通用 SQLite 中只有快照。原入口遇到此类会话会明确提示改用该模式。
@@ -55,7 +63,7 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 1. 组合字段为 `schema=pair_basis_capture_v1`、`portfolio_id`、`session_id`、`start_ms`、`cutoff_ms`、`code_sha`、`config_digest`、`slot_count` 和 `slots`。按原清单列齐所有槽，包括无订单的槽。不得混合不同启动会话。
 2. 每槽提供 `pair_id`、`epoch`、`primary`、`hedge`、单个 epoch 的 `journal` 记录数组及按发生顺序的 `cycles`。每腿给出实际场所、市场、市场数值 ID、既有的 scope 摘要、线性合约乘数、报价币、期初与截止库存。非零库存需同截面的 `opening_mark_usd` 或 `ending_mark_usd` 及对应毫秒时间。原记录见 [ExecutionJournalRecord](../crates/aleph-exec/src/journal/mod.rs) 和 [订单命名空间](../src/strategy/pair_basis_ids.rs)。上游须按原始账户绑定独立提取两个 scope，不得从待验证的同一条意图反推整份清单。
 3. `cycles` 取 [pair_basis_cycle_exec 和 pair_basis_single_leg_reduced](../src/runtime/pair_basis_portfolio_telemetry.rs) 的字段。新格式使用 `session_epoch`、`decision_seq`、`seq_start`、`seq_end`，后两项构成左闭右开的订单序列范围。单腿减仓将范围内同腿、同向的全部 `x` 分片按实成量合计，包括零成交。提供 `routes` 时应列齐 `pair_basis_route_decision` 的配对尝试，含零成交和未提交。漏报、与单腿减仓重叠或互相矛盾的决策无法核销。旧格式用角色、用途、数量、余仓和事件次序作双向唯一匹配。多解、未确认、仅有分片总均价均保留缺口。
-4. 仅在有独立预检拒绝证据时将 `sequence_gaps_verified` 置真。可另提供紧随主会话后的 `flatten_epoch` 与 `flatten_journal`。签收记录不充当成交。存在外部变仓、跨会话衔接或未决时，先处理证据缺口。
+4. 无 pending 的零成交减仓必须只占一个序号，按 `seq_start` 前最后一条委托重建两腿库存。首笔使用两腿各自的 `opening_qty`。即使位于日志尾部也需要独立预检拒绝证据，核实所有缺号后才能将 `sequence_gaps_verified` 置真。此标记无法豁免库存差异。可另提供紧随主会话后的 `flatten_epoch` 与 `flatten_journal`。签收记录不充当成交。存在外部变仓、跨会话衔接或未决时，先处理证据缺口。
 5. 每个有成交的意图用 `settlements` 中唯一、已按交易所成交明细汇总的账单核对。含订单身份、方向、累计数量、均价、报告币手续费净支出，返还取负。非 USD 需成交时刻及可用的 `fx`、`fx_observed_ms`、`fx_valid_until_ms`。估费仅在账单缺失且有可用价格时采用该腿的 `maker_fee_bp` 或 `taker_fee_bp`。每槽需实际 `funding_usd` 和 `funding_covered_through_ms`。
 6. `account` 提供相同起止时点的权益、外部净流量和已核实的其他调整。只有上游原币账簿核验完成才置 `native_ledger_verified=true`。本版采用严格零残差，剩余舍入差额不自动豁免。未提供账单、资金费或估值不能核销。
 
@@ -83,9 +91,17 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 4. [手动触发器](../scripts/pair_basis_forward_job.py)只使用固定的本地忽略目录 `.agent-state/research/pair_basis_forward/`，目录须为所有者私有。注册时写入清单与程序摘要及本地时刻。相同注册排他执行，完成 JSON 原子落盘，仅存判定及聚合证据。同键重跑读取已有结果，不同收据阻断二次查看。中断遗留的暂存文件不算完成。程序变更、半文件、收据错误、未到期均阻断提交。没有自动重试、外发或自动交易。
 5. 纯离线预演可直接运行 `python3 -B -S scripts/pair_basis_forward.py`，输入同上但无需 `receipt`。预演不产生已登记的最终结果。所有触发方式只输出旁路结果，不改原研究管道的候选和失败登记。
 
-正式证据必须明确 `synthetic=false`。总表、场景与每个组合臂均需明确 `safety_incident=false`。风险事件或显式 `STOP_RISK` 优先停止，任一层未清缺口、未完成标记或模型限定均阻断。场景的 `queue` 及 `policy_digest` 须与登记相符。每臂提供 `trace_digest`。发生路径切换或收益分化时应提供 `first_route_divergence_ms`，须落在覆盖的美股常规时段内，之前各整日每槽增量一致。可选的现金分项必须成套给出并与权益相符，`model_delta_bp` 如有也须与独立计算一致。摘要只是核验索引，真实路径仍需独立回放。
+正式证据必须明确 `synthetic=false`。总表、场景与每个组合臂均需明确 `safety_incident=false`。风险事件或显式 `STOP_RISK` 优先停止，任一层未清缺口、未完成标记或模型限定均阻断。场景的 `queue` 及 `policy_digest` 须与登记相符。每臂提供 `trace_digest`。发生路径切换或收益分化时应提供 `first_route_divergence_ms`，须落在覆盖的美股常规时段内，之前各整日每槽增量一致。每臂必须满足期末权益等于期初权益加 `gross_cash_usd`、减 `fees_usd`、加 `funding_usd` 和 `inventory_change_usd`。四项均须显式给出，峰值总敞口须覆盖期末总敞口与峰值净敞口。`model_delta_bp` 如有也须与独立计算一致。摘要只是核验索引，真实路径仍需独立回放。
 
 主指标为连续组合全成本损益差除以同一期初权益并乘一万。保留日内回撤、最差日、下尾、未平风险与时长约束。按共同交易日联合重采样全部槽，固定种子运行一万次循环日期区块抽样并调整检验家族。缺数据、遗漏压力项或只做了局部回放均不能晋级。状态依次区分安全停止、证据不足、拒绝、不确定和可申请复核。所有输出均无实盘授权。
+
+### 严格压力报告的生成与签收
+
+使用 `python3 -B -S scripts/quant_breaker_suite.py --strict --input <已核实的脱敏输入>`，输入为带资金费证据的 Track 02 研究结果。参见 [pressure_input 合成构造](../scripts/test_pair_basis_forward.py)。通用报告不会自动取得 Pair Basis 资格。
+
+1. 每个排队情景分别导出实际使用的 `pair_basis_policy`，包含 `family`、`queue`、非空 `parameters`。用 [digest](../scripts/pair_basis_evidence.py) 对该对象计算摘要，精确小数使用十进制字符串。中心各窗记录运行时的 `policy_digest`，所有参数和延时变体各窗记录 `base_policy_digest`。生成器逐窗比对原始记录，不读取前向登记的期望摘要。
+2. 每窗的 `tape_sha256` 来自已核实的源字节。单文件用其摘要，多交易对用“交易对到摘要”的映射。将窗口号标准化为 `wNN`。单文件保留原摘要，多交易对对映射取 `digest`，由此得到 `verified_windows`。总摘要为 `digest({"windows": verified_windows})`。变体与中心的窗口、源摘要及基础策略必须一致。
+3. 将原样输出放入场景的 `breaker`。前向入口从 `window_tapes` 重算摘要，签收端从独立的 `verified_windows` 再算一次。复核者按标准输入相同的 `parse_float=Decimal` 读取序列化证据后计算 `replica_digest`。缺项、错配或沿用旧版手填摘要均须重新生成和复核。模型回放仍不能替代连续前向证据。
 
 ## S4　漂移和风险解释
 

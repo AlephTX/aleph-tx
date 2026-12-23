@@ -26,7 +26,7 @@ pub(super) type SupervisedSecondBook =
     (NormalizedLegBook, super::exec::metrics::LegQuoteOrder, u64);
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
-    /// Only the portfolio loop supplies a deadline. Never drop the write future
+    /// Single-pair and portfolio loops supply a deadline. Never drop the write future
     /// or skip terminal confirmation when the account checkpoint becomes due.
     pub(crate) fn set_passive_reconcile_at(&mut self, at: Option<Instant>) {
         self.passive_reconcile_at = at;

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from live_attribution import load_session_telemetry
 from pair_basis_attribution import attribute_portfolio
 from pair_basis_evidence import run_stdin
-from pair_basis_journal import LEGS, identity
+from pair_basis_journal import LEGS, Intent, associate, identity
 
 START = 1_700_000_000_000
 END = START + 100_000_000
@@ -624,6 +625,25 @@ class PortfolioAttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting_order_sequence"):
             attribute_portfolio(bad_main)
 
+    def test_unlogged_reduction_checks_both_legs_at_each_sequence_boundary(self):
+        slot = make_slot(1)
+        slot["primary"]["opening_qty"], slot["hedge"]["opening_qty"] = "3", "-3"
+        orders = [
+            Intent({}, 2, "primary", "x", -1, Decimal(1), True, inventory=(Decimal(2), Decimal(-3))),
+            Intent({}, 4, "hedge", "x", 1, Decimal(1), True, inventory=(Decimal(2), Decimal(-2))),
+        ]
+        for seq, primary, hedge in ((1, "3", "-3"), (3, "2", "-3"), (5, "2", "-2")):
+            for bad in (None, "inv_primary", "inv_hedge"):
+                with self.subTest(seq=seq, bad=bad):
+                    row = dict(pair_id=slot["pair_id"], session_epoch=1, decision_seq=1, seq_start=seq,
+                               seq_end=seq + 1, leg="primary", filled="0", inv_primary=primary, inv_hedge=hedge)
+                    if bad:
+                        row[bad] = "999"
+                    counts, gaps = Counter(), set()
+                    associate(orders, dict(slot, cycles=[row]), counts, gaps)
+                    self.assertEqual(counts["single_leg_reductions"], 1)
+                    self.assertEqual(gaps, {"inconsistent_single_reduction"} if bad else set())
+
     def test_single_leg_reduced_local_reject_zero_fill_without_pending_intent(self):
         bundle = capture()
         slot = bundle["slots"][-1]
@@ -642,6 +662,12 @@ class PortfolioAttributionTests(unittest.TestCase):
         ]
         report = attribute_portfolio(bundle)
         self.assertEqual(report["counts"]["single_leg_reductions"], 1)
+        self.assertIn("unverified_sequence_gap", report["unknown_reasons"])
+        slot["cycles"][0]["inv_primary"] = "999"
+        bundle["sequence_gaps_verified"] = True
+        report = attribute_portfolio(bundle)
+        self.assertIn("inconsistent_single_reduction", report["unknown_reasons"])
+        self.assertNotEqual(report["status"], "reconciled")
         # Non-zero filled with no journaled intents must still fail closed.
         bad = copy.deepcopy(bundle)
         bad["slots"][-1]["cycles"][0]["filled"] = "0.1"

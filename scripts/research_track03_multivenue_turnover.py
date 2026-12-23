@@ -65,6 +65,7 @@ from lakehouse_grid import (  # noqa: E402
     window_range,
 )
 from track03_sim_kernel import (  # noqa: E402
+    activate_resting_arrivals,
     admit_reference_books,
     normalize_public_trade,
     tick_warmup,
@@ -885,30 +886,22 @@ def simulate_prepared_arm(
         if not open_lots:
             pos_qty = 0.0
 
-    def activate_arrivals(now_ms: int) -> None:
+    def activate_arrivals(now_ms: int, previous: tuple[int, float, float, float, float] | None = None) -> None:
         nonlocal bid_ord, ask_ord, alo_rejected
-        if not has_book:
-            return
-        if bid_ord is not None and not bid_ord.activated and now_ms >= bid_ord.active_at_ms:
-            if bid_ord.price >= cur_ba - 1e-12:
-                bid_ord = None
-                alo_rejected += 1
-            else:
-                if abs(bid_ord.price - cur_bb) <= tol_tick_25 or bid_ord.price <= cur_bb + tol_tick_25:
-                    bid_ord.queue_ahead = arm.queue_ahead_fraction * cur_bsz
-                else:
-                    bid_ord.queue_ahead = 0.0
-                bid_ord.activated = True
-        if ask_ord is not None and not ask_ord.activated and now_ms >= ask_ord.active_at_ms:
-            if ask_ord.price <= cur_bb + 1e-12:
-                ask_ord = None
-                alo_rejected += 1
-            else:
-                if abs(ask_ord.price - cur_ba) <= tol_tick_25 or ask_ord.price >= cur_ba - tol_tick_25:
-                    ask_ord.queue_ahead = arm.queue_ahead_fraction * cur_asz
-                else:
-                    ask_ord.queue_ahead = 0.0
-                ask_ord.activated = True
+        bid_ord, ask_ord, rejected = activate_resting_arrivals(
+            bid_ord,
+            ask_ord,
+            now_ms,
+            book_fresh=has_book,
+            cur_bb=cur_bb,
+            cur_ba=cur_ba,
+            cur_bsz=cur_bsz,
+            cur_asz=cur_asz,
+            tol_tick_25=tol_tick_25,
+            queue_ahead_fraction=arm.queue_ahead_fraction,
+            previous=previous,
+        )
+        alo_rejected += rejected
 
     def handle_trade(ts_ms: int, tr_side: str, tr_px: float, tr_sz: float) -> None:
         nonlocal bid_ord, ask_ord
@@ -1195,11 +1188,7 @@ def simulate_prepared_arm(
             cur_ts, cur_bb, cur_bsz, cur_ba, cur_asz = ts, c2, c3, c4, c5
             has_book = True
             total_book_ticks += 1
-            activate_arrivals(ts)
-            if bid_ord is not None and bid_ord.activated and abs(bid_ord.price - cur_bb) <= tol_tick_25 and cur_bsz < bid_ord.queue_ahead:
-                bid_ord.queue_ahead = cur_bsz
-            if ask_ord is not None and ask_ord.activated and abs(ask_ord.price - cur_ba) <= tol_tick_25 and cur_asz < ask_ord.queue_ahead:
-                ask_ord.queue_ahead = cur_asz
+            activate_arrivals(ts, (prev_ts, prev_bb, prev_bsz, prev_ba, prev_asz) if has_prev_book else None)
 
             if infer_bd and has_prev_book and 0 < (ts - prev_ts) <= 2_000:
                 if cur_bb > prev_ba + tol_tick_10:

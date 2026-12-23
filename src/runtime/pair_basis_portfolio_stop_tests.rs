@@ -1,5 +1,166 @@
 use super::*;
 
+#[path = "pair_basis_portfolio_stop_matrix_tests.rs"]
+mod matrix;
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_38_stalled_entropy_does_not_starve_unrelated_arcus_cancels() {
+    let shared = Arc::new(SharedVenueFenceBook {
+        blocked_cancel: Some("entropy"),
+        ..Default::default()
+    });
+    let (mut coords, ports): (Vec<_>, Vec<_>) = build_38_slot_portfolio(shared)
+        .into_iter()
+        .map(|(c, p, h)| (c, (p.sim, h.sim)))
+        .unzip();
+    for (p, h) in &ports[..15] {
+        p.set_position(d("0.10"));
+        h.set_position(d("-0.10"));
+    }
+    let stop = reconcile::shutdown_and_verify_portfolio(&mut coords, None, || T0);
+    tokio::pin!(stop);
+    // A never-returning cancel on the first pair must not delay independent venues.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut stop)
+            .await
+            .is_err()
+    );
+    for (p, h) in &ports[15..] {
+        assert_eq!(p.cancel_calls(), 1);
+        assert_eq!(h.cancel_calls(), 1);
+        assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+    }
+    let (reports, errors) = stop.await;
+    assert_eq!(errors.len(), 15);
+    for (p, h) in &ports[..15] {
+        assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+        assert_eq!((p.position(), h.position()), (d("0.10"), d("-0.10")));
+    }
+    for (idx, report) in reports.iter().enumerate() {
+        assert_eq!(report.clean_shutdown_verified, idx >= 15);
+    }
+}
+
+#[derive(Clone)]
+struct HangingVenuePort {
+    inner: FenceCoalescingPort,
+    hang_venue: &'static str,
+}
+
+#[async_trait]
+impl VenuePort for HangingVenuePort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.inner.spec()
+    }
+    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
+        self.inner.fetch_book(now_ms).await
+    }
+    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
+        if self.spec().venue.as_str() == self.hang_venue {
+            std::future::pending::<()>().await;
+        }
+        self.inner.fetch_account(now_ms).await
+    }
+    async fn fetch_account_since(&self, now_ms: u64, fence: Instant) -> Result<VenueAccountState> {
+        if self.spec().venue.as_str() == self.hang_venue {
+            std::future::pending::<()>().await;
+        }
+        self.inner.fetch_account_since(now_ms, fence).await
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        if self.spec().venue.as_str() == self.hang_venue {
+            std::future::pending::<()>().await;
+        }
+        self.inner.cancel_all().await
+    }
+    async fn cancel_all_since(&self, now_ms: u64, fence: Instant) -> Result<usize> {
+        if self.spec().venue.as_str() == self.hang_venue {
+            std::future::pending::<()>().await;
+        }
+        self.inner.cancel_all_since(now_ms, fence).await
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        self.inner.submit_order(req).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_38_hung_entropy_cancel_and_account_still_flattens_arcus_xyz() {
+    let shared = Arc::new(SharedVenueFenceBook::default());
+    let mut coords = Vec::new();
+    let mut ports = Vec::new();
+    for (base, p, h) in build_38_slot_portfolio(shared) {
+        p.sim.set_position(d("0.10"));
+        h.sim.set_position(d("-0.10"));
+        ports.push((p.sim.clone(), h.sim.clone()));
+        let wrap = |port| HangingVenuePort {
+            inner: port,
+            hang_venue: "entropy",
+        };
+        coords.push(
+            PairBasisCoordinator::new(
+                base.config().clone(),
+                wrap(p),
+                wrap(h),
+                1000.0,
+                utc_day_from_ms(T0),
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let (reports, errors) =
+        reconcile::shutdown_and_verify_portfolio(&mut coords, None, || T0 + 100).await;
+    assert_eq!(errors.len(), 15);
+    for (idx, (p, h)) in ports.iter().enumerate() {
+        if idx < 15 {
+            assert!(!reports[idx].clean_shutdown_verified);
+            assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+        } else {
+            assert!(reports[idx].clean_shutdown_verified);
+            assert_eq!(p.submitted_orders().len(), 1);
+            assert_eq!(h.submitted_orders().len(), 1);
+            assert!(p.position().is_zero() && h.position().is_zero());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_38_delayed_entry_after_sigterm_still_flattens_healthy_slots() {
+    let shared = Arc::new(SharedVenueFenceBook::default());
+    let (mut coords, ports): (Vec<_>, Vec<_>) = build_38_slot_portfolio(shared)
+        .into_iter()
+        .map(|(c, p, h)| {
+            p.sim.set_book(mk_book(T0 + 12_000, "100.00", "100.02"));
+            h.sim.set_book(mk_book(T0 + 12_000, "100.00", "100.02"));
+            p.sim.set_position(d("0.10"));
+            h.sim.set_position(d("-0.10"));
+            (c, (p.sim, h.sim))
+        })
+        .unzip();
+    // Simulate a 12s in-flight main-loop stall after SIGTERM before entering shutdown.
+    let sigterm_at = crate::strategy::pair_basis::ShutdownBudget::mono_now();
+    tokio::time::advance(Duration::from_secs(12)).await;
+    let (reports, errors) = reconcile::shutdown_and_verify_portfolio_since(
+        &mut coords,
+        None,
+        || T0 + 12_100,
+        sigterm_at,
+        None,
+    )
+    .await;
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    for (idx, (p, h)) in ports.iter().enumerate() {
+        assert!(
+            reports[idx].clean_shutdown_verified,
+            "slot {idx} failed clean shutdown after delayed SIGTERM entry"
+        );
+        assert_eq!(p.submitted_orders().len(), 1);
+        assert_eq!(h.submitted_orders().len(), 1);
+        assert!(p.position().is_zero() && h.position().is_zero());
+    }
+}
+
 #[tokio::test]
 async fn shutdown_38_slots_one_or_all_unknown_receipts_and_expired_window() {
     // Sweep both venue families, including the first Arcus order followed
@@ -110,8 +271,8 @@ struct FairnessLeg {
     sim: SimVenuePort,
     idx: usize,
     is_primary: bool,
-    delay_first_book_ms: u64,
-    delayed: std::sync::atomic::AtomicBool,
+    book_delay_ms: u64,
+    delays_left: Arc<AtomicUsize>,
     wire_order: Arc<Mutex<Vec<usize>>>,
     shutdown_on_idx: usize,
     shutdown: ShutdownLatch,
@@ -124,11 +285,15 @@ impl VenuePort for FairnessLeg {
     }
     async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
         if self.is_primary
-            && self.delay_first_book_ms > 0
+            && !self.shutdown.is_triggered()
+            && self.book_delay_ms > 0
             && !self.sim.position().is_zero()
-            && !self.delayed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            && self
+                .delays_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         {
-            tokio::time::sleep(Duration::from_millis(self.delay_first_book_ms)).await;
+            tokio::time::sleep(Duration::from_millis(self.book_delay_ms)).await;
         }
         let mut b = self.sim.fetch_book(now).await?;
         b.source_ms = now;
@@ -171,12 +336,57 @@ impl VenuePort for FairnessLeg {
 
 #[tokio::test]
 async fn reconcile_due_slot_retains_turn_after_local_cancel() -> Result<()> {
+    run_due_slots(2, 1..2, 1, &[0, 1]).await
+}
+
+#[tokio::test]
+async fn repeated_slow_held_slots_do_not_starve_healthy_exits() -> Result<()> {
+    run_due_slots(2, 0..1, 3, &[1]).await?;
+    run_due_slots(38, 0..3, 3, &[3]).await
+}
+
+#[test]
+fn all_slow_slots_each_get_one_retry_per_pass() {
+    let coords: Vec<_> = build_38_slot_portfolio(Arc::default())
+        .into_iter()
+        .map(|(c, _, _)| c)
+        .collect();
+    let mut pass = telemetry::SlotPass::new(coords.len());
+    for _ in 0..2 {
+        let mut visits = vec![0; coords.len()];
+        while let Some(idx) = pass
+            .order(&coords, T0, &mut fx_one)
+            .into_iter()
+            .find(|&i| !pass.visited(i))
+        {
+            assert!(visits[idx] < 2);
+            if visits[idx] == 1 {
+                assert!(!visits.contains(&0));
+            }
+            visits[idx] += 1;
+            pass.visit(idx);
+            pass.defer_once(idx);
+        }
+        assert_eq!(visits, vec![2; 38]);
+        pass.reset();
+    }
+}
+
+async fn run_due_slots(
+    count: usize,
+    slow: std::ops::Range<usize>,
+    repeats: usize,
+    expected: &[usize],
+) -> Result<()> {
     let shutdown = ShutdownLatch::new();
     let wire_order = Arc::new(Mutex::new(Vec::new()));
+    let delays: Vec<_> = (0..count)
+        .map(|_| Arc::new(AtomicUsize::new(repeats)))
+        .collect();
     let mut pairs = Vec::new();
     for (idx, (coord, p, h)) in build_38_slot_portfolio(Arc::default())
         .into_iter()
-        .take(2)
+        .take(count)
         .enumerate()
     {
         let mut cfg = coord.config().clone();
@@ -187,7 +397,7 @@ async fn reconcile_due_slot_retains_turn_after_local_cancel() -> Result<()> {
             if idx == 0 { "100.035" } else { "100.025" },
         ));
         h.sim.set_book(mk_book(T0, "99.99", "100.00"));
-        if idx == 0 {
+        if expected.len() > 1 && idx == 0 {
             p.sim
                 .push_outcome(SimOrderOutcome::Reject("post_only_reject".into()));
         }
@@ -195,10 +405,14 @@ async fn reconcile_due_slot_retains_turn_after_local_cancel() -> Result<()> {
             sim,
             idx,
             is_primary,
-            delay_first_book_ms: if idx == 1 && is_primary { 55 } else { 0 },
-            delayed: std::sync::atomic::AtomicBool::new(false),
+            book_delay_ms: if is_primary && slow.contains(&idx) {
+                200
+            } else {
+                0
+            },
+            delays_left: delays[idx].clone(),
             wire_order: wire_order.clone(),
-            shutdown_on_idx: 1,
+            shutdown_on_idx: *expected.last().unwrap(),
             shutdown: shutdown.clone(),
         };
         pairs.push((cfg, mk(p.sim, true), mk(h.sim, false)));
@@ -207,15 +421,17 @@ async fn reconcile_due_slot_retains_turn_after_local_cancel() -> Result<()> {
     let opts = PairBasisRunOptions {
         state_dir: dir.clone(),
         confirm_live_canary: true,
-        poll_ms: 5,
-        reconcile_interval_ms: 40,
-        max_duration_secs: Some(3),
+        // Positions appear at the first sweep. Finish one flat pass and sleep
+        // until then, so a partial second flat pass cannot skip a slow slot.
+        poll_ms: 200,
+        reconcile_interval_ms: 150,
+        max_duration_secs: Some(5),
         ..Default::default()
     };
     let report = run_guarded_portfolio_loop_with_drain(
         "fair_due",
         PortfolioRiskCaps {
-            portfolio_max_notional_usd: 500.0,
+            portfolio_max_notional_usd: 5000.0,
             max_venue_margin_util: 0.9,
             max_venue_leverage: 2.0,
         },
@@ -230,7 +446,14 @@ async fn reconcile_due_slot_retains_turn_after_local_cancel() -> Result<()> {
     let report = report?;
     assert_eq!(report.stop_reason, "shutdown_signal");
     assert!(report.all_clean_shutdown_verified);
-    assert_eq!(*wire_order.lock().unwrap(), vec![0, 1]);
+    assert_eq!(*wire_order.lock().unwrap(), expected);
+    for idx in slow {
+        assert_eq!(
+            delays[idx].load(Ordering::SeqCst),
+            repeats - 1,
+            "slot {idx}"
+        );
+    }
     Ok(())
 }
 
@@ -272,8 +495,8 @@ async fn urgent_reservice_preserves_visited_for_trailing_slots() -> Result<()> {
             sim,
             idx,
             is_primary,
-            delay_first_book_ms: 0,
-            delayed: std::sync::atomic::AtomicBool::new(false),
+            book_delay_ms: 0,
+            delays_left: Arc::new(AtomicUsize::new(1)),
             wire_order: wire_order.clone(),
             shutdown_on_idx: 2,
             shutdown: shutdown.clone(),
@@ -284,7 +507,8 @@ async fn urgent_reservice_preserves_visited_for_trailing_slots() -> Result<()> {
     let opts = PairBasisRunOptions {
         state_dir: dir.clone(),
         confirm_live_canary: true,
-        poll_ms: 5,
+        // Start the held pass at slot zero after the first account sweep.
+        poll_ms: 100,
         reconcile_interval_ms: 50,
         max_duration_secs: Some(3),
         ..Default::default()

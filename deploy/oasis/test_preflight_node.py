@@ -1703,12 +1703,45 @@ ExecStart=/opt/aleph-tx/current/bin/arcus_xyz_basis --canary {etc}/arcus_xyz_bas
                 {(v["code"], v.get("unit"), v.get("path")) for v in rep_noexec["violations"]},
             )
 
-            # Once executable, release_executables passes (Python script monitor.py does not require +x).
+            # Root-only 0700 binary must also fail closed (aleph-tx/aleph-tx-trader cannot execute it).
+            shadow_bin.chmod(0o700)
+            rep_root_only = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, release_dir=rel
+            )
+            self.assertFalse(rep_root_only["passed"])
+            self.assertIn(
+                ("non_executable_release_binary", "aleph-tx-track03-shadow.service", "bin/track01_track02_shadow"),
+                {(v["code"], v.get("unit"), v.get("path")) for v in rep_root_only["violations"]},
+            )
+
+            # Once world-executable (0755), release_executables passes (Python script monitor.py does not require +x).
             shadow_bin.chmod(0o755)
             rep_ok = preflight_node.run_preflight_node(
                 etc_dir=etc, systemd_dir=sysd, release_dir=rel
             )
             self.assertTrue(rep_ok["passed"], rep_ok["violations"])
+
+            # Capture units (aleph-perp-capture-*.service) must also be audited by run_preflight_node,
+            # and broken unit symlinks must not be misclassified as dormant_units.
+            (sysd / "aleph-perp-capture-rwa.service").write_text(
+                "[Service]\n"
+                "ExecStart=/usr/bin/python3 /opt/aleph-tx/current/scripts/perp_rolling_runner.py --stream-name rwa\n",
+                encoding="utf-8",
+            )
+            (sysd / "aleph-tx-broken.service").symlink_to(sysd / "missing.service")
+            rep_capture = preflight_node.run_preflight_node(
+                etc_dir=etc, systemd_dir=sysd, release_dir=rel
+            )
+            self.assertFalse(rep_capture["passed"])
+            self.assertIn(
+                ("missing_release_binary", "aleph-perp-capture-rwa.service", "scripts/perp_rolling_runner.py"),
+                {(v["code"], v.get("unit"), v.get("path")) for v in rep_capture["violations"]},
+            )
+            self.assertIn(
+                ("broken_systemd_unit_symlink", "aleph-tx-broken.service", None),
+                {(v["code"], v.get("unit"), v.get("path")) for v in rep_capture["violations"]},
+            )
+            self.assertNotIn("aleph-tx-broken.service", rep_capture["scanned"]["dormant_units"])
 
 
 if __name__ == "__main__":

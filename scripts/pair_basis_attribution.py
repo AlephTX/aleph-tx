@@ -291,7 +291,8 @@ def _report(bundle: dict, total: Totals) -> dict:
         gaps.add("empty_orders")
     if counts["statement_fills"] != counts["filled_legs"]:
         gaps.add("incomplete_statement_fills")
-    if counts["unused_sequence_numbers"] and bundle.get("sequence_gaps_verified") is not True:
+    holes = counts["unused_sequence_numbers"] or counts["unlogged_reductions"]
+    if holes and bundle.get("sequence_gaps_verified") is not True:
         gaps.add("unverified_sequence_gap")
     initial, change, adjustment = _equity(bundle, total)
     if not bundle.get("account") or bundle["account"].get("native_ledger_verified") is not True:

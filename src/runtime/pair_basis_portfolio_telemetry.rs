@@ -110,6 +110,61 @@ where
     net_bp.is_finite().then_some(net_bp)
 }
 
+/// Preserve progress through account sweeps. An interrupted slot gets
+/// one retry behind peers of the same class, never ahead of a residual.
+/// A second timeout ends its turn so a whole slow class cannot block the rest.
+pub(super) struct SlotPass {
+    visited: Vec<bool>,
+    deferred: Vec<bool>,
+}
+
+impl SlotPass {
+    pub(super) fn new(n: usize) -> Self {
+        Self {
+            visited: vec![false; n],
+            deferred: vec![false; n],
+        }
+    }
+    pub(super) fn visited(&self, idx: usize) -> bool {
+        self.visited[idx]
+    }
+    pub(super) fn visit(&mut self, idx: usize) {
+        self.visited[idx] = true;
+    }
+    pub(super) fn defer_once(&mut self, idx: usize) {
+        if !self.deferred[idx] {
+            self.visited[idx] = false;
+            self.deferred[idx] = true;
+        }
+    }
+    pub(super) fn reset(&mut self) {
+        self.visited.fill(false);
+        self.deferred.fill(false);
+    }
+    pub(super) fn order<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        now_ms: u64,
+        fx: &mut impl FnMut(&str, &str, u64) -> Option<FxQuote>,
+    ) -> Vec<usize> {
+        let mut order = prioritize_slot_indices(coords, now_ms, fx);
+        if self.deferred.contains(&true) {
+            order.sort_by_key(|&idx| {
+                let c = &coords[idx];
+                if c.confirmed_unplanned_residual_since_ms().is_some() {
+                    (0, false)
+                } else {
+                    (
+                        if c.has_open_position() { 1 } else { 2 },
+                        self.deferred[idx],
+                    )
+                }
+            });
+        }
+        order
+    }
+}
+
 /// Rank portfolio slots for execution priority on each decision tick (zero extra network calls):
 /// 1. Slots holding a **confirmed** unplanned single-leg residual ALWAYS run first (earliest
 ///    `unplanned_residual_since_ms` first, then config order) so `EmergencyReduceLeg` executes

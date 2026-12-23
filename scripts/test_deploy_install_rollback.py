@@ -281,11 +281,13 @@ else:
             ):
                 (good_dir / "systemd" / legacy_trading).write_text(
                     f"[Unit]\nDescription=legacy {legacy_trading}\n"
-                    "[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
+                    "[Service]\nExecStart=/opt/aleph-tx/current/bin/lighter_inventory_mm\n",
                     encoding="utf-8",
                 )
             (good_dir / ".verified").write_text(good_rel + "\n", encoding="utf-8")
             self._seed_early_payload(good_dir)
+            # This pre-manifest archive retains the host's newer script consumers.
+            self._seed_retained_scripts(good_dir)
             (good_dir / "release.json").write_text(json.dumps({"id": good_rel}) + "\n", encoding="utf-8")
             (p["opt_root"] / "current").symlink_to(good_dir)
 
@@ -309,6 +311,7 @@ else:
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("stale status release.id=20261202-aaaaaaaaaaaa", proc.stderr)
+            self.assertNotIn("missing_release_binary", proc.stderr)
             self.assertEqual((p["opt_root"] / "current").resolve(), good_dir.resolve())
 
             # Install a valid newer release so we have two verified releases, plus a newer .staging dir.
@@ -415,10 +418,15 @@ else:
             self.assertEqual(rb_explicit_ok.returncode, 0, msg=rb_explicit_ok.stderr)
             self.assertIn(f"target={good_dir}", rb_explicit_ok.stdout)
 
+    def _seed_retained_scripts(self, rel_dir: Path) -> None:
+        (rel_dir / "scripts").mkdir()
+        for name in ("alerts.py", "scripts/flywheel_sync.py", "scripts/perp_rolling_runner.py"):
+            (rel_dir / name).write_text("# mock\n")
+
     def _seed_early_payload(self, rel_dir: Path) -> None:
         (rel_dir / "bin").mkdir(parents=True, exist_ok=True)
         for name in ("feeder-app", "perp-capture", "cross_venue", "lighter_inventory_mm"):
-            (rel_dir / "bin" / name).write_bytes(b"#!/bin/sh\n")
+            _make_exe(rel_dir / "bin" / name, "#!/bin/sh\n")
         (rel_dir / "lib").mkdir(parents=True, exist_ok=True)
         (rel_dir / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
 
@@ -1339,8 +1347,10 @@ sys.exit(0)
                     "[Service]\nExecStart=/opt/aleph-tx/current/bin/pair_basis\n",
                     encoding="utf-8",
                 )
-            for folder in ("bin", "lib"):
+            # The retained capture unit still consumes the release's Python runner.
+            for folder in ("bin", "lib", "scripts"):
                 shutil.copytree(dir_a / folder, dir_leg / folder)
+            shutil.copy2(dir_a / "alerts.py", dir_leg / "alerts.py")
             shutil.copy2(dir_a / "SHA256SUMS", dir_leg / "SHA256SUMS")
             (dir_leg / "release.json").write_text(json.dumps({"id": r_leg}) + "\n", encoding="utf-8")
             (dir_leg / ".verified").write_text(r_leg + "\n", encoding="utf-8")
@@ -1872,6 +1882,14 @@ sys.exit(0)
                 (pc["opt_root"] / "current").symlink_to(dir_m)
 
                 r_new = "20261207-111111111111"
+                # Trading masks leave the capture, alert and flywheel consumers active.
+                missing = self._install(pc, env_c, r_new, sha="1")
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("missing_release_binary", missing.stderr)
+                self.assertIn("scripts/perp_rolling_runner.py", missing.stderr)
+                self.assertEqual((pc["opt_root"] / "current").resolve(), dir_m.resolve())
+                self.assertFalse((pc["opt_root"] / ".pending_rollback").exists())
+                self._seed_retained_scripts(dir_m)
                 up_masked = self._install(pc, env_c, r_new, sha="1")
                 self.assertEqual(up_masked.returncode, 0, up_masked.stderr)
                 self.assertEqual((pc["opt_root"] / "current").resolve().name, r_new)
@@ -1998,7 +2016,7 @@ sys.exit(0)
             self.assertEqual(run_verify().returncode, 0)
             (early_dir / "bin" / "feeder-app").unlink()
             self.assertNotEqual(run_verify().returncode, 0)
-            (early_dir / "bin" / "feeder-app").write_bytes(b"#!/bin/sh\n")
+            _make_exe(early_dir / "bin" / "feeder-app", "#!/bin/sh\n")
             (early_dir / "lib" / "lighter-signer-linux-amd64.so").unlink()
             self.assertNotEqual(run_verify().returncode, 0)
             (early_dir / "lib" / "lighter-signer-linux-amd64.so").write_bytes(b"ELF")
@@ -2015,6 +2033,79 @@ sys.exit(0)
             self.assertNotEqual(run_verify().returncode, 0)
             space_bin.unlink()
             self.assertEqual(run_verify().returncode, 0)
+
+    def test_rollback_validates_effective_units_before_any_mutation(self) -> None:
+        with exec_safe_tempdir() as tmp:
+            p = self._prepare_fixture(Path(tmp))
+            mode = Path(tmp) / "mode.txt"
+            mode.write_text("ok")
+            env = self._base_env(p, mode)
+            env["ALEPH_RUN_PREFLIGHT_CHECK"] = "1"
+            (p["etc_dir"] / "feeder.toml").write_text("[symbols]\n")
+            older, latest = "20261203-bbbbbbbbbbbb", "20261204-ffffffffffff"
+            self.assertEqual(self._install(p, env, older).returncode, 0)
+            _make_exe(p["repo"] / "target/release/track01_track02_shadow", "#!/bin/sh\nexit 0\n")
+            root, units = p["opt_root"], p["systemd_dir"]
+            target = root / "releases" / older
+            retained = units / "aleph-tx-track03-shadow.service"
+            command = "[Service]\nExecStart=/opt/aleph-tx/current/bin/track01_track02_shadow\n"
+            retained.write_text(command)
+            # Same-version checks and new installations must both preserve the only
+            # usable pointer if the fallback lacks a host consumer's executable.
+            for release in (older, latest):
+                result = self._install(p, env, release)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing_release_binary", result.stderr)
+                self.assertEqual((root / "current").resolve(), target.resolve())
+                self.assertFalse((root / ".pending_rollback").exists())
+            retained.unlink()
+            self.assertEqual(self._install(p, env, latest).returncode, 0)
+            rollback = ["bash", str(root / "current" / "rollback.sh")]
+            marker = root / ".pending_rollback"
+            marker.write_text(f"{older}\n{latest}\n")
+            log = Path(tmp) / "writes"
+            ctl = p["fake_bin"] / "systemctl"
+            _make_exe(ctl, ctl.read_text().replace(
+                "args = sys.argv[1:]",
+                "args = sys.argv[1:]\nif args[0] in ('daemon-reload', 'restart', 'enable'): "
+                f"pathlib.Path({str(log)!r}).touch()",
+            ))
+
+            def snapshot():
+                return (
+                    os.readlink(root / "current"),
+                    {f.name: f.read_bytes() for f in root.glob(".*") if f.is_file() and "lock" not in f.name},
+                    {f.name: (f.read_bytes(), f.stat().st_ino) for f in units.glob("*") if f.is_file()},
+                )
+
+            def rejected(code):
+                before = snapshot()
+                for flags in (["--dry-run"], []):
+                    result = subprocess.run(rollback + flags + [older], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(code, result.stderr)
+                    self.assertEqual(snapshot(), before)
+                    self.assertFalse(log.exists())
+
+            binary = target / "bin/pair_basis"
+            binary.chmod(0o644)
+            rejected("non_executable_release_binary")
+            binary.chmod(0o755)
+            retained.write_text(command)
+            rejected("missing_release_binary")
+            retained.write_text("[Unit]\nConditionPathExists=" + str(Path(tmp) / "absent") + "\n" + command)
+            dropins = units / "aleph-tx-monitor.service.d"
+            dropins.mkdir()
+            override = dropins / "override.conf"
+            override.write_text("[Service]\nExecStart=\n" + command)
+            rejected("missing_release_binary")
+            override.unlink()
+            dry = subprocess.run(rollback + ["--dry-run", older], env=env, capture_output=True)
+            self.assertEqual(dry.returncode, 0)
+            self.assertFalse(log.exists())
+            self.assertEqual(subprocess.run(rollback + [older], env=env, capture_output=True).returncode, 0)
+            self.assertEqual((root / "current").resolve(), target.resolve())
+            self.assertTrue(log.exists())
 
     def test_install_rolls_back_when_active_unit_missing_optional_release_binary(self) -> None:
         with exec_safe_tempdir() as tmp:

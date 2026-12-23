@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import signal
 import stat
 import sys
@@ -252,6 +253,24 @@ with gzip.open(out_path, "wt", encoding="utf-8") as fh:
                 repo_root / "deploy" / "oasis" / f"aleph-perp-capture-{stream}.service"
             ).read_text(encoding="utf-8")
             self.assertIn("TimeoutStopSec=120", unit_txt)
+
+    def test_tokyo_funding_schedule_matches_shutdown_pressure_model(self) -> None:
+        """A larger market set or faster cadence requires a new capacity run."""
+        oasis = Path(__file__).resolve().parents[1] / "deploy" / "oasis"
+        opt_in = "Environment=ALEPH_SPREAD_FUNDING_HISTORY=1"
+        for stream, hl, arcus in (("rwa", 25, 18), ("crypto", 3, 3)):
+            text = (oasis / f"aleph-perp-capture-{stream}.service").read_text()
+            self.assertIn(opt_in, text.splitlines())
+            lines = text.replace("\\\n", " ").splitlines()
+            cmd = shlex.split(next(line for line in lines if line.startswith("ExecStart=")))
+            args = cmd[cmd.index("--") + 1:]
+            for flag, bound in (("-hyperliquid", hl), ("-arcus-ws", arcus)):
+                self.assertEqual(args.count(flag), 1)
+                self.assertLessEqual(len(args[args.index(flag) + 1].split(",")), bound)
+            for flag in ("-hl-funding-interval", "-arcus-funding-interval"):
+                self.assertEqual(args.count(flag), 1)
+                self.assertEqual(args[args.index(flag) + 1], "5m")
+        self.assertNotIn(opt_in, (oasis / "aleph-perp-capture-bulk.service").read_text())
 
     def test_backfill_quarantine_is_stream_scoped_and_ignores_concurrent_manifest(self) -> None:
         from perp_rolling_runner import WINDOW_RE, backfill_missing_quarantine_manifests

@@ -8,13 +8,34 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _research_test_fixtures import healthy_metrics
 from pair_basis_comparison import DAY_MS, _calendar, _regime, compare_exit_paths
 from pair_basis_evidence import digest
-from pair_basis_forward import ATTACKS, evaluate_forward, validate_registration
+from pair_basis_forward import evaluate_forward, validate_registration
+from quant_breaker_suite import BreakerThresholds, run_breaker_suite
 
 FIRST = 1_797_811_200_000  # whole UTC day
 LAST = FIRST + 40 * DAY_MS
-TAPE = "a" * 64
+
+
+def policy(queue):
+    return {"family": "exit", "queue": queue, "parameters": {"entry_z": "2", "half_life": 300}}
+
+
+def pressure_input(queue):
+    data = healthy_metrics(with_duration=True)
+    data["pair_basis_policy"] = policy(queue)
+    fingerprint = digest(data["pair_basis_policy"])
+    for row in data["windows"]:
+        row["policy_digest"] = fingerprint
+    for v in [*data["param_neighborhood"], *data["latency_cohorts"].values()]:
+        for row in v["windows"]:
+            row["base_policy_digest"] = fingerprint
+    return data
+
+
+WINDOWS = {r["window_id"].lower(): r["tape_sha256"] for r in healthy_metrics()["windows"]}
+TAPE = digest({"windows": WINDOWS})
 
 
 def comparison(n=2):
@@ -95,6 +116,10 @@ def portfolio(improved, trace="2"):
         "cutoff_ms": LAST,
         "tape_digest": TAPE,
         "opening_equity_usd": "1000",
+        "gross_cash_usd": "81" if improved else "41",
+        "fees_usd": "1",
+        "funding_usd": "0",
+        "inventory_change_usd": "0",
         "ending_equity_usd": "1080" if improved else "1040",
         "causal_verified": True,
         "coverage_complete": True,
@@ -153,7 +178,7 @@ def registration():
         "calibration_digest": "c" * 64,
         "slot_map": mapping,
         "slot_map_digest": digest(mapping),
-        "allowed_windows": ["w80"],
+        "allowed_windows": sorted(WINDOWS),
         "consumed_windows": ["w79"],
         "start_ms": FIRST,
         "cutoff_ms": LAST,
@@ -171,8 +196,8 @@ def registration():
         "slot_count": 2,
         "seed": 0,
         "scenarios": {
-            "a": {"queue": "zero_ahead", "policy_digest": "f" * 64},
-            "b": {"queue": "visible_ahead", "policy_digest": "e" * 64},
+            "a": {"queue": "zero_ahead", "policy_digest": digest(policy("zero_ahead"))},
+            "b": {"queue": "visible_ahead", "policy_digest": digest(policy("visible_ahead"))},
         },
     }
 
@@ -186,7 +211,7 @@ def experiment():
         "synthetic": False,
         "safety_incident": False,
         "tape_digest": TAPE,
-        "windows": ["w80"],
+        "windows": sorted(WINDOWS),
         "scenarios": {
             k: {
                 "policy_digest": cfg["policy_digest"],
@@ -197,28 +222,7 @@ def experiment():
                 "paired": comparison(),
                 "portfolio_A": portfolio(False, "1"),
                 "portfolio_B": portfolio(True),
-                "breaker": {
-                    "schema": "alephtx_quant_breaker_report_v1",
-                    "family": m["family"],
-                    "windows": list(m["allowed_windows"]),
-                    "tape_digest": TAPE,
-                    "policy_digest": cfg["policy_digest"],
-                    "queue": cfg["queue"],
-                    "strict": True,
-                    "coverage_sufficient_10h": True,
-                    "window_tape_binding_required": True,
-                    "summary": {
-                        "funding_evidence_complete": True,
-                        "coverage_sufficient_10h": True,
-                        "attacks_killed": 0,
-                        "attacks_passed": 5,
-                        "attacks_not_evaluated": 0,
-                    },
-                    "attacks": {a: {"attack": a, "status": "SURVIVED", "passed": True} for a in ATTACKS},
-                    "verdict": "SURVIVED",
-                    "killed_attacks": [],
-                    "not_evaluated_attacks": [],
-                },
+                "breaker": run_breaker_suite(pressure_input(cfg["queue"]), thresholds=BreakerThresholds(strict=True)),
             }
             for k, cfg in m["scenarios"].items()
         },
@@ -332,6 +336,27 @@ class PairBasisComparisonTests(unittest.TestCase):
 
 
 class PairBasisForwardTests(unittest.TestCase):
+    def test_both_arms_require_all_cash_components_and_consistent_gross_peak(self):
+        fields = ("gross_cash_usd", "fees_usd", "funding_usd", "inventory_change_usd")
+        for arm in ("portfolio_A", "portfolio_B"):
+            for mask in range(1, 16):
+                with self.subTest(arm=arm, missing=mask):
+                    data = experiment()
+                    target = data["evidence"]["scenarios"]["a"][arm]
+                    for index, field in enumerate(fields):
+                        if mask & (1 << index):
+                            del target[field]
+                    report = checked(data)
+                    self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                    self.assertIn("missing_cash_components", report["reasons"])
+            for field in ("ending_open_notional_usd", "peak_net_exposure_usd"):
+                with self.subTest(arm=arm, field=field):
+                    data = experiment()
+                    data["evidence"]["scenarios"]["a"][arm][field] = "201"
+                    report = checked(data)
+                    self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                    self.assertIn("inconsistent_risk", report["reasons"])
+
     def test_explicit_contradictions_override_complete_even_after_replication(self):
         for level, patch in (
             ("evidence", {"synthetic": True}),
@@ -460,7 +485,7 @@ class PairBasisForwardTests(unittest.TestCase):
         self.assertIn("day_or_slot_concentration", checked(data)["reasons"])
         for case in data["evidence"]["scenarios"].values():
             arm = portfolio(False)
-            arm["ending_equity_usd"] = "1080"
+            arm.update(ending_equity_usd="1080", gross_cash_usd="81")
             arm["days"][0].update(net_usd="41", by_slot={"s0": "20.5", "s1": "20.5"})
             case["portfolio_B"] = arm
         report = checked(data)
@@ -486,6 +511,50 @@ class PairBasisForwardTests(unittest.TestCase):
         data["evidence"]["scenarios"]["a"]["portfolio_B"]["days"][1]["day_ms"] = FIRST
         with self.assertRaises(ValueError):
             checked(data)
+
+    def test_per_pair_tapes_match_independent_window_digests(self):
+        data = pressure_input("visible_ahead")
+        variants = [*data["param_neighborhood"], *data["latency_cohorts"].values()]
+        windows = {}
+        for i, row in enumerate(data["windows"]):
+            tapes = {"s0": row["tape_sha256"], "s1": digest({"index": i})}
+            windows[row["window_id"].lower()] = digest(tapes)
+            row["tape_sha256"] = tapes
+            for variant in variants:
+                variant["windows"][i]["tape_sha256"] = dict(reversed(list(tapes.items())))
+        report = run_breaker_suite(data, thresholds=BreakerThresholds(strict=True))
+        self.assertEqual(report["verdict"], "SURVIVED")
+        self.assertEqual(report["tape_digest"], digest({"windows": windows}))
+        variants[0]["windows"][0]["tape_sha256"]["s0"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "variant_tape_mismatch"):
+            run_breaker_suite(data, thresholds=BreakerThresholds(strict=True))
+
+    def test_producer_uses_scored_windows_and_base_policy(self):
+        for target in ("center", "neighbor", "latency", "tape", "parameters", "duplicate"):
+            data = pressure_input("zero_ahead")
+            if target == "center":
+                del data["windows"][0]["policy_digest"]
+            elif target == "neighbor":
+                data["param_neighborhood"][0]["windows"][0]["base_policy_digest"] = "0" * 64
+            elif target == "latency":
+                del data["latency_cohorts"]["10/310"]["windows"][0]["base_policy_digest"]
+            elif target == "tape":
+                data["windows"][0]["tape_sha256"] = "0" * 64
+            elif target == "parameters":
+                data["pair_basis_policy"]["parameters"]["entry_z"] = "3"
+            else:
+                data["windows"][0]["window_id"] = "w02"
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                run_breaker_suite(data, thresholds=BreakerThresholds(strict=True))
+        with self.assertRaises(ValueError):
+            run_breaker_suite(pressure_input("zero_ahead"))
+        data = experiment()
+        self.assertEqual(checked(data)["status"], "REVIEW_READY")
+        report = data["evidence"]["scenarios"]["a"]["breaker"]
+        report["window_tapes"]["w01"] = "0" * 64
+        self.assertIn("breaker_binding_mismatch", checked(data)["reasons"])
+        del report["window_tapes"]
+        self.assertEqual(checked(data)["status"], "INCOMPLETE_EVIDENCE")
 
     def test_breaker_binding_and_extended_risk_margin(self):
         for field, value in (

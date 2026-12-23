@@ -11,11 +11,11 @@ or equity perpetuals, use the depth-aware [paper replay](PERP_RELATIVE_VALUE.md)
 | Lighter Core | Go BBO, depth and private events plus public L2 capture | Native signer on Linux x86-64; REST for the supervised maker, WebSocket-first with REST fallback in the basis and turnover runners | Primary BTC or ETH maker |
 | Lighter Robinhood Chain | Separate public L2, market statistics and trade capture | Native signer on Linux x86-64 (chain `466324`, USDG) | Arcus RWA turnover hedge leg and domain-specific research |
 | Hyperliquid | Go BBO plus public WebSocket and REST L2 capture | REST limit orders, cancellation and order status for the inventory hedge; WebSocket-first with REST fallback in the basis runners; account-level `agentSetAbstraction` writes and `userAbstraction` reads | Native BTC or ETH inventory hedge |
-| Entropy | HIP-3 metadata and `io:SYMBOL` books via both Hyperliquid transports | Hyperliquid WebSocket-first with REST fallback, resolved HIP-3 asset IDs | Offline pair replay |
-| TradeXYZ | HIP-3 metadata and `xyz:SYMBOL` books via both Hyperliquid transports | Hyperliquid WebSocket-first with REST fallback, resolved HIP-3 asset IDs | Offline pair replay |
+| Entropy | HIP-3 metadata and `io:SYMBOL` books via both Hyperliquid transports | Hyperliquid WebSocket-first with REST fallback, resolved HIP-3 asset IDs | Pair replay and HIP-3 basis adapter |
+| TradeXYZ | HIP-3 metadata and `xyz:SYMBOL` books via both Hyperliquid transports | Hyperliquid WebSocket-first with REST fallback, resolved HIP-3 asset IDs | Pair replay and HIP-3 basis adapter |
 | Arcus | Public REST metadata and BBO, REST and WebSocket L2 capture | Standalone signed Ed25519 REST plus private WebSocket writes, order status and fills | Offline pair replay and Arcus-primary live runners |
 | Backpack | Public REST depth snapshot plus sequenced `bookTicker` and `depth` capture | Read-only integration, no live order route | Offline research |
-| BULK | Public REST metadata and BBO, REST and WebSocket L2 capture | Read-only integration | Offline pair replay |
+| BULK | Public REST metadata and BBO, REST and WebSocket L2 capture | Signed IOC in the Pair Basis adapter when configured | Offline pair replay and IOC only |
 | Extended | Public CLOB metadata, sequenced WebSocket L2 and public trades | Read-only capture | Offline maker-first replay |
 | Variational | Public v2 perpetual and swap statistics with source timestamps | Read-only indicative data | Market research |
 
@@ -46,6 +46,57 @@ in isolation. Joint allocation and live reconciliation need a coordinator
 that reserves exposure across all routes. Additional HIP-3 deployers use
 `VenueRegistry::register_hip3`. An independent venue adds its own adapter
 and registry entry. Research capture runs outside the live shared-memory path. [Four-venue recording](PERP_RECORDING.md#four-venue-pair-recordings).
+
+### Replay and recovery evidence
+
+This table separates [public book compilation](../src/capture/feeds.rs),
+[Pair Basis order adapters](../src/runtime/venue_port_live.rs) and the
+specific synthetic checks below. A dash means this review established no
+evidence for that column. Adapter availability grants no trading permission.
+
+| Venue | Book input | Capture replay | Calibrated FIFO | Pair Basis order port | Recovery or rejection check |
+|---|---|---|---|---|---|
+| Lighter Core | Sequenced L2 | Yes | — | — | Go and Rust reject a broken sequence and crossed reconstruction until a fresh snapshot |
+| Lighter Robinhood | Separate L2 | Yes | — | — | Same decoder, separate domain. Core test data only |
+| Hyperliquid | L2 | Yes | — | HL | Shared private cache checks identity and terminal state |
+| Entropy and TradeXYZ | HIP-3 L2 | Yes | — | HL | Partial IOC, late open, reconnect duplicate, client ID conflict |
+| Arcus | REST and WS L2 | Yes | — | Arcus | Synthetic 38-slot stop isolates stalled Entropy cancellation |
+| BULK | REST and WS L2 | Yes | — | IOC only | No passive terminal proof here |
+| Extended | Sequenced L2 | Yes | — | — | Capture drops a broken sequence |
+| Backpack | Public depth | — | — | — | — |
+| Variational | Indicative data | — | — | — | — |
+
+For new domains, record the wire source, visibility clock, level and lot
+units, reset conditions, supported actions and recovery tests separately.
+The [Go feeder](../feeder/exchanges/lighter_book.go) and
+[Rust compiler](../src/capture/feeds.rs) have tests that check the same
+hand-written ladders in `feeder/exchanges/testdata/lighter_book_synthetic.json`.
+The fixture checks reconstructed levels and usability. It does not establish
+network delivery, real fills or parity on other feeds.
+
+### Track 03 replay assumptions
+
+[Shadow replay](../src/runtime/runners/shadow/replay.rs) streams ordered
+JSONL for Tracks 01–03. A requested ledger or persistent daily loss state
+keeps the full parse and clock validation before dispatch. Strategy state
+and reports still use memory.
+
+[Track 03](../src/strategy/track_shadow.rs) and the
+[Python simulations](../scripts/track03_sim_kernel.py) seed queue position
+once. For arrivals strictly between book updates at the same price, use
+the earlier visible size when eligible under that simulator's freshness
+rules. A later absolute size can include a trade whose print is still
+in transit. Only matching prints advance the same-price FIFO. Strict
+trade-through and explicit book-only stress scenarios have separate rules.
+
+With 10 units ahead, one print of 6 and a resulting display of 4 leave
+4 ahead in either arrival order. If 6 units really cancelled ahead
+independently before a separate print of 6, a 2-unit quote could fill
+completely. The current public input cannot prove those cancellations.
+This policy can therefore understate fills. Compare queue assumptions on
+the same development tape before interpreting turnover, fees or markouts.
+Keep feed-specific timing measurements separate from simulated parameters.
+[Pair Basis latency sensitivity](PAIR_BASIS_REPLAY.md) uses a separate clock model.
 
 ## Evaluate and replay
 

@@ -595,3 +595,121 @@ async fn s1_p0_1_receipt_poll_respects_wall_clock_budget_under_slow_responses() 
         t_start.elapsed()
     );
 }
+
+fn reduction() -> VenueOrderReq {
+    VenueOrderReq {
+        client_order_id: "fixture-reduction".into(),
+        is_buy: false,
+        qty: Decimal::ONE,
+        limit_price: Decimal::TEN,
+        tif: OrderTimeInForce::Ioc,
+        reduce_only: true,
+    }
+}
+
+async fn poll_fixture(
+    url: String,
+    req: &VenueOrderReq,
+    backoff: &[u64],
+    budget: Duration,
+) -> vwap::ArcusReceiptPollOutcome {
+    let port = live_arcus_port(&format!("0x{}", "65".repeat(20)), url);
+    vwap::poll_arcus_order_receipt_with_budget(
+        &port.info,
+        &port.account,
+        req,
+        "test-id",
+        port.market.market_id,
+        req.qty,
+        req.limit_price,
+        backoff,
+        budget,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn reduction_counts_each_stale_connection_in_the_receipt_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut read = BufReader::new(socket);
+            let mut line = String::new();
+            read.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /v1/order/test-id?"));
+            loop {
+                line.clear();
+                if read.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            observed.fetch_add(1, Ordering::SeqCst);
+            read.get_mut().shutdown().await.unwrap();
+        }
+    });
+    let mut req = reduction();
+    let polls = [0; vwap::ARCUS_RECEIPT_POLL_BACKOFF_MS.len()];
+    for reduce in [false, true] {
+        req.reduce_only = reduce;
+        let result = poll_fixture(url.clone(), &req, &polls, Duration::from_secs(2)).await;
+        let count = calls.swap(0, Ordering::SeqCst);
+        eprintln!("loopback stale reduce_only={reduce} lookups={count}");
+        assert!(matches!(
+            result,
+            vwap::ArcusReceiptPollOutcome::Uncertain(_)
+        ));
+        assert_eq!(count, if reduce { polls.len() } else { 2 * polls.len() });
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn reduction_needs_matching_terminal_and_stops_on_rate_limit_or_deadline() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let url = mock_status_exchange(move |path, _| {
+        assert_eq!(path, "/v1/order/test-id");
+        let i = observed.fetch_add(1, Ordering::SeqCst);
+        match i {
+            0 => ("404 Not Found", Value::Null),
+            1 => ("429 Too Many Requests", Value::Null),
+            2 => ("408 Request Timeout", Value::Null),
+            _ => (
+                "200 OK",
+                json!({
+                    "orderId":"test-id","clientId":if i==3 {"different"} else {"fixture-reduction"},
+                    "marketId":53,"side":"SELL","status":"FILLED","price":"10",
+                    "originalSize":"1","remainingSize":"0","updatedAt":1_800_000_000_000_000_u64
+                }),
+            ),
+        }
+    })
+    .await;
+    let req = reduction();
+    for (deadline, expected, count) in [
+        (
+            Duration::ZERO,
+            vwap::ArcusReceiptPollOutcome::Uncertain("arcus_receipt_budget_exhausted"),
+            0,
+        ),
+        (
+            Duration::from_secs(2),
+            vwap::ArcusReceiptPollOutcome::Uncertain("arcus_receipt_rate_limited"),
+            2,
+        ),
+        (
+            Duration::from_secs(2),
+            vwap::ArcusReceiptPollOutcome::Terminal(VenueOrderStatus::Filled, Decimal::ONE),
+            5,
+        ),
+    ] {
+        assert_eq!(
+            poll_fixture(url.clone(), &req, &[0; 6], deadline).await,
+            expected
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+    }
+}

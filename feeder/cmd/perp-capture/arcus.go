@@ -203,7 +203,7 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 	return missing
 }
 
-func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.Time, raw []byte, emit func(record) error) error {
+func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.Time, raw []byte, reportRows func(int), emit func(record) error) error {
 	var doc struct {
 		FundingRates []struct {
 			Market      string `json:"market,omitempty"`
@@ -218,6 +218,9 @@ func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.
 		if r.Time <= 0 || r.FundingRate == "" || (r.Market != "" && r.Market != coin) {
 			return fmt.Errorf("invalid Arcus funding rate entry for %s", coin)
 		}
+	}
+	if reportRows != nil {
+		reportRows(len(doc.FundingRates))
 	}
 	payload, err := json.Marshal(struct {
 		Channel  string `json:"channel"`
@@ -261,9 +264,10 @@ func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.
 }
 
 type arcusPollResponse struct {
-	sent     int64
-	received time.Time
-	body     []byte
+	sent       int64
+	received   time.Time
+	body       []byte
+	reportRows func(int)
 }
 
 func fetchArcusPublic(ctx context.Context, client *http.Client, endpoint string, maxBytes int64) (arcusPollResponse, int, error) {
@@ -274,7 +278,9 @@ func fetchArcusPublic(ctx context.Context, client *http.Client, endpoint string,
 	}
 	req.Header.Set("User-Agent", "AlephTX-public-capture/1.0")
 	result.sent = consistentNow().UnixMilli()
-	resp, err := client.Do(req)
+	traced, reportRows := traceEgress(req, "arcus_public")
+	result.reportRows = reportRows
+	resp, err := client.Do(traced)
 	if err != nil {
 		return result, 0, err
 	}
@@ -290,16 +296,30 @@ func fetchArcusPublic(ctx context.Context, client *http.Client, endpoint string,
 	return result, resp.StatusCode, nil
 }
 
+func pollArcusContext(ctx context.Context, source subscription, client *http.Client, emit func(record) error) (int, error) {
+	markets, status, pollErr := fetchArcusPublic(ctx, client, source.url, 4<<20)
+	if pollErr == nil {
+		pollErr = emitArcusMarketContexts(source.coins, markets.sent, markets.received.UnixMilli(), markets.received, markets.body, emit)
+	}
+	return status, pollErr
+}
+
+func pollArcusHistory(ctx context.Context, source subscription, coin string, client *http.Client, emit func(record) error) (int, error) {
+	query := url.Values{"market": {coin}, "limit": {"24"}}
+	rates, status, err := fetchArcusPublic(ctx, client, source.snapshotURL+"?"+query.Encode(), 1<<20)
+	if err == nil {
+		err = emitArcusFundingRates(coin, rates.sent, rates.received.UnixMilli(), rates.received, rates.body, rates.reportRows, emit)
+	}
+	return status, err
+}
+
 func pollArcusFundingAndCtx(ctx context.Context, source subscription, client *http.Client, emit func(record) error) error {
 	ticker := time.NewTicker(source.interval)
 	defer ticker.Stop()
 	for {
 		var writeErr error
 		publish := func(row record) error { writeErr = emit(row); return writeErr }
-		markets, status, pollErr := fetchArcusPublic(ctx, client, source.url, 4<<20)
-		if pollErr == nil {
-			pollErr = emitArcusMarketContexts(source.coins, markets.sent, markets.received.UnixMilli(), markets.received, markets.body, publish)
-		}
+		status, pollErr := pollArcusContext(ctx, source, client, publish)
 		if writeErr != nil {
 			return writeErr
 		}
@@ -320,11 +340,7 @@ func pollArcusFundingAndCtx(ctx context.Context, source subscription, client *ht
 					case <-timer.C:
 					}
 				}
-				query := url.Values{"market": {coin}, "limit": {"24"}}
-				rates, status, err := fetchArcusPublic(ctx, client, source.snapshotURL+"?"+query.Encode(), 1<<20)
-				if err == nil {
-					err = emitArcusFundingRates(coin, rates.sent, rates.received.UnixMilli(), rates.received, rates.body, publish)
-				}
+				status, err := pollArcusHistory(ctx, source, coin, client, publish)
 				if writeErr != nil {
 					return writeErr
 				}

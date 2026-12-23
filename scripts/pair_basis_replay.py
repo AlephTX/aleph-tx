@@ -6,8 +6,9 @@ positions. Outputs are model sensitivities, never authorization to trade.
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, deque
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal, localcontext
@@ -37,21 +38,30 @@ class Root:
     requests: list[int]
 
 
+@dataclass(frozen=True)
+class Latency:
+    arrival_ms: int
+    ack_ms: int
+
+    @classmethod
+    def parse(cls, row: dict) -> Latency:
+        require(isinstance(row, dict) and row.keys() == {"arrival_ms", "ack_ms"})
+        return cls(natural(row["arrival_ms"]), natural(row["ack_ms"]))
+
+
 class Tape:
     def __init__(self, data: dict):
-        require(data["schema"] == "pair_basis_market_tape_v1")
         assert_no_sealed_reference(data)
-        require(
-            set(data)
-            == set(
-                (
-                    "schema origin windows start_ms cutoff_ms entry_end_ms equity_usd gross_limit_usd "
-                    "gross_leverage max_daily_loss_usd max_order_usd arrival_ms ack_ms cancel_ms cooldown_ms "
-                    "max_hold_ms max_book_age_ms max_fx_age_ms max_depeg_bp requests_per_second "
-                    "improve_inside_spread prints_complete slots frames"
-                ).split()
-            )
+        require(data["schema"] in ("pair_basis_market_tape_v1", "pair_basis_market_tape_v2"))
+        shared = data["schema"] == "pair_basis_market_tape_v1"
+        timing = {"arrival_ms", "ack_ms", "cancel_ms"} if shared else {"latency_by_market"}
+        fields = (
+            "schema origin windows start_ms cutoff_ms entry_end_ms equity_usd gross_limit_usd "
+            "gross_leverage max_daily_loss_usd max_order_usd cooldown_ms "
+            "max_hold_ms max_book_age_ms max_fx_age_ms max_depeg_bp requests_per_second "
+            "improve_inside_spread prints_complete slots frames"
         )
+        require(data.keys() == set(fields.split()) | timing)
         require(data["origin"] in ("synthetic", "public_development"))
         self.synthetic = data["origin"] == "synthetic"
         windows = data["windows"]
@@ -68,9 +78,6 @@ class Tape:
         self.leverage = price(data["gross_leverage"])
         self.loss = price(data["max_daily_loss_usd"])
         self.cap = price(data["max_order_usd"])
-        self.latency = natural(data["arrival_ms"])
-        self.ack = natural(data["ack_ms"])
-        self.cancel = natural(data["cancel_ms"])
         self.cooldown = natural(data["cooldown_ms"], zero=True)
         self.hold = natural(data["max_hold_ms"])
         self.entry_age = natural(data["max_book_age_ms"])
@@ -87,6 +94,21 @@ class Tape:
         # A book with multiple consumers would need one shared FIFO pool.
         markets = [c.market for s in self.slots.values() for c in s.contracts]
         require(len(set(markets)) == len(markets), "shared_market")
+        self.latencies: dict[str, dict[str, Latency]] = {}
+        if shared:
+            submit = Latency(natural(data["arrival_ms"]), natural(data["ack_ms"]))
+            cancel = Latency(natural(data["cancel_ms"]), submit.ack_ms)
+            for market in markets:
+                self.latencies[market] = {"post_only": submit, "ioc": submit, "cancel": cancel}
+        else:
+            profiles = data["latency_by_market"]
+            require(isinstance(profiles, dict) and profiles.keys() == set(markets), "latency_coverage")
+            for slot in self.slots.values():
+                for leg, contract in enumerate(slot.contracts):
+                    profile = profiles[contract.market]
+                    actions = {"ioc"} if leg == PRIMARY else {"post_only", "ioc", "cancel"}
+                    require(isinstance(profile, dict) and profile.keys() == actions, "latency_actions")
+                    self.latencies[contract.market] = {k: Latency.parse(v) for k, v in profile.items()}
         self.frames = data["frames"]
         require(isinstance(self.frames, list) and self.frames)
         require(self.frames[0]["ms"] == self.start and self.frames[-1]["ms"] == self.end)
@@ -95,6 +117,8 @@ class Tape:
         if not self.prints:
             self.missing.add("missing_prints")
         prev = self.start - 1
+        # Index by receipt, not exchange time. Late prints can be out of source order.
+        self._prints_by_slot: dict[str, list[tuple[int, dict]]] = {k: [] for k in self.slots}
         settlements = 0
         for row in self.frames:
             ms = natural(row["ms"])
@@ -105,6 +129,9 @@ class Tape:
             require(len(row["poll"]) == len(set(row["poll"])))
             require(set(row["poll"]) <= self.slots.keys() and row["books"].keys() <= self.slots.keys())
             require(ms != self.end or not row["poll"])
+            for trade in row["prints"]:
+                require(isinstance(trade, dict) and trade.get("slot") in self.slots)
+                self._prints_by_slot[trade["slot"]].append((ms, trade))
             if row["funding"]:
                 require(ms > self.start and ms % HOUR == 0)
                 require(row["funding"].keys() <= self.slots.keys())
@@ -120,6 +147,12 @@ class Tape:
                 if k not in {"frames", "origin", "windows", "start_ms", "cutoff_ms", "entry_end_ms"}
             }
         )
+
+    def prints_from(self, slot: str, ms: int) -> Iterator[tuple[int, dict]]:
+        rows = self._prints_by_slot[slot]
+        first = bisect_left(rows, ms, key=lambda row: row[0])
+        for i in range(first, len(rows)):
+            yield rows[i]
 
 
 class Arm:
@@ -161,6 +194,9 @@ class Arm:
             s = self.slots[anchor.slot.name]
             s.cash = s.fees = s.funding = ZERO
             s.initial_mark = s.mark()
+
+    def _delay(self, slot: Slot, leg: int, action: str) -> Latency:
+        return self.t.latencies[slot.contracts[leg].market][action]
 
     def _event(self, ms: int, s: Slot, event: str, **values: Any) -> None:
         self.transitions = digest(dict(previous=self.transitions, ms=ms, slot=s.name, event=event, values=values))
@@ -321,7 +357,8 @@ class Arm:
         self._submit(ms, s, "submitted")
         self._event(ms, s, route, limit=limit, qty=qty, closing=closing, direction=d)
         self.counts["exit_attempts" if closing else "entry_attempts"] += 1
-        self.active = Order(s, closing, d, qty, limits, route, limit, ms, ms + self.t.latency)
+        arrival = ms + self._delay(s, HEDGE, route).arrival_ms
+        self.active = Order(s, closing, d, qty, limits, route, limit, ms, arrival)
         if self.anchor and not self.first_actual:
             if self.first_route != route or ms > self.start:
                 self.gaps.add("first_submission_deferred")
@@ -394,7 +431,7 @@ class Arm:
             return
         o.qty = size
         o.phase = "second"
-        o.due = ms + self.t.latency
+        o.due = ms + self._delay(s, PRIMARY, "ioc").arrival_ms
 
     def _timer(self, o: Order, ms: int) -> None:
         s = o.slot
@@ -411,7 +448,7 @@ class Arm:
         elif o.phase == "cancel":
             s.cancelled.append((o.posted, ms, o.direction, o.limit))
             o.phase = "first_ack"
-            o.due = ms + self.t.ack
+            o.due = ms + self._delay(s, HEDGE, "cancel").ack_ms
         elif o.phase == "resting":
             self._cancel(o, ms)
         else:
@@ -453,13 +490,13 @@ class Arm:
                         self._risk(ms, s, "unmatched_hedge")
                         return
             o.phase = "first_ack" if first else "second_ack"
-            o.due = ms + self.t.ack
+            o.due = ms + self._delay(s, i, o.route if first else "ioc").ack_ms
 
     def _cancel(self, o: Order, ms: int) -> None:
         if self._submit(ms, o.slot, "cancel"):
             o.cancel = ms
             o.phase = "cancel"
-            o.due = ms + self.t.cancel
+            o.due = ms + self._delay(o.slot, HEDGE, "cancel").arrival_ms
 
     def _supervise(self, o: Order, ms: int) -> None:
         if not self._fresh(ms, o.slot) or o.slot.edge_below_floor(o.direction, o.limit):
@@ -497,18 +534,26 @@ class Arm:
                 self.halted = True
                 return
         o = self.active
-        if not o or o.slot != s or o.phase not in ("resting", "cancel") or source < o.posted:
+        if not o or o.slot != s:
+            return
+        # Prints precede arrivals in a frame. This scheduling convention is
+        # not evidence that a same-millisecond match preceded a resting order.
+        if o.phase == "first" and o.route == "post_only" and source == o.due == ms:
+            if o.direction * (o.limit - s.books[HEDGE].touch(o.direction)) < 0:
+                self._ambiguous_arrival(o, aggressor, px)
+            return
+        if o.phase not in ("resting", "cancel") or source < o.posted:
             return
         if o.phase == "cancel" and ms >= o.due:
             if source < o.due and o.direction == -aggressor and o.direction * (px - o.limit) <= 0:
                 self.gaps.add("late_cancel_print")
                 self.halted = True
             return
+        if source == o.posted:
+            self._ambiguous_arrival(o, aggressor, px)
+            return
         if o.direction == -aggressor and o.direction * (px - o.limit) < 0:
             self.gaps.add("unmodeled_through_trade")
-            return
-        if o.direction == -aggressor and px == o.limit and source == o.posted:
-            self.gaps.add("ambiguous_print_at_arrival")
             return
         filled = o.print_qty(aggressor, px, qty)
         if not filled:
@@ -540,7 +585,11 @@ class Arm:
             self.counts["cancel_transit_fill"] += 1
         if o.filled == o.qty:
             o.phase = "first_ack"
-            o.due = ms + self.t.ack
+            o.due = ms + self._delay(s, HEDGE, "post_only").ack_ms
+
+    def _ambiguous_arrival(self, order: Order, aggressor: int, px: Decimal) -> None:
+        if order.direction == -aggressor and order.direction * (px - order.limit) <= 0:
+            self.gaps.add("ambiguous_print_at_arrival")
 
     def _fund(self, ms: int, events: dict) -> None:
         for k, rows in events.items():
@@ -572,10 +621,10 @@ class Arm:
             if anchor and not self.active and not any(self.slots[anchor.slot.name].positions):
                 s = self.slots[anchor.slot.name]
                 if s.cancelled and not self.halted:
-                    for later in self.t.frames[idx:]:
-                        for trade in later["prints"]:
-                            if trade["slot"] == anchor.slot.name and not self.halted:
-                                self._trade(s, later["ms"], trade)
+                    for receipt, print_row in self.t.prints_from(s.name, ms):
+                        self._trade(s, receipt, print_row)
+                        if self.halted:
+                            break
                 break
             for k, pair in frame["books"].items():
                 if k in self.slots:
@@ -743,14 +792,19 @@ def _scenario(t: Tape, queue: str, a: Arm, roots: list[Root]) -> dict:
 
 def replay(data: dict) -> dict:
     """Produce private S2/S3-compatible components, without certifying source evidence."""
+    return _run_replay(data)[0]
+
+
+def _run_replay(data: dict, fixed_roots: list[Root] | None = None) -> tuple[dict, list[Root]]:
+    """Freeze the baseline state only for matched exits on the same frames."""
     with localcontext() as ctx:
         ctx.prec = 160
         t = Tape(data)
-        roots: list[Root] = []
-        baseline = Arm(t, False, QUEUES[0], roots=roots).run()
+        roots: list[Root] = [] if fixed_roots is None else fixed_roots
+        baseline = Arm(t, False, QUEUES[0], roots=roots if fixed_roots is None else None).run()
         scenarios = {q: _scenario(t, q, baseline if q == QUEUES[0] else Arm(t, False, q).run(), roots) for q in QUEUES}
         incident = any(case["safety_incident"] for case in scenarios.values())
-        return dict(
+        report = dict(
             schema="pair_basis_dual_replay_v1",
             tape_digest=t.id,
             synthetic=t.synthetic,
@@ -761,11 +815,15 @@ def replay(data: dict) -> dict:
             status="STOP_RISK" if incident else "INCOMPLETE_EVIDENCE",
             reasons=["model_only", "no_independent_rust_parity", "unverified_market_coverage"],
         )
+        return report, roots
 
 
 def summary(data: dict) -> dict:
     """Only aggregates leave the offline process. Never emit slot, market or root identities."""
-    report = replay(data)
+    return _summarize(replay(data))
+
+
+def _summarize(report: dict) -> dict:
     for case in report["scenarios"].values():
         case["root_count"] = len(case.pop("paired")["roots"])
         case.pop("first_route_divergence_ms")

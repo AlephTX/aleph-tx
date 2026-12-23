@@ -804,6 +804,7 @@ fn lighter_domains_do_not_share_market_ids_or_disconnects() {
 
 mod dual_clocks;
 mod funding_publication;
+mod lighter_parity;
 
 #[test]
 fn precise_binance_archive_does_not_reprice_local_books() {

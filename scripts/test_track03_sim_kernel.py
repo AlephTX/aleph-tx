@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import research_track03_core4_hold_ablation as ab  # noqa: E402
 import research_track03_full_universe_speedbump_mm as sb  # noqa: E402
+import research_track03_multivenue_turnover as mv  # noqa: E402
 from track03_sim_kernel import activate_resting_arrivals, process_maker_trade, weighted_markout_bps  # noqa: E402
 
 
@@ -77,8 +78,17 @@ class Track03SimKernelTests(unittest.TestCase):
 
         # First sell print at touch depletes 1.5 of 2.0 queue ahead -> 0 fills.
         bid, ask = process_maker_trade(
-            bid, ask, 300, "SELL", 100.00, 1.5,
-            book_fresh=True, cur_bb=100.00, cur_ba=100.04, tol_tick_10=0.001, record_fill=record_fill,
+            bid,
+            ask,
+            300,
+            "SELL",
+            100.00,
+            1.5,
+            book_fresh=True,
+            cur_bb=100.00,
+            cur_ba=100.04,
+            tol_tick_10=0.001,
+            record_fill=record_fill,
         )
         self.assertEqual(fills, [])
         assert bid is not None
@@ -87,8 +97,17 @@ class Track03SimKernelTests(unittest.TestCase):
         # Cancel requested (effective at 600); print at 400 overflows queue -> CIF partial fill.
         bid.cancel_effective_ms = 600
         bid, ask = process_maker_trade(
-            bid, ask, 400, "SELL", 100.00, 0.9,
-            book_fresh=True, cur_bb=100.00, cur_ba=100.04, tol_tick_10=0.001, record_fill=record_fill,
+            bid,
+            ask,
+            400,
+            "SELL",
+            100.00,
+            0.9,
+            book_fresh=True,
+            cur_bb=100.00,
+            cur_ba=100.04,
+            tol_tick_10=0.001,
+            record_fill=record_fill,
         )
         self.assertEqual(len(fills), 1)
         self.assertEqual(fills[0][1], "BUY")
@@ -99,8 +118,17 @@ class Track03SimKernelTests(unittest.TestCase):
 
         # Strict trade-through finishes remaining 0.6 and clears resting order.
         bid, ask = process_maker_trade(
-            bid, ask, 450, "SELL", 99.98, 2.0,
-            book_fresh=True, cur_bb=100.00, cur_ba=100.04, tol_tick_10=0.001, record_fill=record_fill,
+            bid,
+            ask,
+            450,
+            "SELL",
+            99.98,
+            2.0,
+            book_fresh=True,
+            cur_bb=100.00,
+            cur_ba=100.04,
+            tol_tick_10=0.001,
+            record_fill=record_fill,
         )
         self.assertIsNone(bid)
         self.assertEqual(len(fills), 2)
@@ -110,9 +138,50 @@ class Track03SimKernelTests(unittest.TestCase):
         # Unknown aggressor side fails closed with ValueError.
         with self.assertRaisesRegex(ValueError, "unsupported trade side"):
             process_maker_trade(
-                bid, ask, 500, "UNKNOWN", 100.00, 1.0,
-                book_fresh=True, cur_bb=100.00, cur_ba=100.04, tol_tick_10=0.001, record_fill=record_fill,
+                bid,
+                ask,
+                500,
+                "UNKNOWN",
+                100.00,
+                1.0,
+                book_fresh=True,
+                cur_bb=100.00,
+                cur_ba=100.04,
+                tol_tick_10=0.001,
+                record_fill=record_fill,
             )
+
+    def test_single_trade_and_its_absolute_image_consume_the_queue_once(self) -> None:
+        config = dict(queue_ahead_fraction=1.0, quote_usd=200.5, max_pos_usd=400.0)
+        arm = sb.SpeedbumpArmConfig(
+            name="fifo",
+            **config,
+            order_delay_ms=200,
+            cancel_delay_ms=300,
+            exit_delay_ms=330,
+            terminal_flatten_lead_ms=0,
+            use_oracle_anchor=False,
+        )
+        turnover = mv.TurnoverArmConfig(name="fifo", **config, ablation_group="synthetic")
+        for image_first in (True, False):
+            for volume in (6, 11):
+                events = [
+                    dict(ts=t, kind="book", bb=100.0, ba=100.04, bsz=size, asz=10.0)
+                    for t, size in [(0, 10), (250, 10), (500, 4), (800, 4)]
+                ]
+                events.insert(
+                    3 if image_first else 2,
+                    dict(ts=501 if image_first else 499, kind="trade", price=100.0, size=volume, side="SELL"),
+                )
+                # Arrival at +200 also occurs when no callback is scheduled at +250.
+                for rows in (events, [e for e in events if e["ts"] != 250]):
+                    stream = sb.prepare_replay_stream(rows)
+                    for result in (
+                        sb.simulate_prepared_arm(stream, 0.01, arm),
+                        ab.simulate_core4_arm(stream, 0.01, arm),
+                        mv.simulate_turnover_arm(rows, 0.01, turnover),
+                    ):
+                        self.assertEqual(result["maker_volume_usd"], max(0, volume - 10) * 100)
 
     def test_core4_and_full_universe_simulators_match_bit_for_bit_on_shared_tape(self) -> None:
         events = [

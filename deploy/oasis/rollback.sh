@@ -135,6 +135,7 @@ check_stopped_units
 verify_release_sha256sums "$target" archive
 validate_unit_archive "$target" "$systemd_dir"
 plan_unit_archive
+verify_release_unit_plan "$target" "$current_target"
 
 unit_count=0
 for unit in ${planned_unmasked_units[@]+"${planned_unmasked_units[@]}"}; do

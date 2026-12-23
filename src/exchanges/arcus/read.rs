@@ -1,8 +1,16 @@
 //! Count attempted REST reads, including stale-connection retries, without
 //! keeping addresses, request parameters or order identifiers.
-use super::ArcusInfo;
+use super::{Account, ArcusInfo, Order};
 use crate::order_budget::{ARCUS_IP_WEIGHT_OPEN_ORDERS_MAX, ARCUS_IP_WEIGHT_ORDERS_MAX, rest_load};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use reqwest::{StatusCode, Url};
+
+fn observe(path: &str) {
+    rest_load::arcus(
+        weight(path),
+        matches!(path, "/v1/openOrders" | "/v1/orders" | "/v1/fills"),
+    );
+}
 
 fn weight(path: &str) -> u32 {
     match path {
@@ -41,13 +49,55 @@ fn is_retryable_stale_connection_error(err: &reqwest::Error) -> bool {
 }
 
 impl ArcusInfo {
+    fn order_url(&self, order_id: &str) -> Result<Url> {
+        super::validate_id(order_id)?;
+        ensure!(
+            order_id != "." && order_id != "..",
+            "Invalid Arcus order ID"
+        );
+        let mut url = Url::parse(&format!("{}/v1/order/", self.base_url))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid Arcus base URL"))?
+            .pop_if_empty()
+            .push(order_id);
+        Ok(url)
+    }
+
+    pub async fn order(&self, account: &Account, order_id: &str) -> Result<Option<Order>> {
+        let url = self.order_url(order_id)?;
+        let response = self
+            .send_read_only_get(|| self.account_query(self.client.get(url.clone()), account))
+            .await?;
+        Self::decode_order(response).await
+    }
+
+    /// The bounded IOC receipt loop already owns the retry schedule. A
+    /// recycled connection must consume one of its physical attempts.
+    pub(crate) async fn order_once(
+        &self,
+        account: &Account,
+        order_id: &str,
+    ) -> Result<Option<Order>> {
+        let url = self.order_url(order_id)?;
+        let response =
+            Self::read_once_get(self.account_query(self.client.get(url), account)).await?;
+        Self::decode_order(response).await
+    }
+
+    async fn decode_order(response: reqwest::Response) -> Result<Option<Order>> {
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.json().await?))
+    }
+
     pub(super) async fn read_once(
         builder: reqwest::RequestBuilder,
     ) -> reqwest::Result<reqwest::Response> {
         let (client, request) = builder.build_split();
         let request = request?;
         if request.url().scheme() == "https" {
-            rest_load::arcus(weight(request.url().path()));
+            observe(request.url().path());
         }
         client.execute(request).await
     }
@@ -61,7 +111,7 @@ impl ArcusInfo {
             request.method()
         );
         if request.url().scheme() == "https" {
-            rest_load::arcus(weight(request.url().path()));
+            observe(request.url().path());
         }
         Ok(client.execute(request).await?)
     }

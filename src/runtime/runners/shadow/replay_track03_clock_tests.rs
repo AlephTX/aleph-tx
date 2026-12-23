@@ -66,11 +66,42 @@ fn replay(rows: &[Value], activation_delay_ms: u64) -> Track03ShadowReport {
         }],
         ..Track03ShadowConfig::default()
     };
+    let tape = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ShadowOutput::Track03(streamed) = replay_track03(
+        cfg.clone(),
+        Box::new(replay_events(tape.as_bytes())),
+        utc_day_from_ms(START),
+    )
+    .unwrap() else {
+        unreachable!()
+    };
     let mut session = Track03ShadowSession::new(cfg, utc_day_from_ms(START)).unwrap();
     for event in parse(rows).unwrap() {
         dispatch_track03_event(&mut session, event).unwrap();
     }
-    session.report()
+    let buffered = session.report();
+    assert_eq!(streamed, buffered);
+    streamed
+}
+
+#[test]
+fn streaming_defers_bad_tail_but_persistent_output_validates_before_dispatch() {
+    let path = std::env::temp_dir().join(format!("shadow-{}.jsonl", uuid::Uuid::new_v4()));
+    fs::write(&path, format!("\n{}\n\n{{", bbo(0, true))).unwrap();
+    let clock = aleph_domain::SystemClock;
+    let (day, mut stream) = open_replay(&path, false, &clock).unwrap();
+    assert_eq!(day, utc_day_from_ms(START));
+    assert_eq!(stream.next().unwrap().unwrap().dispatch_ms(), START);
+    let late = stream.next().unwrap().unwrap_err();
+    let early = open_replay(&path, true, &clock).err().unwrap();
+    fs::remove_file(&path).unwrap();
+    for err in [early, late] {
+        assert!(format!("{err:#}").contains("parse event at line 4"));
+    }
 }
 
 #[test]

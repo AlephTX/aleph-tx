@@ -311,17 +311,23 @@ def associate(orders: list[Intent], slot: dict, counts: Counter, gaps: set[str])
             # dispatch_cap_compliant_slices emits one SingleLegReduced for
             # all its x intents, including a first slice with zero fill.
             if "kind" not in row:
-                part = main[bisect_left(seq, start) : bisect_left(seq, end)]
+                before = bisect_left(seq, start)
+                part = main[before : bisect_left(seq, end)]
                 if not part:
                     # A pre-before_send local rejection on slice 0 allocates a
                     # sequence number without journaling IntentPendingCreate and
                     # emits SingleLegReduced with filled=0.
                     require(
-                        row.get("leg") in LEGS and amount(row["filled"]) == ZERO,
+                        end == start + 1 and row.get("leg") in LEGS and amount(row["filled"]) == ZERO,
                         "inconsistent_single_reduction",
                     )
-                    amount(row["inv_primary"])
-                    amount(row["inv_hedge"])
+                    prior = main[before - 1].inventory if before else (
+                        amount(slot["primary"]["opening_qty"]), amount(slot["hedge"]["opening_qty"])
+                    )
+                    if prior != (amount(row["inv_primary"]), amount(row["inv_hedge"])):
+                        gaps.add("inconsistent_single_reduction")
+                    # A trailing hole is invisible to read_journal's inter-intent check.
+                    counts["unlogged_reductions"] += 1
                     counts["single_leg_reductions"] += 1
                     continue
                 require(

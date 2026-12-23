@@ -109,8 +109,8 @@ impl ShutdownBudget {
     /// Leave room for the final shared cancel list, account verification and
     /// the current pair's ordinary dispatch before spending recovery weight.
     fn fits_recent(cost: Reads, (hl, arcus): (u32, u32)) -> bool {
-        // Reserve two single HL actions and up to six Arcus IOC polls per leg
-        // (with one retry each) on top of the final cancel/verify sweep.
+        // Keep the original reserve for two HL actions and twelve Arcus
+        // reads per leg, even with six single-attempt reduction polls.
         const HL_FINISH: u32 = ShutdownBudget::HL_SWEEP_RESERVE + 2;
         const ARCUS_FINISH: u32 =
             ShutdownBudget::ARCUS_SWEEP_RESERVE + 2 * 6 * 2 * ARCUS_IP_WEIGHT_ORDER;
@@ -139,6 +139,14 @@ impl ShutdownBudget {
         self.recent_override = Some(load);
     }
 
+    pub(crate) fn mono_now() -> Instant {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::time::Instant::now().into_std()
+        } else {
+            Instant::now()
+        }
+    }
+
     pub(crate) fn new(start: Instant) -> Self {
         Self {
             write_until: start + Duration::from_secs(30),
@@ -155,7 +163,7 @@ impl ShutdownBudget {
     }
     pub(super) fn admit_pair(&self, p: VenueKind, h: VenueKind) -> Result<()> {
         ensure!(
-            self.write_until.saturating_duration_since(Instant::now()) >= Duration::from_secs(3)
+            self.write_until.saturating_duration_since(Self::mono_now()) >= Duration::from_secs(3)
                 && self.remaining >= PER_SLOT,
             "insufficient shutdown time for paired reduction"
         );
@@ -199,7 +207,7 @@ impl ShutdownBudget {
         cost: Reads,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let start = Instant::now();
+        let start = Self::mono_now();
         let limit = self.write_until.min(start + (*slot).min(self.remaining));
         ensure!(start < limit, "shutdown proof budget exhausted");
         ensure!(self.reads.covers(cost), "shutdown read budget exhausted");
@@ -210,7 +218,7 @@ impl ShutdownBudget {
         self.reads.hl -= cost.hl;
         self.reads.arcus -= cost.arcus;
         let result = tokio::time::timeout_at(limit.into(), work).await;
-        let elapsed = start.elapsed();
+        let elapsed = Self::mono_now().saturating_duration_since(start);
         self.remaining = self.remaining.saturating_sub(elapsed);
         *slot = slot.saturating_sub(elapsed);
         if let Ok(Err(err)) = &result
@@ -224,7 +232,7 @@ impl ShutdownBudget {
                 self.reads.arcus = 0
             }
         }
-        ensure!(Instant::now() < limit, "shutdown proof deadline");
+        ensure!(Self::mono_now() < limit, "shutdown proof deadline");
         result
             .map_err(|_| anyhow::anyhow!("shutdown proof timeout"))?
             .map_err(|err| anyhow::Error::msg(verification_error(&err)))
@@ -234,6 +242,157 @@ impl ShutdownBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Replay the review's weight assumptions against the actual admission/probe paths.
+    // No refill, elapsed network time or unrelated traffic is inferred from this model.
+    async fn admitted_slots(
+        polls: u32,
+        fault: usize,
+        primary: bool,
+        known: bool,
+        rounds: Option<usize>,
+        mut recent: (u32, u32),
+    ) -> usize {
+        use VenueKind::*;
+        let mut budget = ShutdownBudget::new(Instant::now());
+        let mut count = 0;
+        for i in 0..38 {
+            let (p, h) = if i < 15 {
+                (TradeXyz, Entropy)
+            } else {
+                (Arcus, TradeXyz)
+            };
+            budget.set_recent_load(recent);
+            if budget.admit_pair(p, h).is_err() {
+                continue;
+            }
+            count += 1;
+            recent.0 += if i < 15 { 2 } else { 1 };
+            if i >= 15 {
+                recent.1 += polls * ARCUS_IP_WEIGHT_ORDER;
+            }
+            if i != fault {
+                continue;
+            }
+            let venue = if primary { p } else { h };
+            let Some(rounds) = rounds else {
+                budget.rate_limited(venue);
+                continue;
+            };
+            let mut slot = budget.begin_slot();
+            let mut costs = vec![Reads::lookup(venue, known).unwrap()];
+            for _ in 0..rounds {
+                costs.push(Reads::round(p, h).unwrap());
+            }
+            if primary && rounds > 0 {
+                costs.push(Reads::reprice(h).unwrap());
+            }
+            for cost in costs {
+                budget.set_recent_load(recent);
+                budget
+                    .probe(&mut slot, cost, async { Ok(()) })
+                    .await
+                    .unwrap();
+                recent.0 += cost.hl;
+                recent.1 += cost.arcus;
+            }
+            if rounds == 0 {
+                budget.leave_unresolved(slot);
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn shared_ip_pressure_matrix_counts_admissions_only() {
+        for (polls, expected) in [(1, (456, 38)), (6, (346, 30)), (12, (0, 23))] {
+            assert_eq!(matrix(polls, (698, 444)).await, expected, "polls={polls}");
+        }
+    }
+
+    async fn matrix(polls: u32, recent: (u32, u32)) -> (usize, usize) {
+        let (mut full, mut min_slots) = (0, 38);
+        for i in 0..38 {
+            for primary in [true, false] {
+                if polls == 1 {
+                    assert_eq!(
+                        admitted_slots(polls, i, primary, false, None, recent).await,
+                        i + 1
+                    );
+                }
+                for known in [true, false] {
+                    for rounds in 0..=2 {
+                        let slots =
+                            admitted_slots(polls, i, primary, known, Some(rounds), recent).await;
+                        full += usize::from(slots == 38);
+                        min_slots = min_slots.min(slots);
+                    }
+                }
+            }
+        }
+        (full, min_slots)
+    }
+
+    #[tokio::test]
+    async fn spread_history_pressure_preserves_full_terminal_reserves() {
+        // Inclusive 60 s window. HL: six RWA plus one crypto request.
+        // Arcus: four RWA plus one crypto slot including markets requests.
+        // Charge the more expensive 21-unit history rate for all five slots.
+        // Background only, then a complete initial cancel and account sweep.
+        let background = (18 + 7 * 21, 6 + 5 * 21);
+        let with_sweep = (
+            background.0 + ShutdownBudget::HL_SWEEP_RESERVE,
+            background.1 + ShutdownBudget::ARCUS_SWEEP_RESERVE,
+        );
+        // Compare the legacy burst with the identical initial sweep,
+        // upper history charge and six receipt polls per Arcus leg.
+        let burst_with_sweep = (
+            18 + 28 * 21 + ShutdownBudget::HL_SWEEP_RESERVE,
+            6 + 2 * 20 + 21 * 21 + ShutdownBudget::ARCUS_SWEEP_RESERVE,
+        );
+        let (full, min) = matrix(6, burst_with_sweep).await;
+        eprintln!("spread reference={burst_with_sweep:?} polls=6 full={full}/456 min_slots={min}");
+        assert_eq!(full, 0);
+        for recent in [background, with_sweep] {
+            for polls in [1, 6, 12] {
+                let (full, min) = matrix(polls, recent).await;
+                eprintln!("spread recent={recent:?} polls={polls} full={full}/456 min_slots={min}");
+                if polls <= 6 {
+                    assert_eq!((full, min), (456, 38));
+                }
+                if recent == with_sweep && polls == 12 {
+                    assert!(full < 456 && min < 38);
+                }
+            }
+        }
+        // Extra Arcus traffic over the spread background and initial sweep.
+        // Exercise both sides of the boundary without spending the final reserve.
+        let extra = |weight| (with_sweep.0, with_sweep.1 + weight);
+        assert_eq!(matrix(6, extra(73)).await, (456, 38));
+        let (full, min) = matrix(6, extra(74)).await;
+        assert!(full < 456 && min < 38);
+    }
+
+    #[tokio::test]
+    async fn funding_burst_pressure_is_not_a_flat_proof() {
+        // Hypothetical one-minute funding bursts. Neither model assumes
+        // account traffic is idle outside this interval or certifies E4.
+        for price in [20, 21] {
+            let recent = (18 + 28 * price, 46 + 21 * 21);
+            let mut previous = (456, 38);
+            for polls in [1, 6, 12] {
+                let (full, min) = matrix(polls, recent).await;
+                eprintln!(
+                    "modeled funding_price={price} polls={polls} full={full}/456 min_slots={min}"
+                );
+                assert!(full <= previous.0 && min <= previous.1);
+                if polls == 12 {
+                    assert!(full < 456 && min < 38);
+                }
+                previous = (full, min);
+            }
+        }
+    }
+
     #[test]
     fn stop_capacity_accounts_for_recent_sweeps_and_terminal_reads() {
         use VenueKind::*;

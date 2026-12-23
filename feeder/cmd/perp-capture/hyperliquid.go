@@ -164,7 +164,7 @@ func hyperliquidFundingRequest(ctx context.Context, url, coin string, sent int64
 	return request, err
 }
 
-func emitHyperliquidFunding(source subscription, coin string, sent, received int64, raw []byte, emit func(record) error) error {
+func emitHyperliquidFunding(source subscription, coin string, sent, received int64, raw []byte, reportRows func(int), emit func(record) error) error {
 	query := fundingQuery(coin, sent)
 	var rates []struct {
 		Coin        string `json:"coin"`
@@ -178,6 +178,9 @@ func emitHyperliquidFunding(source subscription, coin string, sent, received int
 		if rate.Coin != coin || rate.Time < query.StartTime || rate.Time > query.EndTime || rate.FundingRate == "" {
 			return errors.New("invalid Hyperliquid funding history market or time")
 		}
+	}
+	if reportRows != nil {
+		reportRows(len(rates))
 	}
 	payload, err := json.Marshal(struct {
 		Query hyperliquidFundingQuery `json:"query"`

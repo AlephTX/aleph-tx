@@ -103,6 +103,16 @@ impl VenuePort for TestPort {
     async fn cancel_all(&self) -> Result<usize> {
         self.sim.cancel_all().await
     }
+    async fn cancel_order(&self, id: &str, oid: Option<&str>) -> Result<()> {
+        self.sim.cancel_order(id, oid).await
+    }
+    async fn query_order_terminal(
+        &self,
+        id: &str,
+        oid: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        self.sim.query_order_terminal(id, oid).await
+    }
 }
 
 fn no_fx(_: &str, _: &str, _: u64) -> Option<FxQuote> {
@@ -181,6 +191,15 @@ async fn latch_during_fetch_or_preparation_stops_first_order_before_pending() ->
 #[tokio::test]
 async fn shutdown_after_durable_pending_records_same_id_cancellation_without_sending() -> Result<()>
 {
+    check_durable_cancel("shutdown_signal").await
+}
+
+#[tokio::test]
+async fn checkpoint_crossed_inside_final_admission_cancels_pending_without_sending() -> Result<()> {
+    check_durable_cancel("reconcile_due").await
+}
+
+async fn check_durable_cancel(expected: &'static str) -> Result<()> {
     let dir = std::env::temp_dir().join(format!("pair-entry-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir)?;
     let path = dir.join("mock.jsonl");
@@ -198,21 +217,32 @@ async fn shutdown_after_durable_pending_records_same_id_cancellation_without_sen
     let h = TestPort::new(&cfg.hedge, OPEN, 10_025)?;
     let mut coord = coordinator(cfg, &p, &h, Some(journal))?;
     let shutdown = ShutdownLatch::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    if expected == "reconcile_due" {
+        coord.set_passive_reconcile_at(Some(deadline));
+    }
     // The persisted record is the barrier, independent of how often admission is queried.
     let out = coord
         .step_live(&VirtualClock::new(OPEN), no_fx, |_| {
             if matches!(records().last(), Some(Record::IntentPendingCreate { .. })) {
-                shutdown.trigger();
+                if expected == "reconcile_due" {
+                    // The admission callback is synchronous, so paused Tokio time cannot advance.
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    );
+                } else {
+                    shutdown.trigger();
+                }
             }
             shutdown.is_triggered().then_some("shutdown_signal")
         })
         .await?;
-    assert!(matches!(out, PairStepOutcome::Hold {ref reason} if reason=="shutdown_signal"));
+    assert!(matches!(out, PairStepOutcome::Hold {ref reason} if reason==expected));
     assert!(matches!(records().as_slice(), [
         Record::SessionStart {..},
         Record::IntentPendingCreate {client_id: pending,..},
         Record::IntentCancelledLocally {client_id: cancelled,reason,..}
-    ] if pending==cancelled && reason=="shutdown_signal"));
+    ] if pending==cancelled && reason==expected));
     assert!(p.sim.submitted_orders().is_empty() && h.sim.submitted_orders().is_empty());
     assert!(!coord.core().in_flight() && !coord.is_halted());
     coord.verify_clean_shutdown(OPEN + 1).await?;
@@ -443,6 +473,128 @@ async fn changed_missing_or_expired_fx_requires_a_new_decision() -> Result<()> {
             "{out:?}"
         );
         assert_eq!(p.sim.submitted_orders().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn checkpoint_blocks_new_passive_exit_but_finishes_cancel_race_hedge() -> Result<()> {
+    for delay_ms in [0, 75] {
+        let mut cfg = config();
+        cfg.passive_exit_wait_ms = 3_500;
+        let p = TestPort::new(&cfg.primary, OPEN, 9_999)?;
+        let h = TestPort::new(&cfg.hedge, OPEN, 10_025)?;
+        let clock = VirtualClock::new(OPEN);
+        let mut coord = coordinator(cfg, &p, &h, None)?;
+        let entry = coord.step_live(&clock, no_fx, |_| None).await?;
+        assert!(matches!(
+            entry,
+            PairStepOutcome::PairedExecuted { kind: "enter", .. }
+        ));
+        p.quote(OPEN, 10_045)?;
+        p.sim.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: Decimal::ONE,
+        });
+        let due = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        coord.set_passive_reconcile_at(Some(due));
+        let outcome = coord.step_live(&clock, no_fx, |_| None).await?;
+        let truncated = coord.finish_passive_checkpoint();
+        if delay_ms == 0 {
+            assert!(
+                matches!(outcome, PairStepOutcome::Hold { ref reason } if reason == "reconcile_due"),
+                "{outcome:?}"
+            );
+            assert_eq!(p.sim.submitted_orders().len(), 1);
+            assert_eq!(h.sim.submitted_orders().len(), 1);
+        } else {
+            assert!(truncated.is_some());
+            assert!(
+                tokio::time::Instant::now() >= due && due.elapsed() < Duration::from_millis(500)
+            );
+            assert_eq!(p.sim.cancel_calls(), 1);
+            assert_eq!(p.sim.submitted_orders()[1].tif, OrderTimeInForce::PostOnly);
+            assert_eq!(h.sim.submitted_orders().len(), 2);
+            assert!(p.sim.position().is_zero() && h.sim.position().is_zero());
+        }
+    }
+    Ok(())
+}
+
+struct CheckpointPort {
+    inner: TestPort,
+    book_delay_ms: u64,
+    stop: ShutdownLatch,
+}
+
+#[async_trait]
+impl VenuePort for CheckpointPort {
+    fn spec(&self) -> &VenueMarketSpec {
+        self.inner.spec()
+    }
+    async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
+        if self.inner.sim.account_queries() == 1 {
+            tokio::time::advance(Duration::from_millis(self.book_delay_ms)).await;
+        }
+        self.inner.fetch_book(now).await
+    }
+    async fn fetch_account(&self, now: u64) -> Result<VenueAccountState> {
+        if self.inner.sim.account_queries() == 1 {
+            self.stop.trigger();
+        }
+        self.inner.fetch_account(now).await
+    }
+    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+        if !req.reduce_only {
+            self.stop.trigger();
+        }
+        self.inner.submit_order(req).await
+    }
+    async fn cancel_all(&self) -> Result<usize> {
+        self.inner.cancel_all().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_checkpoint_fences_entry_before_at_and_after_deadline() -> Result<()> {
+    for delay in [74, 75, 125] {
+        let cfg = config();
+        let stop = ShutdownLatch::new();
+        let p = CheckpointPort {
+            inner: TestPort::new(&cfg.primary, OPEN, 9_999)?,
+            book_delay_ms: delay,
+            stop: stop.clone(),
+        };
+        let seen = p.inner.sim.clone();
+        let h = TestPort::new(&cfg.hedge, OPEN, 10_025)?;
+        let dir = std::env::temp_dir().join(format!("pair-checkpoint-{}", uuid::Uuid::new_v4()));
+        let opts = PairBasisRunOptions {
+            confirm_live_canary: true,
+            state_dir: dir.clone(),
+            reconcile_interval_ms: 75,
+            poll_ms: 150,
+            max_duration_secs: Some(5),
+            ..Default::default()
+        };
+        let result = crate::runtime::pair_basis_runner::run_guarded_pair_loop_with_clock(
+            cfg,
+            p,
+            h,
+            &opts,
+            stop,
+            &VirtualClock::new(OPEN),
+            |_| None,
+        )
+        .await;
+        std::fs::remove_dir_all(dir)?;
+        assert!(result?.clean_shutdown_verified);
+        assert_eq!(
+            seen.submitted_orders()
+                .iter()
+                .filter(|o| !o.reduce_only)
+                .count(),
+            usize::from(delay < 75),
+            "delay={delay}"
+        );
     }
     Ok(())
 }

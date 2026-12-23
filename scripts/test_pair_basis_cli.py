@@ -3,14 +3,17 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from pair_basis_evidence import digest
 from test_pair_basis_attribution import capture
 from test_pair_basis_diagnostics import drift_sample, risk_sample
-from test_pair_basis_forward import comparison, experiment
+from test_pair_basis_forward import comparison, experiment, pressure_input
 
 HERE = Path(__file__).resolve().parent
 
@@ -25,6 +28,10 @@ def check_tools():
     )
     results = []
     for name, payload, status, extra in cases:
+        if name == "pair_basis_forward":
+            # The replica sees the serialized report, including Breaker's JSON decimal metrics.
+            replica = json.loads(json.dumps(payload["evidence"]), parse_float=Decimal)
+            payload["replica_digest"] = digest(replica)
         run = subprocess.run(
             [sys.executable, "-B", "-S", str(HERE / f"{name}.py"), *extra],
             input=json.dumps(payload),
@@ -41,6 +48,41 @@ def check_tools():
 
 
 class OfflineCliTests(unittest.TestCase):
+    def test_strict_producer_stdout_is_consumed_without_patching_report(self):
+        bundle = experiment()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "synthetic.json"
+            for case in bundle["evidence"]["scenarios"].values():
+                path.write_text(json.dumps(pressure_input(case["queue"])))
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-S",
+                        str(HERE / "quant_breaker_suite.py"),
+                        "--strict",
+                        "--input",
+                        str(path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=20,
+                )
+                case["breaker"] = json.loads(proc.stdout)
+        bundle["replica_digest"] = digest(json.loads(json.dumps(bundle["evidence"]), parse_float=Decimal))
+        proc = subprocess.run(
+            [sys.executable, "-B", "-S", str(HERE / "pair_basis_forward.py")],
+            input=json.dumps(bundle),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["status"], "REVIEW_READY")
+        self.assertFalse(report["live_authorized"])
+
     def test_stdin_and_stdout(self):
         self.assertEqual(len(check_tools()["checks"]), 5)
 

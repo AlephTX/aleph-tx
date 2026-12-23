@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pair_basis_forward_job as job
 from pair_basis_evidence import digest
-from test_pair_basis_forward import FIRST, LAST, experiment
+from test_pair_basis_forward import FIRST, LAST, WINDOWS, experiment
 
 
 def bind(data):
@@ -21,7 +21,7 @@ def bind(data):
         "tape_digest": data["evidence"]["tape_digest"],
         "evidence_digest": data["replica_digest"],
         "reviewer": data["registration"]["reviewer"],
-        "verified_windows": {"w80": "c" * 64},
+        "verified_windows": dict(WINDOWS),
     }
 
 
@@ -53,9 +53,17 @@ class ForwardJobTests(unittest.TestCase):
             self.assertEqual(a["status"], "REVIEW_READY")
             self.assertEqual(evaluate.call_count, 1)
         self.assertEqual(len(list(self.folder.glob("*.complete.json"))), 1)
-        self.bundle["receipt"]["verified_windows"]["w80"] = "d" * 64
+        self.bundle["receipt"]["verified_windows"]["w01"] = "d" * 64
         with self.assertRaises(ValueError):
             job.run_once(self.bundle)
+
+    def test_rejects_swapped_tapes_before_first_publication(self):
+        self.register()
+        windows = self.bundle["receipt"]["verified_windows"]
+        windows["w01"], windows["w02"] = windows["w02"], windows["w01"]
+        with self.assertRaisesRegex(ValueError, "window_receipt_mismatch"):
+            job.run_once(self.bundle)
+        self.assertFalse(list(self.folder.glob("*.complete.json")))
 
     def test_no_late_registration_no_substituted_evidence(self):
         with self.assertRaisesRegex(ValueError, "late_registration"):
@@ -84,7 +92,13 @@ class ForwardJobTests(unittest.TestCase):
     def test_registration_freezes_execution_and_cash_accounting(self):
         self.register()
         read = Path.read_bytes
-        for dependency in ("pair_basis_replay_market.py", "pair_basis_native.py", "pair_basis_journal.py"):
+        for dependency in (
+            "pair_basis_replay_market.py",
+            "pair_basis_native.py",
+            "pair_basis_journal.py",
+            "pair_basis_breaker.py",
+            "quant_breaker_suite.py",
+        ):
 
             def altered(path, name=dependency):
                 return read(path) + (b"# changed" if path.name == name else b"")

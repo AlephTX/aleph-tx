@@ -132,6 +132,13 @@ else:
       printf 'SHA256SUMS verification failed: missing required binary bin/%s in %s\n' "$required_bin" "$rel_dir" >&2
       return 1
     fi
+    if ! "$python_bin" -E -S -B -c 'import os, stat, sys
+st = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o555) == 0o555 else 1)
+' "$rel_dir/bin/$required_bin"; then
+      printf 'non_executable_release_binary bin/%s\n' "$required_bin" >&2
+      return 1
+    fi
   done
   if [[ -L "$rel_dir/lib/lighter-signer-linux-amd64.so" || ! -f "$rel_dir/lib/lighter-signer-linux-amd64.so" ]]; then
     printf 'SHA256SUMS verification failed: missing or symlinked native signer in %s\n' "$rel_dir" >&2
@@ -697,6 +704,38 @@ plan_unit_archive() {
   done
 }
 
+outgoing_unit_unchanged() {
+  local outgoing=$1 unit=$2
+  [[ -n "$outgoing" && -f "$outgoing/systemd/$unit" && -f "$systemd_dir/$unit" ]] &&
+    cmp -s "$outgoing/systemd/$unit" "$systemd_dir/$unit"
+}
+
+# Verify consumers before writing a recovery intent. With only a target
+# argument recheck the installed units without planning any replacements.
+# An explicit third argument is the previous release's manifest bit during
+# activation. The incoming templates would be installed and still unchanged
+# at auto-rollback, even if no copy exists on this host yet.
+verify_release_unit_plan() {
+  local target=$1 unit
+  local -a args=(--check-release-units --release-dir "$target" --systemd-dir "$systemd_dir")
+  if [[ $# -gt 1 ]]; then
+    for unit in ${planned_unmasked_units[@]+"${planned_unmasked_units[@]}"}; do
+      if [[ -f "$target/systemd/$unit" ]]; then
+        args+=(--restore-unit "$unit")
+      elif [[ $# -eq 3 && -f "$2/systemd/$unit" ]]; then
+        if [[ "$3" -eq 1 ]]; then
+          args+=(--remove-unit "$unit")
+        else
+          args+=(--retain-template "$2/systemd/$unit")
+        fi
+      elif [[ $# -eq 2 && "$target_has_verified_unit_manifest" -eq 1 ]] && outgoing_unit_unchanged "$2" "$unit"; then
+        args+=(--remove-unit "$unit")
+      fi
+    done
+  fi
+  run_priv "$python_bin" -E -S -B "$script_dir/preflight_node.py" "${args[@]}"
+}
+
 apply_planned_unit_archive() {
   local target=$1 outgoing=$2 unit guard_rc
   local runtime_dir="${ALEPH_RUNTIME_SYSTEMD_DIR:-/run/systemd/system}"
@@ -723,8 +762,7 @@ apply_planned_unit_archive() {
       fi
       unit_archive_mutated=1
       run_priv install -m 0644 "$target/systemd/$unit" "$systemd_dir/" || return 1
-    elif [[ -n "$outgoing" && -f "$outgoing/systemd/$unit" && -f "$systemd_dir/$unit" ]] &&
-         cmp -s "$outgoing/systemd/$unit" "$systemd_dir/$unit"; then
+    elif outgoing_unit_unchanged "$outgoing" "$unit"; then
       if [[ "$target_has_verified_unit_manifest" -ne 1 ]]; then
         printf 'Refusing to auto-delete %s without verified systemd-SHA256SUMS manifest in %s; keeping installed unit.\n' \
           "$unit" "$target" >&2
