@@ -117,3 +117,21 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(result["missing_cases"], ["partial_fill"])
         self.assertEqual(result["status"], "INCOMPLETE_EVIDENCE")
         self.assertFalse(result["live_authorized"])
+
+    def test_zero_ip_weight_allowed_only_for_arcus_pools_and_unpriced_external(self):
+        ns = STOP
+        rec = AttemptRecorder(0, clock=lambda: ns)
+        rec.record("arcus", 0, "order", slot=15, leg="primary")
+        rec.record("arcus", 0, "final_cancel")
+        rec.record("hl", 0, "runner")
+        for venue, kind, extra in (
+            ("hl", "order", dict(slot=0, leg="primary")),
+            ("hl", "final_cancel", {}),
+            ("hl", "final_verify", {}),
+            ("arcus", "final_verify", {}),
+        ):
+            with self.assertRaisesRegex(ValueError, "non_positive_ip_weight"):
+                rec.record(venue, 0, kind, **extra)
+        ext = AttemptRecorder(1, clock=lambda: ns)
+        ext.record("hl", 0, "external")
+        ext.record("arcus", 0, "external")

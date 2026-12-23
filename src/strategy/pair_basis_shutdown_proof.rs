@@ -17,6 +17,21 @@ pub(in crate::strategy::pair_basis::exec) struct StopState {
     pub(super) journal_error: bool,
 }
 
+#[derive(Debug)]
+struct LocalPreSendAbort(anyhow::Error);
+
+impl std::fmt::Display for LocalPreSendAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for LocalPreSendAbort {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 use super::budget::{Reads, ShutdownBudget};
 
 pub(super) struct StopOrder {
@@ -77,8 +92,11 @@ impl StopPass<'_> {
         }
     }
     pub fn now(&self) -> u64 {
-        self.now_ms
-            .saturating_add(self.start.elapsed().as_millis() as u64)
+        self.now_ms.saturating_add(
+            ShutdownBudget::mono_now()
+                .saturating_duration_since(self.start)
+                .as_millis() as u64,
+        )
     }
 }
 
@@ -92,7 +110,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<(Decimal, bool)> {
         let now = pass.now();
         let deadline = pass.send_deadline();
-        ensure!(Instant::now() < deadline, "shutdown dispatch deadline");
+        ensure!(
+            ShutdownBudget::mono_now() < deadline,
+            "shutdown dispatch deadline"
+        );
         ensure!(
             !self.shutdown_state.journal_error && !self.shutdown_state.unverified,
             "unverified shutdown dispatch"
@@ -118,6 +139,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             bail!("shutdown order identity already pending")
         }
         let mut observation = dispatch::ShutdownEvidence::default();
+        let mut local_pre_send_abort = false;
+        let mut pending_persisted = false;
         let journal = &mut self.journal;
         let state = &mut self.shutdown_state;
         let result = tokio::time::timeout_at(
@@ -128,17 +151,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 now,
                 true,
                 |record| {
+                    let check_fresh = |phase: &str| {
+                        ensure!(
+                            ShutdownBudget::mono_now() < deadline
+                                && pass.now() <= order.valid_until_ms,
+                            "shutdown order or quote expired {phase}"
+                        );
+                        Ok(())
+                    };
                     if let aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate {
                         price,
                         ..
                     } = &record
                     {
                         // Some ports apply native precision after the generic tick check.
-                        order.check_price(price.parse::<Decimal>()?)?;
-                        ensure!(
-                            Instant::now() < deadline && pass.now() <= order.valid_until_ms,
-                            "shutdown order or quote expired before journal"
-                        );
+                        if let Err(err) = price
+                            .parse::<Decimal>()
+                            .map_err(anyhow::Error::from)
+                            .and_then(|px| order.check_price(px))
+                            .and_then(|()| check_fresh("before journal"))
+                        {
+                            local_pre_send_abort = true;
+                            return Err(anyhow::Error::new(LocalPreSendAbort(err)));
+                        }
                     }
                     if let Some(j) = journal
                         && let Err(err) = j.append(&record)
@@ -150,10 +185,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         record,
                         aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate { .. }
                     ) {
-                        ensure!(
-                            Instant::now() < deadline && pass.now() <= order.valid_until_ms,
-                            "shutdown order or quote expired before send"
-                        );
+                        pending_persisted = true;
+                        if let Err(err) = check_fresh("before send") {
+                            // Do NOT write IntentCancelledLocally until submit_observed returns
+                            // our exact sentinel, so a buggy port that ignores before_send Err
+                            // can never cancel an actually-transmitted order on disk.
+                            local_pre_send_abort = true;
+                            return Err(anyhow::Error::new(LocalPreSendAbort(err)));
+                        }
                     }
                     Ok(())
                 },
@@ -166,12 +205,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         } else {
             -Decimal::ONE
         };
-        pass.sent |=
-            observation.prepared.is_some() || observation.inconsistent || state.journal_error;
-        ensure!(
-            !state.journal_error && !observation.inconsistent,
-            "shutdown dispatch evidence inconsistent"
-        );
         let venue = port.spec().venue;
         let limited = match &result {
             Ok(Err(e)) => looks_like_rate_limit(&verification_error(e)),
@@ -181,6 +214,37 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if limited {
             pass.budget.rate_limited(venue);
         }
+        let mut clean_pre_send_abort = local_pre_send_abort
+            && matches!(&result, Ok(Err(err)) if err.chain().any(|e| e.is::<LocalPreSendAbort>()))
+            && observation.prepared.is_none()
+            && !self.shutdown_state.journal_error;
+        if clean_pre_send_abort
+            && pending_persisted
+            && let Some(j) = self.journal.as_mut()
+            && (j
+                .append(
+                    &aleph_exec::journal::ExecutionJournalRecord::IntentCancelledLocally {
+                        client_id: req.client_order_id.clone(),
+                        reason: "shutdown_order_or_quote_expired_before_send".to_owned(),
+                        journal_ns: JournalNs(pass.now().saturating_mul(1_000_000)),
+                    },
+                )
+                .is_err()
+                || j.is_unresolved(&req.client_order_id))
+        {
+            self.shutdown_state.journal_error = true;
+            clean_pre_send_abort = false;
+        }
+        pass.sent |= observation.prepared.is_some()
+            || (observation.inconsistent && !clean_pre_send_abort)
+            || self.shutdown_state.journal_error;
+        if clean_pre_send_abort && let Ok(Err(err)) = result {
+            return Err(err);
+        }
+        ensure!(
+            !self.shutdown_state.journal_error && !observation.inconsistent,
+            "shutdown dispatch evidence inconsistent"
+        );
         let ack = match result {
             Ok(Ok(r))
                 if !matches!(
@@ -202,7 +266,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
         let start = pass.start;
         let base = pass.now_ms;
-        let clock = || base.saturating_add(start.elapsed().as_millis() as u64);
+        let clock = || {
+            base.saturating_add(
+                ShutdownBudget::mono_now()
+                    .saturating_duration_since(start)
+                    .as_millis() as u64,
+            )
+        };
         let confirmed = pass
             .budget
             .probe(
@@ -261,9 +331,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let round = fresh_monotonic_fence(pass.budget.last_fence);
             pass.budget.last_fence = Some(round);
             let ts = clock();
+            let polled = std::sync::atomic::AtomicBool::new(false);
             let (a, b) = pass
                 .budget
                 .probe(&mut pass.allowance, cost, async {
+                    polled.store(true, std::sync::atomic::Ordering::Relaxed);
                     Ok(tokio::join!(
                         self.primary.shutdown_position(ts, round),
                         self.hedge.shutdown_position(ts, round)
@@ -271,10 +343,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 })
                 .await
                 .inspect_err(|_| {
-                    // A timed-out join can drop an already-completed 429
-                    // from either leg. Neither domain is safe for a new pair.
-                    pass.budget.rate_limited(vp);
-                    pass.budget.rate_limited(vh);
+                    // Only fence both domains if the join actually started; a pre-start
+                    // probe refusal cannot have dropped an in-flight 429 from either leg.
+                    if polled.load(std::sync::atomic::Ordering::Relaxed) {
+                        pass.budget.rate_limited(vp);
+                        pass.budget.rate_limited(vh);
+                    }
                 })?;
             let a = pass.budget.checked_read(vp, a);
             let b = pass.budget.checked_read(vh, b);

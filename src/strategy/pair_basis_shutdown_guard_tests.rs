@@ -177,3 +177,262 @@ async fn shutdown_single_leg_probe_respects_final_sweep_reserve() -> Result<()> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn shutdown_pre_start_probe_refusal_does_not_rate_limit_healthy_venue() -> Result<()> {
+    let mut budget = ShutdownBudget::new(ShutdownBudget::mono_now());
+    budget.rate_limited(VenueKind::Arcus);
+
+    let (mut cfg1, _, h1) = matched_pair()?;
+    cfg1.primary = spec(VenueKind::Arcus, "NVDA-USD");
+    cfg1.primary.settlement_currency = None;
+    let p1 = SimVenuePort::new(cfg1.primary.clone(), 200.)?;
+    p1.set_book(book(T, "100", "100.1"));
+    p1.set_position(Decimal::ZERO);
+    h1.set_position(Decimal::new(-3, 1));
+    let mut first =
+        PairBasisCoordinator::new(cfg1, p1.clone(), lose(&h1, &p1, "ok"), 400., 20_000, None)?;
+    let err = first
+        .flatten_for_shutdown_in(T, &mut budget)
+        .await
+        .expect_err(
+            "Arcus read budget is exhausted so post-terminal joint read must fail pre-start",
+        );
+    assert!(
+        format!("{err:#}").contains("shutdown read budget exhausted"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(h1.submitted_orders().len(), 1);
+    // p1 was flat (1 prep read) and h1 was open (2 prep reads); neither leg's
+    // post-terminal position read should have started.
+    assert_eq!((p1.account_queries(), h1.account_queries()), (1, 2));
+
+    // A healthy sibling HL-only pair must NOT be rate-limited by Arcus's pre-start refusal.
+    let (cfg2, p2, h2) = matched_pair()?;
+    p2.set_position(Decimal::new(3, 1));
+    h2.set_position(Decimal::new(-3, 1));
+    let mut second = PairBasisCoordinator::new(cfg2, p2.clone(), h2.clone(), 400., 20_000, None)?;
+    second.flatten_for_shutdown_in(T, &mut budget).await?;
+    assert_eq!(
+        (p2.submitted_orders().len(), h2.submitted_orders().len()),
+        (1, 1)
+    );
+    assert_eq!(
+        (p2.position(), h2.position()),
+        (Decimal::ZERO, Decimal::ZERO)
+    );
+    second.verify_clean_shutdown(T + 1).await
+}
+
+#[tokio::test]
+async fn shutdown_pre_send_local_abort_does_not_burn_shared_budget_or_mark_sent() -> Result<()> {
+    let mut budget = ShutdownBudget::new(ShutdownBudget::mono_now());
+    let ok_cancel = || (Ok(0), Ok(0));
+    let ok_acct = |pos: Decimal| VenueAccountState {
+        equity_usd: 200.0,
+        available_margin_usd: 200.0,
+        position_qty: pos,
+        open_orders_count: 0,
+        observed_at_ms: T,
+        is_authoritative: true,
+    };
+
+    for i in 0..2 {
+        let (mut cfg, _, h) = matched_pair()?;
+        cfg.primary.settlement_currency = Some("USDG".to_owned());
+        cfg.max_order_usd = 45.05;
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.)?;
+        p.set_book(book(T, "100", "100.1"));
+        p.set_position(Decimal::new(3, 1));
+        h.set_position(Decimal::new(-3, 1));
+        let (dir, journal) = temp_journal(&format!("presend_{i}"), T);
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            lose(&p, &h, "wire_cap"),
+            h.clone(),
+            400.,
+            20_000,
+            Some(journal),
+        )?;
+        let (sent, res) = c
+            .flatten_prepared_in(
+                T,
+                &ok_cancel(),
+                &(
+                    Ok(ok_acct(Decimal::new(3, 1))),
+                    Ok(ok_acct(Decimal::new(-3, 1))),
+                ),
+                &mut budget,
+            )
+            .await;
+        assert!(!sent, "local pre-send cap reject must not mark sent");
+        assert!(res.is_err());
+        assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+        assert_eq!(c.journal.as_ref().unwrap().unresolved_count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Two pre-send rejects must NOT have exhausted the 3000ms shared proof budget.
+    let (cfg, p, h) = matched_pair()?;
+    p.set_position(Decimal::new(3, 1));
+    h.set_position(Decimal::new(-3, 1));
+    let mut healthy = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, None)?;
+    let (sent, res) = healthy
+        .flatten_prepared_in(
+            T,
+            &ok_cancel(),
+            &(
+                Ok(ok_acct(Decimal::new(3, 1))),
+                Ok(ok_acct(Decimal::new(-3, 1))),
+            ),
+            &mut budget,
+        )
+        .await;
+    assert!(sent);
+    res?;
+    assert_eq!((p.position(), h.position()), (Decimal::ZERO, Decimal::ZERO));
+    healthy.verify_clean_shutdown(T + 1).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_paused_clock_past_write_deadline_fails_before_send_without_marking_sent()
+-> Result<()> {
+    let start = ShutdownBudget::mono_now();
+    let mut budget = ShutdownBudget::new(start);
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+
+    let (cfg, p, h) = matched_pair()?;
+    p.set_position(Decimal::new(3, 1));
+    h.set_position(Decimal::new(-3, 1));
+    let mut c = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, None)?;
+    let acct = |pos: Decimal| VenueAccountState {
+        equity_usd: 200.0,
+        available_margin_usd: 200.0,
+        position_qty: pos,
+        open_orders_count: 0,
+        observed_at_ms: T,
+        is_authoritative: true,
+    };
+    let (sent, res) = c
+        .flatten_prepared_in(
+            T,
+            &(Ok(0), Ok(0)),
+            &(Ok(acct(Decimal::new(3, 1))), Ok(acct(Decimal::new(-3, 1)))),
+            &mut budget,
+        )
+        .await;
+    assert!(!sent, "pre-deadline refusal must not mark sent");
+    assert!(
+        format!("{:#}", res.expect_err("past write_until must refuse"))
+            .contains("shutdown dispatch deadline")
+    );
+    assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_buggy_port_ignoring_pre_send_abort_fails_closed_and_fences_429() -> Result<()> {
+    struct IgnoreAbortPort {
+        inner: SimVenuePort,
+        return_429: bool,
+    }
+    #[async_trait]
+    impl VenuePort for IgnoreAbortPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            self.inner.spec()
+        }
+        async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
+            self.inner.fetch_book(now).await
+        }
+        async fn fetch_account(&self, now: u64) -> Result<VenueAccountState> {
+            self.inner.fetch_account(now).await
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            self.inner.cancel_all().await
+        }
+        async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+            self.inner.submit_order(req).await
+        }
+        async fn submit_with_journal(
+            &self,
+            req: &VenueOrderReq,
+            before: &mut BeforeSend<'_>,
+        ) -> Result<VenueOrderResult> {
+            let mut wire = req.clone();
+            wire.limit_price = Decimal::from(150);
+            // Intentionally swallow before_send's LocalPreSendAbort error.
+            let _ = before(&wire, Some(42));
+            if self.return_429 {
+                bail!("synthetic HTTP 429");
+            }
+            self.inner.submit_order(&wire).await
+        }
+    }
+
+    let ok_acct = |pos: Decimal| VenueAccountState {
+        equity_usd: 200.0,
+        available_margin_usd: 200.0,
+        position_qty: pos,
+        open_orders_count: 0,
+        observed_at_ms: T,
+        is_authoritative: true,
+    };
+
+    for return_429 in [false, true] {
+        let mut budget = ShutdownBudget::new(ShutdownBudget::mono_now());
+        let (mut cfg, _, h) = matched_pair()?;
+        cfg.primary.settlement_currency = Some("USDG".to_owned());
+        cfg.max_order_usd = 45.05;
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.)?;
+        p.set_book(book(T, "100", "100.1"));
+        p.set_position(Decimal::new(3, 1));
+        h.set_position(Decimal::new(-3, 1));
+        let mut c = PairBasisCoordinator::new(
+            cfg,
+            IgnoreAbortPort {
+                inner: p.clone(),
+                return_429,
+            },
+            h.clone(),
+            400.,
+            20_000,
+            None,
+        )?;
+        let (sent, res) = c
+            .flatten_prepared_in(
+                T,
+                &(Ok(0), Ok(0)),
+                &(
+                    Ok(ok_acct(Decimal::new(3, 1))),
+                    Ok(ok_acct(Decimal::new(-3, 1))),
+                ),
+                &mut budget,
+            )
+            .await;
+        assert!(sent, "buggy port ignoring pre-send abort must mark sent");
+        assert!(
+            format!("{:#}", res.expect_err("must fail closed"))
+                .contains("shutdown dispatch evidence inconsistent")
+        );
+
+        // When the buggy wire attempt hit 429, the next HL pair must be fenced.
+        let (cfg2, p2, h2) = matched_pair()?;
+        p2.set_position(Decimal::new(3, 1));
+        h2.set_position(Decimal::new(-3, 1));
+        let mut next = PairBasisCoordinator::new(cfg2, p2.clone(), h2.clone(), 400., 20_000, None)?;
+        let (_, res2) = next
+            .flatten_prepared_in(
+                T,
+                &(Ok(0), Ok(0)),
+                &(
+                    Ok(ok_acct(Decimal::new(3, 1))),
+                    Ok(ok_acct(Decimal::new(-3, 1))),
+                ),
+                &mut budget,
+            )
+            .await;
+        assert_eq!(res2.is_err(), return_429);
+        assert_eq!(p2.submitted_orders().len(), usize::from(!return_429));
+    }
+    Ok(())
+}

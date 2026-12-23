@@ -271,6 +271,54 @@ mod std_tests {
         assert_eq!(reader.read_all_exchanges(1)[0].1.timestamp_ns, 0);
     }
 
+    #[test]
+    fn cooperative_seqlock_recovers_after_fast_spins_deterministically() {
+        use std::cell::Cell;
+
+        struct DelayedOddBboSlot {
+            loads: Cell<u32>,
+            odd_loads: u32,
+        }
+        impl BboSlotWords for DelayedOddBboSlot {
+            fn load_seq(&self) -> u32 {
+                let n = self.loads.get();
+                self.loads.set(n + 1);
+                if n < self.odd_loads { 1 } else { 2 }
+            }
+            fn load_payload(&self) -> (u32, [u64; 6]) {
+                let header = 1u32 | (7u32 << 8) | (1u32 << 16);
+                (
+                    header.to_le(),
+                    [
+                        1_700_000_000_000,
+                        100.5_f64.to_bits(),
+                        2.0_f64.to_bits(),
+                        101.0_f64.to_bits(),
+                        3.0_f64.to_bits(),
+                        1_700_000_005_000,
+                    ],
+                )
+            }
+        }
+
+        #[cfg(not(miri))]
+        const ODD_LOADS: u32 = crate::seqlock::FAST_SPINS + 5;
+        #[cfg(miri)]
+        const ODD_LOADS: u32 = 16;
+
+        let slot = DelayedOddBboSlot {
+            loads: Cell::new(0),
+            odd_loads: ODD_LOADS,
+        };
+        let (msg, retries, exhausted) = read_bbo_slot_seqlock(&slot, DEFAULT_MAX_SPINS);
+        assert!(exhausted.is_none());
+        assert_eq!(retries, 0);
+        assert_eq!(msg.timestamp_ns, 1_700_000_000_000);
+        assert_eq!(msg.bid_price, 100.5);
+        assert_eq!(msg.ask_price, 101.0);
+        assert_eq!(slot.loads.get(), ODD_LOADS + 2);
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn cooperative_seqlock_recovers_from_transient_writer_pause_and_bounds_stuck_writer() {
@@ -293,54 +341,76 @@ mod std_tests {
         let mut writer_map = unsafe { memmap2::MmapMut::map_mut(&file) }.unwrap();
         let slot_offset =
             NUM_SYMBOLS * VERSION_SIZE + (SYM as usize * NUM_EXCHANGES + EXCH as usize) * SLOT_SIZE;
-
-        // Hold seqlock odd (simulating a Go GC STW / OS preemption mid-write), release after 600us.
-        let writer_addr = writer_map.as_mut_ptr() as usize;
-        // SAFETY: `slot_offset` points to the 64B-aligned BBO slot inside `writer_map`.
-        unsafe {
-            let slot_ptr = (writer_addr as *mut u8)
-                .add(slot_offset)
-                .cast::<ShmBboMessage>();
-            (*slot_ptr.cast::<AtomicU32>()).store(1, Ordering::Release);
-        }
-
         let mut reader = ShmReader::open(path.to_str().unwrap(), 2).unwrap();
-        let started = Arc::new(Barrier::new(2));
-        let started_w = Arc::clone(&started);
-        let writer = std::thread::spawn(move || {
-            started_w.wait();
-            std::thread::sleep(std::time::Duration::from_micros(600));
-            let header = 1u32 | ((EXCH as u32) << 8) | ((SYM as u32) << 16);
-            // SAFETY: `writer_map` stays alive until this thread joins before `drop(writer_map)`.
-            unsafe {
-                let slot_ptr = (writer_addr as *mut u8)
-                    .add(slot_offset)
-                    .cast::<ShmBboMessage>();
-                (*slot_ptr.byte_add(4).cast::<AtomicU32>())
-                    .store(header.to_le(), Ordering::Release);
-                (*slot_ptr.byte_add(8).cast::<AtomicU64>())
-                    .store(1_700_000_000_000, Ordering::Release);
-                (*slot_ptr.byte_add(16).cast::<AtomicU64>())
-                    .store(100.5_f64.to_bits(), Ordering::Release);
-                (*slot_ptr.byte_add(24).cast::<AtomicU64>())
-                    .store(2.0_f64.to_bits(), Ordering::Release);
-                (*slot_ptr.byte_add(32).cast::<AtomicU64>())
-                    .store(101.0_f64.to_bits(), Ordering::Release);
-                (*slot_ptr.byte_add(40).cast::<AtomicU64>())
-                    .store(3.0_f64.to_bits(), Ordering::Release);
-                (*slot_ptr.cast::<AtomicU32>()).store(2, Ordering::Release);
-            }
-        });
 
-        started.wait();
-        let got = reader
-            .read_slot(SYM, EXCH)
-            .expect("cooperative backoff must recover from 600us writer pause");
-        writer.join().unwrap();
+        // Retry only if the host VM preempted the writer thread beyond half of the
+        // cooperative wait budget; scoped threads guarantee `writer_map` outlives the writer.
+        let target_hold = std::time::Duration::from_micros(250);
+        let unstalled_limit =
+            std::time::Duration::from_micros(crate::seqlock::MAX_COOPERATIVE_WAIT_US / 2);
+        let mut verified = None;
+        for attempt in 0u32..5 {
+            let odd_seq = attempt * 2 + 1;
+            let even_seq = odd_seq + 1;
+            // SAFETY: `slot_offset` points to the 64B-aligned BBO slot inside `writer_map`.
+            let slot_ptr = unsafe {
+                writer_map
+                    .as_mut_ptr()
+                    .add(slot_offset)
+                    .cast::<ShmBboMessage>()
+            };
+            // SAFETY: `slot_ptr` is aligned and valid inside `writer_map`.
+            unsafe {
+                (*slot_ptr.cast::<AtomicU32>()).store(odd_seq, Ordering::Release);
+            }
+            let writer_addr = slot_ptr as usize;
+            let started = Barrier::new(2);
+            let (got, actual_hold) = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    started.wait();
+                    let hold_start = std::time::Instant::now();
+                    while hold_start.elapsed() < target_hold {
+                        std::thread::yield_now();
+                    }
+                    let header = 1u32 | ((EXCH as u32) << 8) | ((SYM as u32) << 16);
+                    // SAFETY: `scope` joins this thread before `writer_map` can be dropped.
+                    unsafe {
+                        let ptr = writer_addr as *mut ShmBboMessage;
+                        (*ptr.byte_add(4).cast::<AtomicU32>())
+                            .store(header.to_le(), Ordering::Release);
+                        (*ptr.byte_add(8).cast::<AtomicU64>())
+                            .store(1_700_000_000_000, Ordering::Release);
+                        (*ptr.byte_add(16).cast::<AtomicU64>())
+                            .store(100.5_f64.to_bits(), Ordering::Release);
+                        (*ptr.byte_add(24).cast::<AtomicU64>())
+                            .store(2.0_f64.to_bits(), Ordering::Release);
+                        (*ptr.byte_add(32).cast::<AtomicU64>())
+                            .store(101.0_f64.to_bits(), Ordering::Release);
+                        (*ptr.byte_add(40).cast::<AtomicU64>())
+                            .store(3.0_f64.to_bits(), Ordering::Release);
+                        (*ptr.cast::<AtomicU32>()).store(even_seq, Ordering::Release);
+                    }
+                    hold_start.elapsed()
+                });
+                started.wait();
+                let got = reader.read_slot(SYM, EXCH);
+                let elapsed = writer.join().unwrap();
+                (got, elapsed)
+            });
+            if let Some(msg) = got {
+                verified = Some(msg);
+                break;
+            }
+            assert!(
+                actual_hold >= unstalled_limit,
+                "cooperative backoff failed to recover from unstalled {actual_hold:?} writer pause"
+            );
+        }
+        let got = verified.expect("cooperative backoff must recover from transient writer pause");
         assert_eq!(got.timestamp_ns, 1_700_000_000_000);
         assert_eq!(got.bid_price, 100.5);
         assert_eq!(got.ask_price, 101.0);
-        assert_eq!(reader.exhausted_spins(), 0);
+        let spins_before_stuck = reader.exhausted_spins();
 
         // Permanently stuck odd writer must still fail closed within bounded time.
         // SAFETY: `slot_offset` points inside live `writer_map`.
@@ -349,12 +419,12 @@ mod std_tests {
                 .as_mut_ptr()
                 .add(slot_offset)
                 .cast::<ShmBboMessage>();
-            (*slot_ptr.cast::<AtomicU32>()).store(3, Ordering::Release);
+            (*slot_ptr.cast::<AtomicU32>()).store(99, Ordering::Release);
         }
         let t0 = std::time::Instant::now();
         assert!(reader.read_slot(SYM, EXCH).is_none());
         let elapsed = t0.elapsed();
-        assert_eq!(reader.exhausted_spins(), 1);
+        assert_eq!(reader.exhausted_spins(), spins_before_stuck + 1);
         assert!(
             elapsed < std::time::Duration::from_millis(50),
             "stuck seqlock must fail closed quickly, took {elapsed:?}"

@@ -434,7 +434,7 @@ run_priv install -m 0755 deploy/oasis/rollback.sh "$dest/rollback.sh"
 run_priv install -m 0755 deploy/oasis/release-lock-exec.sh "$dest/release-lock-exec.sh"
 run_priv install -m 0644 deploy/oasis/release-state.sh "$dest/"
 run_priv install -m 0755 \
-  scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness,aleph_sealed_eval_gateway,dead_hypothesis_gate,lakehouse_grid,pair_basis_attribution,pair_basis_evidence,pair_basis_journal}.py \
+  scripts/{capture_timing,archive_public_capture,inventory_public_sources,quant_lakehouse,flywheel_sync,live_attribution,perp_rolling_runner,run_oos_validation_gate,ant_rth_replay,rth_ant_prereg_tool,onboard_exchange_env,verify_venue_readiness,aleph_sealed_eval_gateway,dead_hypothesis_gate,lakehouse_grid,pair_basis_attribution,pair_basis_egress,pair_basis_egress_checks,pair_basis_egress_history,pair_basis_egress_sample,pair_basis_evidence,pair_basis_journal,pair_basis_stop_capacity,pair_basis_stop_capture}.py \
   "$dest/scripts/"
 for unit in "${managed_units[@]}"; do
   run_priv install -m 0644 "deploy/oasis/$unit" "$dest/systemd/"
@@ -468,6 +468,7 @@ done
 "$python_bin" -E -S -B "$dest/scripts/aleph_sealed_eval_gateway.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/dead_hypothesis_gate.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/scripts/live_attribution.py" --help >/dev/null
+"$python_bin" -E -S -B "$dest/scripts/pair_basis_egress.py" --help >/dev/null
 "$python_bin" -E -S -B "$dest/preflight_node.py" --help >/dev/null
 "$dest/bin/perp-capture" -check -duration 5m -binance BTCUSDT -arcus-ws NVDA-USD -arcus-trades -arcus-funding-interval 5m \
   -hyperliquid io:NVDA -hl-fast-book -hl-trades -hl-funding-interval 5m \

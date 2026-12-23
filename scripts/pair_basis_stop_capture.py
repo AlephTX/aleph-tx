@@ -28,9 +28,23 @@ SUMMARY = {
 }
 
 
+def _validate_weight(venue: str, kind: str, raw_weight: object) -> int:
+    weight = natural(raw_weight, zero=True)
+    if weight == 0:
+        # Zero IP weight is valid only for Arcus subaccount-pool actions
+        # (codes 12..15) or unpriced external/runner frames (e.g. history).
+        require(
+            (venue == "arcus" and kind in ("order", "final_cancel"))
+            or kind in ("external", "runner"),
+            "non_positive_ip_weight",
+        )
+    return weight
+
+
 def _validate(row: dict, source: int) -> None:
     kind = row["kind"]
-    require(row["venue"] in LIMIT and natural(row["weight"]))
+    require(row["venue"] in LIMIT)
+    _validate_weight(row["venue"], kind, row["weight"])
     if source == 0:
         require(kind in ("runner", "order", "final_cancel", "final_verify"))
     else:

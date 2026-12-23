@@ -115,3 +115,24 @@ class CapacityTests(unittest.TestCase):
         last["offset_ms"] = 30_000
         result = check_capacity(data)["results"]["partial_fill"]
         self.assertIn("write_deadline_or_phase", result["gaps"])
+
+    def test_zero_weight_arcus_pools_and_unpriced_attempts_fail_closed(self):
+        data = synthetic()
+        for row in data["trials"]["normal"]["attempts"]:
+            if row["kind"] == "order" and row["venue"] == "arcus":
+                row["weight"] = 0
+        report = check_capacity(data)
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+        self.assertFalse(report["live_authorized"])
+        self.assertIn("unverified_subaccount_pool", report["results"]["normal"]["gaps"])
+
+        data2 = synthetic()
+        data2["trials"]["normal"]["attempts"][0]["weight"] = 0
+        report2 = check_capacity(data2)
+        self.assertEqual(report2["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("unpriced_attempt", report2["results"]["normal"]["gaps"])
+
+        data3 = synthetic()
+        data3["trials"]["normal"]["attempts"][2]["weight"] = 0  # HL order
+        with self.assertRaisesRegex(ValueError, "non_positive_ip_weight"):
+            check_capacity(data3)

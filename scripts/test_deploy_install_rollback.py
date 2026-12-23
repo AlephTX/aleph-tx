@@ -100,8 +100,14 @@ class DeployInstallRollbackTest(unittest.TestCase):
             "lakehouse_grid.py",
             "live_attribution.py",
             "pair_basis_attribution.py",
+            "pair_basis_egress.py",
+            "pair_basis_egress_checks.py",
+            "pair_basis_egress_history.py",
+            "pair_basis_egress_sample.py",
             "pair_basis_evidence.py",
             "pair_basis_journal.py",
+            "pair_basis_stop_capacity.py",
+            "pair_basis_stop_capture.py",
         ):
             shutil.copy2(
                 REPO_ROOT / "scripts" / real_script,
@@ -596,21 +602,31 @@ else:
                 "lakehouse_grid.py",
                 "live_attribution.py",
                 "pair_basis_attribution.py",
+                "pair_basis_egress.py",
+                "pair_basis_egress_checks.py",
+                "pair_basis_egress_history.py",
+                "pair_basis_egress_sample.py",
                 "pair_basis_evidence.py",
                 "pair_basis_journal.py",
+                "pair_basis_stop_capacity.py",
+                "pair_basis_stop_capture.py",
             ):
                 self.assertTrue((p["opt_root"] / "current" / "scripts" / dep).is_file(), msg=dep)
             scripts_dir = p["opt_root"] / "current" / "scripts"
             for check_argv in (
                 [sys.executable, "-E", "-S", "-B", str(scripts_dir / "dead_hypothesis_gate.py"), "--help"],
                 [sys.executable, "-E", "-S", "-B", str(scripts_dir / "live_attribution.py"), "--help"],
+                [sys.executable, "-E", "-S", "-B", str(scripts_dir / "pair_basis_egress.py"), "--help"],
                 [
                     sys.executable,
                     "-E",
                     "-S",
                     "-B",
                     "-c",
-                    f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); import pair_basis_attribution",
+                    (
+                        f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); "
+                        "import pair_basis_attribution, pair_basis_egress"
+                    ),
                 ],
             ):
                 smoke = subprocess.run(check_argv, capture_output=True, text=True, check=False)

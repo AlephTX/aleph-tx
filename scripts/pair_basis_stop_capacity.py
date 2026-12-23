@@ -53,7 +53,14 @@ def _trial(case: str, trial: dict) -> tuple[dict, dict[int, str]]:
             require(kind in ("order", "runner") and ms >= 0 and row["fault"] in CASES[1:], "wrong_fault")
             faults.add(row["fault"])
         previous = ms
-        weight = natural(row["weight"])
+        weight = natural(row["weight"], zero=True)
+        if weight == 0:
+            if venue == "arcus" and kind in ("order", "final_cancel"):
+                gaps.add("unverified_subaccount_pool")
+            elif kind in ("external", "runner"):
+                gaps.add("unpriced_attempt")
+            else:
+                require(False, "non_positive_ip_weight")
         while active and active[0][0] < ms - 60_000:
             _, v, old = active.popleft()
             used[v] -= old

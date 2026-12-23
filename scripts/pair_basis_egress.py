@@ -49,8 +49,20 @@ KINDS = {
     15: ("arcus", "schedule_cancel", (0,)),
 }
 ARCUS_POOLS = {12: ("order", 1), 13: ("cancel", 1), 14: ("cancel", 1000), 15: ("schedule_calls", 1)}
-ACTION_CODES = {2, 6, *ARCUS_POOLS}
+ORDER_CODES = {"hl": {2}, "arcus": {6, 12}}
+COMPLETENESS_ERRORS = {"unverified_subaccount_pool", "unpriced_or_bounded"}
 WINDOW = 60_000_000_000
+
+
+def _is_final_cancel_frame(code: int, weight: int) -> bool:
+    # A clean flat final_cancel sweep emits only the venue's open-orders list
+    # (HL openOrders weight=20; Arcus /v1/openOrders list_bound weight=40) when
+    # no resting orders exist, or an explicit cancel action when orders exist.
+    return (
+        code in (2, 6, 13, 14, 15)
+        or (code == 1 and weight == 20)
+        or (code == 5 and weight == 40)
+    )
 
 
 class Observation:
@@ -95,11 +107,11 @@ class Observation:
         if last_seq and seq <= last_seq:
             self.errors["sequence_gap_or_reordering"] += 1
             return
-        if seq != last_seq + 1:
-            self.errors["sequence_gap_or_reordering" if last_seq else "missing_prefix"] += 1
         if not last_ns <= ns <= now:
             self.errors["clock_or_order"] += 1
             return
+        if seq != last_seq + 1:
+            self.errors["sequence_gap_or_reordering" if last_seq else "missing_prefix"] += 1
         self.last[name] = seq, ns
         if code in (8, 10) and key not in self.histories:
             self.histories[key] = code, ns
@@ -230,21 +242,51 @@ def audit_observations(capture: dict, sources: dict[str, int],
                 gaps.add("short_observation")
             if set(obs.labels.values()) != set(sources):
                 gaps.add("observation_roster")
-            if obs.summary(finish)["errors"]:
-                gaps.add("incomplete_meter")
+            for err_key in obs.summary(finish)["errors"]:
+                if err_key in COMPLETENESS_ERRORS:
+                    gaps.add(err_key)
+                else:
+                    gaps.add("incomplete_meter")
+            if any(sources.get(name) == 0 and end < ns <= finish for ns, name, _, _ in obs.rows):
+                gaps.add("late_runner_attempt")
             expected = Counter((s["source"], row["ns"], row["venue"], row["weight"])
                                for s in trial["streams"] for row in s["events"] if start <= row["ns"] <= end)
             received = Counter((sources.get(name), ns, KINDS[code][0], weight)
                                for ns, name, code, weight in obs.rows if start <= ns <= end)
             if expected != received:
                 gaps.add("attempt_mismatch")
-            actions = Counter((ns, KINDS[code][0], weight)
-                              for ns, name, code, weight in obs.rows
-                              if sources.get(name) == 0 and code in ACTION_CODES and start <= ns <= end)
-            required = Counter((r["ns"], r["venue"], r["weight"]) for s in trial["streams"]
-                               if s["source"] == 0 for r in s["events"]
-                               if r["kind"] in ("order", "final_cancel") and start <= r["ns"] <= end)
-            if required - actions:
+            order_frames = Counter(
+                (ns, KINDS[code][0], weight)
+                for ns, name, code, weight in obs.rows
+                if sources.get(name) == 0 and code in ORDER_CODES.get(KINDS[code][0], ()) and start <= ns <= end
+            )
+            cancel_frames = Counter(
+                (ns, KINDS[code][0], weight)
+                for ns, name, code, weight in obs.rows
+                if sources.get(name) == 0 and _is_final_cancel_frame(code, weight) and start <= ns <= end
+            )
+            combined_frames = Counter(
+                (ns, KINDS[code][0], weight)
+                for ns, name, code, weight in obs.rows
+                if sources.get(name) == 0
+                and (code in ORDER_CODES.get(KINDS[code][0], ()) or _is_final_cancel_frame(code, weight))
+                and start <= ns <= end
+            )
+            required_orders = Counter(
+                (r["ns"], r["venue"], r["weight"])
+                for s in trial["streams"] if s["source"] == 0
+                for r in s["events"] if r["kind"] == "order" and start <= r["ns"] <= end
+            )
+            required_cancels = Counter(
+                (r["ns"], r["venue"], r["weight"])
+                for s in trial["streams"] if s["source"] == 0
+                for r in s["events"] if r["kind"] == "final_cancel" and start <= r["ns"] <= end
+            )
+            if (
+                (required_orders - order_frames)
+                or (required_cancels - cancel_frames)
+                or ((required_orders + required_cancels) - combined_frames)
+            ):
                 gaps.add("missing_action")
         if gaps:
             result["status"] = "INCOMPLETE_EVIDENCE"
@@ -272,11 +314,12 @@ def collect(path: Path, seconds: int, *, maintenance: bool = False) -> tuple[Obs
     names = members(roster)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
         listener.setsockopt(socket.SOL_SOCKET, vars(socket)["SO_PASSCRED"], 1)
+        start_ns = time.monotonic_ns()
         listener.bind(str(path))  # Never replace an existing file.
         identity = path.lstat()
         try:
             path.chmod(0o620)
-            obs = Observation(names, time.monotonic_ns())
+            obs = Observation(names, start_ns)
             if maintenance:
                 # External-only measures cannot prove runner load, even with perfect delivery.
                 obs.errors["runner_not_observed"] += 1

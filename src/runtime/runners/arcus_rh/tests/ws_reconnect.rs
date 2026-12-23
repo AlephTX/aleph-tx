@@ -173,7 +173,9 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                 "role": "MAKER",
                 "createdAt": t_outage_rest_us
             }));
-            s.arcus_pos = 0.0;
+            // Net after tr-before-ws (+0.25), tr-outage-ws (+0.25), and tr-outage-rest (-0.25)
+            // is +0.25 until tr-live-after (-0.25) is emitted on ws2.
+            s.arcus_pos = 0.25;
         }
         let _ = ws1.close(None).await;
         drop(ws1);
@@ -236,7 +238,17 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                     }),
                     "positions" => json!({
                         "type": "subscribed", "channel": "positions",
-                        "contents": { "isSnapshot": true, "lastSequenceId": 110, "positions": {} }
+                        "contents": {
+                            "isSnapshot": true,
+                            "lastSequenceId": 110,
+                            "positions": [{
+                                "marketId": 1,
+                                "marketDisplayName": "NVDA-USD",
+                                "side": "LONG",
+                                "size": "0.25",
+                                "sequenceNumber": 110
+                            }]
+                        }
                     }),
                     _ => json!({
                         "type": "subscribed", "channel": "account",
@@ -248,6 +260,22 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                 };
                 let _ = ws2.send(Message::Text(ack.to_string().into())).await;
             }
+        }
+        {
+            let mut s = st_for_ws.lock().await;
+            s.arcus_fills.push(json!({
+                "tradeId": "tr-live-after",
+                "orderId": "oid-a-0001-000000000004",
+                "clientId": "a-0001-000000000004",
+                "marketId": 1,
+                "side": "SELL",
+                "size": "0.25",
+                "price": "100.01",
+                "fee": "0",
+                "role": "MAKER",
+                "createdAt": t_live_after_us
+            }));
+            s.arcus_pos = 0.0;
         }
         let _ = ws2
             .send(Message::Text(
@@ -268,6 +296,21 @@ async fn private_ws_reconnect_recovers_outage_fills_and_positions_mismatch_block
                         "createdAt": t_live_after_us,
                         "sequenceNumber": 111
                     }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let _ = ws2
+            .send(Message::Text(
+                json!({
+                    "type": "channel_data",
+                    "channel": "positions",
+                    "isSnapshot": false,
+                    "contents": {
+                        "lastSequenceId": 111,
+                        "positions": []
+                    }
                 })
                 .to_string()
                 .into(),

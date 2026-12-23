@@ -23,6 +23,27 @@ fn weight(path: &str) -> u32 {
     }
 }
 
+fn is_retryable_error_source(e: &(dyn std::error::Error + 'static)) -> bool {
+    if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    }) {
+        return true;
+    }
+    let lower = e.to_string().to_ascii_lowercase();
+    lower.starts_with("connection error received: not a result of an error")
+        || lower.contains("connection closed before message completed")
+        || lower.contains("without sending tls close_notify")
+        || lower.starts_with("connection reset")
+        || lower.starts_with("broken pipe")
+        || lower.starts_with("unexpected eof")
+        || lower.starts_with("unexpected end of file")
+}
+
 /// Only retry pre-response transport failures. An HTTP/2 error also covers
 /// protocol violations and throttling, so require the specific NO_ERROR cause.
 fn is_retryable_stale_connection_error(err: &reqwest::Error) -> bool {
@@ -34,13 +55,7 @@ fn is_retryable_stale_connection_error(err: &reqwest::Error) -> bool {
     }
     let mut cur = std::error::Error::source(err);
     while let Some(e) = cur {
-        let lower = e.to_string().to_ascii_lowercase();
-        if lower.starts_with("connection error received: not a result of an error")
-            || lower.contains("connection closed before message completed")
-            || lower.starts_with("connection reset")
-            || lower.starts_with("broken pipe")
-            || lower.starts_with("unexpected eof")
-        {
+        if is_retryable_error_source(e) {
             return true;
         }
         cur = e.source();
@@ -158,4 +173,33 @@ async fn send_read_only_get_refuses_non_get_method() {
         .await
         .expect_err("POST must be refused by read_once_get");
     assert!(format!("{err:#}").contains("refuses non-GET method POST"));
+}
+
+#[test]
+fn retryable_error_source_matches_unexpected_eof_and_rustls_close_notify() {
+    use std::io::{Error, ErrorKind};
+
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::BrokenPipe,
+        ErrorKind::UnexpectedEof,
+    ] {
+        assert!(is_retryable_error_source(&Error::new(kind, "raw io")));
+    }
+    assert!(is_retryable_error_source(&Error::other(
+        "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+    )));
+    assert!(is_retryable_error_source(&Error::other(
+        "connection error received: not a result of an error"
+    )));
+    assert!(is_retryable_error_source(&Error::other(
+        "connection closed before message completed"
+    )));
+    for non_retryable in [
+        Error::new(ErrorKind::TimedOut, "timed out"),
+        Error::new(ErrorKind::ConnectionRefused, "connection refused"),
+        Error::other("http2 error: connection error received: enhance your calm"),
+    ] {
+        assert!(!is_retryable_error_source(&non_retryable));
+    }
 }

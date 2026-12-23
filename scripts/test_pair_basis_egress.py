@@ -274,6 +274,113 @@ class WireTests(unittest.TestCase):
         self.assertEqual(report["no_frames"], ["one", "two"])
         self.assertEqual(report["history_missing_receipts"], 0)
 
+    def test_clock_rejected_frame_does_not_double_fault_sequence(self):
+        obs = wire.Observation(NAMES, START)
+        end = START + wire.WINDOW
+        obs.accept(71, data(1, 10, 1, 2), end)
+        # Out-of-window timestamp AND skipped sequence: must record clock_or_order only.
+        obs.accept(71, data(5, 5, 1, 2), end)
+        obs.accept(71, data(5, wire.WINDOW + 1, 1, 2), end)
+        obs.accept(71, data(2, 11, 1, 2), end)
+        report = obs.summary(end)
+        self.assertEqual(report["received"], 2)
+        self.assertEqual(report["errors"], {"clock_or_order": 2})
+
+    def test_real_wire_arcus_pools_and_flat_final_cancel_cross_check_cleanly(self):
+        data_set = capture()
+        trial = data_set["trials"]["normal"]
+        roles = {"one": 0, "two": 1}
+        start = trial["stop_ns"] - wire.WINDOW
+        end = trial["verified_ns"]
+        obs = wire.Observation(NAMES, start)
+        runner_events = []
+        external_events = [
+            dict(seq=1, ns=start + 1_000_000, kind="external", venue="hl", weight=0),
+            dict(seq=2, ns=start + 2_000_000, kind="external", venue="arcus", weight=0),
+        ]
+        obs.accept(72, wire.FRAME.pack(b"AE41", 1, start + 1_000_000, 8, 0), end)
+        obs.accept(72, wire.FRAME.pack(b"AE41", 2, start + 2_000_000, 10, 0), end)
+        seq = 0
+        for i in range(38):
+            ns_p = trial["stop_ns"] + i * 100_000_000
+            ns_h = ns_p + 1_000_000
+            if i < 15:
+                seq += 1
+                runner_events.append(dict(seq=seq, ns=ns_p, kind="order", venue="hl", weight=1, slot=i, leg="primary"))
+                obs.accept(71, wire.FRAME.pack(b"AE41", seq, ns_p, 2, 1), end)
+            else:
+                seq += 1
+                runner_events.append(
+                    dict(seq=seq, ns=ns_p, kind="order", venue="arcus", weight=0, slot=i, leg="primary")
+                )
+                obs.accept(71, wire.FRAME.pack(b"AE41", seq, ns_p, 12, 0), end)
+            seq += 1
+            runner_events.append(dict(seq=seq, ns=ns_h, kind="order", venue="hl", weight=1, slot=i, leg="hedge"))
+            obs.accept(71, wire.FRAME.pack(b"AE41", seq, ns_h, 2, 1), end)
+        # Flat final_cancel emits only openOrders list checks (HL code=1 weight=20, Arcus code=5 weight=40).
+        fc_ns = trial["stop_ns"] + 30_000_000_000
+        for kind, venue, code, weight, dt in (
+            ("final_cancel", "hl", 1, 20, 0),
+            ("final_cancel", "arcus", 5, 40, 1_000_000),
+            ("final_verify", "hl", 1, 2, 2_000_000),
+            ("final_verify", "arcus", 4, 2, 3_000_000),
+        ):
+            seq += 1
+            runner_events.append(dict(seq=seq, ns=fc_ns + dt, kind=kind, venue=venue, weight=weight))
+            obs.accept(71, wire.FRAME.pack(b"AE41", seq, fc_ns + dt, code, weight), end)
+        trial["streams"][0].update(count=len(runner_events), events=runner_events)
+        trial["streams"][1].update(count=len(external_events), events=external_events)
+
+        result = wire.audit_observations(data_set, roles, {"normal": (obs, end)})
+        gaps = set(result["coverage_gaps"]["normal"])
+        self.assertEqual(gaps, {"unpriced_or_bounded", "unverified_subaccount_pool"})
+        self.assertEqual(result["status"], "INCOMPLETE_EVIDENCE")
+        self.assertFalse(result["live_authorized"])
+
+        # A late runner attempt after verified_ns (omitted from trial streams) must fail closed.
+        late_ns = end + 1_000_000
+        obs.accept(71, wire.FRAME.pack(b"AE41", seq + 1, late_ns, 2, 1), late_ns)
+        late_result = wire.audit_observations(data_set, roles, {"normal": (obs, late_ns)})
+        self.assertIn("late_runner_attempt", late_result["coverage_gaps"]["normal"])
+
+    def test_audit_observations_rejects_mismatched_order_and_final_cancel_codes(self):
+        data_set = capture()
+        trial = data_set["trials"]["normal"]
+        roles = {"one": 0, "two": 1}
+        start = trial["stop_ns"] - wire.WINDOW
+        end = trial["verified_ns"]
+        # Case 1: Arcus order paired with a cancel frame (code=13) must fail missing_action.
+        obs_cancel = wire.Observation(NAMES, start)
+        ns = trial["stop_ns"] + 1_000_000
+        trial["streams"][0].update(
+            count=1,
+            events=[dict(seq=1, ns=ns, kind="order", venue="arcus", weight=0, slot=15, leg="primary")],
+        )
+        trial["streams"][1].update(count=0, events=[])
+        obs_cancel.accept(71, wire.FRAME.pack(b"AE41", 1, ns, 13, 0), end)
+        res1 = wire.audit_observations(data_set, roles, {"normal": (obs_cancel, end)})
+        self.assertIn("missing_action", res1["coverage_gaps"]["normal"])
+
+        # Case 2: HL final_cancel paired with l2Book (code=1 weight=2) must fail missing_action.
+        obs_book = wire.Observation(NAMES, start)
+        trial["streams"][0].update(
+            count=1,
+            events=[dict(seq=1, ns=ns, kind="final_cancel", venue="hl", weight=2)],
+        )
+        obs_book.accept(71, wire.FRAME.pack(b"AE41", 1, ns, 1, 2), end)
+        res2 = wire.audit_observations(data_set, roles, {"normal": (obs_book, end)})
+        self.assertIn("missing_action", res2["coverage_gaps"]["normal"])
+
+        # Case 3: Arcus final_cancel paired with /v1/orders or /v1/fills (code=5 weight=70) must fail missing_action.
+        obs_hist = wire.Observation(NAMES, start)
+        trial["streams"][0].update(
+            count=1,
+            events=[dict(seq=1, ns=ns, kind="final_cancel", venue="arcus", weight=70)],
+        )
+        obs_hist.accept(71, wire.FRAME.pack(b"AE41", 1, ns, 5, 70), end)
+        res3 = wire.audit_observations(data_set, roles, {"normal": (obs_hist, end)})
+        self.assertIn("missing_action", res3["coverage_gaps"]["normal"])
+
 
 class ReadOnlyChecks(unittest.TestCase):
     def setUp(self):

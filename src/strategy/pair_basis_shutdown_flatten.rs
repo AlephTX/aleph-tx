@@ -32,9 +32,14 @@ async fn fetch_shutdown_book<V: VenuePort>(
     port: &V,
     base_now_ms: u64,
 ) -> Result<NormalizedLegBook> {
-    let started = std::time::Instant::now();
+    let started = ShutdownBudget::mono_now();
     crate::runtime::venue_port::live::fetch_book_paced_with_clock(port, || {
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_ms = u64::try_from(
+            ShutdownBudget::mono_now()
+                .saturating_duration_since(started)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         base_now_ms.saturating_add(elapsed_ms)
     })
     .await
@@ -187,7 +192,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// when the opposing venue is unreachable before dispatch, and requires proof before sizing
     /// a dependent hedge after an ambiguous submission.
     pub async fn flatten_for_shutdown(&mut self, now_ms: u64) -> Result<()> {
-        self.flatten_for_shutdown_in(now_ms, &mut ShutdownBudget::new(Instant::now()))
+        self.flatten_for_shutdown_in(now_ms, &mut ShutdownBudget::new(ShutdownBudget::mono_now()))
             .await
     }
 
@@ -201,7 +206,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         let p_local_open = !self.core.inv_primary().is_zero();
         let h_local_open = !self.core.inv_hedge().is_zero();
-        let start = Instant::now();
+        let start = ShutdownBudget::mono_now();
         let prev_fence = budget.last_fence;
         let prep = prep_both_legs_for_shutdown(
             &self.primary,
@@ -224,7 +229,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             bail!("single pair shutdown prepare timeout");
         };
         budget.last_fence = Some(budget.last_fence.map_or(prep_fence, |f| f.max(prep_fence)));
-        let now_ms = now_ms.saturating_add(start.elapsed().as_millis() as u64);
+        let now_ms = now_ms.saturating_add(
+            ShutdownBudget::mono_now()
+                .saturating_duration_since(start)
+                .as_millis() as u64,
+        );
         self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget)
             .await
             .1
@@ -243,7 +252,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             now_ms,
             cancels,
             accts,
-            &mut ShutdownBudget::new(Instant::now()),
+            &mut ShutdownBudget::new(ShutdownBudget::mono_now()),
         )
         .await
     }
@@ -349,13 +358,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             allowance: budget.begin_slot(),
             budget,
             now_ms,
-            start: Instant::now(),
+            start: ShutdownBudget::mono_now(),
             sent: false,
             paired: false,
             standby: std::time::Duration::ZERO,
         };
         let deadline = pass.budget.write_until;
-        let result = if Instant::now() >= deadline {
+        let result = if ShutdownBudget::mono_now() >= deadline {
             Err(anyhow::anyhow!("shutdown dispatch deadline"))
         } else {
             tokio::time::timeout_at(

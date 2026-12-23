@@ -75,10 +75,23 @@ fn arcus_kind(path: &str) -> Kind {
     }
 }
 
+fn arcus_action_local_weight(kind: Kind) -> u32 {
+    if matches!(kind, Kind::ArcusAction) {
+        1500
+    } else {
+        0
+    }
+}
+
 pub(crate) fn arcus_action(path: &str) {
     // These individual actions draw on subaccount pools. Do not extend
     // the IP exemption to unclassified or batched endpoints.
-    egress::emit(arcus_kind(path), 0);
+    let kind = arcus_kind(path);
+    let local_weight = arcus_action_local_weight(kind);
+    if local_weight > 0 {
+        observe(0, local_weight);
+    }
+    egress::emit(kind, 0);
 }
 
 pub(crate) fn hl_action(items: usize) {
@@ -137,7 +150,18 @@ mod tests {
             Kind::ArcusSchedulePool
         ));
         for path in ["/v1/batchPlaceOrders", "/v1/cancelAll", ""] {
-            assert!(matches!(arcus_kind(path), Kind::ArcusAction));
+            let kind = arcus_kind(path);
+            assert!(matches!(kind, Kind::ArcusAction));
+            assert_eq!(arcus_action_local_weight(kind), 1500);
+        }
+        for path in [
+            "/v1/placeOrder",
+            "/v1/modifyOrder",
+            "/v1/cancelOrder",
+            "/v1/cancelAllOrders",
+            "/v1/scheduleCancel",
+        ] {
+            assert_eq!(arcus_action_local_weight(arcus_kind(path)), 0);
         }
     }
 
