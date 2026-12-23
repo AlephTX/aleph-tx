@@ -10,7 +10,120 @@ from pathlib import Path
 
 UNITS = ("aleph-tx-pair-basis", "aleph-tx-feeder", "aleph-tx-monitor",
          "aleph-perp-capture-rwa", "aleph-perp-capture-crypto", "aleph-perp-capture-bulk")
+SPREAD_FUNDING_UNITS = ("aleph-perp-capture-rwa", "aleph-perp-capture-crypto")
 MONITOR_SOURCES = ("Hyperliquid", "TradeXYZ", "Entropy", "Arcus")
+
+
+def _read_proc_environ_bytes(pid: int, *, proc_root: Path = Path("/proc")) -> bytes | None:
+    """Read raw `/proc/<pid>/environ` bytes, using `sudo -n cat` only on Linux `PermissionError`."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    env_path = proc_root / str(pid) / "environ"
+    try:
+        return env_path.read_bytes()
+    except PermissionError:
+        if proc_root != Path("/proc"):
+            return None
+        try:
+            proc = subprocess.run(
+                ["sudo", "-n", "cat", "--", f"/proc/{pid}/environ"],
+                check=True,
+                timeout=2,
+                capture_output=True,
+            )
+            return proc.stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    except OSError:
+        return None
+
+
+def _proc_env_value(pid: int, key: str, *, proc_root: Path = Path("/proc")) -> tuple[bool, str | None]:
+    """Read a single non-secret env var from `/proc/<pid>/environ`. Never exposes other keys."""
+    raw = _read_proc_environ_bytes(pid, proc_root=proc_root)
+    # Empty environ on a live systemd-managed process indicates a zombie/exit race; fail closed as unverified.
+    if not raw:
+        return False, None
+    prefix = (key + "=").encode("ascii")
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(prefix):
+            return True, entry[len(prefix):].decode("utf-8", errors="replace")
+    return True, None
+
+
+def _proc_state(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
+    try:
+        stat_raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = stat_raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_raw[rparen + 1:].split()
+    return fields[0] if fields else None
+
+
+def _classify_capture_child(pid: int, *, proc_root: Path = Path("/proc")) -> str:
+    """Classify a cgroup child PID as `perp_capture`, `other`, or `unverified` (fail-closed)."""
+    state = _proc_state(pid, proc_root=proc_root)
+    if state is None:
+        return "unverified"
+    if state in ("Z", "X", "x"):
+        return "other"
+    inspected = False
+    try:
+        comm = (proc_root / str(pid) / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        inspected = True
+        if comm == "perp-capture":
+            return "perp_capture"
+    except OSError:
+        pass
+    try:
+        argv = (proc_root / str(pid) / "cmdline").read_bytes().split(b"\x00")
+        inspected = True
+        if argv and Path(argv[0].decode("utf-8", errors="replace")).name == "perp-capture":
+            return "perp_capture"
+    except OSError:
+        pass
+    return "other" if inspected else "unverified"
+
+
+def capture_spread_funding_status(
+    roster: dict,
+    names: dict | None = None,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> dict[str, list[str]]:
+    """Verify live `rwa`/`crypto` capture supervisors and at least one live `perp-capture` child
+    each have `ALEPH_SPREAD_FUNDING_HISTORY=1` loaded (detecting un-restarted parent env drift)."""
+    inactive: set[str] = set()
+    unverified: set[str] = set()
+    for unit in SPREAD_FUNDING_UNITS:
+        if unit not in roster or names is None:
+            unverified.add(unit)
+            continue
+        cg, main_pid, _ = roster[unit]
+        capture_children: list[int] = []
+        unit_unverified = False
+        for (proc_cg, pid), label in names.items():
+            if proc_cg == cg and pid != main_pid and label.startswith(unit + "/"):
+                kind = _classify_capture_child(pid, proc_root=proc_root)
+                if kind == "perp_capture":
+                    capture_children.append(pid)
+                elif kind == "unverified":
+                    unit_unverified = True
+        if not capture_children:
+            unit_unverified = True
+        for pid in (main_pid, *capture_children):
+            readable, value = _proc_env_value(pid, "ALEPH_SPREAD_FUNDING_HISTORY", proc_root=proc_root)
+            if not readable:
+                unit_unverified = True
+            elif value != "1":
+                inactive.add(unit)
+                break
+        if unit not in inactive and unit_unverified:
+            unverified.add(unit)
+    return {"inactive": sorted(inactive), "unverified": sorted(unverified)}
 
 
 def command(*args):
@@ -166,10 +279,17 @@ def sample(seconds=120, interval=2) -> dict:
                     completion[f"{bucket}_{state}"] += 1
                 stale[venue] = stamp
     stable = inventory() == roster and members(roster) == names
+    spread = (
+        capture_spread_funding_status(roster, names)
+        if stable
+        else {"inactive": [], "unverified": sorted(SPREAD_FUNDING_UNITS)}
+    )
     return dict(schema="pair_basis_egress_sample_v1", elapsed_s=round(last - start, 3), samples=count,
                 largest_gap_s=round(max_gap, 3), stable_roster=stable, unmatched_rows=unowned,
                 socket_disappearances=churn, counter_resets=gaps, unique_sockets=len(seen),
                 monitor_stamp_changes=dict(completion), missing_monitor_polls=misses,
+                spread_funding_inactive=spread["inactive"],
+                spread_funding_unverified=spread["unverified"],
                 sampled_peak_bytes_60s={name: peak_bytes[name] for name in names.values()},
                 processes={name: [samples[name], peak[name], tx[name]] for name in names.values()},
                 shared_ip_complete=False, live_authorized=False)

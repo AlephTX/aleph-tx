@@ -19,12 +19,22 @@ from pathlib import Path
 
 if __package__:
     from .pair_basis_egress_history import charge, summarize
-    from .pair_basis_egress_sample import check_runner_stopped, inventory, members
+    from .pair_basis_egress_sample import (
+        capture_spread_funding_status,
+        check_runner_stopped,
+        inventory,
+        members,
+    )
     from .pair_basis_stop_capacity import LIMIT, RESERVE
     from .pair_basis_stop_capture import audit_capture
 else:
     from pair_basis_egress_history import charge, summarize
-    from pair_basis_egress_sample import check_runner_stopped, inventory, members
+    from pair_basis_egress_sample import (
+        capture_spread_funding_status,
+        check_runner_stopped,
+        inventory,
+        members,
+    )
     from pair_basis_stop_capacity import LIMIT, RESERVE
     from pair_basis_stop_capture import audit_capture
 
@@ -304,6 +314,21 @@ def receive(listener: socket.socket, obs: Observation) -> None:
     obs.accept(pids[0], frame, time.monotonic_ns())
 
 
+def _record_spread_funding_errors(
+    obs: Observation,
+    roster: dict,
+    names: dict,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> dict[str, list[str]]:
+    spread = capture_spread_funding_status(roster, names, proc_root=proc_root)
+    if spread["inactive"]:
+        obs.errors["capture_spread_funding_inactive"] += len(spread["inactive"])
+    if spread["unverified"]:
+        obs.errors["capture_spread_funding_unverified"] += len(spread["unverified"])
+    return spread
+
+
 def collect(path: Path, seconds: int, *, maintenance: bool = False) -> tuple[Observation, int]:
     if not path.is_absolute() or not 1 <= seconds <= 3600 or path.parent.resolve() != path.parent:
         raise ValueError("invalid parameters")
@@ -320,6 +345,7 @@ def collect(path: Path, seconds: int, *, maintenance: bool = False) -> tuple[Obs
         try:
             path.chmod(0o620)
             obs = Observation(names, start_ns)
+            _record_spread_funding_errors(obs, roster, names)
             if maintenance:
                 # External-only measures cannot prove runner load, even with perfect delivery.
                 obs.errors["runner_not_observed"] += 1

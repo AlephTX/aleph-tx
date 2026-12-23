@@ -415,7 +415,11 @@ instrumentation. Running the audit command alone captures no traffic.
 
 Run `python3 -B -S scripts/pair_basis_egress_sample.py` for a read-only
 120-second survey of the six Tokyo services. It needs access to cgroup v2,
-`sudo -n ss` and the local monitor cache. Process columns give the number of
+`sudo -n ss` and the local monitor cache. Both the sampler and
+`pair_basis_egress.py` also verify `ALEPH_SPREAD_FUNDING_HISTORY=1` on live
+`rwa` and `crypto` capture supervisors and `perp-capture` children (reading
+`/proc/<pid>/environ` directly as `root`/`aleph-tx`, or via `sudo -n cat`
+under a non-root operator account); unset or unreadable status fails closed. Process columns give the number of
 samples with established port 443 connections, peak concurrent sockets and
 observed transmitted byte increments. First observations lack a baseline.
 Short connections can carry REST traffic even when the sampled byte

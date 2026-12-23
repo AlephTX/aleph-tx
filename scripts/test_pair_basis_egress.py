@@ -470,3 +470,199 @@ class ReadOnlyChecks(unittest.TestCase):
                 patch.object(checks.time, "monotonic_ns", return_value=5_000_000_000):
             with checks.maintenance_window("preflight"):
                 pass
+
+
+class SpreadFundingEnvAuditTests(unittest.TestCase):
+    def _write_proc(
+        self,
+        proc_root: Path,
+        pid: int,
+        *,
+        comm: str,
+        state: str = "S",
+        cmdline: list[str] | None = None,
+        environ: bytes | None = b"",
+    ) -> None:
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "stat").write_text(f"{pid} ({comm}) {state} 1 1 1 0\n", encoding="utf-8")
+        (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+        argv = cmdline if cmdline is not None else [comm]
+        (pdir / "cmdline").write_bytes(b"\x00".join(a.encode("utf-8") for a in argv) + b"\x00")
+        env_path = pdir / "environ"
+        if environ is None:
+            if env_path.exists():
+                env_path.unlink()
+        else:
+            env_path.write_bytes(environ)
+
+    def test_capture_spread_funding_status_detects_env_drift_and_ignores_zombies(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = Path(td)
+            roster = {
+                "aleph-perp-capture-rwa": ("/system.slice/aleph-perp-capture-rwa.service", 100, "1" * 32),
+                "aleph-perp-capture-crypto": ("/system.slice/aleph-perp-capture-crypto.service", 200, "2" * 32),
+                "aleph-perp-capture-bulk": ("/system.slice/aleph-perp-capture-bulk.service", 300, "3" * 32),
+            }
+            names = {
+                ("/system.slice/aleph-perp-capture-rwa.service", 100): "aleph-perp-capture-rwa",
+                ("/system.slice/aleph-perp-capture-rwa.service", 101): "aleph-perp-capture-rwa/child-1",
+                ("/system.slice/aleph-perp-capture-rwa.service", 102): "aleph-perp-capture-rwa/child-2",
+                ("/system.slice/aleph-perp-capture-crypto.service", 200): "aleph-perp-capture-crypto",
+                ("/system.slice/aleph-perp-capture-crypto.service", 201): "aleph-perp-capture-crypto/child-1",
+                ("/system.slice/aleph-perp-capture-bulk.service", 300): "aleph-perp-capture-bulk",
+            }
+            active_env = b"ALEPH_E4_SOCKET=/run/aleph-tx-e4/rest.sock\x00ALEPH_SPREAD_FUNDING_HISTORY=1\x00"
+            stale_env = b"ALEPH_E4_SOCKET=/run/aleph-tx-e4/rest.sock\x00"
+
+            self._write_proc(proc_root, 100, comm="python3", environ=active_env)
+            self._write_proc(
+                proc_root, 101, comm="perp-capture", cmdline=["/opt/aleph-tx/current/bin/perp-capture"],
+                environ=active_env,
+            )
+            # Zombie helper with empty environ must not trigger false inactive status.
+            self._write_proc(proc_root, 102, comm="python3", state="Z", environ=b"")
+            self._write_proc(proc_root, 200, comm="python3", environ=active_env)
+            self._write_proc(
+                proc_root, 201, comm="perp-capture", cmdline=["/opt/aleph-tx/current/bin/perp-capture"],
+                environ=active_env,
+            )
+            # Bulk does not opt into spread funding and must not be flagged.
+            self._write_proc(proc_root, 300, comm="python3", environ=stale_env)
+
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": [], "unverified": []},
+            )
+
+            # Un-restarted rwa supervisor missing ALEPH_SPREAD_FUNDING_HISTORY=1 fails closed.
+            self._write_proc(proc_root, 100, comm="python3", environ=stale_env)
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": ["aleph-perp-capture-rwa"], "unverified": []},
+            )
+            obs = wire.Observation(names, START)
+            wire._record_spread_funding_errors(obs, roster, names, proc_root=proc_root)
+            self.assertEqual(obs.errors["capture_spread_funding_inactive"], 1)
+
+            # Restore rwa parent, disable crypto perp-capture child -> flags crypto inactive.
+            self._write_proc(proc_root, 100, comm="python3", environ=active_env)
+            self._write_proc(
+                proc_root, 201, comm="perp-capture", cmdline=["/opt/aleph-tx/current/bin/perp-capture"],
+                environ=b"ALEPH_SPREAD_FUNDING_HISTORY=0\x00",
+            )
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": ["aleph-perp-capture-crypto"], "unverified": []},
+            )
+
+            # Missing/unreadable /proc/<pid>/environ fails closed as unverified.
+            self._write_proc(proc_root, 201, comm="perp-capture", environ=active_env)
+            self._write_proc(proc_root, 101, comm="perp-capture", environ=None)
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": [], "unverified": ["aleph-perp-capture-rwa"]},
+            )
+            obs2 = wire.Observation(names, START)
+            wire._record_spread_funding_errors(obs2, roster, names, proc_root=proc_root)
+            self.assertEqual(obs2.errors["capture_spread_funding_unverified"], 1)
+
+            # Empty /proc/<pid>/environ (zombie race) fails closed as unverified, not inactive.
+            self._write_proc(proc_root, 101, comm="perp-capture", environ=b"")
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": [], "unverified": ["aleph-perp-capture-rwa"]},
+            )
+
+            # Zombie perp-capture with NO live perp-capture child fails closed as unverified.
+            self._write_proc(proc_root, 101, comm="perp-capture", state="Z", environ=b"")
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": [], "unverified": ["aleph-perp-capture-rwa"]},
+            )
+
+            # Unreadable child stat/comm/cmdline fails closed as unverified.
+            self._write_proc(proc_root, 101, comm="perp-capture", environ=active_env)
+            (proc_root / "102" / "stat").unlink()
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, names, proc_root=proc_root),
+                {"inactive": [], "unverified": ["aleph-perp-capture-rwa"]},
+            )
+            self._write_proc(proc_root, 102, comm="python3", state="Z", environ=b"")
+
+            # Missing unit in roster or names=None fails closed as unverified.
+            self.assertEqual(
+                sample.capture_spread_funding_status({}, names, proc_root=proc_root),
+                {"inactive": [], "unverified": ["aleph-perp-capture-crypto", "aleph-perp-capture-rwa"]},
+            )
+            self.assertEqual(
+                sample.capture_spread_funding_status(roster, None, proc_root=proc_root),
+                {"inactive": [], "unverified": ["aleph-perp-capture-crypto", "aleph-perp-capture-rwa"]},
+            )
+
+            # Linux PermissionError on /proc/<pid>/environ falls back to narrow `sudo -n cat`.
+            import subprocess as sp
+
+            with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+                    patch.object(
+                        sample.subprocess,
+                        "run",
+                        return_value=sp.CompletedProcess(
+                            ["sudo", "-n", "cat"], 0, stdout=active_env, stderr=b""
+                        ),
+                    ) as mock_run:
+                self.assertEqual(
+                    sample._proc_env_value(100, "ALEPH_SPREAD_FUNDING_HISTORY", proc_root=Path("/proc")),
+                    (True, "1"),
+                )
+                mock_run.assert_called_once()
+            with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), \
+                    patch.object(
+                        sample.subprocess,
+                        "run",
+                        side_effect=sp.CalledProcessError(1, ["sudo"]),
+                    ):
+                self.assertEqual(
+                    sample._proc_env_value(100, "ALEPH_SPREAD_FUNDING_HISTORY", proc_root=Path("/proc")),
+                    (False, None),
+                )
+
+            # Unstable roster at end of sample() must NOT probe stale PIDs.
+            with patch.object(sample, "inventory", side_effect=[roster, {}]), \
+                    patch.object(sample, "members", return_value=names), \
+                    patch.object(sample, "command", return_value=""), \
+                    patch.object(sample, "monitor_stamps", return_value={}), \
+                    patch.object(sample.time, "monotonic", side_effect=[0, 0, 0, 2, 2]), \
+                    patch.object(sample.time, "sleep"), \
+                    patch.object(
+                        sample,
+                        "capture_spread_funding_status",
+                        side_effect=AssertionError("must not probe stale PIDs when unstable"),
+                    ):
+                unstable_out = sample.sample(2)
+            self.assertFalse(unstable_out["stable_roster"])
+            self.assertEqual(
+                unstable_out["spread_funding_unverified"],
+                ["aleph-perp-capture-crypto", "aleph-perp-capture-rwa"],
+            )
+
+            # Downstream E4 auditors must reject both spread-funding errors fail-closed.
+            streams = ("rwa", "crypto")
+            counts = {"aleph-perp-capture-" + k + "/child-1": {"hl_history": 1, "arcus_history": 1}
+                      for k in streams}
+            histograms = {k + "_" + v: {"3": 1} for k in streams for v in ("hl", "arcus")}
+            archive = dict(response_histograms=histograms, near_boundary={}, elapsed_ms=62_000,
+                           unique_public_responses=4)
+            for err_key in ("capture_spread_funding_inactive", "capture_spread_funding_unverified"):
+                meter = dict(processes=counts, schema="pair_basis_egress_v1", duration_ms=61_000,
+                             errors={err_key: 1})
+                with self.assertRaisesRegex(ValueError, "invalid_sample"):
+                    history.audit_history(dict(observation=meter, responses=archive))
+                data_set = capture()
+                trial = data_set["trials"]["normal"]
+                obs_stop = wire.Observation(NAMES, trial["stop_ns"] - wire.WINDOW)
+                obs_stop.errors[err_key] += 1
+                res = wire.audit_observations(data_set, {"one": 0, "two": 1},
+                                              {"normal": (obs_stop, trial["verified_ns"])})
+                self.assertIn("incomplete_meter", res["coverage_gaps"]["normal"])
+                self.assertEqual(res["status"], "INCOMPLETE_EVIDENCE")

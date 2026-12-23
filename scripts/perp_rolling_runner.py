@@ -414,6 +414,70 @@ def resolve_live_flywheel_script(flywheel_script: Path, fallback: Path | None = 
     return resolved_fallback if resolved_fallback.is_file() else None
 
 
+def _release_target_ready(target: Path) -> bool:
+    """When `target` is inside `releases/<id>/scripts/`, wait until `install.sh` or
+    `rollback.sh` completes `systemctl daemon-reload`, health checks, and marker cleanup."""
+    parent = target.parent
+    rel_dir = parent.parent
+    if parent.name == "scripts" and rel_dir.parent.name == "releases":
+        root_dir = rel_dir.parent.parent
+        return (
+            (rel_dir / ".verified").is_file()
+            and not (rel_dir / ".staging").exists()
+            and not (root_dir / ".pending_rollback").exists()
+            and not (root_dir / ".pending_install").exists()
+        )
+    return True
+
+
+def _pid_catches_sighup(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
+    """Return True iff `/proc/<pid>/status` shows SIGHUP (bit 0) in `SigCgt`."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        status_text = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in status_text.splitlines():
+        if line.startswith("SigCgt:"):
+            raw = line.split(":", 1)[1].strip()
+            try:
+                mask = int(raw, 16)
+            except ValueError:
+                return False
+            return bool(mask & 1)
+    return False
+
+
+def request_boundary_reload(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    kill_fn: Callable[[int, int], None] = os.kill,
+) -> int:
+    """Safely send SIGHUP only if the target supervisor catches SIGHUP (post-patch).
+
+    Refuses to signal pre-patch supervisors whose SIGHUP disposition is SIG_DFL so
+    `systemctl reload` can never truncate an active 10h15m capture window mid-rollout.
+    """
+    if not hasattr(signal, "SIGHUP"):
+        print("SIGHUP is not supported on this platform", file=sys.stderr)
+        return 1
+    if not _pid_catches_sighup(pid, proc_root=proc_root):
+        print(
+            f"refusing SIGHUP reload for pid {pid}: process does not catch SIGHUP "
+            "(pre-patch supervisor); restart cleanly after the active window seals",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        kill_fn(pid, signal.SIGHUP)
+    except OSError as exc:
+        print(f"failed to send SIGHUP to pid {pid}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def run_rolling_loop(
     *,
     stream_name: str,
@@ -436,6 +500,8 @@ def run_rolling_loop(
     notify_fn: Callable[[bytes], bool] = sd_notify,
     stall_warn_secs: float | None = None,
     max_intra_window_stall_secs: float | None = None,
+    script_path: Path | None = None,
+    reap_interval_secs: float = 15.0,
 ) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", stream_name):
         raise ValueError(f"invalid stream_name: {stream_name!r}")
@@ -446,8 +512,16 @@ def run_rolling_loop(
     min_start_free_bytes = min_start_free_gib * (1 << 30)
     if not math.isfinite(min_start_free_bytes) or min_start_free_bytes < 0:
         raise ValueError("min_start_free_gib must be finite and nonnegative")
+    if not math.isfinite(reap_interval_secs) or reap_interval_secs <= 0:
+        raise ValueError("reap_interval_secs must be finite and positive")
 
     stop_requested = False
+    reload_requested = False
+    reloaded_at_boundary = False
+    try:
+        startup_script_real = script_path.resolve(strict=True) if script_path is not None else None
+    except OSError:
+        startup_script_real = None
     active_proc: subprocess.Popen | None = None
     bg_shippers: list[subprocess.Popen] = []
 
@@ -460,8 +534,29 @@ def run_rolling_loop(
             except ProcessLookupError:
                 pass
 
+    def _handle_reload(_signum, _frame) -> None:
+        # Defer reload until the current window seals cleanly so registered
+        # capture windows are never truncated mid-stream.
+        nonlocal reload_requested
+        reload_requested = True
+
+    def _needs_boundary_reload() -> bool:
+        if reload_requested:
+            return True
+        if script_path is not None and startup_script_real is not None:
+            try:
+                current_real = script_path.resolve(strict=True)
+            except OSError:
+                return False
+            if current_real != startup_script_real and current_real.is_file():
+                return _release_target_ready(current_real)
+        return False
+
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+    prev_sighup = (
+        signal.signal(signal.SIGHUP, _handle_reload) if hasattr(signal, "SIGHUP") else None
+    )
 
     orphaned: list[str] = []
     backfilled: list[str] = []
@@ -528,13 +623,26 @@ def run_rolling_loop(
 
     def _wait_before_retry(delay_secs: float) -> None:
         deadline = time.monotonic() + delay_secs
-        while not stop_requested and (remaining := deadline - time.monotonic()) > 0:
+        while (
+            not stop_requested
+            and not _needs_boundary_reload()
+            and (remaining := deadline - time.monotonic()) > 0
+        ):
             time.sleep(min(0.1, remaining))
 
     def _wait_for_capture_space() -> bool:
+        nonlocal reloaded_at_boundary
         reported_block = False
         while not stop_requested:
             bg_shippers[:] = [p for p in bg_shippers if p.poll() is None]
+            if _needs_boundary_reload():
+                reloaded_at_boundary = True
+                print(
+                    f"[rolling:{stream_name}] reload pending while idle; "
+                    "exiting cleanly for systemd unit/release refresh",
+                    flush=True,
+                )
+                return False
             free_bytes = min(_available_bytes(output_dir), _available_bytes(quarantine_dir))
             if free_bytes >= min_start_free_bytes:
                 if reported_block:
@@ -593,6 +701,14 @@ def run_rolling_loop(
             ]
             if stop_requested:
                 break
+            if _needs_boundary_reload():
+                reloaded_at_boundary = True
+                print(
+                    f"[rolling:{stream_name}] reload pending before window w{win_idx:02d}; "
+                    "exiting cleanly for systemd unit/release refresh",
+                    flush=True,
+                )
+                break
             print(
                 f"[rolling:{stream_name}] starting window w{win_idx:02d}: {campaign_id} ({window_duration})",
                 flush=True,
@@ -606,7 +722,23 @@ def run_rolling_loop(
                 active_state["max_observed_stall_secs"] = 0.0
                 active_state["stall_warned"] = False
                 active_state["intra_window_stall_warnings"] = 0
-            rc = active_proc.wait()
+            poll_step = max(0.02, min(float(reap_interval_secs), duration_secs))
+            reload_status_notified = False
+            while True:
+                if not reload_status_notified and _needs_boundary_reload():
+                    notify_fn(b"STATUS=Reload pending at window boundary")
+                    reload_status_notified = True
+                # Reap completed async shippers promptly so <defunct> zombies do not
+                # linger in cgroup.procs across an entire 10h15m capture window.
+                bg_shippers[:] = [p for p in bg_shippers if p.poll() is None]
+                # Once all prior shippers are reaped, pass timeout=None so waitpid()
+                # blocks with zero busy-polling until active_proc exits.
+                wait_timeout = poll_step if bg_shippers else None
+                try:
+                    rc = active_proc.wait(timeout=wait_timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
             with liveness_lock:
                 active_state["started_mono"] = None
                 active_state["partial_path"] = None
@@ -640,6 +772,18 @@ def run_rolling_loop(
                     write_immutable_json(health_path, health_payload)
                     health_snapshots.append(health_path.name)
                 bg_shippers[:] = [p for p in bg_shippers if p.poll() is None]
+                if _needs_boundary_reload():
+                    # Exit cleanly before spawning a new cgroup shipper that systemd's
+                    # KillMode=control-group would terminate; aleph-tx-flywheel.timer
+                    # seals/ships the closed segment while Restart=always loads new env.
+                    reloaded_at_boundary = True
+                    notify_fn(b"STATUS=Reloading at window boundary")
+                    print(
+                        f"[rolling:{stream_name}] sealed window w{win_idx:02d}"
+                        f" -> {final_path.name}; reloading cleanly at window boundary",
+                        flush=True,
+                    )
+                    break
                 live_shipper = resolve_live_flywheel_script(flywheel_script)
                 if live_shipper is not None:
                     print(
@@ -705,6 +849,14 @@ def run_rolling_loop(
 
             if stop_requested:
                 break
+            if _needs_boundary_reload():
+                reloaded_at_boundary = True
+                print(
+                    f"[rolling:{stream_name}] reload pending after quarantined window; "
+                    "exiting cleanly for systemd unit/release refresh",
+                    flush=True,
+                )
+                break
             if max_windows > 0 and (len(completed_windows) + len(quarantined_windows)) >= max_windows:
                 break
 
@@ -713,13 +865,15 @@ def run_rolling_loop(
         stop_watchdog.set()
         watchdog_thread.join(timeout=2.0)
         notify_fn(b"STOPPING=1")
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        signal.signal(signal.SIGINT, prev_sigint)
         for p in bg_shippers:
             try:
                 p.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 pass
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, prev_sighup)
 
     return {
         "stream_name": stream_name,
@@ -728,6 +882,7 @@ def run_rolling_loop(
         "completed_windows": completed_windows,
         "quarantined_windows": quarantined_windows,
         "window_health_snapshots": health_snapshots,
+        "reloaded_at_boundary": reloaded_at_boundary,
     }
 
 
@@ -740,9 +895,16 @@ def main() -> None:
         own_argv, capture_args = argv, []
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stream-name", required=True, help="Short stream slug: crypto, rwa, or bulk")
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--quarantine-dir", type=Path, required=True)
+    parser.add_argument(
+        "--request-reload",
+        type=int,
+        default=None,
+        metavar="PID",
+        help="Verify target PID catches SIGHUP before sending SIGHUP (systemd ExecReload guard)",
+    )
+    parser.add_argument("--stream-name", help="Short stream slug: crypto, rwa, or bulk")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--quarantine-dir", type=Path)
     parser.add_argument(
         "--perp-capture-bin",
         type=Path,
@@ -769,6 +931,11 @@ def main() -> None:
     parser.add_argument("--max-intra-window-stall-secs", type=float, default=None)
     args = parser.parse_args(own_argv)
 
+    if args.request_reload is not None:
+        raise SystemExit(request_boundary_reload(args.request_reload))
+
+    if not args.stream_name or args.output_dir is None or args.quarantine_dir is None:
+        parser.error("--stream-name, --output-dir, and --quarantine-dir are required")
     if not capture_args:
         raise SystemExit("pass perp-capture arguments after `--`")
 
@@ -788,6 +955,7 @@ def main() -> None:
         max_windows=args.max_windows,
         stall_warn_secs=args.stall_warn_secs,
         max_intra_window_stall_secs=args.max_intra_window_stall_secs,
+        script_path=Path(os.path.abspath(sys.argv[0])) if sys.argv else Path(os.path.abspath(__file__)),
     )
 
 

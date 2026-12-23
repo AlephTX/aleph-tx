@@ -651,6 +651,230 @@ pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_
         self.assertEqual(len(summary["completed_windows"]), 1)
         self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
 
+    def test_sighup_reloads_cleanly_at_window_boundary_without_truncating_active_capture(self) -> None:
+        out_dir = self.root / "rwa_sighup"
+        quar_dir = self.root / "quar_sighup"
+        shipper_marker = self.root / "doomed_shipper_ran.txt"
+        flywheel_py = self.root / "shipper_marker.py"
+        flywheel_py.write_text(
+            f"import pathlib\npathlib.Path({str(shipper_marker)!r}).write_text('ran')\n",
+            encoding="utf-8",
+        )
+        fake_bin = self.root / "fake_capture_sighup.py"
+        fake_bin.write_text(
+            f"""#!{sys.executable}
+import os, pathlib, signal, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+out_path.write_bytes(b"first-half-")
+os.kill(os.getppid(), signal.SIGHUP)
+time.sleep(0.05)
+out_path.write_bytes(b"first-half-second-half")
+""",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, stat.S_IRWXU)
+
+        summary = run_rolling_loop(
+            stream_name="rwa",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=fake_bin,
+            flywheel_script=flywheel_py,
+            capture_args=["-arcus-ws", "NVDA-USD"],
+            window_duration="5s",
+            max_windows=3,
+            reap_interval_secs=0.02,
+            chronyc_fn=dict,
+            cpu_stat_fn=dict,
+        )
+        self.assertTrue(summary["reloaded_at_boundary"])
+        self.assertEqual(len(summary["completed_windows"]), 1)
+        self.assertEqual(summary["quarantined_windows"], [])
+        sealed = out_dir / summary["completed_windows"][0]
+        self.assertEqual(sealed.read_bytes(), b"first-half-second-half")
+        self.assertFalse(shipper_marker.exists())
+
+    def test_release_symlink_change_triggers_boundary_reload_and_reaps_shipper_zombies(self) -> None:
+        import subprocess
+
+        rel_v1 = self.root / "releases" / "v1" / "scripts"
+        rel_v2 = self.root / "releases" / "v2" / "scripts"
+        rel_v1.mkdir(parents=True)
+        rel_v2.mkdir(parents=True)
+        (rel_v1 / "perp_rolling_runner.py").write_text("# v1\n", encoding="utf-8")
+        (rel_v2 / "perp_rolling_runner.py").write_text("# v2\n", encoding="utf-8")
+        (self.root / "releases" / "v1" / ".verified").write_text("v1\n", encoding="utf-8")
+        # Leave v2 in staging initially; install.sh activation window must NOT trigger reload.
+        (self.root / "releases" / "v2" / ".staging").write_text("v2\n", encoding="utf-8")
+        current_link = self.root / "current"
+        current_link.symlink_to(self.root / "releases" / "v1")
+
+        out_dir = self.root / "crypto_rel"
+        quar_dir = self.root / "quar_rel"
+        win_counter = self.root / "win_count.txt"
+        reaped_in_win2 = self.root / "reaped_in_win2.flag"
+        win2_started = self.root / "win2_started.flag"
+        flywheel_py = self.root / "fast_shipper.py"
+        # Wait until Window 2 is actively running before exiting so the shipper
+        # transitions to zombie state mid-window and can only be reaped by the
+        # active-window poll loop.
+        flywheel_py.write_text(
+            f"""import pathlib, sys, time
+flag = pathlib.Path({str(win2_started)!r})
+deadline = time.monotonic() + 5.0
+while not flag.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+
+        fake_bin = self.root / "fake_capture_release_flip.py"
+        fake_bin.write_text(
+            f"""#!{sys.executable}
+import os, pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+counter = pathlib.Path({str(win_counter)!r})
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+if n == 1:
+    # Flip current -> v2 while v2 is STILL staging (.staging present, no .verified):
+    # runner must NOT reload at boundary of Window 1!
+    tmp_link = pathlib.Path({str(self.root / ".current-next")!r})
+    os.symlink({str(self.root / "releases" / "v2")!r}, tmp_link)
+    os.replace(tmp_link, {str(current_link)!r})
+elif n == 2:
+    pathlib.Path({str(win2_started)!r}).touch()
+    # Complete v2 activation (.verified written, .staging removed) mid-Window 2.
+    (pathlib.Path({str(self.root / "releases" / "v2")!r}) / ".verified").write_text("v2\\n")
+    (pathlib.Path({str(self.root / "releases" / "v2")!r}) / ".staging").unlink()
+    deadline = time.monotonic() + 5.0
+    reaped = pathlib.Path({str(reaped_in_win2)!r})
+    while not reaped.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+out_path.write_bytes(f"window-{{n}}".encode())
+""",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, stat.S_IRWXU)
+
+        real_popen = subprocess.Popen
+        shipper_procs: list[subprocess.Popen] = []
+        wait_timeouts: list[float | None] = []
+
+        def _spy_popen(cmd, *args, **kwargs):
+            proc = real_popen(cmd, *args, **kwargs)
+            if isinstance(cmd, list) and str(flywheel_py) in cmd:
+                shipper_procs.append(proc)
+            return proc
+
+        real_wait = real_popen.wait
+
+        def _spy_wait(self_proc, *args, **kwargs):
+            wait_timeouts.append(kwargs.get("timeout"))
+            if win2_started.exists() and shipper_procs and shipper_procs[0].returncode == 0:
+                reaped_in_win2.touch()
+            try:
+                return real_wait(self_proc, *args, **kwargs)
+            finally:
+                if win2_started.exists() and shipper_procs and shipper_procs[0].returncode == 0:
+                    reaped_in_win2.touch()
+
+        with (
+            mock.patch.object(real_popen, "wait", _spy_wait),
+            mock.patch("perp_rolling_runner.subprocess.Popen", side_effect=_spy_popen),
+        ):
+            summary = run_rolling_loop(
+                stream_name="crypto",
+                output_dir=out_dir,
+                quarantine_dir=quar_dir,
+                perp_capture_bin=fake_bin,
+                flywheel_script=flywheel_py,
+                capture_args=["-binance", "BTCUSDT"],
+                window_duration="5s",
+                max_windows=5,
+                script_path=current_link / "scripts" / "perp_rolling_runner.py",
+                reap_interval_secs=0.02,
+                chronyc_fn=dict,
+                cpu_stat_fn=dict,
+            )
+
+        self.assertTrue(summary["reloaded_at_boundary"])
+        self.assertEqual(len(summary["completed_windows"]), 2)
+        self.assertEqual(summary["quarantined_windows"], [])
+        self.assertEqual(len(shipper_procs), 1)
+        self.assertTrue(reaped_in_win2.exists(), "Window 1 shipper should be reaped during Window 2")
+        # Once bg_shippers is empty, waitpid must block with timeout=None (no busy polling).
+        self.assertIn(None, wait_timeouts)
+
+    def test_request_boundary_reload_refuses_pre_patch_and_signals_post_patch(self) -> None:
+        from perp_rolling_runner import _release_target_ready, request_boundary_reload
+
+        proc_root = self.root / "proc"
+        (proc_root / "1001").mkdir(parents=True)
+        (proc_root / "1002").mkdir(parents=True)
+        # Pre-patch supervisor: bit 0 (SIGHUP) == 0 -> MUST refuse without sending SIGHUP.
+        (proc_root / "1001" / "status").write_text("Name:\tpython3\nSigCgt:\t0000000000004002\n", encoding="utf-8")
+        # Post-patch supervisor: bit 0 (SIGHUP) == 1 -> sends SIGHUP cleanly.
+        (proc_root / "1002" / "status").write_text("Name:\tpython3\nSigCgt:\t0000000000004003\n", encoding="utf-8")
+
+        sent: list[tuple[int, int]] = []
+        self.assertEqual(
+            request_boundary_reload(1001, proc_root=proc_root, kill_fn=lambda p, s: sent.append((p, s))),
+            1,
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual(
+            request_boundary_reload(9999, proc_root=proc_root, kill_fn=lambda p, s: sent.append((p, s))),
+            1,
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual(
+            request_boundary_reload(1002, proc_root=proc_root, kill_fn=lambda p, s: sent.append((p, s))),
+            0,
+        )
+        self.assertEqual(sent, [(1002, signal.SIGHUP)])
+
+        # Pending rollback/install markers must defer automatic release reload.
+        rel_dir = self.root / "opt" / "releases" / "r2"
+        target = rel_dir / "scripts" / "perp_rolling_runner.py"
+        target.parent.mkdir(parents=True)
+        target.write_text("# r2\n", encoding="utf-8")
+        (rel_dir / ".verified").write_text("r2\n", encoding="utf-8")
+        self.assertTrue(_release_target_ready(target))
+        pending_rb = self.root / "opt" / ".pending_rollback"
+        pending_rb.write_text("r1\nr2\n", encoding="utf-8")
+        self.assertFalse(_release_target_ready(target))
+        pending_rb.unlink()
+        pending_in = self.root / "opt" / ".pending_install"
+        pending_in.write_text("r2\n", encoding="utf-8")
+        self.assertFalse(_release_target_ready(target))
+        pending_in.unlink()
+        self.assertTrue(_release_target_ready(target))
+
+    def test_reap_interval_validation_and_exec_reload_units(self) -> None:
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "reap_interval_secs"):
+                run_rolling_loop(
+                    stream_name="rwa",
+                    output_dir=self.root / "rwa",
+                    quarantine_dir=self.root / "quar",
+                    perp_capture_bin=self.root / "missing",
+                    flywheel_script=self.root / "missing",
+                    capture_args=["-arcus-ws", "NVDA-USD"],
+                    reap_interval_secs=bad,
+                )
+        oasis = Path(__file__).resolve().parents[1] / "deploy" / "oasis"
+        expected_reload = (
+            "ExecReload=/usr/bin/python3 -E -S -B "
+            "/opt/aleph-tx/current/scripts/perp_rolling_runner.py --request-reload $MAINPID"
+        )
+        for stream in ("rwa", "crypto", "bulk"):
+            txt = (oasis / f"aleph-perp-capture-{stream}.service").read_text(encoding="utf-8")
+            self.assertIn(expected_reload, txt.splitlines())
+
 
 if __name__ == "__main__":
     unittest.main()
