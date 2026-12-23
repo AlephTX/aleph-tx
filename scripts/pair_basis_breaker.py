@@ -28,7 +28,7 @@ def tape_digest(tapes: dict) -> str:
 
 
 def bind_breaker(
-    policy: Mapping[str, Any], center: Mapping[str, Any], variants: Sequence[tuple[Any, Any]]
+    policy: dict[str, Any], center: Mapping[str, Any], variants: Sequence[tuple[Any, Any]]
 ) -> dict[str, Any]:
     """The producer never receives a forward registration or its expected identifiers."""
     assert_no_sealed_reference([policy, center, variants])
