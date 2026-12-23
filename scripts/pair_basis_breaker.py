@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 if __package__:
     from .lakehouse_grid import assert_no_sealed_reference, parse_strict_window_id
     from .pair_basis_evidence import HEX64, digest, label, require
@@ -24,7 +27,9 @@ def tape_digest(tapes: dict) -> str:
     return digest({"windows": hashes})
 
 
-def bind_breaker(policy: dict, center: dict, variants: list) -> dict:
+def bind_breaker(
+    policy: Mapping[str, Any], center: Mapping[str, Any], variants: Sequence[tuple[Any, Any]]
+) -> dict[str, Any]:
     """The producer never receives a forward registration or its expected identifiers."""
     assert_no_sealed_reference([policy, center, variants])
     require(isinstance(policy, dict) and set(policy) == {"family", "queue", "parameters"}, "invalid_policy")

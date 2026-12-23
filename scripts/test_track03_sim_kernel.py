@@ -152,17 +152,24 @@ class Track03SimKernelTests(unittest.TestCase):
             )
 
     def test_single_trade_and_its_absolute_image_consume_the_queue_once(self) -> None:
-        config = dict(queue_ahead_fraction=1.0, quote_usd=200.5, max_pos_usd=400.0)
         arm = sb.SpeedbumpArmConfig(
             name="fifo",
-            **config,
+            queue_ahead_fraction=1.0,
+            quote_usd=200.5,
+            max_pos_usd=400.0,
             order_delay_ms=200,
             cancel_delay_ms=300,
             exit_delay_ms=330,
             terminal_flatten_lead_ms=0,
             use_oracle_anchor=False,
         )
-        turnover = mv.TurnoverArmConfig(name="fifo", **config, ablation_group="synthetic")
+        turnover = mv.TurnoverArmConfig(
+            name="fifo",
+            queue_ahead_fraction=1.0,
+            quote_usd=200.5,
+            max_pos_usd=400.0,
+            ablation_group="synthetic",
+        )
         for image_first in (True, False):
             for volume in (6, 11):
                 events = [
