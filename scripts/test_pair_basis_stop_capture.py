@@ -124,14 +124,14 @@ class CaptureTests(unittest.TestCase):
         rec.record("arcus", 0, "order", slot=15, leg="primary")
         rec.record("arcus", 0, "final_cancel")
         rec.record("hl", 0, "runner")
-        for venue, kind, extra in (
-            ("hl", "order", dict(slot=0, leg="primary")),
-            ("hl", "final_cancel", {}),
-            ("hl", "final_verify", {}),
-            ("arcus", "final_verify", {}),
+        for venue, kind, slot, leg in (
+            ("hl", "order", 0, "primary"),
+            ("hl", "final_cancel", None, None),
+            ("hl", "final_verify", None, None),
+            ("arcus", "final_verify", None, None),
         ):
             with self.assertRaisesRegex(ValueError, "non_positive_ip_weight"):
-                rec.record(venue, 0, kind, **extra)
+                rec.record(venue, 0, kind, slot=slot, leg=leg)
         ext = AttemptRecorder(1, clock=lambda: ns)
         ext.record("hl", 0, "external")
         ext.record("arcus", 0, "external")
