@@ -7,7 +7,7 @@ use crate::exchanges::arcus::{
 };
 use crate::exchanges::hyperliquid::{
     AssetPosition as HlAssetPosition, ExecutionStatus as HlExecStatus, HlOrderStatusKind,
-    OrderLookup as HlOrderLookup, classify_hl_order_status_kind,
+    OrderLookup as HlOrderLookup, classify_hl_order_status_kind, parse_hl_market_position_rows,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
@@ -47,55 +47,7 @@ pub(super) fn classify_arcus_submit_err(
     }
 }
 
-/// A directly looked up order only supplies a terminal fill count after its intent matches.
-pub(crate) fn terminal_arcus_order_fill(
-    order: &ArcusOrder,
-    req: &VenueOrderReq,
-    order_id: &str,
-    market_id: u16,
-    qty: Decimal,
-    price: Decimal,
-) -> Option<(VenueOrderStatus, Decimal)> {
-    let side = if req.is_buy {
-        ArcusSide::Buy
-    } else {
-        ArcusSide::Sell
-    };
-    if order.order_id != order_id
-        || order.market_id != market_id
-        || order
-            .client_id
-            .as_ref()
-            .is_some_and(|id| id != &req.client_order_id)
-        || order.side != side
-        || order.original_size != qty
-        || order.price != price
-        || qty <= Decimal::ZERO
-        || order.remaining_size < Decimal::ZERO
-        || order.remaining_size > qty
-    {
-        return None;
-    }
-    let filled = qty - order.remaining_size;
-    let status = match order.status.to_ascii_uppercase().as_str() {
-        "FILLED" if filled == qty => VenueOrderStatus::Filled,
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" if filled == Decimal::ZERO => {
-            VenueOrderStatus::Rejected
-        }
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" if filled == qty => {
-            VenueOrderStatus::Filled
-        }
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" if filled < qty => {
-            VenueOrderStatus::PartialFill
-        }
-        "REJECTED" if filled == Decimal::ZERO => VenueOrderStatus::Rejected,
-        _ => return None,
-    };
-    Some((status, filled))
-}
-
-/// Verify an Arcus direct order lookup proves the intended order is actively resting on the book.
-pub(crate) fn is_arcus_order_open(
+fn arcus_order_matches_intent(
     order: &ArcusOrder,
     req: &VenueOrderReq,
     order_id: &str,
@@ -108,25 +60,94 @@ pub(crate) fn is_arcus_order_open(
     } else {
         ArcusSide::Sell
     };
-    if order.order_id != order_id
-        || order.market_id != market_id
-        || order
+    order.order_id == order_id
+        && order.market_id == market_id
+        && order
             .client_id
             .as_ref()
-            .is_some_and(|id| id != &req.client_order_id)
-        || order.side != side
-        || order.original_size != qty
-        || order.price != price
-        || qty <= Decimal::ZERO
-        || order.remaining_size <= Decimal::ZERO
-        || order.remaining_size > qty
-    {
-        return false;
-    }
+            .is_none_or(|id| id == &req.client_order_id)
+        && order.side == side
+        && order.original_size == qty
+        && order.price == price
+        && qty > Decimal::ZERO
+        && order.remaining_size >= Decimal::ZERO
+        && order.remaining_size <= qty
+}
+
+fn is_arcus_open_status(status_upper: &str) -> bool {
     matches!(
-        order.status.to_ascii_uppercase().as_str(),
+        status_upper,
         "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED"
     )
+}
+
+/// Classify a terminal Arcus status string into `(VenueOrderStatus, include_reason)`.
+/// Returns `Ok(None)` while still resting and `Err` on contradictory fill sizes or unknown statuses.
+fn classify_arcus_status(
+    status_upper: &str,
+    original_size: Decimal,
+    filled: Decimal,
+) -> Result<Option<(VenueOrderStatus, bool)>> {
+    match status_upper {
+        s if is_arcus_open_status(s) => Ok(None),
+        "FILLED" => {
+            ensure!(
+                filled == original_size,
+                "Arcus FILLED order has non-zero remaining size"
+            );
+            Ok(Some((VenueOrderStatus::Filled, false)))
+        }
+        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" => {
+            let status = if filled.is_zero() {
+                VenueOrderStatus::Rejected
+            } else if filled < original_size {
+                VenueOrderStatus::PartialFill
+            } else {
+                VenueOrderStatus::Filled
+            };
+            Ok(Some((status, true)))
+        }
+        "REJECTED" => {
+            ensure!(
+                filled.is_zero(),
+                "Arcus REJECTED order reported non-zero fill"
+            );
+            Ok(Some((VenueOrderStatus::Rejected, true)))
+        }
+        _ => bail!("Unhandled Arcus order lookup status"),
+    }
+}
+
+/// A directly looked up order only supplies a terminal fill count after its intent matches.
+pub(crate) fn terminal_arcus_order_fill(
+    order: &ArcusOrder,
+    req: &VenueOrderReq,
+    order_id: &str,
+    market_id: u16,
+    qty: Decimal,
+    price: Decimal,
+) -> Option<(VenueOrderStatus, Decimal)> {
+    if !arcus_order_matches_intent(order, req, order_id, market_id, qty, price) {
+        return None;
+    }
+    let filled = qty - order.remaining_size;
+    let status_upper = order.status.to_ascii_uppercase();
+    let (status, _) = classify_arcus_status(&status_upper, qty, filled).ok()??;
+    Some((status, filled))
+}
+
+/// Verify an Arcus direct order lookup proves the intended order is actively resting on the book.
+pub(crate) fn is_arcus_order_open(
+    order: &ArcusOrder,
+    req: &VenueOrderReq,
+    order_id: &str,
+    market_id: u16,
+    qty: Decimal,
+    price: Decimal,
+) -> bool {
+    arcus_order_matches_intent(order, req, order_id, market_id, qty, price)
+        && order.remaining_size > Decimal::ZERO
+        && is_arcus_open_status(&order.status.to_ascii_uppercase())
 }
 
 /// Classify a directly queried Arcus order into a terminal [`VenueOrderResult`] (or `Ok(None)`
@@ -162,55 +183,23 @@ pub(crate) fn classify_arcus_order_lookup(
     );
     let filled = order.original_size - order.remaining_size;
     let status_upper = order.status.to_ascii_uppercase();
-    match status_upper.as_str() {
-        "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED" => Ok(None),
-        "FILLED" => {
-            ensure!(
-                filled == order.original_size,
-                "Arcus FILLED order has non-zero remaining size"
-            );
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order.order_id.clone()),
-                status: VenueOrderStatus::Filled,
-                filled_qty: filled,
-                avg_fill_price: None,
-                reason: None,
-            }))
-        }
-        "CANCELED" | "MARGIN_CANCELED" | "TPSL_CANCELED" => {
-            let status = if filled.is_zero() {
-                VenueOrderStatus::Rejected
-            } else if filled < order.original_size {
-                VenueOrderStatus::PartialFill
-            } else {
-                VenueOrderStatus::Filled
-            };
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order.order_id.clone()),
-                status,
-                filled_qty: filled,
-                avg_fill_price: None,
-                reason: Some(order.status.clone()),
-            }))
-        }
-        "REJECTED" => {
-            ensure!(
-                filled.is_zero(),
-                "Arcus REJECTED order reported non-zero fill"
-            );
-            Ok(Some(VenueOrderResult {
-                client_order_id: client_order_id.to_owned(),
-                exchange_order_id: Some(order.order_id.clone()),
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some(order.status.clone()),
-            }))
-        }
-        _ => bail!("Unhandled Arcus order lookup status"),
-    }
+    let Some((status, include_reason)) =
+        classify_arcus_status(&status_upper, order.original_size, filled)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(VenueOrderResult {
+        client_order_id: client_order_id.to_owned(),
+        exchange_order_id: Some(order.order_id.clone()),
+        status,
+        filled_qty: if filled.is_zero() {
+            Decimal::ZERO
+        } else {
+            filled
+        },
+        avg_fill_price: None,
+        reason: include_reason.then(|| order.status.clone()),
+    }))
 }
 
 /// Compute exact exchange-reported VWAP for an Arcus order strictly from deduplicated fill rows.
@@ -252,24 +241,7 @@ pub(crate) fn parse_hl_market_position(
     positions: &[HlAssetPosition],
     market: &str,
 ) -> Result<Decimal> {
-    let mut found: Option<Decimal> = None;
-    for item in positions {
-        if item.position.coin != market {
-            continue;
-        }
-        ensure!(
-            found.is_none(),
-            "duplicate Hyperliquid position row for {market}"
-        );
-        let parsed = Decimal::from_str(&item.position.szi).with_context(|| {
-            format!(
-                "invalid Hyperliquid position size '{}' for {market}",
-                item.position.szi
-            )
-        })?;
-        found = Some(parsed);
-    }
-    Ok(found.unwrap_or(Decimal::ZERO))
+    parse_hl_market_position_rows(positions, market)
 }
 
 /// Classify a Hyperliquid order submission status strictly, allowing [`VenueOrderStatus::Resting`]

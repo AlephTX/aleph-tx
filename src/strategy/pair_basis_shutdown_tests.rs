@@ -13,34 +13,17 @@ use rust_decimal::Decimal;
 use std::path::PathBuf;
 
 fn spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
-    VenueMarketSpec {
-        venue,
-        market: market.to_owned(),
-        asset_class: "equity".to_owned(),
-        tier: "growth_mode".to_owned(),
-        settlement_currency: Some("USDC".to_owned()),
-        maker_fee_bps: 0.30,
-        taker_fee_bps: 0.90,
-        maker_delay_ms: 0,
-        taker_delay_ms: 0,
-        step_size: Decimal::new(1, 2),
-        min_order_size: Decimal::new(1, 2),
-        min_order_notional_usd: 10.0,
-        shm_exchange_id: None,
-        shm_symbol_id: None,
-    }
+    let mut s = crate::strategy::pair_basis::test_support::test_spec(venue, market);
+    s.tier = "growth_mode".to_owned();
+    s.settlement_currency = Some("USDC".to_owned());
+    s.step_size = Decimal::new(1, 2);
+    s.min_order_size = Decimal::new(1, 2);
+    s.min_order_notional_usd = 10.0;
+    s
 }
 
 fn book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
-    NormalizedLegBook::from_l1(
-        ts,
-        ts,
-        bid.parse().unwrap(),
-        Decimal::new(50, 0),
-        ask.parse().unwrap(),
-        Decimal::new(50, 0),
-    )
-    .unwrap()
+    crate::strategy::pair_basis::test_support::test_book_sz(ts, bid, "50", ask, "50")
 }
 
 fn mk_test_cfg(
@@ -49,45 +32,9 @@ fn mk_test_cfg(
     hedge: VenueMarketSpec,
     dry_run: bool,
 ) -> PairBasisConfig {
-    PairBasisConfig {
-        pair_id: pair_id.to_owned(),
-        primary,
-        hedge,
-        entry_bp: 10.0,
-        exit_bp: 0.0,
-        max_entry_bp: 80.0,
-        persist_ms: 0,
-        post_trade_refresh_lock: false,
-        clip_usd: 20.0,
-        max_notional_usd: 40.0,
-        max_order_usd: 20.0,
-        max_total_notional_usd: 40.0,
-        max_hold_ms: 3_600_000,
-        max_book_age_ms: 5_000,
-        max_venue_clock_skew_ms: 5_000,
-        slippage_bps: 8.0,
-        orphan_unwind_slippage_bps: 25.0,
-        daily_loss_limit_pct: 0.05,
-        first_leg_override: None,
-        dual_taker_required: true,
-        cross_stablecoin_max_depeg_bps: 30.0,
-        cross_stablecoin_max_fx_age_ms: 60_000,
-        dry_run,
-        shm_bbo_path: None,
-        shm_depth_path: None,
-        leg1_edge_bounded_min_net_bps: None,
-        passive_exit_wait_ms: 0,
-        passive_exit_improve_inside_spread: false,
-        passive_exit_cancel_edge_floor_bps: 0.5,
-        passive_exit_ioc_bypass_edge_bp: None,
-        passive_exit_disable_during_us_rth: false,
-        orphan_unwind_cooldown_ms: 0,
-        exit_taper_start_ms: None,
-        exit_taper_floor_bp: None,
-        timeout_exit_min_edge_bp: None,
-        spread_cost_entry_coeff: 0.0,
-        toxicity_guard: Default::default(),
-    }
+    let mut cfg = crate::strategy::pair_basis::test_support::test_cfg(pair_id, primary, hedge);
+    cfg.dry_run = dry_run;
+    cfg
 }
 
 fn temp_journal(tag: &str, ts_ms: u64) -> (PathBuf, ExecutionJournal) {

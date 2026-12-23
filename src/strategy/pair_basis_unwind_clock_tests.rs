@@ -10,11 +10,12 @@
 
 use super::*;
 use crate::daily_loss::DailyLossGuard;
-use crate::runtime::venue_port::{VenueAccountState, VenueOrderReq, VenueOrderResult, VenuePort};
+use crate::runtime::venue_port::VenuePort;
 use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, BasisMarketContext,
     BasisToxicityGuardConfig,
 };
+use crate::strategy::pair_basis::test_support::{HookedPort, SimPortDelegate};
 use aleph_domain::VirtualClock;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -23,19 +24,21 @@ use std::sync::{Arc, Mutex};
 /// Wrapper `VenuePort` that advances `VirtualClock` INSIDE `fetch_book` during
 /// `fetch_fresh_leg_book_for_unwind`, directly verifying post-fetch clock re-sampling.
 #[derive(Clone)]
-struct ClockAdvancingPort {
+struct ClockAdvancingPortInner {
     inner: SimVenuePort,
     clock: VirtualClock,
     on_next_fetch: Arc<Mutex<Option<(u64, NormalizedLegBook)>>>,
 }
 
+type ClockAdvancingPort = HookedPort<ClockAdvancingPortInner>;
+
 impl ClockAdvancingPort {
     fn new(inner: SimVenuePort, clock: VirtualClock) -> Self {
-        Self {
+        HookedPort(ClockAdvancingPortInner {
             inner,
             clock,
             on_next_fetch: Arc::new(Mutex::new(None)),
-        }
+        })
     }
 
     fn arm_next_fetch(&self, new_clock_ms: u64, book: NormalizedLegBook) {
@@ -44,9 +47,9 @@ impl ClockAdvancingPort {
 }
 
 #[async_trait]
-impl VenuePort for ClockAdvancingPort {
-    fn spec(&self) -> &VenueMarketSpec {
-        self.inner.spec()
+impl SimPortDelegate for ClockAdvancingPortInner {
+    fn sim(&self) -> &SimVenuePort {
+        &self.inner
     }
 
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
@@ -56,18 +59,6 @@ impl VenuePort for ClockAdvancingPort {
             return Ok(book);
         }
         self.inner.fetch_book(now_ms).await
-    }
-
-    async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
-        self.inner.fetch_account(now_ms).await
-    }
-
-    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-        self.inner.submit_order(req).await
-    }
-
-    async fn cancel_all(&self) -> Result<usize> {
-        self.inner.cancel_all().await
     }
 }
 

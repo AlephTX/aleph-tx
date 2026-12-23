@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::app_harness::ProcessLockGuard;
+use crate::runtime::venue_port::VenueKind;
 use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
-use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::NormalizedLegBook;
 use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,75 +19,22 @@ fn temp_state_dir(label: &str) -> PathBuf {
 }
 
 fn bulk_xyz_config(dry_run: bool) -> PairBasisConfig {
-    PairBasisConfig {
-        pair_id: "bulk_xyz_mu_test".to_owned(),
-        primary: VenueMarketSpec {
-            venue: VenueKind::Bulk,
-            market: "MU-USD".to_owned(),
-            asset_class: "equity".to_owned(),
-            tier: "tier_0".to_owned(),
-            settlement_currency: Some("USDC".to_owned()),
-            maker_fee_bps: 0.0,
-            taker_fee_bps: 3.50,
-            maker_delay_ms: 0,
-            taker_delay_ms: 0,
-            step_size: Decimal::new(1, 3),
-            min_order_size: Decimal::new(1, 3),
-            min_order_notional_usd: 5.0,
-            shm_exchange_id: None,
-            shm_symbol_id: None,
-        },
-        hedge: VenueMarketSpec {
-            venue: VenueKind::TradeXyz,
-            market: "xyz:MU".to_owned(),
-            asset_class: "equity".to_owned(),
-            tier: "growth_mode".to_owned(),
-            settlement_currency: Some("USDC".to_owned()),
-            maker_fee_bps: 0.30,
-            taker_fee_bps: 0.90,
-            maker_delay_ms: 0,
-            taker_delay_ms: 0,
-            step_size: Decimal::new(1, 3),
-            min_order_size: Decimal::new(1, 3),
-            min_order_notional_usd: 10.0,
-            shm_exchange_id: None,
-            shm_symbol_id: None,
-        },
-        entry_bp: 10.0,
-        exit_bp: 0.0,
-        max_entry_bp: 80.0,
-        persist_ms: 0,
-        post_trade_refresh_lock: false,
-        clip_usd: 20.0,
-        max_notional_usd: 40.0,
-        max_order_usd: 20.0,
-        max_total_notional_usd: 40.0,
-        max_hold_ms: 28_800_000,
-        max_book_age_ms: 30_000,
-        max_venue_clock_skew_ms: 30_000,
-        slippage_bps: 8.0,
-        orphan_unwind_slippage_bps: 25.0,
-        daily_loss_limit_pct: 0.05,
-        first_leg_override: None,
-        dual_taker_required: true,
-        cross_stablecoin_max_depeg_bps: 30.0,
-        cross_stablecoin_max_fx_age_ms: 60_000,
-        dry_run,
-        shm_bbo_path: None,
-        shm_depth_path: None,
-        leg1_edge_bounded_min_net_bps: None,
-        passive_exit_wait_ms: 0,
-        passive_exit_improve_inside_spread: false,
-        passive_exit_cancel_edge_floor_bps: 0.5,
-        passive_exit_ioc_bypass_edge_bp: None,
-        passive_exit_disable_during_us_rth: false,
-        orphan_unwind_cooldown_ms: 0,
-        exit_taper_start_ms: None,
-        exit_taper_floor_bp: None,
-        timeout_exit_min_edge_bp: None,
-        spread_cost_entry_coeff: 0.0,
-        toxicity_guard: Default::default(),
-    }
+    use crate::strategy::pair_basis::test_support::{test_cfg, test_spec};
+    let mut primary = test_spec(VenueKind::Bulk, "MU-USD");
+    primary.tier = "tier_0".to_owned();
+    primary.settlement_currency = Some("USDC".to_owned());
+    primary.maker_fee_bps = 0.0;
+    primary.taker_fee_bps = 3.50;
+    let mut hedge = test_spec(VenueKind::TradeXyz, "xyz:MU");
+    hedge.tier = "growth_mode".to_owned();
+    hedge.settlement_currency = Some("USDC".to_owned());
+    hedge.min_order_notional_usd = 10.0;
+    let mut cfg = test_cfg("bulk_xyz_mu_test", primary, hedge);
+    cfg.max_hold_ms = 28_800_000;
+    cfg.max_book_age_ms = 30_000;
+    cfg.max_venue_clock_skew_ms = 30_000;
+    cfg.dry_run = dry_run;
+    cfg
 }
 
 fn fresh_book(bid: i64, ask: i64) -> NormalizedLegBook {

@@ -190,8 +190,11 @@ fn looks_like_alo_reject(msg: &str) -> bool {
 }
 
 fn looks_like_rate_limit(msg: &str) -> Option<u64> {
-    let low = msg.to_ascii_lowercase();
-    if low.contains("429") || low.contains("rate limit") || low.contains("quota") {
+    if crate::order_budget::looks_like_rate_limit_error(msg)
+        || crate::order_budget::mentions_labeled_code(msg, "code", "429")
+        || crate::order_budget::mentions_labeled_code(msg, "code", "23000")
+        || msg.to_ascii_lowercase().contains("quota")
+    {
         Some(1_500)
     } else {
         None

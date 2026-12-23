@@ -30,13 +30,16 @@ mod tests;
 mod venues;
 
 use crate::daily_loss::utc_day_from_ms;
-use crate::exchanges::arcus::Network as ArcusNetwork;
-use crate::exchanges::hyperliquid::{Network as HlNetwork, resolve_hl_trading_account};
+use crate::exchanges::arcus::{ArcusSigner, Network as ArcusNetwork};
+use crate::exchanges::hyperliquid::{
+    HyperliquidSigner, Network as HlNetwork, resolve_hl_trading_account,
+};
 use crate::runtime::app_harness::load_credential_env_map;
 use crate::strategy::arcus_xyz_basis::ArcusXyzBasisConfig;
 use crate::telemetry_sink::HedgeFillRecord;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
+use ed25519_dalek::SigningKey;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::HashMap;
@@ -58,6 +61,83 @@ pub(crate) const CRED_KEYS: &[&str] = &[
     "HYPERLIQUID_AGENT_PRIVATE_KEY",
     "HYPERLIQUID_VAULT_ADDRESS",
 ];
+
+pub(super) struct HlCredentials {
+    pub(super) master: String,
+    pub(super) vault: Option<String>,
+    pub(super) account: String,
+    pub(super) signer: HyperliquidSigner,
+}
+
+impl HlCredentials {
+    pub(super) fn from_env_map(env_map: &HashMap<String, String>) -> Result<Self> {
+        let master = env_map
+            .get("HYPERLIQUID_ACCOUNT_ADDRESS")
+            .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
+            .clone();
+        let (vault, account) = resolve_hl_trading_account(
+            &master,
+            env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
+        );
+        let key_hex = env_map
+            .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
+            .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
+        let signer = HyperliquidSigner::from_private_key(key_hex)
+            .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+        Ok(Self {
+            master,
+            vault,
+            account,
+            signer,
+        })
+    }
+}
+
+pub(super) struct ArcusHlCredentials {
+    pub(super) arc_addr: String,
+    pub(super) arc_idx: u8,
+    arc_key_bytes: [u8; 32],
+    pub(super) hl: HlCredentials,
+}
+
+impl ArcusHlCredentials {
+    pub(super) fn from_env_map(env_map: &HashMap<String, String>) -> Result<Self> {
+        let arc_addr = env_map
+            .get("ARCUS_ACCOUNT_ADDRESS")
+            .context("missing ARCUS_ACCOUNT_ADDRESS")?
+            .clone();
+        let arc_idx: u8 = env_map
+            .get("ARCUS_ACCOUNT_INDEX")
+            .map(String::as_str)
+            .unwrap_or("0")
+            .parse()
+            .context("invalid ARCUS_ACCOUNT_INDEX")?;
+        let arc_key_hex = env_map
+            .get("ARCUS_API_PRIVATE_KEY")
+            .context("missing ARCUS_API_PRIVATE_KEY")?;
+        let mut arc_key_bytes = [0_u8; 32];
+        hex::decode_to_slice(
+            arc_key_hex.strip_prefix("0x").unwrap_or(arc_key_hex),
+            &mut arc_key_bytes,
+        )
+        .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be a 32-byte hex signing key"))?;
+        let hl = HlCredentials::from_env_map(env_map)?;
+        Ok(Self {
+            arc_addr,
+            arc_idx,
+            arc_key_bytes,
+            hl,
+        })
+    }
+
+    pub(super) fn arcus_signer(&self) -> Result<ArcusSigner> {
+        ArcusSigner::new(
+            SigningKey::from_bytes(&self.arc_key_bytes),
+            &self.arc_addr,
+            self.arc_idx,
+        )
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {

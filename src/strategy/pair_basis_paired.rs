@@ -265,7 +265,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut second_filled = Decimal::ZERO;
         let mut second_avg_px = None;
         let mut second_slices = Vec::new();
-        let mut repricing: Option<super::shutdown::ReduceOnlyLeg2Repricing> = None;
+        let mut repricing: Option<super::reconcile::ReduceOnlyLeg2Repricing> = None;
         let mut leg2_dispatch_ms = post_leg1_ms;
         if hedge_qty > Decimal::ZERO {
             let leg2_px = if reduce_only {

@@ -1,13 +1,12 @@
 use super::risk::{account_locks, account_scopes};
-use super::{load_config, parse_networks, read_env, resolve_hl_trading_account};
+use super::{ArcusHlCredentials, load_config, parse_networks, read_env};
 use crate::exchanges::arcus::{
-    self, Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, Market as ArcusMarket,
+    self, Account as ArcusAccount, ArcusInfo, ArcusTrading, Market as ArcusMarket,
     Network as ArcusNetwork,
 };
 use crate::exchanges::hyperliquid::{
-    self, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, HyperliquidWsExecSession,
-    Network as HlNetwork, PerpMarket, SharedNoncePool, aggregate_multi_dex_equity,
-    aggregate_multi_dex_margin_used,
+    self, HyperliquidInfo, HyperliquidTrading, HyperliquidWsExecSession, Network as HlNetwork,
+    PerpMarket, SharedNoncePool, aggregate_multi_dex_equity, aggregate_multi_dex_margin_used,
 };
 use crate::runtime::app_harness::{PreflightReport, ProcessLockGuard};
 pub(crate) use crate::runtime::runners::common_preflight::latency_stats_ms;
@@ -23,7 +22,6 @@ use crate::strategy::tail_risk::VenueMarginSnapshot;
 use crate::venues::{CapabilityAssetScope, audited_execution_capabilities};
 use aleph_domain::Clock;
 use anyhow::{Context, Result, ensure};
-use ed25519_dalek::SigningKey;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
@@ -272,40 +270,22 @@ pub async fn load_and_preflight<C: Clock>(
     BasisJournal::check_clean_restart(&cfg.journal_path)?;
     report.push("journal_restart", true, "clean");
     let env_map = read_env(env_path)?;
-
-    let arc_addr = env_map
-        .get("ARCUS_ACCOUNT_ADDRESS")
-        .context("missing ARCUS_ACCOUNT_ADDRESS")?;
-    let arc_idx: u8 = env_map
-        .get("ARCUS_ACCOUNT_INDEX")
-        .map(String::as_str)
-        .unwrap_or("0")
-        .parse()
-        .context("invalid ARCUS_ACCOUNT_INDEX")?;
-    let arc_key_hex = env_map
-        .get("ARCUS_API_PRIVATE_KEY")
-        .context("missing ARCUS_API_PRIVATE_KEY")?;
-    let mut arc_key_bytes = [0_u8; 32];
-    hex::decode_to_slice(
-        arc_key_hex.strip_prefix("0x").unwrap_or(arc_key_hex),
-        &mut arc_key_bytes,
-    )
-    .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be a 32-byte hex signing key"))?;
-
-    let hl_master = env_map
-        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
-        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
-        .clone();
-    let (hl_vault, hl_account) = resolve_hl_trading_account(
-        &hl_master,
-        env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
-    );
+    let creds = ArcusHlCredentials::from_env_map(&env_map)?;
+    let arc_signer = creds.arcus_signer()?;
+    let ArcusHlCredentials {
+        arc_addr,
+        arc_idx,
+        hl:
+            super::HlCredentials {
+                master: hl_master,
+                vault: hl_vault,
+                account: hl_account,
+                signer: hl_signer,
+            },
+        ..
+    } = creds;
+    let arc_addr = &arc_addr;
     let hl_using_vault = hl_vault.is_some();
-    let hl_key_hex = env_map
-        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
-        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
-    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
-        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
     report.push("credentials", true, "arcus + hl credentials loaded");
 
     let (arc_net, hl_net) = parse_networks(&cfg.network)?;
@@ -322,10 +302,7 @@ pub async fn load_and_preflight<C: Clock>(
         if live { "acquired" } else { "skipped_readonly" },
     );
     let arc_info = ArcusInfo::new(arc_net)?;
-    let arc_trading = ArcusTrading::new(
-        arc_net,
-        ArcusSigner::new(SigningKey::from_bytes(&arc_key_bytes), arc_addr, arc_idx)?,
-    )?;
+    let arc_trading = ArcusTrading::new(arc_net, arc_signer)?;
     let _ = arc_trading.warm_http().await;
     let hl_info = HyperliquidInfo::new(hl_net)?;
     hl_info.validate_agent(&hl_signer, &hl_master).await?;

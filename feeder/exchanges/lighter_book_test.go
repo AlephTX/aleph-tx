@@ -311,7 +311,7 @@ func TestLighterProcessOrderBookFrameAndObserveFields(t *testing.T) {
 		Enabled: true,
 		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
 		Symbols: map[string]string{"ETH": "0"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/0"}, time.Second)
 	defer guard.cancel()
@@ -535,7 +535,7 @@ func TestLighterOrderBookDeltaZeroAlloc(t *testing.T) {
 		Enabled: true,
 		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
 		Symbols: map[string]string{"ETH": "0"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/0"}, time.Second)
 	defer guard.cancel()
@@ -615,7 +615,7 @@ func BenchmarkLighterOrderBookDelta(b *testing.B) {
 		Enabled: true,
 		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
 		Symbols: map[string]string{"ETH": "0"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/0"}, time.Second)
 	defer guard.cancel()
@@ -737,7 +737,7 @@ func TestLighterPerMarketRecoveryPreservesHealthyMarkets(t *testing.T) {
 		Enabled: true,
 		WSURL:   "ws" + strings.TrimPrefix(srv.URL, "http"),
 		Symbols: map[string]string{"ETH": "0", "BTC": "1"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -790,7 +790,7 @@ func TestLighterStampsSocketReceiptNs(t *testing.T) {
 		Enabled: true,
 		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
 		Symbols: map[string]string{"ETH": "0"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	// 1. Direct sub-millisecond receipt propagation check.
 	receivedAt := time.Unix(1_794_712_726, 912_345_678)
@@ -830,7 +830,7 @@ func TestLighterStampsSocketReceiptNs(t *testing.T) {
 		Enabled: true,
 		WSURL:   "ws" + strings.TrimPrefix(srv.URL, "http"),
 		Symbols: map[string]string{"ETH": "0"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -878,7 +878,7 @@ func TestLighterBadFrameIsolatesHealthyMarketAndSingleMarketRecovers(t *testing.
 		Enabled: true,
 		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
 		Symbols: map[string]string{"ETH": "0", "BTC": "1"},
-	}, matrix, nil, depth)
+	}, matrix, depth)
 
 	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/0", "order_book/1"}, time.Second)
 	defer guard.cancel()

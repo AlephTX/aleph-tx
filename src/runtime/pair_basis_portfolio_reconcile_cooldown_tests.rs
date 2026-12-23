@@ -6,10 +6,10 @@ use super::telemetry::{SiblingBudgetSnapshot, portfolio_notional_entry_block_rea
 use super::*;
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::adapters::SimVenuePort;
-use crate::runtime::venue_port::{
-    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
+use crate::runtime::venue_port::{VenueAccountState, VenueKind, VenueMarketSpec};
+use crate::strategy::pair_basis::test_support::{
+    HookedPort, SimPortDelegate, test_book_cents as l1_book, test_cfg, test_spec,
 };
-use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::{
     FxQuote, PairBasisConfig, PairBasisCoordinator, PairStepOutcome,
 };
@@ -27,22 +27,11 @@ mod e2e_tests;
 const T0: u64 = 1_797_200_000_000;
 
 fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
-    VenueMarketSpec {
-        venue,
-        market: market.to_owned(),
-        asset_class: "equity".to_owned(),
-        tier: "default".to_owned(),
-        settlement_currency: None,
-        maker_fee_bps: 0.30,
-        taker_fee_bps: 0.90,
-        maker_delay_ms: 0,
-        taker_delay_ms: 0,
-        step_size: Decimal::new(1, 2),
-        min_order_size: Decimal::new(1, 2),
-        min_order_notional_usd: 10.0,
-        shm_exchange_id: None,
-        shm_symbol_id: None,
-    }
+    let mut s = test_spec(venue, market);
+    s.step_size = Decimal::new(1, 2);
+    s.min_order_size = Decimal::new(1, 2);
+    s.min_order_notional_usd = 10.0;
+    s
 }
 
 fn mk_pair_cfg(
@@ -52,61 +41,17 @@ fn mk_pair_cfg(
     h_venue: VenueKind,
     h_mkt: &str,
 ) -> PairBasisConfig {
-    PairBasisConfig {
-        pair_id: pair_id.to_owned(),
-        primary: mk_spec(p_venue, p_mkt),
-        hedge: mk_spec(h_venue, h_mkt),
-        entry_bp: 5.0,
-        exit_bp: 0.0,
-        max_entry_bp: 80.0,
-        persist_ms: 0,
-        post_trade_refresh_lock: true,
-        clip_usd: 20.0,
-        max_notional_usd: 80.0,
-        max_order_usd: 50.0,
-        max_total_notional_usd: 80.0,
-        max_hold_ms: 3_600_000,
-        max_book_age_ms: 5_000,
-        max_venue_clock_skew_ms: 5_000,
-        slippage_bps: 8.0,
-        orphan_unwind_slippage_bps: 25.0,
-        daily_loss_limit_pct: 0.05,
-        first_leg_override: None,
-        dual_taker_required: true,
-        cross_stablecoin_max_depeg_bps: 30.0,
-        cross_stablecoin_max_fx_age_ms: 60_000,
-        dry_run: false,
-        shm_bbo_path: None,
-        shm_depth_path: None,
-        leg1_edge_bounded_min_net_bps: None,
-        passive_exit_wait_ms: 0,
-        passive_exit_improve_inside_spread: false,
-        passive_exit_cancel_edge_floor_bps: 0.5,
-        passive_exit_ioc_bypass_edge_bp: None,
-        passive_exit_disable_during_us_rth: false,
-        orphan_unwind_cooldown_ms: 0,
-        exit_taper_start_ms: None,
-        exit_taper_floor_bp: None,
-        timeout_exit_min_edge_bp: None,
-        spread_cost_entry_coeff: 0.0,
-        toxicity_guard: Default::default(),
-    }
-}
-
-fn l1_book(ts: u64, bid_cents: i64, ask_cents: i64) -> NormalizedLegBook {
-    NormalizedLegBook::from_l1(
-        ts,
-        ts,
-        Decimal::new(bid_cents, 2),
-        Decimal::TEN,
-        Decimal::new(ask_cents, 2),
-        Decimal::TEN,
-    )
-    .expect("valid l1 book")
+    let mut cfg = test_cfg(pair_id, mk_spec(p_venue, p_mkt), mk_spec(h_venue, h_mkt));
+    cfg.entry_bp = 5.0;
+    cfg.post_trade_refresh_lock = true;
+    cfg.max_notional_usd = 80.0;
+    cfg.max_order_usd = 50.0;
+    cfg.max_total_notional_usd = 80.0;
+    cfg
 }
 
 #[derive(Clone)]
-struct FaultPort {
+struct FaultPortInner {
     sim: SimVenuePort,
     fail_msg: Arc<Mutex<Option<String>>>,
     fail_since_msg: Arc<Mutex<Option<String>>>,
@@ -114,25 +59,24 @@ struct FaultPort {
     since_calls: Arc<AtomicUsize>,
 }
 
+type FaultPort = HookedPort<FaultPortInner>;
+
 impl FaultPort {
     fn new(sim: SimVenuePort) -> Self {
-        Self {
+        HookedPort(FaultPortInner {
             sim,
             fail_msg: Arc::new(Mutex::new(None)),
             fail_since_msg: Arc::new(Mutex::new(None)),
             non_auth: Arc::new(AtomicBool::new(false)),
             since_calls: Arc::new(AtomicUsize::new(0)),
-        }
+        })
     }
 }
 
 #[async_trait]
-impl VenuePort for FaultPort {
-    fn spec(&self) -> &VenueMarketSpec {
-        self.sim.spec()
-    }
-    async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
-        self.sim.fetch_book(now_ms).await
+impl SimPortDelegate for FaultPortInner {
+    fn sim(&self) -> &SimVenuePort {
+        &self.sim
     }
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState> {
         if let Some(msg) = self.fail_msg.lock().unwrap().clone() {
@@ -155,12 +99,6 @@ impl VenuePort for FaultPort {
             anyhow::bail!(msg);
         }
         self.fetch_account(now_ms).await
-    }
-    async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
-        self.sim.submit_order(req).await
-    }
-    async fn cancel_all(&self) -> Result<usize> {
-        self.sim.cancel_all().await
     }
 }
 

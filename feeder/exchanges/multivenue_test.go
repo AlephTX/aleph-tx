@@ -180,7 +180,7 @@ func TestLighterRobinhoodUsesDedicatedExchangeSlot(t *testing.T) {
 		Enabled: true,
 		WSURL:   wsURL,
 		Symbols: map[string]string{"ETH": "0"},
-	}, matrix, nil, nil)
+	}, matrix, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

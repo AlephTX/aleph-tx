@@ -224,18 +224,7 @@ pub(crate) fn parse_hl_market_position(
     state: &hyperliquid::AccountState,
     coin: &str,
 ) -> Result<Decimal> {
-    let mut total = Decimal::ZERO;
-    for entry in &state.asset_positions {
-        if entry.position.coin == coin {
-            let szi: Decimal = entry
-                .position
-                .szi
-                .parse()
-                .with_context(|| format!("invalid HL szi for {coin}"))?;
-            total += szi;
-        }
-    }
-    Ok(total)
+    hyperliquid::parse_hl_market_position_rows(&state.asset_positions, coin)
 }
 
 pub(in crate::runtime::runners) fn parse_lighter_equity(
@@ -778,5 +767,29 @@ mod tests {
         assert_eq!(eb_both.unwrap().unwrap().bid_px, Decimal::new(1010, 1));
         assert!(lb_both.unwrap().is_err());
         hl_srv.abort();
+    }
+
+    #[test]
+    fn parse_hl_market_position_rejects_duplicate_and_lossy_rows() {
+        let mk = |rows: serde_json::Value| -> hyperliquid::AccountState {
+            serde_json::from_value(serde_json::json!({
+                "marginSummary": {"accountValue": "100", "totalNtlPos": "0", "totalMarginUsed": "0"},
+                "assetPositions": rows,
+                "withdrawable": "100",
+                "time": 1_700_000_000_000_u64
+            }))
+            .unwrap()
+        };
+        let dup = mk(serde_json::json!([
+            {"position": {"coin": "io:NVDA", "szi": "1.0", "unrealizedPnl": "0"}},
+            {"position": {"coin": "io:NVDA", "szi": "2.0", "unrealizedPnl": "0"}}
+        ]));
+        assert!(parse_hl_market_position(&dup, "io:NVDA").is_err());
+        for lossy in ["1e-35", "0.00000000000000000000000000001"] {
+            let st = mk(serde_json::json!([
+                {"position": {"coin": "io:NVDA", "szi": lossy, "unrealizedPnl": "0"}}
+            ]));
+            assert!(parse_hl_market_position(&st, "io:NVDA").is_err(), "{lossy}");
+        }
     }
 }

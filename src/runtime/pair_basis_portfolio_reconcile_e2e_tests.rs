@@ -7,9 +7,10 @@ use crate::runtime::pair_basis_portfolio::{
 use crate::runtime::pair_basis_runner::{PairBasisRunOptions, run_guarded_pair_loop_with_clock};
 use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{
-    VenueAccountState, VenueKind, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenuePort,
+    VenueAccountState, VenueKind, VenueOrderReq, VenueOrderResult, VenuePort,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::pair_basis::test_support::{HookedPort, SimPortDelegate};
 use crate::strategy::pair_basis::{FxQuote, PairBasisCoordinator, PairStepOutcome};
 use aleph_domain::{Clock, JournalNs, SystemClock, VirtualClock};
 use aleph_exec::journal::ExecutionJournal;
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
-struct LiveCountdownPort {
+struct LiveCountdownPortInner {
     sim: SimVenuePort,
     reads: Arc<AtomicUsize>,
     read_times: Arc<Mutex<Vec<Instant>>>,
@@ -30,10 +31,12 @@ struct LiveCountdownPort {
     flat_latch: Option<ShutdownLatch>,
 }
 
+type LiveCountdownPort = HookedPort<LiveCountdownPortInner>;
+
 #[async_trait]
-impl VenuePort for LiveCountdownPort {
-    fn spec(&self) -> &VenueMarketSpec {
-        self.sim.spec()
+impl SimPortDelegate for LiveCountdownPortInner {
+    fn sim(&self) -> &SimVenuePort {
+        &self.sim
     }
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         let mut b = self.sim.fetch_book(now_ms).await?;
@@ -69,9 +72,6 @@ impl VenuePort for LiveCountdownPort {
         }
         Ok(res)
     }
-    async fn cancel_all(&self) -> Result<usize> {
-        self.sim.cancel_all().await
-    }
 }
 
 fn mk_live(
@@ -80,14 +80,14 @@ fn mk_live(
     on_fail: Option<(SimVenuePort, SimVenuePort, Arc<AtomicUsize>)>,
     flat_latch: Option<ShutdownLatch>,
 ) -> LiveCountdownPort {
-    LiveCountdownPort {
+    HookedPort(LiveCountdownPortInner {
         sim,
         reads: Arc::new(AtomicUsize::new(0)),
         read_times: Arc::new(Mutex::new(Vec::new())),
         fail_on_read,
         on_fail,
         flat_latch,
-    }
+    })
 }
 
 async fn run_single_pair_429_recovery(interval_ms: u64) {

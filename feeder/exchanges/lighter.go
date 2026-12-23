@@ -26,13 +26,11 @@ type Lighter struct {
 	mktMap      map[int]uint16
 }
 
-func NewLighter(cfg config.ExchangeConfig, matrix *shm.Matrix, _ *shm.EventRingBuffer, depthWriter *shm.DepthWriter) *Lighter {
-	return NewLighterWithID(ExchangeLighter, "lighter-public", cfg, matrix, nil, depthWriter)
+func NewLighter(cfg config.ExchangeConfig, matrix *shm.Matrix, depthWriter *shm.DepthWriter) *Lighter {
+	return NewLighterWithID(ExchangeLighter, "lighter-public", cfg, matrix, depthWriter)
 }
 
-// The legacy ring argument is retained for source compatibility. The public
-// order book publishes only BBO and depth.
-func NewLighterWithID(exchangeID uint8, loopName string, cfg config.ExchangeConfig, matrix *shm.Matrix, _ *shm.EventRingBuffer, depthWriter *shm.DepthWriter) *Lighter {
+func NewLighterWithID(exchangeID uint8, loopName string, cfg config.ExchangeConfig, matrix *shm.Matrix, depthWriter *shm.DepthWriter) *Lighter {
 	mktMap := make(map[int]uint16)
 	for localSym, exchIdxStr := range cfg.AllPublicSymbols() {
 		log.Printf("%s: mapping symbol %s (exchIdx=%s)", loopName, localSym, exchIdxStr)

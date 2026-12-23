@@ -10,127 +10,12 @@ use super::*;
 use crate::runtime::pair_basis_portfolio::{
     SiblingBudgetSnapshot, portfolio_notional_entry_block_reason,
 };
-use crate::runtime::venue_port::{VenueAccountState, VenueOrderReq, VenueOrderResult, VenuePort};
+use crate::strategy::pair_basis::test_support::{TimedFillPort, fx_one as fx};
 use aleph_domain::{Clock, VirtualClock};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-
-#[derive(Clone)]
-struct TimedFillPort {
-    sim: SimVenuePort,
-    clock: VirtualClock,
-    cancel_ms: u64,
-    fill_ms: u64,
-    first_submit_advances: bool,
-    fail_fetch_after_cancel: bool,
-    swap_unwind_book: Option<NormalizedLegBook>,
-    submit_sleep_ms: u64,
-}
-
-impl TimedFillPort {
-    fn new(
-        sim: SimVenuePort,
-        clock: &VirtualClock,
-        cancel_ms: u64,
-        fill_ms: u64,
-        first_submit_advances: bool,
-    ) -> Self {
-        Self {
-            sim,
-            clock: clock.clone(),
-            cancel_ms,
-            fill_ms,
-            first_submit_advances,
-            fail_fetch_after_cancel: false,
-            swap_unwind_book: None,
-            submit_sleep_ms: 0,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl VenuePort for TimedFillPort {
-    fn spec(&self) -> &VenueMarketSpec {
-        self.sim.spec()
-    }
-    async fn fetch_book(&self, now_ms: u64) -> anyhow::Result<NormalizedLegBook> {
-        if self.sim.submitted_orders().len() == 1 {
-            if self.fail_fetch_after_cancel {
-                anyhow::bail!("simulated_unwind_book_fetch_error");
-            }
-            if let Some(ref bk) = self.swap_unwind_book {
-                self.sim.set_book(bk.clone());
-                return Ok(bk.clone());
-            }
-        }
-        self.sim.fetch_book(now_ms).await
-    }
-    async fn fetch_account(&self, now_ms: u64) -> anyhow::Result<VenueAccountState> {
-        self.sim.fetch_account(now_ms).await
-    }
-    async fn submit_order(&self, req: &VenueOrderReq) -> anyhow::Result<VenueOrderResult> {
-        if self.first_submit_advances || !self.sim.submitted_orders().is_empty() {
-            if self.submit_sleep_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(self.submit_sleep_ms)).await;
-            }
-            if self.fill_ms != 0 {
-                self.clock
-                    .set_ms(self.fill_ms.max(self.clock.now_unix_ms()));
-            }
-        }
-        self.sim.submit_order(req).await
-    }
-    async fn cancel_all(&self) -> anyhow::Result<usize> {
-        self.sim.cancel_all().await
-    }
-    fn has_fast_book_feed(&self) -> bool {
-        self.sim.has_fast_book_feed()
-    }
-    fn try_read_fast_book(&self, t: u64) -> Option<NormalizedLegBook> {
-        if !self.sim.has_fast_book_feed() {
-            return None;
-        }
-        if self.sim.submitted_orders().len() == 1 {
-            if self.fail_fetch_after_cancel {
-                return None;
-            }
-            if let Some(ref bk) = self.swap_unwind_book {
-                self.sim.set_book(bk.clone());
-                return Some(bk.clone());
-            }
-        }
-        self.sim.try_read_fast_book(t)
-    }
-    fn has_fast_terminal_feed(&self) -> bool {
-        self.sim.has_fast_terminal_feed()
-    }
-    fn try_poll_order_terminal_fast(
-        &self,
-        cid: &str,
-        oid: Option<&str>,
-    ) -> Option<VenueOrderResult> {
-        self.sim.try_poll_order_terminal_fast(cid, oid)
-    }
-    async fn cancel_order(&self, cid: &str, oid: Option<&str>) -> anyhow::Result<()> {
-        if self.cancel_ms != 0 {
-            self.clock.set_ms(self.cancel_ms);
-        }
-        self.sim.cancel_order(cid, oid).await
-    }
-    async fn query_order_terminal(
-        &self,
-        cid: &str,
-        oid: Option<&str>,
-    ) -> anyhow::Result<Option<VenueOrderResult>> {
-        self.sim.query_order_terminal(cid, oid).await
-    }
-}
-
-fn fx(_: &str, _: &str, ts: u64) -> Option<FxQuote> {
-    Some(FxQuote::new(1.0, 1.0, ts))
-}
 
 fn step_tag(out: PairStepOutcome) -> String {
     match out {

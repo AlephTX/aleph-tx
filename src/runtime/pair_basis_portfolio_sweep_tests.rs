@@ -14,23 +14,14 @@ use std::sync::{Arc, Mutex};
 
 const T0: u64 = 1_797_200_000_000;
 
+use crate::strategy::pair_basis::test_support::{test_book_cents as l1_book, test_cfg, test_spec};
+
 fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
-    VenueMarketSpec {
-        venue,
-        market: market.to_owned(),
-        asset_class: "equity".to_owned(),
-        tier: "default".to_owned(),
-        settlement_currency: None,
-        maker_fee_bps: 0.30,
-        taker_fee_bps: 0.90,
-        maker_delay_ms: 0,
-        taker_delay_ms: 0,
-        step_size: Decimal::new(1, 2),
-        min_order_size: Decimal::new(1, 2),
-        min_order_notional_usd: 10.0,
-        shm_exchange_id: None,
-        shm_symbol_id: None,
-    }
+    let mut s = test_spec(venue, market);
+    s.step_size = Decimal::new(1, 2);
+    s.min_order_size = Decimal::new(1, 2);
+    s.min_order_notional_usd = 10.0;
+    s
 }
 
 fn mk_pair_cfg(
@@ -40,57 +31,13 @@ fn mk_pair_cfg(
     h_venue: VenueKind,
     h_mkt: &str,
 ) -> PairBasisConfig {
-    PairBasisConfig {
-        pair_id: pair_id.to_owned(),
-        primary: mk_spec(p_venue, p_mkt),
-        hedge: mk_spec(h_venue, h_mkt),
-        entry_bp: 5.0,
-        exit_bp: 0.0,
-        max_entry_bp: 80.0,
-        persist_ms: 0,
-        post_trade_refresh_lock: true,
-        clip_usd: 20.0,
-        max_notional_usd: 80.0,
-        max_order_usd: 50.0,
-        max_total_notional_usd: 80.0,
-        max_hold_ms: 3_600_000,
-        max_book_age_ms: 5_000,
-        max_venue_clock_skew_ms: 5_000,
-        slippage_bps: 8.0,
-        orphan_unwind_slippage_bps: 25.0,
-        daily_loss_limit_pct: 0.05,
-        first_leg_override: None,
-        dual_taker_required: true,
-        cross_stablecoin_max_depeg_bps: 30.0,
-        cross_stablecoin_max_fx_age_ms: 60_000,
-        dry_run: false,
-        shm_bbo_path: None,
-        shm_depth_path: None,
-        leg1_edge_bounded_min_net_bps: None,
-        passive_exit_wait_ms: 0,
-        passive_exit_improve_inside_spread: false,
-        passive_exit_cancel_edge_floor_bps: 0.5,
-        passive_exit_ioc_bypass_edge_bp: None,
-        passive_exit_disable_during_us_rth: false,
-        orphan_unwind_cooldown_ms: 0,
-        exit_taper_start_ms: None,
-        exit_taper_floor_bp: None,
-        timeout_exit_min_edge_bp: None,
-        spread_cost_entry_coeff: 0.0,
-        toxicity_guard: Default::default(),
-    }
-}
-
-fn l1_book(ts: u64, bid_cents: i64, ask_cents: i64) -> NormalizedLegBook {
-    NormalizedLegBook::from_l1(
-        ts,
-        ts,
-        Decimal::new(bid_cents, 2),
-        Decimal::TEN,
-        Decimal::new(ask_cents, 2),
-        Decimal::TEN,
-    )
-    .expect("valid l1 book")
+    let mut cfg = test_cfg(pair_id, mk_spec(p_venue, p_mkt), mk_spec(h_venue, h_mkt));
+    cfg.entry_bp = 5.0;
+    cfg.post_trade_refresh_lock = true;
+    cfg.max_notional_usd = 80.0;
+    cfg.max_order_usd = 50.0;
+    cfg.max_total_notional_usd = 80.0;
+    cfg
 }
 
 #[derive(Clone, Copy)]

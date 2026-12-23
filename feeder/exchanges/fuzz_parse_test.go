@@ -132,7 +132,7 @@ func newFuzzLighter() *Lighter {
 		Enabled: true,
 		WSURL:   "wss://mainnet.zklighter.elliot.ai/stream",
 		Symbols: map[string]string{"BTC": "1", "ETH": "0"},
-	}, nil, nil, nil)
+	}, nil, nil)
 }
 
 func FuzzArcusHandleMessage(f *testing.F) {

@@ -1850,22 +1850,7 @@ fn find_unique_hl_position<'a>(
         state.time > 0,
         "Hyperliquid clearinghouse state missing positive watermark time for {coin}"
     );
-    let mut found = None;
-    for entry in &state.asset_positions {
-        if entry.position.coin == coin {
-            let size = Decimal::from_str_exact(entry.position.szi.trim()).with_context(|| {
-                format!(
-                    "malformed Hyperliquid position size {:?} for {coin}",
-                    entry.position.szi
-                )
-            })?;
-            ensure!(
-                found.replace((&entry.position, size)).is_none(),
-                "duplicate Hyperliquid position entry for {coin}"
-            );
-        }
-    }
-    Ok(found)
+    crate::exchanges::hyperliquid::find_unique_hl_position_row(&state.asset_positions, coin)
 }
 
 /// Strict Hyperliquid HIP-3/Core position parser: fails closed on stale timestamp,

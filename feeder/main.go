@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -56,19 +55,7 @@ func main() {
 	defer matrix.Close()
 	log.Printf("📡 Shared matrix: %s (~1.55 MB)", shm.Path(shmName))
 
-	enableLegacyV1, err := parseLegacyV1EventsEnabled(os.Getenv("ALEPH_ENABLE_LEGACY_V1_EVENTS"))
-	if err != nil {
-		log.Fatalf("ALEPH_ENABLE_LEGACY_V1_EVENTS: %v", err)
-	}
-	if enableLegacyV1 {
-		// Opt-in legacy V1 event ring (~64 KB). Production consumers exclusively read V2 (`aleph-events-v2`).
-		eventBuffer, err := shm.NewEventRingBuffer()
-		if err != nil {
-			log.Fatalf("event ring buffer: %v", err)
-		}
-		defer eventBuffer.Close()
-		log.Printf("📡 Event ring buffer V1 (legacy opt-in): %s (~64 KB)", shm.Path("aleph-events"))
-	} else if err := cleanupStaleLegacyV1Ring(shm.Path("aleph-events")); err != nil {
+	if err := cleanupStaleLegacyV1Ring(shm.Path("aleph-events")); err != nil {
 		log.Printf("⚠️ failed to remove stale legacy V1 event ring %s: %v", shm.Path("aleph-events"), err)
 	}
 
@@ -170,7 +157,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rh := exchanges.NewLighterWithID(exchanges.ExchangeLighterRobinhood, "lighter-robinhood-public", rhCfg, matrix, nil, depthWriter)
+			rh := exchanges.NewLighterWithID(exchanges.ExchangeLighterRobinhood, "lighter-robinhood-public", rhCfg, matrix, depthWriter)
 			log.Println("🔌 Lighter Robinhood (public): starting...")
 			if err := rh.Run(ctx); err != nil && err != context.Canceled {
 				log.Printf("Lighter Robinhood (public): %v", err)
@@ -183,7 +170,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lt := exchanges.NewLighter(ltCfg, matrix, nil, depthWriter)
+			lt := exchanges.NewLighter(ltCfg, matrix, depthWriter)
 			log.Println("🔌 Lighter (public): starting...")
 			if err := lt.Run(ctx); err != nil && err != context.Canceled {
 				log.Printf("Lighter (public): %v", err)
@@ -208,14 +195,6 @@ func main() {
 	cancel()
 	metricsSrv.Wait()
 	log.Println("👋 Feeder stopped.")
-}
-
-func parseLegacyV1EventsEnabled(raw string) (bool, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return false, nil
-	}
-	return strconv.ParseBool(trimmed)
 }
 
 func cleanupStaleLegacyV1Ring(path string) error {

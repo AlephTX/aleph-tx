@@ -4,7 +4,6 @@ use crate::runtime::venue_port::adapters::{
     HybridBookPort, PublicRestBookPort, SimOrderOutcome, SimVenuePort,
 };
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
-use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_domain::MonotonicNs;
 use aleph_shm::{DEPTH_MAGIC_V12, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12};
 use rust_decimal::Decimal;
@@ -38,23 +37,17 @@ impl Clock for FixedClock {
     }
 }
 
+use crate::strategy::pair_basis::test_support::{test_book as mk_book, test_cfg, test_spec};
+
 fn mk_spec(venue: VenueKind, market: &str, settlement: Option<&str>) -> VenueMarketSpec {
-    VenueMarketSpec {
-        venue,
-        market: market.to_owned(),
-        asset_class: "equity".to_owned(),
-        tier: "default".to_owned(),
-        settlement_currency: settlement.map(str::to_owned),
-        maker_fee_bps: 0.0,
-        taker_fee_bps: 1.0,
-        maker_delay_ms: 0,
-        taker_delay_ms: 0,
-        step_size: Decimal::new(1, 2),
-        min_order_size: Decimal::new(1, 2),
-        min_order_notional_usd: 10.0,
-        shm_exchange_id: None,
-        shm_symbol_id: None,
-    }
+    let mut s = test_spec(venue, market);
+    s.settlement_currency = settlement.map(str::to_owned);
+    s.maker_fee_bps = 0.0;
+    s.taker_fee_bps = 1.0;
+    s.step_size = Decimal::new(1, 2);
+    s.min_order_size = Decimal::new(1, 2);
+    s.min_order_notional_usd = 10.0;
+    s
 }
 
 fn mk_pair_cfg(
@@ -63,57 +56,11 @@ fn mk_pair_cfg(
     hedge: VenueMarketSpec,
     dry_run: bool,
 ) -> PairBasisConfig {
-    PairBasisConfig {
-        pair_id: pair_id.to_owned(),
-        primary,
-        hedge,
-        entry_bp: 5.0,
-        exit_bp: 0.0,
-        max_entry_bp: 80.0,
-        persist_ms: 0,
-        post_trade_refresh_lock: false,
-        clip_usd: 20.0,
-        max_notional_usd: 40.0,
-        max_order_usd: 50.0,
-        max_total_notional_usd: 40.0,
-        max_hold_ms: 3_600_000,
-        max_book_age_ms: 5_000,
-        max_venue_clock_skew_ms: 5_000,
-        slippage_bps: 8.0,
-        orphan_unwind_slippage_bps: 25.0,
-        daily_loss_limit_pct: 0.05,
-        first_leg_override: None,
-        dual_taker_required: true,
-        cross_stablecoin_max_depeg_bps: 30.0,
-        cross_stablecoin_max_fx_age_ms: 60_000,
-        dry_run,
-        shm_bbo_path: None,
-        shm_depth_path: None,
-        leg1_edge_bounded_min_net_bps: None,
-        passive_exit_wait_ms: 0,
-        passive_exit_improve_inside_spread: false,
-        passive_exit_cancel_edge_floor_bps: 0.5,
-        passive_exit_ioc_bypass_edge_bp: None,
-        passive_exit_disable_during_us_rth: false,
-        orphan_unwind_cooldown_ms: 0,
-        exit_taper_start_ms: None,
-        exit_taper_floor_bp: None,
-        timeout_exit_min_edge_bp: None,
-        spread_cost_entry_coeff: 0.0,
-        toxicity_guard: Default::default(),
-    }
-}
-
-fn mk_book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
-    NormalizedLegBook::from_l1(
-        ts,
-        ts,
-        Decimal::from_str(bid).unwrap(),
-        Decimal::from(100),
-        Decimal::from_str(ask).unwrap(),
-        Decimal::from(100),
-    )
-    .unwrap()
+    let mut cfg = test_cfg(pair_id, primary, hedge);
+    cfg.entry_bp = 5.0;
+    cfg.max_order_usd = 50.0;
+    cfg.dry_run = dry_run;
+    cfg
 }
 
 fn seed_healthy_quorum(ts: u64, usdg_px: f64, usdc_px: f64, id: u64) -> pegs::PegSnapshot {

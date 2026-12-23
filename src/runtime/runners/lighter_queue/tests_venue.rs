@@ -18,6 +18,34 @@ fn evidence(now: Instant, signed_lots: i64, tx: u64) -> PositionEvidence {
 }
 
 #[test]
+fn rate_limit_classifier_rejects_non_status_429_numbers() {
+    for msg in [
+        "429",
+        "HTTP/1.1 429 Too Many Requests",
+        "Arcus rate limited (HTTP 429)",
+        "status=429 rate limited",
+        "Lighter rejected submission code=429: slow down",
+        "Lighter rejected submission code=429: unknown",
+        "account response code 429",
+        "Lighter rejected submission code=23000: throttled",
+        "rate limit exceeded",
+        "Lighter volume quota exceeded",
+    ] {
+        assert_eq!(looks_like_rate_limit(msg), Some(1_500), "{msg}");
+    }
+    for msg in [
+        "invalid price: 429",
+        "HTTP 400: order 110429 rejected",
+        "429.50 below tick",
+        "asset=110429 not tradable",
+        "Lighter rejected submission code=4290: unknown",
+        "Lighter rejected submission code=230001: unknown",
+    ] {
+        assert_eq!(looks_like_rate_limit(msg), None, "{msg}");
+    }
+}
+
+#[test]
 fn delayed_ws_does_not_replace_or_renew_fresher_rest() {
     let t = Instant::now();
     let ttl = Duration::from_secs(5);

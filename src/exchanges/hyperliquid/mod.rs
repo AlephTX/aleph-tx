@@ -58,6 +58,44 @@ pub(crate) fn resolve_hl_trading_account(
     )
 }
 
+/// Fail-closed lookup of a single Hyperliquid position row for `coin`: rejects duplicate
+/// rows and malformed/lossy `szi` values instead of summing, rounding, or defaulting to zero.
+pub fn find_unique_hl_position_row<'a>(
+    positions: &'a [AssetPosition],
+    coin: &str,
+) -> anyhow::Result<Option<(&'a Position, rust_decimal::Decimal)>> {
+    use anyhow::{Context, ensure};
+
+    let mut found = None;
+    for entry in positions {
+        if entry.position.coin != coin {
+            continue;
+        }
+        ensure!(
+            found.is_none(),
+            "duplicate Hyperliquid position row for {coin}"
+        );
+        let parsed = rust_decimal::Decimal::from_str_exact(entry.position.szi.trim())
+            .with_context(|| {
+                format!(
+                    "invalid Hyperliquid position size {:?} for {coin}",
+                    entry.position.szi
+                )
+            })?;
+        found = Some((&entry.position, parsed));
+    }
+    Ok(found)
+}
+
+/// Fail-closed parser for a market's signed position size across Hyperliquid `assetPositions`.
+pub fn parse_hl_market_position_rows(
+    positions: &[AssetPosition],
+    coin: &str,
+) -> anyhow::Result<rust_decimal::Decimal> {
+    Ok(find_unique_hl_position_row(positions, coin)?
+        .map_or(rust_decimal::Decimal::ZERO, |(_, q)| q))
+}
+
 #[cfg(test)]
 mod fast_cancel_tests;
 #[cfg(test)]

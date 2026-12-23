@@ -1,5 +1,6 @@
 use super::*;
 use crate::exchanges::arcus::{Fill, Order, OrderReceipt};
+use crate::exchanges::hyperliquid::resolve_hl_trading_account;
 use crate::runtime::runners::arcus_xyz::tests::example_cfg;
 use crate::strategy::arcus_xyz_basis::{BasisJournal, BasisJournalEvent};
 

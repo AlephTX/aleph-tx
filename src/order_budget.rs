@@ -1349,7 +1349,7 @@ impl VenueOrderBudget {
 mod rate_limit;
 pub(crate) mod rest_load;
 pub use rate_limit::looks_like_rate_limit_error;
-pub(crate) use rate_limit::mentions_http_status;
+pub(crate) use rate_limit::{mentions_http_status, mentions_labeled_code};
 
 /// Official Arcus per-IP base read weights and post-flight per-item charge helpers.
 pub const ARCUS_IP_WEIGHT_ORDER: u32 = 2;

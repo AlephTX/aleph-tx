@@ -3,7 +3,9 @@
 pub(crate) fn mentions_http_status(message: &str, code: &str) -> bool {
     let mut status_expected = true;
     for word in message.split_ascii_whitespace() {
-        let token = word.trim_end_matches([':', ',', ';']);
+        let token = word
+            .trim_start_matches('(')
+            .trim_end_matches([':', ',', ';', ')']);
         if status_expected && token == code {
             return true;
         }
@@ -16,6 +18,27 @@ pub(crate) fn mentions_http_status(message: &str, code: &str) -> bool {
         status_expected = ["http", "http/1.1", "http/2", "status"]
             .iter()
             .any(|label| token.eq_ignore_ascii_case(label));
+    }
+    false
+}
+
+/// Accept an explicit `<label>=<code>` or `<label> <code>` pair inside an error message.
+pub(crate) fn mentions_labeled_code(message: &str, label: &str, code: &str) -> bool {
+    let mut code_expected = false;
+    for word in message.split_ascii_whitespace() {
+        let token = word
+            .trim_start_matches('(')
+            .trim_end_matches([':', ',', ';', ')']);
+        if code_expected && token == code {
+            return true;
+        }
+        if let Some((lhs, rhs)) = token.split_once('=')
+            && lhs.eq_ignore_ascii_case(label)
+            && rhs == code
+        {
+            return true;
+        }
+        code_expected = token.eq_ignore_ascii_case(label);
     }
     false
 }
@@ -47,6 +70,7 @@ mod tests {
             "429",
             "HTTP/1.1 429",
             "submit: HTTP 429: refused",
+            "Arcus rate limited (HTTP 429)",
             "bad status=429",
             "Too many cumulative requests sent",
             "Arcus rate-limited /orders",

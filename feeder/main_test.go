@@ -6,30 +6,6 @@ import (
 	"testing"
 )
 
-func TestParseLegacyV1EventsEnabled(t *testing.T) {
-	for _, raw := range []string{"", "   ", "\t\r\n"} {
-		enabled, err := parseLegacyV1EventsEnabled(raw)
-		if err != nil || enabled {
-			t.Fatalf("blank env %q must default to false without error; got enabled=%v err=%v", raw, enabled, err)
-		}
-	}
-	for _, raw := range []string{"1", "true", "TRUE", " true \r\n"} {
-		enabled, err := parseLegacyV1EventsEnabled(raw)
-		if err != nil || !enabled {
-			t.Fatalf("raw=%q must enable legacy V1 ring; got enabled=%v err=%v", raw, enabled, err)
-		}
-	}
-	for _, raw := range []string{"0", "false", "FALSE", " false\r"} {
-		enabled, err := parseLegacyV1EventsEnabled(raw)
-		if err != nil || enabled {
-			t.Fatalf("raw=%q must disable legacy V1 ring; got enabled=%v err=%v", raw, enabled, err)
-		}
-	}
-	if _, err := parseLegacyV1EventsEnabled("maybe"); err == nil {
-		t.Fatal("invalid boolean must fail closed")
-	}
-}
-
 func TestCleanupStaleLegacyV1Ring(t *testing.T) {
 	dir := t.TempDir()
 	stale := filepath.Join(dir, "aleph-events")

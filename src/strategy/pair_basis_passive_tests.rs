@@ -8,35 +8,17 @@ fn d(s: &str) -> Decimal {
 }
 
 fn mk_spec(venue: VenueKind, market: &str) -> VenueMarketSpec {
-    VenueMarketSpec {
-        venue,
-        market: market.into(),
-        asset_class: "equity".into(),
-        tier: "growth".into(),
-        settlement_currency: Some("USDC".into()),
-        maker_fee_bps: 0.30,
-        taker_fee_bps: 0.90,
-        maker_delay_ms: 0,
-        taker_delay_ms: 0,
-        step_size: d("0.01"),
-        min_order_size: d("0.01"),
-        min_order_notional_usd: 10.0,
-        shm_exchange_id: None,
-        shm_symbol_id: None,
-    }
+    let mut s = crate::strategy::pair_basis::test_support::test_spec(venue, market);
+    s.tier = "growth".into();
+    s.settlement_currency = Some("USDC".into());
+    s.step_size = d("0.01");
+    s.min_order_size = d("0.01");
+    s.min_order_notional_usd = 10.0;
+    s
 }
 
 fn mk_book(ts_ms: u64, bid: &str, ask: &str) -> NormalizedLegBook {
-    NormalizedLegBook {
-        source_ms: ts_ms,
-        receipt_ms: ts_ms,
-        bid_px: d(bid),
-        bid_sz: d("10"),
-        ask_px: d(ask),
-        ask_sz: d("10"),
-        bids: vec![(d(bid), d("10"))],
-        asks: vec![(d(ask), d("10"))],
-    }
+    crate::strategy::pair_basis::test_support::test_book_sz(ts_ms, bid, "10", ask, "10")
 }
 
 #[tokio::test]

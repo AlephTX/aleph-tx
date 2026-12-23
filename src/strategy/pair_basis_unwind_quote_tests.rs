@@ -10,7 +10,6 @@ use crate::runtime::venue_port::{LegRole, VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::{BasisToxicityGuardConfig, NormalizedLegBook};
 use aleph_domain::VirtualClock;
 use rust_decimal::Decimal;
-use std::str::FromStr;
 
 fn mk_spec(
     venue: VenueKind,
@@ -19,76 +18,29 @@ fn mk_spec(
     taker_bps: f64,
     settlement: Option<&str>,
 ) -> VenueMarketSpec {
-    VenueMarketSpec {
-        venue,
-        market: market.to_owned(),
-        asset_class: "equity".to_owned(),
-        tier: "default".to_owned(),
-        settlement_currency: settlement.map(str::to_owned),
-        maker_fee_bps: maker_bps,
-        taker_fee_bps: taker_bps,
-        maker_delay_ms: 0,
-        taker_delay_ms: 0,
-        step_size: Decimal::new(1, 3),
-        min_order_size: Decimal::new(1, 3),
-        min_order_notional_usd: 10.0,
-        shm_exchange_id: None,
-        shm_symbol_id: None,
-    }
+    let mut s = test_support::test_spec(venue, market);
+    s.settlement_currency = settlement.map(str::to_owned);
+    s.maker_fee_bps = maker_bps;
+    s.taker_fee_bps = taker_bps;
+    s.min_order_notional_usd = 10.0;
+    s
 }
 
 fn mk_cfg(primary: VenueMarketSpec, hedge: VenueMarketSpec) -> PairBasisConfig {
-    PairBasisConfig {
-        pair_id: "uq_nvda".to_owned(),
-        primary,
-        hedge,
-        entry_bp: 5.0,
-        exit_bp: 0.0,
-        max_entry_bp: 80.0,
-        persist_ms: 0,
-        post_trade_refresh_lock: true,
-        clip_usd: 20.0,
-        max_notional_usd: 40.0,
-        max_order_usd: 50.0,
-        max_total_notional_usd: 40.0,
-        max_hold_ms: 300_000,
-        max_book_age_ms: 5_000,
-        max_venue_clock_skew_ms: 250,
-        slippage_bps: 10.0,
-        orphan_unwind_slippage_bps: 20.0,
-        daily_loss_limit_pct: 0.05,
-        first_leg_override: None,
-        dual_taker_required: true,
-        cross_stablecoin_max_depeg_bps: 30.0,
-        cross_stablecoin_max_fx_age_ms: 60_000,
-        dry_run: false,
-        shm_bbo_path: None,
-        shm_depth_path: None,
-        leg1_edge_bounded_min_net_bps: None,
-        passive_exit_wait_ms: 0,
-        passive_exit_improve_inside_spread: false,
-        passive_exit_cancel_edge_floor_bps: 0.5,
-        passive_exit_ioc_bypass_edge_bp: None,
-        passive_exit_disable_during_us_rth: false,
-        orphan_unwind_cooldown_ms: 30_000,
-        exit_taper_start_ms: None,
-        exit_taper_floor_bp: None,
-        timeout_exit_min_edge_bp: None,
-        spread_cost_entry_coeff: 0.0,
-        toxicity_guard: BasisToxicityGuardConfig::default(),
-    }
+    let mut cfg = test_support::test_cfg("uq_nvda", primary, hedge);
+    cfg.entry_bp = 5.0;
+    cfg.post_trade_refresh_lock = true;
+    cfg.max_order_usd = 50.0;
+    cfg.max_hold_ms = 300_000;
+    cfg.max_venue_clock_skew_ms = 250;
+    cfg.slippage_bps = 10.0;
+    cfg.orphan_unwind_slippage_bps = 20.0;
+    cfg.orphan_unwind_cooldown_ms = 30_000;
+    cfg
 }
 
 fn book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
-    NormalizedLegBook::from_l1(
-        ts,
-        ts,
-        Decimal::from_str(bid).unwrap(),
-        Decimal::TEN,
-        Decimal::from_str(ask).unwrap(),
-        Decimal::TEN,
-    )
-    .unwrap()
+    test_support::test_book_sz(ts, bid, "10", ask, "10")
 }
 
 /// Full 48-case `review-6538f553` exit-unwind matrix across both first legs, fast/REST unwind

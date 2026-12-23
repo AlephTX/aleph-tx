@@ -8,11 +8,14 @@ mod leg2;
 pub(super) mod metrics;
 #[path = "pair_basis_paired.rs"]
 mod paired;
+#[path = "pair_basis_reconcile.rs"]
+mod reconcile;
 #[path = "pair_basis_route.rs"]
 mod route;
 #[path = "pair_basis_shutdown.rs"]
 mod shutdown;
-pub(crate) use shutdown::{ReconcileReadError, ShutdownBudget, fresh_monotonic_fence};
+pub(crate) use reconcile::{ReconcileReadError, fresh_monotonic_fence};
+pub(crate) use shutdown::{MIN_FLATTEN_SLIPPAGE_BPS, ShutdownBudget};
 
 use super::ids::{OrderIdentityScope, OrderNamespace, OrderPurpose};
 use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome, scale_book_prices};

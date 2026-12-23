@@ -18,7 +18,7 @@ use crate::strategy::pair_basis::protective_unwind_price;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 
-const MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
+pub(crate) const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 
 #[derive(Clone, Copy)]
 struct LegPlan {
@@ -470,6 +470,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok(())
     }
 
+    async fn reduce_excess_with_plan(
+        &mut self,
+        leg: LegRole,
+        pos: Decimal,
+        other: Decimal,
+        plan: LegPlan,
+        positions: &mut [Option<Decimal>; 2],
+        pass: &mut StopPass<'_>,
+    ) -> Result<()> {
+        let excess = safe_single_leg_flatten_qty(pos, other);
+        if !excess.is_zero() {
+            let qty = quantize_step_qty(excess, self.leg_spec(leg).step_size)?;
+            ensure!(qty > Decimal::ZERO, "shutdown excess below reduction step");
+            self.send_reduction(leg, LegPlan { qty, ..plan }, positions, pass)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn reduce_prepared(
         &mut self,
         positions: &mut [Option<Decimal>; 2],
@@ -478,7 +497,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let slip = self
             .cfg
             .orphan_unwind_slippage_bps
-            .max(MIN_SHUTDOWN_FLATTEN_SLIPPAGE_BPS);
+            .max(MIN_FLATTEN_SLIPPAGE_BPS);
         if let [Some(p), Some(h)] = *positions
             && !p.is_zero()
             && !h.is_zero()
@@ -512,13 +531,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         } else {
                             (LegRole::Hedge, h, p, hedge)
                         };
-                        let excess = safe_single_leg_flatten_qty(pos, other);
-                        if !excess.is_zero() {
-                            let qty = quantize_step_qty(excess, self.leg_spec(leg).step_size)?;
-                            ensure!(qty > Decimal::ZERO, "shutdown excess below reduction step");
-                            self.send_reduction(leg, LegPlan { qty, ..plan }, positions, pass)
-                                .await?;
-                        }
+                        self.reduce_excess_with_plan(leg, pos, other, plan, positions, pass)
+                            .await?;
                         return Err(err);
                     }
                     // Reject a known impossible hedge before taking down the primary.
@@ -579,13 +593,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     } else {
                         (LegRole::Hedge, h, p)
                     };
-                    let excess = safe_single_leg_flatten_qty(pos, other);
-                    if !excess.is_zero() {
-                        let qty = quantize_step_qty(excess, self.leg_spec(leg).step_size)?;
-                        ensure!(qty > Decimal::ZERO, "shutdown excess below reduction step");
-                        self.send_reduction(leg, LegPlan { qty, ..plan }, positions, pass)
-                            .await?;
-                    }
+                    self.reduce_excess_with_plan(leg, pos, other, plan, positions, pass)
+                        .await?;
                     bail!("opposing shutdown plan unavailable")
                 }
                 _ => bail!("both shutdown plans unavailable"),

@@ -10,8 +10,10 @@ use crate::runtime::venue_port::{
     OrderTimeInForce, VenueAccountState, VenueOrderReq, VenuePort, verification_error,
 };
 use crate::strategy::basis_core::quantize_step_qty;
-use crate::strategy::pair_basis::{OrderIdentityScope, dispatch::submit_journaled_urgent};
-use crate::strategy::pair_basis::{PairBasisConfig, protective_unwind_price};
+use crate::strategy::pair_basis::{
+    MIN_FLATTEN_SLIPPAGE_BPS, OrderIdentityScope, PairBasisConfig,
+    dispatch::submit_journaled_urgent, protective_unwind_price,
+};
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
@@ -21,7 +23,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 const VERIFY_POLL_ROUNDS: usize = 6;
 const VERIFY_POLL_DELAY_MS: u64 = 300;
 

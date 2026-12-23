@@ -7,14 +7,14 @@ use super::portfolio_preflight::{
 };
 use super::portfolio_state::PortfolioEquityBasis;
 use super::risk::{account_locks, account_scopes};
-use super::{parse_networks, read_env, resolve_hl_trading_account};
+use super::{ArcusHlCredentials, HlCredentials, parse_networks, read_env};
 use crate::exchanges::arcus::{
-    Account as ArcusAccount, ArcusInfo, ArcusSigner, ArcusTrading, HistoryWindow, LimitOrder,
+    Account as ArcusAccount, ArcusInfo, ArcusTrading, HistoryWindow, LimitOrder,
     Market as ArcusMarket, Side as ArcusSide, TimeInForce as ArcusTif,
 };
 use crate::exchanges::hyperliquid::{
-    CancelAction, CancelWire, HyperliquidInfo, HyperliquidSigner, HyperliquidTrading, OrderAction,
-    OrderWire, PerpMarket, PerpOrder, SharedNoncePool, TimeInForce as HlTif,
+    CancelAction, CancelWire, HyperliquidInfo, HyperliquidTrading, OrderAction, OrderWire,
+    PerpMarket, PerpOrder, SharedNoncePool, TimeInForce as HlTif,
 };
 use crate::runtime::pair_basis_locks::hl_scope;
 use crate::strategy::arcus_xyz_basis::{
@@ -22,10 +22,10 @@ use crate::strategy::arcus_xyz_basis::{
     classify_arcus_submit, parse_hl_market_position, quantize_arcus_limit_price,
     verify_arcus_leg_terminal,
 };
+use crate::strategy::pair_basis::MIN_FLATTEN_SLIPPAGE_BPS;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::{ExecutionJournal, JournalRecoverySnapshot, ReconciledRecovery};
 use anyhow::{Context, Result, bail, ensure};
-use ed25519_dalek::SigningKey;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -33,7 +33,6 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 const VERIFY_POLL_ROUNDS: usize = 8;
 const VERIFY_POLL_DELAY_MS: u64 = 400;
 
@@ -96,39 +95,21 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
     let p_cfg = ArcusXyzPortfolioConfig::load(config_path)?;
     let base = &p_cfg.base;
     let env_map = read_env(env_path)?;
-
-    let arc_addr = env_map
-        .get("ARCUS_ACCOUNT_ADDRESS")
-        .context("missing ARCUS_ACCOUNT_ADDRESS")?;
-    let arc_idx: u8 = env_map
-        .get("ARCUS_ACCOUNT_INDEX")
-        .map(String::as_str)
-        .unwrap_or("0")
-        .parse()
-        .context("invalid ARCUS_ACCOUNT_INDEX")?;
-    let arc_key_hex = env_map
-        .get("ARCUS_API_PRIVATE_KEY")
-        .context("missing ARCUS_API_PRIVATE_KEY")?;
-    let mut arc_key_bytes = [0_u8; 32];
-    hex::decode_to_slice(
-        arc_key_hex.strip_prefix("0x").unwrap_or(arc_key_hex),
-        &mut arc_key_bytes,
-    )
-    .map_err(|_| anyhow::anyhow!("ARCUS_API_PRIVATE_KEY must be a 32-byte hex signing key"))?;
-
-    let hl_master = env_map
-        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
-        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
-        .clone();
-    let (hl_vault, hl_account) = resolve_hl_trading_account(
-        &hl_master,
-        env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
-    );
-    let hl_key_hex = env_map
-        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
-        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
-    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
-        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+    let creds = ArcusHlCredentials::from_env_map(&env_map)?;
+    let arc_signer = creds.arcus_signer()?;
+    let ArcusHlCredentials {
+        arc_addr,
+        arc_idx,
+        hl:
+            HlCredentials {
+                master: hl_master,
+                vault: hl_vault,
+                account: hl_account,
+                signer: hl_signer,
+            },
+        ..
+    } = creds;
+    let arc_addr = &arc_addr;
 
     let (arc_net, hl_net) = parse_networks(&base.network)?;
     let arc_account = ArcusAccount::new(arc_addr, arc_idx)?;
@@ -140,10 +121,7 @@ pub async fn run_portfolio_flatten_once<C: Clock>(
         .then(|| crate::runtime::RecoveryJournal::inspect_recovery(&base.journal_path));
 
     let arc_info = ArcusInfo::new(arc_net)?;
-    let arc_trading = ArcusTrading::new(
-        arc_net,
-        ArcusSigner::new(SigningKey::from_bytes(&arc_key_bytes), arc_addr, arc_idx)?,
-    )?;
+    let arc_trading = ArcusTrading::new(arc_net, arc_signer)?;
     let hl_info = HyperliquidInfo::new(hl_net)?;
     hl_info.validate_agent(&hl_signer, &hl_master).await?;
     let hl_trading = HyperliquidTrading::with_shared_nonce(
@@ -485,19 +463,12 @@ pub async fn run_portfolio_sync_leverage(
     let p_cfg = ArcusXyzPortfolioConfig::load(config_path)?;
     let base = &p_cfg.base;
     let env_map = read_env(env_path)?;
-    let hl_master = env_map
-        .get("HYPERLIQUID_ACCOUNT_ADDRESS")
-        .context("missing HYPERLIQUID_ACCOUNT_ADDRESS")?
-        .clone();
-    let (hl_vault, hl_account) = resolve_hl_trading_account(
-        &hl_master,
-        env_map.get("HYPERLIQUID_VAULT_ADDRESS").map(String::as_str),
-    );
-    let hl_key_hex = env_map
-        .get("HYPERLIQUID_AGENT_PRIVATE_KEY")
-        .context("missing HYPERLIQUID_AGENT_PRIVATE_KEY")?;
-    let hl_signer = HyperliquidSigner::from_private_key(hl_key_hex)
-        .map_err(|_| anyhow::anyhow!("invalid HYPERLIQUID_AGENT_PRIVATE_KEY"))?;
+    let HlCredentials {
+        master: hl_master,
+        vault: hl_vault,
+        account: hl_account,
+        signer: hl_signer,
+    } = HlCredentials::from_env_map(&env_map)?;
     let (_, hl_net) = parse_networks(&base.network)?;
     // This maintenance path only writes to HL. Hold both shared and legacy
     // account locks from the first observation through the final re-read.
