@@ -99,6 +99,9 @@ struct Trade {
     /// Newest exchange leg timestamp (`== source_ms` on single-leg venues; prevents future skew or regression on leg 2).
     max_source_ms: u64,
     id: u64,
+    /// Per-leg `(source_ms, bid, ask)` for synthesized cross-USD feeds (OKX). Preserves each
+    /// leg's individual monotonicity and conflict checks even when fast/slow legs swap.
+    cross_legs: Option<[(u64, f64, f64); 2]>,
 }
 
 fn unsigned(value: &Value) -> Option<u64> {
@@ -168,6 +171,7 @@ fn decode_bitstamp_ticker(body: &Value) -> Option<Trade> {
         max_source_ms: source_ms,
         // Use id=0 so any real trade (`tid > 0`) in the same 1s bucket cleanly supersedes ticker fallback.
         id: 0,
+        cross_legs: None,
     })
 }
 
@@ -175,8 +179,8 @@ fn decode_okx_cross_usd(leg1_body: &Value, leg2_body: &Value) -> Option<Trade> {
     let (b1, a1, ts1) = decode_okx_ticker(leg1_body)?;
     let (b2, a2, ts2) = decode_okx_ticker(leg2_body)?;
     // Conservative cross-implied bid/ask and older of the two exchange timestamps;
-    // encode the newer leg timestamp in `max_source_ms` and `id` so faster-leg updates/depegs
-    // advance monotonically while future skew or regression on either leg fails closed.
+    // keep per-leg `(ts, bid, ask)` so each leg is checked monotonically without
+    // losing leg identity when fast/slow legs swap.
     let bid = b1 * b2;
     let ask = a1 * a2;
     let source_ms = ts1.min(ts2);
@@ -188,6 +192,7 @@ fn decode_okx_cross_usd(leg1_body: &Value, leg2_body: &Value) -> Option<Trade> {
         source_ms,
         max_source_ms,
         id: max_source_ms,
+        cross_legs: Some([(ts1, b1, a1), (ts2, b2, a2)]),
     })
 }
 
@@ -217,6 +222,7 @@ impl Market<'_> {
                         price: px,
                         fair_price: px,
                         id: unsigned(row.get(6)?)?,
+                        cross_legs: None,
                     }
                 }
                 Exchange::Bitstamp => {
@@ -228,6 +234,7 @@ impl Market<'_> {
                         price: px,
                         fair_price: px,
                         id: unsigned(row.get("tid")?)?,
+                        cross_legs: None,
                     }
                 }
                 Exchange::OkxCross => return None,
@@ -337,9 +344,16 @@ impl Slot {
             }
             Some(new)
                 if self.trade.is_some_and(|old| {
-                    new != old
-                        && ((new.source_ms, new.id) <= (old.source_ms, old.id)
-                            || new.max_source_ms < old.max_source_ms)
+                    if let (Some(old_legs), Some(new_legs)) = (old.cross_legs, new.cross_legs) {
+                        old_legs
+                            .into_iter()
+                            .zip(new_legs)
+                            .any(|(o, n)| n.0 < o.0 || (n.0 == o.0 && (n.1 != o.1 || n.2 != o.2)))
+                    } else {
+                        new != old
+                            && ((new.source_ms, new.id) <= (old.source_ms, old.id)
+                                || new.max_source_ms < old.max_source_ms)
+                    }
                 }) =>
             {
                 SourceStatus::RegressingOrConflictingTrade
@@ -602,6 +616,7 @@ impl PegSnapshot {
                 price,
                 fair_price: price,
                 id,
+                cross_legs: None,
             }),
             now_ms,
             TailRiskConfig::default().max_future_skew_ms,

@@ -19,6 +19,49 @@ fn parse_ms(value: &serde_json::Value) -> Option<u64> {
         })
 }
 
+fn contains_code_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tbytes = token.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tbytes.len();
+        let left_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+        let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn is_explicit_cancel_order_not_found(
+    parsed: Option<&serde_json::Value>,
+    err_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    parsed_message: Option<&str>,
+) -> bool {
+    let Some(root) = parsed.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let candidates = [
+        root.get("code").and_then(serde_json::Value::as_str),
+        root.get("error").and_then(serde_json::Value::as_str),
+        root.get("errorType").and_then(serde_json::Value::as_str),
+        root.get("message").and_then(serde_json::Value::as_str),
+        err_obj.and_then(|o| o.get("code").and_then(serde_json::Value::as_str)),
+        err_obj.and_then(|o| o.get("type").and_then(serde_json::Value::as_str)),
+        err_obj.and_then(|o| o.get("message").and_then(serde_json::Value::as_str)),
+        parsed_message,
+    ];
+    candidates.into_iter().flatten().any(|text| {
+        contains_code_token(text, "ORDER_NOT_FOUND")
+            || text.to_ascii_lowercase().contains("order not found")
+            || text.to_ascii_lowercase().contains("unknown order")
+    })
+}
+
 pub(super) fn classify_submit_error(
     path: &'static str,
     status: StatusCode,
@@ -107,12 +150,15 @@ pub(super) fn classify_submit_error(
         return ExecutionError::TransmissionFailed { path, message };
     }
 
-    // Only documented gateway validation/auth failures (plus JSON 404 on cancel) prove rejection.
-    // Non-JSON/proxy 404s and unexpected 404 on `/v1/placeOrder` stay fail-closed as `Uncertain`.
+    // Only documented gateway validation/auth failures (plus explicit order-not-found JSON 404 on
+    // `/v1/cancelOrder`) prove rejection. Generic/route-missing 404s, non-object JSON (`null`/`[]`),
+    // non-JSON proxy 404s, and `/v1/placeOrder` 404s stay fail-closed as `Uncertain`.
     if matches!(
         status,
         StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) || (status == StatusCode::NOT_FOUND && path == "/v1/cancelOrder" && parsed.is_some())
+    ) || (status == StatusCode::NOT_FOUND
+        && path == "/v1/cancelOrder"
+        && is_explicit_cancel_order_not_found(parsed.as_ref(), err_obj, parsed_message.as_deref()))
     {
         let message = parsed_message
             .map(|m| m.chars().take(240).collect())
@@ -127,5 +173,56 @@ pub(super) fn classify_submit_error(
     ExecutionError::Uncertain {
         path,
         message: format!("HTTP {status}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_404_rejects_only_explicit_order_not_found_objects() {
+        for generic in [
+            "null",
+            "[]",
+            "{}",
+            r#"{"message":"gateway route missing"}"#,
+            r#"{"error":{"type":"NotFound","message":"route not found"}}"#,
+            r#"{"error":{"message":"ORDER_NOT_FOUND_FOR_MODIFY"}}"#,
+        ] {
+            let err = classify_submit_error(
+                "/v1/cancelOrder",
+                StatusCode::NOT_FOUND,
+                Some(generic.as_bytes()),
+                None,
+            );
+            assert!(
+                matches!(err, ExecutionError::Uncertain { .. }),
+                "generic 404 body `{generic}` must stay Uncertain, got {err:?}"
+            );
+        }
+
+        for explicit in [
+            r#"{"error":{"message":"ORDER_NOT_FOUND"}}"#,
+            r#"{"code":"ORDER_NOT_FOUND","message":"order not found"}"#,
+            r#"{"error":"unknown order"}"#,
+        ] {
+            let err = classify_submit_error(
+                "/v1/cancelOrder",
+                StatusCode::NOT_FOUND,
+                Some(explicit.as_bytes()),
+                None,
+            );
+            assert!(
+                matches!(
+                    err,
+                    ExecutionError::Rejected {
+                        status: StatusCode::NOT_FOUND,
+                        ..
+                    }
+                ),
+                "explicit cancel order-not-found `{explicit}` must classify as Rejected(404), got {err:?}"
+            );
+        }
     }
 }

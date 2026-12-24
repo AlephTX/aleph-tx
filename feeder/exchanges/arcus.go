@@ -39,6 +39,10 @@ type Arcus struct {
 	onFrameConsume func(context.Context)
 	// Optional bounded ring capacity override (tests only; <= 0 uses arcusFrameRingCapacity).
 	ringCapacity int
+	// Optional cumulative byte budget override (tests only; <= 0 uses arcusFrameRingMaxBytes).
+	ringMaxBytes int64
+	// Optional max frame queue age override (tests only; <= 0 uses arcusFrameMaxQueueAge).
+	maxQueueAge time.Duration
 }
 
 func (a *Arcus) frameRingCapacity() int {
@@ -46,6 +50,20 @@ func (a *Arcus) frameRingCapacity() int {
 		return a.ringCapacity
 	}
 	return arcusFrameRingCapacity
+}
+
+func (a *Arcus) frameRingMaxBytes() int64 {
+	if a.ringMaxBytes > 0 {
+		return a.ringMaxBytes
+	}
+	return arcusFrameRingMaxBytes
+}
+
+func (a *Arcus) frameMaxQueueAge() time.Duration {
+	if a.maxQueueAge > 0 {
+		return a.maxQueueAge
+	}
+	return arcusFrameMaxQueueAge
 }
 
 // FramesEnqueued returns the cumulative count of WebSocket frames pushed into
@@ -615,12 +633,18 @@ func arcusSubscribeRequestsWithOptions(coins []string, throttleMs int, disableL2
 const (
 	// Sized to absorb multi-market US equity RTH open bursts (~25+ symbols x
 	// bbo + l2Orderbook) without disconnecting and invalidating SHM while
-	// remaining strictly bounded on sustained consumer stalls.
+	// remaining strictly bounded in frame count, cumulative payload bytes, and queue age.
 	arcusFrameRingCapacity = 8192
+	arcusFrameRingMaxBytes = 32 << 20
+	arcusFrameMaxQueueAge  = 2 * time.Second
 	maxArcusPooledFrameCap = 64 << 10
 )
 
-var errArcusFrameRingOverflow = errors.New("arcus frame ring overflow")
+var (
+	errArcusFrameRingOverflow     = errors.New("arcus frame ring overflow")
+	errArcusFrameRingByteOverflow = errors.New("arcus frame ring byte budget exceeded")
+	errArcusFrameQueueStale       = errors.New("arcus frame queue age exceeded")
+)
 
 var arcusFramePool = sync.Pool{
 	New: func() any {
@@ -704,11 +728,15 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 
 	type arcusQueuedFrame struct {
 		buf        *bytes.Buffer
+		bytes      int64
 		receivedAt time.Time
 	}
 
 	ringCap := a.frameRingCapacity()
+	ringMaxBytes := a.frameRingMaxBytes()
+	maxQueueAge := a.frameMaxQueueAge()
 	frameCh := make(chan arcusQueuedFrame, ringCap)
+	var queuedBytes atomic.Int64
 	var errMu sync.Mutex
 	var firstErr error
 	setErr := func(err error) {
@@ -748,10 +776,27 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 			// Stamp FeederReceiptNs immediately upon reading the socket frame,
 			// before ring queuing or JSON decode.
 			receivedAt := time.Now()
+			frameBytes := int64(frame.Len())
+			if queuedBytes.Add(frameBytes) > ringMaxBytes {
+				queuedBytes.Add(-frameBytes)
+				putArcusFrameBuf(frame)
+				if connCtx.Err() != nil {
+					setErr(connCtx.Err())
+					return
+				}
+				a.framesDropped.Add(1)
+				a.ringOverflows.Add(1)
+				log.Printf("arcus: frame ring byte budget exceeded (max_bytes=%d, frame_bytes=%d, dropped=%d); closing connection for clean reconnect",
+					ringMaxBytes, frameBytes, a.framesDropped.Load())
+				setErr(errArcusFrameRingByteOverflow)
+				connCancel()
+				return
+			}
 			select {
-			case frameCh <- arcusQueuedFrame{buf: frame, receivedAt: receivedAt}:
+			case frameCh <- arcusQueuedFrame{buf: frame, bytes: frameBytes, receivedAt: receivedAt}:
 				a.framesEnqueued.Add(1)
 			default:
+				queuedBytes.Add(-frameBytes)
 				putArcusFrameBuf(frame)
 				if connCtx.Err() != nil {
 					setErr(connCtx.Err())
@@ -779,11 +824,22 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 				if !ok {
 					return
 				}
+				queuedBytes.Add(-frame.bytes)
 				if a.onFrameConsume != nil {
 					a.onFrameConsume(connCtx)
 				}
 				if connCtx.Err() != nil {
 					putArcusFrameBuf(frame.buf)
+					return
+				}
+				if queueAge := time.Since(frame.receivedAt); maxQueueAge > 0 && queueAge > maxQueueAge {
+					putArcusFrameBuf(frame.buf)
+					a.framesDropped.Add(1)
+					a.ringOverflows.Add(1)
+					log.Printf("arcus: frame queue age exceeded (%v > %v); closing connection for clean reconnect",
+						queueAge, maxQueueAge)
+					setErr(errArcusFrameQueueStale)
+					connCancel()
 					return
 				}
 				err := a.handleMessage(frame.buf.Bytes(), frame.receivedAt, states)
@@ -799,6 +855,7 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 
 	wg.Wait()
 	for frame := range frameCh {
+		queuedBytes.Add(-frame.bytes)
 		putArcusFrameBuf(frame.buf)
 	}
 	if firstErr != nil {

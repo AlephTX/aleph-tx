@@ -609,4 +609,83 @@ async fn flat_shutdown_retries_final_sweep_after_initial_capped_timeout() {
             if expect_retry_ok { 2 } else { 1 }
         );
     }
+
+    // Mixed fault: Arcus hits 429 while unrelated HL hedge times out. Retrying HL must
+    // NOT re-scan the rate-limited Arcus venue, and Arcus must remain unverified fail-closed.
+    {
+        use crate::strategy::pair_basis::test_support::{test_cfg, test_spec};
+        let p_spec = test_spec(VenueKind::Arcus, "NVDA-USD");
+        let h_spec = test_spec(VenueKind::TradeXyz, "xyz:NVDA");
+        let p_calls = Arc::new(AtomicUsize::new(0));
+        let h_calls = Arc::new(AtomicUsize::new(0));
+        let p_port = RetrySweepPort {
+            sim: SimVenuePort::new(p_spec.clone(), 500.0).unwrap(),
+            cancel_calls: Arc::clone(&p_calls),
+            first_err: "HTTP 429 Too Many Requests".to_owned(),
+        };
+        let h_port = RetrySweepPort {
+            sim: SimVenuePort::new(h_spec.clone(), 500.0).unwrap(),
+            cancel_calls: Arc::clone(&h_calls),
+            first_err: "shutdown round deadline".to_owned(),
+        };
+        let mut cfg = test_cfg("retry_mixed_429_timeout", p_spec, h_spec);
+        cfg.dry_run = false;
+        let coord = PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, 20_000, None).unwrap();
+        let mut coords = vec![coord];
+        let (reports, errs) = reconcile::shutdown_and_verify_portfolio_since(
+            &mut coords,
+            None,
+            || T0 + 10,
+            Instant::now(),
+            None,
+        )
+        .await;
+        assert_eq!(h_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            p_calls.load(Ordering::SeqCst),
+            1,
+            "unrelated HL timeout must not retry rate-limited Arcus venue"
+        );
+        assert!(!reports[0].clean_shutdown_verified);
+        assert_eq!(errs.len(), 1);
+    }
+
+    // Shared HL family cooldown: Entropy 429 blocks retrying TradeXyz timeout on the same pool.
+    {
+        use crate::strategy::pair_basis::test_support::{test_cfg, test_spec};
+        let p_spec = test_spec(VenueKind::Entropy, "io:NVDA");
+        let h_spec = test_spec(VenueKind::TradeXyz, "xyz:NVDA");
+        let p_calls = Arc::new(AtomicUsize::new(0));
+        let h_calls = Arc::new(AtomicUsize::new(0));
+        let p_port = RetrySweepPort {
+            sim: SimVenuePort::new(p_spec.clone(), 500.0).unwrap(),
+            cancel_calls: Arc::clone(&p_calls),
+            first_err: "HTTP 429 Too Many Requests".to_owned(),
+        };
+        let h_port = RetrySweepPort {
+            sim: SimVenuePort::new(h_spec.clone(), 500.0).unwrap(),
+            cancel_calls: Arc::clone(&h_calls),
+            first_err: "shutdown round deadline".to_owned(),
+        };
+        let mut cfg = test_cfg("retry_shared_hl_cooldown", p_spec, h_spec);
+        cfg.dry_run = false;
+        let coord = PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, 20_000, None).unwrap();
+        let mut coords = vec![coord];
+        let (reports, errs) = reconcile::shutdown_and_verify_portfolio_since(
+            &mut coords,
+            None,
+            || T0 + 10,
+            Instant::now(),
+            None,
+        )
+        .await;
+        assert_eq!(p_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            h_calls.load(Ordering::SeqCst),
+            1,
+            "Entropy 429 shares HL pool cooldown and must suppress TradeXyz retry"
+        );
+        assert!(!reports[0].clean_shutdown_verified);
+        assert_eq!(errs.len(), 1);
+    }
 }

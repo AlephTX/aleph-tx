@@ -1598,6 +1598,18 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
         self.assertIsNone(rows[0]["liquidation"])
         with self.assertRaises(ValueError):
             monitor.decimal_string(True)
+        for bad_non_scalar in ([0, [0], 0], (0, (0,), 0), {"v": 0}, None):
+            with self.assertRaises(ValueError):
+                monitor.decimal_string(bad_non_scalar)
+        # Non-scalar DecimalTuple-like list in BULK payload must raise, never silently look flat.
+        bad_tuple_payload = [{"fullAccount": {"positions": [{"symbol": "BTC-USD", "size": [0, [0], 0]}]}}]
+        with mock.patch.object(monitor, "request_json", return_value=bad_tuple_payload):
+            with self.assertRaises(ValueError):
+                monitor.bulk_positions(pubkey)
+        bad_sym_payload = [{"fullAccount": {"positions": [{"symbol": ["BTC-USD"], "size": "0"}]}}]
+        with mock.patch.object(monitor, "request_json", return_value=bad_sym_payload):
+            with self.assertRaises(ValueError):
+                monitor.bulk_positions(pubkey)
         pos_empty = monitor.position("MU", "0.1", "", "0", "  ")
         self.assertIsNone(pos_empty["entry"])
         self.assertIsNone(pos_empty["liquidation"])
@@ -1610,17 +1622,44 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 monitor.markets(for_alerts=True)
 
-        poller = monitor.Accounts({"ALEPH_MONITOR_HL_ADDRESS": "0x" + "1" * 40})
-        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), float(monitor.ACCOUNT_REFRESH))
+        from datetime import datetime, timedelta, timezone
         from email.message import Message
+        from email.utils import format_datetime
 
-        hdrs = Message()
-        hdrs["Retry-After"] = "45"
-        err_429 = monitor.HTTPError("https://example", 429, "Too Many Requests", hdrs, None)
-        poller.poll_once("Hyperliquid", "0x" + "1" * 40, mock.Mock(side_effect=err_429))
-        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), 45.0)
+        clock = [1000.0]
+        base_utc = datetime(2026, 12, 25, 0, 0, 0, tzinfo=timezone.utc)
+        poller = monitor.Accounts(
+            {"ALEPH_MONITOR_HL_ADDRESS": "0x" + "1" * 40},
+            monotonic_fn=lambda: clock[0],
+            now_utc_fn=lambda: base_utc,
+        )
+        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), float(monitor.ACCOUNT_REFRESH))
+
+        # 300s numeric Retry-After must NOT be truncated down to 120s and must propagate across
+        # the shared HL egress scope (Hyperliquid, TradeXYZ, Entropy) without affecting Arcus.
+        hdrs_300 = Message()
+        hdrs_300["Retry-After"] = "300"
+        err_300 = monitor.HTTPError("https://example", 429, "Too Many Requests", hdrs_300, None)
+        poller.poll_once("Hyperliquid", "0x" + "1" * 40, mock.Mock(side_effect=err_300))
+        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), 300.0)
+        self.assertEqual(poller.next_sleep_seconds("TradeXYZ"), 300.0)
+        self.assertEqual(poller.next_sleep_seconds("Entropy"), 300.0)
+        self.assertEqual(poller.next_sleep_seconds("Arcus"), float(monitor.ACCOUNT_REFRESH))
+
+        # Advance virtual clock past 300s; normal cadence resumes on success.
+        clock[0] += 301.0
         poller.poll_once("Hyperliquid", "0x" + "1" * 40, mock.Mock(return_value=[]))
         self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), float(monitor.ACCOUNT_REFRESH))
+        self.assertEqual(poller.next_sleep_seconds("TradeXYZ"), float(monitor.ACCOUNT_REFRESH))
+
+        # RFC 7231 HTTP-date Retry-After (~300s ahead) is parsed accurately and shared across HL family.
+        hdrs_date = Message()
+        hdrs_date["Retry-After"] = format_datetime(base_utc + timedelta(seconds=300), usegmt=True)
+        err_date = monitor.HTTPError("https://example", 429, "Too Many Requests", hdrs_date, None)
+        poller.poll_once("TradeXYZ", "0x" + "1" * 40, mock.Mock(side_effect=err_date))
+        self.assertEqual(poller.next_sleep_seconds("TradeXYZ"), 300.0)
+        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), 300.0)
+        self.assertEqual(poller.next_sleep_seconds("Entropy"), 300.0)
 
     def test_static_missing_asset_returns_404_instead_of_immutable_spa_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:

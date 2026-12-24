@@ -417,19 +417,26 @@ CURRENT_FLYWHEEL_SCRIPT = Path("/opt/aleph-tx/current/scripts/flywheel_sync.py")
 
 
 def resolve_live_flywheel_script(flywheel_script: Path, fallback: Path | None = None) -> Path | None:
-    """Resolve shipper path dynamically so long-lived daemons survive old release pruning."""
+    """Resolve shipper path preferring the pinned release script; only fall back to
+    `current` if the pinned release was pruned AND the fallback target is verified."""
     resolved_fallback = CURRENT_FLYWHEEL_SCRIPT if fallback is None else fallback
     if flywheel_script.is_file():
         return flywheel_script
-    return resolved_fallback if resolved_fallback.is_file() else None
+    try:
+        fb_real = resolved_fallback.resolve(strict=True)
+    except OSError:
+        return None
+    if fb_real.is_file() and _release_target_ready(fb_real):
+        return fb_real
+    return None
 
 
 def _release_target_ready(target: Path) -> bool:
-    """When `target` is inside `releases/<id>/scripts/`, wait until `install.sh` or
+    """When `target` is inside `releases/<id>/{scripts,bin}/`, wait until `install.sh` or
     `rollback.sh` completes `systemctl daemon-reload`, health checks, and marker cleanup."""
     parent = target.parent
     rel_dir = parent.parent
-    if parent.name == "scripts" and rel_dir.parent.name == "releases":
+    if parent.name in ("scripts", "bin") and rel_dir.parent.name == "releases":
         root_dir = rel_dir.parent.parent
         return (
             (rel_dir / ".verified").is_file()
@@ -532,6 +539,16 @@ def run_rolling_loop(
         startup_script_real = script_path.resolve(strict=True) if script_path is not None else None
     except OSError:
         startup_script_real = None
+    # Pin child binary and shipper paths to the verified release active at startup so a
+    # mid-install `current` symlink flip into a `.staging` release cannot mix V1/V2 children.
+    try:
+        pinned_capture_bin = perp_capture_bin.resolve(strict=True)
+    except OSError:
+        pinned_capture_bin = perp_capture_bin
+    try:
+        pinned_flywheel_script = flywheel_script.resolve(strict=True)
+    except OSError:
+        pinned_flywheel_script = flywheel_script
     active_proc: subprocess.Popen | None = None
     bg_shippers: list[subprocess.Popen] = []
 
@@ -699,8 +716,16 @@ def run_rolling_loop(
             pre_chronyc = chronyc_fn()
             pre_cpu = cpu_stat_fn()
 
+            effective_capture_bin = pinned_capture_bin
+            if not effective_capture_bin.is_file():
+                try:
+                    cand = perp_capture_bin.resolve(strict=True)
+                    if cand.is_file() and _release_target_ready(cand):
+                        effective_capture_bin = cand
+                except OSError:
+                    pass
             cmd = [
-                str(perp_capture_bin),
+                str(effective_capture_bin),
                 *capture_args,
                 "-precise-times",
                 "-gzip",
@@ -804,7 +829,7 @@ def run_rolling_loop(
                         flush=True,
                     )
                     break
-                live_shipper = resolve_live_flywheel_script(flywheel_script)
+                live_shipper = resolve_live_flywheel_script(pinned_flywheel_script)
                 if live_shipper is not None:
                     print(
                         f"[rolling:{stream_name}] sealed window w{win_idx:02d}"

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1308,4 +1309,104 @@ func TestArcusReconnectRestoresEqualTimestampSnapshotWithoutResurrectingClearedQ
 	if _, ok := matrix.ReadBBO(ExchangeArcus, symID); ok {
 		t.Fatal("reconnect at T1 must NOT resurrect a quote cleared by empty side at T1")
 	}
+}
+
+func TestArcusRingByteBudgetAndQueueAgeDisconnectAndInvalidateSHM(t *testing.T) {
+	t.Run("byte_budget_overflow_disconnects_and_invalidates_shm", func(t *testing.T) {
+		arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-byte-budget")
+		arc.ringCapacity = 1024
+		arc.ringMaxBytes = 512 // Far below frame cap so cumulative byte guard triggers first.
+		blockConsumer := make(chan struct{})
+		defer close(blockConsumer)
+		var blockedOnce atomic.Bool
+		arc.onFrameConsume = func(ctx context.Context) {
+			if blockedOnce.CompareAndSwap(false, true) {
+				select {
+				case <-blockConsumer:
+				case <-ctx.Done():
+				}
+			}
+		}
+		tsUs := time.Now().UnixMicro()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for i := 0; i < 2; i++ {
+				if _, _, err := c.Read(r.Context()); err != nil {
+					return
+				}
+			}
+			for seq := uint64(1); seq <= 20; seq++ {
+				frame := arcusL2Frame(tsUs+int64(seq), seq, "60410.0", "60420.0")
+				if err := c.Write(r.Context(), websocket.MessageText, frame); err != nil {
+					return
+				}
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		arc.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := arc.connect(ctx, make(map[uint16]arcusSymbolState))
+		if !errors.Is(err, errArcusFrameRingByteOverflow) {
+			t.Fatalf("expected errArcusFrameRingByteOverflow, got %v", err)
+		}
+		if arc.RingOverflows() == 0 || arc.FramesDropped() == 0 {
+			t.Fatalf("expected byte overflow metrics > 0, got overflows=%d dropped=%d", arc.RingOverflows(), arc.FramesDropped())
+		}
+		if _, ok := matrix.ReadBBO(ExchangeArcus, 1); ok {
+			t.Fatal("SHM must remain invalidated after byte-budget disconnect")
+		}
+	})
+
+	t.Run("stale_queue_age_disconnects_and_invalidates_shm", func(t *testing.T) {
+		arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-queue-age")
+		arc.maxQueueAge = 30 * time.Millisecond
+		var frameCount atomic.Int32
+		arc.onFrameConsume = func(ctx context.Context) {
+			if frameCount.Add(1) == 2 {
+				select {
+				case <-time.After(75 * time.Millisecond):
+				case <-ctx.Done():
+				}
+			}
+		}
+		tsUs := time.Now().UnixMicro()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for i := 0; i < 2; i++ {
+				if _, _, err := c.Read(r.Context()); err != nil {
+					return
+				}
+			}
+			for seq := uint64(1); seq <= 3; seq++ {
+				frame := arcusBBOFrame("channel_data", tsUs+int64(seq*1000), seq, "60410.0", "60420.0")
+				if err := c.Write(r.Context(), websocket.MessageText, frame); err != nil {
+					return
+				}
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		arc.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := arc.connect(ctx, make(map[uint16]arcusSymbolState))
+		if !errors.Is(err, errArcusFrameQueueStale) {
+			t.Fatalf("expected errArcusFrameQueueStale, got %v", err)
+		}
+		if _, ok := matrix.ReadBBO(ExchangeArcus, 1); ok {
+			t.Fatal("stale queue disconnect must invalidate previously published SHM quote")
+		}
+	})
 }

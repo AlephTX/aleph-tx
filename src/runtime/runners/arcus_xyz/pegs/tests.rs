@@ -12,6 +12,7 @@ fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
             price: px,
             fair_price: px,
             id,
+            cross_legs: None,
         }),
         NOW,
         TailRiskConfig::default().max_future_skew_ms,
@@ -156,6 +157,7 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
                 source_ms: now,
                 max_source_ms: now,
                 id: 42,
+                cross_legs: None,
             }),
             now,
             0,
@@ -429,6 +431,7 @@ fn fx_quote_for_enforces_two_source_quorum_uses_median_pricing_and_preserves_wor
         price: 0.9997,
         fair_price: 0.9997,
         id: 400_000_123,
+        cross_legs: None,
     };
     snapshot.slots[1].observe(Some(bs_real_same_sec), NOW + 1_000, 5_000);
     assert_eq!(snapshot.slots[1].status, SourceStatus::Accepted);
@@ -544,4 +547,87 @@ fn two_of_three_fresh_quorum_tolerates_healthy_quiet_third_exchange_but_retains_
     // If that stale 3rd source had observed a real >=30 bps depeg, it MUST NOT be ignored!
     record(&mut snapshot, 0, stale_at, 0.9950, 2);
     assert_eq!(assess(&snapshot, NOW).action, TailRiskAction::ReduceOnly);
+}
+
+#[test]
+fn okx_cross_usd_enforces_per_leg_monotonicity_across_fast_slow_leg_swaps_and_quorum() {
+    let ticker = |offset: u64, bid: &str, ask: &str| json!({"code":"0","data":[{"bidPx":bid,"askPx":ask,"ts":(NOW + offset).to_string()}]});
+    let mut snapshot = PegSnapshot::default();
+    // Seed 1 other USDG source (Bitstamp slot 1) + 2 USDC sources (slots 2, 3) so OKX (slot 4)
+    // is the deciding 2nd source for USDG quorum.
+    record(&mut snapshot, 1, NOW + 1_000, 1.0, 1);
+    record(&mut snapshot, 2, NOW + 1_000, 1.0, 1);
+    record(&mut snapshot, 3, NOW + 1_000, 1.0, 1);
+
+    // Initial OKX legs: (1000, 1.0000) x (1100, 0.9900) -> Accepted, quorum met.
+    let initial = decode_okx_cross_usd(
+        &ticker(1_000, "1.0000", "1.0000"),
+        &ticker(1_100, "0.9900", "0.9900"),
+    )
+    .unwrap();
+    snapshot.slots[4].observe(Some(initial), NOW + 1_100, 0);
+    assert_eq!(snapshot.slots[4].status, SourceStatus::Accepted);
+    assert!(snapshot.slots[4].fresh(NOW + 1_100, &TailRiskConfig::default()));
+    assert!(
+        snapshot
+            .fx_quote_for("USDG", "USDC", NOW + 1_100, 60_000, 0)
+            .is_some()
+    );
+
+    // Swap fast/slow legs while leg2 regresses 50ms: (1000, 1100) -> (1200, 1050).
+    // Even though (min, max) both increase (1000->1050, 1100->1200), leg2 regressed -> REJECTED!
+    let flipped = decode_okx_cross_usd(
+        &ticker(1_200, "1.0000", "1.0000"),
+        &ticker(1_050, "1.0000", "1.0000"),
+    )
+    .unwrap();
+    snapshot.slots[4].observe(Some(flipped), NOW + 1_200, 0);
+    assert_eq!(
+        snapshot.slots[4].status,
+        SourceStatus::RegressingOrConflictingTrade
+    );
+    assert!(!snapshot.slots[4].fresh(NOW + 1_200, &TailRiskConfig::default()));
+    assert!((snapshot.slots[4].trade.unwrap().price - 0.9900).abs() < 1e-12);
+    // Anomalous OKX slot loses its quorum vote and cannot participate in fx_quote_for.
+    assert!(
+        snapshot
+            .fx_quote_for("USDG", "USDC", NOW + 1_200, 60_000, 0)
+            .is_none()
+    );
+
+    // Same-timestamp conflicting price on leg1 while leg2 advances must also reject!
+    let conflict_l1 = decode_okx_cross_usd(
+        &ticker(1_000, "0.9990", "0.9990"),
+        &ticker(1_250, "0.9950", "0.9950"),
+    )
+    .unwrap();
+    snapshot.slots[4].observe(Some(conflict_l1), NOW + 1_250, 0);
+    assert_eq!(
+        snapshot.slots[4].status,
+        SourceStatus::RegressingOrConflictingTrade
+    );
+
+    // Legitimate single-leg advance (leg1 unchanged at 1000/1.0000, leg2 advances to 1300/0.9998)
+    // cleanly recovers the slot and restores quorum.
+    let valid_single_leg = decode_okx_cross_usd(
+        &ticker(1_000, "1.0000", "1.0000"),
+        &ticker(1_300, "0.9998", "0.9998"),
+    )
+    .unwrap();
+    snapshot.slots[4].observe(Some(valid_single_leg), NOW + 1_300, 0);
+    assert_eq!(snapshot.slots[4].status, SourceStatus::Accepted);
+    assert!(
+        snapshot
+            .fx_quote_for("USDG", "USDC", NOW + 1_300, 60_000, 0)
+            .is_some()
+    );
+
+    // Legitimate fast/slow leg swap with non-regressing timestamps (1000,1300) -> (1400,1300) succeeds.
+    let valid_swap = decode_okx_cross_usd(
+        &ticker(1_400, "1.0001", "1.0001"),
+        &ticker(1_300, "0.9998", "0.9998"),
+    )
+    .unwrap();
+    snapshot.slots[4].observe(Some(valid_swap), NOW + 1_400, 0);
+    assert_eq!(snapshot.slots[4].status, SourceStatus::Accepted);
 }

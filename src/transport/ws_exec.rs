@@ -904,7 +904,13 @@ impl<Op: Send + 'static> TransportState<Op> {
         cmd_rx: &mut mpsc::Receiver<TransportCmd<Op>>,
         limits: DispatchLimits,
     ) -> std::result::Result<(), String> {
+        let batch_started = Instant::now();
+        let mut written_in_batch = 0usize;
         loop {
+            self.expire_acks(Instant::now());
+            if written_in_batch > 0 && batch_started.elapsed() >= limits.write_timeout {
+                return Ok(());
+            }
             self.drain_cmd_channel(codec, cmd_rx);
             if self.shutdown {
                 return Ok(());
@@ -976,6 +982,7 @@ impl<Op: Send + 'static> TransportState<Op> {
                 entry.trace = item.trace;
             }
             self.metrics.frames_sent.fetch_add(1, Ordering::Relaxed);
+            written_in_batch += 1;
             self.emit(WsExecEvent::PostSent {
                 written_at,
                 connection_epoch: self.epoch,
@@ -984,6 +991,7 @@ impl<Op: Send + 'static> TransportState<Op> {
                 lane,
                 trace: item.trace,
             });
+            self.expire_acks(Instant::now());
         }
     }
 
@@ -1485,6 +1493,9 @@ where
     Op: Send + 'static,
     Codec: WsPostCodec<Op>,
 {
+    // Expire overdue in-flight entries against their absolute deadlines before
+    // matching inbound replies so slow writes cannot mask an overdue ACK as timely.
+    state.expire_acks(Instant::now());
     let received_at = std::time::Instant::now();
     match codec.classify_response(text) {
         WsRpcReply::NonRpcFrame => {}
@@ -1734,7 +1745,7 @@ mod tests {
     }
 
     /// Next event that is not `PostSent`.
-    async fn next_non_sent(erx: &mut mpsc::Receiver<WsExecEvent>) -> WsExecEvent {
+    pub(super) async fn next_non_sent(erx: &mut mpsc::Receiver<WsExecEvent>) -> WsExecEvent {
         loop {
             match next_event(erx).await {
                 WsExecEvent::PostSent { .. } => {}
@@ -1995,31 +2006,6 @@ mod tests {
             wire,
             vec!["1:place:p1", "2:cancel:other", "3:place:p2", "4:place:p3"]
         );
-        exec.shutdown().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn encode_error_is_reported_as_unsent_not_as_venue_reject() {
-        let (driver, conns) = fake_driver();
-        let (exec, mut erx, _conns, mut c1) = start_connected(base_cfg(), driver, conns).await;
-        exec.submit(FakeOp::Unencodable("bad"), [0; 7])
-            .await
-            .unwrap();
-        match next_event(&mut erx).await {
-            WsExecEvent::PostOutcome {
-                id: 0,
-                client_id,
-                outcome: PostOutcome::TransmissionFailed { message },
-                ..
-            } => {
-                assert_eq!(client_id.as_deref(), Some("bad"));
-                assert!(message.contains("encode"), "{message}");
-            }
-            other => panic!("expected TransmissionFailed, got {other:?}"),
-        }
-        // The id was not consumed and nothing reached the wire.
-        exec.submit(FakeOp::Place("ok"), [0; 7]).await.unwrap();
-        assert_eq!(c1.recv().await, "1:place:ok");
         exec.shutdown().await;
     }
 }

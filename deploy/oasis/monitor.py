@@ -19,7 +19,8 @@ import threading
 import time
 import zlib
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -811,16 +812,19 @@ def request_json(url, body=None):
 
 
 def decimal_string(value):
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
         raise ValueError("invalid number")
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("invalid number")
         value = str(value)
-    value = Decimal(value)
-    if not value.is_finite():
+    try:
+        dec = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("invalid number") from exc
+    if not dec.is_finite():
         raise ValueError("invalid number")
-    return str(value)
+    return str(dec)
 
 
 def _optional_decimal_string(value):
@@ -926,11 +930,12 @@ def bulk_positions(pubkey):
             if not isinstance(item, dict) or "symbol" not in item or "size" not in item:
                 raise ValueError("invalid BULK position row")
             size = Decimal(decimal_string(item["size"]))
+            raw_symbol = item["symbol"]
+            if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+                raise ValueError("missing BULK position symbol")
             if size == 0:
                 continue
-            symbol = str(item["symbol"] or "").strip()
-            if not symbol:
-                raise ValueError("missing BULK position symbol")
+            symbol = raw_symbol.strip()
             pnl = item.get("unrealizedPnl")
             rows.append(position(symbol, size, item.get("entryPrice"),
                                  "0" if pnl is None else pnl, item.get("liquidationPrice")))
@@ -938,25 +943,46 @@ def bulk_positions(pubkey):
 
 
 ACCOUNT_MAX_ERROR_BACKOFF = 120.0
+ACCOUNT_MAX_RETRY_AFTER = 3600.0
 ACCOUNT_STAGGER_SECS = 2.0
 
+_ACCOUNT_RATE_LIMIT_SCOPE = {
+    "Hyperliquid": "hyperliquid",
+    "TradeXYZ": "hyperliquid",
+    "Entropy": "hyperliquid",
+}
 
-def _parse_retry_after_seconds(exc: HTTPError) -> float | None:
+
+def _account_rate_limit_scope(venue: str) -> str:
+    return _ACCOUNT_RATE_LIMIT_SCOPE.get(venue, venue)
+
+
+def _parse_retry_after_seconds(exc: HTTPError, *, now_utc: datetime | None = None) -> float | None:
     headers = getattr(exc, "headers", None)
     raw = headers.get("Retry-After") if headers is not None else None
     if not raw:
         return None
-    try:
-        secs = float(str(raw).strip())
-    except ValueError:
+    text = str(raw).strip()
+    if not text:
         return None
+    try:
+        secs = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = datetime.now(timezone.utc) if now_utc is None else now_utc
+        secs = (dt - ref).total_seconds()
     if not math.isfinite(secs) or secs <= 0:
         return None
-    return min(ACCOUNT_MAX_ERROR_BACKOFF, secs)
+    return min(ACCOUNT_MAX_RETRY_AFTER, secs)
 
 
 class Accounts:
-    def __init__(self, env=None):
+    def __init__(self, env=None, *, monotonic_fn=time.monotonic, now_utc_fn=None):
         cfg = os.environ if env is None else env
         hl_addr = cfg.get("ALEPH_MONITOR_HL_ADDRESS", "").strip()
         hl_xyz = cfg.get("ALEPH_MONITOR_HL_XYZ_ADDRESS", "").strip() or hl_addr
@@ -977,6 +1003,10 @@ class Accounts:
                           for venue, account, _ in self.sources}
         self._consecutive_errors = {venue: 0 for venue, _, _ in self.sources}
         self._retry_after: dict[str, float | None] = {venue: None for venue, _, _ in self.sources}
+        self._scope_cooldown_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._monotonic = monotonic_fn
+        self._now_utc = (lambda: datetime.now(timezone.utc)) if now_utc_fn is None else now_utc_fn
 
     def start(self):
         active_idx = 0
@@ -987,25 +1017,47 @@ class Accounts:
                 threading.Thread(target=self.poll, args=(venue, account, fetch, delay), daemon=True).start()
 
     def next_sleep_seconds(self, venue: str) -> float:
-        err_count = self._consecutive_errors.get(venue, 0)
+        scope = _account_rate_limit_scope(venue)
+        now = float(self._monotonic())
+        with self._lock:
+            err_count = self._consecutive_errors.get(venue, 0)
+            retry_after = self._retry_after.get(venue)
+            scope_until = self._scope_cooldown_until.get(scope, 0.0)
+        scope_remaining = max(0.0, scope_until - now)
         if err_count <= 0:
-            return float(ACCOUNT_REFRESH)
+            return max(float(ACCOUNT_REFRESH), scope_remaining)
         backoff = min(ACCOUNT_MAX_ERROR_BACKOFF, float(ACCOUNT_REFRESH) * (2 ** min(err_count - 1, 3)))
-        retry_after = self._retry_after.get(venue)
-        return max(backoff, retry_after) if retry_after is not None else backoff
+        local_wait = max(backoff, retry_after) if retry_after is not None else backoff
+        return max(local_wait, scope_remaining)
 
     def poll_once(self, venue, account, fetch):
+        scope = _account_rate_limit_scope(venue)
         try:
             rows = fetch(account)
-            self._consecutive_errors[venue] = 0
-            self._retry_after[venue] = None
+            with self._lock:
+                self._consecutive_errors[venue] = 0
+                self._retry_after[venue] = None
             snapshot = {"state": "ready", "positions": rows, "as_of": now_iso()}
         except Exception as exc:
-            err_count = self._consecutive_errors.get(venue, 0) + 1
-            self._consecutive_errors[venue] = err_count
-            self._retry_after[venue] = (
-                _parse_retry_after_seconds(exc) if isinstance(exc, HTTPError) and exc.code == 429 else None
-            )
+            if isinstance(exc, HTTPError) and exc.code == 429:
+                is_429 = True
+                retry_after = _parse_retry_after_seconds(exc, now_utc=self._now_utc())
+            else:
+                is_429 = False
+                retry_after = None
+            now = float(self._monotonic())
+            with self._lock:
+                err_count = self._consecutive_errors.get(venue, 0) + 1
+                self._consecutive_errors[venue] = err_count
+                self._retry_after[venue] = retry_after
+                if is_429:
+                    backoff = min(
+                        ACCOUNT_MAX_ERROR_BACKOFF,
+                        float(ACCOUNT_REFRESH) * (2 ** min(err_count - 1, 3)),
+                    )
+                    wait_secs = max(backoff, retry_after) if retry_after is not None else backoff
+                    prev_until = self._scope_cooldown_until.get(scope, 0.0)
+                    self._scope_cooldown_until[scope] = max(prev_until, now + wait_secs)
             error = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
             snapshot = {
                 "state": "error",
@@ -1020,6 +1072,12 @@ class Accounts:
         if initial_delay > 0:
             time.sleep(initial_delay)
         while True:
+            scope = _account_rate_limit_scope(venue)
+            with self._lock:
+                remaining = self._scope_cooldown_until.get(scope, 0.0) - float(self._monotonic())
+            if remaining > 0:
+                time.sleep(remaining)
+                continue
             self.poll_once(venue, account, fetch)
             time.sleep(self.next_sleep_seconds(venue))
 

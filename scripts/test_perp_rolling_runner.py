@@ -926,6 +926,79 @@ out_path.write_bytes(f"window-{{n}}".encode())
         self.assertTrue(terminated)
         self.assertEqual(res["completed_windows"], [])
 
+    def test_staging_release_flip_pins_v1_capture_and_shipper_until_verified(self) -> None:
+        out_dir = self.root / "pin_out"
+        quar_dir = self.root / "pin_quar"
+        events_log = self.root / "pin_events.log"
+        v1 = self.root / "releases" / "v1"
+        v2 = self.root / "releases" / "v2"
+        for rel, tag in ((v1, "v1"), (v2, "v2")):
+            (rel / "bin").mkdir(parents=True)
+            (rel / "scripts").mkdir(parents=True)
+            (rel / "scripts" / "perp_rolling_runner.py").write_text(f"# {tag}\n", encoding="utf-8")
+            (rel / "scripts" / "flywheel_sync.py").write_text(
+                f"import pathlib; open({str(events_log)!r}, 'a').write('ship:{tag}\\n')\n",
+                encoding="utf-8",
+            )
+        (v1 / ".verified").write_text("v1\n", encoding="utf-8")
+        (v2 / ".staging").write_text("staging\n", encoding="utf-8")
+        current_link = self.root / "current"
+        os.symlink(v1, current_link)
+
+        win_counter = self.root / "pin_win_counter.txt"
+        for rel, tag in ((v1, "v1"), (v2, "v2")):
+            cap = rel / "bin" / "perp-capture"
+            cap.write_text(
+                f"""#!{sys.executable}
+import os, pathlib, sys
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+open({str(events_log)!r}, "a").write("cap:{tag}\\n")
+counter = pathlib.Path({str(win_counter)!r})
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+if n == 1:
+    tmp = pathlib.Path({str(self.root / ".pin-current-next")!r})
+    os.symlink({str(v2)!r}, tmp)
+    os.replace(tmp, {str(current_link)!r})
+elif n == 2:
+    (pathlib.Path({str(v2)!r}) / ".verified").write_text("v2\\n")
+    (pathlib.Path({str(v2)!r}) / ".staging").unlink()
+out_path.write_bytes(f"window-{{n}}".encode())
+""",
+                encoding="utf-8",
+            )
+            os.chmod(cap, stat.S_IRWXU)
+
+        summary = run_rolling_loop(
+            stream_name="crypto",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=current_link / "bin" / "perp-capture",
+            flywheel_script=current_link / "scripts" / "flywheel_sync.py",
+            capture_args=["-binance", "BTCUSDT"],
+            window_duration="5s",
+            max_windows=5,
+            script_path=current_link / "scripts" / "perp_rolling_runner.py",
+            reap_interval_secs=0.02,
+            chronyc_fn=dict,
+            cpu_stat_fn=dict,
+        )
+        self.assertTrue(summary["reloaded_at_boundary"])
+        self.assertEqual(len(summary["completed_windows"]), 2)
+        import time
+
+        deadline = time.monotonic() + 3.0
+        events: list[str] = []
+        while time.monotonic() < deadline:
+            if events_log.exists():
+                events = events_log.read_text(encoding="utf-8").splitlines()
+                if len(events) >= 3:
+                    break
+            time.sleep(0.02)
+        # Staging V2 must NEVER be invoked for capture or shipping while V2 is unverified.
+        self.assertEqual(sorted(events), ["cap:v1", "cap:v1", "ship:v1"])
+
 
 if __name__ == "__main__":
     unittest.main()
