@@ -696,3 +696,62 @@ async fn simultaneous_account_failures_preserve_each_leg_and_dedup_shared_429() 
         }
     }
 }
+
+#[tokio::test]
+async fn portfolio_daily_loss_brake_scales_slot_entry_clip_notional() {
+    let (mut unbraked, up, uh, _) = mk_slot(
+        "A",
+        VenueKind::TradeXyz,
+        "xyz:A",
+        VenueKind::Entropy,
+        "io:A",
+    );
+    let (mut braked, bp, bh, _) = mk_slot(
+        "B",
+        VenueKind::TradeXyz,
+        "xyz:B",
+        VenueKind::Entropy,
+        "io:B",
+    );
+    for c in [&mut unbraked, &mut braked] {
+        c.reconcile_from_venues(T0).await.unwrap();
+    }
+    for (p, h) in [(&up, &uh), (&bp, &bh)] {
+        // Primary cheap (100.00/100.01), hedge rich (100.50/100.51) -> entry triggers immediately.
+        p.set_book(l1_book(T0 + 100, 10_000, 10_001));
+        h.set_book(l1_book(T0 + 100, 10_050, 10_051));
+    }
+    let mut fx = |_: &str, _: &str, t: u64| Some(FxQuote::new(1.0, 1.0, t));
+    let clk = VirtualClock::new(T0 + 100);
+
+    let full_out = unbraked
+        .step_live_with_valuation_and_daily_loss(&clk, &mut fx, None, |_, _| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(full_out, PairStepOutcome::PairedExecuted { .. }),
+        "expected unbraked execution, got {full_out:?}"
+    );
+    let full_qty = unbraked.core().inv_primary().abs();
+    assert!(full_qty > Decimal::ZERO);
+
+    let mut daily_loss = DailyLossGuard::open(None, 0.05, 400.0, utc_day_from_ms(T0)).unwrap();
+    // 35% of $20 daily loss budget drawn down -> brake_tier 1 (0.75x).
+    daily_loss.check(393.0, utc_day_from_ms(T0 + 100)).unwrap();
+    assert_eq!(daily_loss.brake_tier(), 1);
+    assert!((daily_loss.risk_scale() - 0.75).abs() < 1e-9);
+
+    let braked_out = braked
+        .step_live_with_valuation_and_daily_loss(&clk, &mut fx, Some(&daily_loss), |_, _| None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(braked_out, PairStepOutcome::PairedExecuted { .. }),
+        "expected braked execution, got {braked_out:?}"
+    );
+    let braked_qty = braked.core().inv_primary().abs();
+    assert!(
+        braked_qty > Decimal::ZERO && braked_qty < full_qty,
+        "daily_loss 0.75x brake must shrink entry clip: full={full_qty}, braked={braked_qty}"
+    );
+}

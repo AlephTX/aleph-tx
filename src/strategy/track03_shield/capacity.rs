@@ -110,6 +110,8 @@ impl Track03PortfolioExposure {
     ) {
         if !mid.is_finite() || mid <= 0.0 {
             if pos_qty.abs() > 1e-12 || has_resting {
+                self.pos_gross_usd = f64::INFINITY;
+                self.worst_case_usd = f64::INFINITY;
                 self.long_net_wc_usd = f64::INFINITY;
                 self.short_net_wc_usd = f64::INFINITY;
             }
@@ -389,10 +391,11 @@ impl Track03CapacityTracker {
                 return Track03EntryAdmission::BlockedQuota;
             }
         }
-        if self
-            .portfolio_max_gross_notional_usd
-            .is_some_and(|cap| current_worst_case_usd + order_notional_usd > cap + 1e-9)
-        {
+        if self.portfolio_max_gross_notional_usd.is_some_and(|cap| {
+            !current_worst_case_usd.is_finite()
+                || !order_notional_usd.is_finite()
+                || current_worst_case_usd + order_notional_usd > cap + 1e-9
+        }) {
             self.portfolio_cap_blocked_entries += 1;
             return Track03EntryAdmission::BlockedPortfolioCap;
         }
@@ -405,9 +408,11 @@ impl Track03CapacityTracker {
             self.portfolio_net_cap_blocked_entries += 1;
             return Track03EntryAdmission::BlockedPortfolioNetCap;
         }
-        self.peak_admitted_entry_exposure_usd = self
-            .peak_admitted_entry_exposure_usd
-            .max(current_worst_case_usd + order_notional_usd);
+        let next_exposure = current_worst_case_usd + order_notional_usd;
+        if next_exposure.is_finite() {
+            self.peak_admitted_entry_exposure_usd =
+                self.peak_admitted_entry_exposure_usd.max(next_exposure);
+        }
         Track03EntryAdmission::Allowed
     }
 

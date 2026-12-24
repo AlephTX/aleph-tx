@@ -1,5 +1,5 @@
 use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_slot, load_toml, read_shm_slots};
-use crate::runtime::app_harness::{lock_current_memory, pin_current_thread_core};
+use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_current_thread_core};
 use crate::shm_reader::ShmReader;
 use crate::strategy::track_shadow::{
     LeadLagTouch, MakerTouch, Track01BboConfirmInput, Track01ShadowConfig, Track01ShadowSession,
@@ -12,6 +12,59 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+
+struct ShadowSignalGuard {
+    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShadowSignalGuard {
+    fn spawn(latch: &ShutdownLatch) -> Option<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let latch_clone = latch.clone();
+        let handle = std::thread::Builder::new()
+            .name("shadow-signal".to_owned())
+            .spawn(move || {
+                rt.block_on(async move {
+                    let sig_task = match latch_clone.install_signal_handlers() {
+                        Ok(task) => {
+                            let _ = ready_tx.send(true);
+                            task
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "shadow runner signal listener unavailable");
+                            let _ = ready_tx.send(false);
+                            return;
+                        }
+                    };
+                    let _ = done_rx.await;
+                    sig_task.abort();
+                });
+            })
+            .ok()?;
+        let _ = ready_rx.recv();
+        Some(Self {
+            done_tx: Some(done_tx),
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for ShadowSignalGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Run the read-only SHM shadow observer with [`SystemClock`].
 pub fn run_shm(
@@ -30,13 +83,16 @@ pub fn run_shm(
     if let Err(err) = lock_current_memory() {
         tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped in shadow runner");
     }
-    run_shm_with_clock(
+    let latch = ShutdownLatch::new();
+    let _signal_guard = ShadowSignalGuard::spawn(&latch);
+    run_shm_with_clock_and_latch(
         track,
         config_path,
         shm_path,
         duration_secs,
         num_symbols,
         &SystemClock,
+        &latch,
     )
 }
 
@@ -48,6 +104,28 @@ pub fn run_shm_with_clock<C: Clock>(
     duration_secs: u64,
     num_symbols: usize,
     clock: &C,
+) -> Result<ShadowOutput> {
+    let latch = ShutdownLatch::new();
+    run_shm_with_clock_and_latch(
+        track,
+        config_path,
+        shm_path,
+        duration_secs,
+        num_symbols,
+        clock,
+        &latch,
+    )
+}
+
+/// Run the read-only SHM shadow observer driven by `clock`, stopping cleanly when `latch` triggers.
+pub fn run_shm_with_clock_and_latch<C: Clock>(
+    track: TrackKind,
+    config_path: &Path,
+    shm_path: &str,
+    duration_secs: u64,
+    num_symbols: usize,
+    clock: &C,
+    latch: &ShutdownLatch,
 ) -> Result<ShadowOutput> {
     let mut reader = ShmReader::open(shm_path, num_symbols)?;
     let depth_reader = super::depth::open_optional_depth_reader(shm_path, num_symbols);
@@ -65,6 +143,7 @@ pub fn run_shm_with_clock<C: Clock>(
             start_mono_ns,
             deadline_ns,
             clock,
+            latch,
         ),
         TrackKind::Track02 => shm_track02(
             &mut reader,
@@ -74,6 +153,7 @@ pub fn run_shm_with_clock<C: Clock>(
             start_mono_ns,
             deadline_ns,
             clock,
+            latch,
         ),
         TrackKind::Track03 => shm_track03(
             &mut reader,
@@ -83,10 +163,12 @@ pub fn run_shm_with_clock<C: Clock>(
             start_mono_ns,
             deadline_ns,
             clock,
+            latch,
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shm_track01<C: Clock>(
     reader: &mut ShmReader,
     depth_reader: Option<&aleph_shm::ShmDepthReader>,
@@ -95,6 +177,7 @@ fn shm_track01<C: Clock>(
     start_mono_ns: u64,
     deadline_ns: u64,
     clock: &C,
+    latch: &ShutdownLatch,
 ) -> Result<ShadowOutput> {
     let cfg: Track01ShadowConfig = load_toml(config_path)?;
     let mut session = Track01ShadowSession::new(cfg, init_day)?;
@@ -104,7 +187,9 @@ fn shm_track01<C: Clock>(
         .collect();
     let mut last_depth_recv_ms: HashMap<u16, u64> =
         routes.keys().map(|&sid| (sid, 0_u64)).collect();
-    while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
+    while !latch.is_triggered()
+        && clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns
+    {
         let mut progressed = false;
         while let Some(symbol_id) = reader.try_poll() {
             let Some(&(ref_exch, confirm_exch, tgt_exch)) = routes.get(&symbol_id) else {
@@ -185,6 +270,7 @@ fn shm_track01<C: Clock>(
     Ok(ShadowOutput::Track01(session.report()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shm_track02<C: Clock>(
     reader: &mut ShmReader,
     depth_reader: Option<&aleph_shm::ShmDepthReader>,
@@ -193,6 +279,7 @@ fn shm_track02<C: Clock>(
     start_mono_ns: u64,
     deadline_ns: u64,
     clock: &C,
+    latch: &ShutdownLatch,
 ) -> Result<ShadowOutput> {
     let cfg: Track02ShadowConfig = load_toml(config_path)?;
     let mut session = Track02ShadowSession::new(cfg, init_day)?;
@@ -203,7 +290,9 @@ fn shm_track02<C: Clock>(
         .collect();
     let mut last_depth_recv_ms: HashMap<u16, u64> =
         routes.keys().map(|&sid| (sid, 0_u64)).collect();
-    while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
+    while !latch.is_triggered()
+        && clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns
+    {
         let mut progressed = false;
         while let Some(symbol_id) = reader.try_poll() {
             let Some(&(maker_exch, hedge_exch, ref_exch)) = routes.get(&symbol_id) else {
@@ -292,6 +381,7 @@ fn shm_track02<C: Clock>(
     Ok(ShadowOutput::Track02(session.report()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shm_track03<C: Clock>(
     reader: &mut ShmReader,
     depth_reader: Option<&aleph_shm::ShmDepthReader>,
@@ -300,6 +390,7 @@ fn shm_track03<C: Clock>(
     start_mono_ns: u64,
     deadline_ns: u64,
     clock: &C,
+    latch: &ShutdownLatch,
 ) -> Result<ShadowOutput> {
     let cfg: Track03ShadowConfig = load_toml(config_path)?;
     let mut session = Track03ShadowSession::new(cfg, init_day)?;
@@ -310,7 +401,9 @@ fn shm_track03<C: Clock>(
         .collect();
     let mut last_depth_recv_ms: HashMap<u16, u64> =
         routes.keys().map(|&sym_id| (sym_id, 0_u64)).collect();
-    while clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns {
+    while !latch.is_triggered()
+        && clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns
+    {
         let mut progressed = false;
         while let Some(symbol_id) = reader.try_poll() {
             let Some((tgt_exch, ref_exchs)) = routes.get(&symbol_id) else {
@@ -493,6 +586,46 @@ mod shm_isolation_tests {
         assert_eq!(decode_shm_slot(&slots, 7, sym), ShmSlotDecode::Empty);
         assert_eq!(decode_shm_slot(&slots, u8::MAX, sym), ShmSlotDecode::Empty);
         assert_eq!(reader.exhausted_spins(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triggered_shutdown_latch_exits_shm_loop_immediately_with_clean_report() {
+        let dir = std::env::temp_dir().join(format!("shadow_latch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bbo.shm");
+        let hdr = NUM_SYMBOLS * 8;
+        let slot_sz = std::mem::size_of::<ShmBboMessage>();
+        let mut buf = vec![0_u8; hdr + NUM_SYMBOLS * NUM_EXCHANGES * slot_sz];
+        buf[hdr + 48..hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
+        std::fs::write(&path, buf).unwrap();
+        let cfg_path = dir.join("track01.toml");
+        let arm = crate::strategy::track_shadow::Track01ArmShadowConfig {
+            symbol: "ETH".to_owned(),
+            ..Default::default()
+        };
+        let cfg = Track01ShadowConfig {
+            allowlisted_symbols: vec![arm.symbol.clone()],
+            arms: vec![arm],
+            ..Track01ShadowConfig::default()
+        };
+        std::fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let latch = ShutdownLatch::new();
+        latch.trigger();
+        let t0 = std::time::Instant::now();
+        let out = run_shm_with_clock_and_latch(
+            TrackKind::Track01,
+            &cfg_path,
+            path.to_str().unwrap(),
+            60,
+            NUM_SYMBOLS,
+            &aleph_domain::SystemClock,
+            &latch,
+        )
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(matches!(out, ShadowOutput::Track01(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

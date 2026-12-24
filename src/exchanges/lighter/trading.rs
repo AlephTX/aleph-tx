@@ -5,7 +5,7 @@
 //! - `cancel_order` / `cancel_all`: cancellation
 //! - `get_order` / `get_active_orders` / `verify_order`: queries and verification
 
-use super::error::{LighterErrorCode, LighterErrorResponse};
+use super::error::LighterErrorCode;
 use crate::error::TradingError;
 use crate::order_tracker::{OrderSide as TrackerSide, OrderTracker};
 
@@ -953,10 +953,8 @@ impl SigningLane {
             base_url, account_index, self.api_key_index
         );
         let resp = client.get(&url).send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch nonce: HTTP {}", resp.status());
-        }
-        let nonce_resp: NonceResponse = resp.json().await?;
+        let nonce_resp: NonceResponse =
+            super::rest_guard::check_response_waf_and_json_now(resp, &url).await?;
         anyhow::ensure!(
             nonce_resp.nonce >= 0 && nonce_resp.nonce <= i64::MAX - 1024,
             "Invalid server nonce"
@@ -1025,10 +1023,16 @@ impl SigningLane {
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
         let status = resp.status();
+        let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
         let body = resp
             .text()
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
+        if let Some(err) =
+            super::rest_guard::submission_waf_error(status, has_waf_header, &body, send_tx_url)
+        {
+            return Err(err);
+        }
         if let Err(failure) = classify_submission_response(status, &body) {
             let restore =
                 failure.preserves_unconsumed_single_tx_nonce() && !previous_send && was_initialized;
@@ -1092,10 +1096,19 @@ impl SigningLane {
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
         let status = resp.status();
+        let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
         let body = resp
             .text()
             .await
             .map_err(|e| TradingError::SubmissionUncertain(e.to_string()))?;
+        if let Some(err) = super::rest_guard::submission_waf_error(
+            status,
+            has_waf_header,
+            &body,
+            send_tx_batch_url,
+        ) {
+            return Err(err);
+        }
         if let Err(err) = validate_submission_response(status, &body) {
             if is_invalid_nonce_rejection(&err) {
                 // A batch rejection invalidates the starting cursor without proving which item executed.
@@ -2711,18 +2724,14 @@ impl LighterTrading {
             .await?;
 
         let status = resp.status();
-        if !status.is_success() {
-            if matches!(
-                status,
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-            ) {
-                self.invalidate_auth_token_cache();
-            }
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get_active_orders HTTP {}: {}", status, body);
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            self.invalidate_auth_token_cache();
         }
-
-        let orders_resp: OrdersResponse = resp.json().await?;
+        let orders_resp: OrdersResponse =
+            super::rest_guard::check_response_waf_and_json_now(resp, &url).await?;
         if orders_resp.code != 200 {
             anyhow::bail!(
                 "get_active_orders code={}: {}",
@@ -2797,10 +2806,8 @@ impl LighterTrading {
         );
         let requested_at = Instant::now();
         let resp = self.client.get(&url).send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("get_position HTTP {}", resp.status());
-        }
-        let acct_resp: AccountsResponse = resp.json().await?;
+        let acct_resp: AccountsResponse =
+            super::rest_guard::check_response_waf_and_json_now(resp, &url).await?;
         let received_at = Instant::now();
         if acct_resp.code != 200 {
             anyhow::bail!("get_position: account response code {}", acct_resp.code);
@@ -2972,10 +2979,10 @@ fn is_uncertain(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug)]
-struct LighterRejectedSubmission {
-    code: i32,
-    error_code: LighterErrorCode,
-    message: Option<String>,
+pub(super) struct LighterRejectedSubmission {
+    pub(super) code: i32,
+    pub(super) error_code: LighterErrorCode,
+    pub(super) message: Option<String>,
 }
 
 impl std::fmt::Display for LighterRejectedSubmission {
@@ -2991,7 +2998,7 @@ impl std::fmt::Display for LighterRejectedSubmission {
 
 impl std::error::Error for LighterRejectedSubmission {}
 
-enum SubmissionFailure {
+pub(super) enum SubmissionFailure {
     Uncertain(String),
     Margin,
     Rejected(LighterRejectedSubmission),
@@ -3026,28 +3033,7 @@ fn classify_submission_response(
     status: reqwest::StatusCode,
     body: &str,
 ) -> std::result::Result<(), SubmissionFailure> {
-    if status.is_server_error() {
-        return Err(SubmissionFailure::Uncertain(format!("HTTP {status}")));
-    }
-    let response: LighterErrorResponse = serde_json::from_str(body)
-        .map_err(|e| SubmissionFailure::Uncertain(format!("HTTP {status}: {e}")))?;
-    if response.code == 200 && status.is_success() {
-        return Ok(());
-    }
-    if response.code == 200 {
-        return Err(SubmissionFailure::Uncertain(format!(
-            "Conflicting HTTP {status}"
-        )));
-    }
-    let error_code = response.error_code();
-    if error_code.is_margin_error() {
-        return Err(SubmissionFailure::Margin);
-    }
-    Err(SubmissionFailure::Rejected(LighterRejectedSubmission {
-        code: response.code,
-        error_code,
-        message: response.message,
-    }))
+    super::rest_guard::classify_submission_response(status, body)
 }
 
 fn validate_submission_response(status: reqwest::StatusCode, body: &str) -> Result<()> {

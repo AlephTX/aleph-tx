@@ -558,12 +558,18 @@ pub fn classify_lighter_ws_value(val: &serde_json::Value) -> LighterWsResponseCl
             RateLimitReason::parse(None)
         };
 
+        let is_405 = http_status == Some(405) || numeric_code == Some(405);
         let msg = if message.is_empty() {
-            if http_status == Some(405) || numeric_code == Some(405) {
-                "Lighter WS rate limited (405)".to_owned()
+            if is_405 {
+                "Lighter WS rate limited (HTTP 405)".to_owned()
             } else {
                 "Lighter WS rate limited (429)".to_owned()
             }
+        } else if is_405
+            && !matches!(&reason, RateLimitReason::Unknown(r) if r == "http_405")
+            && !super::rest_guard::RestWafCircuitBreaker::is_waf_or_405(None, &message)
+        {
+            format!("{message} (HTTP 405)")
         } else {
             message
         };

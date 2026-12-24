@@ -147,6 +147,7 @@ pub struct ExecutionJournal {
     next_seq: u64,
     unresolved: BTreeMap<String, JournalPendingIntent>,
     session_started: bool,
+    io_failed: bool,
 }
 
 impl ExecutionJournal {
@@ -168,6 +169,7 @@ impl ExecutionJournal {
             next_seq: 1,
             unresolved: BTreeMap::new(),
             session_started: false,
+            io_failed: false,
         }
     }
 
@@ -413,10 +415,16 @@ impl ExecutionJournal {
                 "SessionStart(epoch={session_epoch}) already written in this process"
             );
         }
+        ensure!(
+            !self.io_failed,
+            "execution journal poisoned after prior I/O failure"
+        );
         let mut encoded = serde_json::to_vec(record)?;
         encoded.push(b'\n');
+        self.io_failed = true;
         self.file.write_all(&encoded)?;
         self.file.sync_all()?;
+        self.io_failed = false;
         match record {
             ExecutionJournalRecord::SessionStart { .. } => self.session_started = true,
             ExecutionJournalRecord::IntentPendingCreate { client_id, .. } => {

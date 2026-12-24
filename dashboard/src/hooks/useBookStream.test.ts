@@ -4,9 +4,13 @@ import type { DepthBook, Market } from '../types'
 import { parseBookStreamFrame, useBookStream } from './useBookStream'
 
 class MockEventSource {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSED = 2
   static instances: MockEventSource[] = []
 
   readonly url: string
+  readyState = MockEventSource.OPEN
   closed = false
   onerror: ((ev: Event) => void) | null = null
   private listeners = new Map<string, Set<EventListener>>()
@@ -31,6 +35,7 @@ class MockEventSource {
 
   close() {
     this.closed = true
+    this.readyState = MockEventSource.CLOSED
   }
 
   emit(type: string, data: string) {
@@ -40,7 +45,10 @@ class MockEventSource {
     }
   }
 
-  triggerError() {
+  triggerError(closeFirst = false) {
+    if (closeFirst) {
+      this.readyState = MockEventSource.CLOSED
+    }
     const event = new Event('error')
     this.onerror?.(event)
     for (const listener of this.listeners.get('error') ?? []) {
@@ -278,5 +286,86 @@ describe('useBookStream', () => {
     expect(remounted.current.mode).toBe('rest')
     expect(remounted.current.markets).toBeUndefined()
     expect(remounted.current.depth).toBeUndefined()
+  })
+
+  it('reconnects with bounded exponential backoff after EventSource closes (e.g. HTTP 503)', () => {
+    vi.useFakeTimers()
+    try {
+      const { result, unmount } = renderHook(() => useBookStream(true))
+      expect(MockEventSource.instances).toHaveLength(1)
+      const first = MockEventSource.instances[0]!
+
+      act(() => {
+        first.emit(
+          'book',
+          JSON.stringify({
+            ts_ms: 1_796_525_003_000,
+            seq: 10,
+            markets: SAMPLE_MARKETS,
+            depth: SAMPLE_DEPTH,
+          }),
+        )
+      })
+      expect(result.current.mode).toBe('sse')
+
+      // HTTP 503 closes EventSource (readyState === CLOSED); browser will not auto-retry.
+      act(() => {
+        first.triggerError(true)
+      })
+      expect(result.current.mode).toBe('rest')
+      expect(first.closed).toBe(true)
+      expect(MockEventSource.instances).toHaveLength(1)
+
+      // 2s initial backoff opens a fresh EventSource.
+      act(() => {
+        vi.advanceTimersByTime(1999)
+      })
+      expect(MockEventSource.instances).toHaveLength(1)
+      act(() => {
+        vi.advanceTimersByTime(1)
+      })
+      expect(MockEventSource.instances).toHaveLength(2)
+
+      // Second CLOSED error backs off to 4s.
+      const second = MockEventSource.instances[1]!
+      act(() => {
+        second.triggerError(true)
+      })
+      act(() => {
+        vi.advanceTimersByTime(3999)
+      })
+      expect(MockEventSource.instances).toHaveLength(2)
+      act(() => {
+        vi.advanceTimersByTime(1)
+      })
+      expect(MockEventSource.instances).toHaveLength(3)
+
+      // Receiving a valid book frame restores SSE and resets backoff back to 2s.
+      const third = MockEventSource.instances[2]!
+      act(() => {
+        third.emit(
+          'book',
+          JSON.stringify({
+            ts_ms: 1_796_525_009_000,
+            seq: 11,
+            markets: SAMPLE_MARKETS,
+            depth: SAMPLE_DEPTH,
+          }),
+        )
+      })
+      expect(result.current.mode).toBe('sse')
+      expect(result.current.seq).toBe(11)
+
+      act(() => {
+        third.triggerError(true)
+      })
+      unmount()
+      act(() => {
+        vi.advanceTimersByTime(60_000)
+      })
+      expect(MockEventSource.instances).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

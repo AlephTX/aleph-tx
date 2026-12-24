@@ -349,7 +349,12 @@ async fn graceful_shutdown_flattens_open_hedged_positions_and_verifies_clean_res
     )
     .await
     .unwrap();
-    assert!(report2.all_clean_shutdown_verified);
+    assert_eq!(report2.stop_reason, "startup_cancelled_shutdown");
+    assert!(!report2.session_started);
+    assert!(!report2.all_clean_shutdown_verified);
+    assert!(!report2.full_portfolio_flat_verified);
+    assert_eq!(report2.expected_pair_count, 1);
+    assert_eq!(report2.pair_count, 0);
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 

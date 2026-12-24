@@ -2,7 +2,7 @@
 //! or apply entry admission to hedges, exits, or emergency reductions.
 
 use super::*;
-use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook, session_regime_at};
+use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
 use crate::strategy::tail_risk::PairedLeg;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
@@ -653,27 +653,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub(crate) async fn step_live_with_valuation(
         &mut self,
         clock: &impl Clock,
-        mut fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
-        mut blocked: impl FnMut(u64, SlotValuation) -> Option<&'static str> + Send,
+        fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+        blocked: impl FnMut(u64, SlotValuation) -> Option<&'static str> + Send,
     ) -> Result<PairStepOutcome> {
-        self.step_sampled(
-            clock,
-            true,
-            &mut |audit| {
-                let now_ms = clock.now_unix_ms();
-                Inputs {
-                    now_ms,
-                    regime: session_regime_at(now_ms),
-                    fx: if audit.requires_cross_stablecoin_peg {
-                        fx(&audit.primary_settlement, &audit.hedge_settlement, now_ms)
-                    } else {
-                        None
-                    },
-                }
-            },
-            &mut blocked,
-        )
-        .await
+        self.step_live_with_valuation_and_daily_loss(clock, fx, None, blocked)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]

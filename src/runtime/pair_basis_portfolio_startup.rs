@@ -235,6 +235,12 @@ pub(crate) fn read_history<'a>(
     })
 }
 
+const PREFLIGHT_ACCOUNT_MAX_AGE_MS: u64 = 15_000;
+
+pub(super) fn preflight_account_snapshot_fresh(age_ms: u64) -> bool {
+    age_ms <= PREFLIGHT_ACCOUNT_MAX_AGE_MS
+}
+
 /// Live preflight across all slots in a [`PairPortfolioConfig`] (read-only).
 pub async fn run_portfolio_preflight(
     cfg: &PairPortfolioConfig,
@@ -268,21 +274,37 @@ pub async fn run_portfolio_preflight(
         .flat_map(|(pcfg, _, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
         .collect();
     validate_live_ports_hl_safety(&port_refs)?;
-    // Phase 2a: tight account-only read pass so all slots share one 1.5s DEX/Arcus TTL
-    // snapshot even when SHM is cold and Phase 2b falls back to paced REST book reads.
+    // Run paced HL entry-leverage verification BEFORE account snapshots so long
+    // pacing waits (e.g. 26+ isolated HIP-3 markets) never age the flat-proof snapshot.
+    let leverage_error = crate::runtime::venue_port::live::validate_hl_entry_leverage(&port_refs)
+        .await
+        .err()
+        .map(|_| "HL entry leverage unverified");
+    // Phase 2a: book reads (SHM fast-path or paced REST fallback) before final account proof.
+    let mut books = Vec::with_capacity(connected_ports.len());
+    for (_, _, p_port, h_port) in &connected_ports {
+        let (p_book, h_book) =
+            tokio::try_join!(fetch_book_paced(p_port), fetch_book_paced(h_port))?;
+        books.push((p_book, h_book));
+    }
+    // Phase 2b: tight account-only read pass AFTER leverage/book pacing so flat-proof
+    // snapshots remain fresh and share one 1.5s DEX/Arcus TTL cache across 38 slots.
+    let account_fence = Instant::now();
     let mut accounts = Vec::with_capacity(connected_ports.len());
     for (_, _, p_port, h_port) in &connected_ports {
         let slot_now = SystemClock.now_unix_ms();
         let (p_acct, h_acct) = tokio::try_join!(
-            p_port.fetch_account(slot_now),
-            h_port.fetch_account(slot_now)
+            p_port.fetch_account_since(slot_now, account_fence),
+            h_port.fetch_account_since(slot_now, account_fence)
         )?;
         accounts.push((p_acct, h_acct));
     }
-    // Phase 2b: book reads (SHM fast-path or paced REST fallback) and report assembly.
-    for ((pcfg, audit, p_port, h_port), (p_acct, h_acct)) in connected_ports.iter().zip(accounts) {
-        let (p_book, h_book) =
-            tokio::try_join!(fetch_book_paced(p_port), fetch_book_paced(h_port))?;
+    let account_snapshot_age_ms =
+        u64::try_from(account_fence.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let account_snapshot_fresh = preflight_account_snapshot_fresh(account_snapshot_age_ms);
+    for (((pcfg, audit, p_port, h_port), (p_book, h_book)), (p_acct, h_acct)) in
+        connected_ports.iter().zip(books).zip(accounts)
+    {
         venue_equities.insert(
             pcfg.primary.venue.as_str(),
             serde_json::json!({
@@ -324,13 +346,12 @@ pub async fn run_portfolio_preflight(
             "ready": ready,
         }));
     }
-    let leverage_error = crate::runtime::venue_port::live::validate_hl_entry_leverage(&port_refs)
-        .await
-        .err()
-        .map(|_| "HL entry leverage unverified");
-    all_ready &= leverage_error.is_none();
+    all_ready &= leverage_error.is_none() && account_snapshot_fresh;
     Ok(serde_json::json!({
         "hl_entry_leverage_error": leverage_error,
+        "account_snapshot_age_ms": account_snapshot_age_ms,
+        "account_snapshot_max_age_ms": PREFLIGHT_ACCOUNT_MAX_AGE_MS,
+        "account_snapshot_fresh": account_snapshot_fresh,
         "preflight": if all_ready { "OK" } else { "NOT_READY" },
         "portfolio_id": cfg.portfolio_id,
         "pair_count": rows.len(),
@@ -352,24 +373,30 @@ impl Drop for AbortGuard {
 }
 
 /// Clean exit-0 report when `SIGTERM`/`SIGINT`/`SIGUSR1` arrives during startup before
-/// any journal session or risk exposure has been opened.
+/// any journal session or risk exposure has been opened. Explicitly marks
+/// `session_started = false` and `all_clean_shutdown_verified = false` so pre-session
+/// cancellation can never be misread as a verified full-portfolio flat proof.
 pub(super) fn pre_session_exit_report(
     cfg: &PairPortfolioConfig,
+    expected_pair_count: usize,
     require_signer: bool,
     shutdown_triggered: bool,
 ) -> super::PortfolioLiveSessionReport {
     super::PortfolioLiveSessionReport {
         portfolio_id: cfg.portfolio_id.clone(),
         dry_run: !require_signer,
+        expected_pair_count,
         pair_count: 0,
+        session_started: false,
         portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
         stop_reason: if shutdown_triggered {
-            "shutdown_signal"
+            "startup_cancelled_shutdown"
         } else {
-            "drain_flat_complete"
+            "startup_cancelled_drain"
         }
         .to_owned(),
-        all_clean_shutdown_verified: true,
+        all_clean_shutdown_verified: false,
+        full_portfolio_flat_verified: false,
         pairs: Vec::new(),
     }
 }
@@ -399,7 +426,8 @@ pub async fn run_portfolio_live_canary(
     let any_cross_peg = expanded
         .iter()
         .any(|(_, a)| a.requires_cross_stablecoin_peg);
-    let mut connected = Vec::with_capacity(expanded.len());
+    let expected_pair_count = expanded.len();
+    let mut connected = Vec::with_capacity(expected_pair_count);
     for (pcfg, _audit) in expanded {
         let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, require_signer).await?;
         if let Some(history) = &pre_history {
@@ -433,6 +461,7 @@ pub async fn run_portfolio_live_canary(
             Err(err) if err.is::<crate::runtime::venue_port::live::HlLeverageCheckCanceled>() => {
                 return Ok(pre_session_exit_report(
                     cfg,
+                    expected_pair_count,
                     require_signer,
                     shutdown.is_triggered(),
                 ));
@@ -445,6 +474,7 @@ pub async fn run_portfolio_live_canary(
     if shutdown.is_triggered() || drain.is_triggered() {
         return Ok(pre_session_exit_report(
             cfg,
+            expected_pair_count,
             require_signer,
             shutdown.is_triggered(),
         ));
@@ -458,6 +488,7 @@ pub async fn run_portfolio_live_canary(
         else {
             return Ok(pre_session_exit_report(
                 cfg,
+                expected_pair_count,
                 require_signer,
                 shutdown.is_triggered(),
             ));

@@ -433,8 +433,12 @@ async fn stopped_before_session_is_read_only_on_venues_and_creates_no_session() 
     let stop = ShutdownLatch::new();
     stop.trigger();
     let report = f.run(stop).await?;
-    assert_eq!(report.stop_reason, "shutdown_signal");
-    assert!(report.all_clean_shutdown_verified);
+    assert_eq!(report.stop_reason, "startup_cancelled_shutdown");
+    assert!(!report.session_started);
+    assert!(!report.all_clean_shutdown_verified);
+    assert!(!report.full_portfolio_flat_verified);
+    assert_eq!(report.expected_pair_count, 18);
+    assert_eq!(report.pair_count, 0);
     for index in 0..f.slots.len() {
         assert!(!f.path(index).exists());
     }
@@ -699,12 +703,38 @@ async fn shutdown_signal_cancels_inflight_startup_flat_accounts_promptly() -> Re
     )
     .await?;
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(report.stop_reason, "shutdown_signal");
-    assert!(report.all_clean_shutdown_verified);
+    assert_eq!(report.stop_reason, "startup_cancelled_shutdown");
+    assert!(!report.session_started);
+    assert!(!report.all_clean_shutdown_verified);
+    assert!(!report.full_portfolio_flat_verified);
+    assert_eq!(report.expected_pair_count, 1);
     assert_eq!(report.pair_count, 0);
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "inflight flat_accounts must cancel promptly on shutdown signal"
     );
     Ok(())
+}
+
+#[test]
+fn pre_session_exit_and_preflight_snapshot_age_guard_never_masquerade_as_full_flat() {
+    let portfolio: PairPortfolioConfig = toml::from_str(include_str!(
+        "../../config.pair_basis.multivenue_portfolio.example.toml"
+    ))
+    .unwrap();
+    let drain_rep = pre_session_exit_report(&portfolio, 38, true, false);
+    assert_eq!(drain_rep.stop_reason, "startup_cancelled_drain");
+    assert!(!drain_rep.session_started);
+    assert!(!drain_rep.all_clean_shutdown_verified);
+    assert!(!drain_rep.full_portfolio_flat_verified);
+    assert_eq!(drain_rep.expected_pair_count, 38);
+    assert_eq!(drain_rep.pair_count, 0);
+
+    assert!(preflight_account_snapshot_fresh(0));
+    assert!(preflight_account_snapshot_fresh(
+        PREFLIGHT_ACCOUNT_MAX_AGE_MS
+    ));
+    assert!(!preflight_account_snapshot_fresh(
+        PREFLIGHT_ACCOUNT_MAX_AGE_MS + 1
+    ));
 }

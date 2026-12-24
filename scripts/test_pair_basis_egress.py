@@ -863,3 +863,170 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
                     patch.object(Path, "lstat", return_value=swapped), \
                     self.assertRaisesRegex(ValueError, "socket replaced"):
                 wire._align_socket_group(sock_path, sock_stat, 999)
+
+    def test_e2e_single_origin_exercise_passes_and_rejects_every_tamper(self):
+        import copy
+        from pair_basis_stop_capture import NS_PER_MS, WINDOW_NS, PairedAttemptEmitter
+
+        stop = 2 * WINDOW_NS
+
+        def build_full_exercise():
+            base = capture()
+            windows = {}
+            for case, trial in base["trials"].items():
+                start = stop - WINDOW_NS
+                end = trial["verified_ns"]
+                obs = wire.Observation(NAMES, start)
+                clk = [start]
+                e0 = PairedAttemptEmitter(
+                    0,
+                    epoch=1,
+                    clock=lambda c=clk: c[0],
+                    wire_sink=lambda frame, now, o=obs: o.accept(71, frame, now),
+                )
+                e1 = PairedAttemptEmitter(
+                    1,
+                    epoch=1,
+                    clock=lambda c=clk: c[0],
+                    wire_sink=lambda frame, now, o=obs: o.accept(72, frame, now),
+                )
+                emitters = (e0, e1)
+                # Emit two identical-timestamp verified external history queries + AE42 receipts
+                # to exercise multiset matching (sum(Counter.values()), never len(Counter)).
+                clk[0] = start + 1_000 * NS_PER_MS
+                e1.emit("hl", 8, 0, "external", history_rows=3)
+                e1.emit("hl", 8, 0, "external", history_rows=3)
+                # Replay all events from the trial using realistic wire codes (including
+                # Arcus code 12 weight 0 and Arcus code 5 weight 40).
+                all_rows = sorted(
+                    (
+                        (row["ns"], stream["source"], row["seq"], row)
+                        for stream in trial["streams"]
+                        for row in stream["events"]
+                    ),
+                    key=lambda item: (item[0], item[1], item[2]),
+                )
+                for ns, src_id, _seq, row in all_rows:
+                    clk[0] = max(clk[0], ns)
+                    hl = row["venue"] == "hl"
+                    kind = row["kind"]
+                    if kind == "order":
+                        code, weight = (2, 1) if hl else (12, 0)
+                    elif kind == "final_cancel":
+                        code, weight = (1, 20) if hl else (5, 40)
+                    else:
+                        code, weight = (1, 2) if hl else (4, 2)
+                    emitters[src_id].emit(
+                        row["venue"],
+                        code,
+                        weight,
+                        kind,
+                        slot=row.get("slot"),
+                        leg=row.get("leg"),
+                        fault=row.get("fault"),
+                    )
+                clk[0] = end
+                s0, l0 = e0.finish()
+                s1, l1 = e1.finish()
+                trial["streams"] = [s0, s1]
+                trial["lifecycle_proofs"] = {0: l0, 1: l1}
+                trial["arcus_subaccount_pools"] = {
+                    "order": {
+                        "verified": True,
+                        "verification_source": "exercise_pool_ledger_v1",
+                        "window_ms": 60_000,
+                        "limit": 100,
+                        "initial_available": 100,
+                        "external_used": 0,
+                    },
+                }
+                trial["list_bound_proof"] = {
+                    "verified": True,
+                    "verification_source": "exercise_list_bound_v1",
+                    "worst_case_weight_included": True,
+                }
+                trial["history_billing"] = {
+                    "verified": True,
+                    "verification_source": "exercise_history_receipts_v1",
+                    "debit_timing_bound": "conservative_attempt_and_receipt",
+                }
+                windows[case] = (obs, end)
+            return base, windows
+
+        # 1. Clean end-to-end exercise passes as EXERCISE_ONLY (never live_authorized).
+        clean_data, clean_windows = build_full_exercise()
+        res = wire.audit_observations(clean_data, {"one": 0, "two": 1}, clean_windows)
+        self.assertEqual(res["status"], "EXERCISE_ONLY", res)
+        self.assertFalse(res["live_authorized"])
+        self.assertTrue(all(not g for g in res["coverage_gaps"].values()), res["coverage_gaps"])
+        self.assertTrue(all(not r["gaps"] for r in res["results"].values()), res["results"])
+
+        # 2. Removing Arcus pool proof reverts to INCOMPLETE_EVIDENCE (unverified_subaccount_pool).
+        d1, w1 = build_full_exercise()
+        del d1["trials"]["normal"]["arcus_subaccount_pools"]
+        r1 = wire.audit_observations(d1, {"one": 0, "two": 1}, w1)
+        self.assertEqual(r1["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("unverified_subaccount_pool", r1["coverage_gaps"]["normal"])
+
+        # 3. Exhausted Arcus order pool fails closed with subaccount_pool_limit.
+        d2, w2 = build_full_exercise()
+        d2["trials"]["timeout"]["arcus_subaccount_pools"]["order"]["initial_available"] = 10
+        r2 = wire.audit_observations(d2, {"one": 0, "two": 1}, w2)
+        self.assertEqual(r2["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("subaccount_pool_limit", r2["coverage_gaps"]["timeout"])
+
+        # 4. Missing AE42 history receipt fails closed as unpriced_or_bounded.
+        d3, w3 = build_full_exercise()
+        w3["rate_limit"][0].receipts.clear()
+        r3 = wire.audit_observations(d3, {"one": 0, "two": 1}, w3)
+        self.assertEqual(r3["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("unpriced_or_bounded", r3["coverage_gaps"]["rate_limit"])
+
+        # 5. Tampered lifecycle end_seq fails closed with lifecycle_unverified.
+        d4, w4 = build_full_exercise()
+        d4["trials"]["partial_fill"]["lifecycle_proofs"][0]["end_seq"] += 1
+        r4 = wire.audit_observations(d4, {"one": 0, "two": 1}, w4)
+        self.assertEqual(r4["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("lifecycle_unverified", r4["coverage_gaps"]["partial_fill"])
+
+        # 6. Removing list_bound_proof fails closed on Arcus code 5 (unpriced_or_bounded).
+        d5, w5 = build_full_exercise()
+        del d5["trials"]["lost_receipt"]["list_bound_proof"]
+        r5 = wire.audit_observations(d5, {"one": 0, "two": 1}, w5)
+        self.assertEqual(r5["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("unpriced_or_bounded", r5["coverage_gaps"]["lost_receipt"])
+
+        # 7. Tampering history_rows in trial["streams"] vs wire AE42 receipt triggers attempt_mismatch.
+        d6, w6 = build_full_exercise()
+        for ev in d6["trials"]["normal"]["streams"][1]["events"]:
+            if "history_rows" in ev:
+                ev["history_rows"] = 0
+                break
+        r6 = wire.audit_observations(d6, {"one": 0, "two": 1}, w6)
+        self.assertEqual(r6["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("attempt_mismatch", r6["coverage_gaps"]["normal"])
+
+        # 8. Pre-final history weight pushing HL past LIMIT - RESERVE (1072) triggers sweep_reserve.
+        d7, w7 = build_full_exercise()
+        obs7, end7 = w7["normal"]
+        # Replace AE42 receipt with 1000 rows (weight 70) and bump external pre-stop weight to 1050.
+        for key in list(obs7.receipts):
+            when, _ = obs7.receipts[key]
+            obs7.receipts[key] = (when, 1000)
+        for ev in d7["trials"]["normal"]["streams"][1]["events"]:
+            if "history_rows" in ev:
+                ev["history_rows"] = 1000
+            elif ev["venue"] == "hl" and ev["weight"] > 0:
+                ev["weight"] = 1050
+        obs7.rows = [
+            (ns, nm, cd, 1050 if nm == "two" and cd == 1 else w)
+            for ns, nm, cd, w in obs7.rows
+        ]
+        obs7.row_seqs = [
+            (ns, nm, sq, cd, 1050 if nm == "two" and cd == 1 else w)
+            for ns, nm, sq, cd, w in obs7.row_seqs
+        ]
+        r7 = wire.audit_observations(d7, {"one": 0, "two": 1}, w7)
+        self.assertEqual(r7["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("sweep_reserve", r7["coverage_gaps"]["normal"])
+        _ = copy.deepcopy(d5)

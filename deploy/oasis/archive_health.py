@@ -173,9 +173,13 @@ def archive_progress(root, now):
     for scope in ("root", *LANES):
         directory = root if scope == "root" else root / scope
         try:
-            if root.is_symlink() or directory.is_symlink():
-                raise ValueError("public archive directory must not be a symlink")
-            record = _active_record(_read_receipt(directory / PROGRESS_FILE), scope, now)
+            if not stat.S_ISDIR(os.lstat(root).st_mode) or not stat.S_ISDIR(os.lstat(directory).st_mode):
+                raise ValueError("public archive directory must be a real directory")
+            try:
+                raw_receipt = _read_receipt(directory / PROGRESS_FILE)
+            except FileNotFoundError:
+                continue
+            record = _active_record(raw_receipt, scope, now)
             if record is None:
                 continue
             name = record["capture"]

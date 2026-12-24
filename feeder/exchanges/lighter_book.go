@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 )
@@ -29,6 +30,7 @@ var (
 type lighterBook struct {
 	bids, asks       []shm.PriceLevel
 	initialized      bool
+	recoveringUntil  time.Time
 	offset           int64
 	hasOffset        bool
 	nonce            int64

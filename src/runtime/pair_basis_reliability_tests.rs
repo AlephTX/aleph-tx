@@ -463,7 +463,12 @@ async fn portfolio_flatten_once_recovers_dirty_journal_and_fails_closed_when_res
     )
     .await
     .unwrap();
-    assert!(restart_rep.all_clean_shutdown_verified);
+    assert_eq!(restart_rep.stop_reason, "startup_cancelled_shutdown");
+    assert!(!restart_rep.session_started);
+    assert!(!restart_rep.all_clean_shutdown_verified);
+    assert!(!restart_rep.full_portfolio_flat_verified);
+    assert_eq!(restart_rep.expected_pair_count, 1);
+    assert_eq!(restart_rep.pair_count, 0);
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 

@@ -67,14 +67,6 @@ pub(super) enum CappedDispatchOutcome {
 }
 
 impl CappedDispatchOutcome {
-    pub(super) fn into_parts(
-        self,
-        leg: LegRole,
-    ) -> (u64, Decimal, Option<Decimal>, Option<PairStepOutcome>) {
-        let (ms, f, px, _, halt) = self.into_parts_with_slices(leg);
-        (ms, f, px, halt)
-    }
-
     pub(super) fn into_parts_with_slices(
         self,
         leg: LegRole,
@@ -710,7 +702,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     let d = if is_buy { filled } else { -filled };
                     if (self.core.inv_primary() + self.core.inv_hedge() + d).abs() <= self.dust_qty
                     {
-                        avg_px = self.backfill_slice_vwaps(leg, &slices, avg_px).await;
+                        avg_px = self
+                            .backfill_slice_vwaps(leg, &slices, filled, avg_px)
+                            .await;
                         post_ms = sample_now().max(post_ms);
                     }
                 }

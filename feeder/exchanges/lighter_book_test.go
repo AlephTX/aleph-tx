@@ -3,6 +3,7 @@ package exchanges
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -920,5 +921,56 @@ func TestLighterBadFrameIsolatesHealthyMarketAndSingleMarketRecovers(t *testing.
 	}
 	if bbo0, ok := matrix.ReadBBO(ExchangeLighter, symA); !ok || bbo0.BidPrice != 2000 || bbo0.AskPrice != 2001 {
 		t.Fatalf("market 1 recovery disturbed market 0 SHM: ok=%v bbo=%+v", ok, bbo0)
+	}
+}
+
+func TestLighterRecoveryDropsInFlightDeltasAndTimesOutCleanly(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("lighter-recovery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	l := &Lighter{
+		exchangeID: ExchangeLighter,
+		loopName:   "lighter-test",
+		matrix:     matrix,
+		mktMap:     map[int]uint16{1: SymbolBTCPERP},
+	}
+	guard := newSubscriptionGuard(context.Background(), "order_book", []string{"order_book/1"}, time.Second)
+	defer guard.cancel()
+	t0 := time.UnixMilli(1_794_712_726_000)
+	books := map[int]*lighterBook{
+		1: {recoveringUntil: t0.Add(lighterRecoveryTimeout)},
+	}
+	scratch := newLighterFrameScratch()
+	delta := []byte(`{"type":"update/order_book","channel":"order_book:1","timestamp":1794712726100,"order_book":{"nonce":25,"begin_nonce":24,"offset":2,"last_updated_at":1794712726100000,"bids":[{"price":"50005","size":"2"}],"asks":[]}}`)
+
+	// In-flight delta before recoveringUntil must be dropped silently (no resubscribe storm).
+	if sendPong, err := l.processOrderBookFrameAt(delta, t0.Add(500*time.Millisecond), guard, books, &scratch); err != nil || sendPong {
+		t.Fatalf("expected silent drop during recovery window, got sendPong=%v err=%v", sendPong, err)
+	}
+	if _, ok := matrix.ReadBBO(ExchangeLighter, SymbolBTCPERP); ok {
+		t.Fatal("in-flight delta wrote BBO before recovery snapshot")
+	}
+
+	// Delta arriving after recoveringUntil must escalate to a non-recovery error for clean reconnect.
+	_, timeoutErr := l.processOrderBookFrameAt(delta, t0.Add(lighterRecoveryTimeout+time.Millisecond), guard, books, &scratch)
+	if timeoutErr == nil {
+		t.Fatal("expected recovery timeout error after deadline")
+	}
+	var recErr *lighterMarketRecoveryError
+	if errors.As(timeoutErr, &recErr) {
+		t.Fatalf("recovery timeout must not return *lighterMarketRecoveryError, got %v", timeoutErr)
+	}
+
+	// Recovery snapshot before deadline restores book and clears recoveringUntil.
+	books[1] = &lighterBook{recoveringUntil: t0.Add(lighterRecoveryTimeout)}
+	snap := []byte(`{"type":"subscribed/order_book","channel":"order_book:1","timestamp":1794712726200,"order_book":{"nonce":30,"begin_nonce":0,"offset":3,"last_updated_at":1794712726200000,"bids":[{"price":"50020","size":"4"}],"asks":[{"price":"50030","size":"5"}]}}`)
+	if _, err := l.processOrderBookFrameAt(snap, t0.Add(200*time.Millisecond), guard, books, &scratch); err != nil {
+		t.Fatalf("recovery snapshot failed: %v", err)
+	}
+	if !books[1].recoveringUntil.IsZero() {
+		t.Fatal("recovery snapshot did not clear recoveringUntil")
 	}
 }

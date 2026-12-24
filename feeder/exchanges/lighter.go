@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"strconv"
@@ -156,6 +157,21 @@ func (l *Lighter) invalidateActiveBooks(books map[int]*lighterBook) {
 	}
 }
 
+const lighterRecoveryTimeout = 10 * time.Second
+
+func earliestBookRecoveryDeadline(books map[int]*lighterBook) (time.Time, bool) {
+	var earliest time.Time
+	for _, book := range books {
+		if book == nil || book.recoveringUntil.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || book.recoveringUntil.Before(earliest) {
+			earliest = book.recoveringUntil
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
 func (l *Lighter) resubscribeMarket(ctx context.Context, c *websocket.Conn, mktIdx int) error {
 	unsub := fmt.Sprintf(`{"type":"unsubscribe","channel":"order_book/%d"}`, mktIdx)
 	if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(unsub)); err != nil {
@@ -209,16 +225,35 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 	scratch := newLighterFrameScratch()
 
 	for {
-		msgType, r, err := c.Reader(guard.readContext(ctx))
+		readCtx := guard.readContext(ctx)
+		var cancelRead context.CancelFunc
+		if deadline, ok := earliestBookRecoveryDeadline(books); ok {
+			readCtx, cancelRead = context.WithDeadline(readCtx, deadline)
+		}
+		msgType, r, err := c.Reader(readCtx)
 		if err != nil {
+			if cancelRead != nil {
+				cancelRead()
+			}
 			return err
 		}
 		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
+			_, readErr := io.Copy(io.Discard, r)
+			if cancelRead != nil {
+				cancelRead()
+			}
+			if readErr != nil {
+				return readErr
+			}
 			continue
 		}
 		frameBuf.Reset()
-		if _, err := frameBuf.ReadFrom(r); err != nil {
-			return err
+		_, readErr := frameBuf.ReadFrom(r)
+		if cancelRead != nil {
+			cancelRead()
+		}
+		if readErr != nil {
+			return readErr
 		}
 		receivedAt := time.Now()
 		sendPong, err := l.processOrderBookFrameAt(frameBuf.Bytes(), receivedAt, guard, books, &scratch)
@@ -228,7 +263,7 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 				log.Printf("%s: per-market recovery for market %d (sym=%d): %v",
 					l.loopName, recErr.mktIdx, recErr.symID, recErr.cause)
 				l.invalidateBook(recErr.symID)
-				books[recErr.mktIdx] = &lighterBook{}
+				books[recErr.mktIdx] = &lighterBook{recoveringUntil: receivedAt.Add(lighterRecoveryTimeout)}
 				if writeErr := l.resubscribeMarket(guard.readContext(ctx), c, recErr.mktIdx); writeErr != nil {
 					return writeErr
 				}
@@ -303,6 +338,13 @@ func (l *Lighter) processOrderBookFrameAt(
 		books[mktIdx] = book
 	}
 	if !isSnapshot && !book.initialized {
+		if !book.recoveringUntil.IsZero() {
+			if receivedAt.Before(book.recoveringUntil) {
+				return false, nil
+			}
+			l.invalidateBook(symID)
+			return false, fmt.Errorf("market %d recovery snapshot timed out", mktIdx)
+		}
 		l.invalidateBook(symID)
 		return false, &lighterMarketRecoveryError{mktIdx: mktIdx, symID: symID, cause: errBookDeltaBeforeSnap}
 	}
@@ -315,6 +357,9 @@ func (l *Lighter) processOrderBookFrameAt(
 		// Resubscribe this market instead of dropping healthy markets or quoting a corrupted book.
 		l.invalidateBook(symID)
 		return false, &lighterMarketRecoveryError{mktIdx: mktIdx, symID: symID, cause: err}
+	}
+	if isSnapshot {
+		book.recoveringUntil = time.Time{}
 	}
 	if !changed {
 		return false, nil

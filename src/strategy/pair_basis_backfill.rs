@@ -118,7 +118,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let first_px = self
             .backfill_order_fill_vwap(f_leg, f_oid, f_filled, f_avg)
             .await;
-        let second_px = self.backfill_slice_vwaps(s_leg, s_slices, s_avg).await;
+        let second_px = self
+            .backfill_slice_vwaps(s_leg, s_slices, s_filled, s_avg)
+            .await;
         if self.book_order.last_mid.unverified_until_rx_ms > 0 {
             let h_px = if f_leg == LegRole::Hedge {
                 first_px
@@ -139,9 +141,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &self,
         leg: LegRole,
         slices: &[FillSlice],
+        expected_filled: Decimal,
         current: Option<Decimal>,
     ) -> Option<Decimal> {
-        if current.is_some() || slices.is_empty() {
+        if current.is_some() || slices.is_empty() || expected_filled <= Decimal::ZERO {
             return current;
         }
         let (mut acc_q, mut acc_px) = (Decimal::ZERO, None);
@@ -155,7 +158,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 break;
             }
         }
-        acc_px
+        (acc_q == expected_filled).then_some(acc_px).flatten()
     }
 
     pub(in super::super) async fn backfill_order_fill_vwap(
@@ -173,5 +176,71 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => self.primary.resolve_order_fill_vwap(oid, filled_qty).await,
             LegRole::Hedge => self.hedge.resolve_order_fill_vwap(oid, filled_qty).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod backfill_slice_tests {
+    use super::*;
+    use crate::runtime::venue_port::VenueKind;
+    use crate::runtime::venue_port::adapters::SimVenuePort;
+    use crate::strategy::pair_basis::test_support::{test_cfg, test_spec};
+
+    #[tokio::test]
+    async fn backfill_slice_vwaps_requires_full_expected_quantity_match() {
+        let p_spec = test_spec(VenueKind::Arcus, "NVDA-USD");
+        let h_spec = test_spec(VenueKind::Hyperliquid, "xyz:NVDA");
+        let cfg = test_cfg("slice_vwap_check", p_spec.clone(), h_spec.clone());
+        let coord = PairBasisCoordinator::new(
+            cfg,
+            SimVenuePort::new(p_spec, 500.0).unwrap(),
+            SimVenuePort::new(h_spec, 500.0).unwrap(),
+            500.0,
+            739_600,
+            None,
+        )
+        .unwrap();
+
+        let partial_slices: Vec<FillSlice> = vec![
+            (
+                Some("oid-1".into()),
+                Decimal::new(10, 2),
+                Some(Decimal::from(100)),
+            ),
+            (
+                Some("oid-2".into()),
+                Decimal::new(5, 2),
+                Some(Decimal::from(103)),
+            ),
+        ];
+        // Slice sum 0.15 != expected 0.20 -> must fail closed as None instead of returning partial VWAP.
+        assert_eq!(
+            coord
+                .backfill_slice_vwaps(LegRole::Hedge, &partial_slices, Decimal::new(20, 2), None)
+                .await,
+            None
+        );
+        // Exact match 0.15 == expected 0.15 -> weighted VWAP = (0.10*100 + 0.05*103) / 0.15 = 101.
+        assert_eq!(
+            coord
+                .backfill_slice_vwaps(LegRole::Hedge, &partial_slices, Decimal::new(15, 2), None)
+                .await,
+            Some(Decimal::from(101))
+        );
+        // Zero expected filled or missing price without remote fill record stays None.
+        assert_eq!(
+            coord
+                .backfill_slice_vwaps(LegRole::Hedge, &partial_slices, Decimal::ZERO, None)
+                .await,
+            None
+        );
+        let unresolved_slice: Vec<FillSlice> =
+            vec![(Some("oid-missing".into()), Decimal::new(10, 2), None)];
+        assert_eq!(
+            coord
+                .backfill_slice_vwaps(LegRole::Hedge, &unresolved_slice, Decimal::new(10, 2), None)
+                .await,
+            None
+        );
     }
 }

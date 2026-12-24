@@ -1198,6 +1198,64 @@ class FlywheelSyncTests(unittest.TestCase):
         parsed = json.loads(lines[0])
         self.assertEqual(parsed["upload_failure_count"], 0)
 
+    def test_lane_lock_uses_parent_capture_root_and_drive_handoff_isolates_corrupt_manifest(self) -> None:
+        root = self.root / "captures"
+        bulk = root / "bulk"
+        rwa = root / "rwa"
+        bulk.mkdir(parents=True)
+        rwa.mkdir(parents=True)
+        self._write_complete_tokyo_capture(bulk, "tokyo-bulk-20261210T010000Z-w56.ndjson.gz")
+        ship_public_bronze(
+            bulk,
+            remote_dir="",
+            collector_region="tokyo",
+            split_role="selection_dev",
+        )
+        self.assertTrue((root / ".flywheel_public.lock").exists())
+        self.assertFalse((bulk / ".flywheel_public.lock").exists())
+
+        # Corrupt existing manifest AND incomplete manifest missing capture_sha256 must not abort healthy rwa capture.
+        bad_cap = self._write_complete_tokyo_capture(bulk, "tokyo-bulk-20261210T020000Z-w57.ndjson.gz")
+        bad_cap.with_name(f"{bad_cap.name}.bronze_manifest.json").write_text("{corrupt", encoding="utf-8")
+        missing_sha_cap = self._write_complete_tokyo_capture(bulk, "tokyo-bulk-20261210T030000Z-w58.ndjson.gz")
+        missing_sha_cap.with_name(f"{missing_sha_cap.name}.bronze_manifest.json").write_text(
+            json.dumps({
+                "artifact_kind": "bronze_public_capture",
+                "collector_region": "tokyo",
+                "split_role": "selection_dev",
+                "campaign_id": "tokyo-bulk-20261210T030000Z-w58",
+                "capture_bytes": missing_sha_cap.stat().st_size,
+            }),
+            encoding="utf-8",
+        )
+        missing_sha_cap.with_name(f"{missing_sha_cap.name}.drive-complete.json").write_text("{}", encoding="utf-8")
+        good_cap = self._write_complete_tokyo_capture(rwa, "tokyo-rwa-20261210T020000Z-w57.ndjson.gz")
+        store: dict[str, bytes] = {}
+
+        def runner(cmd, **_kwargs):
+            action, dst = cmd[1], cmd[-1]
+            if action == "copyto":
+                store[dst] = Path(cmd[-2]).read_bytes()
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if action == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"Size": len(store[dst])}), "")
+            if action == "hashsum":
+                return subprocess.CompletedProcess(cmd, 0, sha256(store[dst]).hexdigest(), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        res = ship_public_bronze(
+            root,
+            collector_region="tokyo",
+            split_role="selection_dev",
+            remote_dir="gdrive:bronze",
+            drive_handoff=True,
+            which=lambda _: None,
+            runner=runner,
+        )
+        self.assertEqual(res["upload_failure_count"], 2)
+        shipped_names = [row["capture"] for row in res["shipped"]]
+        self.assertIn(good_cap.name, shipped_names)
+
 
 if __name__ == "__main__":
     unittest.main()

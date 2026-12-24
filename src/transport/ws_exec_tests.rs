@@ -196,3 +196,36 @@ async fn stalled_ping_write_times_out_and_drops_stream() {
     }
     exec.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_write_batch_yield_resumes_queued_cancel_without_waiting_for_ack_timeout() {
+    let (mut driver, conns) = fake_driver();
+    let gate = Arc::new(Semaphore::new(0));
+    driver.write_gate = Some(Arc::clone(&gate));
+    let mut cfg = base_cfg();
+    cfg.write_timeout = Duration::from_secs(5);
+    cfg.ack_timeout = Duration::from_secs(10);
+    cfg.ping_interval = Duration::from_secs(15);
+    cfg.liveness_timeout = Duration::from_secs(60);
+    let (exec, _erx, _conns, mut c1) = start_connected(cfg, driver, conns).await;
+
+    exec.submit(FakeOp::Cancel("c1"), [0; 7]).await.unwrap();
+    exec.submit(FakeOp::Cancel("c2"), [0; 7]).await.unwrap();
+    exec.submit(FakeOp::Cancel("c3"), [0; 7]).await.unwrap();
+
+    // First two writes take 3s each -> total 6s >= write_timeout (5s), forcing dispatch() to yield
+    // while `c3` is still queued in state.lane0 and cmd_rx is empty.
+    assert_eq!(c1.recv().await, "1:cancel:c1");
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(1);
+    assert_eq!(c1.recv().await, "2:cancel:c2");
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(2);
+
+    // Without the yield_now arm, `c3` would stay stranded until ack_timeout (t=10s).
+    let third = tokio::time::timeout(Duration::from_millis(500), c1.recv())
+        .await
+        .expect("queued Lane 0 cancel must resume immediately after batch yield");
+    assert_eq!(third, "3:cancel:c3");
+    exec.shutdown().await;
+}

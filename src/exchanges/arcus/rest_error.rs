@@ -56,9 +56,13 @@ fn is_explicit_cancel_order_not_found(
         parsed_message,
     ];
     candidates.into_iter().flatten().any(|text| {
-        contains_code_token(text, "ORDER_NOT_FOUND")
-            || text.to_ascii_lowercase().contains("order not found")
-            || text.to_ascii_lowercase().contains("unknown order")
+        if contains_code_token(text, "ORDER_NOT_FOUND") {
+            return true;
+        }
+        let low = text.to_ascii_lowercase();
+        !contains_code_token(&low, "modify")
+            && (contains_code_token(&low, "order not found")
+                || contains_code_token(&low, "unknown order"))
     })
 }
 
@@ -189,6 +193,9 @@ mod tests {
             r#"{"message":"gateway route missing"}"#,
             r#"{"error":{"type":"NotFound","message":"route not found"}}"#,
             r#"{"error":{"message":"ORDER_NOT_FOUND_FOR_MODIFY"}}"#,
+            r#"{"error":{"message":"unknown orderbook"}}"#,
+            r#"{"message":"suborder not found"}"#,
+            r#"{"error":{"message":"order not found for modify"}}"#,
         ] {
             let err = classify_submit_error(
                 "/v1/cancelOrder",

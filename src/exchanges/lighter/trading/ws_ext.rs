@@ -106,12 +106,20 @@ async fn fetch_market_details_waf_aware(
             }
         };
         let status = resp.status();
+        let has_waf_header = resp.headers().contains_key("x-amzn-waf-action");
         let body = resp.text().await.unwrap_or_default();
-        if RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body) {
-            let reason = format!(
-                "Lighter orderBookDetails blocked by HTTP {} / WAF (zero retries)",
-                status
-            );
+        if has_waf_header || RestWafCircuitBreaker::is_waf_or_405(Some(status.as_u16()), &body) {
+            let reason = if has_waf_header {
+                format!(
+                    "Lighter orderBookDetails blocked by awswaf challenge (x-amzn-waf-action) HTTP {} (zero retries)",
+                    status
+                )
+            } else {
+                format!(
+                    "Lighter orderBookDetails blocked by HTTP {} / WAF (zero retries)",
+                    status
+                )
+            };
             if let Some(breaker) = waf_breaker {
                 breaker.trip(&reason, now_ms);
             }

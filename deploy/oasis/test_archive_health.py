@@ -246,3 +246,14 @@ class ArchiveHealthTest(unittest.TestCase):
             NOW * 1000,
         ))
         self.assertIn("capture_quarantine_large", [a["key"] for a in held_missing])
+
+    def test_missing_progress_file_in_valid_lane_dir_is_idle_not_unavailable(self):
+        # Valid non-symlink root and lane dirs with no `.flywheel_progress.json` yet are idle.
+        progress = archive_progress(self.root, NOW)
+        self.assertEqual(progress["unavailable"], [])
+        self.assertEqual(progress["active"], [])
+
+        # Missing lane directory still reports unavailable.
+        (self.root / "bulk").rmdir()
+        missing_lane = archive_progress(self.root, NOW)
+        self.assertEqual(missing_lane["unavailable"], ["bulk"])

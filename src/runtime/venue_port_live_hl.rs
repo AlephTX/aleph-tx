@@ -324,18 +324,8 @@ impl HyperliquidLivePort {
             let res = trading.cancel_orders(&action).await;
             invalidate_hl_account_cache(&self.account_address, &self.dex).await;
             let statuses = res?;
-            let is_already_terminal = |s: &ExecutionStatus| match s {
-                ExecutionStatus::Canceled => true,
-                ExecutionStatus::Rejected { reason } => {
-                    let r = reason.to_ascii_lowercase();
-                    r.contains("already canceled")
-                        || r.contains("never placed")
-                        || r.contains("already filled")
-                }
-                _ => false,
-            };
             ensure!(
-                statuses.len() == batch.len() && statuses.iter().all(is_already_terminal),
+                statuses.len() == batch.len() && statuses.iter().all(is_hl_cancel_already_terminal),
                 "Hyperliquid cancel batch was not fully acknowledged"
             );
             if statuses
@@ -742,7 +732,12 @@ impl VenuePort for HyperliquidLivePort {
         )
         .await;
         invalidate_hl_account_cache(&self.account_address, &self.dex).await;
-        let _ = res?;
+        let (statuses, _, _) = res?;
+        ensure!(
+            statuses.len() == 1 && is_hl_cancel_already_terminal(&statuses[0]),
+            "Hyperliquid cancel_order rejected: {:?}",
+            statuses
+        );
         Ok(())
     }
 
@@ -769,6 +764,19 @@ impl VenuePort for HyperliquidLivePort {
             lookup = self.info.order_by_oid(&self.account_address, oid).await?;
         }
         classify_hl_order_lookup(client_order_id, &self.spec.market, oid, lookup)
+    }
+}
+
+fn is_hl_cancel_already_terminal(status: &ExecutionStatus) -> bool {
+    match status {
+        ExecutionStatus::Canceled => true,
+        ExecutionStatus::Rejected { reason } => {
+            let r = reason.to_ascii_lowercase();
+            r.contains("already canceled")
+                || r.contains("never placed")
+                || r.contains("already filled")
+        }
+        _ => false,
     }
 }
 

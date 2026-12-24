@@ -70,7 +70,34 @@ const (
 	maxReconnectBackoff          = 15 * time.Second
 )
 
-var errClockRefresh = errors.New("refresh Lighter subscription clock evidence")
+var (
+	errClockRefresh       = errors.New("refresh Lighter subscription clock evidence")
+	errCaptureInterrupted = errors.New("capture interrupted by signal")
+)
+
+func signalContext(parent context.Context, sigs ...os.Signal) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, sigs...)
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		select {
+		case sig := <-sigCh:
+			cancel(fmt.Errorf("%w: %s", errCaptureInterrupted, sig))
+		case <-done:
+		case <-ctx.Done():
+		}
+	}()
+	stop := func() {
+		once.Do(func() {
+			signal.Stop(sigCh)
+			close(done)
+			cancel(nil)
+		})
+	}
+	return ctx, stop
+}
 
 func symbols(raw string) ([]string, error) {
 	if raw == "" {
@@ -675,7 +702,10 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 	if err != nil {
 		return err
 	}
+	var workers sync.WaitGroup
 	ctx, cancel := context.WithCancelCause(ctx)
+	// LIFO: cancel unblocks workers first, then Wait drains them before returning.
+	defer workers.Wait()
 	defer cancel(nil)
 	queue := make(chan record, 16384)
 	emit := func(row record) error {
@@ -690,7 +720,6 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 			return err
 		}
 	}
-	var workers sync.WaitGroup
 	for _, source := range sources {
 		if source.clockProbe {
 			workers.Go(func() {
@@ -884,11 +913,6 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 			}
 		}
 	}
-	if pLog != nil {
-		if err := pLog.Close(); err != nil {
-			return err
-		}
-	}
 	if rolling != nil && segmentDuration > 0 {
 		segEndNow := consistentNow()
 		endPayload, _ := json.Marshal(map[string]any{"segment_index": segIdx, "continued": false})
@@ -915,6 +939,11 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		}
 	} else if err := out.Sync(); err != nil {
 		return err
+	}
+	if pLog != nil {
+		if err := pLog.Close(); err != nil {
+			return err
+		}
 	}
 	log.Printf("recorded publications %v", counts)
 	return nil
@@ -1078,7 +1107,7 @@ func runArgs(args []string, stdout io.Writer) error {
 			Precise: usePrecise,
 		})
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *duration)
 	defer cancel()

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -906,5 +907,42 @@ func TestCheckModeValidatesProductionSystemdUnits(t *testing.T) {
 		if err := runArgs(badArgs, &extOut); err == nil {
 			t.Fatalf("expected invalid flags %v to fail -check", badArgs)
 		}
+	}
+}
+
+func TestCaptureInterruptedBySignalFailsWithoutFooterOrPromotedSidecars(t *testing.T) {
+	srv, _, _ := startMockLighterServer(t, nil, nil)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	sources, err := subscriptions("0", "", "", "", "", "", "", 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources[0].url = wsURL
+
+	dir := t.TempDir()
+	base := filepath.Join(dir, "interrupted.ndjson")
+	rolling, err := openRollingCaptureOutput(base, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel(errCaptureInterrupted)
+	}()
+
+	err = captureWithOptions(ctx, sources, nil, rolling, base, true, time.Hour, true)
+	if !errors.Is(err, errCaptureInterrupted) {
+		t.Fatalf("expected errCaptureInterrupted, got %v", err)
+	}
+	if abortErr := rolling.Abort(); abortErr != nil {
+		t.Fatalf("rolling.Abort failed: %v", abortErr)
+	}
+	if _, statErr := os.Stat(base + ".seg0000.ndjson"); !os.IsNotExist(statErr) {
+		t.Fatalf("interrupted rolling segment must not be sealed, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(strings.TrimSuffix(base, ".ndjson") + ".premium_1m.csv"); !os.IsNotExist(statErr) {
+		t.Fatalf("interrupted capture must not promote premium_1m.csv, statErr=%v", statErr)
 	}
 }

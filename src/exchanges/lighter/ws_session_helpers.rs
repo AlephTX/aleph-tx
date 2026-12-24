@@ -1,7 +1,7 @@
 use super::private_ws::{LighterWsFill, LighterWsOrder};
 use super::rest_guard::RestWafCircuitBreaker;
 use super::trading::{OrderDetail, recovery::HistoricalOrder};
-use crate::transport::{RejectEffect, ws_exec::PostOutcome};
+use crate::transport::{RejectEffect, http_rest::RateLimitReason, ws_exec::PostOutcome};
 use rust_decimal::Decimal;
 
 /// Per-API-key-lane monotonic nonce state.
@@ -71,16 +71,23 @@ pub(super) fn classify_post_outcome(
             false,
         ),
         PostOutcome::RateLimited429 {
+            reason,
             retry_after_ms,
             message,
-            ..
-        } => (
-            LighterWsTxOutcome::RateLimited {
-                retry_after_ms,
-                message,
-            },
-            false,
-        ),
+        } => {
+            if matches!(reason, RateLimitReason::Unknown(ref r) if r == "http_405")
+                || RestWafCircuitBreaker::is_waf_or_405(None, &message)
+            {
+                waf_breaker.trip(format!("Lighter WS returned status 405: {message}"), now_ms);
+            }
+            (
+                LighterWsTxOutcome::RateLimited {
+                    retry_after_ms,
+                    message,
+                },
+                false,
+            )
+        }
         PostOutcome::Rejected {
             code,
             message,
@@ -190,5 +197,52 @@ pub(super) fn ws_order_to_historical(
         filled_base_amount: filled,
         filled_quote_amount: o.filled_quote_amount,
         transaction_time: o.transaction_time.or(frame_tx_time).unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchanges::lighter::ws_codec::LighterWsCodec;
+    use crate::transport::ws_exec::{WsPostCodec, WsRpcReply};
+
+    #[test]
+    fn ws_405_rate_limit_and_codec_reason_always_trip_waf_breaker() {
+        let breaker = RestWafCircuitBreaker::new();
+        let (out, amb) = classify_post_outcome(
+            PostOutcome::RateLimited429 {
+                reason: RateLimitReason::Unknown("http_405".to_owned()),
+                retry_after_ms: 5_000,
+                message: "request blocked".to_owned(),
+            },
+            &breaker,
+            1_000,
+        );
+        assert!(!amb);
+        assert!(matches!(out, LighterWsTxOutcome::RateLimited { .. }));
+        assert!(breaker.is_tripped());
+
+        let codec = LighterWsCodec::new();
+        for frame in [
+            r#"{"id":"1","code":405,"reason":"edge blocked"}"#,
+            r#"{"id":"2","code":405,"reason":"edge blocked","message":"error 405"}"#,
+        ] {
+            let breaker2 = RestWafCircuitBreaker::new();
+            match codec.classify_response(frame) {
+                WsRpcReply::Outcome { outcome, .. } => {
+                    match &outcome {
+                        PostOutcome::RateLimited429 { message, .. } => {
+                            assert!(message.contains("405"), "expected 405 tag in {message}");
+                        }
+                        other => panic!("expected 405 RateLimited429, got {other:?}"),
+                    }
+                    let (out2, amb2) = classify_post_outcome(outcome, &breaker2, 2_000);
+                    assert!(!amb2);
+                    assert!(matches!(out2, LighterWsTxOutcome::RateLimited { .. }));
+                    assert!(breaker2.is_tripped(), "breaker did not trip for {frame}");
+                }
+                other => panic!("expected Outcome, got {other:?}"),
+            }
+        }
     }
 }

@@ -897,6 +897,12 @@ impl<Op: Send + 'static> TransportState<Op> {
     /// only `lane1_cap` (headroom for Lane 0), and none while `lane0_only` (rollover drain).
     /// The command channel is drained before every write, so a cancel that arrives while a
     /// batch is being written goes out next. Returns the disconnect reason on a write error.
+    fn has_dispatchable(&self, limits: DispatchLimits) -> bool {
+        let occupied = self.occupied();
+        (!self.lane0.is_empty() && occupied < limits.max_in_flight)
+            || (!limits.lane0_only && !self.lane1.is_empty() && occupied < limits.lane1_cap)
+    }
+
     async fn dispatch<C: WsPostCodec<Op>>(
         &mut self,
         stream: &mut dyn WsFrameStream,
@@ -1359,6 +1365,7 @@ async fn run_transport_loop<Op, C, D>(
                 .unwrap_or_else(|| Instant::now() + FAR_FUTURE);
             ack_sleep.as_mut().reset(ack_deadline);
             let outbox_pending = !state.outbox.is_empty();
+            let dispatch_yielded = state.has_dispatchable(limits);
 
             tokio::select! {
                 biased;
@@ -1445,6 +1452,10 @@ async fn run_transport_loop<Op, C, D>(
                         }
                     }
                 }
+
+                // Resume queued Lane 0/1 posts promptly after a slow-write batch yield once
+                // higher-priority inbound replies, commands, outbox, and deadlines are serviced.
+                _ = tokio::task::yield_now(), if dispatch_yielded => {}
             }
         };
         drop(stream);

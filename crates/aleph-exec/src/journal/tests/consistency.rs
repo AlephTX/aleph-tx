@@ -171,3 +171,36 @@ fn append_rejects_wrong_epochs_and_direct_recovery_without_mutating_the_journal(
     assert!(ExecutionJournal::check_clean_restart(&path).is_ok());
     cleanup(&path);
 }
+
+#[test]
+fn io_failed_poison_latch_blocks_subsequent_writes_and_clean_shutdown() {
+    let path = temp_journal_path("io_poison_latch");
+    {
+        let mut j = ExecutionJournal::open_and_check_restart(&path).unwrap();
+        j.write_session_start("arcus", "pair_basis", "NVDA-USD", JournalNs(10))
+            .unwrap();
+    }
+    // Open read-only so the first write fails with EBADF and latches `io_failed`.
+    let ro_file = OpenOptions::new().read(true).open(&path).unwrap();
+    let mut poisoned = ExecutionJournal::from_locked(ro_file, 1);
+    let first_err = poisoned.append(&pending("cid-poison-1")).unwrap_err();
+    assert!(
+        !first_err.to_string().contains("poisoned"),
+        "initial failure should report underlying I/O error: {first_err:#}"
+    );
+    let second_err = poisoned.append(&pending("cid-poison-2")).unwrap_err();
+    assert!(
+        second_err
+            .to_string()
+            .contains("execution journal poisoned after prior I/O failure"),
+        "{second_err:#}"
+    );
+    let close_err = poisoned.write_clean_shutdown(JournalNs(20)).unwrap_err();
+    assert!(
+        close_err
+            .to_string()
+            .contains("execution journal poisoned after prior I/O failure"),
+        "{close_err:#}"
+    );
+    cleanup(&path);
+}

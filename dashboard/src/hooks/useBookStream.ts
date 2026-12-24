@@ -12,6 +12,9 @@ export interface BookStreamState {
 }
 
 const BOOK_STREAM_URL = '/api/stream/book'
+const RECONNECT_BASE_DELAY_MS = 2_000
+const RECONNECT_MAX_DELAY_MS = 30_000
+const EVENT_SOURCE_CLOSED = 2
 
 const REST_STATE: BookStreamState = {
   mode: 'rest',
@@ -85,15 +88,38 @@ function createBookStreamStore(enabled: boolean): BookStreamStore {
   return {
     getSnapshot: () => snapshot,
     subscribe: (onStoreChange) => {
-      let source: EventSource
-      try {
-        source = new EventSource(BOOK_STREAM_URL)
-      } catch {
-        snapshot = REST_STATE
-        return () => {}
+      let source: EventSource | null = null
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+      let retryDelayMs = RECONNECT_BASE_DELAY_MS
+      let disposed = false
+
+      const clearReconnectTimer = () => {
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
       }
 
-      let disposed = false
+      const detachSource = () => {
+        if (source !== null) {
+          source.removeEventListener('book', handleBook)
+          source.onerror = null
+          source.close()
+          source = null
+        }
+      }
+
+      const scheduleReconnect = () => {
+        if (disposed || reconnectTimer !== null) return
+        const delay = retryDelayMs
+        retryDelayMs = Math.min(RECONNECT_MAX_DELAY_MS, retryDelayMs * 2)
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          if (!disposed) {
+            connect()
+          }
+        }, delay)
+      }
 
       const handleBook = (event: Event) => {
         if (disposed) return
@@ -101,6 +127,7 @@ function createBookStreamStore(enabled: boolean): BookStreamStore {
         if (typeof payload !== 'string') return
         const frame = parseBookStreamFrame(payload)
         if (!frame) return
+        retryDelayMs = RECONNECT_BASE_DELAY_MS
         snapshot = {
           mode: 'sse',
           markets: frame.markets,
@@ -113,6 +140,13 @@ function createBookStreamStore(enabled: boolean): BookStreamStore {
 
       const handleError = () => {
         if (disposed) return
+        const closedState =
+          typeof EventSource.CLOSED === 'number' ? EventSource.CLOSED : EVENT_SOURCE_CLOSED
+        const wasClosed = source !== null && source.readyState === closedState
+        if (wasClosed) {
+          detachSource()
+          scheduleReconnect()
+        }
         if (
           snapshot.mode === 'rest' &&
           snapshot.markets === undefined &&
@@ -130,15 +164,28 @@ function createBookStreamStore(enabled: boolean): BookStreamStore {
         onStoreChange()
       }
 
-      source.addEventListener('book', handleBook)
-      source.onerror = handleError
+      const connect = () => {
+        if (disposed) return
+        detachSource()
+        try {
+          source = new EventSource(BOOK_STREAM_URL)
+        } catch {
+          source = null
+          snapshot = REST_STATE
+          scheduleReconnect()
+          return
+        }
+        source.addEventListener('book', handleBook)
+        source.onerror = handleError
+      }
+
+      connect()
 
       return () => {
         disposed = true
+        clearReconnectTimer()
+        detachSource()
         snapshot = REST_STATE
-        source.removeEventListener('book', handleBook)
-        source.onerror = null
-        source.close()
       }
     },
   }

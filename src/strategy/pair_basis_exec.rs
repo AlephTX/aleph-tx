@@ -351,6 +351,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.step_sampled(
             &leg2::FixedUnixClock(now_ms),
             false,
+            None,
             &mut |_| entry::Inputs {
                 now_ms,
                 regime,
@@ -361,16 +362,47 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         .await
     }
 
+    pub(crate) async fn step_live_with_valuation_and_daily_loss(
+        &mut self,
+        clock: &impl Clock,
+        mut fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+        external_daily_loss: Option<&DailyLossGuard>,
+        mut blocked: impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send,
+    ) -> Result<PairStepOutcome> {
+        self.step_sampled(
+            clock,
+            true,
+            external_daily_loss,
+            &mut |audit| {
+                let now_ms = clock.now_unix_ms();
+                entry::Inputs {
+                    now_ms,
+                    regime: crate::strategy::basis_core::session_regime_at(now_ms),
+                    fx: if audit.requires_cross_stablecoin_peg {
+                        fx(&audit.primary_settlement, &audit.hedge_settlement, now_ms)
+                    } else {
+                        None
+                    },
+                }
+            },
+            &mut blocked,
+        )
+        .await
+    }
+
     async fn step_sampled(
         &mut self,
         clock: &impl Clock,
         live_calendar: bool,
+        external_daily_loss: Option<&DailyLossGuard>,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
         check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
     ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
         self.route.begin(self.seq_counter + 1, live_calendar);
-        let out = self.evaluate_tick(clock, sample, check_blocked).await;
+        let out = self
+            .evaluate_tick(clock, external_daily_loss, sample, check_blocked)
+            .await;
         if self.halted || !self.has_open_position() {
             self.route.end_deferral(
                 clock.now_unix_ms(),
@@ -385,6 +417,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     async fn evaluate_tick(
         &mut self,
         clock: &impl Clock,
+        external_daily_loss: Option<&DailyLossGuard>,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
         check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
     ) -> Result<PairStepOutcome> {
@@ -454,7 +487,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 now_ms,
                 primary: &eval_primary,
                 hedge: &hedge_book,
-                daily_loss: &self.daily_loss,
+                daily_loss: external_daily_loss.unwrap_or(&self.daily_loss),
                 primary_lease_ok: true,
                 reference_oracle_px: None,
                 regime,

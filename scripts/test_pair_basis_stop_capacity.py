@@ -136,3 +136,97 @@ class CapacityTests(unittest.TestCase):
         data3["trials"]["normal"]["attempts"][2]["weight"] = 0  # HL order
         with self.assertRaisesRegex(ValueError, "non_positive_ip_weight"):
             check_capacity(data3)
+
+    def test_hedge_before_primary_and_terminal_proof_ordering_fail_closed(self):
+        # Codex diagnostics.py counterexample: swapping slot 0 hedge before primary must fail closed.
+        data = synthetic()
+        for t in data["trials"].values():
+            first = t["attempts"][2:4]
+            self.assertEqual(first[1]["leg"], "hedge")
+            first[0]["offset_ms"] = 50
+            t["attempts"][2:4] = first[::-1]
+        report = check_capacity(data)
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+        self.assertFalse(report["live_authorized"])
+        for case in CASES:
+            self.assertIn("hedge_before_primary", report["results"][case]["gaps"])
+
+        # Hedge dispatched before primary's explicit terminal_proof_ms flags dependent_write_unverified.
+        data2 = synthetic()
+        rows = data2["trials"]["normal"]["attempts"]
+        rows[2]["terminal_proof_ms"] = 50  # slot 0 primary at 0ms, proven at 50ms
+        rows[3]["offset_ms"] = 25          # slot 0 hedge at 25ms < 50ms
+        rep2 = check_capacity(data2)
+        self.assertEqual(rep2["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("dependent_write_unverified", rep2["results"]["normal"]["gaps"])
+
+        # Multi-slice primary retry: latest terminal_proof_ms (max, not min) governs hedge safety.
+        data3 = synthetic()
+        rows3 = data3["trials"]["normal"]["attempts"]
+        rows3[2]["terminal_proof_ms"] = 20
+        rows3.insert(3, dict(offset_ms=30, kind="order", slot=0, leg="primary", venue="hl", weight=1, terminal_proof_ms=80))
+        rows3[4]["offset_ms"] = 50  # slot 0 hedge at 50ms < retry proof 80ms
+        rep3 = check_capacity(data3)
+        self.assertEqual(rep3["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("dependent_write_unverified", rep3["results"]["normal"]["gaps"])
+
+        # Arcus cancel_all (pool_units=1000) enforces 1000-unit cancel pool budget.
+        data4 = synthetic()
+        for row in data4["trials"]["normal"]["attempts"]:
+            if row["kind"] == "final_cancel" and row["venue"] == "arcus":
+                row["weight"] = 0
+                row["pool_units"] = 1000
+        data4["trials"]["normal"]["arcus_subaccount_pools"] = {
+            "cancel": {
+                "verified": True,
+                "verification_source": "exercise_pool_ledger_v1",
+                "window_ms": 60_000,
+                "limit": 1000,
+                "initial_available": 500,
+                "external_used": 0,
+            }
+        }
+        rep4 = check_capacity(data4)
+        self.assertEqual(rep4["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("subaccount_pool_limit", rep4["results"]["normal"]["gaps"])
+
+    def test_verified_arcus_pool_and_history_billing_enforce_limits(self):
+        data = synthetic()
+        for t in data["trials"].values():
+            for row in t["attempts"]:
+                if row["kind"] == "order" and row["venue"] == "arcus":
+                    row["weight"] = 0
+            t["arcus_subaccount_pools"] = {
+                "order": {
+                    "verified": True,
+                    "verification_source": "exercise_pool_ledger_v1",
+                    "window_ms": 60_000,
+                    "limit": 100,
+                    "initial_available": 100,
+                    "external_used": 0,
+                }
+            }
+        ok_rep = check_capacity(data)
+        self.assertEqual(ok_rep["status"], "TRACES_CONSISTENT")
+        self.assertFalse(ok_rep["live_authorized"])
+
+        # Exceeding subaccount order pool headroom fails closed with subaccount_pool_limit.
+        data["trials"]["normal"]["arcus_subaccount_pools"]["order"]["initial_available"] = 20
+        over_rep = check_capacity(data)
+        self.assertEqual(over_rep["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("subaccount_pool_limit", over_rep["results"]["normal"]["gaps"])
+
+        # Verified conservative history billing prices zero-weight history attempts into IP peak.
+        data_h = synthetic()
+        data_h["trials"]["normal"]["history_billing"] = {
+            "verified": True,
+            "verification_source": "exercise_history_receipts_v1",
+            "debit_timing_bound": "conservative_attempt_and_receipt",
+        }
+        data_h["trials"]["normal"]["attempts"].insert(
+            1, dict(offset_ms=-30_000, kind="external", venue="hl", weight=0, history_rows=25)
+        )
+        rep_h = check_capacity(data_h)
+        self.assertEqual(rep_h["status"], "TRACES_CONSISTENT")
+        # HL charge(25)[1] == 20 + ceil(25/20) = 22 added to peak 700 -> 722.
+        self.assertEqual(rep_h["results"]["normal"]["peak_weight"]["hl"], 722)

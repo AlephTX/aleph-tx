@@ -483,12 +483,29 @@ pub(crate) async fn verify_rh_hedge_fill<C: Clock + 'static>(
                 return Err(err);
             }
         };
-        if active_cnt == 0
-            && let Some(order) = ctx
+        let terminal_order = if active_cnt == 0 {
+            match ctx
                 .api
                 .rh_terminal_order(coi, ctx.cfg.lighter_rh_market_id)
-                .await?
-        {
+                .await
+            {
+                Ok(order) => order,
+                Err(err) => {
+                    bail_if_rate_limited(
+                        &err,
+                        None,
+                        Some(ctx.rh_budget),
+                        ctx.engine,
+                        clock.now_unix_ms(),
+                        "Lighter-RH terminal_order",
+                    )?;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(order) = terminal_order {
             let filled = rust_decimal::prelude::ToPrimitive::to_f64(&order.filled_base_amount)
                 .context("RH fill size overflow")?;
             if filled > spec.qty + 1e-12 {

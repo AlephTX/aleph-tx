@@ -14,12 +14,14 @@ import (
 
 type eventRecorder struct {
 	fills   []shm.ShmPrivateEventV2
+	created int
 	cancels int
 }
 
 func (r *eventRecorder) PushPrivateStreamLost() {}
 
 func (r *eventRecorder) PushOrderCreatedV2(uint8, uint16, uint64, int64, int64, float64, float64, bool, uint64) {
+	r.created++
 }
 func (r *eventRecorder) PushOrderCanceledV2(uint8, uint16, uint64, int64, int64, float64, uint64) {
 	r.cancels++
@@ -213,5 +215,45 @@ func TestPrivateFilledOrderDoesNotResurrectSizesAndBoundsDetails(t *testing.T) {
 	}
 	if got := len(lp.orderDetails); got > orderDetailCapacity {
 		t.Fatalf("orderDetails exceeded capacity %d: got %d", orderDetailCapacity, got)
+	}
+}
+
+func TestPrivateReconnectSnapshotReconcilesAndEvictsOrderSizes(t *testing.T) {
+	lp, r := privateForTest()
+	lp.processOrderFast(gjson.Parse(`{"market_index":0,"order_index":50,"client_order_index":500,"status":"open","price":"100","initial_base_amount":"10","remaining_base_amount":"10"}`))
+	if got := lp.orderSizes[50]; got != 10 {
+		t.Fatalf("initial remaining=%v, want 10", got)
+	}
+	// Simulate reconnect clearing stale orderSizes, then receiving authoritative snapshot
+	// showing order 50 partially filled down to remaining=4 while disconnected.
+	clear(lp.orderSizes)
+	lp.processOrderWithMode(gjson.Parse(`{"market_index":0,"order_index":50,"client_order_index":500,"status":"open","price":"100","initial_base_amount":"10","remaining_base_amount":"4"}`), true)
+	if got := lp.orderSizes[50]; got != 4 {
+		t.Fatalf("snapshot open failed to reconcile remaining=%v, want 4", got)
+	}
+	if r.created != 1 {
+		t.Fatalf("snapshot open must not duplicate OrderCreatedV2, got %d", r.created)
+	}
+
+	// Snapshot "filled" cleans up both orderSizes and orderDetails for an order filled during outage.
+	lp.processOrderWithMode(gjson.Parse(`{"market_index":0,"order_index":50,"client_order_index":500,"status":"filled","price":"100","initial_base_amount":"10","remaining_base_amount":"0"}`), true)
+	if _, ok := lp.orderSizes[50]; ok {
+		t.Fatal("snapshot filled leaked orderSizes")
+	}
+	if _, ok := lp.orderDetails[50]; ok {
+		t.Fatal("snapshot filled leaked orderDetails")
+	}
+
+	// FIFO eviction of orderDetails also evicts corresponding orderSizes so both stay bounded.
+	lp.processOrderFast(gjson.Parse(`{"market_index":0,"order_index":60,"client_order_index":600,"status":"open","price":"100","initial_base_amount":"5","remaining_base_amount":"5"}`))
+	for i := 0; i < orderDetailCapacity+32; i++ {
+		id := 20000 + i
+		lp.processOrderFast(gjson.Parse(fmt.Sprintf(`{"market_index":0,"order_index":%d,"client_order_index":%d,"status":"open","price":"100","initial_base_amount":"1","remaining_base_amount":"1"}`, id, id)))
+	}
+	if _, ok := lp.orderSizes[60]; ok {
+		t.Fatal("evicted order leaked orderSizes entry")
+	}
+	if got := len(lp.orderSizes); got > orderDetailCapacity {
+		t.Fatalf("orderSizes exceeded capacity %d: got %d", orderDetailCapacity, got)
 	}
 }

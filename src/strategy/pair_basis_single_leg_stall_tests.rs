@@ -25,6 +25,7 @@ impl PairBasisCoordinator<SimVenuePort, SimVenuePort> {
         self.step_sampled(
             &VirtualClock::new(now_ms),
             false,
+            None,
             &mut |_| Inputs { now_ms, regime, fx },
             &mut |_, _| None,
         )

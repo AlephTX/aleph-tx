@@ -174,6 +174,7 @@ func (lp *LighterPrivate) Run(ctx context.Context) error {
 }
 
 func (lp *LighterPrivate) connect(ctx context.Context) error {
+	clear(lp.orderSizes)
 	if lp.statsWriter != nil {
 		lp.statsWriter.InvalidatePosition()
 		defer lp.statsWriter.InvalidatePosition()
@@ -337,6 +338,7 @@ func (lp *LighterPrivate) trackOrderDetail(orderID uint64, detail orderDetail) {
 		if _, exists := lp.orderDetails[orderID]; !exists {
 			if evicted, ok := lp.trackedDetailIDs.AddEvicting(orderID); ok && evicted != orderID {
 				delete(lp.orderDetails, evicted)
+				delete(lp.orderSizes, evicted)
 			}
 		}
 	}
@@ -378,9 +380,16 @@ func (lp *LighterPrivate) processOrderWithMode(order gjson.Result, isSnapshot bo
 	switch status {
 	case "open":
 		if detail, ok := lp.orderDetails[orderID]; ok {
-			// Trade messages own incremental remaining accounting. Applying an
-			// open-order remaining snapshot here and subtracting its trade again
-			// would double-count a partial fill in the same WebSocket frame.
+			// On reconnect snapshots, trades in the same snapshot are skipped so
+			// refreshing remaining size here safely reconciles post-disconnect state.
+			if isSnapshot {
+				if remainingSize > 0 {
+					lp.orderSizes[orderID] = remainingSize
+				} else {
+					lp.orderSizes[orderID] = initialSize
+				}
+			}
+			// Incremental update/account_market trade messages own remaining accounting.
 			lp.orderDetails[orderID] = orderDetail{
 				clientOrderIndex: detail.clientOrderIndex,
 				orderIndex:       detail.orderIndex,
@@ -456,6 +465,8 @@ func (lp *LighterPrivate) processOrderWithMode(order gjson.Result, isSnapshot bo
 			return
 		}
 		if isSnapshot {
+			delete(lp.orderSizes, orderID)
+			delete(lp.orderDetails, orderID)
 			if lp.completedOrderIDs != nil {
 				lp.completedOrderIDs.Add(orderID)
 			}

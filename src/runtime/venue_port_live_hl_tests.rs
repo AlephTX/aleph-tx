@@ -578,4 +578,35 @@ mod recovery {
         *reply.lock().unwrap() = json!({"status":"unrecognized"});
         assert!(hl.lookup_recovery(&req, None, MARKET_ID).await.is_err());
     }
+
+    #[test]
+    fn is_hl_cancel_already_terminal_rejects_arbitrary_errors_and_non_canceled_statuses() {
+        assert!(is_hl_cancel_already_terminal(&ExecutionStatus::Canceled));
+        for terminal_reason in [
+            "Order was never placed, already canceled, or filled.",
+            "Order already filled",
+            "Already Canceled",
+        ] {
+            assert!(
+                is_hl_cancel_already_terminal(&ExecutionStatus::Rejected {
+                    reason: terminal_reason.to_owned(),
+                }),
+                "expected terminal for {terminal_reason}"
+            );
+        }
+        for non_terminal in [
+            ExecutionStatus::Rejected {
+                reason: "rate limit exceeded".to_owned(),
+            },
+            ExecutionStatus::Rejected {
+                reason: "invalid signature".to_owned(),
+            },
+            ExecutionStatus::Resting { order_id: 7 },
+        ] {
+            assert!(
+                !is_hl_cancel_already_terminal(&non_terminal),
+                "must not treat {non_terminal:?} as canceled"
+            );
+        }
+    }
 }

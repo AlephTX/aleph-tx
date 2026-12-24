@@ -264,3 +264,33 @@ fn net_beta_cap_validation_and_three_invariants() {
     assert_eq!(rep.portfolio_net_cap_blocked_entries, 3);
     assert!((rep.peak_portfolio_signed_net_abs_usd - 600.0).abs() < 1e-9);
 }
+
+#[test]
+fn missing_or_non_finite_mid_fails_closed_for_gross_cap_without_nan_peak() {
+    let cfg = Track03CapacityConfig {
+        portfolio_max_gross_notional_usd: Some(500.0),
+        ..Track03CapacityConfig::default()
+    };
+    let mut t = Track03CapacityTracker::new(Some(&cfg)).unwrap();
+    for bad_mid in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+        let mut exp = Track03PortfolioExposure::default();
+        exp.add_arm(2.0, bad_mid, 0.0, 0.0, 0.0, false);
+        assert!(exp.pos_gross_usd.is_infinite(), "bad_mid={bad_mid}");
+        assert!(exp.worst_case_usd.is_infinite(), "bad_mid={bad_mid}");
+        assert_eq!(
+            t.admit_entry_order(1_000, exp.worst_case_usd, 50.0, 0, 0),
+            Track03EntryAdmission::BlockedPortfolioCap
+        );
+    }
+    assert_eq!(
+        t.admit_entry_order(1_000, f64::NAN, 50.0, 0, 0),
+        Track03EntryAdmission::BlockedPortfolioCap
+    );
+    assert_eq!(
+        t.admit_entry_order(1_000, 100.0, f64::NAN, 0, 0),
+        Track03EntryAdmission::BlockedPortfolioCap
+    );
+    let snap = t.snapshot(0.0, 0.0);
+    assert!(snap.peak_admitted_entry_exposure_usd.is_finite());
+    assert_eq!(snap.peak_admitted_entry_exposure_usd, 0.0);
+}

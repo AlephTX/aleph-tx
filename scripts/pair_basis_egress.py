@@ -25,7 +25,7 @@ if __package__:
         inventory,
         members,
     )
-    from .pair_basis_stop_capacity import LIMIT, RESERVE
+    from .pair_basis_stop_capacity import LIMIT, RESERVE, validate_arcus_pool_proof
     from .pair_basis_stop_capture import audit_capture
 else:
     from pair_basis_egress_history import charge, summarize
@@ -35,7 +35,7 @@ else:
         inventory,
         members,
     )
-    from pair_basis_stop_capacity import LIMIT, RESERVE
+    from pair_basis_stop_capacity import LIMIT, RESERVE, validate_arcus_pool_proof
     from pair_basis_stop_capture import audit_capture
 
 FRAME = struct.Struct("!4sQQBI")
@@ -60,7 +60,7 @@ KINDS = {
 }
 ARCUS_POOLS = {12: ("order", 1), 13: ("cancel", 1), 14: ("cancel", 1000), 15: ("schedule_calls", 1)}
 ORDER_CODES = {"hl": {2}, "arcus": {6, 12}}
-COMPLETENESS_ERRORS = {"unverified_subaccount_pool", "unpriced_or_bounded"}
+COMPLETENESS_ERRORS = {"unverified_subaccount_pool", "subaccount_pool_limit", "unpriced_or_bounded"}
 WINDOW = 60_000_000_000
 
 
@@ -85,6 +85,7 @@ class Observation:
         self.start = start
         self.capacity = capacity
         self.rows: list[tuple[int, str, int, int]] = []
+        self.row_seqs: list[tuple[int, str, int, int, int]] = []
         self.last: dict[str, tuple[int, int]] = {}
         self.errors: Counter[str] = Counter()
         self.histories: dict[tuple[str, int], tuple[int, int]] = {}
@@ -126,17 +127,43 @@ class Observation:
         if code in (8, 10) and key not in self.histories:
             self.histories[key] = code, ns
         self.rows.append((ns, name, code, weight))
+        self.row_seqs.append((ns, name, seq, code, weight))
 
-    def summary(self, end: int) -> dict:
+    def summary(
+        self,
+        end: int,
+        *,
+        pool_evidence: dict | None = None,
+        list_bound_proof: dict | None = None,
+        history_evidence: dict | None = None,
+        final_start_ns: int | None = None,
+    ) -> dict:
         sources = {label: Counter() for label in self.labels.values()}
         errors = self.errors.copy()
         current = Counter()
         peak = Counter()
+        pre_final_peak = Counter()
         unresolved = Counter()
         unresolved_peak = Counter()
         pool_attempts = Counter()
+        pool_events: dict[str, list[tuple[int, int]]] = {"order": [], "cancel": [], "schedule_calls": []}
         histories: dict[str, Counter[int]] = {}
         in_window_histories = 0
+        final_start_ms = None if final_start_ns is None else final_start_ns // 1_000_000
+        list_bound_ok = (
+            isinstance(list_bound_proof, dict)
+            and list_bound_proof.get("verified") is True
+            and isinstance(list_bound_proof.get("verification_source"), str)
+            and bool(list_bound_proof["verification_source"].strip())
+            and list_bound_proof.get("worst_case_weight_included") is True
+        )
+        history_evidence_ok = (
+            isinstance(history_evidence, dict)
+            and history_evidence.get("verified") is True
+            and isinstance(history_evidence.get("verification_source"), str)
+            and bool(history_evidence["verification_source"].strip())
+            and history_evidence.get("debit_timing_bound") == "conservative_attempt_and_receipt"
+        )
         for key, (code, attempt_ns) in self.histories.items():
             if attempt_ns > end:
                 continue
@@ -149,39 +176,73 @@ class Observation:
                 continue
             histories.setdefault(KINDS[code][0], Counter())[rows] += 1
         active = deque()
-        for ns, name, code, weight in sorted(self.rows):
+        receipt_timed_charges: list[tuple[int, str, int]] = []
+        seq_rows = self.row_seqs if len(self.row_seqs) == len(self.rows) else [
+            (ns, name, 0, code, weight) for ns, name, code, weight in self.rows
+        ]
+        for ns, name, seq, code, weight in sorted(seq_rows):
             if ns > end:
                 errors["after_window"] += 1
                 continue
             venue, kind, _ = KINDS[code]
             sources[name][f"{venue}_{kind}"] += 1
+            ms = ns // 1_000_000
             if code in ARCUS_POOLS:
                 pool, units = ARCUS_POOLS[code]
                 pool_attempts[pool] += units
-                # No IP charge, but neither pool headroom nor the extra
-                # scheduled-cancel quotas are established by an attempt.
-                errors["unverified_subaccount_pool"] += 1
+                pool_events[pool].append((ms, units))
+                if pool_evidence is None:
+                    # No IP charge, but neither pool headroom nor the extra
+                    # scheduled-cancel quotas are established by an attempt.
+                    errors["unverified_subaccount_pool"] += 1
                 continue
             # Same inclusive millisecond as the stop-capacity replay.
-            ms = ns // 1_000_000
             while active and active[0][0] < ms - 60_000:
                 _, v, w = active.popleft()
                 if w is None:
                     unresolved[v] -= 1
                 else:
                     current[v] -= w
-            # A response count supplies a request total, not the instant
-            # the venue charged the post-flight weight. Keep it out of the
-            # fixed-only peak and leave the capacity audit incomplete.
-            if not weight or code == 5:
+            effective_weight: int | None = None
+            if code == 5:
+                if list_bound_ok and weight > 0:
+                    effective_weight = weight
+            elif code in (8, 10):
+                receipt = self.receipts.get((name, seq))
+                if history_evidence_ok and receipt is not None and receipt[0] <= end:
+                    upper = charge(venue, receipt[1])[1]
+                    effective_weight = upper
+                    receipt_timed_charges.append((receipt[0] // 1_000_000, venue, upper))
+            elif weight:
+                effective_weight = weight
+            if effective_weight is None:
                 errors["unpriced_or_bounded"] += 1
                 active.append((ms, venue, None))
                 unresolved[venue] += 1
                 unresolved_peak[venue] = max(unresolved_peak[venue], unresolved[venue])
             else:
-                active.append((ms, venue, weight))
-                current[venue] += weight
+                active.append((ms, venue, effective_weight))
+                current[venue] += effective_weight
                 peak[venue] = max(peak[venue], current[venue])
+                if final_start_ms is None or ms < final_start_ms:
+                    pre_final_peak[venue] = max(pre_final_peak[venue], current[venue])
+                if code not in (8, 10):
+                    receipt_timed_charges.append((ms, venue, effective_weight))
+        if pool_evidence is not None:
+            for pool_gap in validate_arcus_pool_proof(pool_evidence, pool_events):
+                errors[pool_gap] += 1
+        if history_evidence_ok and receipt_timed_charges:
+            r_active = deque()
+            r_cur = Counter()
+            for r_ms, r_venue, r_w in sorted(receipt_timed_charges):
+                while r_active and r_active[0][0] < r_ms - 60_000:
+                    _, rv, rw = r_active.popleft()
+                    r_cur[rv] -= rw
+                r_active.append((r_ms, r_venue, r_w))
+                r_cur[r_venue] += r_w
+                peak[r_venue] = max(peak[r_venue], r_cur[r_venue])
+                if final_start_ms is None or r_ms < final_start_ms:
+                    pre_final_peak[r_venue] = max(pre_final_peak[r_venue], r_cur[r_venue])
         if end - self.start < WINDOW:
             errors["short_window"] += 1
         return dict(schema="pair_basis_egress_v1", duration_ms=(end - self.start) // 1_000_000,
@@ -193,6 +254,7 @@ class Observation:
                     unresolved_attempts_peak_60s=dict(unresolved_peak),
                     limit_exceeded_by_fixed_only=[v for v in LIMIT if peak[v] > LIMIT[v]],
                     reserve_exceeded_by_fixed_only=[v for v in LIMIT if peak[v] > LIMIT[v] - RESERVE[v]],
+                    reserve_exceeded_pre_final=[v for v in LIMIT if pre_final_peak[v] > LIMIT[v] - RESERVE[v]],
                     no_frames=sorted(name for name, counts in sources.items() if not counts),
                     shared_ip_complete=False, attempts_complete=False,
                     status="INCOMPLETE_EVIDENCE", live_authorized=False)
@@ -252,11 +314,37 @@ def audit_observations(capture: dict, sources: dict[str, int],
                 gaps.add("short_observation")
             if set(obs.labels.values()) != set(sources):
                 gaps.add("observation_roster")
-            for err_key in obs.summary(finish)["errors"]:
+            final_ns_list = [
+                row["ns"]
+                for s in trial["streams"]
+                if s["source"] == 0
+                for row in s["events"]
+                if row["kind"] in ("final_cancel", "final_verify") and start <= row["ns"] <= end
+            ]
+            first_final_ns = min(final_ns_list) if final_ns_list else None
+            obs_summary = obs.summary(
+                finish,
+                pool_evidence=trial.get("arcus_subaccount_pools"),
+                list_bound_proof=trial.get("list_bound_proof"),
+                history_evidence=trial.get("history_billing"),
+                final_start_ns=first_final_ns,
+            )
+            for err_key in obs_summary["errors"]:
                 if err_key in COMPLETENESS_ERRORS:
                     gaps.add(err_key)
                 else:
                     gaps.add("incomplete_meter")
+            if obs_summary["limit_exceeded_by_fixed_only"]:
+                gaps.add("shared_limit")
+            if obs_summary["reserve_exceeded_pre_final"]:
+                gaps.add("sweep_reserve")
+            if trial.get("lifecycle_proofs") is not None:
+                proofs = trial["lifecycle_proofs"]
+                for name, src_id in sources.items():
+                    proof = proofs.get(src_id, proofs.get(str(src_id))) if isinstance(proofs, dict) else None
+                    observed_last = obs.last.get(name, (0, 0))[0]
+                    if not isinstance(proof, dict) or proof.get("end_seq") != observed_last:
+                        gaps.add("lifecycle_unverified")
             if any(sources.get(name) == 0 and end < ns <= finish for ns, name, _, _ in obs.rows):
                 gaps.add("late_runner_attempt")
             expected = Counter((s["source"], row["ns"], row["venue"], row["weight"])
@@ -264,6 +352,50 @@ def audit_observations(capture: dict, sources: dict[str, int],
             received = Counter((sources.get(name), ns, KINDS[code][0], weight)
                                for ns, name, code, weight in obs.rows if start <= ns <= end)
             if expected != received:
+                gaps.add("attempt_mismatch")
+            # Cross-check history row counts in trial streams against wire AE42 receipts
+            # whenever history_billing, history_rows, or AE42 receipts are present.
+            expected_history = Counter(
+                (s["source"], row["ns"], row["venue"], row["history_rows"])
+                for s in trial["streams"]
+                for row in s["events"]
+                if start <= row["ns"] <= end and "history_rows" in row
+            )
+            seq_rows = obs.row_seqs if len(obs.row_seqs) == len(obs.rows) else []
+            wire_history_attempts = [
+                (ns, name, seq, code)
+                for ns, name, seq, code, _ in seq_rows
+                if start <= ns <= end and code in (8, 10)
+            ]
+            received_history = Counter(
+                (sources.get(name), ns, KINDS[code][0], obs.receipts[(name, seq)][1])
+                for ns, name, seq, code in wire_history_attempts
+                if (name, seq) in obs.receipts and obs.receipts[(name, seq)][0] <= finish
+            )
+            if (
+                expected_history
+                or received_history
+                or (trial.get("history_billing") is not None and wire_history_attempts)
+            ):
+                if (
+                    sum(received_history.values()) != len(wire_history_attempts)
+                    or expected_history != received_history
+                ):
+                    gaps.add("attempt_mismatch")
+            # Cross-check explicit Arcus subaccount pool units against wire pool codes (1 vs 1000).
+            expected_pool_units = Counter(
+                (s["source"], row["ns"], row.get("pool_units", 1))
+                for s in trial["streams"]
+                for row in s["events"]
+                if start <= row["ns"] <= end and row["venue"] == "arcus" and row["weight"] == 0
+                and row["kind"] in ("order", "final_cancel")
+            )
+            received_pool_units = Counter(
+                (sources.get(name), ns, ARCUS_POOLS[code][1])
+                for ns, name, _seq, code, _w in seq_rows
+                if start <= ns <= end and code in ARCUS_POOLS
+            )
+            if (expected_pool_units or received_pool_units) and expected_pool_units != received_pool_units:
                 gaps.add("attempt_mismatch")
             order_frames = Counter(
                 (ns, KINDS[code][0], weight)

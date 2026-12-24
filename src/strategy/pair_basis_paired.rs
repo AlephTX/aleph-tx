@@ -546,13 +546,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "unwind_uncertain",
                     )
                     .await;
-                let (post_unwind_ms, u_filled, u_avg_px, u_err, u_halt) = match unwind_out {
+                let (post_unwind_ms, u_filled, u_avg_px, u_slices, u_err, u_halt) = match unwind_out
+                {
                     Ok(out) => {
-                        let (ms, f, px, halt) = out.into_parts(rec_leg);
-                        (ms, f, px, None, halt)
+                        let (ms, f, px, sl, halt) = out.into_parts_with_slices(rec_leg);
+                        (ms, f, px, sl, None, halt)
                     }
                     Err((err, filled, avg_px, post_ms)) => {
-                        (post_ms, filled, avg_px, Some(err), None)
+                        (post_ms, filled, avg_px, Vec::new(), Some(err), None)
                     }
                 };
                 latest_ms = post_unwind_ms;
@@ -587,6 +588,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         u_avg_px,
                     );
                     second_filled += orphan_unwound;
+                    second_slices.extend(u_slices);
                 } else {
                     first_leg_unwound = orphan_unwound;
                 }

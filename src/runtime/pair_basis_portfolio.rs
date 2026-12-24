@@ -121,10 +121,13 @@ pub struct PortfolioLiveSlotReport {
 pub struct PortfolioLiveSessionReport {
     pub portfolio_id: String,
     pub dry_run: bool,
+    pub expected_pair_count: usize,
     pub pair_count: usize,
+    pub session_started: bool,
     pub portfolio_max_notional_usd: f64,
     pub stop_reason: String,
     pub all_clean_shutdown_verified: bool,
+    pub full_portfolio_flat_verified: bool,
     pub pairs: Vec<PortfolioLiveSlotReport>,
 }
 
@@ -288,7 +291,8 @@ where
     let today = utc_day_from_ms(start_ms);
     let mut telemetry =
         telemetry::PortfolioTelemetry::prepare_from_slots(&safe_portfolio, start_ms, &slots);
-    let mut ready = Vec::with_capacity(slots.len());
+    let expected_pair_count = slots.len();
+    let mut ready = Vec::with_capacity(expected_pair_count);
     let mut portfolio_dl_limit_pct = f64::INFINITY;
     let account_fence = Instant::now();
     for (cfg, primary, hedge) in slots {
@@ -320,18 +324,22 @@ where
                 metrics: PairBasisMetrics::default(),
             })
             .collect();
+        let full_flat = expected_pair_count > 0 && pairs.len() == expected_pair_count;
         return Ok(PortfolioLiveSessionReport {
             portfolio_id: portfolio_id.to_owned(),
             dry_run: !any_live,
+            expected_pair_count,
             pair_count: pairs.len(),
+            session_started: false,
             portfolio_max_notional_usd,
             stop_reason: if shutdown.is_triggered() {
-                "shutdown_signal"
+                "startup_cancelled_shutdown"
             } else {
-                "drain_flat_complete"
+                "startup_cancelled_drain"
             }
             .to_owned(),
-            all_clean_shutdown_verified: true,
+            all_clean_shutdown_verified: false,
+            full_portfolio_flat_verified: full_flat,
             pairs,
         });
     }
@@ -498,7 +506,12 @@ where
             };
             coords[idx].set_passive_reconcile_at(Some(due.into()));
             let step = coords[idx]
-                .step_live_with_valuation(&SystemClock, &mut fx_provider, blocked)
+                .step_live_with_valuation_and_daily_loss(
+                    &SystemClock,
+                    &mut fx_provider,
+                    Some(&portfolio_daily_loss),
+                    blocked,
+                )
                 .await;
             let truncated = coords[idx].finish_passive_checkpoint();
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
@@ -676,15 +689,18 @@ where
         Some(&telemetry),
     )
     .await;
-    let all_clean = unverified_errs.is_empty();
+    let all_clean = unverified_errs.is_empty() && slot_reports.len() == expected_pair_count;
     telemetry.finish(&coords).await;
     let report = PortfolioLiveSessionReport {
         portfolio_id: portfolio_id.to_owned(),
         dry_run: !any_live,
+        expected_pair_count,
         pair_count: slot_reports.len(),
+        session_started: true,
         portfolio_max_notional_usd,
         stop_reason,
         all_clean_shutdown_verified: all_clean,
+        full_portfolio_flat_verified: all_clean,
         pairs: slot_reports,
     };
     if !all_clean {

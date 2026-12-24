@@ -652,8 +652,15 @@ def ship_public_bronze(
     pending_bytes: list[int] = []
     available_bytes = 0
     retry_until = 0
+    lock_root = (
+        resolved_root.parent
+        if resolved_root.name in ("bulk", "crypto", "rwa")
+        and resolved_root.parent != resolved_root
+        and not resolved_root.parent.is_symlink()
+        else resolved_root
+    )
     with contextlib.ExitStack() as stack:
-        lock_fh = stack.enter_context((resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8"))
+        lock_fh = stack.enter_context((lock_root / ".flywheel_public.lock").open("a+", encoding="utf-8"))
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         progress = (
             _PublicProgress(resolved_root) if collector_region == "tokyo" and split_role == "selection_dev" else None
@@ -766,6 +773,17 @@ def ship_public_bronze(
                 if not cap_path.exists():
                     continue
                 raise
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if not drive_handoff:
+                    raise
+                upload_failures.add(cap_path)
+                try:
+                    pending_backups[cap_path] = cap_path.stat().st_size
+                except OSError:
+                    pass
+                print(json.dumps({"event": "drive_handoff_failed", "capture": cap_path.name,
+                                  "reason": type(error).__name__}), file=sys.stderr, flush=True)
+                continue
 
             sealed.append(cap_path.name)
             if remote_base:
@@ -802,11 +820,11 @@ def ship_public_bronze(
                         upload_failures.add(cap_path)
                         pending_backups[cap_path] = manifest["capture_bytes"]
                         continue
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                         print(json.dumps({"event": "drive_handoff_failed", "capture": cap_path.name,
                                           "reason": type(error).__name__}), file=sys.stderr, flush=True)
                         upload_failures.add(cap_path)
-                        pending_backups[cap_path] = manifest["capture_bytes"]
+                        pending_backups[cap_path] = int(manifest.get("capture_bytes") or 0)
                         continue
                     if consecutive:
                         backoff_path.unlink(missing_ok=True)
@@ -844,22 +862,31 @@ def ship_public_bronze(
 
                 # A Mac Drive receipt or an earlier rclone directory can attest to
                 # the archived bytes without identifying today's configured path.
-                stored = json.loads(reject_unsafe_path(receipt_path).read_text(encoding="utf-8"))
-                uri = verified_bronze_receipt_uri(stored, manifest["capture_sha256"], manifest["capture_bytes"])
-                if uri is None:
-                    raise ValueError(f"upload receipt does not verify the sealed capture: {cap_path.name}")
-                if drive_handoff:
-                    manifest_digest, _ = digest_unchanged(manifest_path)
-                    if not _matches_drive_handoff(
-                        stored, capture=cap_path, manifest=manifest, manifest_digest=manifest_digest,
-                        remote_base=remote_base,
-                    ):
-                        raise ValueError(f"Drive completion does not verify the sealed capture: {cap_path.name}")
-                    legacy = cap_path.with_name(f"{cap_path.name}.upload_receipt.json")
-                    try:
-                        write_immutable_json(legacy, stored)
-                    except FileExistsError:
-                        pass
+                try:
+                    stored = json.loads(reject_unsafe_path(receipt_path).read_text(encoding="utf-8"))
+                    uri = verified_bronze_receipt_uri(stored, manifest["capture_sha256"], manifest["capture_bytes"])
+                    if uri is None:
+                        raise ValueError(f"upload receipt does not verify the sealed capture: {cap_path.name}")
+                    if drive_handoff:
+                        manifest_digest, _ = digest_unchanged(manifest_path)
+                        if not _matches_drive_handoff(
+                            stored, capture=cap_path, manifest=manifest, manifest_digest=manifest_digest,
+                            remote_base=remote_base,
+                        ):
+                            raise ValueError(f"Drive completion does not verify the sealed capture: {cap_path.name}")
+                        legacy = cap_path.with_name(f"{cap_path.name}.upload_receipt.json")
+                        try:
+                            write_immutable_json(legacy, stored)
+                        except FileExistsError:
+                            pass
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    if not drive_handoff:
+                        raise
+                    upload_failures.add(cap_path)
+                    pending_backups[cap_path] = int(manifest.get("capture_bytes") or 0)
+                    print(json.dumps({"event": "drive_handoff_failed", "capture": cap_path.name,
+                                      "reason": type(error).__name__}), file=sys.stderr, flush=True)
+                    continue
                 matches_destination = uri == f"rclone://{remote_cap}"
                 shipped.append(
                     {
@@ -891,6 +918,17 @@ def ship_public_bronze(
                 if not cap_path.exists():
                     continue
                 raise
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if not drive_handoff:
+                    raise
+                upload_failures.add(cap_path)
+                try:
+                    pending_backups[cap_path] = cap_path.stat().st_size
+                except OSError:
+                    pass
+                print(json.dumps({"event": "drive_handoff_failed", "capture": cap_path.name,
+                                  "reason": type(error).__name__}), file=sys.stderr, flush=True)
+                continue
 
         if eviction_candidates and under_pressure():
             for cap_path in _previously_backed_eviction_order(
