@@ -667,7 +667,7 @@ func captureWithOptions(ctx context.Context, sources []subscription, out syncWri
 		}
 		defer func() {
 			if pLog != nil && !pLog.closed {
-				_ = pLog.Close()
+				_ = pLog.Abort()
 			}
 		}()
 	}

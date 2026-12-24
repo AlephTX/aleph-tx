@@ -19,7 +19,6 @@ import (
 	"github.com/AlephTX/aleph-tx/feeder/internal/wsutil"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 // Arcus connects to the Arcus WebSocket (wss://api.arcus.xyz/v1/ws). The
@@ -487,38 +486,47 @@ var arcusEnvelopePool = sync.Pool{
 // Sequence watermarks are per connection (reset on reconnect); timestamp
 // watermarks persist so a reconnect never republishes an older quote.
 type arcusSymbolState struct {
-	bboSeq    uint64
-	bboTsUs   int64
-	depthSeq  uint64
-	depthTsUs int64
+	bboSeq          uint64
+	bboTsUs         int64
+	bboLive         bool
+	bboAllowEqual   bool
+	depthSeq        uint64
+	depthTsUs       int64
+	depthLive       bool
+	depthAllowEqual bool
 }
 
 const minArcusUnixMicro int64 = 1_000_000_000_000_000
 
-// arcusFresh reports whether an update is strictly newer than the watermark.
-// Once a sequence watermark is established (lastSeq > 0), globalSequenceId is
-// authoritative (preventing missing/zero-sequence frames from bypassing it) and
-// the timestamp must not regress because the SHM matrix drops older timestamps.
-// Without sequence evidence the timestamp must strictly advance.
-func arcusFresh(lastSeq uint64, lastTsUs int64, seq uint64, tsUs int64) bool {
+// arcusFresh reports whether an update is strictly newer than the watermark, or
+// restores a previously live quote at the exact same timestamp on initial post-reconnect
+// snapshot (when lastSeq == 0 and allowEqual == true).
+func arcusFresh(lastSeq uint64, lastTsUs int64, allowEqual bool, seq uint64, tsUs int64) bool {
 	if lastSeq > 0 {
 		return seq > lastSeq && tsUs >= lastTsUs
+	}
+	if allowEqual {
+		return tsUs >= lastTsUs
 	}
 	return tsUs > lastTsUs
 }
 
-func (st *arcusSymbolState) markBBO(seq uint64, tsUs int64) {
+func (st *arcusSymbolState) markBBO(seq uint64, tsUs int64, live bool) {
 	if seq > 0 {
 		st.bboSeq = seq
 	}
 	st.bboTsUs = max(st.bboTsUs, tsUs)
+	st.bboLive = live
+	st.bboAllowEqual = false
 }
 
-func (st *arcusSymbolState) markDepth(seq uint64, tsUs int64) {
+func (st *arcusSymbolState) markDepth(seq uint64, tsUs int64, live bool) {
 	if seq > 0 {
 		st.depthSeq = seq
 	}
 	st.depthTsUs = max(st.depthTsUs, tsUs)
+	st.depthLive = live
+	st.depthAllowEqual = false
 }
 
 func (a *Arcus) Run(ctx context.Context) error {
@@ -640,17 +648,26 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 		return err
 	}
 
-	// Sequence numbers are only compared within one connection.
+	// Sequence numbers are only compared within one connection. Allow a previously
+	// live quote to be restored at the exact same venue timestamp after reconnect.
 	for symID, st := range states {
 		st.bboSeq = 0
 		st.depthSeq = 0
+		if st.bboLive {
+			st.bboAllowEqual = true
+			st.bboLive = false
+		}
+		if st.depthLive {
+			st.depthAllowEqual = true
+			st.depthLive = false
+		}
 		states[symID] = st
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
 
-	c, _, err := websocket.Dial(connCtx, a.cfg.WSURL, nil)
+	c, _, err := wsutil.Dial(connCtx, a.cfg.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -660,7 +677,7 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 	log.Printf("arcus: connected to %s", a.cfg.WSURL)
 
 	for _, sub := range subs {
-		if err := wsjson.Write(connCtx, c, sub); err != nil {
+		if err := wsutil.WriteJSON(connCtx, c, sub); err != nil {
 			return fmt.Errorf("subscribe %s %s: %w", sub.Channel, sub.ID, err)
 		}
 	}
@@ -812,8 +829,8 @@ func (a *Arcus) handleMessage(raw []byte, now time.Time, states map[uint16]arcus
 	}
 	st := states[symID]
 	seq := env.Contents.GlobalSequenceID
-	bboFresh := arcusFresh(st.bboSeq, st.bboTsUs, seq, tsUs)
-	depthFresh := isL2 && arcusFresh(st.depthSeq, st.depthTsUs, seq, tsUs)
+	bboFresh := arcusFresh(st.bboSeq, st.bboTsUs, st.bboAllowEqual, seq, tsUs)
+	depthFresh := isL2 && arcusFresh(st.depthSeq, st.depthTsUs, st.depthAllowEqual, seq, tsUs)
 	if !bboFresh && !depthFresh {
 		return nil
 	}
@@ -838,27 +855,36 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		// alongside invalidateBook so later stale l2 snapshots cannot resurrect
 		// either the previous quote or pre-invalidation depth.
 		a.invalidateBook(symID)
-		st.markBBO(seq, tsUs)
-		st.markDepth(seq, tsUs)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
 		return nil
 	}
 	if !bid.valid {
 		a.invalidateBook(symID)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
+		states[symID] = *st
 		return fmt.Errorf("market %s: malformed bbo bid", string(env.ID))
 	}
 	if !ask.valid {
 		a.invalidateBook(symID)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
+		states[symID] = *st
 		return fmt.Errorf("market %s: malformed bbo ask", string(env.ID))
 	}
 	if bid.price >= ask.price {
 		a.invalidateBook(symID)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
+		states[symID] = *st
 		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
 	}
 	if a.matrix != nil {
 		a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, uint64(tsUs)*1_000, receiptNs, bid.price, bid.size, ask.price, ask.size)
 	}
-	st.markBBO(seq, tsUs)
+	st.markBBO(seq, tsUs, true)
 	states[symID] = *st
 	return nil
 }
@@ -869,11 +895,11 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		// snapshot must not clear a newer bbo.
 		if bboFresh {
 			a.invalidateBBO(symID)
-			st.markBBO(seq, tsUs)
+			st.markBBO(seq, tsUs, false)
 		}
 		if depthFresh {
 			a.invalidateDepth(symID)
-			st.markDepth(seq, tsUs)
+			st.markDepth(seq, tsUs, false)
 		}
 		states[symID] = *st
 		return nil
@@ -881,10 +907,16 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 
 	if !env.Contents.Bids.valid {
 		a.invalidateBook(symID)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
+		states[symID] = *st
 		return fmt.Errorf("market %s: malformed bid ladder", string(env.ID))
 	}
 	if !env.Contents.Asks.valid {
 		a.invalidateBook(symID)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
+		states[symID] = *st
 		return fmt.Errorf("market %s: malformed ask ladder", string(env.ID))
 	}
 
@@ -894,6 +926,9 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 	askCount := env.Contents.Asks.count
 	if bidCount == 0 || askCount == 0 || bids[0].Price >= asks[0].Price {
 		a.invalidateBook(symID)
+		st.markBBO(seq, tsUs, false)
+		st.markDepth(seq, tsUs, false)
+		states[symID] = *st
 		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
 	}
 
@@ -902,13 +937,13 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		if a.matrix != nil {
 			a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, tsNs, receiptNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 		}
-		st.markBBO(seq, tsUs)
+		st.markBBO(seq, tsUs, true)
 	}
 	if depthFresh {
 		if a.depthWriter != nil {
 			a.depthWriter.WriteDepth(symID, ExchangeArcus, tsNs, bids, asks)
 		}
-		st.markDepth(seq, tsUs)
+		st.markDepth(seq, tsUs, true)
 	}
 	states[symID] = *st
 	return nil

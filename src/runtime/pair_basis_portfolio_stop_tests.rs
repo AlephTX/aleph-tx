@@ -534,3 +534,79 @@ async fn urgent_reservice_preserves_visited_for_trailing_slots() -> Result<()> {
     assert_eq!(*wire_order.lock().unwrap(), vec![0, 1, 2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn flat_shutdown_retries_final_sweep_after_initial_capped_timeout() {
+    struct RetrySweepPort {
+        sim: SimVenuePort,
+        cancel_calls: Arc<AtomicUsize>,
+        first_err: String,
+    }
+    #[async_trait]
+    impl VenuePort for RetrySweepPort {
+        fn spec(&self) -> &VenueMarketSpec {
+            self.sim.spec()
+        }
+        async fn fetch_book(&self, ms: u64) -> Result<NormalizedLegBook> {
+            self.sim.fetch_book(ms).await
+        }
+        async fn fetch_account(&self, ms: u64) -> Result<VenueAccountState> {
+            self.sim.fetch_account(ms).await
+        }
+        async fn fetch_account_since(&self, ms: u64, _f: Instant) -> Result<VenueAccountState> {
+            self.sim.fetch_account(ms).await
+        }
+        async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
+            self.sim.submit_order(req).await
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            if self.cancel_calls.fetch_add(1, Ordering::SeqCst) == 0 && !self.first_err.is_empty() {
+                bail!("{}", self.first_err);
+            }
+            Ok(0)
+        }
+        async fn cancel_all_since(&self, _ms: u64, _f: Instant) -> Result<usize> {
+            self.cancel_all().await
+        }
+    }
+
+    for (primary_venue, first_err, expect_retry_ok) in [
+        (VenueKind::Arcus, "shutdown round deadline", true),
+        (VenueKind::Arcus, "HTTP 429 Too Many Requests", false),
+        (VenueKind::Bulk, "HTTP 429 Too Many Requests", false),
+    ] {
+        use crate::strategy::pair_basis::test_support::{test_cfg, test_spec};
+        let p_spec = test_spec(primary_venue, "NVDA-USD");
+        let h_spec = test_spec(VenueKind::TradeXyz, "xyz:NVDA");
+        let p_calls = Arc::new(AtomicUsize::new(0));
+        let h_calls = Arc::new(AtomicUsize::new(0));
+        let p_port = RetrySweepPort {
+            sim: SimVenuePort::new(p_spec.clone(), 500.0).unwrap(),
+            cancel_calls: Arc::clone(&p_calls),
+            first_err: first_err.to_owned(),
+        };
+        let h_port = RetrySweepPort {
+            sim: SimVenuePort::new(h_spec.clone(), 500.0).unwrap(),
+            cancel_calls: Arc::clone(&h_calls),
+            first_err: String::new(),
+        };
+        let mut cfg = test_cfg("retry_flat_slot", p_spec, h_spec);
+        cfg.dry_run = false;
+        let coord = PairBasisCoordinator::new(cfg, p_port, h_port, 1_000.0, 20_000, None).unwrap();
+        let mut coords = vec![coord];
+        let (reports, errs) = reconcile::shutdown_and_verify_portfolio_since(
+            &mut coords,
+            None,
+            || T0 + 10,
+            Instant::now(),
+            None,
+        )
+        .await;
+        assert_eq!(errs.is_empty(), expect_retry_ok, "err={first_err} {errs:?}");
+        assert_eq!(reports[0].clean_shutdown_verified, expect_retry_ok);
+        assert_eq!(
+            p_calls.load(Ordering::SeqCst),
+            if expect_retry_ok { 2 } else { 1 }
+        );
+    }
+}

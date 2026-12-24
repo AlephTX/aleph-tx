@@ -278,12 +278,14 @@ def evaluate(status, summary, now_ms):
 
     unit_sessions = (summary or {}).get("unit_sessions")
     if isinstance(unit_sessions, dict):
+        emitted_missing = set()
         for unit, entry in unit_sessions.items():
             if isinstance(entry, dict) and services.get(unit, {}).get("ActiveState") == "active":
                 status_name = entry.get("telemetry_status")
                 if status_name == "unwired":
                     alerts.append(_alert(f"telemetry_unwired_{unit}", WARNING, f"{unit} 正在运行，缺少策略会话遥测"))
                 elif status_name == "awaiting_session" or (entry.get("session") or {}).get("stopped_ms"):
+                    emitted_missing.add(unit)
                     alerts.append(_alert(f"telemetry_session_missing_{unit}", WARNING,
                                          f"{unit} 正在运行，尚未收到本次运行的策略会话"))
         unit_specs = (
@@ -299,6 +301,18 @@ def evaluate(status, summary, now_ms):
         for unit, unit_active, prefix, primary_venue, include_quota in unit_specs:
             entry = unit_sessions.get(unit)
             if not entry:
+                if (
+                    unit_active
+                    and unit not in emitted_missing
+                    and unit in (
+                        "aleph-tx-arcus-xyz",
+                        "aleph-tx-pair-basis",
+                        "aleph-tx-arcus-core-mu",
+                        "aleph-tx-xyz-lighter",
+                    )
+                ):
+                    alerts.append(_alert(f"telemetry_session_missing_{unit}", WARNING,
+                                         f"{unit} 正在运行，尚未收到本次运行的策略会话"))
                 continue
             _evaluate_session_alerts(
                 alerts,
@@ -324,6 +338,15 @@ def evaluate(status, summary, now_ms):
     hold_keys = set()
     observed_targets = {}
     status_dict = status or {}
+    ingest_health = status_dict.get("ingest_health")
+    if isinstance(ingest_health, dict):
+        unreadable = ingest_health.get("unreadable_files")
+        if isinstance(unreadable, int) and not isinstance(unreadable, bool) and unreadable > 0:
+            alerts.append(_alert(
+                "telemetry_unreadable_files",
+                WARNING,
+                f"遥测目录存在 {unreadable} 个无法读取的 .jsonl 文件，请检查属主与权限",
+            ))
     _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, status_dict.get("accounts"))
 
     if "disk" in status_dict:

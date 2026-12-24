@@ -2,6 +2,7 @@ package wsutil
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,5 +51,30 @@ func TestKeepaliveSendsApplicationHeartbeatAndClosesStalledPeer(t *testing.T) {
 		}
 	default:
 		t.Fatal("peer never received the application heartbeat")
+	}
+}
+
+func TestDialHonorsBoundedDeadlineOnStalledPeer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			defer conn.Close()
+			time.Sleep(2 * time.Second)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err = Dial(ctx, "ws://"+ln.Addr().String(), nil)
+	if err == nil {
+		t.Fatal("expected dial timeout against stalled peer")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("dial did not respect deadline: elapsed %v", time.Since(start))
 	}
 }

@@ -539,7 +539,7 @@ func (b *Binance) connect(ctx context.Context) error {
 		return err
 	}
 
-	c, _, err := websocket.Dial(ctx, wsURL, nil)
+	c, _, err := wsutil.Dial(ctx, wsURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}

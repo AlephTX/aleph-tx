@@ -111,6 +111,32 @@ impl ShutdownLatch {
         self.triggered.load(Ordering::Acquire)
     }
 
+    /// Await `fut`, returning `None` promptly if any latch in `cancels` triggers first.
+    pub async fn run_cancelable<F, T>(cancels: &[&Self], fut: F) -> Option<T>
+    where
+        F: Future<Output = T>,
+    {
+        if cancels.iter().any(|l| l.is_triggered()) {
+            return None;
+        }
+        if cancels.is_empty() {
+            return Some(fut.await);
+        }
+        let wait_cancel = async {
+            loop {
+                if cancels.iter().any(|l| l.is_triggered()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = wait_cancel => None,
+            out = fut => Some(out),
+        }
+    }
+
     /// Clone the underlying atomic flag for legacy loops taking `Arc<AtomicBool>`.
     #[must_use]
     pub fn flag(&self) -> Arc<AtomicBool> {

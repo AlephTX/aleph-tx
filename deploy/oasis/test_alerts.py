@@ -859,6 +859,9 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
             "aleph-tx-live.service",
             "aleph-tx-monitor.service",
             "aleph-tx-arcus-xyz.service",
+            "aleph-tx-pair-basis.service",
+            "aleph-tx-feeder.service",
+            "aleph-tx-flywheel.service",
         ):
             src = (oasis_dir / unit).read_text(encoding="utf-8")
             self.assertIn("OnFailure=aleph-tx-alert@%n.service", src, msg=unit)
@@ -1077,6 +1080,21 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
                 monitor.alert_loop(mock.Mock(), Alerter(""), None, hb)
         self.assertEqual(passes[0], 2)
         self.assertEqual(pings, ["ping"])
+
+    def test_missing_session_for_active_basis_units_and_unreadable_telemetry_alert(self):
+        st = {
+            "services": {
+                "aleph-tx-feeder": {"ActiveState": "active"},
+                "aleph-tx-pair-basis": {"ActiveState": "active"},
+                "aleph-tx-arcus-xyz": {"ActiveState": "active"},
+            },
+            "markets": [],
+            "ingest_health": {"corrupt_lines": 0, "truncated_files": 0, "unreadable_files": 2},
+        }
+        got = keys(evaluate(st, {"unit_sessions": {}}, NOW))
+        self.assertIn("telemetry_session_missing_aleph-tx-pair-basis", got)
+        self.assertIn("telemetry_session_missing_aleph-tx-arcus-xyz", got)
+        self.assertIn("telemetry_unreadable_files", got)
 
 
 if __name__ == "__main__":

@@ -453,7 +453,9 @@ class TelemetryStore:
         self.source_dir = Path(source_dir)
         self.corrupt_lines = 0
         self.truncated_files = 0
+        self.unreadable_files = 0
         self._truncated_marks: dict[str, tuple[int, int, int]] = {}
+        self._unreadable_marks: dict[str, tuple[int, str]] = {}
         self._queue_holds: dict[str, tuple[int, int] | None] = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -496,6 +498,7 @@ class TelemetryStore:
             except OSError as exc:
                 # A failed probe is not evidence that an EOF checkpoint is safe.
                 self._queue_holds[name] = None
+                self._mark_unreadable(name, exc)
                 logging.getLogger(__name__).warning("Cannot check %s history: %s", name, type(exc).__name__)
             self.db.execute("INSERT INTO held_history VALUES (?)", (path.stem,))
 
@@ -552,13 +555,24 @@ class TelemetryStore:
             self.db.execute("ROLLBACK")
             raise
 
+    def _mark_unreadable(self, filename: str, exc: OSError) -> None:
+        mark = (int(exc.errno or 0), type(exc).__name__)
+        if self._unreadable_marks.get(filename) != mark:
+            self._unreadable_marks[filename] = mark
+            self.unreadable_files += 1
+            logging.getLogger(__name__).warning("Telemetry file %s unreadable: %s", filename, type(exc).__name__)
+
     @locked
     def ingest_health(self):
         """Return cumulative ingest anomaly counters observed by this store."""
-        return {
+        health = {
             "corrupt_lines": self.corrupt_lines,
             "truncated_files": self.truncated_files,
         }
+        if self.unreadable_files or self._unreadable_marks:
+            health["unreadable_files"] = len(self._unreadable_marks)
+            health["unreadable_errors"] = self.unreadable_files
+        return health
 
     # ── ingest ──────────────────────────────────────────────────────────
     @locked
@@ -568,8 +582,13 @@ class TelemetryStore:
         if not self.source_dir.is_dir():
             return 0
         paths = sorted(self.source_dir.glob("*.jsonl"))
+        path_names = {p.name for p in paths}
         if self._queue_holds:
-            self._queue_holds = {p.name: self._queue_holds[p.name] for p in paths if p.name in self._queue_holds}
+            self._queue_holds = {name: hold for name, hold in self._queue_holds.items() if name in path_names}
+        if self._unreadable_marks:
+            self._unreadable_marks = {
+                name: mark for name, mark in self._unreadable_marks.items() if name in path_names
+            }
         for path in paths:
             if (path.name in self._queue_holds and self._queue_holds[path.name] is None) or not path.is_file():
                 continue
@@ -589,7 +608,12 @@ class TelemetryStore:
                 handle.seek(pos)
                 records = _read_record_batch(handle, max_bytes, end)
         except FileNotFoundError:
+            self._unreadable_marks.pop(path.name, None)
             return
+        except OSError as exc:
+            self._mark_unreadable(path.name, exc)
+            return
+        self._unreadable_marks.pop(path.name, None)
         if not records:
             return
         self.db.execute("BEGIN IMMEDIATE")
@@ -650,6 +674,7 @@ class TelemetryStore:
             with path.open("rb") as handle:
                 stat = os.fstat(handle.fileno())
                 if stat.st_size < offset:
+                    self._unreadable_marks.pop(path.name, None)
                     mark = (stat.st_ino, stat.st_size, offset)
                     if self._truncated_marks.get(path.name) != mark:
                         self._truncated_marks[path.name] = mark
@@ -659,13 +684,20 @@ class TelemetryStore:
                 # The source is append-only. Retry an unsupported Queue record only
                 # on restore, an explicit cursor change or a fresh reader.
                 if self._queue_holds.get(path.name) == (stat.st_ino, offset):
+                    self._unreadable_marks.pop(path.name, None)
                     return 0
                 if stat.st_size == offset:
+                    self._unreadable_marks.pop(path.name, None)
                     return 0
                 handle.seek(offset)
                 records = _read_record_batch(handle, max_bytes, stat.st_size)
         except FileNotFoundError:
+            self._unreadable_marks.pop(path.name, None)
             return 0
+        except OSError as exc:
+            self._mark_unreadable(path.name, exc)
+            return 0
+        self._unreadable_marks.pop(path.name, None)
         if not records:
             return 0
         session_id = path.stem
@@ -1029,7 +1061,7 @@ class TelemetryStore:
         for unit in UNIT_EXCHANGE_FILTERS:
             session = self.latest_session_for_unit(unit)
             if session is None:
-                if unit in ("aleph-tx-arcus-core-mu", "aleph-tx-xyz-lighter"):
+                if unit in ("aleph-tx-pair-basis", "aleph-tx-arcus-core-mu", "aleph-tx-xyz-lighter"):
                     out[unit] = {"telemetry_status": "awaiting_session", "session": None, "snapshot": None}
                 continue
             enriched, snapshot = self._enrich_session(session, now_ms)

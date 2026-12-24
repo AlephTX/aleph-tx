@@ -173,3 +173,69 @@ func TestEgressConcurrentSendersPreserveMonotonicOrder(t *testing.T) {
 		t.Fatal("expected at least one datagram")
 	}
 }
+
+func TestEgressSuppressesOrphanAE42WhenPreBindAE41Failed(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "e4-prebind-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s")
+	meter := newEgressMeter(path)
+	if meter == nil {
+		t.Fatal("no meter")
+	}
+	defer unix.Close(meter.fd)
+
+	// Pre-bind attempt fails Sendto (ENOENT), still advancing seq to 1.
+	req, _ := http.NewRequest("GET", "https://example.invalid/v1/fundingRates", nil)
+	traced, complete := meter.trace(req, "arcus_public")
+	httptrace.ContextClientTrace(traced.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+
+	// Now bind receiver; completing the pre-bind request must NOT emit an orphan AE42.
+	receiver, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	complete(24)
+
+	// Next attempt after bind must arrive as AE41 with seq == 2 (exposing missing_prefix=1).
+	req2, _ := http.NewRequest("GET", "https://example.invalid/v1/fundingRates", nil)
+	traced2, complete2 := meter.trace(req2, "arcus_public")
+	httptrace.ContextClientTrace(traced2.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+	complete2(24)
+
+	if err = receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [26]byte
+	n, err := receiver.Read(buf[:])
+	if err != nil || n != 25 || string(buf[:4]) != "AE41" || binary.BigEndian.Uint64(buf[4:12]) != 2 {
+		t.Fatalf("expected first delivered frame AE41 seq=2, got n=%d magic=%q seq=%d err=%v",
+			n, string(buf[:4]), binary.BigEndian.Uint64(buf[4:12]), err)
+	}
+	n, err = receiver.Read(buf[:])
+	if err != nil || n != 25 || string(buf[:4]) != "AE42" || binary.BigEndian.Uint64(buf[4:12]) != 2 {
+		t.Fatalf("expected matching AE42 seq=2, got n=%d magic=%q seq=%d err=%v",
+			n, string(buf[:4]), binary.BigEndian.Uint64(buf[4:12]), err)
+	}
+}
+
+func TestPremium1mLoggerAbortDoesNotPromotePartialCSV(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "sample.ndjson.gz")
+	pLog, err := openPremium1mLogger(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pLog.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pLog.finalPath); !os.IsNotExist(err) {
+		t.Fatalf("Abort() must not rename partial CSV to finalPath %s", pLog.finalPath)
+	}
+	if _, err := os.Stat(pLog.partialPath); err != nil {
+		t.Fatalf("expected partial CSV to remain for quarantine/diagnosis: %v", err)
+	}
+}

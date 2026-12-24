@@ -622,3 +622,89 @@ async fn fetch_book_paced_retries_local_rate_budget_but_never_bypasses_outage_co
     assert!(fetch_book_paced(&outage_port).await.is_err());
     assert_eq!(outage_port.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn shutdown_signal_cancels_inflight_startup_flat_accounts_promptly() -> Result<()> {
+    struct HangingAccountPort {
+        spec: crate::runtime::venue_port::VenueMarketSpec,
+    }
+    #[async_trait::async_trait]
+    impl VenuePort for HangingAccountPort {
+        fn spec(&self) -> &crate::runtime::venue_port::VenueMarketSpec {
+            &self.spec
+        }
+        async fn fetch_book(&self, _ms: u64) -> Result<NormalizedLegBook> {
+            std::future::pending().await
+        }
+        async fn fetch_account(&self, _ms: u64) -> Result<VenueAccountState> {
+            std::future::pending().await
+        }
+        async fn fetch_account_since(&self, _ms: u64, _f: Instant) -> Result<VenueAccountState> {
+            std::future::pending().await
+        }
+        async fn submit_order(
+            &self,
+            _req: &crate::runtime::venue_port::VenueOrderReq,
+        ) -> Result<crate::runtime::venue_port::VenueOrderResult> {
+            bail!("unexpected submit")
+        }
+        async fn cancel_all(&self) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("pb-cancel-start-{}", uuid::Uuid::new_v4()));
+    let p_spec = crate::strategy::pair_basis::test_support::test_spec(
+        crate::runtime::venue_port::VenueKind::TradeXyz,
+        "xyz:MU",
+    );
+    let h_spec = crate::strategy::pair_basis::test_support::test_spec(
+        crate::runtime::venue_port::VenueKind::Entropy,
+        "io:MU",
+    );
+    let cfg = crate::strategy::pair_basis::test_support::test_cfg(
+        "xyz_io_mu",
+        p_spec.clone(),
+        h_spec.clone(),
+    );
+    let slots = vec![(
+        cfg,
+        HangingAccountPort { spec: p_spec },
+        HangingAccountPort { spec: h_spec },
+    )];
+    let shutdown = ShutdownLatch::new();
+    let trigger = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        trigger.trigger();
+    });
+    let opts = PairBasisRunOptions {
+        state_dir: dir.clone(),
+        confirm_live_canary: true,
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let report = run_guarded_portfolio_loop_with_drain(
+        "cancel_start",
+        PortfolioRiskCaps {
+            portfolio_max_notional_usd: 100.0,
+            max_venue_margin_util: 0.7,
+            max_venue_leverage: 1.5,
+        },
+        slots,
+        &opts,
+        shutdown,
+        ShutdownLatch::new(),
+        |_, _, _| None,
+    )
+    .await?;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(report.stop_reason, "shutdown_signal");
+    assert!(report.all_clean_shutdown_verified);
+    assert_eq!(report.pair_count, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "inflight flat_accounts must cancel promptly on shutdown signal"
+    );
+    Ok(())
+}

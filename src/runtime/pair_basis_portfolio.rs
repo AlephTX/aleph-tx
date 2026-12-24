@@ -295,23 +295,20 @@ where
         cfg.validate()?;
         let safe_pair = sanitize_id(&cfg.pair_id)?;
         let journal_path = opts.state_dir.join(format!("{safe_pair}.journal.jsonl"));
-        let (p_acct, h_acct) =
-            startup::flat_accounts(&cfg, &primary, &hedge, account_fence).await?;
+        let Some(acct_res) = ShutdownLatch::run_cancelable(
+            &[&shutdown, &drain],
+            startup::flat_accounts(&cfg, &primary, &hedge, account_fence),
+        )
+        .await
+        else {
+            break;
+        };
+        let (p_acct, h_acct) = acct_res?;
         telemetry.record_venue_account(cfg.primary.venue.as_str(), &p_acct);
         telemetry.record_venue_account(cfg.hedge.venue.as_str(), &h_acct);
         portfolio_dl_limit_pct = portfolio_dl_limit_pct.min(cfg.daily_loss_limit_pct);
         ready.push((cfg, primary, hedge, p_acct, h_acct, journal_path));
     }
-    telemetry.finalize_session_start();
-    let portfolio_dl_path = opts
-        .state_dir
-        .join(format!("portfolio__{safe_portfolio}.daily_loss.json"));
-    let mut portfolio_daily_loss = DailyLossGuard::open(
-        Some(portfolio_dl_path),
-        portfolio_dl_limit_pct,
-        telemetry.total_equity_usd(),
-        today,
-    )?;
     if shutdown.is_triggered() || drain.is_triggered() {
         let pairs: Vec<_> = ready
             .into_iter()
@@ -338,6 +335,16 @@ where
             pairs,
         });
     }
+    telemetry.finalize_session_start();
+    let portfolio_dl_path = opts
+        .state_dir
+        .join(format!("portfolio__{safe_portfolio}.daily_loss.json"));
+    let mut portfolio_daily_loss = DailyLossGuard::open(
+        Some(portfolio_dl_path),
+        portfolio_dl_limit_pct,
+        telemetry.total_equity_usd(),
+        today,
+    )?;
     // A later lock or coordinator construction error must leave no open session.
     let mut coords = Vec::with_capacity(ready.len());
     for (cfg, primary, hedge, p, h, journal_path) in ready {

@@ -61,7 +61,7 @@ func (las *LighterAccountStats) connect(ctx context.Context) error {
 		defer las.statsWriter.InvalidateEquity()
 	}
 
-	c, _, err := websocket.Dial(ctx, las.cfg.WSURL, nil)
+	c, _, err := wsutil.Dial(ctx, las.cfg.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -86,7 +86,7 @@ func (las *LighterAccountStats) connect(ctx context.Context) error {
 		accountID,
 		authToken,
 	)
-	if err := c.Write(guard.ctx, websocket.MessageText, []byte(sub)); err != nil {
+	if err := wsutil.Write(guard.ctx, c, websocket.MessageText, []byte(sub)); err != nil {
 		return fmt.Errorf("subscribe user_stats: %w", err)
 	}
 	log.Printf("lighter-account-stats: subscribed to user_stats/%d with auth", accountID)
@@ -115,7 +115,7 @@ func (las *LighterAccountStats) connect(ctx context.Context) error {
 			return err
 		}
 		if message.Get("type").String() == "ping" {
-			if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"pong"}`)); err != nil {
+			if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(`{"type":"pong"}`)); err != nil {
 				return fmt.Errorf("write app pong: %w", err)
 			}
 			continue

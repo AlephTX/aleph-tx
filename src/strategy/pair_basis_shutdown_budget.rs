@@ -91,6 +91,7 @@ pub(crate) struct ShutdownBudget {
     pub(crate) verify_until: Instant,
     remaining: Duration,
     reads: Reads,
+    other_rate_limited: Vec<VenueKind>,
     pub(crate) last_fence: Option<Instant>,
     #[cfg(test)]
     recent_override: Option<(u32, u32)>,
@@ -153,6 +154,7 @@ impl ShutdownBudget {
             verify_until: start + Duration::from_secs(40),
             remaining: TOTAL,
             reads: Reads::LIMIT,
+            other_rate_limited: Vec::new(),
             last_fence: None,
             #[cfg(test)]
             recent_override: None,
@@ -189,6 +191,17 @@ impl ShutdownBudget {
             self.reads.hl = 0;
         } else if venue == VenueKind::Arcus {
             self.reads.arcus = 0;
+        } else if !self.other_rate_limited.contains(&venue) {
+            self.other_rate_limited.push(venue);
+        }
+    }
+    pub(crate) fn is_rate_limited(&self, venue: VenueKind) -> bool {
+        if venue.is_hyperliquid_family() {
+            self.reads.hl == 0
+        } else if venue == VenueKind::Arcus {
+            self.reads.arcus == 0
+        } else {
+            self.other_rate_limited.contains(&venue)
         }
     }
     /// Check each independent result before propagating *either* error.

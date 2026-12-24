@@ -76,12 +76,16 @@ func main() {
 	log.Printf("📡 Account stats: %s (~128 bytes)", shm.Path("aleph-account-stats"))
 
 	// Create depth writer for OBI+VWMicro pricing (~3 MB)
-	depthWriter, err := shm.NewDepthWriter(shm.Path("aleph-depth"), 2048)
+	depthPath := shm.Path("aleph-depth")
+	depthWriter, err := shm.NewDepthWriter(depthPath, 2048)
 	if err != nil {
 		log.Fatalf("depth writer: %v", err)
 	}
 	defer depthWriter.Close()
-	log.Printf("📡 Depth writer: %s (~3 MB)", shm.Path("aleph-depth"))
+	if err := ensureGroupReadMode(depthPath); err != nil {
+		log.Fatalf("depth writer chmod 0640: %v", err)
+	}
+	log.Printf("📡 Depth writer: %s (~3 MB)", depthPath)
 
 	var wg sync.WaitGroup
 
@@ -195,6 +199,13 @@ func main() {
 	cancel()
 	metricsSrv.Wait()
 	log.Println("👋 Feeder stopped.")
+}
+
+// ensureGroupReadMode sets 0640 on SHM files whose frozen writer opens with
+// 0600 so co-located strategy processes in SupplementaryGroups=aleph-tx can
+// read L2 depth cleanly even after a host reboot wipes /run/aleph-tx-market.
+func ensureGroupReadMode(path string) error {
+	return os.Chmod(path, 0o640)
 }
 
 func cleanupStaleLegacyV1Ring(path string) error {

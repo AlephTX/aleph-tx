@@ -1493,6 +1493,58 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
                     os.close(bbo_fd)
                     os.close(depth_fd)
 
+    def test_stop_live_skips_not_found_inactive_optional_units(self) -> None:
+        show_stdout = "\n\n".join([
+            "Id=aleph-tx-live.service\nLoadState=loaded\nActiveState=inactive",
+            "Id=aleph-tx-arcus-xyz.service\nLoadState=loaded\nActiveState=inactive",
+            "Id=aleph-tx-pair-basis.service\nLoadState=loaded\nActiveState=active",
+            "Id=aleph-tx-arcus-core-mu.service\nLoadState=not-found\nActiveState=inactive",
+            "Id=aleph-tx-xyz-lighter.service\nLoadState=not-found\nActiveState=active",
+        ])
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:2] == ["systemctl", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=show_stdout, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(monitor.subprocess, "run", side_effect=fake_run):
+            receipt = monitor.stop_live()
+        self.assertEqual(len(receipt), 5)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[1],
+            [
+                "systemctl",
+                "stop",
+                "--no-block",
+                "aleph-tx-live.service",
+                "aleph-tx-arcus-xyz.service",
+                "aleph-tx-pair-basis.service",
+                "aleph-tx-xyz-lighter.service",
+            ],
+        )
+
+    def test_flywheel_status_non_empty_journal_without_summary_reports_no_summary(self) -> None:
+        monitor._reset_flywheel_state_cache()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cap_dir = Path(td)
+                truncated = subprocess.CompletedProcess(
+                    ["journalctl"], 0, stdout='  "shipped_count": 12,\n}\n', stderr=""
+                )
+                with mock.patch.object(monitor.subprocess, "run", return_value=truncated):
+                    res = monitor.flywheel_status(cap_dir, now=1796525000.0)
+                self.assertEqual(res["journal_state"], "no_summary")
+
+                empty = subprocess.CompletedProcess(["journalctl"], 0, stdout="", stderr="")
+                with mock.patch.object(monitor.subprocess, "run", return_value=empty):
+                    cold = monitor.flywheel_status(cap_dir, now=1796525000.0)
+                self.assertEqual(cold["journal_state"], "ok")
+        finally:
+            monitor._reset_flywheel_state_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

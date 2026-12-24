@@ -52,18 +52,19 @@ func (m *egressMeter) sendLocked(magic string, seq uint64, kind byte, value uint
 	binary.BigEndian.PutUint64(frame[12:20], uint64(ts.Nano()))
 	frame[20] = kind
 	binary.BigEndian.PutUint32(frame[21:], value)
-	_ = unix.Sendto(m.fd, frame[:], unix.MSG_DONTWAIT, &m.addr)
-	return true
+	return unix.Sendto(m.fd, frame[:], unix.MSG_DONTWAIT, &m.addr) == nil
 }
 
 func (m *egressMeter) emitAttempt(kind byte, value uint32) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	next := m.seq + 1
+	// Always advance sequence so dropped/pre-bind AE41 frames surface as missing_prefix
+	// or sequence_gap_or_reordering, while returning 0 suppresses orphan AE42 receipts.
+	m.seq = next
 	if !m.sendLocked("AE41", next, kind, value) {
 		return 0
 	}
-	m.seq = next
 	return next
 }
 

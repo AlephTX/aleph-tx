@@ -158,18 +158,18 @@ func (l *Lighter) invalidateActiveBooks(books map[int]*lighterBook) {
 
 func (l *Lighter) resubscribeMarket(ctx context.Context, c *websocket.Conn, mktIdx int) error {
 	unsub := fmt.Sprintf(`{"type":"unsubscribe","channel":"order_book/%d"}`, mktIdx)
-	if err := c.Write(ctx, websocket.MessageText, []byte(unsub)); err != nil {
+	if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(unsub)); err != nil {
 		return fmt.Errorf("unsubscribe market %d: %w", mktIdx, err)
 	}
 	sub := fmt.Sprintf(`{"type":"subscribe","channel":"order_book/%d"}`, mktIdx)
-	if err := c.Write(ctx, websocket.MessageText, []byte(sub)); err != nil {
+	if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(sub)); err != nil {
 		return fmt.Errorf("resubscribe market %d: %w", mktIdx, err)
 	}
 	return nil
 }
 
 func (l *Lighter) connectPublic(ctx context.Context) error {
-	c, _, err := websocket.Dial(ctx, l.cfg.WSURL, nil)
+	c, _, err := wsutil.Dial(ctx, l.cfg.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -188,7 +188,7 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 	// Subscribe to configured markets
 	for mktIdx := range l.mktMap {
 		sub := fmt.Sprintf(`{"type":"subscribe","channel":"order_book/%d"}`, mktIdx)
-		if err := c.Write(guard.ctx, websocket.MessageText, []byte(sub)); err != nil {
+		if err := wsutil.Write(guard.ctx, c, websocket.MessageText, []byte(sub)); err != nil {
 			return fmt.Errorf("subscribe market %d: %w", mktIdx, err)
 		}
 		log.Printf("%s: subscribed to market %d", l.loopName, mktIdx)
@@ -237,7 +237,7 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 			return err
 		}
 		if sendPong {
-			if err := c.Write(ctx, websocket.MessageText, lighterPongPayload); err != nil {
+			if err := wsutil.Write(ctx, c, websocket.MessageText, lighterPongPayload); err != nil {
 				return fmt.Errorf("write app pong: %w", err)
 			}
 		}

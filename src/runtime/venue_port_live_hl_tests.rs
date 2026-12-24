@@ -284,6 +284,9 @@ async fn pair_basis_hl_vault_reads_cancel_and_entry_checks_use_one_account() {
     replies.lock().unwrap().1 = Value::Null;
     assert!(validate_hl_entry_leverage(&refs).await.is_err());
     assert_eq!(port.cancel_all().await.unwrap(), 1);
+    *cancel_statuses.lock().unwrap() =
+        json!([{"error":"Order was never placed, already canceled, or filled."}]);
+    assert_eq!(port.cancel_all().await.unwrap(), 1);
     for reply in [json!([]), json!([{"error":"synthetic rejection"}])] {
         *cancel_statuses.lock().unwrap() = reply;
         assert!(port.cancel_all().await.is_err());

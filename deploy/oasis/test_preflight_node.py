@@ -1743,6 +1743,123 @@ ExecStart=/opt/aleph-tx/current/bin/arcus_xyz_basis --canary {etc}/arcus_xyz_bas
             )
             self.assertNotIn("aleph-tx-broken.service", rep_capture["scanned"]["dormant_units"])
 
+    def test_working_directory_resolves_relative_writable_paths_and_rejects_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            var_lib = root / "var_lib"
+            state_dir = var_lib / "aleph-tx-pair-basis"
+            state_dir.mkdir(parents=True)
+            unit_path = root / "aleph-tx-pair-basis.service"
+            unit_path.write_text(
+                f"""
+[Service]
+User=
+ProtectSystem=strict
+StateDirectory=aleph-tx-pair-basis
+WorkingDirectory=-"{state_dir}"
+ExecStart=/opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/pair_basis_portfolio.toml
+""".lstrip(),
+                encoding="utf-8",
+            )
+            svc = preflight_node.parse_systemd_service(unit_path)
+            self.assertEqual(svc["working_directory"], str(state_dir))
+
+            ok_cfg = {"base": {"journal_path": "journal.jsonl", "daily_loss_state_path": "daily_loss.json"}}
+            self.assertEqual(
+                preflight_node.check_writable_paths(Path("p.toml"), ok_cfg, svc, var_lib_root=var_lib),
+                [],
+            )
+
+            escape_cfg = {"base": {"journal_path": "../escape.jsonl"}}
+            viols = preflight_node.check_writable_paths(Path("p.toml"), escape_cfg, svc, var_lib_root=var_lib)
+            self.assertIn("dir_outside_systemd_read_write_paths", {v["code"] for v in viols})
+
+    def test_pair_basis_and_arcus_xyz_portfolio_feeder_alignment(self) -> None:
+        feeder_cfg = {
+            "symbols": {"MU": 1006, "NVDA": 1003},
+            "tradexyz": {"feeder_enabled": True, "feeder_fast_book": True, "feeder_symbols": {"MU": "xyz:MU"}},
+            "entropy": {"feeder_enabled": True, "feeder_fast_book": True, "feeder_symbols": {"MU": "io:MU"}},
+            "arcus": {"feeder_enabled": True, "feeder_symbols": {"NVDA": "NVDA-USD"}},
+        }
+        good_pb = {
+            "base": {
+                "shm_bbo_path": "/run/aleph-tx-market/aleph-matrix",
+                "primary": {"venue": "trade_xyz", "market": "xyz:MU"},
+                "hedge": {"venue": "entropy", "market": "io:MU"},
+            },
+            "pairs": [
+                {"pair_id": "xyz_io_mu", "shm_symbol_id": 1006},
+                # Non-SHM venue (bulk) on hedge leg is skipped without false positive.
+                {
+                    "pair_id": "arcus_bulk_nvda",
+                    "primary_venue": "arcus",
+                    "primary_market": "NVDA-USD",
+                    "hedge_venue": "bulk",
+                    "hedge_market": "NVDA-USD",
+                    "shm_symbol_id": 1003,
+                },
+            ],
+        }
+        self.assertEqual(preflight_node.check_feeder_alignment(Path("pb.toml"), good_pb, feeder_cfg), [])
+
+        bad_pb = {
+            **good_pb,
+            "pairs": [
+                {"pair_id": "bad_sid", "shm_symbol_id": 9999},
+                {
+                    "pair_id": "missing_mkt",
+                    "primary_venue": "arcus",
+                    "primary_market": "MU-USD",
+                    "hedge_venue": "trade_xyz",
+                    "hedge_market": "xyz:MU",
+                    "shm_symbol_id": 1006,
+                },
+            ],
+        }
+        bad_codes = {v["code"] for v in preflight_node.check_feeder_alignment(Path("pb.toml"), bad_pb, feeder_cfg)}
+        self.assertIn("symbol_id_mismatch", bad_codes)
+        self.assertIn("missing_pair_feeder_symbol", bad_codes)
+
+        bad_arcus_port = {
+            "base": {"hl_dex": "xyz", "shm_enabled": True},
+            "symbols": [{"arcus_symbol": "NVDA-USD", "hl_coin": "xyz:NVDA", "shm_symbol_id": 1003}],
+        }
+        arc_codes = {
+            v["code"] for v in preflight_node.check_feeder_alignment(Path("arc.toml"), bad_arcus_port, feeder_cfg)
+        }
+        self.assertIn("missing_pair_feeder_symbol", arc_codes)
+
+        # Single-pair PairBasisConfig stores shm_symbol_id under [primary]/[hedge].
+        single_pb_ok = {
+            "pair_id": "xyz_io_mu",
+            "shm_bbo_path": "/run/aleph-tx-market/aleph-matrix",
+            "primary": {"venue": "trade_xyz", "market": "xyz:MU", "shm_symbol_id": 1006},
+            "hedge": {"venue": "entropy", "market": "io:MU", "shm_symbol_id": 1006},
+        }
+        self.assertEqual(preflight_node.check_feeder_alignment(Path("single.toml"), single_pb_ok, feeder_cfg), [])
+
+        single_pb_conflict = {
+            **single_pb_ok,
+            "hedge": {"venue": "entropy", "market": "io:MU", "shm_symbol_id": 1003},
+        }
+        conflict_viols = preflight_node.check_feeder_alignment(Path("single.toml"), single_pb_conflict, feeder_cfg)
+        self.assertIn("symbol_id_mismatch", {v["code"] for v in conflict_viols})
+
+        # REST-only portfolios (shm disabled / paths omitted) must not fail on required shm_symbol_id fields.
+        rest_arcus_port = {
+            "base": {"hl_dex": "xyz", "shm_book_feed": {"enabled": False}},
+            "symbols": [{"arcus_symbol": "MISSING-USD", "hl_coin": "xyz:MISSING", "shm_symbol_id": 0}],
+        }
+        self.assertEqual(preflight_node.check_feeder_alignment(Path("rest_arc.toml"), rest_arcus_port, feeder_cfg), [])
+        rest_pb_port = {
+            "base": {
+                "primary": {"venue": "trade_xyz", "market": "xyz:MISSING"},
+                "hedge": {"venue": "entropy", "market": "io:MISSING"},
+            },
+            "pairs": [{"pair_id": "rest_only", "shm_symbol_id": 0}],
+        }
+        self.assertEqual(preflight_node.check_feeder_alignment(Path("rest_pb.toml"), rest_pb_port, feeder_cfg), [])
+
 
 if __name__ == "__main__":
     unittest.main()

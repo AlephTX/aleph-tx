@@ -247,7 +247,13 @@ async fn validate_hl_entry_leverage_with_wait(
         let dex = hl.dex.as_str();
         if let std::collections::btree_map::Entry::Vacant(entry) = by_dex.entry(dex) {
             pace_hl_entry_read(cancels, &mut wait_ms_fn).await?;
-            entry.insert(hl.info.perp_margin_limits(dex).await?);
+            let limits = crate::runtime::app_harness::ShutdownLatch::run_cancelable(
+                cancels,
+                hl.info.perp_margin_limits(dex),
+            )
+            .await
+            .ok_or_else(|| anyhow::Error::new(HlLeverageCheckCanceled))??;
+            entry.insert(limits);
         }
         let coin = spec.market.as_str();
         let &(max_leverage, isolated) = by_dex[dex]
@@ -259,11 +265,13 @@ async fn validate_hl_entry_leverage_with_wait(
         );
         if isolated && checked.insert((hl.account_address.to_ascii_lowercase(), dex, coin)) {
             pace_hl_entry_read(cancels, &mut wait_ms_fn).await?;
-            let leverage = hl
-                .info
-                .isolated_leverage(&hl.account_address, coin)
-                .await
-                .with_context(|| format!("cannot verify isolated leverage for {coin}"))?;
+            let leverage = crate::runtime::app_harness::ShutdownLatch::run_cancelable(
+                cancels,
+                hl.info.isolated_leverage(&hl.account_address, coin),
+            )
+            .await
+            .ok_or_else(|| anyhow::Error::new(HlLeverageCheckCanceled))?
+            .with_context(|| format!("cannot verify isolated leverage for {coin}"))?;
             ensure!(
                 leverage <= 2.min(max_leverage),
                 "Hyperliquid isolated leverage exceeds the entry limit for {coin}"
@@ -387,5 +395,43 @@ mod leverage_pacing_tests {
         .unwrap_err();
         assert!(err.is::<HlLeverageCheckCanceled>());
         assert_eq!(*calls.lock().unwrap(), ["meta:", "activeAssetData:xyz:A"]);
+    }
+
+    #[tokio::test]
+    async fn validate_hl_entry_leverage_cancels_inflight_http_request_on_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let info = HyperliquidInfo::new(HlNetwork::Testnet)
+            .unwrap()
+            .with_test_url(format!("http://{addr}"));
+        let port = LiveVenuePort::Hyperliquid(HyperliquidLivePort::for_unified_test(
+            info,
+            "0x1111111111111111111111111111111111111111",
+            VenueKind::TradeXyz,
+            "xyz",
+            "disabled",
+        ));
+        let refs = [(port.spec(), &port)];
+        let shutdown = crate::runtime::app_harness::ShutdownLatch::new();
+        let trigger = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            trigger.trigger();
+        });
+        let started = Instant::now();
+        let err = validate_hl_entry_leverage_cancelable(&refs, &[&shutdown])
+            .await
+            .unwrap_err();
+        assert!(err.is::<HlLeverageCheckCanceled>(), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow HTTP leverage read must cancel promptly on shutdown"
+        );
     }
 }

@@ -46,7 +46,7 @@ static CANCEL_ORDERS: super::VerificationReads<(String, String), Vec<HlOpenOrder
 static SHARED_HL_NONCE_POOLS: OnceLock<StdMutex<BTreeMap<String, SharedNoncePool>>> =
     OnceLock::new();
 static SHARED_HL_WS_EXEC: OnceLock<
-    StdMutex<BTreeMap<String, Arc<AsyncMutex<HyperliquidWsExecSession>>>>,
+    AsyncMutex<BTreeMap<String, Arc<AsyncMutex<HyperliquidWsExecSession>>>>,
 > = OnceLock::new();
 static SHARED_HL_PRIVATE_WS: OnceLock<StdMutex<BTreeMap<(String, String), SharedHlPrivateWs>>> =
     OnceLock::new();
@@ -183,8 +183,9 @@ async fn shared_hl_ws_exec_for_signer(
     signer_address: &str,
 ) -> Option<Arc<AsyncMutex<HyperliquidWsExecSession>>> {
     let key = signer_address.trim().to_ascii_lowercase();
-    let map = SHARED_HL_WS_EXEC.get_or_init(|| StdMutex::new(BTreeMap::new()));
-    if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    let map = SHARED_HL_WS_EXEC.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
+    let mut guard = map.lock().await;
+    if let Some(existing) = guard.get(&key) {
         return Some(Arc::clone(existing));
     }
     match HyperliquidWsExecSession::spawn(HlNetwork::Mainnet) {
@@ -196,7 +197,6 @@ async fn shared_hl_ws_exec_for_signer(
                 "venue_port Hyperliquid WS execution session initialized"
             );
             let handle = Arc::new(AsyncMutex::new(ws));
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             Some(Arc::clone(guard.entry(key).or_insert(handle)))
         }
         Err(err) => {
@@ -324,13 +324,29 @@ impl HyperliquidLivePort {
             let res = trading.cancel_orders(&action).await;
             invalidate_hl_account_cache(&self.account_address, &self.dex).await;
             let statuses = res?;
+            let is_already_terminal = |s: &ExecutionStatus| match s {
+                ExecutionStatus::Canceled => true,
+                ExecutionStatus::Rejected { reason } => {
+                    let r = reason.to_ascii_lowercase();
+                    r.contains("already canceled")
+                        || r.contains("never placed")
+                        || r.contains("already filled")
+                }
+                _ => false,
+            };
             ensure!(
-                statuses.len() == batch.len()
-                    && statuses
-                        .iter()
-                        .all(|s| matches!(s, ExecutionStatus::Canceled)),
+                statuses.len() == batch.len() && statuses.iter().all(is_already_terminal),
                 "Hyperliquid cancel batch was not fully acknowledged"
             );
+            if statuses
+                .iter()
+                .any(|s| matches!(s, ExecutionStatus::Rejected { .. }))
+            {
+                tracing::info!(
+                    market = %self.spec.market,
+                    "Hyperliquid cancel batch raced with already-terminal order; post-cancel account proof remains authoritative"
+                );
+            }
         }
         Ok(count)
     }

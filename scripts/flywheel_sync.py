@@ -22,6 +22,7 @@ Implements two strictly isolated background pipelines for cloud nodes (oasis-tok
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import gzip
 import json
@@ -648,11 +649,17 @@ def ship_public_bronze(
         else:
             evicted.append(tombstone["evicted_filename"])
 
-    with (resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8") as lock_fh:
+    pending_bytes: list[int] = []
+    available_bytes = 0
+    retry_until = 0
+    with contextlib.ExitStack() as stack:
+        lock_fh = stack.enter_context((resolved_root / ".flywheel_public.lock").open("a+", encoding="utf-8"))
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         progress = (
             _PublicProgress(resolved_root) if collector_region == "tokyo" and split_role == "selection_dev" else None
         )
+        if progress is not None:
+            stack.callback(progress.start, None, "idle")
         backoff_path = resolved_root / ".flywheel_drive_backoff.json"
         destination = sha256(remote_base.encode()).hexdigest()
         consecutive, retry_until = _read_drive_backoff(backoff_path, destination) if drive_handoff else (0, 0)
@@ -902,8 +909,6 @@ def ship_public_bronze(
             if path.exists() and not receipt_for(path).exists()
         ]
         available_bytes = disk_free_bytes_fn(resolved_root)
-        if progress is not None:
-            progress.start(None, "idle")
 
     result = {
         "schema_version": 1,
@@ -1150,7 +1155,7 @@ def main() -> None:
             snapshot_tag=args.snapshot_tag,
             bwlimit=args.bwlimit,
         )
-    print(json.dumps(res, indent=2, sort_keys=True))
+    print(json.dumps(res, sort_keys=True, separators=(",", ":")))
 
 
 if __name__ == "__main__":

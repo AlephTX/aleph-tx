@@ -17,7 +17,6 @@ import (
 	"github.com/AlephTX/aleph-tx/feeder/internal/wsutil"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 type hlTarget struct {
@@ -33,15 +32,82 @@ type hlSubOptions struct {
 // Hyperliquid connects to the Hyperliquid L2/BBO WebSocket and routes native
 // core coins (ExchangeHyperliquid), Entropy io:* coins (ExchangeEntropy), and
 // TradeXYZ xyz:* coins (ExchangeTradeXYZ) into isolated SHM matrix and depth slots.
+type hlReconnectState struct {
+	bboLive         map[hlTarget]bool
+	depthLive       map[hlTarget]bool
+	bboAllowEqual   map[hlTarget]bool
+	depthAllowEqual map[hlTarget]bool
+}
+
+func newHLReconnectState(n int) *hlReconnectState {
+	return &hlReconnectState{
+		bboLive:         make(map[hlTarget]bool, n),
+		depthLive:       make(map[hlTarget]bool, n),
+		bboAllowEqual:   make(map[hlTarget]bool, n),
+		depthAllowEqual: make(map[hlTarget]bool, n),
+	}
+}
+
 type Hyperliquid struct {
 	wsURL       string
 	matrix      *shm.Matrix
 	depthWriter *shm.DepthWriter
 	symMap      map[string]hlTarget
 	subOpts     map[string]hlSubOptions
+	reconnect   *hlReconnectState
 	errorFrames atomic.Uint64
 	// Optional hook invoked after reading a socket frame and stamping receivedAt (tests only).
 	onFrameRead func(context.Context)
+}
+
+func (h *Hyperliquid) allowEqualBBO(target hlTarget) bool {
+	return h.reconnect != nil && h.reconnect.bboAllowEqual[target]
+}
+
+func (h *Hyperliquid) allowEqualDepth(target hlTarget) bool {
+	return h.reconnect != nil && h.reconnect.depthAllowEqual[target]
+}
+
+func (h *Hyperliquid) markLiveBBO(target hlTarget) {
+	if h.reconnect != nil {
+		h.reconnect.bboLive[target] = true
+		delete(h.reconnect.bboAllowEqual, target)
+	}
+}
+
+func (h *Hyperliquid) clearLiveBBO(target hlTarget) {
+	if h.reconnect != nil {
+		delete(h.reconnect.bboLive, target)
+		delete(h.reconnect.bboAllowEqual, target)
+	}
+}
+
+func (h *Hyperliquid) markLiveDepth(target hlTarget) {
+	if h.reconnect != nil {
+		h.reconnect.depthLive[target] = true
+		delete(h.reconnect.depthAllowEqual, target)
+	}
+}
+
+func (h *Hyperliquid) clearLiveDepth(target hlTarget) {
+	if h.reconnect != nil {
+		delete(h.reconnect.depthLive, target)
+		delete(h.reconnect.depthAllowEqual, target)
+	}
+}
+
+func (h *Hyperliquid) armReconnectSnapshotAllowance() {
+	if h.reconnect == nil {
+		return
+	}
+	for target := range h.reconnect.bboLive {
+		h.reconnect.bboAllowEqual[target] = true
+		delete(h.reconnect.bboLive, target)
+	}
+	for target := range h.reconnect.depthLive {
+		h.reconnect.depthAllowEqual[target] = true
+		delete(h.reconnect.depthLive, target)
+	}
 }
 
 func receiptNsFromTime(receivedAt time.Time) uint64 {
@@ -493,6 +559,7 @@ func (h *Hyperliquid) invalidateAll() {
 
 func (h *Hyperliquid) Run(ctx context.Context) error {
 	h.invalidateAll()
+	h.reconnect = newHLReconnectState(len(h.symMap))
 	lastBboPub := make(map[hlTarget]int64, len(h.symMap))
 	lastDepthPub := make(map[hlTarget]int64, len(h.symMap))
 	return RunConnectionLoop(ctx, "hyperliquid", func(ctx context.Context) error {
@@ -501,12 +568,15 @@ func (h *Hyperliquid) Run(ctx context.Context) error {
 }
 
 func (h *Hyperliquid) connect(ctx context.Context, lastBboPub, lastDepthPub map[hlTarget]int64) error {
-	c, _, err := websocket.Dial(ctx, h.wsURL, nil)
+	c, _, err := wsutil.Dial(ctx, h.wsURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer c.CloseNow()
-	defer h.invalidateAll()
+	defer func() {
+		h.invalidateAll()
+		h.armReconnectSnapshotAllowance()
+	}()
 
 	log.Printf("hyperliquid: connected to %s", h.wsURL)
 
@@ -530,7 +600,7 @@ func (h *Hyperliquid) connect(ctx context.Context, lastBboPub, lastDepthPub map[
 			"method":       "subscribe",
 			"subscription": subReq,
 		}
-		if err := wsjson.Write(ctx, c, sub); err != nil {
+		if err := wsutil.WriteJSON(ctx, c, sub); err != nil {
 			return fmt.Errorf("subscribe l2Book %s: %w", rawCoin, err)
 		}
 		if opts.bboChannel {
@@ -541,7 +611,7 @@ func (h *Hyperliquid) connect(ctx context.Context, lastBboPub, lastDepthPub map[
 					"coin": rawCoin,
 				},
 			}
-			if err := wsjson.Write(ctx, c, bboSub); err != nil {
+			if err := wsutil.WriteJSON(ctx, c, bboSub); err != nil {
 				return fmt.Errorf("subscribe bbo %s: %w", rawCoin, err)
 			}
 		}
@@ -651,21 +721,24 @@ func (h *Hyperliquid) handleL2Book(
 		return fmt.Errorf("market %s: future book timestamp", string(book.Coin))
 	}
 	// Evaluate both streams before updating so aliased test maps work consistently.
-	bboFresh := book.Time > lastBboPub[target]
+	bboFresh := book.Time > lastBboPub[target] || (h.allowEqualBBO(target) && book.Time == lastBboPub[target])
 	bboEqualOrNewer := book.Time >= lastBboPub[target]
-	depthFresh := book.Time > lastDepthPub[target]
-	if !bboEqualOrNewer && !depthFresh {
+	depthFresh := book.Time > lastDepthPub[target] || (h.allowEqualDepth(target) && book.Time == lastDepthPub[target])
+	depthEqualOrNewer := book.Time >= lastDepthPub[target]
+	if !bboEqualOrNewer && !depthEqualOrNewer {
 		return nil
 	}
 	if book.Levels.sideCount != 2 {
 		if bboEqualOrNewer {
 			h.invalidateBBO(target)
+			h.clearLiveBBO(target)
 			lastBboPub[target] = book.Time
 		}
-		if depthFresh {
+		if depthEqualOrNewer {
 			if h.depthWriter != nil {
 				h.depthWriter.InvalidateDepth(target.symbolID, target.exchangeID)
 			}
+			h.clearLiveDepth(target)
 			lastDepthPub[target] = book.Time
 		}
 		return nil
@@ -677,15 +750,17 @@ func (h *Hyperliquid) handleL2Book(
 	asks := askSide.levels
 	if !bidSide.valid || !askSide.valid || bidSide.count == 0 || askSide.count == 0 || bids[0].Price >= asks[0].Price {
 		// Explicit invalid/crossed book at the same or newer source ms must still
-		// fail-closed clear Matrix BBO regardless of l2Book vs bbo delivery order.
+		// fail-closed clear Matrix BBO and Depth regardless of delivery order.
 		if bboEqualOrNewer {
 			h.invalidateBBO(target)
+			h.clearLiveBBO(target)
 			lastBboPub[target] = book.Time
 		}
-		if depthFresh {
+		if depthEqualOrNewer {
 			if h.depthWriter != nil {
 				h.depthWriter.InvalidateDepth(target.symbolID, target.exchangeID)
 			}
+			h.clearLiveDepth(target)
 			lastDepthPub[target] = book.Time
 		}
 		return nil
@@ -698,10 +773,12 @@ func (h *Hyperliquid) handleL2Book(
 	if bboFresh && h.matrix != nil {
 		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
 		lastBboPub[target] = book.Time
+		h.markLiveBBO(target)
 	}
 	if depthFresh && h.depthWriter != nil {
 		h.depthWriter.WriteDepth(target.symbolID, target.exchangeID, tsNs, bids, asks)
 		lastDepthPub[target] = book.Time
+		h.markLiveDepth(target)
 	}
 	return nil
 }
@@ -730,6 +807,7 @@ func (h *Hyperliquid) handleBBO(
 	}
 	if ev.BBO.len != 2 || !ev.BBO.present[0] || !ev.BBO.present[1] {
 		h.invalidateBBO(target)
+		h.clearLiveBBO(target)
 		lastBboPub[target] = ev.Time
 		return nil
 	}
@@ -737,12 +815,13 @@ func (h *Hyperliquid) handleBBO(
 	askPx, askSz, askOK := parsePositiveLevelBytes(ev.BBO.px[1], ev.BBO.sz[1])
 	if !bidOK || !askOK || bidPx >= askPx {
 		h.invalidateBBO(target)
+		h.clearLiveBBO(target)
 		lastBboPub[target] = ev.Time
 		return nil
 	}
-	// Require strictly newer source ms for valid quotes so a valid update never
-	// resurrects a BBO cleared in the same source millisecond or churns ties.
-	if ev.Time <= lastBboPub[target] {
+	// Require strictly newer source ms for valid quotes unless this is the first
+	// post-reconnect snapshot restoring a previously live quote at the same ms.
+	if ev.Time < lastBboPub[target] || (ev.Time == lastBboPub[target] && !h.allowEqualBBO(target)) {
 		return nil
 	}
 	if h.matrix != nil {
@@ -750,6 +829,7 @@ func (h *Hyperliquid) handleBBO(
 		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bidPx, bidSz, askPx, askSz)
 	}
 	lastBboPub[target] = ev.Time
+	h.markLiveBBO(target)
 	return nil
 }
 

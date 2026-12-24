@@ -403,6 +403,16 @@ func (l *premium1mLogger) flushMinute(minuteMs int64) error {
 }
 
 func (l *premium1mLogger) Close() error {
+	return l.closeWithRename(true)
+}
+
+// Abort flushes and closes the partial CSV file without promoting it to the
+// final output path so aborted/interrupted captures never publish truncated CSVs.
+func (l *premium1mLogger) Abort() error {
+	return l.closeWithRename(false)
+}
+
+func (l *premium1mLogger) closeWithRename(rename bool) error {
 	if l == nil {
 		return nil
 	}
@@ -427,7 +437,7 @@ func (l *premium1mLogger) Close() error {
 		if err := l.file.Close(); err != nil && closeErr == nil {
 			closeErr = err
 		}
-		if closeErr == nil {
+		if rename && closeErr == nil {
 			if err := os.Rename(l.partialPath, l.finalPath); err != nil {
 				closeErr = err
 			} else if dir, err := os.Open(filepath.Dir(l.finalPath)); err == nil {

@@ -951,9 +951,44 @@ def journal_tail(unit, lines):
     return rows
 
 
+def _parse_unit_load_states(stdout: str) -> dict[str, dict[str, str]]:
+    """Parse `systemctl show --property=Id,LoadState,ActiveState` blocks keyed by unit name."""
+    states: dict[str, dict[str, str]] = {}
+    for block in stdout.strip().split("\n\n"):
+        row: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" in line:
+                key, val = line.split("=", 1)
+                row[key.strip()] = val.strip()
+        unit_id = row.get("Id")
+        if unit_id:
+            states[unit_id] = row
+    return states
+
+
 def stop_live():
-    """Stop all live strategy units. Each cancels orders and verifies flat on SIGTERM."""
-    proc = subprocess.run(["systemctl", "stop", "--no-block", *LIVE_UNITS], capture_output=True,
+    """Stop all installed or active live strategy units. Each cancels orders and verifies flat on SIGTERM."""
+    targets = list(LIVE_UNITS)
+    try:
+        show_proc = subprocess.run(
+            ["systemctl", "show", "--no-pager", "--property=Id,LoadState,ActiveState", *LIVE_UNITS],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        show_proc = None
+    if show_proc is not None and show_proc.returncode == 0 and (show_proc.stdout or "").strip():
+        states = _parse_unit_load_states(show_proc.stdout)
+        if states:
+            targets = [
+                unit for unit in LIVE_UNITS
+                if not (
+                    states.get(unit, {}).get("LoadState") == "not-found"
+                    and states.get(unit, {}).get("ActiveState", "") in ("", "inactive", "dead")
+                )
+            ]
+            if not targets:
+                return live_units()
+    proc = subprocess.run(["systemctl", "stop", "--no-block", *targets], capture_output=True,
                           text=True, timeout=10, check=False)
     if proc.returncode != 0:
         raise PermissionError(proc.stderr.strip()[:300] or "systemctl stop failed")
@@ -1255,6 +1290,7 @@ def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None 
             out["backoff_state"] = "ok"
 
     journal_err: str | None = None
+    journal_text = ""
     parsed: dict[str, Any] | None = None
     try:
         proc = subprocess.run(
@@ -1265,7 +1301,8 @@ def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None 
         journal_err = type(exc).__name__
     else:
         if proc.returncode == 0:
-            parsed = parse_flywheel_journal(proc.stdout or "")
+            journal_text = proc.stdout or ""
+            parsed = parse_flywheel_journal(journal_text)
         else:
             journal_err = f"returncode:{proc.returncode}"
 
@@ -1281,6 +1318,8 @@ def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None 
         if cached_journal:
             out["journal_state"] = "no_summary"
             out.update(cached_journal)
+        elif journal_text.strip():
+            out["journal_state"] = "no_summary"
         else:
             out["journal_state"] = "ok"
     else:
@@ -1322,6 +1361,7 @@ def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
         "accounts": accounts.snapshots.copy() if accounts is not None else {},
         "disk": disk_status(),
         "flywheel": flywheel_status(),
+        "ingest_health": store.ingest_health(),
     }
     ts_ms = int(time.time() * 1000) if now_ms is None else now_ms
     return alerter.update(evaluate(status, store.alert_summary(now_ms=ts_ms), ts_ms))

@@ -24,7 +24,7 @@ import stat
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 try:
     import grp
@@ -343,11 +343,15 @@ def parse_systemd_service(path: Path, *, dropins_root: Path | None = None) -> di
         g for entry in attrs.get("SupplementaryGroups", []) for g in entry.split() if g
     ]
 
+    raw_wd = attrs.get("WorkingDirectory", [""])[-1].strip()
+    wd_clean = _strip_quotes(raw_wd.lstrip("-").strip()) if raw_wd else ""
+
     return {
         "unit": path.name,
         "condition_paths": cond_paths,
         "user": attrs.get("User", [""])[-1],
         "group": attrs.get("Group", [""])[-1],
+        "working_directory": wd_clean,
         "supplementary_groups": supp_groups,
         "protect_system": attrs.get("ProtectSystem", [""])[-1].lower(),
         "state_directories": [x for e in attrs.get("StateDirectory", []) for x in e.split()],
@@ -596,10 +600,307 @@ def check_feeder_alignment(
         else:
             violations.extend(_check_multi_arm_feeder_alignment(toml_path, [raw_arm], feeder_cfg, cfg))
 
+    if "pairs" in cfg:
+        raw_pairs = cfg["pairs"]
+        if not isinstance(raw_pairs, list) or not raw_pairs:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_pair_entry",
+                "file": toml_path.name,
+            })
+        else:
+            violations.extend(_check_pair_basis_feeder_alignment(toml_path, raw_pairs, feeder_cfg, cfg))
+    elif isinstance(cfg.get("primary"), dict) and isinstance(cfg.get("hedge"), dict):
+        violations.extend(_check_pair_basis_single_feeder_alignment(toml_path, cfg, feeder_cfg))
+
+    if "symbols" in cfg and isinstance(cfg.get("base"), dict):
+        raw_symbols = cfg["symbols"]
+        if not isinstance(raw_symbols, list) or not raw_symbols:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_symbol_entry",
+                "file": toml_path.name,
+            })
+        else:
+            violations.extend(_check_arcus_xyz_portfolio_feeder_alignment(toml_path, raw_symbols, feeder_cfg, cfg))
+
     return violations
 
 
-def _is_strict_int(val: Any) -> bool:
+_PAIR_VENUE_TO_FEEDER_SECTION: dict[str, str] = {
+    "arcus": "arcus",
+    "hyperliquid": "hyperliquid",
+    "trade_xyz": "tradexyz",
+    "tradexyz": "tradexyz",
+    "entropy": "entropy",
+    "lighter": "lighter",
+    "lighter_robinhood": "lighter_robinhood",
+    "lighter_rh": "lighter_robinhood",
+}
+
+
+def _feeder_id_to_symbol_map(feeder_cfg: dict[str, Any]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for sym, sid in _as_dict(feeder_cfg, "symbols").items():
+        if _is_strict_int(sid) and isinstance(sym, str) and sym.strip():
+            out[sid] = sym.strip()
+    return out
+
+
+def _check_pair_basis_leg_feeder(
+    violations: list[dict[str, Any]],
+    *,
+    toml_path: Path,
+    pair_id: str,
+    role: str,
+    venue: str,
+    market: str,
+    feeder_sym: str | None,
+    feeder_cfg: dict[str, Any],
+) -> None:
+    sec_name = _PAIR_VENUE_TO_FEEDER_SECTION.get(venue.strip().lower().replace("-", "_"))
+    if not sec_name:
+        return
+    sec = _as_dict(feeder_cfg, sec_name)
+    if not sec.get("feeder_enabled"):
+        violations.append({
+            "check": "feeder_alignment",
+            "code": "pair_exchange_feeder_disabled",
+            "file": toml_path.name,
+            "pair_id": pair_id,
+            "role": role,
+            "section": sec_name,
+        })
+        return
+    if sec_name in ("hyperliquid", "tradexyz", "entropy") and sec.get("feeder_fast_book") is not True:
+        violations.append({
+            "check": "feeder_alignment",
+            "code": "feeder_fast_book_not_enabled",
+            "file": toml_path.name,
+            "pair_id": pair_id,
+            "symbol": feeder_sym or market,
+            "section": sec_name,
+        })
+    if feeder_sym and market:
+        merged_syms: dict[str, Any] = {}
+        for key in ("feeder_public_symbols", "feeder_symbols"):
+            sub = sec.get(key)
+            if isinstance(sub, dict):
+                merged_syms.update(sub)
+        actual = merged_syms.get(feeder_sym)
+        if actual is None or str(actual).strip() != market:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "missing_pair_feeder_symbol",
+                "file": toml_path.name,
+                "pair_id": pair_id,
+                "role": role,
+                "section": sec_name,
+                "symbol": feeder_sym,
+                "expected": market,
+                "actual": actual,
+            })
+
+
+def _resolve_pair_shm_symbol_id(
+    slot_sid: Any,
+    pri_sid: Any,
+    hdg_sid: Any,
+) -> tuple[Any, bool]:
+    """Return `(symbol_id, conflicted)` matching `PairBasisConfig` / `PairPortfolioConfig`."""
+    if slot_sid is not None:
+        return slot_sid, False
+    if pri_sid is not None and hdg_sid is not None and pri_sid != hdg_sid:
+        return pri_sid, True
+    if pri_sid is not None:
+        return pri_sid, False
+    return hdg_sid, False
+
+
+def _check_pair_basis_feeder_alignment(
+    toml_path: Path,
+    pairs: list[Any],
+    feeder_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    id_to_sym = _feeder_id_to_symbol_map(feeder_cfg)
+    base_tbl = _as_dict(cfg, "base")
+    base_pri = _as_dict(base_tbl, "primary")
+    base_hdg = _as_dict(base_tbl, "hedge")
+    base_shm = bool(
+        str(base_tbl.get("shm_bbo_path") or "").strip()
+        or str(base_tbl.get("shm_depth_path") or "").strip()
+    )
+
+    for idx, slot in enumerate(pairs):
+        if not isinstance(slot, dict):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_pair_entry",
+                "file": toml_path.name,
+                "pair_index": idx,
+            })
+            continue
+        pair_id = str(slot.get("pair_id") or f"pair[{idx}]")
+        slot_shm = base_shm or bool(
+            str(slot.get("shm_bbo_path") or "").strip()
+            or str(slot.get("shm_depth_path") or "").strip()
+        )
+        if not slot_shm:
+            continue
+        sid, conflicted = _resolve_pair_shm_symbol_id(
+            slot.get("shm_symbol_id"),
+            base_pri.get("shm_symbol_id"),
+            base_hdg.get("shm_symbol_id"),
+        )
+        feeder_sym = None if conflicted else (id_to_sym.get(sid) if _is_strict_int(sid) else None)
+        if feeder_sym is None:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "symbol_id_mismatch",
+                "file": toml_path.name,
+                "pair_id": pair_id,
+                "strategy_symbol_id": sid,
+                "feeder_symbol_id": None,
+            })
+        for role, vkey, mkey, base_leg in (
+            ("primary", "primary_venue", "primary_market", base_pri),
+            ("hedge", "hedge_venue", "hedge_market", base_hdg),
+        ):
+            venue = str(slot.get(vkey) or base_leg.get("venue") or "").strip()
+            market = str(slot.get(mkey) or base_leg.get("market") or "").strip()
+            _check_pair_basis_leg_feeder(
+                violations,
+                toml_path=toml_path,
+                pair_id=pair_id,
+                role=role,
+                venue=venue,
+                market=market,
+                feeder_sym=feeder_sym,
+                feeder_cfg=feeder_cfg,
+            )
+    return violations
+
+
+def _check_pair_basis_single_feeder_alignment(
+    toml_path: Path,
+    cfg: dict[str, Any],
+    feeder_cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    shm_enabled = bool(
+        str(cfg.get("shm_bbo_path") or "").strip()
+        or str(cfg.get("shm_depth_path") or "").strip()
+    )
+    if not shm_enabled:
+        return []
+    violations: list[dict[str, Any]] = []
+    id_to_sym = _feeder_id_to_symbol_map(feeder_cfg)
+    pair_id = str(cfg.get("pair_id") or toml_path.stem)
+    pri_tbl = _as_dict(cfg, "primary")
+    hdg_tbl = _as_dict(cfg, "hedge")
+    sid, conflicted = _resolve_pair_shm_symbol_id(
+        cfg.get("shm_symbol_id"),
+        pri_tbl.get("shm_symbol_id"),
+        hdg_tbl.get("shm_symbol_id"),
+    )
+    feeder_sym = None if conflicted else (id_to_sym.get(sid) if _is_strict_int(sid) else None)
+    if feeder_sym is None:
+        violations.append({
+            "check": "feeder_alignment",
+            "code": "symbol_id_mismatch",
+            "file": toml_path.name,
+            "pair_id": pair_id,
+            "strategy_symbol_id": sid,
+            "feeder_symbol_id": None,
+        })
+    for role, leg in (("primary", pri_tbl), ("hedge", hdg_tbl)):
+        _check_pair_basis_leg_feeder(
+            violations,
+            toml_path=toml_path,
+            pair_id=pair_id,
+            role=role,
+            venue=str(leg.get("venue") or "").strip(),
+            market=str(leg.get("market") or "").strip(),
+            feeder_sym=feeder_sym,
+            feeder_cfg=feeder_cfg,
+        )
+    return violations
+
+
+def _check_arcus_xyz_portfolio_feeder_alignment(
+    toml_path: Path,
+    symbols: list[Any],
+    feeder_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    id_to_sym = _feeder_id_to_symbol_map(feeder_cfg)
+    base_tbl = _as_dict(cfg, "base")
+    base_dex = str(base_tbl.get("hl_dex") or "").strip().lower()
+    base_shm = bool(
+        base_tbl.get("shm_enabled")
+        or _get_nested(base_tbl, ("shm_book_feed", "enabled"))
+        or str(base_tbl.get("shm_bbo_path") or "").strip()
+    )
+    for idx, slot in enumerate(symbols):
+        if not isinstance(slot, dict):
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "malformed_symbol_entry",
+                "file": toml_path.name,
+                "symbol_index": idx,
+            })
+            continue
+        slot_shm = base_shm or bool(
+            slot.get("shm_enabled")
+            or _get_nested(slot, ("shm_book_feed", "enabled"))
+            or str(slot.get("shm_bbo_path") or "").strip()
+        )
+        if not slot_shm:
+            continue
+        sid = slot.get("shm_symbol_id")
+        feeder_sym = id_to_sym.get(sid) if _is_strict_int(sid) else None
+        slot_id = str(slot.get("arcus_symbol") or slot.get("hl_coin") or f"symbol[{idx}]")
+        if feeder_sym is None:
+            violations.append({
+                "check": "feeder_alignment",
+                "code": "symbol_id_mismatch",
+                "file": toml_path.name,
+                "symbol": slot_id,
+                "strategy_symbol_id": sid,
+                "feeder_symbol_id": None,
+            })
+        arc_sym = str(slot.get("arcus_symbol") or "").strip()
+        if arc_sym:
+            _check_pair_basis_leg_feeder(
+                violations,
+                toml_path=toml_path,
+                pair_id=slot_id,
+                role="primary",
+                venue="arcus",
+                market=arc_sym,
+                feeder_sym=feeder_sym,
+                feeder_cfg=feeder_cfg,
+            )
+        hl_coin = str(slot.get("hl_coin") or "").strip()
+        if hl_coin:
+            hl_dex = str(slot.get("hl_dex") or base_dex).strip().lower()
+            hl_venue = "trade_xyz" if hl_dex == "xyz" else ("entropy" if hl_dex == "io" else "hyperliquid")
+            _check_pair_basis_leg_feeder(
+                violations,
+                toml_path=toml_path,
+                pair_id=slot_id,
+                role="hedge",
+                venue=hl_venue,
+                market=hl_coin,
+                feeder_sym=feeder_sym,
+                feeder_cfg=feeder_cfg,
+            )
+    return violations
+
+
+def _is_strict_int(val: Any) -> TypeGuard[int]:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
@@ -774,18 +1075,34 @@ def check_writable_paths(
     base_tbl = _as_dict(cfg, "base")
     if base_tbl:
         scopes.append(("base.", base_tbl))
+    working_dir_raw = service_info.get("working_directory", "") if service_info else ""
+    working_dir_candidate = (
+        Path(working_dir_raw.strip())
+        if isinstance(working_dir_raw, str) and working_dir_raw.strip()
+        else None
+    )
+    working_dir = working_dir_candidate if working_dir_candidate and working_dir_candidate.is_absolute() else None
+
     for prefix, scope in scopes:
         for key_path in WRITABLE_FILE_KEYS:
             val = _get_nested(scope, key_path)
             if isinstance(val, str) and val.strip():
-                item = (prefix + ".".join(key_path), Path(val.strip()).parent)
+                raw_path = Path(val.strip())
+                resolved_path = (
+                    (working_dir / raw_path) if (working_dir is not None and not raw_path.is_absolute()) else raw_path
+                )
+                item = (prefix + ".".join(key_path), resolved_path.parent)
                 if item not in seen_targets:
                     seen_targets.add(item)
                     targets.append(item)
         for key_path in WRITABLE_DIR_KEYS:
             val = _get_nested(scope, key_path)
             if isinstance(val, str) and val.strip():
-                item = (prefix + ".".join(key_path), Path(val.strip()))
+                raw_path = Path(val.strip())
+                resolved_path = (
+                    (working_dir / raw_path) if (working_dir is not None and not raw_path.is_absolute()) else raw_path
+                )
+                item = (prefix + ".".join(key_path), resolved_path)
                 if item not in seen_targets:
                     seen_targets.add(item)
                     targets.append(item)

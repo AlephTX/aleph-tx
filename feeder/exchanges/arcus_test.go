@@ -1132,3 +1132,92 @@ func TestArcusStampsSocketReceiptNsBeforeRingQueueAndConsumerDelay(t *testing.T)
 	}
 	t.Fatal("timed out waiting for Arcus WS BBO receipt timestamp")
 }
+
+func TestArcusReconnectRestoresEqualTimestampSnapshotWithoutResurrectingClearedQuote(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("aleph-matrix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	depth, err := shm.NewDepthWriter(shm.Path("aleph-depth"), 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depth.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{"BTC": 1001})
+	arc := NewArcus(config.ExchangeConfig{
+		Enabled: true,
+		WSURL:   "ws://unused",
+		Symbols: map[string]string{"BTC": "BTC-USD"},
+	}, matrix, depth)
+	symID := arc.symMap["BTC-USD"]
+
+	now := time.Now()
+	tsUs := now.UnixMicro()
+	states := make(map[uint16]arcusSymbolState)
+
+	// 1. Live snapshot published at T0.
+	if err := arc.handleMessage(arcusL2Frame(tsUs, 100, "60410.0", "60420.0"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok := matrix.ReadBBO(ExchangeArcus, symID); !ok || snap.BidPrice != 60410.0 {
+		t.Fatalf("expected live BBO 60410.0, got ok=%v snap=%+v", ok, snap)
+	}
+	// Duplicate T0 while still live (seq <= 100) must be dropped.
+	if err := arc.handleMessage(arcusL2Frame(tsUs, 100, "60415.0", "60420.0"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if snap, _ := matrix.ReadBBO(ExchangeArcus, symID); snap.BidPrice != 60410.0 {
+		t.Fatalf("live duplicate T0 must not overwrite BBO, got %v", snap.BidPrice)
+	}
+
+	// 2. Simulate disconnect invalidation + reconnect reset.
+	arc.invalidateAll()
+	for id, st := range states {
+		st.bboSeq, st.depthSeq = 0, 0
+		if st.bboLive {
+			st.bboAllowEqual, st.bboLive = true, false
+		}
+		if st.depthLive {
+			st.depthAllowEqual, st.depthLive = true, false
+		}
+		states[id] = st
+	}
+	if _, ok := matrix.ReadBBO(ExchangeArcus, symID); ok {
+		t.Fatal("expected invalidated BBO after disconnect")
+	}
+
+	// Quiet market replays exact same timestamp T0 on reconnect -> MUST restore SHM!
+	if err := arc.handleMessage(arcusL2Frame(tsUs, 1, "60410.0", "60420.0"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok := matrix.ReadBBO(ExchangeArcus, symID); !ok || snap.BidPrice != 60410.0 {
+		t.Fatalf("reconnect equal-timestamp snapshot must restore BBO, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 3. Explicit empty side invalidation at T1 followed by reconnect must NOT resurrect T1.
+	ts1 := tsUs + 1000
+	emptyBBO := []byte(fmt.Sprintf(`{"type":"channel_data","channel":"bbo","id":"BTC-USD","contents":{"timestamp":%d,"globalSequenceId":2,"bestBid":null,"bestAsk":null}}`, ts1))
+	if err := arc.handleMessage(emptyBBO, now, states); err != nil {
+		t.Fatal(err)
+	}
+	arc.invalidateAll()
+	for id, st := range states {
+		st.bboSeq, st.depthSeq = 0, 0
+		if st.bboLive {
+			st.bboAllowEqual, st.bboLive = true, false
+		}
+		if st.depthLive {
+			st.depthAllowEqual, st.depthLive = true, false
+		}
+		states[id] = st
+	}
+	if err := arc.handleMessage(arcusL2Frame(ts1, 1, "60410.0", "60420.0"), now, states); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := matrix.ReadBBO(ExchangeArcus, symID); ok {
+		t.Fatal("reconnect at T1 must NOT resurrect a quote cleared by empty side at T1")
+	}
+}

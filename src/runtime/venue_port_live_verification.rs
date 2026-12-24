@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const REST_BOOK_BACKOFF_CAP_MS: u64 = 15_000;
 const REST_BOOK_QUIET_DECAY: Duration = Duration::from_secs(60);
 const REST_BOOK_BURST_TOKENS: f64 = 12.0;
-const REST_BOOK_REFILL_PER_SEC: f64 = 6.0;
+const REST_BOOK_REFILL_PER_SEC: f64 = 2.0;
 const CONTROL_RATE_BUDGET_RETRY_DELAY: Duration = Duration::from_millis(200);
 const CONTROL_RATE_BUDGET_MAX_RETRIES: usize = 10;
 

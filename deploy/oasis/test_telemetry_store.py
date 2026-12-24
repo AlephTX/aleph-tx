@@ -2377,6 +2377,54 @@ class EquityAttributionTest(unittest.TestCase):
         finally:
             upgraded.db.close()
 
+    def test_unreadable_jsonl_does_not_starve_other_sessions_and_recovers(self):
+        bad_path = self.dir / "a_unreadable.jsonl"
+        good_path = self.dir / "b_readable.jsonl"
+        bad_path.write_text('{"type":"session","ts_ms":1000,"exchange":"pair_basis_portfolio"}\n', encoding="utf-8")
+        good_path.write_text(
+            '{"type":"session","ts_ms":2000,"exchange":"pair_basis_portfolio","symbol":"MU"}\n',
+            encoding="utf-8",
+        )
+        orig_open = Path.open
+        block_bad = [True]
+
+        def guarded_open(path_self, *args, **kwargs):
+            if block_bad[0] and path_self.name == bad_path.name:
+                raise PermissionError(13, "Permission denied", str(path_self))
+            return orig_open(path_self, *args, **kwargs)
+
+        with patch.object(Path, "open", autospec=True, side_effect=guarded_open):
+            with self.assertLogs(telemetry_store.__name__):
+                ingested = self.store.ingest()
+            self.assertEqual(ingested, 1)
+            self.assertIsNotNone(self.store.session("b_readable"))
+            health = self.store.ingest_health()
+            self.assertEqual(health["unreadable_files"], 1)
+            self.assertEqual(health["unreadable_errors"], 1)
+            # Re-ingesting the same unreadable file does not double-count errors.
+            self.assertEqual(self.store.ingest(), 0)
+            self.assertEqual(self.store.ingest_health()["unreadable_errors"], 1)
+
+            block_bad[0] = False
+            self.assertEqual(self.store.ingest(), 1)
+            self.assertIsNotNone(self.store.session("a_unreadable"))
+            self.assertEqual(self.store.ingest_health()["unreadable_files"], 0)
+
+        # Post-open read OSError (e.g. EIO) must also deduplicate without spamming unreadable_errors.
+        io_bad = self.dir / "c_eio.jsonl"
+        io_bad.write_text('{"type":"session","ts_ms":3000}\n', encoding="utf-8")
+        with patch.object(telemetry_store, "_read_record_batch", side_effect=OSError(5, "I/O error")):
+            with self.assertLogs(telemetry_store.__name__):
+                self.assertEqual(self.store.ingest(), 0)
+            self.assertEqual(self.store.ingest(), 0)
+            self.assertEqual(self.store.ingest_health()["unreadable_files"], 1)
+            self.assertEqual(self.store.ingest_health()["unreadable_errors"], 2)
+
+    def test_unit_summaries_marks_pair_basis_awaiting_session_when_empty(self):
+        units = self.store.unit_summaries(now_ms=1_005_000)
+        self.assertEqual(units["aleph-tx-pair-basis"]["telemetry_status"], "awaiting_session")
+        self.assertIsNone(units["aleph-tx-pair-basis"]["session"])
+
 
 if __name__ == "__main__":
     unittest.main()

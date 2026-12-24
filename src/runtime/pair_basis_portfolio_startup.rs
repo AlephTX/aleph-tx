@@ -450,7 +450,19 @@ pub async fn run_portfolio_live_canary(
         ));
     }
     let peg_rx = if any_cross_peg {
-        let initial = pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock).await?;
+        let Some(initial_res) = ShutdownLatch::run_cancelable(
+            &[&shutdown, &drain],
+            pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock),
+        )
+        .await
+        else {
+            return Ok(pre_session_exit_report(
+                cfg,
+                require_signer,
+                shutdown.is_triggered(),
+            ));
+        };
+        let initial = initial_res?;
         Some(pegs::start_feed_seeded(
             initial,
             PEG_MAX_FUTURE_SKEW_MS,

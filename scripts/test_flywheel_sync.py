@@ -1155,6 +1155,49 @@ class FlywheelSyncTests(unittest.TestCase):
         completion = capture.with_name(f"{capture.name}.drive-complete.json")
         self.assertEqual(json.loads(completion.read_text()), completed)
 
+    def test_ship_public_bronze_resets_progress_to_idle_on_exception(self) -> None:
+        root = self.root / "captures"
+        lane = root / "rwa"
+        lane.mkdir(parents=True)
+        self._write_complete_tokyo_capture(lane, "tokyo-rwa-20261205T120000Z-w45.ndjson.gz")
+
+        def fail_rclone(*_args, **_kwargs):
+            raise FileNotFoundError("rclone not installed")
+
+        with self.assertRaises(FileNotFoundError):
+            ship_public_bronze(
+                root,
+                collector_region="tokyo",
+                split_role="selection_dev",
+                remote_dir="gdrive:bronze",
+                which=lambda _: None,
+                runner=fail_rclone,
+            )
+        progress = json.loads((root / ".flywheel_progress.json").read_text(encoding="utf-8"))
+        self.assertEqual(progress["phase"], "idle")
+
+    def test_main_emits_single_line_json_summary(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "flywheel_sync.py"),
+                "ship-public",
+                "--capture-dir",
+                str(self.root),
+                "--collector-region",
+                "tokyo",
+                "--split-role",
+                "selection_dev",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        parsed = json.loads(lines[0])
+        self.assertEqual(parsed["upload_failure_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

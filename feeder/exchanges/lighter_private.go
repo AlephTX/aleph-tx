@@ -178,7 +178,7 @@ func (lp *LighterPrivate) connect(ctx context.Context) error {
 		lp.statsWriter.InvalidatePosition()
 		defer lp.statsWriter.InvalidatePosition()
 	}
-	c, _, err := websocket.Dial(ctx, lp.cfg.WSURL, nil)
+	c, _, err := wsutil.Dial(ctx, lp.cfg.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
@@ -212,7 +212,7 @@ func (lp *LighterPrivate) connect(ctx context.Context) error {
 			accountID,
 			authToken,
 		)
-		if err := c.Write(guard.ctx, websocket.MessageText, []byte(sub)); err != nil {
+		if err := wsutil.Write(guard.ctx, c, websocket.MessageText, []byte(sub)); err != nil {
 			return fmt.Errorf("subscribe account_market %d: %w", mktIdx, err)
 		}
 		log.Printf("lighter-private: subscribed to account_market/%d/%d", mktIdx, accountID)
@@ -247,7 +247,7 @@ func (lp *LighterPrivate) connect(ctx context.Context) error {
 				return err
 			}
 			if result.Get("type").String() == "ping" {
-				if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"pong"}`)); err != nil {
+				if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(`{"type":"pong"}`)); err != nil {
 					return fmt.Errorf("write app pong: %w", err)
 				}
 				continue

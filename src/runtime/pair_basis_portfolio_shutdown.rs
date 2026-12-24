@@ -164,7 +164,22 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
             );
         }
     }
+    let needs_retry_verify = coords
+        .iter()
+        .zip(&cancels)
+        .zip(&accts)
+        .any(|((c, cancel), acct)| {
+            [
+                (c.config().primary.venue, &cancel.0, &acct.0),
+                (c.config().hedge.venue, &cancel.1, &acct.1),
+            ]
+            .into_iter()
+            .any(|(v, c_res, a_res)| {
+                (c_res.is_err() || a_res.is_err()) && !budget.is_rate_limited(v)
+            })
+        });
     let (verify_cancels, verify_accts) = if any_flatten_dispatched
+        || needs_retry_verify
         || crate::strategy::pair_basis::ShutdownBudget::mono_now() >= budget.write_until
     {
         let (fc, fa, _) = stop_sweep(coords, &now_ms, budget.last_fence, budget.verify_until).await;

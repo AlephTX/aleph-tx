@@ -731,3 +731,91 @@ func TestHyperliquidStampsSocketReceiptNsBeforeDispatch(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestHyperliquidReconnectRestoresEqualTimestampSnapshotWithoutResurrectingClearedQuote(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("aleph-matrix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	depth, err := shm.NewDepthWriter(shm.Path("aleph-depth"), 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depth.Close()
+
+	withTestSymbolRegistry(t, map[string]uint16{"NVDA": 1003})
+	hl := NewHyperliquidWithDepth(config.ExchangeConfig{
+		Enabled:  true,
+		WSURL:    "ws://unused",
+		Symbols:  map[string]string{"NVDA": "xyz:NVDA"},
+		FastBook: true,
+	}, matrix, depth)
+	target := hl.symMap["xyz:NVDA"]
+	hl.reconnect = newHLReconnectState(1)
+	lastBbo := make(map[hlTarget]int64)
+	lastDepth := make(map[hlTarget]int64)
+	now := time.Now()
+	tsMs := now.UnixMilli()
+
+	// 1. Publish valid L2 snapshot at T0.
+	if err := hl.handleMessageWithDepth(buildHyperliquidL2BenchmarkPayload(5, tsMs), now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok := matrix.ReadBBO(target.exchangeID, target.symbolID); !ok || snap.BidPrice != 145.00 {
+		t.Fatalf("expected live BBO 145.00, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 2. Simulate disconnect invalidation + reconnect snapshot allowance.
+	hl.invalidateAll()
+	hl.armReconnectSnapshotAllowance()
+	if _, ok := matrix.ReadBBO(target.exchangeID, target.symbolID); ok {
+		t.Fatal("expected invalidated BBO after disconnect")
+	}
+
+	// Quiet HIP-3 market replays exact same timestamp T0 -> MUST restore BBO & depth.
+	if err := hl.handleMessageWithDepth(buildHyperliquidL2BenchmarkPayload(5, tsMs), now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok := matrix.ReadBBO(target.exchangeID, target.symbolID); !ok || snap.BidPrice != 145.00 {
+		t.Fatalf("reconnect equal-timestamp snapshot must restore BBO, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 3. Explicit crossed/empty BBO invalidation at T1 followed by reconnect must NOT resurrect T1.
+	ts1 := tsMs + 10
+	emptyBBO := []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[null,null]}}`, ts1))
+	if err := hl.handleMessageWithDepth(emptyBBO, now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	hl.invalidateAll()
+	hl.armReconnectSnapshotAllowance()
+	if err := hl.handleMessageWithDepth(buildHyperliquidL2BenchmarkPayload(5, ts1), now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := matrix.ReadBBO(target.exchangeID, target.symbolID); ok {
+		t.Fatal("reconnect at T1 must NOT resurrect a BBO cleared by empty book at T1")
+	}
+
+	// 4. Valid L2 at T2 followed by same-ms crossed L2 at T2 must clear BOTH BBO and depth
+	// and prevent depth resurrection across disconnect/reconnect at T2.
+	ts2 := ts1 + 10
+	if err := hl.handleMessageWithDepth(buildHyperliquidL2BenchmarkPayload(5, ts2), now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	crossedL2 := []byte(fmt.Sprintf(`{"channel":"l2Book","data":{"coin":"xyz:NVDA","time":%d,"levels":[[{"px":"145.10","sz":"5","n":1}],[{"px":"145.00","sz":"5","n":1}]]}}`, ts2))
+	if err := hl.handleMessageWithDepth(crossedL2, now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := depth.ReadDepth(target.symbolID, target.exchangeID); ok {
+		t.Fatal("same-ms crossed l2Book must invalidate depth")
+	}
+	hl.invalidateAll()
+	hl.armReconnectSnapshotAllowance()
+	if err := hl.handleMessageWithDepth(buildHyperliquidL2BenchmarkPayload(5, ts2), now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := depth.ReadDepth(target.symbolID, target.exchangeID); ok {
+		t.Fatal("reconnect at T2 must NOT resurrect depth cleared by same-ms crossed l2Book at T2")
+	}
+}
