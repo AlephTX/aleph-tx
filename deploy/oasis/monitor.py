@@ -167,6 +167,21 @@ LOG_PRIORITY = {"0": "emerg", "1": "alert", "2": "crit", "3": "error", "4": "war
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
+_SYSTEMD_NOTIFY_ENV_KEYS = ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+
+
+def _subprocess_env() -> dict[str, str] | None:
+    """Strip systemd notify/watchdog vars so child tools never emit spurious sd_notify datagrams."""
+    if not any(k in os.environ for k in _SYSTEMD_NOTIFY_ENV_KEYS):
+        return None
+    return {k: v for k, v in os.environ.items() if k not in _SYSTEMD_NOTIFY_ENV_KEYS}
+
+
+def _subprocess_env_kwargs() -> dict[str, Any]:
+    env = _subprocess_env()
+    return {"env": env} if env is not None else {}
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -176,9 +191,12 @@ def read_quote(fd, exchange, symbol, now_ns):
         return None
     offset = NUM_SYMBOLS * 8 + (symbol * NUM_EXCHANGES + exchange) * BBO.size
     for _ in range(4):
-        before = os.pread(fd, SEQUENCE.size, offset)
-        raw = os.pread(fd, BBO.size, offset)
-        after = os.pread(fd, SEQUENCE.size, offset)
+        try:
+            before = os.pread(fd, SEQUENCE.size, offset)
+            raw = os.pread(fd, BBO.size, offset)
+            after = os.pread(fd, SEQUENCE.size, offset)
+        except OSError:
+            return None
         if len(raw) != BBO.size or len(before) != SEQUENCE.size or len(after) != SEQUENCE.size:
             return None
         seq, msg_type, venue, asset, timestamp, bid, bid_size, ask, ask_size = BBO.unpack(raw)
@@ -218,9 +236,12 @@ def read_depth(
         return None
     offset = DEPTH_HEADER_SIZE + (symbol * NUM_EXCHANGES + exchange) * DEPTH_SLOT.size
     for _ in range(4):
-        before = os.pread(fd, SEQUENCE.size, offset)
-        raw = os.pread(fd, DEPTH_SLOT.size, offset)
-        after = os.pread(fd, SEQUENCE.size, offset)
+        try:
+            before = os.pread(fd, SEQUENCE.size, offset)
+            raw = os.pread(fd, DEPTH_SLOT.size, offset)
+            after = os.pread(fd, SEQUENCE.size, offset)
+        except OSError:
+            return None
         if len(raw) != DEPTH_SLOT.size or len(before) != SEQUENCE.size or len(after) != SEQUENCE.size:
             return None
         unpacked = DEPTH_SLOT.unpack(raw)
@@ -337,15 +358,21 @@ def configured_markets(config_path=None, *, strict=False):
 
 def markets(config_path: str | Path | None = None, *, for_alerts: bool = False) -> list[dict[str, Any]]:
     fd = None
+    open_failed_perm = False
     try:
         fd = os.open(MATRIX, os.O_RDONLY)
     except FileNotFoundError:
         if for_alerts:
             raise
+    except OSError:
+        if for_alerts:
+            raise
+        open_failed_perm = True
     try:
         if for_alerts and fd is not None and os.fstat(fd).st_size < NUM_SYMBOLS * (8 + NUM_EXCHANGES * BBO.size):
             raise ValueError("truncated quote matrix")
         clock = time.time_ns()
+        fallback_state = "unavailable" if open_failed_perm else "waiting"
         out: list[dict[str, Any]] = []
         for venue, symbol, exchange_id, symbol_id, is_optional in configured_markets(config_path, strict=for_alerts):
             entry: dict[str, Any] = {
@@ -353,7 +380,7 @@ def markets(config_path: str | Path | None = None, *, for_alerts: bool = False) 
                 "symbol": symbol,
                 **(
                     (read_quote(fd, exchange_id, symbol_id, clock) if fd is not None else None)
-                    or {"state": "waiting"}
+                    or {"state": fallback_state}
                 ),
             }
             if is_optional:
@@ -711,7 +738,7 @@ def services(*, for_alerts=False):
     try:
         proc = subprocess.run(["systemctl", "show", "--no-pager", "--property=" + ",".join(keys),
                                *(name + ".service" for name in SERVICES)], capture_output=True,
-                              text=True, timeout=2, check=False)
+                              text=True, timeout=2, check=False, **_subprocess_env_kwargs())
     except (OSError, subprocess.TimeoutExpired):
         return {name: {"ActiveState": "unknown"} for name in SERVICES}
     entries = (dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
@@ -784,17 +811,31 @@ def request_json(url, body=None):
 
 
 def decimal_string(value):
+    if isinstance(value, bool):
+        raise ValueError("invalid number")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("invalid number")
+        value = str(value)
     value = Decimal(value)
     if not value.is_finite():
         raise ValueError("invalid number")
     return str(value)
 
 
+def _optional_decimal_string(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return decimal_string(value)
+
+
 def position(symbol, size, entry, pnl, liquidation):
     size = decimal_string(size)
-    return {"symbol": symbol, "size": size, "entry": None if entry is None else decimal_string(entry),
+    return {"symbol": symbol, "size": size, "entry": _optional_decimal_string(entry),
             "unrealized_pnl": decimal_string(pnl),
-            "liquidation": None if liquidation is None else decimal_string(liquidation)}
+            "liquidation": _optional_decimal_string(liquidation)}
 
 
 def lighter_positions(index, base_url="https://mainnet.zklighter.elliot.ai"):
@@ -860,23 +901,58 @@ def bulk_positions(pubkey):
         raise ValueError("invalid BULK pubkey")
     data = request_json("https://mainnet-api1.bulk.trade/api/v1/account",
                         {"type": "fullAccount", "user": pubkey})
-    entries = data if isinstance(data, list) else [data]
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        entries = [data]
+    else:
+        raise ValueError("invalid BULK account response")
+    if not entries:
+        raise ValueError("empty BULK account response")
     rows = []
     for entry in entries:
         if not isinstance(entry, dict):
-            continue
-        raw_acc = entry.get("fullAccount")
-        account = raw_acc if isinstance(raw_acc, dict) else entry
-        for item in account.get("positions") or []:
-            size = Decimal(str(item["size"]))
+            raise ValueError("invalid BULK account entry")
+        if "fullAccount" in entry:
+            account = entry["fullAccount"]
+            if not isinstance(account, dict):
+                raise ValueError("invalid BULK fullAccount payload")
+        else:
+            account = entry
+        raw_positions = account.get("positions")
+        if not isinstance(raw_positions, list):
+            raise ValueError("missing BULK positions")
+        for item in raw_positions:
+            if not isinstance(item, dict) or "symbol" not in item or "size" not in item:
+                raise ValueError("invalid BULK position row")
+            size = Decimal(decimal_string(item["size"]))
             if size == 0:
                 continue
-            if not size.is_finite():
-                raise ValueError("invalid BULK size")
+            symbol = str(item["symbol"] or "").strip()
+            if not symbol:
+                raise ValueError("missing BULK position symbol")
             pnl = item.get("unrealizedPnl")
-            rows.append(position(item["symbol"], size, item.get("entryPrice"),
+            rows.append(position(symbol, size, item.get("entryPrice"),
                                  "0" if pnl is None else pnl, item.get("liquidationPrice")))
     return rows
+
+
+ACCOUNT_MAX_ERROR_BACKOFF = 120.0
+ACCOUNT_STAGGER_SECS = 2.0
+
+
+def _parse_retry_after_seconds(exc: HTTPError) -> float | None:
+    headers = getattr(exc, "headers", None)
+    raw = headers.get("Retry-After") if headers is not None else None
+    if not raw:
+        return None
+    try:
+        secs = float(str(raw).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(secs) or secs <= 0:
+        return None
+    return min(ACCOUNT_MAX_ERROR_BACKOFF, secs)
 
 
 class Accounts:
@@ -900,20 +976,36 @@ class Accounts:
         self.snapshots = {venue: {"state": "waiting" if account else "unconfigured"}
                           for venue, account, _ in self.sources}
         self._consecutive_errors = {venue: 0 for venue, _, _ in self.sources}
+        self._retry_after: dict[str, float | None] = {venue: None for venue, _, _ in self.sources}
 
     def start(self):
+        active_idx = 0
         for venue, account, fetch in self.sources:
             if account:
-                threading.Thread(target=self.poll, args=(venue, account, fetch), daemon=True).start()
+                delay = active_idx * ACCOUNT_STAGGER_SECS
+                active_idx += 1
+                threading.Thread(target=self.poll, args=(venue, account, fetch, delay), daemon=True).start()
+
+    def next_sleep_seconds(self, venue: str) -> float:
+        err_count = self._consecutive_errors.get(venue, 0)
+        if err_count <= 0:
+            return float(ACCOUNT_REFRESH)
+        backoff = min(ACCOUNT_MAX_ERROR_BACKOFF, float(ACCOUNT_REFRESH) * (2 ** min(err_count - 1, 3)))
+        retry_after = self._retry_after.get(venue)
+        return max(backoff, retry_after) if retry_after is not None else backoff
 
     def poll_once(self, venue, account, fetch):
         try:
             rows = fetch(account)
             self._consecutive_errors[venue] = 0
+            self._retry_after[venue] = None
             snapshot = {"state": "ready", "positions": rows, "as_of": now_iso()}
         except Exception as exc:
             err_count = self._consecutive_errors.get(venue, 0) + 1
             self._consecutive_errors[venue] = err_count
+            self._retry_after[venue] = (
+                _parse_retry_after_seconds(exc) if isinstance(exc, HTTPError) and exc.code == 429 else None
+            )
             error = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
             snapshot = {
                 "state": "error",
@@ -924,10 +1016,12 @@ class Accounts:
         self.snapshots[venue] = snapshot
         return snapshot
 
-    def poll(self, venue, account, fetch):
+    def poll(self, venue, account, fetch, initial_delay: float = 0.0):
+        if initial_delay > 0:
+            time.sleep(initial_delay)
         while True:
             self.poll_once(venue, account, fetch)
-            time.sleep(ACCOUNT_REFRESH)
+            time.sleep(self.next_sleep_seconds(venue))
 
 
 def journal_tail(unit, lines):
@@ -935,7 +1029,8 @@ def journal_tail(unit, lines):
     if unit not in SERVICES:
         raise ValueError("unknown unit")
     proc = subprocess.run(["journalctl", "-u", unit + ".service", "-n", str(lines), "-o", "json",
-                           "--no-pager"], capture_output=True, text=True, timeout=4, check=False)
+                           "--no-pager"], capture_output=True, text=True, timeout=4, check=False,
+                          **_subprocess_env_kwargs())
     rows = []
     for line in proc.stdout.splitlines():
         try:
@@ -972,7 +1067,7 @@ def stop_live():
     try:
         show_proc = subprocess.run(
             ["systemctl", "show", "--no-pager", "--property=Id,LoadState,ActiveState", *LIVE_UNITS],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, timeout=5, check=False, **_subprocess_env_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         show_proc = None
@@ -989,7 +1084,7 @@ def stop_live():
             if not targets:
                 return live_units()
     proc = subprocess.run(["systemctl", "stop", "--no-block", *targets], capture_output=True,
-                          text=True, timeout=10, check=False)
+                          text=True, timeout=10, check=False, **_subprocess_env_kwargs())
     if proc.returncode != 0:
         raise PermissionError(proc.stderr.strip()[:300] or "systemctl stop failed")
     return live_units()
@@ -1053,7 +1148,7 @@ def chrony_status(timeout: float = 2) -> dict[str, Any]:
     """Read-only `chronyc tracking` probe; returns unavailable on missing/error without raising."""
     try:
         proc = subprocess.run(["chronyc", "tracking"], capture_output=True, text=True,
-                              timeout=timeout, check=False)
+                              timeout=timeout, check=False, **_subprocess_env_kwargs())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"state": "unavailable", "error": type(exc).__name__}
     if proc.returncode != 0:
@@ -1295,7 +1390,7 @@ def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None 
     try:
         proc = subprocess.run(
             ["journalctl", "-u", "aleph-tx-flywheel.service", "-n", "60", "--no-pager", "-o", "cat"],
-            capture_output=True, text=True, timeout=2, check=False,
+            capture_output=True, text=True, timeout=2, check=False, **_subprocess_env_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         journal_err = type(exc).__name__
@@ -1759,14 +1854,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.json({"ok": True, "requested_at": now_iso(), "units": units}, 202)
 
     def static(self, route):
+        assets_root = (STATIC / "assets").resolve()
         target = (STATIC / route.lstrip("/")).resolve()
+        raw_is_asset = route == "/assets" or route.startswith("/assets/")
         if not target.is_relative_to(STATIC) or not target.is_file():
+            if raw_is_asset:
+                return self.send_error(404)
             target = STATIC / "index.html"  # SPA fallback for client-side routes
             if not target.is_file():
                 return self.send_error(404)
-        immutable = "/assets/" in route
+        is_immutable_asset = target.is_relative_to(assets_root)
         return self.respond(target.read_bytes(), MIME.get(target.suffix, "application/octet-stream"),
-                            cache="public, max-age=31536000, immutable" if immutable else "no-store")
+                            cache="public, max-age=31536000, immutable" if is_immutable_asset else "no-store")
 
     def json(self, payload, status=200):
         return self.respond(json.dumps(payload, allow_nan=False, default=str).encode(),
@@ -2005,6 +2104,10 @@ def start_watchdog_thread(
 
 
 if __name__ == "__main__":
+    notify_socket = os.environ.pop("NOTIFY_SOCKET", None)
+    wd_period = watchdog_interval_seconds()
+    os.environ.pop("WATCHDOG_PID", None)
+    os.environ.pop("WATCHDOG_USEC", None)
     port = int(os.environ.get("ALEPH_MONITOR_PORT", "8765"))
     server = MonitorHTTPServer(("127.0.0.1", port), Handler)
     metadata = ROOT / "release.json"
@@ -2014,7 +2117,7 @@ if __name__ == "__main__":
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     server.store = TelemetryStore(DB_PATH, TELEMETRY_DIR)
     last_ingest_mono = [time.monotonic()]
-    ingest_max_stall = max(30.0, watchdog_interval_seconds() * 3.0)
+    ingest_max_stall = max(30.0, wd_period * 3.0)
     threading.Thread(
         target=ingest_loop,
         args=(server.store,),
@@ -2029,13 +2132,15 @@ if __name__ == "__main__":
         daemon=True,
     ).start()
     print(f"AlephTX dashboard listening on http://127.0.0.1:{port}", flush=True)
-    sd_notify(b"READY=1")
+    sd_notify(b"READY=1", socket_path=notify_socket)
     stop_watchdog, _ = start_watchdog_thread(
-        liveness_fn=lambda: (time.monotonic() - last_ingest_mono[0]) <= ingest_max_stall
+        interval=wd_period,
+        notify_fn=lambda msg: sd_notify(msg, socket_path=notify_socket),
+        liveness_fn=lambda: (time.monotonic() - last_ingest_mono[0]) <= ingest_max_stall,
     )
     try:
         server.serve_forever()
     finally:
-        sd_notify(b"STOPPING=1")
+        sd_notify(b"STOPPING=1", socket_path=notify_socket)
         stop_watchdog.set()
         server.server_close()

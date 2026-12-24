@@ -147,10 +147,10 @@ const orderCols: Column<Order>[] = [
   },
 ]
 
-export function OrdersPanel({ sessionId }: { sessionId?: string }) {
+export function OrdersPanel({ sessionId, active = true }: { sessionId?: string; active?: boolean }) {
   const [status, setStatus] = useState<'open' | 'all'>('open')
   const [side, setSide] = useState<SideFilter>('all')
-  const { data, error } = useOrders(status, 200, sessionId)
+  const { data, error } = useOrders(status, 200, sessionId, active)
   const rows = useMemo(() => {
     const all = data?.orders ?? []
     return side === 'all' ? all : all.filter((o) => o.side === side)
@@ -419,8 +419,24 @@ const marketCols: Column<Market>[] = [
     label: '状态',
     sortValue: (m) => m.age_ms ?? Number.MAX_SAFE_INTEGER,
     render: (m) => (
-      <Badge tone={m.state === 'live' ? 'ok' : m.state === 'stale' ? 'warn' : 'idle'}>
-        {m.state === 'live' ? '实时' : m.state === 'stale' ? '过期' : '等待'}
+      <Badge
+        tone={
+          m.state === 'live'
+            ? 'ok'
+            : m.state === 'stale'
+              ? 'warn'
+              : m.state === 'unavailable'
+                ? 'bad'
+                : 'idle'
+        }
+      >
+        {m.state === 'live'
+          ? '实时'
+          : m.state === 'stale'
+            ? '过期'
+            : m.state === 'unavailable'
+              ? '不可用'
+              : '等待'}
         {m.age_ms != null && ` ${num(m.age_ms / 1000, 1)}s`}
       </Badge>
     ),

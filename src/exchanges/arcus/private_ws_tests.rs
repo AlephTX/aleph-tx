@@ -398,3 +398,128 @@ async fn user_fills_subscribed_ack_without_trade_id_is_accepted_and_malformed_fi
         );
     }
 }
+
+#[test]
+fn effective_stale_timeout_defaults_to_three_pings_and_spawn_validates_bounds() {
+    let mut cfg = test_cfg();
+    assert_eq!(cfg.ping_interval, Duration::from_secs(15));
+    assert_eq!(cfg.stale_timeout, None);
+    assert_eq!(cfg.effective_stale_timeout(), Duration::from_secs(45));
+
+    cfg.ping_interval = Duration::ZERO;
+    assert!(ArcusPrivateWs::spawn(cfg.clone()).is_err());
+
+    cfg.ping_interval = Duration::from_secs(10);
+    cfg.stale_timeout = Some(Duration::from_secs(10));
+    assert!(ArcusPrivateWs::spawn(cfg.clone()).is_err());
+
+    cfg.ping_interval = Duration::from_millis(1);
+    cfg.stale_timeout = Some(Duration::from_millis(4));
+    assert!(ArcusPrivateWs::spawn(cfg).is_err());
+}
+
+#[tokio::test]
+async fn get_orders_reply_with_explicit_null_error_fields_succeeds() {
+    let mut tracker = AccountSequenceTracker::default();
+    let mut conn = ConnState::default();
+    let (tx, mut rx) = mpsc::channel(8);
+    conn.track_in_flight(
+        7,
+        ReconcileOrigin {
+            gap: None,
+            market: None,
+        },
+        far_deadline(),
+    );
+    let reply = json!({
+        "method": "orders",
+        "id": 7,
+        "status": 200,
+        "error": null,
+        "errorType": null,
+        "result": {
+            "error": null,
+            "errorType": null,
+            "openOrders": [],
+            "recentClosedOrders": []
+        }
+    })
+    .to_string();
+    assert!(matches!(
+        frame(&reply, &mut tracker, &mut conn, &tx).await,
+        FrameAction::None
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(PrivateWsEvent::OrdersReconciled { id: Some(7), .. })
+    ));
+}
+
+#[tokio::test]
+async fn blackholed_silent_socket_fires_default_stale_timeout_without_close_hang() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Hold the accepted WS open without reading pings or sending any frames.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let mut cfg = ArcusPrivateWsConfig::new(url, ADDR, 0).unwrap();
+    cfg.channels = vec![PrivateChannel::Orders];
+    cfg.auto_reconnect = false;
+    cfg.ping_interval = Duration::from_millis(25);
+    cfg.stale_timeout = None;
+    assert_eq!(cfg.effective_stale_timeout(), Duration::from_millis(75));
+
+    let (client, mut rx) = ArcusPrivateWs::spawn(cfg).unwrap();
+    let mut saw_stale = false;
+    let started = Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = rx.recv().await {
+            if let PrivateWsEvent::StreamLost { reason, .. } = ev
+                && reason.contains("stale timeout")
+            {
+                saw_stale = true;
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(saw_stale, "expected default stale timeout to fire");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "stale timeout must drop blackholed socket directly without 1s close hang"
+    );
+    client.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_handshake_cancels_promptly_on_shutdown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let Ok((_stream, _)) = listener.accept().await else {
+            return;
+        };
+        // Accept TCP but never send an HTTP 101 Switching Protocols reply.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let mut cfg = ArcusPrivateWsConfig::new(url, ADDR, 0).unwrap();
+    cfg.channels = vec![PrivateChannel::Orders];
+    cfg.auto_reconnect = true;
+    let (client, _rx) = ArcusPrivateWs::spawn(cfg).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), client.shutdown())
+        .await
+        .expect("shutdown must cancel stalled WS connect promptly");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    server.abort();
+}

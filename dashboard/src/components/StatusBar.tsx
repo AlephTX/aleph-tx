@@ -88,7 +88,10 @@ export function StatusBar({
     () => ({ ...LABELS, ...Object.fromEntries(liveUnits.map((u) => [u.unit, u.label])) }),
     [liveUnits],
   )
-  const liveActive = liveUnits.some((u) => status?.services[u.unit]?.ActiveState === 'active')
+  const liveActive = liveUnits.some((u) => {
+    const state = status?.services[u.unit]?.ActiveState
+    return state !== undefined && state !== 'inactive' && state !== 'failed'
+  })
   const stale = updatedAt > 0 && now - updatedAt > 15_000
   const link: { tone: BadgeTone; text: string } = error
     ? { tone: 'bad', text: '连接中断' }

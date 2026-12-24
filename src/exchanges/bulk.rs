@@ -123,6 +123,8 @@ impl BulkInfo {
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(10))
+                .no_proxy()
+                .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("AlephTX/BULK")
                 .build()?,
@@ -209,24 +211,45 @@ pub struct BulkFullAccount {
     pub authorized_agent_wallets: Vec<String>,
 }
 
+fn canonical_usd_symbol(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_uppercase();
+    match norm.split_once('-') {
+        Some((base, "USD")) => base.to_owned(),
+        _ => norm,
+    }
+}
+
 impl BulkFullAccount {
     pub fn position_for(&self, symbol: &str) -> Decimal {
-        self.positions
+        let norm = symbol.trim().to_ascii_uppercase();
+        if let Some(pos) = self
+            .positions
             .iter()
-            .find(|p| p.symbol == symbol)
-            .map(|p| p.size)
-            .unwrap_or(Decimal::ZERO)
+            .find(|p| p.symbol.trim().to_ascii_uppercase() == norm)
+        {
+            return pos.size;
+        }
+        if let Some((base, "USD")) = norm.split_once('-')
+            && let Some(pos) = self
+                .positions
+                .iter()
+                .find(|p| p.symbol.trim().to_ascii_uppercase() == base)
+        {
+            return pos.size;
+        }
+        Decimal::ZERO
     }
 
     /// Open order count attributed to `symbol` (case-insensitive, matching both exact `"BTC-USD"`
-    /// and bare base-ticker `"BTC"` items), conservatively adding any unattributed open orders.
+    /// and bare base-ticker `"BTC"` items for USD-quoted symbols), conservatively adding any
+    /// unattributed open orders.
     pub fn open_orders_for(&self, symbol: &str) -> usize {
         let norm = symbol.trim().to_ascii_uppercase();
         let exact = self.open_orders_by_symbol.get(&norm).copied().unwrap_or(0);
-        let bare = norm
-            .split_once('-')
-            .map(|(base, _)| self.open_orders_by_symbol.get(base).copied().unwrap_or(0))
-            .unwrap_or(0);
+        let bare = match norm.split_once('-') {
+            Some((base, "USD")) => self.open_orders_by_symbol.get(base).copied().unwrap_or(0),
+            _ => 0,
+        };
         exact
             .saturating_add(bare)
             .saturating_add(self.unattributed_open_orders)
@@ -373,7 +396,7 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
             .filter(|s| !s.trim().is_empty())
             .context("missing position symbol")?;
         ensure!(
-            seen_symbols.insert(sym.trim().to_ascii_uppercase()),
+            seen_symbols.insert(canonical_usd_symbol(sym)),
             "duplicate BULK position row for {sym}"
         );
         let size = item
@@ -555,5 +578,35 @@ mod tests {
         let acct3 = parse_full_account(&wrapped).expect("parse wrapped");
         assert_eq!(acct3.open_orders_for("BTC-USD"), 2);
         assert_eq!(acct3.open_orders_for("ETH-USD"), 0);
+
+        let norm_pos = json!({
+            "fullAccount": {
+                "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "positions": [
+                    { "symbol": " btc-usd ", "size": "0.15" },
+                    { "symbol": "eth", "size": "-0.25" }
+                ],
+                "openOrders": []
+            }
+        });
+        let acct4 = parse_full_account(&norm_pos).expect("parse normalized positions");
+        assert_eq!(acct4.position_for("BTC-USD"), Decimal::new(15, 2));
+        assert_eq!(acct4.position_for("ETH-USD"), Decimal::new(-25, 2));
+        assert_eq!(acct4.position_for("ETH-EUR"), Decimal::ZERO);
+        assert_eq!(acct4.position_for("ETH-USDC"), Decimal::ZERO);
+        assert_eq!(acct4.position_for("SOL-USD"), Decimal::ZERO);
+
+        // Canonical duplicate ("BTC-USD" + bare "BTC") must fail closed instead of dropping exposure.
+        let dup_canonical = json!({
+            "fullAccount": {
+                "margin": { "totalMargin": 120.5, "availableMargin": 100.0 },
+                "positions": [
+                    { "symbol": "BTC-USD", "size": "0.1" },
+                    { "symbol": "BTC", "size": "0.5" }
+                ],
+                "openOrders": []
+            }
+        });
+        assert!(parse_full_account(&dup_canonical).is_err());
     }
 }

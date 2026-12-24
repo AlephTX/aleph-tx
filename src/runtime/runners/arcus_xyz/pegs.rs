@@ -94,7 +94,10 @@ struct Trade {
     price: f64,
     /// Unbiased mid/trade price used for cross-stablecoin FX valuation multipliers.
     fair_price: f64,
+    /// Oldest exchange leg timestamp (conservative freshness / age bound).
     source_ms: u64,
+    /// Newest exchange leg timestamp (`== source_ms` on single-leg venues; prevents future skew or regression on leg 2).
+    max_source_ms: u64,
     id: u64,
 }
 
@@ -162,23 +165,29 @@ fn decode_bitstamp_ticker(body: &Value) -> Option<Trade> {
         price,
         fair_price,
         source_ms,
-        id: source_ms,
+        max_source_ms: source_ms,
+        // Use id=0 so any real trade (`tid > 0`) in the same 1s bucket cleanly supersedes ticker fallback.
+        id: 0,
     })
 }
 
 fn decode_okx_cross_usd(leg1_body: &Value, leg2_body: &Value) -> Option<Trade> {
     let (b1, a1, ts1) = decode_okx_ticker(leg1_body)?;
     let (b2, a2, ts2) = decode_okx_ticker(leg2_body)?;
-    // Conservative cross-implied bid/ask and older of the two exchange timestamps.
+    // Conservative cross-implied bid/ask and older of the two exchange timestamps;
+    // encode the newer leg timestamp in `max_source_ms` and `id` so faster-leg updates/depegs
+    // advance monotonically while future skew or regression on either leg fails closed.
     let bid = b1 * b2;
     let ask = a1 * a2;
     let source_ms = ts1.min(ts2);
+    let max_source_ms = ts1.max(ts2);
     let (price, fair_price) = bbo_peg_prices(bid, ask)?;
     Some(Trade {
         price,
         fair_price,
         source_ms,
-        id: source_ms,
+        max_source_ms,
+        id: max_source_ms,
     })
 }
 
@@ -201,8 +210,10 @@ impl Market<'_> {
                         return None;
                     }
                     let px = row.get(0)?.as_str()?.parse().ok()?;
+                    let source_ms = ms as u64;
                     Trade {
-                        source_ms: ms as u64,
+                        source_ms,
+                        max_source_ms: source_ms,
                         price: px,
                         fair_price: px,
                         id: unsigned(row.get(6)?)?,
@@ -210,8 +221,10 @@ impl Market<'_> {
                 }
                 Exchange::Bitstamp => {
                     let px = row.get("price")?.as_str()?.parse().ok()?;
+                    let source_ms = unsigned(row.get("date")?)?.checked_mul(1000)?;
                     Trade {
-                        source_ms: unsigned(row.get("date")?)?.checked_mul(1000)?,
+                        source_ms,
+                        max_source_ms: source_ms,
                         price: px,
                         fair_price: px,
                         id: unsigned(row.get("tid")?)?,
@@ -319,12 +332,14 @@ impl Slot {
         self.reported_source_ms = next.map(|trade| trade.source_ms);
         self.status = match next {
             None => SourceStatus::Unavailable,
-            Some(new) if new.source_ms > now_ms.saturating_add(max_skew) => {
+            Some(new) if new.max_source_ms > now_ms.saturating_add(max_skew) => {
                 SourceStatus::FutureTimestamp
             }
             Some(new)
                 if self.trade.is_some_and(|old| {
-                    new != old && (new.source_ms, new.id) <= (old.source_ms, old.id)
+                    new != old
+                        && ((new.source_ms, new.id) <= (old.source_ms, old.id)
+                            || new.max_source_ms < old.max_source_ms)
                 }) =>
             {
                 SourceStatus::RegressingOrConflictingTrade
@@ -339,7 +354,7 @@ impl Slot {
     fn fresh(&self, now_ms: u64, cfg: &TailRiskConfig) -> bool {
         self.status == SourceStatus::Accepted
             && self.trade.is_some_and(|trade| {
-                trade.source_ms <= now_ms.saturating_add(cfg.max_future_skew_ms)
+                trade.max_source_ms <= now_ms.saturating_add(cfg.max_future_skew_ms)
                     && now_ms.saturating_sub(trade.source_ms) <= cfg.max_peg_age_ms
             })
     }
@@ -583,6 +598,7 @@ impl PegSnapshot {
         self.slots[slot].observe(
             Some(Trade {
                 source_ms,
+                max_source_ms: source_ms,
                 price,
                 fair_price: price,
                 id,

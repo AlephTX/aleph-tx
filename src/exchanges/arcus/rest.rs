@@ -449,96 +449,14 @@ impl ArcusTrading {
             return Ok(receipt);
         }
 
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ErrorResponse {
-            #[serde(default)]
-            error: Option<String>,
-            #[serde(default)]
-            message: Option<String>,
-            #[serde(default)]
-            error_type: Option<String>,
-            #[serde(default)]
-            reason: Option<String>,
-            #[serde(default)]
-            retry_after_ms: Option<u64>,
-            #[serde(default)]
-            client_id: Option<String>,
-            #[serde(default)]
-            client_ids: Option<Vec<String>>,
-        }
-
         let body_bytes = response.bytes().await.ok();
-        let parsed = body_bytes
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<ErrorResponse>(bytes).ok());
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let (reason, retry_after_ms, client_id, client_ids, message) = match parsed {
-                Some(body) => {
-                    let msg = body
-                        .error
-                        .or(body.message)
-                        .unwrap_or_else(|| "rate limited".to_owned());
-                    (
-                        body.reason.unwrap_or_else(|| "unknown".to_owned()),
-                        body.retry_after_ms.or(retry_after_header_ms),
-                        body.client_id,
-                        body.client_ids.unwrap_or_default(),
-                        msg.chars().take(240).collect(),
-                    )
-                }
-                None => (
-                    "unknown".to_owned(),
-                    retry_after_header_ms,
-                    None,
-                    Vec::new(),
-                    "HTTP 429 Too Many Requests".to_owned(),
-                ),
-            };
-            return Err(ExecutionError::RateLimited {
-                path,
-                reason,
-                retry_after_ms,
-                client_id,
-                client_ids,
-                message,
-            }
-            .into());
-        }
-
-        if let Some(ref body) = parsed
-            && body.error_type.as_deref() == Some("Transmission")
-        {
-            let message = body
-                .error
-                .as_deref()
-                .or(body.message.as_deref())
-                .unwrap_or("OrderTransmissionFailed")
-                .chars()
-                .take(240)
-                .collect();
-            return Err(ExecutionError::TransmissionFailed { path, message }.into());
-        }
-
-        // Only documented gateway validation/auth failures prove this request
-        // was rejected. A duplicate ID still requires reconciling the original.
-        if matches!(
+        Err(super::rest_error::classify_submit_error(
+            path,
             status,
-            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) {
-            let message = parsed
-                .and_then(|body| body.error.or(body.message))
-                .map(|m| m.chars().take(240).collect())
-                .unwrap_or_else(|| "no exchange error detail".into());
-            return Err(ExecutionError::Rejected {
-                path,
-                status,
-                message,
-            }
-            .into());
-        }
-        Err(uncertain(format!("HTTP {status}")).into())
+            body_bytes.as_deref(),
+            retry_after_header_ms,
+        )
+        .into())
     }
 }
 

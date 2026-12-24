@@ -297,7 +297,7 @@ export default function App() {
               <div className="space-y-3 pt-1">
                 <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
                   <div className="xl:col-span-2">
-                    <OrdersPanel sessionId={effectiveSessionId} />
+                    <OrdersPanel sessionId={effectiveSessionId} active={activeTab === 'execution'} />
                   </div>
                   <OrderBookLadder
                     depth={liveDepth}

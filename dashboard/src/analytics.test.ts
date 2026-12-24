@@ -283,11 +283,13 @@ describe('strategy analytics & guard invariants', () => {
         markets: [
           { venue: 'Lighter', symbol: 'ETH', state: 'live', bid: 2499.9, ask: 2500.1, mid: 2500 },
           { venue: 'Binance', symbol: 'ETH', state: 'live', bid: 2501.0, ask: 2501.5, mid: 2501.25 },
+          { venue: 'Arcus', symbol: 'BTC', state: 'unavailable' },
         ],
       }),
     )
     expect(marketsHtml).toContain('跨所实时参考基差')
     expect(marketsHtml).toContain('+5.00 bps')
+    expect(marketsHtml).toContain('不可用')
 
     const sessionsHtml = renderToStaticMarkup(
       createElement(

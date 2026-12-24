@@ -18,10 +18,15 @@
 //! - Reconnects with capped exponential backoff and jitter.
 //! - Performs proactive graceful rollover before Arcus's `24h` auto-close (`82_800s` default).
 
+use super::private_ws_io::{
+    ConnectOutcome, build_subscribe_messages, connect_cancelable, ws_close_bounded, ws_send_bounded,
+};
 use super::{Network, Side};
 use crate::transport::ReconnectBackoff;
 use anyhow::{Context, Result, anyhow, ensure};
-use futures::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures::SinkExt;
+use futures::StreamExt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -37,7 +42,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
-use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 
 /// Default proactive connection rollover age (`23h`, safely below Arcus's `24h` auto-close).
 ///
@@ -537,6 +542,20 @@ impl ArcusPrivateWsConfig {
             event_channel_capacity: 1024,
             command_channel_capacity: 64,
             auto_reconnect: true,
+        })
+    }
+
+    const MIN_PING_INTERVAL: Duration = Duration::from_millis(5);
+
+    pub fn effective_stale_timeout(&self) -> Duration {
+        self.stale_timeout.unwrap_or_else(|| {
+            if self.ping_interval.is_zero() {
+                Duration::ZERO
+            } else {
+                self.ping_interval
+                    .max(Self::MIN_PING_INTERVAL)
+                    .saturating_mul(3)
+            }
         })
     }
 }
@@ -1160,7 +1179,7 @@ pub struct PrivateWsMetrics {
 }
 
 #[derive(Debug)]
-enum PrivateWsCmd {
+pub(super) enum PrivateWsCmd {
     GetOrders { market: Option<String> },
     Shutdown,
 }
@@ -1178,6 +1197,14 @@ impl ArcusPrivateWs {
         ensure!(
             !cfg.max_connection_age.is_zero(),
             "max_connection_age must be > 0"
+        );
+        ensure!(!cfg.ping_interval.is_zero(), "ping_interval must be > 0");
+        ensure!(
+            cfg.effective_stale_timeout()
+                > cfg
+                    .ping_interval
+                    .max(ArcusPrivateWsConfig::MIN_PING_INTERVAL),
+            "stale_timeout must exceed effective ping_interval so a ping can be answered"
         );
         let (cmd_tx, cmd_rx) = mpsc::channel(cfg.command_channel_capacity.max(1));
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity.max(1));
@@ -1220,60 +1247,6 @@ impl Drop for ArcusPrivateWs {
             drop(worker);
         }
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SubscribeMessage<'a> {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    channel: &'static str,
-    /// Verified live in Phase 0A: Arcus private `subscribe` uses `"id": "<address>"` + `"accountIndex"`.
-    id: &'a str,
-    account_index: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    market: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    n_fills: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot: Option<bool>,
-}
-
-fn build_subscribe_messages(cfg: &ArcusPrivateWsConfig) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(cfg.channels.len());
-    for &ch in &cfg.channels {
-        let msg = match ch {
-            PrivateChannel::Orders => SubscribeMessage {
-                msg_type: "subscribe",
-                channel: ch.as_str(),
-                id: &cfg.address,
-                account_index: cfg.account_index,
-                market: cfg.market.as_deref(),
-                n_fills: None,
-                snapshot: None,
-            },
-            PrivateChannel::UserFills => SubscribeMessage {
-                msg_type: "subscribe",
-                channel: ch.as_str(),
-                id: &cfg.address,
-                account_index: cfg.account_index,
-                market: cfg.market.as_deref(),
-                n_fills: cfg.n_fills,
-                snapshot: (!cfg.fills_snapshot).then_some(false),
-            },
-            PrivateChannel::Positions | PrivateChannel::Account => SubscribeMessage {
-                msg_type: "subscribe",
-                channel: ch.as_str(),
-                id: &cfg.address,
-                account_index: cfg.account_index,
-                market: None,
-                n_fills: None,
-                snapshot: None,
-            },
-        };
-        out.push(serde_json::to_string(&msg)?);
-    }
-    Ok(out)
 }
 
 /// Backoff for a failed in-band `get orders` (rate limit or gateway error). The RPC is exempt
@@ -1480,9 +1453,7 @@ where
         origin.market.as_deref().or(cfg.market.as_deref()),
     )
     .map_err(|err| format!("get orders encode failed: {err}"))?;
-    ws.send(Message::Text(req.into()))
-        .await
-        .map_err(|err| format!("get orders send failed: {err}"))?;
+    ws_send_bounded(ws, Message::Text(req.into()), "get orders send").await?;
     metrics.reconciliations_sent.fetch_add(1, Ordering::Relaxed);
     if let Some((prev_seq, new_seq)) = origin.gap {
         let _ = event_tx
@@ -1501,7 +1472,7 @@ where
 
 /// Queue a manual `get orders` for the next connection, deduplicated by market and bounded.
 /// An account-wide request (`None`) already covers every market.
-fn queue_manual_get(queue: &mut Vec<Option<String>>, market: Option<String>) {
+pub(super) fn queue_manual_get(queue: &mut Vec<Option<String>>, market: Option<String>) {
     if queue.iter().any(|m| m.is_none() || *m == market) {
         return;
     }
@@ -1547,6 +1518,7 @@ async fn run_private_ws_loop(
             tokio::pin!(backoff_sleep);
             loop {
                 tokio::select! {
+                    _ = event_tx.closed() => break 'outer,
                     _ = &mut backoff_sleep => break,
                     cmd = cmd_rx.recv() => match cmd {
                         Some(PrivateWsCmd::GetOrders { market }) => {
@@ -1556,6 +1528,9 @@ async fn run_private_ws_loop(
                     },
                 }
             }
+        }
+        if event_tx.is_closed() {
+            break 'outer;
         }
         loop {
             match cmd_rx.try_recv() {
@@ -1578,23 +1553,31 @@ async fn run_private_ws_loop(
             cfg.check_fills_gaps && cfg.channels.contains(&PrivateChannel::Orders),
         );
 
-        let (mut ws, _) = match connect_async_with_config(&cfg.endpoint_url, None, true).await {
-            Ok(conn) => conn,
-            Err(err) => {
-                metrics.stream_lost_count.fetch_add(1, Ordering::Relaxed);
-                let _ = event_tx
-                    .send(PrivateWsEvent::StreamLost {
-                        connection_epoch: epoch,
-                        reason: format!("WS connect failed: {err}"),
-                    })
-                    .await;
-                if !cfg.auto_reconnect {
-                    break;
+        let mut ws =
+            match connect_cancelable(&cfg.endpoint_url, &mut cmd_rx, &event_tx, &mut queued_gets)
+                .await
+            {
+                ConnectOutcome::Connected(conn) => conn,
+                ConnectOutcome::Shutdown => break 'outer,
+                ConnectOutcome::Failed(reason) => {
+                    metrics.stream_lost_count.fetch_add(1, Ordering::Relaxed);
+                    if event_tx
+                        .send(PrivateWsEvent::StreamLost {
+                            connection_epoch: epoch,
+                            reason,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if !cfg.auto_reconnect {
+                        break;
+                    }
+                    pending_delay = Some(backoff.next_delay());
+                    continue;
                 }
-                pending_delay = Some(backoff.next_delay());
-                continue;
-            }
-        };
+            };
         let connected_at = Instant::now();
 
         let subs = match build_subscribe_messages(&cfg) {
@@ -1611,19 +1594,25 @@ async fn run_private_ws_loop(
         };
         let mut sub_err: Option<String> = None;
         for sub in subs {
-            if let Err(err) = ws.send(Message::Text(sub.into())).await {
-                sub_err = Some(format!("subscribe send failed: {err}"));
+            if let Err(err) =
+                ws_send_bounded(&mut *ws, Message::Text(sub.into()), "subscribe send").await
+            {
+                sub_err = Some(err);
                 break;
             }
         }
         if let Some(reason) = sub_err {
             metrics.stream_lost_count.fetch_add(1, Ordering::Relaxed);
-            let _ = event_tx
+            if event_tx
                 .send(PrivateWsEvent::StreamLost {
                     connection_epoch: epoch,
                     reason,
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                break;
+            }
             if !cfg.auto_reconnect {
                 break;
             }
@@ -1631,11 +1620,16 @@ async fn run_private_ws_loop(
             continue;
         }
 
-        let _ = event_tx
+        if event_tx
             .send(PrivateWsEvent::Connected {
                 connection_epoch: epoch,
             })
-            .await;
+            .await
+            .is_err()
+        {
+            ws_close_bounded(&mut ws).await;
+            break;
+        }
         tracing::info!(
             connection_epoch = epoch,
             channels = cfg.channels.len(),
@@ -1648,7 +1642,7 @@ async fn run_private_ws_loop(
         for market in std::mem::take(&mut queued_gets) {
             let origin = ReconcileOrigin { gap: None, market };
             if let Err(reason) = send_get_orders(
-                &mut ws,
+                &mut *ws,
                 &cfg,
                 &mut next_rpc_id,
                 &mut conn,
@@ -1666,12 +1660,16 @@ async fn run_private_ws_loop(
         }
         if let Some(reason) = queued_send_err {
             metrics.stream_lost_count.fetch_add(1, Ordering::Relaxed);
-            let _ = event_tx
+            if event_tx
                 .send(PrivateWsEvent::StreamLost {
                     connection_epoch: epoch,
                     reason,
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                break;
+            }
             if !cfg.auto_reconnect {
                 break;
             }
@@ -1681,10 +1679,8 @@ async fn run_private_ws_loop(
         let roll_sleep = tokio::time::sleep(cfg.max_connection_age);
         tokio::pin!(roll_sleep);
 
-        let stale_sleep = tokio::time::sleep(
-            cfg.stale_timeout
-                .unwrap_or_else(|| Duration::from_secs(86_400)),
-        );
+        let stale_timeout = cfg.effective_stale_timeout();
+        let stale_sleep = tokio::time::sleep(stale_timeout);
         tokio::pin!(stale_sleep);
 
         // Armed while a `userFills` gap waits for sibling frames, or a reconcile awaits retry.
@@ -1702,7 +1698,8 @@ async fn run_private_ws_loop(
 
         let mut ping_interval = tokio::time::interval_at(
             Instant::now() + cfg.ping_interval,
-            cfg.ping_interval.max(Duration::from_millis(5)),
+            cfg.ping_interval
+                .max(ArcusPrivateWsConfig::MIN_PING_INTERVAL),
         );
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         if let Some(at) = conn.next_in_flight_deadline() {
@@ -1717,12 +1714,16 @@ async fn run_private_ws_loop(
             tokio::select! {
                 biased;
 
+                _ = event_tx.closed() => {
+                    shutdown = true;
+                    ws_close_bounded(&mut ws).await;
+                    break;
+                }
+
                 msg_opt = ws.next() => {
                     match msg_opt {
                         Some(Ok(Message::Text(text))) => {
-                            if let Some(stale) = cfg.stale_timeout {
-                                stale_sleep.as_mut().reset(Instant::now() + stale);
-                            }
+                            stale_sleep.as_mut().reset(Instant::now() + stale_timeout);
                             let action = handle_private_frame(
                                 text.as_str(),
                                 &cfg,
@@ -1739,7 +1740,7 @@ async fn run_private_ws_loop(
                                         market: None,
                                     };
                                     if let Err(reason) = send_get_orders(
-                                        &mut ws,
+                                        &mut *ws,
                                         &cfg,
                                         &mut next_rpc_id,
                                         &mut conn,
@@ -1811,18 +1812,16 @@ async fn run_private_ws_loop(
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            if let Some(stale) = cfg.stale_timeout {
-                                stale_sleep.as_mut().reset(Instant::now() + stale);
-                            }
-                            if let Err(err) = ws.send(Message::Pong(payload)).await {
-                                lost_reason = Some(format!("pong write failed: {err}"));
+                            stale_sleep.as_mut().reset(Instant::now() + stale_timeout);
+                            if let Err(reason) =
+                                ws_send_bounded(&mut *ws, Message::Pong(payload), "pong write").await
+                            {
+                                lost_reason = Some(reason);
                                 break;
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {
-                            if let Some(stale) = cfg.stale_timeout {
-                                stale_sleep.as_mut().reset(Instant::now() + stale);
-                            }
+                            stale_sleep.as_mut().reset(Instant::now() + stale_timeout);
                         }
                         Some(Ok(Message::Binary(_))) => {}
                         Some(Ok(Message::Frame(_))) => {}
@@ -1849,7 +1848,7 @@ async fn run_private_ws_loop(
                         Some(PrivateWsCmd::GetOrders { market }) => {
                             let origin = ReconcileOrigin { gap: None, market };
                             if let Err(reason) = send_get_orders(
-                                &mut ws,
+                                &mut *ws,
                                 &cfg,
                                 &mut next_rpc_id,
                                 &mut conn,
@@ -1868,7 +1867,7 @@ async fn run_private_ws_loop(
                         }
                         Some(PrivateWsCmd::Shutdown) | None => {
                             shutdown = true;
-                            let _ = ws.close(None).await;
+                            ws_close_bounded(&mut ws).await;
                             break;
                         }
                     }
@@ -1878,7 +1877,7 @@ async fn run_private_ws_loop(
                     retry_sleep.as_mut().reset(far_future());
                     if let Some((_, origin)) = conn.retry.take()
                         && let Err(reason) = send_get_orders(
-                            &mut ws,
+                            &mut *ws,
                             &cfg,
                             &mut next_rpc_id,
                             &mut conn,
@@ -1937,7 +1936,7 @@ async fn run_private_ws_loop(
                                 "userFills sequence gap {lo}..={hi} not covered within {:?}",
                                 cfg.fills_gap_grace
                             ));
-                            let _ = ws.close(None).await;
+                            ws_close_bounded(&mut ws).await;
                             break;
                         }
                         fills_gap_sleep.as_mut().reset(at);
@@ -1948,19 +1947,25 @@ async fn run_private_ws_loop(
 
                 _ = &mut roll_sleep => {
                     graceful_roll = true;
-                    let _ = ws.close(None).await;
+                    ws_close_bounded(&mut ws).await;
                     break;
                 }
 
-                _ = &mut stale_sleep, if cfg.stale_timeout.is_some() => {
+                _ = &mut stale_sleep => {
+                    // Drop the dead/blackholed socket directly instead of blocking on `ws.close`.
                     lost_reason = Some("private WS stale timeout".to_owned());
-                    let _ = ws.close(None).await;
                     break;
                 }
 
                 _ = ping_interval.tick() => {
-                    if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
-                        lost_reason = Some(format!("ping send failed: {err}"));
+                    if let Err(reason) = ws_send_bounded(
+                        &mut *ws,
+                        Message::Ping(Vec::new().into()),
+                        "ping send",
+                    )
+                    .await
+                    {
+                        lost_reason = Some(reason);
                         break;
                     }
                 }
@@ -1975,12 +1980,16 @@ async fn run_private_ws_loop(
         }
         if graceful_roll {
             metrics.graceful_reconnects.fetch_add(1, Ordering::Relaxed);
-            let _ = event_tx
+            if event_tx
                 .send(PrivateWsEvent::GracefulReconnect {
                     connection_epoch: epoch,
                     reason: "max_connection_age",
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                break;
+            }
             if !cfg.auto_reconnect {
                 break;
             }
@@ -1994,12 +2003,16 @@ async fn run_private_ws_loop(
             "Arcus private WS stream lost; reconnecting"
         );
         metrics.stream_lost_count.fetch_add(1, Ordering::Relaxed);
-        let _ = event_tx
+        if event_tx
             .send(PrivateWsEvent::StreamLost {
                 connection_epoch: epoch,
                 reason,
             })
-            .await;
+            .await
+            .is_err()
+        {
+            break;
+        }
 
         if !cfg.auto_reconnect {
             break;
@@ -2161,10 +2174,10 @@ async fn handle_private_frame(
         let class = classify_ws_value(&val);
         let rpc_status = val.get("status").and_then(|v| v.as_u64());
         let has_error = msg_type == "error"
-            || val.get("error").is_some()
-            || val.get("errorType").is_some()
-            || rpc_body.get("error").is_some()
-            || rpc_body.get("errorType").is_some();
+            || val.get("error").is_some_and(|v| !v.is_null())
+            || val.get("errorType").is_some_and(|v| !v.is_null())
+            || rpc_body.get("error").is_some_and(|v| !v.is_null())
+            || rpc_body.get("errorType").is_some_and(|v| !v.is_null());
         if touched_overflow {
             return Ok(FrameAction::ReconcileFailed {
                 origin,

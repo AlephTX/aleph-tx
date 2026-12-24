@@ -2,8 +2,10 @@
 mod cancel_lease;
 pub(crate) mod history;
 pub mod private_ws;
+mod private_ws_io;
 mod read;
 mod rest;
+mod rest_error;
 mod scheduled_cancel;
 mod ticks;
 pub mod ws_codec;

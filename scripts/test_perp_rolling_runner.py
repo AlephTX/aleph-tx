@@ -875,6 +875,57 @@ out_path.write_bytes(f"window-{{n}}".encode())
             txt = (oasis / f"aleph-perp-capture-{stream}.service").read_text(encoding="utf-8")
             self.assertIn(expected_reload, txt.splitlines())
 
+    def test_subprocess_env_strips_notify_socket_and_sigterm_launch_race_terminates_child(self) -> None:
+        import perp_rolling_runner
+
+        with mock.patch.dict(
+            os.environ,
+            {"NOTIFY_SOCKET": "/run/systemd/notify", "WATCHDOG_PID": "99", "WATCHDOG_USEC": "60000000"},
+        ):
+            extra = perp_rolling_runner._subprocess_env_kwargs()
+            self.assertIn("env", extra)
+            self.assertNotIn("NOTIFY_SOCKET", extra["env"])
+            self.assertNotIn("WATCHDOG_PID", extra["env"])
+            self.assertNotIn("WATCHDOG_USEC", extra["env"])
+
+        out_dir = self.root / "race_out"
+        quar_dir = self.root / "race_quar"
+        fake_bin = self.root / "fake_cap"
+        fake_bin.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        terminated: list[bool] = []
+
+        class _RaceProc:
+            def poll(self) -> int | None:
+                return -15 if terminated else None
+
+            def terminate(self) -> None:
+                terminated.append(True)
+
+            def wait(self, timeout: float | None = None) -> int:
+                assert terminated, "SIGTERM launch race must terminate spawned child before blocking wait"
+                return -15
+
+        def racing_popen(*_args: object, **_kwargs: object) -> _RaceProc:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return _RaceProc()
+
+        with mock.patch("perp_rolling_runner.subprocess.Popen", side_effect=racing_popen):
+            res = run_rolling_loop(
+                stream_name="rwa",
+                output_dir=out_dir,
+                quarantine_dir=quar_dir,
+                perp_capture_bin=fake_bin,
+                flywheel_script=self.root / "missing_flywheel.py",
+                capture_args=["-arcus-ws", "NVDA-USD"],
+                window_duration="10s",
+                min_start_free_gib=0.0,
+                max_windows=1,
+                chronyc_fn=lambda: {"status": "ok"},
+            )
+        self.assertTrue(terminated)
+        self.assertEqual(res["completed_windows"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

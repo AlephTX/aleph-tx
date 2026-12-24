@@ -116,25 +116,34 @@ describe('URL query-param state sync (?tab=&session=)', () => {
       </QueryClientProvider>,
     )
 
-    const lastAppOrdersCall = () =>
-      useOrdersMock.mock.calls.filter((call) => call.length === 4).at(-1)
+    const lastTwoOrdersCalls = () =>
+      useOrdersMock.mock.calls.filter((call) => call.length === 4).slice(-2)
 
     expect(screen.getByRole('tab', { name: '行情矩阵与系统日志' }).getAttribute('aria-selected')).toBe('true')
-    expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', true])
+    expect(lastTwoOrdersCalls()).toEqual([
+      ['open', 200, 'sess-42', true],
+      ['open', 200, 'sess-42', false],
+    ])
     const selector = screen.getByLabelText('会话切换：') as HTMLSelectElement
     expect(selector.value).toBe('sess-42')
 
     fireEvent.click(screen.getByRole('tab', { name: '委托与双腿成交' }))
     expect(new URLSearchParams(window.location.search).get('tab')).toBe('execution')
     expect(new URLSearchParams(window.location.search).get('session')).toBe('sess-42')
-    expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', true])
+    expect(lastTwoOrdersCalls()).toEqual([
+      ['open', 200, 'sess-42', true],
+      ['open', 200, 'sess-42', true],
+    ])
 
     fireEvent.change(selector, { target: { value: '' } })
     expect(new URLSearchParams(window.location.search).get('tab')).toBe('execution')
     expect(new URLSearchParams(window.location.search).get('session')).toBeNull()
 
     fireEvent.click(screen.getByRole('tab', { name: '总览与风控护栏' }))
-    expect(lastAppOrdersCall()).toEqual(['open', 200, 'sess-42', false])
+    expect(lastTwoOrdersCalls()).toEqual([
+      ['open', 200, 'sess-42', false],
+      ['open', 200, 'sess-42', false],
+    ])
     expect(window.location.search).toBe('')
   })
 

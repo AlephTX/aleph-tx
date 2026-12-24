@@ -1258,7 +1258,14 @@ impl BasisCoreEngine {
         }
     }
     pub fn set_constraints(&mut self, constraints: BasisLegConstraints) {
+        if constraints.validate().is_err() {
+            return;
+        }
         self.constraints = constraints;
+        self.dust_qty = constraints
+            .primary_step_size
+            .min(constraints.hedge_step_size)
+            * Decimal::new(5, 1);
     }
     pub fn constraints(&self) -> BasisLegConstraints {
         self.constraints
@@ -3388,5 +3395,62 @@ mod tests {
             }
         );
         assert_eq!(engine.counters.toxicity_blocked_entries, 3);
+    }
+
+    #[test]
+    fn set_constraints_recomputes_dust_qty_for_shrunk_and_grown_step_sizes() {
+        let mk_c = |step| BasisLegConstraints {
+            primary_step_size: step,
+            primary_min_order_size: step,
+            primary_min_order_notional_usd: 0.0,
+            hedge_step_size: step,
+            hedge_min_order_size: step,
+            hedge_min_order_notional_usd: 0.0,
+            ..BasisLegConstraints::default()
+        };
+        let guard = DailyLossGuard::open(None, 0.05, 5_000.0, 100).unwrap();
+        let mut engine = BasisCoreEngine::new(base_cfg(), mk_c(d("0.01"))).unwrap();
+        assert_eq!(engine.dust_qty, d("0.005"));
+        let book =
+            NormalizedLegBook::from_l1(1_050, 1_050, d("99.99"), d("10"), d("100.01"), d("10"))
+                .unwrap();
+        // Shrinking step sizes must tighten dust_qty so a 5-lot residual triggers recovery.
+        engine.set_constraints(mk_c(d("0.001")));
+        assert_eq!(engine.dust_qty, d("0.0005"));
+        engine.reconcile_positions(d("0.005"), Decimal::ZERO, 1_000, 1_000, 1_000);
+        let shrunk = step_books(
+            &mut engine,
+            1_050,
+            (&book, &book),
+            &guard,
+            true,
+            Some(d("100.00")),
+            SessionRegime::UsRth,
+        );
+        assert!(matches!(
+            shrunk,
+            BasisCoreAction::EmergencyReducePrimary { .. }
+        ));
+        // Growing step sizes widens dust_qty so sub-half-step dust is flat Hold.
+        engine.set_constraints(mk_c(d("0.1")));
+        assert_eq!(engine.dust_qty, d("0.05"));
+        engine.reconcile_positions(d("0.005"), Decimal::ZERO, 1_050, 1_050, 1_050);
+        let grown = step_books(
+            &mut engine,
+            1_050,
+            (&book, &book),
+            &guard,
+            true,
+            Some(d("100.00")),
+            SessionRegime::UsRth,
+        );
+        assert!(matches!(grown, BasisCoreAction::Hold { .. }));
+        // Invalid constraints (zero step size) must leave constraints and dust_qty untouched.
+        engine.set_constraints(BasisLegConstraints {
+            primary_step_size: Decimal::ZERO,
+            ..engine.constraints()
+        });
+        assert_eq!(engine.constraints().primary_step_size, d("0.1"));
+        assert_eq!(engine.dust_qty, d("0.05"));
     }
 }

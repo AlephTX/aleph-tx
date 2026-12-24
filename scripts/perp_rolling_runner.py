@@ -45,6 +45,15 @@ WINDOW_RE = re.compile(
 DEFAULT_MIN_START_FREE_GIB = 4.0
 
 
+_SYSTEMD_NOTIFY_ENV_KEYS = ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+
+
+def _subprocess_env_kwargs() -> dict[str, Any]:
+    if not any(k in os.environ for k in _SYSTEMD_NOTIFY_ENV_KEYS):
+        return {}
+    return {"env": {k: v for k, v in os.environ.items() if k not in _SYSTEMD_NOTIFY_ENV_KEYS}}
+
+
 def sd_notify_address(socket_path: str | None = None) -> str | bytes | None:
     """Resolve NOTIFY_SOCKET to a Unix datagram address (supporting `@` abstract sockets)."""
     raw = os.environ.get("NOTIFY_SOCKET", "") if socket_path is None else socket_path
@@ -139,6 +148,7 @@ def collect_chronyc_tracking(
             text=True,
             timeout=timeout_secs,
             check=False,
+            **_subprocess_env_kwargs(),
         )
     except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
         return {"status": "unavailable", "captured_at_utc": captured_at, "error": type(exc).__name__}
@@ -713,7 +723,12 @@ def run_rolling_loop(
                 f"[rolling:{stream_name}] starting window w{win_idx:02d}: {campaign_id} ({window_duration})",
                 flush=True,
             )
-            active_proc = subprocess.Popen(cmd)
+            active_proc = subprocess.Popen(cmd, **_subprocess_env_kwargs())
+            if stop_requested and active_proc.poll() is None:
+                try:
+                    active_proc.terminate()
+                except ProcessLookupError:
+                    pass
             with liveness_lock:
                 active_state["started_mono"] = time.monotonic()
                 active_state["partial_path"] = partial_path
@@ -725,6 +740,11 @@ def run_rolling_loop(
             poll_step = max(0.02, min(float(reap_interval_secs), duration_secs))
             reload_status_notified = False
             while True:
+                if stop_requested and active_proc.poll() is None:
+                    try:
+                        active_proc.terminate()
+                    except ProcessLookupError:
+                        pass
                 if not reload_status_notified and _needs_boundary_reload():
                     notify_fn(b"STATUS=Reload pending at window boundary")
                     reload_status_notified = True
@@ -733,7 +753,7 @@ def run_rolling_loop(
                 bg_shippers[:] = [p for p in bg_shippers if p.poll() is None]
                 # Once all prior shippers are reaped, pass timeout=None so waitpid()
                 # blocks with zero busy-polling until active_proc exits.
-                wait_timeout = poll_step if bg_shippers else None
+                wait_timeout = poll_step if (bg_shippers or stop_requested) else None
                 try:
                     rc = active_proc.wait(timeout=wait_timeout)
                     break
@@ -810,7 +830,7 @@ def run_rolling_loop(
                             "0",
                         ]
                     )
-                    bg_shippers.append(subprocess.Popen(ship_cmd))
+                    bg_shippers.append(subprocess.Popen(ship_cmd, **_subprocess_env_kwargs()))
                 else:
                     print(
                         f"[rolling:{stream_name}] sealed window w{win_idx:02d}"
@@ -939,6 +959,11 @@ def main() -> None:
     if not capture_args:
         raise SystemExit("pass perp-capture arguments after `--`")
 
+    notify_socket = os.environ.pop("NOTIFY_SOCKET", None)
+    wd_period = watchdog_interval_seconds()
+    os.environ.pop("WATCHDOG_PID", None)
+    os.environ.pop("WATCHDOG_USEC", None)
+
     run_rolling_loop(
         stream_name=args.stream_name,
         output_dir=args.output_dir,
@@ -955,6 +980,8 @@ def main() -> None:
         max_windows=args.max_windows,
         stall_warn_secs=args.stall_warn_secs,
         max_intra_window_stall_secs=args.max_intra_window_stall_secs,
+        watchdog_interval_secs=wd_period,
+        notify_fn=lambda msg: sd_notify(msg, socket_path=notify_socket),
         script_path=Path(os.path.abspath(sys.argv[0])) if sys.argv else Path(os.path.abspath(__file__)),
     )
 

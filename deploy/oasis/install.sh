@@ -490,6 +490,13 @@ if [[ -d "$needrestart_dir" ]]; then
 fi
 # Emergency-stop token: generated once, root-only, read by systemd via EnvironmentFile.
 if ! run_priv grep -q '^ALEPH_MONITOR_CONTROL_TOKEN=' "$etc_dir/monitor.env" 2>/dev/null; then
+  if ! run_priv test -e "$etc_dir/monitor.env"; then
+    run_priv install -m 0600 /dev/null "$etc_dir/monitor.env"
+  fi
+  run_priv chmod 0600 "$etc_dir/monitor.env"
+  if ! run_priv "$python_bin" -c 'import pathlib, sys; d = pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(0 if not d or d.endswith(b"\n") else 1)' "$etc_dir/monitor.env"; then
+    printf '\n' | run_priv tee -a "$etc_dir/monitor.env" >/dev/null
+  fi
   token=$("$python_bin" -c 'import secrets; print(secrets.token_urlsafe(24))')
   printf 'ALEPH_MONITOR_CONTROL_TOKEN=%s\n' "$token" | run_priv tee -a "$etc_dir/monitor.env" >/dev/null
   unset token

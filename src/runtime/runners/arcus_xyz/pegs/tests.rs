@@ -8,6 +8,7 @@ fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
     snapshot.slots[slot].observe(
         Some(Trade {
             source_ms: at,
+            max_source_ms: at,
             price: px,
             fair_price: px,
             id,
@@ -153,6 +154,7 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
                 price: 1.0,
                 fair_price: 1.0,
                 source_ms: now,
+                max_source_ms: now,
                 id: 42,
             }),
             now,
@@ -406,18 +408,72 @@ fn fx_quote_for_enforces_two_source_quorum_uses_median_pricing_and_preserves_wor
     // worst 40 bp depeg, fair mid 0.9970): 3-source median stays anchored near Kraken/OKX without
     // jumping to the extreme 0.9960 bid, while max_depeg_bps() still flags the full 40 bp depeg!
     record(&mut snapshot, 0, NOW, 0.9999, 1);
-    let bs_wide_but_ok = json!({"timestamp":"1700000000","bid":"0.9960","ask":"0.9980"});
+    let bs_wide_but_ok = json!({"timestamp":"1700000001","bid":"0.9960","ask":"0.9980"});
     let bs_trade = decode_bitstamp_ticker(&bs_wide_but_ok).expect("20bp spread accepted");
+    assert_eq!(bs_trade.id, 0);
     assert!((bs_trade.price - 0.9960).abs() < 1e-12);
     assert!((bs_trade.fair_price - 0.9970).abs() < 1e-12);
-    snapshot.slots[1].observe(Some(bs_trade), NOW, 5_000);
+    snapshot.slots[1].observe(Some(bs_trade), NOW + 1_000, 5_000);
     let q3 = snapshot
-        .fx_quote_for("USDG", "USDC", NOW, 60_000, 5_000)
+        .fx_quote_for("USDG", "USDC", NOW + 1_000, 60_000, 5_000)
         .expect("3-source quorum");
     // Median of [0.9970, 0.9994, 0.9999] is 0.9994 (immune to the 0.9960 extreme bid!).
     assert!((q3.primary_usd - 0.9994).abs() < 1e-12);
     // Conservative depeg alarm still reports full 40.0 bp (> 30 bp reduce-only threshold!).
     assert!((q3.max_depeg_bps() - 40.0).abs() < 1e-9);
+
+    // Same-second real Bitstamp trade (`tid > 0`) cleanly supersedes ticker (`id = 0`).
+    let bs_real_same_sec = Trade {
+        source_ms: NOW + 1_000,
+        max_source_ms: NOW + 1_000,
+        price: 0.9997,
+        fair_price: 0.9997,
+        id: 400_000_123,
+    };
+    snapshot.slots[1].observe(Some(bs_real_same_sec), NOW + 1_000, 5_000);
+    assert_eq!(snapshot.slots[1].status, SourceStatus::Accepted);
+
+    // OKX cross-USD: unchanged leg1 (`ts1`) + advancing/depegging leg2 (`ts2`) MUST advance,
+    // while future `ts2` fails closed without poisoning `Slot`, and regressing `ts2` rejects
+    // even when `ts1` ticks forward.
+    let okx_l1 =
+        json!({"code":"0","data":[{"bidPx":"1.0000","askPx":"1.0001","ts":"1700000000000"}]});
+    let okx_l1_next =
+        json!({"code":"0","data":[{"bidPx":"1.0000","askPx":"1.0001","ts":"1700000002000"}]});
+    let okx_l2_a =
+        json!({"code":"0","data":[{"bidPx":"0.9999","askPx":"1.0000","ts":"1700000005000"}]});
+    let okx_l2_future =
+        json!({"code":"0","data":[{"bidPx":"1.0000","askPx":"1.0001","ts":"1700000099000"}]});
+    let okx_l2_depeg =
+        json!({"code":"0","data":[{"bidPx":"0.9950","askPx":"0.9951","ts":"1700000015000"}]});
+    let okx_l2_regressed =
+        json!({"code":"0","data":[{"bidPx":"0.9999","askPx":"1.0000","ts":"1700000010000"}]});
+    let mut okx_slot = Slot::default();
+    let t_a = decode_okx_cross_usd(&okx_l1, &okx_l2_a).unwrap();
+    okx_slot.observe(Some(t_a), NOW + 5_000, 5_000);
+    assert_eq!(okx_slot.status, SourceStatus::Accepted);
+
+    // Future leg2 timestamp must be rejected as FutureTimestamp and must NOT poison okx_slot.
+    let t_future = decode_okx_cross_usd(&okx_l1, &okx_l2_future).unwrap();
+    okx_slot.observe(Some(t_future), NOW + 6_000, 5_000);
+    assert_eq!(okx_slot.status, SourceStatus::FutureTimestamp);
+    assert_eq!(okx_slot.trade, Some(t_a));
+
+    // Leg2 real depeg after rejected future sample still cleanly advances.
+    let t_depeg = decode_okx_cross_usd(&okx_l1, &okx_l2_depeg).unwrap();
+    assert_eq!(t_depeg.source_ms, 1_700_000_000_000);
+    assert_eq!(t_depeg.max_source_ms, 1_700_000_015_000);
+    assert_eq!(t_depeg.id, 1_700_000_015_000);
+    okx_slot.observe(Some(t_depeg), NOW + 15_000, 5_000);
+    assert_eq!(okx_slot.status, SourceStatus::Accepted);
+    assert!((okx_slot.trade.unwrap().price - 0.9950).abs() < 1e-4);
+
+    // Regressing leg2 must reject both when leg1 is unchanged AND when leg1 ticks forward.
+    okx_slot.observe(Some(t_a), NOW + 16_000, 5_000);
+    assert_eq!(okx_slot.status, SourceStatus::RegressingOrConflictingTrade);
+    let t_leg2_back = decode_okx_cross_usd(&okx_l1_next, &okx_l2_regressed).unwrap();
+    okx_slot.observe(Some(t_leg2_back), NOW + 16_000, 5_000);
+    assert_eq!(okx_slot.status, SourceStatus::RegressingOrConflictingTrade);
 
     // Once OKX quote ages past max_age_ms, check 2-source quorum drop when only 1 fresh source remains.
     assert!(

@@ -1545,6 +1545,138 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
         finally:
             monitor._reset_flywheel_state_cache()
 
+    def test_subprocess_calls_strip_notify_socket_and_watchdog_env(self) -> None:
+        captured: list[dict[str, str] | None] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env")
+            captured.append(env if isinstance(env, dict) else None)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"NOTIFY_SOCKET": "/run/systemd/notify", "WATCHDOG_PID": "123", "WATCHDOG_USEC": "60000000"},
+            ),
+            mock.patch.object(monitor.subprocess, "run", side_effect=fake_run),
+        ):
+            monitor.services()
+            monitor.chrony_status()
+            monitor.flywheel_status(Path(tempfile.gettempdir()))
+            monitor.journal_tail("aleph-tx-monitor", 5)
+            monitor.stop_live()
+        self.assertGreaterEqual(len(captured), 5)
+        for env in captured:
+            assert env is not None
+            self.assertNotIn("NOTIFY_SOCKET", env)
+            self.assertNotIn("WATCHDOG_PID", env)
+            self.assertNotIn("WATCHDOG_USEC", env)
+
+    def test_bulk_positions_fails_closed_and_decimal_string_handles_floats_bools_and_empty(self) -> None:
+        pubkey = "11111111111111111111111111111111"
+        for bad_payload in ([], {"error": "rate_limited"}, [{"fullAccount": "bad"}], [{"fullAccount": {}}]):
+            with mock.patch.object(monitor, "request_json", return_value=bad_payload):
+                with self.assertRaises(ValueError):
+                    monitor.bulk_positions(pubkey)
+        good_payload = [{
+            "fullAccount": {
+                "positions": [
+                    {
+                        "symbol": "BTC-USD",
+                        "size": 0.25,
+                        "entryPrice": 2450.1,
+                        "unrealizedPnl": 1.25,
+                        "liquidationPrice": "",
+                    }
+                ]
+            }
+        }]
+        with mock.patch.object(monitor, "request_json", return_value=good_payload):
+            rows = monitor.bulk_positions(pubkey)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["entry"], "2450.1")
+        self.assertIsNone(rows[0]["liquidation"])
+        with self.assertRaises(ValueError):
+            monitor.decimal_string(True)
+        pos_empty = monitor.position("MU", "0.1", "", "0", "  ")
+        self.assertIsNone(pos_empty["entry"])
+        self.assertIsNone(pos_empty["liquidation"])
+
+    def test_markets_degrades_gracefully_on_shm_permission_error_and_accounts_backoff(self) -> None:
+        with mock.patch.object(monitor.os, "open", side_effect=PermissionError(13, "denied")):
+            rows = monitor.markets()
+            self.assertTrue(rows)
+            self.assertTrue(all(r["state"] == "unavailable" for r in rows))
+            with self.assertRaises(PermissionError):
+                monitor.markets(for_alerts=True)
+
+        poller = monitor.Accounts({"ALEPH_MONITOR_HL_ADDRESS": "0x" + "1" * 40})
+        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), float(monitor.ACCOUNT_REFRESH))
+        from email.message import Message
+
+        hdrs = Message()
+        hdrs["Retry-After"] = "45"
+        err_429 = monitor.HTTPError("https://example", 429, "Too Many Requests", hdrs, None)
+        poller.poll_once("Hyperliquid", "0x" + "1" * 40, mock.Mock(side_effect=err_429))
+        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), 45.0)
+        poller.poll_once("Hyperliquid", "0x" + "1" * 40, mock.Mock(return_value=[]))
+        self.assertEqual(poller.next_sleep_seconds("Hyperliquid"), float(monitor.ACCOUNT_REFRESH))
+
+    def test_static_missing_asset_returns_404_instead_of_immutable_spa_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            static_dir = Path(td)
+            (static_dir / "index.html").write_text("<html>spa</html>", encoding="utf-8")
+            (static_dir / "assets").mkdir()
+            (static_dir / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+            store = TelemetryStore(":memory:", Path(td))
+            self.addCleanup(store.db.close)
+            srv = monitor.MonitorHTTPServer(("127.0.0.1", 0), monitor.Handler)
+            srv.release = None
+            srv.accounts = monitor.Accounts({})
+            srv.store = store
+            srv.alerter = monitor.Alerter("")
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            port = srv.server_address[1]
+            try:
+                with mock.patch.object(monitor, "STATIC", static_dir.resolve()):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    conn.request("GET", "/assets/stale-missing.js", headers={"Host": f"127.0.0.1:{port}"})
+                    resp_missing = conn.getresponse()
+                    resp_missing.read()
+                    self.assertEqual(resp_missing.status, 404)
+
+                    conn.request("GET", "/assets/app.js", headers={"Host": f"127.0.0.1:{port}"})
+                    resp_ok = conn.getresponse()
+                    resp_ok.read()
+                    self.assertEqual(resp_ok.status, 200)
+                    self.assertIn("immutable", resp_ok.getheader("Cache-Control", ""))
+
+                    conn.request("GET", "/execution", headers={"Host": f"127.0.0.1:{port}"})
+                    resp_spa = conn.getresponse()
+                    body_spa = resp_spa.read().decode("utf-8")
+                    self.assertEqual(resp_spa.status, 200)
+                    self.assertIn("spa", body_spa)
+                    self.assertEqual(resp_spa.getheader("Cache-Control"), "no-store")
+
+                    conn.request("GET", "/assets/../index.html", headers={"Host": f"127.0.0.1:{port}"})
+                    resp_trav = conn.getresponse()
+                    resp_trav.read()
+                    self.assertEqual(resp_trav.status, 200)
+                    self.assertEqual(resp_trav.getheader("Cache-Control"), "no-store")
+
+                    conn.request("GET", "/orders/assets/view", headers={"Host": f"127.0.0.1:{port}"})
+                    resp_mid = conn.getresponse()
+                    body_mid = resp_mid.read().decode("utf-8")
+                    self.assertEqual(resp_mid.status, 200)
+                    self.assertIn("spa", body_mid)
+                    self.assertEqual(resp_mid.getheader("Cache-Control"), "no-store")
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

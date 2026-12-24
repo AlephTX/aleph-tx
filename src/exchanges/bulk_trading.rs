@@ -405,6 +405,8 @@ impl BulkTrading {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("AlephTX/BULK")
             .build()?;

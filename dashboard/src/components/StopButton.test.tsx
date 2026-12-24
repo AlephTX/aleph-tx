@@ -110,6 +110,16 @@ describe('emergency stop gating', () => {
     expect(stopButton().disabled).toBe(true)
   })
 
+  it('keeps the stop button enabled when a live unit is activating, deactivating, reloading, or unknown', () => {
+    for (const state of ['activating', 'reloading', 'deactivating', 'unknown'] as const) {
+      cleanup()
+      const status = statusWith([])
+      status.services[LIVE_UNITS[0]!.unit] = { ActiveState: state }
+      renderStatusBar(status)
+      expect(stopButton().disabled).toBe(false)
+    }
+  })
+
   it('names every live unit in the confirmation dialog', () => {
     renderStatusBar(statusWith(['aleph-tx-arcus-core-mu']))
     fireEvent.click(stopButton())
