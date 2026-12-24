@@ -280,9 +280,11 @@ impl PublicRestBookPort {
             | VenueKind::Binance
             | VenueKind::Extended => {
                 let client = reqwest::Client::builder()
+                    .no_proxy()
                     .connect_timeout(Duration::from_secs(5))
                     .timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
                     .user_agent("AlephTX/PairBasis")
                     .build()?;
                 RestBackend::GenericHttp(client)

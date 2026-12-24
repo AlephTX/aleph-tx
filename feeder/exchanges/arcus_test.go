@@ -984,8 +984,96 @@ func TestArcusFeederRingIsolatesSlowDownstreamAndValidatesThrottleMs(t *testing.
 		t.Fatal("timed out waiting for buffered frames to publish after consumer resumed")
 	})
 
+	t.Run("absorbs_rth_open_burst_above_legacy_1024_capacity", func(t *testing.T) {
+		arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-ring-rth-burst")
+		if got := arc.frameRingCapacity(); got < 8192 {
+			t.Fatalf("default frameRingCapacity=%d, want >= 8192", got)
+		}
+		releaseConsumer := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseConsumer) }) }
+		consumerEntered := make(chan struct{}, 1)
+		arc.onFrameConsume = func(ctx context.Context) {
+			select {
+			case consumerEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseConsumer:
+			case <-ctx.Done():
+			}
+		}
+
+		const burstFrames = 2048
+		serverSentAll := make(chan struct{})
+		tsBase := time.Now().UnixMicro()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for range 2 {
+				var sub map[string]any
+				if wsjson.Read(r.Context(), c, &sub) != nil {
+					return
+				}
+			}
+			for i := 1; i <= burstFrames; i++ {
+				bid := fmt.Sprintf("60400.%04d", i)
+				ask := fmt.Sprintf("60500.%04d", i)
+				if err := c.Write(r.Context(), websocket.MessageText, arcusBBOFrame("channel_data", tsBase+int64(i), uint64(i), bid, ask)); err != nil {
+					return
+				}
+			}
+			close(serverSentAll)
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		arc.cfg.WSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- arc.connect(ctx, make(map[uint16]arcusSymbolState))
+		}()
+		var stopOnce sync.Once
+		stop := func() { stopOnce.Do(func() { release(); cancel(); <-done }) }
+		t.Cleanup(stop)
+
+		select {
+		case <-consumerEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("consumer never received first frame")
+		}
+		select {
+		case <-serverSentAll:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server stalled during 2048-frame RTH burst")
+		}
+
+		release()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if bbo, ok := matrix.ReadBBO(ExchangeArcus, 1); ok && bbo.BidPrice == 60400.2048 {
+				if arc.FramesDropped() != 0 || arc.RingOverflows() != 0 {
+					t.Fatalf("unexpected drops during 2048-frame burst: dropped=%d overflows=%d", arc.FramesDropped(), arc.RingOverflows())
+				}
+				if arc.FramesEnqueued() != burstFrames {
+					t.Fatalf("FramesEnqueued=%d, want %d", arc.FramesEnqueued(), burstFrames)
+				}
+				stop()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for 2048-frame burst to publish")
+	})
+
 	t.Run("overflow_drops_records_metrics_and_disconnects_cleanly", func(t *testing.T) {
 		arc, matrix, _ := newArcusBBOTestFeed(t, "arcus-ring-overflow")
+		const testCap = 64
+		arc.ringCapacity = testCap
 		// Seed SHM with an initial valid quote to verify overflow invalidates SHM on exit.
 		now := time.Now()
 		initStates := make(map[uint16]arcusSymbolState)
@@ -1011,9 +1099,9 @@ func TestArcusFeederRingIsolatesSlowDownstreamAndValidatesThrottleMs(t *testing.
 					return
 				}
 			}
-			// Send well over cap(1024)+1 frames; reader must overflow and disconnect
+			// Send well over testCap+1 frames; reader must overflow and disconnect
 			// without blocking TCP.
-			for i := 1; i <= arcusFrameRingCapacity+128; i++ {
+			for i := 1; i <= testCap+128; i++ {
 				if err := c.Write(r.Context(), websocket.MessageText, arcusBBOFrame("channel_data", tsBase+int64(i), uint64(i), "60415.1", "60415.2")); err != nil {
 					return
 				}
@@ -1032,8 +1120,8 @@ func TestArcusFeederRingIsolatesSlowDownstreamAndValidatesThrottleMs(t *testing.
 		if arc.FramesDropped() == 0 || arc.RingOverflows() == 0 {
 			t.Fatalf("expected non-zero overflow metrics, got dropped=%d overflows=%d", arc.FramesDropped(), arc.RingOverflows())
 		}
-		if arc.FramesEnqueued() < arcusFrameRingCapacity || arc.FramesEnqueued() > arcusFrameRingCapacity+1 {
-			t.Fatalf("FramesEnqueued=%d, want %d..%d", arc.FramesEnqueued(), arcusFrameRingCapacity, arcusFrameRingCapacity+1)
+		if arc.FramesEnqueued() < testCap || arc.FramesEnqueued() > testCap+1 {
+			t.Fatalf("FramesEnqueued=%d, want %d..%d", arc.FramesEnqueued(), testCap, testCap+1)
 		}
 		if _, live := matrix.ReadBBO(ExchangeArcus, 1); live {
 			t.Fatal("expected SHM BBO invalidated after ring overflow disconnect")

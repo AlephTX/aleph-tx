@@ -872,6 +872,8 @@ pub struct LighterPrivateWsConfig {
     /// Upper bound on connection age. Each connection is also closed before its auth
     /// token expires ([`connection_age_for_token`]), then reconnects with a new token.
     pub max_connection_age: Duration,
+    pub connect_timeout: Duration,
+    pub write_timeout: Duration,
     pub subscription_timeout: Duration,
     /// WS ping cadence. The docs require a client frame at least every 2 minutes.
     pub ping_interval: Duration,
@@ -929,6 +931,8 @@ impl LighterPrivateWsConfig {
             channels,
             auth_provider,
             max_connection_age: DEFAULT_MAX_CONNECTION_AGE,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             subscription_timeout: DEFAULT_SUBSCRIPTION_TIMEOUT,
             ping_interval: DEFAULT_PING_INTERVAL,
             stale_timeout: None,
@@ -1016,6 +1020,11 @@ impl LighterPrivateWs {
             !cfg.max_connection_age.is_zero(),
             "max_connection_age must be > 0"
         );
+        ensure!(
+            !cfg.connect_timeout.is_zero(),
+            "connect_timeout must be > 0"
+        );
+        ensure!(!cfg.write_timeout.is_zero(), "write_timeout must be > 0");
         ensure!(
             !cfg.subscription_timeout.is_zero(),
             "subscription_timeout must be > 0"
@@ -1178,12 +1187,47 @@ enum ConnectionEnd {
 /// Bound on a graceful close so a half-open peer cannot stall shutdown or reconnect.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Default TCP/TLS/WS handshake timeout so a blackholed peer fails promptly to REST fallback.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default per-frame write timeout so a half-open peer cannot stall subscribe/ping/pong sends.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Close without waiting longer than [`CLOSE_TIMEOUT`] on a peer that may never answer.
 async fn close_quietly<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws.close(None)).await;
+}
+
+enum SendOutcome {
+    Sent,
+    Shutdown,
+    Failed(String),
+}
+
+async fn send_ws_bounded<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    msg: Message,
+    timeout: Duration,
+    label: &str,
+    cmd_rx: &mut mpsc::Receiver<PrivateWsCmd>,
+    event_tx: &mpsc::Sender<LighterPrivateWsEvent>,
+) -> SendOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = cmd_rx.recv() => SendOutcome::Shutdown,
+        _ = event_tx.closed() => SendOutcome::Shutdown,
+        res = tokio::time::timeout(timeout, ws.send(msg)) => match res {
+            Ok(Ok(())) => SendOutcome::Sent,
+            Ok(Err(err)) => SendOutcome::Failed(format!("{label} failed: {err}")),
+            Err(_) => SendOutcome::Failed(format!("{label} timed out after {timeout:?}")),
+        },
+    }
 }
 
 impl ConnectionEnd {
@@ -1253,14 +1297,24 @@ async fn run_connection(
     epoch: u64,
 ) -> ConnectionEnd {
     let connect = tokio::select! {
-        res = connect_async_with_config(&cfg.endpoint_url, None, true) => res,
+        biased;
         // `Shutdown` is the only command; a closed command channel also means shutdown.
         _ = cmd_rx.recv() => return ConnectionEnd::Shutdown,
         _ = event_tx.closed() => return ConnectionEnd::Shutdown,
+        res = tokio::time::timeout(
+            cfg.connect_timeout,
+            connect_async_with_config(&cfg.endpoint_url, None, true),
+        ) => res,
     };
     let mut ws = match connect {
-        Ok((ws, _)) => ws,
-        Err(err) => return ConnectionEnd::setup_failed(format!("WS connect failed: {err}")),
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(err)) => return ConnectionEnd::setup_failed(format!("WS connect failed: {err}")),
+        Err(_) => {
+            return ConnectionEnd::setup_failed(format!(
+                "WS connect timed out after {:?}",
+                cfg.connect_timeout
+            ));
+        }
     };
 
     let auth_token = tokio::select! {
@@ -1299,12 +1353,26 @@ async fn run_connection(
     for &ch in &cfg.channels {
         match encode_lighter_subscribe(ch, auth_token.as_str()) {
             Ok(frame) => {
-                if let Err(err) = ws.send(Message::Text(frame.into())).await {
-                    sub_err = Some(format!(
-                        "subscribe send failed for {}: {err}",
-                        ch.channel_name()
-                    ));
-                    break;
+                let label = format!("subscribe send for {}", ch.channel_name());
+                match send_ws_bounded(
+                    &mut ws,
+                    Message::Text(frame.into()),
+                    cfg.write_timeout,
+                    &label,
+                    cmd_rx,
+                    event_tx,
+                )
+                .await
+                {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Shutdown => {
+                        drop(auth_token);
+                        return ConnectionEnd::Shutdown;
+                    }
+                    SendOutcome::Failed(reason) => {
+                        sub_err = Some(reason);
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -1315,7 +1383,6 @@ async fn run_connection(
     }
     drop(auth_token);
     if let Some(reason) = sub_err {
-        close_quietly(&mut ws).await;
         return ConnectionEnd::setup_failed(reason);
     }
 
@@ -1381,8 +1448,19 @@ async fn run_connection(
             }
 
             _ = ping_interval.tick() => {
-                if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
-                    return lost(format!("ping send failed: {err}"), ready_at);
+                match send_ws_bounded(
+                    &mut ws,
+                    Message::Ping(Vec::new().into()),
+                    cfg.write_timeout,
+                    "ping send",
+                    cmd_rx,
+                    event_tx,
+                )
+                .await
+                {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Shutdown => return ConnectionEnd::Shutdown,
+                    SendOutcome::Failed(reason) => return lost(reason, ready_at),
                 }
             }
 
@@ -1394,8 +1472,19 @@ async fn run_connection(
                     Some(Ok(Message::Text(text))) => Some(text.as_str().to_owned()),
                     Some(Ok(Message::Binary(bytes))) => std::str::from_utf8(&bytes).ok().map(str::to_owned),
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(err) = ws.send(Message::Pong(payload)).await {
-                            return lost(format!("pong write failed: {err}"), ready_at);
+                        match send_ws_bounded(
+                            &mut ws,
+                            Message::Pong(payload),
+                            cfg.write_timeout,
+                            "pong write",
+                            cmd_rx,
+                            event_tx,
+                        )
+                        .await
+                        {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Shutdown => return ConnectionEnd::Shutdown,
+                            SendOutcome::Failed(reason) => return lost(reason, ready_at),
                         }
                         None
                     }
@@ -1413,8 +1502,19 @@ async fn run_connection(
                 match handle_private_frame(&text, cfg, &mut sub_guard, tracker, event_tx, metrics).await {
                     Ok(FrameControl::Continue) => {}
                     Ok(FrameControl::SendPong) => {
-                        if let Err(err) = ws.send(Message::Text(r#"{"type":"pong"}"#.into())).await {
-                            return lost(format!("app pong send failed: {err}"), ready_at);
+                        match send_ws_bounded(
+                            &mut ws,
+                            Message::Text(r#"{"type":"pong"}"#.into()),
+                            cfg.write_timeout,
+                            "app pong send",
+                            cmd_rx,
+                            event_tx,
+                        )
+                        .await
+                        {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Shutdown => return ConnectionEnd::Shutdown,
+                            SendOutcome::Failed(reason) => return lost(reason, ready_at),
                         }
                     }
                     Ok(FrameControl::StreamLost(reason)) => {
@@ -2830,60 +2930,6 @@ mod tests {
             }
         }
         while let Some(Ok(_)) = ws.next().await {}
-    }
-
-    #[tokio::test]
-    async fn first_connection_signals_readiness_only_after_every_subscription_ack() {
-        let server = TestPrivateServer::start(|_idx, ws| {
-            ack_subset(
-                ws,
-                3,
-                &[
-                    "account_all_orders",
-                    "account_all_trades",
-                    "account_all_positions",
-                ],
-            )
-        })
-        .await;
-        let auth = Arc::new(StaticLighterAuth::new("opaque-test-token").unwrap());
-        let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth)
-            .unwrap()
-            .with_endpoint_url(&server.ws_url())
-            .unwrap();
-        cfg.auto_reconnect = false;
-        let (client, mut rx) = LighterPrivateWs::spawn(cfg).unwrap();
-        let mut before = Vec::new();
-        let epoch = loop {
-            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .unwrap()
-                .unwrap()
-            {
-                LighterPrivateWsEvent::Connected {
-                    connection_epoch, ..
-                } => break connection_epoch,
-                LighterPrivateWsEvent::StreamLost { reason, .. } => panic!("lost: {reason}"),
-                other => before.push(other),
-            }
-        };
-        assert_eq!(epoch, 1);
-        // The live update and the orders/positions snapshots all preceded readiness.
-        assert!(before.iter().any(|e| matches!(
-            e,
-            LighterPrivateWsEvent::Orders {
-                is_snapshot: false,
-                ..
-            }
-        )));
-        assert!(before.iter().any(|e| matches!(
-            e,
-            LighterPrivateWsEvent::Positions {
-                is_snapshot: true,
-                ..
-            }
-        )));
-        client.shutdown().await;
     }
 }
 

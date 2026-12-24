@@ -225,6 +225,10 @@ pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(40);
 /// Default WS connect (TCP + TLS + upgrade) timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default per-frame socket write timeout so a half-open peer with a full send
+/// buffer cannot stall dispatch, heartbeats, or shutdown indefinitely.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default number of events buffered inside the transport while the consumer is behind.
 pub const DEFAULT_EVENT_OUTBOX_CAPACITY: usize = 8_192;
 
@@ -269,6 +273,8 @@ pub struct WsExecutionConfig {
     /// Receive-liveness timeout; must exceed `ping_interval`.
     pub liveness_timeout: Duration,
     pub connect_timeout: Duration,
+    /// Per-frame socket write deadline (orders, cancels, and heartbeats).
+    pub write_timeout: Duration,
     /// Events buffered inside the transport when the event channel is full. Beyond this the
     /// newest event is dropped and [`WsExecMetrics::event_overflow`] latches.
     pub event_outbox_capacity: usize,
@@ -299,6 +305,7 @@ impl WsExecutionConfig {
             ack_timeout: DEFAULT_ACK_TIMEOUT,
             liveness_timeout: DEFAULT_LIVENESS_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             event_outbox_capacity: DEFAULT_EVENT_OUTBOX_CAPACITY,
             zombie_stall_timeout: DEFAULT_ACK_TIMEOUT,
             lane0_queue_capacity: DEFAULT_LANE0_QUEUE_CAPACITY,
@@ -504,6 +511,7 @@ impl<Op: Send + 'static> WsExecutionTransport<Op> {
             !cfg.connect_timeout.is_zero(),
             "connect_timeout must be > 0"
         );
+        anyhow::ensure!(!cfg.write_timeout.is_zero(), "write_timeout must be > 0");
         anyhow::ensure!(
             cfg.liveness_timeout > cfg.ping_interval,
             "liveness_timeout must exceed ping_interval"
@@ -952,8 +960,15 @@ impl<Op: Send + 'static> TransportState<Op> {
                 .push_back((Instant::now() + limits.ack_timeout, id));
             self.sync_queue_metrics();
 
-            if let Err(err) = stream.send_text(encoded).await {
-                return Err(format!("socket write error: {err}"));
+            match tokio::time::timeout(limits.write_timeout, stream.send_text(encoded)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(format!("socket write error: {err}")),
+                Err(_) => {
+                    return Err(format!(
+                        "socket write timeout after {:?}",
+                        limits.write_timeout
+                    ));
+                }
             }
             let written_at = std::time::Instant::now();
             item.trace[LatencyTrace::STAGE_WRITE] = now_unix_ns();
@@ -1110,6 +1125,7 @@ struct DispatchLimits {
     lane1_cap: usize,
     lane0_only: bool,
     ack_timeout: Duration,
+    write_timeout: Duration,
 }
 
 /// Serve commands and flush events while offline until `delay` elapses or shutdown.
@@ -1296,6 +1312,7 @@ async fn run_transport_loop<Op, C, D>(
                 lane1_cap,
                 lane0_only: draining_for_roll,
                 ack_timeout: cfg.ack_timeout,
+                write_timeout: cfg.write_timeout,
             };
             if let Err(reason) = state
                 .dispatch(&mut *stream, &codec, &mut cmd_rx, limits)
@@ -1403,12 +1420,21 @@ async fn run_transport_loop<Op, C, D>(
                 }
 
                 _ = ping_interval.tick() => {
-                    let res = match codec.heartbeat_text() {
-                        Some(hb) => stream.send_text(hb.to_owned()).await,
-                        None => stream.send_ping(Vec::new()).await,
+                    let write_fut = async {
+                        match codec.heartbeat_text() {
+                            Some(hb) => stream.send_text(hb.to_owned()).await,
+                            None => stream.send_ping(Vec::new()).await,
+                        }
                     };
-                    if let Err(err) = res {
-                        break ConnectionEnd::Lost(format!("ping error: {err}"));
+                    match tokio::time::timeout(cfg.write_timeout, write_fut).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => break ConnectionEnd::Lost(format!("ping error: {err}")),
+                        Err(_) => {
+                            break ConnectionEnd::Lost(format!(
+                                "ping write timeout after {:?}",
+                                cfg.write_timeout
+                            ));
+                        }
                     }
                 }
             }
@@ -1547,6 +1573,8 @@ pub(crate) mod test_support {
         pub(crate) fail_connects: Arc<AtomicUsize>,
         /// When set, every write waits for one permit after the frame reached the server.
         pub(crate) write_gate: Option<Arc<Semaphore>>,
+        /// When set, every ping waits for one permit before completing.
+        pub(crate) ping_gate: Option<Arc<Semaphore>>,
     }
 
     pub(crate) fn fake_driver() -> (FakeDriver, mpsc::UnboundedReceiver<ServerConn>) {
@@ -1556,6 +1584,7 @@ pub(crate) mod test_support {
                 conns_tx,
                 fail_connects: Arc::new(AtomicUsize::new(0)),
                 write_gate: None,
+                ping_gate: None,
             },
             conns_rx,
         )
@@ -1565,6 +1594,7 @@ pub(crate) mod test_support {
         to_server: mpsc::UnboundedSender<String>,
         from_server: mpsc::UnboundedReceiver<WsFrame>,
         write_gate: Option<Arc<Semaphore>>,
+        ping_gate: Option<Arc<Semaphore>>,
     }
 
     #[async_trait]
@@ -1583,6 +1613,12 @@ pub(crate) mod test_support {
         }
 
         async fn send_ping(&mut self, _payload: Vec<u8>) -> Result<()> {
+            if let Some(gate) = &self.ping_gate {
+                gate.acquire()
+                    .await
+                    .map_err(|_| anyhow!("gate closed"))?
+                    .forget();
+            }
             Ok(())
         }
 
@@ -1611,6 +1647,7 @@ pub(crate) mod test_support {
                 to_server,
                 from_server,
                 write_gate: self.write_gate.clone(),
+                ping_gate: self.ping_gate.clone(),
             }))
         }
     }
@@ -1625,13 +1662,13 @@ mod tests {
 
     /// Wire format `"{id}:{kind}:{cid}"`; replies are `"R:{id}"` (202 ACK).
     #[derive(Debug, Clone)]
-    enum FakeOp {
+    pub(super) enum FakeOp {
         Place(&'static str),
         Cancel(&'static str),
         Unencodable(&'static str),
     }
 
-    struct FakeCodec;
+    pub(super) struct FakeCodec;
 
     impl WsPostCodec<FakeOp> for FakeCodec {
         fn encode_post(&self, id: u64, op: &FakeOp) -> Result<String> {
@@ -1680,7 +1717,7 @@ mod tests {
         }
     }
 
-    fn base_cfg() -> WsExecutionConfig {
+    pub(super) fn base_cfg() -> WsExecutionConfig {
         let mut cfg = WsExecutionConfig::new("ws://fake");
         cfg.ping_interval = Duration::from_secs(600);
         cfg.liveness_timeout = Duration::from_secs(3_600);
@@ -1689,7 +1726,7 @@ mod tests {
         cfg
     }
 
-    async fn next_event(erx: &mut mpsc::Receiver<WsExecEvent>) -> WsExecEvent {
+    pub(super) async fn next_event(erx: &mut mpsc::Receiver<WsExecEvent>) -> WsExecEvent {
         tokio::time::timeout(Duration::from_secs(60), erx.recv())
             .await
             .expect("event timeout")
@@ -1706,11 +1743,11 @@ mod tests {
         }
     }
 
-    async fn next_conn(conns: &mut mpsc::UnboundedReceiver<ServerConn>) -> ServerConn {
+    pub(super) async fn next_conn(conns: &mut mpsc::UnboundedReceiver<ServerConn>) -> ServerConn {
         conns.recv().await.expect("driver dropped")
     }
 
-    async fn start_connected(
+    pub(super) async fn start_connected(
         cfg: WsExecutionConfig,
         driver: FakeDriver,
         mut conns: mpsc::UnboundedReceiver<ServerConn>,
@@ -1985,36 +2022,8 @@ mod tests {
         assert_eq!(c1.recv().await, "1:place:ok");
         exec.shutdown().await;
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn connect_failure_reports_connect_failed_without_advancing_epoch() {
-        let (driver, mut conns) = fake_driver();
-        driver.fail_connects.store(2, Ordering::SeqCst);
-        let mut cfg = base_cfg();
-        cfg.auto_reconnect = true;
-        cfg.reconnect_backoff = Duration::from_millis(10);
-        cfg.reconnect_backoff_max = Duration::from_millis(10);
-        let (exec, mut erx) =
-            WsExecutionTransport::spawn_with_driver(cfg, FakeCodec, driver).unwrap();
-        for _ in 0..2 {
-            match next_event(&mut erx).await {
-                WsExecEvent::ConnectFailed {
-                    last_connection_epoch: 0,
-                    reason,
-                } => assert!(reason.contains("connect error"), "{reason}"),
-                other => panic!("expected ConnectFailed, got {other:?}"),
-            }
-        }
-        // Old behaviour: each failure bumped the epoch and emitted StreamLost for it.
-        assert!(matches!(
-            next_event(&mut erx).await,
-            WsExecEvent::Connected {
-                connection_epoch: 1
-            }
-        ));
-        let _c1 = next_conn(&mut conns).await;
-        assert_eq!(exec.metrics().connect_failures.load(Ordering::Relaxed), 2);
-        assert_eq!(exec.metrics().stream_lost_count.load(Ordering::Relaxed), 0);
-        exec.shutdown().await;
-    }
 }
+
+#[cfg(test)]
+#[path = "ws_exec_tests.rs"]
+mod extra_tests;

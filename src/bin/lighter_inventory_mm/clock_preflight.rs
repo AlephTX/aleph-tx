@@ -93,9 +93,12 @@ pub(crate) async fn verify_startup_clocks(domain: LighterDomain, market_id: i64)
     let base = domain.rest_url().trim_end_matches('/');
     let url = format!("{base}/api/v1/orderBooks?market_id={market_id}");
     let http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(VENUE_PROBE_TIMEOUT)
         .timeout(VENUE_PROBE_TIMEOUT)
         .user_agent(LIGHTER_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
         .context("build Lighter clock preflight HTTP client")?;
     let t0_unix_ms = unix_now_ms()?;

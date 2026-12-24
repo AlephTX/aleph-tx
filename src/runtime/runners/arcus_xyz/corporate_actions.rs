@@ -9,6 +9,7 @@ pub(crate) fn corporate_action_http_client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .user_agent("AlephTX/Arcus")
         .build()?)
 }

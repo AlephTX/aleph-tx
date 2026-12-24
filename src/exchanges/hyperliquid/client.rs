@@ -23,6 +23,7 @@ impl HyperliquidInfo {
     pub fn new(network: Network) -> Result<Self> {
         Ok(Self {
             client: Client::builder()
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())

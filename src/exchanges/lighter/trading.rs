@@ -1526,15 +1526,7 @@ impl LighterTrading {
             .map(|k| init_lane(k, "taker", "Taker"))
             .transpose()?;
 
-        let client = Client::builder()
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(60))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .user_agent("AlephTX/5.0")
-            .build()?;
+        let client = ws_ext::build_lighter_http_client()?;
 
         // orderBookDetails occasionally returns transient transport errors at
         // startup; retry a few times instead of aborting the whole strategy.

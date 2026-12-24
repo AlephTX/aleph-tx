@@ -116,8 +116,11 @@ impl VariationalInfo {
     pub fn new() -> Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .user_agent("AlephTX/Variational")
                 .build()?,
             next_request: Mutex::new(Instant::now()),

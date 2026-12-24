@@ -37,6 +37,15 @@ type Arcus struct {
 
 	// Optional hook invoked by the frame consumer before handleMessage (tests only).
 	onFrameConsume func(context.Context)
+	// Optional bounded ring capacity override (tests only; <= 0 uses arcusFrameRingCapacity).
+	ringCapacity int
+}
+
+func (a *Arcus) frameRingCapacity() int {
+	if a.ringCapacity > 0 {
+		return a.ringCapacity
+	}
+	return arcusFrameRingCapacity
 }
 
 // FramesEnqueued returns the cumulative count of WebSocket frames pushed into
@@ -604,7 +613,10 @@ func arcusSubscribeRequestsWithOptions(coins []string, throttleMs int, disableL2
 }
 
 const (
-	arcusFrameRingCapacity = 1024
+	// Sized to absorb multi-market US equity RTH open bursts (~25+ symbols x
+	// bbo + l2Orderbook) without disconnecting and invalidating SHM while
+	// remaining strictly bounded on sustained consumer stalls.
+	arcusFrameRingCapacity = 8192
 	maxArcusPooledFrameCap = 64 << 10
 )
 
@@ -695,7 +707,8 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 		receivedAt time.Time
 	}
 
-	frameCh := make(chan arcusQueuedFrame, arcusFrameRingCapacity)
+	ringCap := a.frameRingCapacity()
+	frameCh := make(chan arcusQueuedFrame, ringCap)
 	var errMu sync.Mutex
 	var firstErr error
 	setErr := func(err error) {
@@ -747,7 +760,7 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 				a.framesDropped.Add(1)
 				a.ringOverflows.Add(1)
 				log.Printf("arcus: frame ring overflow (cap=%d, dropped=%d); closing connection for clean reconnect",
-					arcusFrameRingCapacity, a.framesDropped.Load())
+					ringCap, a.framesDropped.Load())
 				setErr(errArcusFrameRingOverflow)
 				connCancel()
 				return

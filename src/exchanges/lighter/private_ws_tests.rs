@@ -5,8 +5,8 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 /// A channel that never acks must not block forever: the connection is lost after
-/// `subscription_timeout` without signalling readiness. Paused time, no wall clock.
-#[tokio::test(start_paused = true)]
+/// `subscription_timeout` without signalling readiness.
+#[tokio::test]
 async fn missing_ack_never_signals_readiness_and_times_out() {
     let server = TestPrivateServer::start(|_idx, ws| {
         ack_subset(ws, 3, &["account_all_orders", "account_all_positions"])
@@ -18,7 +18,7 @@ async fn missing_ack_never_signals_readiness_and_times_out() {
         .with_endpoint_url(&server.ws_url())
         .unwrap();
     cfg.auto_reconnect = false;
-    cfg.subscription_timeout = Duration::from_secs(15);
+    cfg.subscription_timeout = Duration::from_millis(150);
     cfg.ping_interval = Duration::from_secs(60);
     let (client, mut rx) = LighterPrivateWs::spawn(cfg).unwrap();
     loop {
@@ -223,5 +223,132 @@ async fn account_market_nonzero_foreign_market_position_still_fails_closed() {
             _ => {}
         }
     }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn zero_connect_or_write_timeout_is_rejected() {
+    let auth = Arc::new(StaticLighterAuth::new("opaque-test-token").unwrap());
+    let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth.clone())
+        .unwrap()
+        .with_endpoint_url("ws://127.0.0.1:1")
+        .unwrap();
+    cfg.connect_timeout = Duration::ZERO;
+    assert!(LighterPrivateWs::spawn(cfg).is_err());
+
+    let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth)
+        .unwrap()
+        .with_endpoint_url("ws://127.0.0.1:1")
+        .unwrap();
+    cfg.write_timeout = Duration::ZERO;
+    assert!(LighterPrivateWs::spawn(cfg).is_err());
+}
+
+/// A blackholed peer that accepts TCP but never finishes the WS handshake must
+/// fail closed within `connect_timeout` instead of hanging indefinitely.
+#[tokio::test]
+async fn connect_timeout_bounds_stalled_handshake_and_emits_stream_lost() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_srv = Arc::clone(&accepted);
+    let srv = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        accepted_srv.notify_one();
+        // Hold the TCP socket open without answering the HTTP Upgrade request.
+        std::future::pending::<()>().await;
+    });
+
+    let auth = Arc::new(StaticLighterAuth::new("opaque-test-token").unwrap());
+    let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth)
+        .unwrap()
+        .with_endpoint_url(&format!("ws://{addr}"))
+        .unwrap();
+    cfg.auto_reconnect = false;
+    cfg.connect_timeout = Duration::from_millis(150);
+    let started = Instant::now();
+    let (client, mut rx) = LighterPrivateWs::spawn(cfg).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+        .await
+        .expect("server never accepted TCP connection");
+
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("connect_timeout failed to bound stalled handshake")
+            .unwrap()
+        {
+            LighterPrivateWsEvent::Connected { .. } => {
+                panic!("stalled handshake unexpectedly connected")
+            }
+            LighterPrivateWsEvent::StreamLost {
+                reason,
+                connection_epoch,
+                ..
+            } => {
+                assert_eq!(connection_epoch, 1);
+                assert!(reason.contains("WS connect timed out"), "{reason}");
+                assert!(started.elapsed() < Duration::from_secs(2));
+                break;
+            }
+            _ => {}
+        }
+    }
+    client.shutdown().await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn first_connection_signals_readiness_only_after_every_subscription_ack() {
+    let server = TestPrivateServer::start(|_idx, ws| {
+        ack_subset(
+            ws,
+            3,
+            &[
+                "account_all_orders",
+                "account_all_trades",
+                "account_all_positions",
+            ],
+        )
+    })
+    .await;
+    let auth = Arc::new(StaticLighterAuth::new("opaque-test-token").unwrap());
+    let mut cfg = LighterPrivateWsConfig::new(LighterDomain::CoreMainnet, 42, auth)
+        .unwrap()
+        .with_endpoint_url(&server.ws_url())
+        .unwrap();
+    cfg.auto_reconnect = false;
+    let (client, mut rx) = LighterPrivateWs::spawn(cfg).unwrap();
+    let mut before = Vec::new();
+    let epoch = loop {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            LighterPrivateWsEvent::Connected {
+                connection_epoch, ..
+            } => break connection_epoch,
+            LighterPrivateWsEvent::StreamLost { reason, .. } => panic!("lost: {reason}"),
+            other => before.push(other),
+        }
+    };
+    assert_eq!(epoch, 1);
+    // The live update and the orders/positions snapshots all preceded readiness.
+    assert!(before.iter().any(|e| matches!(
+        e,
+        LighterPrivateWsEvent::Orders {
+            is_snapshot: false,
+            ..
+        }
+    )));
+    assert!(before.iter().any(|e| matches!(
+        e,
+        LighterPrivateWsEvent::Positions {
+            is_snapshot: true,
+            ..
+        }
+    )));
     client.shutdown().await;
 }

@@ -133,8 +133,11 @@ async fn collect_inner(
         "the requested funding slot has not completed its guard window"
     );
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()?;
     #[derive(Deserialize)]
     struct MarketDetails {

@@ -120,6 +120,7 @@ pub(crate) fn lighter_hedge_base_url(network: &str, lighter_domain: &str) -> Res
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())

@@ -41,6 +41,9 @@ pub const DEFAULT_HL_IDLE_PING_INTERVAL: Duration = Duration::from_secs(45);
 /// Default wait for every `subscriptionResponse` before the connection counts as lost.
 pub const DEFAULT_HL_SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default per-frame write timeout so a half-open peer cannot hang subscribe/ping/pong sends.
+pub const DEFAULT_HL_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default number of recent fill identities remembered to drop snapshot repeats.
 pub const DEFAULT_HL_FILL_DEDUP_CAPACITY: usize = 4_096;
 
@@ -162,6 +165,8 @@ pub struct HyperliquidPrivateWsConfig {
     pub stale_timeout: Option<Duration>,
     /// Longest wait for every `subscriptionResponse` after subscribing.
     pub subscribe_ack_timeout: Duration,
+    /// Per-frame socket write deadline (subscribe, ping, and pong frames).
+    pub write_timeout: Duration,
     /// Shared reconnect policy. Hyperliquid allows 30 new WS connections per minute per IP,
     /// shared with every other client on the host.
     pub reconnect_backoff: ReconnectBackoff,
@@ -187,6 +192,7 @@ impl HyperliquidPrivateWsConfig {
             ping_interval: DEFAULT_HL_IDLE_PING_INTERVAL,
             stale_timeout: None,
             subscribe_ack_timeout: DEFAULT_HL_SUBSCRIBE_ACK_TIMEOUT,
+            write_timeout: DEFAULT_HL_WS_WRITE_TIMEOUT,
             reconnect_backoff: ReconnectBackoff::new(),
             fill_dedup_capacity: DEFAULT_HL_FILL_DEDUP_CAPACITY,
             event_channel_capacity: 1024,
@@ -261,6 +267,7 @@ impl HyperliquidPrivateWs {
             !cfg.subscribe_ack_timeout.is_zero(),
             "subscribe_ack_timeout must be > 0"
         );
+        ensure!(!cfg.write_timeout.is_zero(), "write_timeout must be > 0");
         ensure!(
             cfg.fill_dedup_capacity > 0,
             "fill_dedup_capacity must be > 0"
@@ -422,6 +429,36 @@ async fn close_quietly(ws: &mut HlWsStream) {
     let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
 }
 
+enum SendOutcome {
+    Sent,
+    Shutdown,
+    ReceiverDropped,
+    Failed(String),
+}
+
+async fn send_ws_bounded<S>(
+    ws: &mut WebSocketStream<S>,
+    msg: Message,
+    timeout: Duration,
+    label: &str,
+    cmd_rx: &mut mpsc::Receiver<PrivateWsCmd>,
+    event_tx: &mpsc::Sender<HyperliquidPrivateWsEvent>,
+) -> SendOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = cmd_rx.recv() => SendOutcome::Shutdown,
+        _ = event_tx.closed() => SendOutcome::ReceiverDropped,
+        res = tokio::time::timeout(timeout, ws.send(msg)) => match res {
+            Ok(Ok(())) => SendOutcome::Sent,
+            Ok(Err(err)) => SendOutcome::Failed(format!("{label} failed: {err}")),
+            Err(_) => SendOutcome::Failed(format!("{label} timed out after {timeout:?}")),
+        },
+    }
+}
+
 /// How one connection's inner loop exited, before uptime is attached.
 enum Exit {
     Shutdown,
@@ -466,8 +503,20 @@ async fn run_connection(
         Err(err) => return lost(format!("subscribe serialization error: {err}")),
     };
     for sub in subs {
-        if let Err(err) = ws.send(Message::Text(sub.into())).await {
-            return lost(format!("subscribe send failed: {err}"));
+        match send_ws_bounded(
+            &mut ws,
+            Message::Text(sub.into()),
+            cfg.write_timeout,
+            "subscribe send",
+            cmd_rx,
+            event_tx,
+        )
+        .await
+        {
+            SendOutcome::Sent => {}
+            SendOutcome::Shutdown => return ConnectionEnd::Shutdown,
+            SendOutcome::ReceiverDropped => return ConnectionEnd::ReceiverDropped,
+            SendOutcome::Failed(reason) => return lost(reason),
         }
     }
 
@@ -532,8 +581,20 @@ async fn run_connection(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(err) = ws.send(Message::Pong(payload)).await {
-                            break Exit::Lost(format!("pong write failed: {err}"));
+                        match send_ws_bounded(
+                            &mut ws,
+                            Message::Pong(payload),
+                            cfg.write_timeout,
+                            "pong write",
+                            cmd_rx,
+                            event_tx,
+                        )
+                        .await
+                        {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Shutdown => break Exit::Shutdown,
+                            SendOutcome::ReceiverDropped => break Exit::ReceiverDropped,
+                            SendOutcome::Failed(reason) => break Exit::Lost(reason),
                         }
                     }
                     Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
@@ -566,8 +627,20 @@ async fn run_connection(
             }
 
             _ = &mut idle_ping_sleep => {
-                if let Err(err) = ws.send(Message::Text(r#"{"method":"ping"}"#.into())).await {
-                    break Exit::Lost(format!("idle ping send failed: {err}"));
+                match send_ws_bounded(
+                    &mut ws,
+                    Message::Text(r#"{"method":"ping"}"#.into()),
+                    cfg.write_timeout,
+                    "idle ping send",
+                    cmd_rx,
+                    event_tx,
+                )
+                .await
+                {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Shutdown => break Exit::Shutdown,
+                    SendOutcome::ReceiverDropped => break Exit::ReceiverDropped,
+                    SendOutcome::Failed(reason) => break Exit::Lost(reason),
                 }
                 metrics.pings_sent.fetch_add(1, Ordering::Relaxed);
                 idle_ping_sleep.as_mut().reset(Instant::now() + cfg.ping_interval);
@@ -779,11 +852,11 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
 
-    const SYNTH_USER: &str = "0x11111111111111111111111111111111111111Ab";
+    pub(super) const SYNTH_USER: &str = "0x11111111111111111111111111111111111111Ab";
 
     type ServerWs = WebSocketStream<TcpStream>;
 
-    fn fast_backoff() -> ReconnectBackoff {
+    pub(super) fn fast_backoff() -> ReconnectBackoff {
         ReconnectBackoff::with_limits(
             Duration::from_millis(10),
             Duration::from_millis(40),
@@ -792,7 +865,7 @@ mod tests {
     }
 
     /// Read `n` subscribe frames and answer each with the documented `subscriptionResponse`.
-    async fn ack_subscriptions(ws: &mut ServerWs, n: usize) {
+    pub(super) async fn ack_subscriptions(ws: &mut ServerWs, n: usize) {
         for _ in 0..n {
             let Some(Ok(Message::Text(txt))) = ws.next().await else {
                 panic!("expected subscribe");
@@ -806,47 +879,13 @@ mod tests {
         }
     }
 
-    async fn next_event(
+    pub(super) async fn next_event(
         rx: &mut mpsc::Receiver<HyperliquidPrivateWsEvent>,
     ) -> HyperliquidPrivateWsEvent {
         tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("event timeout")
             .expect("event channel closed")
-    }
-
-    #[test]
-    fn subscribe_frames_match_official_schema_and_45s_default_idle_ping() {
-        let cfg = HyperliquidPrivateWsConfig::for_network(Network::Mainnet, SYNTH_USER).unwrap();
-        assert_eq!(cfg.endpoint_url, "wss://api.hyperliquid.xyz/ws");
-        assert_eq!(cfg.ping_interval, Duration::from_secs(45));
-        assert_eq!(cfg.user, SYNTH_USER.to_ascii_lowercase());
-
-        let subs = build_subscribe_messages(&cfg).unwrap();
-        assert_eq!(subs.len(), 2);
-        let sub0: serde_json::Value = serde_json::from_str(&subs[0]).unwrap();
-        assert_eq!(
-            sub0,
-            json!({
-                "method": "subscribe",
-                "subscription": {
-                    "type": "orderUpdates",
-                    "user": SYNTH_USER.to_ascii_lowercase()
-                }
-            })
-        );
-        let sub1: serde_json::Value = serde_json::from_str(&subs[1]).unwrap();
-        assert_eq!(
-            sub1,
-            json!({
-                "method": "subscribe",
-                "subscription": {
-                    "type": "userFills",
-                    "user": SYNTH_USER.to_ascii_lowercase(),
-                    "aggregateByTime": false
-                }
-            })
-        );
     }
 
     #[tokio::test]
@@ -1550,67 +1589,8 @@ mod tests {
         }});
         assert_eq!(subscription_ack_channel(&order_ack, &fills_only), None);
     }
-
-    #[tokio::test]
-    async fn dropped_event_receiver_stops_worker_without_reconnecting() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut cfg = HyperliquidPrivateWsConfig::new(format!("ws://{addr}"), SYNTH_USER).unwrap();
-        cfg.reconnect_backoff = fast_backoff();
-        let (client, rx) = HyperliquidPrivateWs::spawn(cfg).unwrap();
-
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(stream).await.unwrap();
-        ack_subscriptions(&mut ws, 2).await;
-        drop(rx);
-
-        // The worker closes the socket instead of waiting for the next frame.
-        let closed = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match ws.next().await {
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
-                }
-            }
-        })
-        .await;
-        assert!(closed.is_ok(), "worker kept the socket open");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), listener.accept())
-                .await
-                .is_err(),
-            "worker reconnected for a dropped receiver"
-        );
-        assert_eq!(client.metrics().connection_epoch.load(Ordering::Relaxed), 1);
-        tokio::time::timeout(Duration::from_secs(1), client.shutdown())
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn reconnect_backoff_sleep_observes_shutdown() {
-        // Bind and release a port so the connect is refused.
-        let addr = {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap()
-        };
-        let mut cfg = HyperliquidPrivateWsConfig::new(format!("ws://{addr}"), SYNTH_USER).unwrap();
-        cfg.reconnect_backoff = ReconnectBackoff::with_limits(
-            Duration::from_secs(30),
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-        );
-        let (client, mut rx) = HyperliquidPrivateWs::spawn(cfg).unwrap();
-        assert!(matches!(
-            next_event(&mut rx).await,
-            HyperliquidPrivateWsEvent::StreamLost {
-                connection_epoch: 1,
-                ..
-            }
-        ));
-        // The worker is now in a >= 15 s backoff sleep; shutdown must not wait for it.
-        tokio::time::timeout(Duration::from_secs(1), client.shutdown())
-            .await
-            .expect("shutdown blocked by reconnect backoff");
-    }
 }
+
+#[cfg(test)]
+#[path = "private_ws_tests.rs"]
+mod extra_tests;

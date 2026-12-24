@@ -192,6 +192,7 @@ pub(crate) fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())

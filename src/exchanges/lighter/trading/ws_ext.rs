@@ -174,6 +174,20 @@ impl SigningLane {
     }
 }
 
+pub(super) fn build_lighter_http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(10)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent("AlephTX/5.0")
+        .build()?)
+}
+
 impl LighterTrading {
     /// Initialize [`LighterTrading`] with optional static market precision and
     /// an optional shared [`RestWafCircuitBreaker`]. When `static_precision` is
@@ -234,15 +248,7 @@ impl LighterTrading {
             .map(|k| init_lane(k, "taker", "Taker"))
             .transpose()?;
 
-        let client = Client::builder()
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(60))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .user_agent("AlephTX/5.0")
-            .build()?;
+        let client = build_lighter_http_client()?;
 
         let now_ms = u64::try_from(
             SystemTime::now()
