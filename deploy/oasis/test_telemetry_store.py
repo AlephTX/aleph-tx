@@ -2109,6 +2109,9 @@ class ExpandOnlyMigrationAndDeployTest(unittest.TestCase):
         self.assertNotIn("CPUAffinity=1\n", arcus_unit)
         self.assertIn("CPUAffinity=2", pair_unit)
         self.assertNotIn("CPUAffinity=1\n", pair_unit)
+        self.assertIn("--portfolio-check", pair_unit)
+        self.assertIn("--portfolio-canary", pair_unit)
+        self.assertNotIn("--portfolio-preflight", pair_unit)
 
     def test_ingest_tracks_corrupt_lines_and_truncated_files_strictly_on_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:

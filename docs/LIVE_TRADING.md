@@ -438,9 +438,15 @@ restarting units requires the applicable maintenance authorization.
    permission on its directory. Use an absolute path. For a diagnostic
    run, pass the same path to
    `python3 -B -S scripts/pair_basis_egress.py --socket PATH --seconds 320`.
-   The Linux receiver binds a new socket and uses kernel credentials to
-   match the sending process against the service roster. It never replaces
-   an existing socket. A changed roster invalidates the window.
+   The Linux receiver binds a new socket, aligns its group to the private
+   directory when run as `root` (failing closed on group mismatch otherwise),
+   and uses kernel credentials to match the sending process against the
+   service roster. It never replaces an existing socket. Transient verified
+   read-only `systemctl show --no-pager`, `journalctl --no-pager` (`-u`/`-n`/`-o`),
+   and `chronyc tracking` probes strictly inside `aleph-tx-monitor.service`
+   (verified by binary inode and command line, falling back to `sudo -n readlink`/`stat`
+   under a non-root operator account) are excluded; any other roster change
+   invalidates the window.
    During a separately authorized maintenance window, `--maintenance`
    measures only the external consumers. It requires the trading service
    to be inactive after a successful exit and marks the runner as missing.

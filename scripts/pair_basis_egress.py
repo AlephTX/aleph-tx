@@ -329,6 +329,30 @@ def _record_spread_funding_errors(
     return spread
 
 
+def _align_socket_group(path: Path, identity: os.stat_result, target_gid: int) -> os.stat_result:
+    """Ensure the bound UNIX datagram socket inherits its private directory's trusted group.
+
+    When root binds inside a non-setgid `0750 root:aleph-tx` directory, the socket defaults
+    to `root:root` (`0620`) and silently drops 100% of `aleph-tx` datagrams with EACCES.
+    Align group ownership before `chmod(0o620)` and fail closed if the group still differs.
+    """
+    if not stat.S_ISSOCK(identity.st_mode):
+        raise ValueError("socket replaced")
+    if identity.st_gid != target_gid and os.geteuid() == 0:
+        os.lchown(path, -1, target_gid)
+        refreshed = path.lstat()
+        if (
+            not stat.S_ISSOCK(refreshed.st_mode)
+            or refreshed.st_dev != identity.st_dev
+            or refreshed.st_ino != identity.st_ino
+        ):
+            raise ValueError("socket replaced")
+        identity = refreshed
+    if identity.st_gid != target_gid:
+        raise ValueError("socket group mismatch")
+    return identity
+
+
 def collect(path: Path, seconds: int, *, maintenance: bool = False) -> tuple[Observation, int]:
     if not path.is_absolute() or not 1 <= seconds <= 3600 or path.parent.resolve() != path.parent:
         raise ValueError("invalid parameters")
@@ -343,6 +367,8 @@ def collect(path: Path, seconds: int, *, maintenance: bool = False) -> tuple[Obs
         listener.bind(str(path))  # Never replace an existing file.
         identity = path.lstat()
         try:
+            path.chmod(0o600)
+            identity = _align_socket_group(path, identity, directory.st_gid)
             path.chmod(0o620)
             obs = Observation(names, start_ns)
             _record_spread_funding_errors(obs, roster, names)

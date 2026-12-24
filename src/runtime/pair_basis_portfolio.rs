@@ -691,87 +691,9 @@ where
 }
 
 pub(crate) use startup::read_history;
-pub use startup::{check_pair_state_dir, run_portfolio_preflight, verify_legacy_cutover};
-
-/// Connect live exchange-backed [`VenuePort`] pairs and run the guarded portfolio canary loop.
-pub async fn run_portfolio_live_canary(
-    cfg: &PairPortfolioConfig,
-    opts: PairBasisRunOptions,
-) -> Result<PortfolioLiveSessionReport> {
-    let expanded = cfg.expand_and_validate()?;
-    let require_signer = expanded.iter().any(|(c, _)| !c.dry_run);
-    if require_signer {
-        ensure!(
-            opts.confirm_live_canary,
-            "refusing live portfolio canary without --confirm-live-canary"
-        );
-        crate::runtime::pair_basis_locks::check_live_state_dir(&opts.state_dir)?;
-    }
-    let env_map = load_env_files(&opts.env_files)?;
-    let any_cross_peg = expanded
-        .iter()
-        .any(|(_, a)| a.requires_cross_stablecoin_peg);
-    let mut connected = Vec::with_capacity(expanded.len());
-    for (pcfg, _audit) in expanded {
-        let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, require_signer).await?;
-        connected.push((pcfg, p_port, h_port));
-    }
-    let port_refs: Vec<_> = connected
-        .iter()
-        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
-        .collect();
-    validate_live_ports_hl_safety(&port_refs)?;
-    let _accounts = if require_signer {
-        let guards =
-            crate::runtime::pair_basis_locks::lock_live(port_refs.iter().map(|(_, p)| *p))?;
-        crate::runtime::venue_port::live::validate_hl_entry_leverage(&port_refs).await?;
-        Some(guards)
-    } else {
-        None
-    };
-    let peg_rx = if any_cross_peg {
-        let initial = pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock).await?;
-        Some(pegs::start_feed_seeded(
-            initial,
-            PEG_MAX_FUTURE_SKEW_MS,
-            SystemClock,
-        )?)
-    } else {
-        None
-    };
-    let max_fx_age = cfg.base.cross_stablecoin_max_fx_age_ms;
-    let shutdown = ShutdownLatch::new();
-    let drain = ShutdownLatch::new();
-    let _panic_guard = LivePanicHookGuard::install("pair_basis_portfolio", shutdown.clone());
-    let sig_handle = shutdown.install_signal_handlers()?;
-    let usr1_handle = drain.install_usr1_handler()?;
-    let res = run_guarded_portfolio_loop_with_drain(
-        &cfg.portfolio_id,
-        PortfolioRiskCaps {
-            portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
-            max_venue_margin_util: cfg.max_venue_margin_util,
-            max_venue_leverage: cfg.max_venue_leverage,
-        },
-        connected,
-        &opts,
-        shutdown,
-        drain,
-        move |p_ccy, h_ccy, now_ms| {
-            pegs::current_fx_quote(
-                peg_rx.as_ref()?,
-                p_ccy,
-                h_ccy,
-                now_ms,
-                max_fx_age,
-                PEG_MAX_FUTURE_SKEW_MS,
-            )
-        },
-    )
-    .await;
-    usr1_handle.abort();
-    sig_handle.abort();
-    res
-}
+pub use startup::{
+    check_pair_state_dir, run_portfolio_live_canary, run_portfolio_preflight, verify_legacy_cutover,
+};
 
 #[cfg(test)]
 #[path = "pair_basis_portfolio_outage_tests.rs"]

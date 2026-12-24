@@ -23,7 +23,10 @@ pub(crate) use classify::{
     classify_hl_order_lookup_with_fill_px_policy, compute_arcus_order_vwap, is_arcus_order_open,
     parse_hl_market_position, terminal_arcus_order_fill,
 };
-pub use hl::{HyperliquidLivePort, validate_hl_entry_leverage};
+pub use hl::{
+    HlLeverageCheckCanceled, HyperliquidLivePort, validate_hl_entry_leverage,
+    validate_hl_entry_leverage_cancelable,
+};
 pub(crate) use hl::{validate_hl_live_growth_mode, validate_hl_multi_dex_collateral};
 
 use super::adapters::ShmBookPort;

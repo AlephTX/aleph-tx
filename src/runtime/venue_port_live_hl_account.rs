@@ -173,3 +173,219 @@ impl HyperliquidLivePort {
         }
     }
 }
+
+/// Marker error returned exclusively when [`validate_hl_entry_leverage_cancelable`]
+/// aborts cleanly due to a shutdown or drain signal latch before entering a live session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HlLeverageCheckCanceled;
+
+impl std::fmt::Display for HlLeverageCheckCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shutdown signal during Hyperliquid entry leverage verification")
+    }
+}
+
+impl std::error::Error for HlLeverageCheckCanceled {}
+
+/// Cap process-local HL weight during multi-slot startup / preflight leverage verification so
+/// 38-slot isolated HIP-3 portfolios (`activeAssetData`, weight 20/market) never burst near
+/// Hyperliquid's shared 1,200/min IP ceiling alongside live monitor and capture traffic.
+pub(crate) const HL_ENTRY_LEVERAGE_PACING_CAP: u32 = 500;
+const HL_ENTRY_LEVERAGE_CALL_WEIGHT: u32 = 20;
+
+async fn pace_hl_entry_read(
+    cancels: &[&crate::runtime::app_harness::ShutdownLatch],
+    wait_ms_fn: &mut impl FnMut(u32) -> u64,
+) -> Result<()> {
+    loop {
+        if cancels.iter().any(|l| l.is_triggered()) {
+            return Err(anyhow::Error::new(HlLeverageCheckCanceled));
+        }
+        let wait_ms = wait_ms_fn(HL_ENTRY_LEVERAGE_CALL_WEIGHT);
+        if wait_ms == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(wait_ms.min(250))).await;
+    }
+}
+
+/// Check before enabling new risk. Never gate emergency exits or recovery on leverage.
+/// Deduplicate within this check only, so subsequent starts always read fresh settings.
+pub async fn validate_hl_entry_leverage(
+    ports: &[(&VenueMarketSpec, &LiveVenuePort)],
+) -> Result<()> {
+    validate_hl_entry_leverage_cancelable(ports, &[]).await
+}
+
+/// Cancelable variant of [`validate_hl_entry_leverage`] that aborts pacing sleeps promptly on
+/// shutdown or drain signals (`SIGTERM`/`SIGINT`/`SIGUSR1`) during multi-slot portfolio startup.
+pub async fn validate_hl_entry_leverage_cancelable(
+    ports: &[(&VenueMarketSpec, &LiveVenuePort)],
+    cancels: &[&crate::runtime::app_harness::ShutdownLatch],
+) -> Result<()> {
+    validate_hl_entry_leverage_with_wait(ports, cancels, |needed| {
+        crate::order_budget::rest_load::hl_wait_ms_for_budget(needed, HL_ENTRY_LEVERAGE_PACING_CAP)
+    })
+    .await
+}
+
+async fn validate_hl_entry_leverage_with_wait(
+    ports: &[(&VenueMarketSpec, &LiveVenuePort)],
+    cancels: &[&crate::runtime::app_harness::ShutdownLatch],
+    mut wait_ms_fn: impl FnMut(u32) -> u64,
+) -> Result<()> {
+    let mut by_dex = BTreeMap::new();
+    let mut checked = HashSet::new();
+    for &(spec, port) in ports {
+        ensure!(
+            spec.venue == port.spec().venue && spec.market == port.spec().market,
+            "entry leverage check received a mismatched port"
+        );
+        let LiveVenuePort::Hyperliquid(hl) = port else {
+            continue;
+        };
+        let dex = hl.dex.as_str();
+        if let std::collections::btree_map::Entry::Vacant(entry) = by_dex.entry(dex) {
+            pace_hl_entry_read(cancels, &mut wait_ms_fn).await?;
+            entry.insert(hl.info.perp_margin_limits(dex).await?);
+        }
+        let coin = spec.market.as_str();
+        let &(max_leverage, isolated) = by_dex[dex]
+            .get(coin)
+            .with_context(|| format!("Hyperliquid margin metadata missing for {coin}"))?;
+        ensure!(
+            max_leverage == hl.market.asset.max_leverage,
+            "Hyperliquid margin metadata changed for {coin}"
+        );
+        if isolated && checked.insert((hl.account_address.to_ascii_lowercase(), dex, coin)) {
+            pace_hl_entry_read(cancels, &mut wait_ms_fn).await?;
+            let leverage = hl
+                .info
+                .isolated_leverage(&hl.account_address, coin)
+                .await
+                .with_context(|| format!("cannot verify isolated leverage for {coin}"))?;
+            ensure!(
+                leverage <= 2.min(max_leverage),
+                "Hyperliquid isolated leverage exceeds the entry limit for {coin}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod leverage_pacing_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pace_hl_entry_read_waits_for_budget_and_aborts_promptly_on_shutdown() {
+        let mut checks = 0_u32;
+        pace_hl_entry_read(&[], &mut |needed| {
+            assert_eq!(needed, HL_ENTRY_LEVERAGE_CALL_WEIGHT);
+            checks += 1;
+            if checks < 3 { 500 } else { 0 }
+        })
+        .await
+        .unwrap();
+        assert_eq!(checks, 3);
+
+        let shutdown = crate::runtime::app_harness::ShutdownLatch::new();
+        let drain = crate::runtime::app_harness::ShutdownLatch::new();
+        let trigger_drain = drain.clone();
+        let mut ticks = 0_u32;
+        let err = pace_hl_entry_read(&[&shutdown, &drain], &mut |_| {
+            ticks += 1;
+            if ticks == 2 {
+                trigger_drain.trigger();
+            }
+            60_000
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is::<HlLeverageCheckCanceled>());
+        assert_eq!(ticks, 2);
+    }
+
+    #[tokio::test]
+    async fn validate_hl_entry_leverage_with_wait_paces_each_unique_call_and_honors_shutdown() {
+        use super::super::super::verification::tests::mock_exchange;
+        use serde_json::json;
+
+        let user = "0x1111111111111111111111111111111111111111";
+        let calls: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let c = Arc::clone(&calls);
+        let url = mock_exchange(move |_, body| {
+            let kind = body["type"].as_str().unwrap_or("").to_owned();
+            let coin = body["coin"].as_str().unwrap_or("").to_owned();
+            c.lock().unwrap().push(format!("{kind}:{coin}"));
+            if kind == "meta" {
+                json!({
+                    "universe": [
+                        {"name": "xyz:A", "maxLeverage": 10, "onlyIsolated": true},
+                        {"name": "xyz:B", "maxLeverage": 10, "onlyIsolated": true}
+                    ]
+                })
+            } else {
+                json!({
+                    "user": user,
+                    "coin": coin,
+                    "leverage": {"type": "isolated", "value": 2}
+                })
+            }
+        })
+        .await;
+        let info = HyperliquidInfo::new(HlNetwork::Testnet)
+            .unwrap()
+            .with_test_url(url);
+        let mk_port = |coin: &str| {
+            let mut p = HyperliquidLivePort::for_unified_test(
+                info.clone(),
+                user,
+                VenueKind::TradeXyz,
+                "xyz",
+                "disabled",
+            );
+            p.spec.market = coin.to_owned();
+            p.market.asset.name = coin.to_owned();
+            LiveVenuePort::Hyperliquid(p)
+        };
+        let p_a = mk_port("xyz:A");
+        let p_b = mk_port("xyz:B");
+        let refs = [
+            (p_a.spec(), &p_a),
+            (p_a.spec(), &p_a), // duplicate market must not re-pace or re-query
+            (p_b.spec(), &p_b),
+        ];
+
+        // Full pass paces once before meta + once per unique isolated coin (3 waits, 3 HTTP calls).
+        let mut wait_calls = 0_u32;
+        validate_hl_entry_leverage_with_wait(&refs, &[], |needed| {
+            assert_eq!(needed, HL_ENTRY_LEVERAGE_CALL_WEIGHT);
+            wait_calls += 1;
+            0
+        })
+        .await
+        .unwrap();
+        assert_eq!(wait_calls, 3);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["meta:", "activeAssetData:xyz:A", "activeAssetData:xyz:B"]
+        );
+
+        // Triggering ShutdownLatch before the 2nd coin returns typed HlLeverageCheckCanceled.
+        calls.lock().unwrap().clear();
+        let latch = crate::runtime::app_harness::ShutdownLatch::new();
+        let mut step = 0_u32;
+        let err = validate_hl_entry_leverage_with_wait(&refs, &[&latch], |_| {
+            step += 1;
+            if step == 3 {
+                latch.trigger();
+            }
+            if step == 3 { 60_000 } else { 0 }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is::<HlLeverageCheckCanceled>());
+        assert_eq!(*calls.lock().unwrap(), ["meta:", "activeAssetData:xyz:A"]);
+    }
+}

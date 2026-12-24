@@ -666,3 +666,200 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
                                               {"normal": (obs_stop, trial["verified_ns"])})
                 self.assertIn("incomplete_meter", res["coverage_gaps"]["normal"])
                 self.assertEqual(res["status"], "INCOMPLETE_EVIDENCE")
+
+    def test_members_filters_only_verified_monitor_read_probes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc_root = root / "proc"
+            cg_root = root / "cgroup"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_systemctl = bin_dir / "systemctl"
+            fake_systemctl.write_bytes(b"bin")
+            fake_systemctl.chmod(0o755)
+            fake_chronyc = bin_dir / "chronyc"
+            fake_chronyc.write_bytes(b"bin")
+            fake_chronyc.chmod(0o755)
+            fake_journalctl = bin_dir / "journalctl"
+            fake_journalctl.write_bytes(b"bin")
+            fake_journalctl.chmod(0o755)
+            writable_dir = root / "writable_bin"
+            writable_dir.mkdir()
+            writable_probe = writable_dir / "journalctl"
+            writable_probe.write_bytes(b"bin")
+            writable_probe.chmod(0o775)
+            fake_curl = bin_dir / "curl"
+            fake_curl.write_bytes(b"bin")
+            fake_curl.chmod(0o755)
+
+            allowed = frozenset({
+                str(fake_systemctl),
+                str(fake_chronyc),
+                str(fake_journalctl),
+                str(writable_probe),
+            })
+            mon_cg = "/system.slice/aleph-tx-monitor.service"
+            rwa_cg = "/system.slice/aleph-perp-capture-rwa.service"
+            (cg_root / mon_cg[1:]).mkdir(parents=True)
+            (cg_root / rwa_cg[1:]).mkdir(parents=True)
+            # Monitor PIDs:
+            # Allowed (filtered): 11 (systemctl show), 16 (chronyc tracking), 19 (journalctl read-only)
+            # Blocked (fail-closed): 12 (writable bin), 13 (curl), 14 (missing exe), 15 (systemctl stop),
+            #   17 (chronyc makestep), 18 (empty cmdline), 22 (journalctl --vacuum-size),
+            #   23 (journalctl --rotate), 24 (journalctl -f), 25 (journalctl no --no-pager),
+            #   26 (systemctl show -H remote), 27 (chronyc tracking -h remote),
+            #   28 (internal empty NUL arg), 29 (leading NUL arg).
+            mon_pids = (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+            (cg_root / mon_cg[1:] / "cgroup.procs").write_text(
+                "\n".join(str(p) for p in mon_pids) + "\n", encoding="utf-8"
+            )
+            # RWA has main=20, valid systemctl show=21 -> MUST NOT be filtered outside aleph-tx-monitor!
+            (cg_root / rwa_cg[1:] / "cgroup.procs").write_text("20\n21\n", encoding="utf-8")
+
+            jc_ok = (
+                b"journalctl\x00-u\x00aleph-tx-flywheel.service\x00"
+                b"-n\x0060\x00--no-pager\x00-o\x00cat\x00"
+            )
+            sc_ok = (
+                b"systemctl\x00show\x00--no-pager\x00"
+                b"--property=Id,ActiveState\x00aleph-tx-feeder.service\x00"
+            )
+            fixtures = (
+                (11, fake_systemctl, sc_ok),
+                (12, writable_probe, jc_ok),
+                (13, fake_curl, b"curl\x00https://example.invalid\x00"),
+                (15, fake_systemctl, b"systemctl\x00stop\x00--no-block\x00aleph-tx-pair-basis.service\x00"),
+                (16, fake_chronyc, b"chronyc\x00tracking\x00"),
+                (17, fake_chronyc, b"chronyc\x00makestep\x00"),
+                (18, fake_systemctl, b""),
+                (19, fake_journalctl, jc_ok),
+                (21, fake_systemctl, b"systemctl\x00show\x00--no-pager\x00aleph-tx-feeder.service\x00"),
+                (22, fake_journalctl, b"journalctl\x00--vacuum-size=1M\x00--no-pager\x00"),
+                (23, fake_journalctl, b"journalctl\x00--rotate\x00--no-pager\x00"),
+                (24, fake_journalctl, b"journalctl\x00-u\x00aleph-tx-flywheel.service\x00-f\x00--no-pager\x00"),
+                (25, fake_journalctl, b"journalctl\x00-u\x00aleph-tx-flywheel.service\x00-n\x0060\x00-o\x00cat\x00"),
+                (
+                    26,
+                    fake_systemctl,
+                    b"systemctl\x00show\x00--no-pager\x00-H\x00evil.host\x00aleph-tx-feeder.service\x00",
+                ),
+                (27, fake_chronyc, b"chronyc\x00tracking\x00-h\x00evil.host\x00"),
+                (28, fake_systemctl, b"systemctl\x00\x00show\x00--no-pager\x00"),
+                (29, fake_systemctl, b"\x00systemctl\x00show\x00--no-pager\x00"),
+                (30, fake_systemctl, b"systemctl\x00show\x00--no-pager\x00-Hattacker@evil.service\x00"),
+                (31, fake_journalctl, b"journalctl\x00-u\x00-f.service\x00--no-pager\x00"),
+                (32, fake_systemctl, b"reboot\x00show\x00--no-pager\x00aleph-tx-feeder.service\x00"),
+            )
+            for pid, target, cmdline in fixtures:
+                (proc_root / str(pid)).mkdir(parents=True)
+                (proc_root / str(pid) / "exe").symlink_to(target)
+                (proc_root / str(pid) / "cmdline").write_bytes(cmdline)
+            (proc_root / "14").mkdir(parents=True)
+
+            roster = {
+                "aleph-tx-monitor": (mon_cg, 10, "1" * 32),
+                "aleph-perp-capture-rwa": (rwa_cg, 20, "2" * 32),
+            }
+            for ok_pid in (11, 16, 19):
+                self.assertTrue(
+                    sample._is_monitor_read_probe(
+                        ok_pid, proc_root=proc_root, allowed_exes=allowed, require_root_owner=False
+                    ),
+                    msg=f"pid {ok_pid} should be accepted as verified read probe",
+                )
+            blocked_pids = (12, 13, 14, 15, 17, 18, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+            for blocked_pid in blocked_pids:
+                self.assertFalse(
+                    sample._is_monitor_read_probe(
+                        blocked_pid, proc_root=proc_root, allowed_exes=allowed, require_root_owner=False
+                    ),
+                    msg=f"pid {blocked_pid} must fail closed",
+                )
+            # Inode mismatch (e.g. mount-namespace bind-mount) must fail closed.
+            with patch.object(
+                sample,
+                "_read_proc_exe_identity",
+                return_value=(str(fake_systemctl), (0, 0)),
+            ):
+                self.assertFalse(
+                    sample._is_monitor_read_probe(
+                        11, proc_root=proc_root, allowed_exes=allowed, require_root_owner=False
+                    )
+                )
+
+            orig_probe = sample._is_monitor_read_probe
+            with patch.object(
+                sample,
+                "_is_monitor_read_probe",
+                side_effect=lambda pid, proc_root=proc_root: orig_probe(
+                    pid, proc_root=proc_root, allowed_exes=allowed, require_root_owner=False
+                ),
+            ):
+                got = sample.members(roster, proc_root=proc_root, cgroup_root=cg_root)
+            for ok_pid in (11, 16, 19):
+                self.assertNotIn((mon_cg, ok_pid), got)
+            for kept_pid in blocked_pids:
+                self.assertIn((mon_cg, kept_pid), got)
+            self.assertIn((rwa_cg, 21), got)
+
+            # Non-root operator PermissionError under /proc falls back to `sudo -n readlink` + `stat`,
+            # and fails closed on sudo CalledProcessError.
+            import os
+            import subprocess
+            from types import SimpleNamespace
+
+            with patch.object(os, "readlink", side_effect=PermissionError("EACCES")), \
+                    patch.object(
+                        sample.subprocess,
+                        "run",
+                        side_effect=[
+                            SimpleNamespace(stdout="/usr/bin/systemctl\n"),
+                            SimpleNamespace(stdout="2049 123456\n"),
+                        ],
+                    ) as mock_run:
+                ident = sample._read_proc_exe_identity(99, proc_root=Path("/proc"))
+                self.assertEqual(ident, ("/usr/bin/systemctl", (2049, 123456)))
+                self.assertEqual(mock_run.call_count, 2)
+
+            with patch.object(os, "readlink", side_effect=PermissionError("EACCES")), \
+                    patch.object(
+                        sample.subprocess,
+                        "run",
+                        side_effect=subprocess.CalledProcessError(1, "sudo"),
+                    ):
+                self.assertIsNone(sample._read_proc_exe_identity(99, proc_root=Path("/proc")))
+
+    def test_align_socket_group_chowns_for_root_and_fails_closed_for_non_root_mismatch(self):
+        import os
+        import stat
+
+        def fake_stat(*, gid: int, dev: int = 7, ino: int = 42) -> os.stat_result:
+            return os.stat_result((stat.S_IFSOCK | 0o600, ino, dev, 1, 0, gid, 0, 0, 0, 0))
+
+        sock_path = Path("/tmp/synthetic-unused.sock")
+        sock_stat = fake_stat(gid=0)
+        aligned_stat = fake_stat(gid=999)
+
+        # Already matching group -> no chown needed.
+        self.assertIs(wire._align_socket_group(sock_path, aligned_stat, 999), aligned_stat)
+
+        # Root aligns mismatched socket group to directory gid.
+        with patch.object(os, "geteuid", return_value=0), \
+                patch.object(os, "lchown") as mock_lchown, \
+                patch.object(Path, "lstat", return_value=aligned_stat):
+            out = wire._align_socket_group(sock_path, sock_stat, 999)
+            self.assertEqual(out.st_gid, 999)
+            mock_lchown.assert_called_once_with(sock_path, -1, 999)
+
+        # Non-root mismatch fails closed instead of silently dropping producer frames.
+        with patch.object(os, "geteuid", return_value=1000), \
+                self.assertRaisesRegex(ValueError, "socket group mismatch"):
+            wire._align_socket_group(sock_path, sock_stat, 999)
+
+        # Inode or device swap during chown fails closed.
+        for swapped in (fake_stat(gid=999, ino=43), fake_stat(gid=999, dev=8)):
+            with patch.object(os, "geteuid", return_value=0), \
+                    patch.object(os, "lchown"), \
+                    patch.object(Path, "lstat", return_value=swapped), \
+                    self.assertRaisesRegex(ValueError, "socket replaced"):
+                wire._align_socket_group(sock_path, sock_stat, 999)

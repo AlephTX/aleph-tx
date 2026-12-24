@@ -27,6 +27,26 @@ impl Meter {
         self.arcus.record(now, arcus);
         (self.hl.weight, self.arcus.weight)
     }
+    fn hl_wait_ms_for_budget(&mut self, now: u64, needed: u32, max_60s: u32) -> u64 {
+        self.hl.prune(now, 60_001);
+        if needed == 0 || self.hl.weight.saturating_add(needed) <= max_60s {
+            return 0;
+        }
+        // Never deadlock even if `needed > max_60s`: wait only until current
+        // window weight drops to `max_60s.saturating_sub(needed)`.
+        let target_remaining = max_60s.saturating_sub(needed);
+        let mut freed = 0_u32;
+        for &(ts, w) in &self.hl.events {
+            freed = freed.saturating_add(w);
+            if self.hl.weight.saturating_sub(freed) <= target_remaining {
+                return ts.saturating_add(60_001).saturating_sub(now);
+            }
+        }
+        self.hl
+            .events
+            .back()
+            .map_or(0, |&(ts, _)| ts.saturating_add(60_001).saturating_sub(now))
+    }
 }
 
 fn observe(hl: u32, arcus: u32) -> (u32, u32) {
@@ -41,6 +61,16 @@ fn observe(hl: u32, arcus: u32) -> (u32, u32) {
 
 pub(crate) fn recent() -> (u32, u32) {
     observe(0, 0)
+}
+
+pub(crate) fn hl_wait_ms_for_budget(needed: u32, max_60s: u32) -> u64 {
+    let mut meter = METER.lock();
+    let now = meter
+        .start
+        .get_or_insert_with(Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    meter.hl_wait_ms_for_budget(now, needed, max_60s)
 }
 
 pub(crate) fn arcus(weight: u32, paged: bool) {
@@ -217,5 +247,22 @@ mod tests {
         assert_eq!(meter.update(90_002, info_weight("userRole"), 0), (60, 44));
         assert_eq!(meter.update(120_002, 0, 0), (60, 0));
         assert_eq!(info_weight("historicalOrders"), 1200);
+    }
+
+    #[test]
+    fn hl_wait_ms_for_budget_computes_exact_rolloff_without_deadlock() {
+        let mut meter = Meter::default();
+        assert_eq!(meter.hl_wait_ms_for_budget(0, 20, 500), 0);
+        meter.update(1_000, 200, 0);
+        meter.update(5_000, 200, 0);
+        meter.update(10_000, 100, 0);
+        // Weight is 500: adding 20 requires freeing >= 20 -> oldest event (ts=1_000) rolls off at 61_001.
+        assert_eq!(meter.hl_wait_ms_for_budget(10_000, 20, 500), 51_001);
+        // Adding 220 requires freeing >= 220 -> ts=1_000 (200) + ts=5_000 (200) roll off at 65_001.
+        assert_eq!(meter.hl_wait_ms_for_budget(10_000, 220, 500), 55_001);
+        // At exact boundary 61_001, ts=1_000 is pruned (weight=300), so +20 fits immediately.
+        assert_eq!(meter.hl_wait_ms_for_budget(61_001, 20, 500), 0);
+        // Needed > cap never deadlocks: waits only for existing events to expire.
+        assert_eq!(meter.hl_wait_ms_for_budget(61_001, 600, 500), 9_000);
     }
 }

@@ -251,6 +251,8 @@ pub async fn run_portfolio_preflight(
     let mut venue_equities = std::collections::BTreeMap::new();
     let mut connected_ports = Vec::with_capacity(expanded.len());
     let mut all_ready = true;
+    // Phase 1: connect all pairs and check journal/HL safety before reading accounts so
+    // the 1.5s account snapshot cache is not expired mid-connect across 38 slots.
     for (pcfg, audit) in expanded {
         let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, false).await?;
         if let Some(history) = &history {
@@ -259,13 +261,28 @@ pub async fn run_portfolio_preflight(
                 &scope.namespace(&pcfg).session_venue([&p_port, &h_port]),
             )?;
         }
+        connected_ports.push((pcfg, audit, p_port, h_port));
+    }
+    let port_refs: Vec<_> = connected_ports
+        .iter()
+        .flat_map(|(pcfg, _, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
+        .collect();
+    validate_live_ports_hl_safety(&port_refs)?;
+    // Phase 2a: tight account-only read pass so all slots share one 1.5s DEX/Arcus TTL
+    // snapshot even when SHM is cold and Phase 2b falls back to paced REST book reads.
+    let mut accounts = Vec::with_capacity(connected_ports.len());
+    for (_, _, p_port, h_port) in &connected_ports {
         let slot_now = SystemClock.now_unix_ms();
-        let (p_acct, h_acct, p_book, h_book) = tokio::try_join!(
+        let (p_acct, h_acct) = tokio::try_join!(
             p_port.fetch_account(slot_now),
-            h_port.fetch_account(slot_now),
-            fetch_book_paced(&p_port),
-            fetch_book_paced(&h_port),
+            h_port.fetch_account(slot_now)
         )?;
+        accounts.push((p_acct, h_acct));
+    }
+    // Phase 2b: book reads (SHM fast-path or paced REST fallback) and report assembly.
+    for ((pcfg, audit, p_port, h_port), (p_acct, h_acct)) in connected_ports.iter().zip(accounts) {
+        let (p_book, h_book) =
+            tokio::try_join!(fetch_book_paced(p_port), fetch_book_paced(h_port))?;
         venue_equities.insert(
             pcfg.primary.venue.as_str(),
             serde_json::json!({
@@ -306,13 +323,7 @@ pub async fn run_portfolio_preflight(
             "hedge_ask": h_book.ask_px.to_string(),
             "ready": ready,
         }));
-        connected_ports.push((pcfg, p_port, h_port));
     }
-    let port_refs: Vec<_> = connected_ports
-        .iter()
-        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
-        .collect();
-    validate_live_ports_hl_safety(&port_refs)?;
     let leverage_error = crate::runtime::venue_port::live::validate_hl_entry_leverage(&port_refs)
         .await
         .err()
@@ -330,6 +341,148 @@ pub async fn run_portfolio_preflight(
         "ready_for_live_execution": all_ready,
         "pairs": rows,
     }))
+}
+
+/// RAII guard aborting a background signal-handler task when startup exits early.
+pub(super) struct AbortGuard(pub(super) tokio::task::JoinHandle<()>);
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Clean exit-0 report when `SIGTERM`/`SIGINT`/`SIGUSR1` arrives during startup before
+/// any journal session or risk exposure has been opened.
+pub(super) fn pre_session_exit_report(
+    cfg: &PairPortfolioConfig,
+    require_signer: bool,
+    shutdown_triggered: bool,
+) -> super::PortfolioLiveSessionReport {
+    super::PortfolioLiveSessionReport {
+        portfolio_id: cfg.portfolio_id.clone(),
+        dry_run: !require_signer,
+        pair_count: 0,
+        portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
+        stop_reason: if shutdown_triggered {
+            "shutdown_signal"
+        } else {
+            "drain_flat_complete"
+        }
+        .to_owned(),
+        all_clean_shutdown_verified: true,
+        pairs: Vec::new(),
+    }
+}
+
+/// Connect live exchange-backed [`VenuePort`] pairs and run the guarded portfolio canary loop.
+pub async fn run_portfolio_live_canary(
+    cfg: &PairPortfolioConfig,
+    opts: PairBasisRunOptions,
+) -> Result<PortfolioLiveSessionReport> {
+    let expanded = cfg.expand_and_validate()?;
+    let require_signer = expanded.iter().any(|(c, _)| !c.dry_run);
+    if require_signer {
+        ensure!(
+            opts.confirm_live_canary,
+            "refusing live portfolio canary without --confirm-live-canary"
+        );
+        crate::runtime::pair_basis_locks::check_live_state_dir(&opts.state_dir)?;
+    }
+    let safe_portfolio = sanitize_id(&cfg.portfolio_id)?;
+    let scope = OrderIdentityScope::portfolio(&safe_portfolio);
+    let pre_history = opts
+        .state_dir
+        .exists()
+        .then(|| read_history(&opts.state_dir, scope, expanded.iter().map(|s| &s.0), false))
+        .transpose()?;
+    let env_map = load_env_files(&opts.env_files)?;
+    let any_cross_peg = expanded
+        .iter()
+        .any(|(_, a)| a.requires_cross_stablecoin_peg);
+    let mut connected = Vec::with_capacity(expanded.len());
+    for (pcfg, _audit) in expanded {
+        let (p_port, h_port) = connect_live_pair(&pcfg, &env_map, require_signer).await?;
+        if let Some(history) = &pre_history {
+            history.check_venue(
+                &pcfg,
+                &scope.namespace(&pcfg).session_venue([&p_port, &h_port]),
+            )?;
+        }
+        connected.push((pcfg, p_port, h_port));
+    }
+    let port_refs: Vec<_> = connected
+        .iter()
+        .flat_map(|(pcfg, p, h)| [(&pcfg.primary, p), (&pcfg.hedge, h)])
+        .collect();
+    validate_live_ports_hl_safety(&port_refs)?;
+    let shutdown = ShutdownLatch::new();
+    let drain = ShutdownLatch::new();
+    let _panic_guard = LivePanicHookGuard::install("pair_basis_portfolio", shutdown.clone());
+    let _sig = AbortGuard(shutdown.install_signal_handlers()?);
+    let _usr1 = AbortGuard(drain.install_usr1_handler()?);
+    let _accounts = if require_signer {
+        let guards =
+            crate::runtime::pair_basis_locks::lock_live(port_refs.iter().map(|(_, p)| *p))?;
+        match crate::runtime::venue_port::live::validate_hl_entry_leverage_cancelable(
+            &port_refs,
+            &[&shutdown, &drain],
+        )
+        .await
+        {
+            Ok(()) => Some(guards),
+            Err(err) if err.is::<crate::runtime::venue_port::live::HlLeverageCheckCanceled>() => {
+                return Ok(pre_session_exit_report(
+                    cfg,
+                    require_signer,
+                    shutdown.is_triggered(),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    if shutdown.is_triggered() || drain.is_triggered() {
+        return Ok(pre_session_exit_report(
+            cfg,
+            require_signer,
+            shutdown.is_triggered(),
+        ));
+    }
+    let peg_rx = if any_cross_peg {
+        let initial = pegs::probe_once(true, PEG_MAX_FUTURE_SKEW_MS, &SystemClock).await?;
+        Some(pegs::start_feed_seeded(
+            initial,
+            PEG_MAX_FUTURE_SKEW_MS,
+            SystemClock,
+        )?)
+    } else {
+        None
+    };
+    let max_fx_age = cfg.base.cross_stablecoin_max_fx_age_ms;
+    run_guarded_portfolio_loop_with_drain(
+        &cfg.portfolio_id,
+        PortfolioRiskCaps {
+            portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
+            max_venue_margin_util: cfg.max_venue_margin_util,
+            max_venue_leverage: cfg.max_venue_leverage,
+        },
+        connected,
+        &opts,
+        shutdown,
+        drain,
+        move |p_ccy, h_ccy, now_ms| {
+            pegs::current_fx_quote(
+                peg_rx.as_ref()?,
+                p_ccy,
+                h_ccy,
+                now_ms,
+                max_fx_age,
+                PEG_MAX_FUTURE_SKEW_MS,
+            )
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

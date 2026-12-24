@@ -1,7 +1,9 @@
 """Read-only Linux service egress sample. No socket addresses, PIDs or account rows leave the host."""
 
 import json
+import os
 import re
+import stat
 import subprocess
 import time
 from collections import Counter, deque
@@ -12,6 +14,15 @@ UNITS = ("aleph-tx-pair-basis", "aleph-tx-feeder", "aleph-tx-monitor",
          "aleph-perp-capture-rwa", "aleph-perp-capture-crypto", "aleph-perp-capture-bulk")
 SPREAD_FUNDING_UNITS = ("aleph-perp-capture-rwa", "aleph-perp-capture-crypto")
 MONITOR_SOURCES = ("Hyperliquid", "TradeXYZ", "Entropy", "Arcus")
+_MONITOR_READ_PROBE_EXES = frozenset({
+    "/usr/bin/systemctl",
+    "/bin/systemctl",
+    "/usr/bin/journalctl",
+    "/bin/journalctl",
+    "/usr/bin/chronyc",
+})
+_SAFE_SERVICE_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]*\.service$")
+_SAFE_SYSTEMCTL_PROP_RE = re.compile(r"^[A-Za-z0-9_,]+$")
 
 
 def _read_proc_environ_bytes(pid: int, *, proc_root: Path = Path("/proc")) -> bytes | None:
@@ -160,14 +171,166 @@ def inventory(*, maintenance=False):
     return roster
 
 
-def members(roster):
+def _read_proc_exe_identity(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> tuple[str, tuple[int, int]] | None:
+    """Resolve `/proc/<pid>/exe` target path and `(st_dev, st_ino)` identity, using
+    `sudo -n readlink`/`stat` only on Linux `PermissionError` under `/proc`."""
+    exe_path = proc_root / str(pid) / "exe"
+    try:
+        target = os.readlink(exe_path)
+        exe_stat = os.stat(exe_path)
+        return target, (exe_stat.st_dev, exe_stat.st_ino)
+    except PermissionError:
+        if proc_root != Path("/proc"):
+            return None
+        try:
+            link_proc = subprocess.run(
+                ["sudo", "-n", "readlink", "--", f"/proc/{pid}/exe"],
+                check=True,
+                timeout=2,
+                capture_output=True,
+                text=True,
+            )
+            stat_proc = subprocess.run(
+                ["sudo", "-n", "stat", "-L", "-c", "%d %i", "--", f"/proc/{pid}/exe"],
+                check=True,
+                timeout=2,
+                capture_output=True,
+                text=True,
+            )
+            target = link_proc.stdout.rstrip("\n")
+            dev_s, ino_s = stat_proc.stdout.strip().split()
+            return target, (int(dev_s), int(ino_s))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    except OSError:
+        return None
+
+
+def _parse_proc_cmdline(raw: bytes) -> list[str] | None:
+    if not raw:
+        return None
+    trimmed = raw[:-1] if raw.endswith(b"\x00") else raw
+    parts = trimmed.split(b"\x00")
+    if not parts or any(not p for p in parts):
+        return None
+    try:
+        return [p.decode("utf-8") for p in parts]
+    except UnicodeDecodeError:
+        return None
+
+
+def _is_allowed_monitor_probe_argv(exe_name: str, argv: list[str]) -> bool:
+    if not argv or Path(argv[0]).name != exe_name:
+        return False
+    if exe_name == "chronyc":
+        return argv[1:] == ["tracking"]
+    if exe_name == "systemctl":
+        if len(argv) < 3 or argv[1] != "show":
+            return False
+        saw_no_pager = False
+        i = 2
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--no-pager":
+                saw_no_pager = True
+                i += 1
+            elif arg.startswith("--property="):
+                if not _SAFE_SYSTEMCTL_PROP_RE.fullmatch(arg[len("--property="):]):
+                    return False
+                i += 1
+            elif arg == "-p":
+                if i + 1 >= len(argv) or not _SAFE_SYSTEMCTL_PROP_RE.fullmatch(argv[i + 1]):
+                    return False
+                i += 2
+            elif _SAFE_SERVICE_UNIT_RE.fullmatch(arg):
+                i += 1
+            else:
+                return False
+        return saw_no_pager
+    if exe_name == "journalctl":
+        if len(argv) < 2:
+            return False
+        saw_no_pager = False
+        i = 1
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--no-pager":
+                saw_no_pager = True
+                i += 1
+            elif arg == "-u":
+                if i + 1 >= len(argv) or not _SAFE_SERVICE_UNIT_RE.fullmatch(argv[i + 1]):
+                    return False
+                i += 2
+            elif arg == "-n":
+                if i + 1 >= len(argv) or not (argv[i + 1].isascii() and argv[i + 1].isdigit()):
+                    return False
+                i += 2
+            elif arg == "-o":
+                if i + 1 >= len(argv) or argv[i + 1] not in ("json", "cat"):
+                    return False
+                i += 2
+            else:
+                return False
+        return saw_no_pager
+    return False
+
+
+def _is_monitor_read_probe(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    allowed_exes: frozenset[str] = _MONITOR_READ_PROBE_EXES,
+    require_root_owner: bool = True,
+) -> bool:
+    """Return True iff `pid` is a verified read-only `systemctl show`, `journalctl`,
+    or `chronyc tracking` probe spawned transiently inside `aleph-tx-monitor.service`.
+    Any OSError, vanished PID, inode mismatch, mutating/network flag, writable target,
+    or unexpected executable fails closed (returns False)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    exe_identity = _read_proc_exe_identity(pid, proc_root=proc_root)
+    if exe_identity is None:
+        return False
+    target, exe_dev_ino = exe_identity
+    if target not in allowed_exes:
+        return False
+    try:
+        info = os.stat(target)
+        raw_cmd = (proc_root / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    if (info.st_dev, info.st_ino) != exe_dev_ino:
+        return False
+    if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o022):
+        return False
+    if require_root_owner and info.st_uid != 0:
+        return False
+    argv = _parse_proc_cmdline(raw_cmd)
+    return argv is not None and _is_allowed_monitor_probe_argv(Path(target).name, argv)
+
+
+def members(
+    roster,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+):
     result = {}
     for unit, (cg, main, _) in roster.items():
-        ids = {int(line) for line in (Path("/sys/fs/cgroup") / cg[1:] / "cgroup.procs").read_text().splitlines()}
+        ids = {int(line) for line in (cgroup_root / cg[1:] / "cgroup.procs").read_text().splitlines()}
         if main not in ids:
             raise ValueError("missing main process")
         result[(cg, main)] = unit
-        for i, child in enumerate(sorted(ids - {main}), 1):
+        children = []
+        for child in sorted(ids - {main}):
+            if unit == "aleph-tx-monitor" and _is_monitor_read_probe(child, proc_root=proc_root):
+                continue
+            children.append(child)
+        for i, child in enumerate(children, 1):
             result[(cg, child)] = f"{unit}/child-{i}"
     return result
 

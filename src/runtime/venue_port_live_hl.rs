@@ -165,50 +165,11 @@ async fn cached_perpetual_markets(info: &HyperliquidInfo, dex: &str) -> Result<V
     Ok(mkts)
 }
 
-/// Check before enabling new risk. Never gate emergency exits or recovery on leverage.
-/// Deduplicate within this check only, so subsequent starts always read fresh settings.
-pub async fn validate_hl_entry_leverage(
-    ports: &[(&VenueMarketSpec, &LiveVenuePort)],
-) -> Result<()> {
-    let mut by_dex = BTreeMap::new();
-    let mut checked = HashSet::new();
-    for &(spec, port) in ports {
-        ensure!(
-            spec.venue == port.spec().venue && spec.market == port.spec().market,
-            "entry leverage check received a mismatched port"
-        );
-        let LiveVenuePort::Hyperliquid(hl) = port else {
-            continue;
-        };
-        let dex = hl.dex.as_str();
-        if let std::collections::btree_map::Entry::Vacant(entry) = by_dex.entry(dex) {
-            entry.insert(hl.info.perp_margin_limits(dex).await?);
-        }
-        let coin = spec.market.as_str();
-        let &(max_leverage, isolated) = by_dex[dex]
-            .get(coin)
-            .with_context(|| format!("Hyperliquid margin metadata missing for {coin}"))?;
-        ensure!(
-            max_leverage == hl.market.asset.max_leverage,
-            "Hyperliquid margin metadata changed for {coin}"
-        );
-        if isolated && checked.insert((hl.account_address.to_ascii_lowercase(), dex, coin)) {
-            let leverage = hl
-                .info
-                .isolated_leverage(&hl.account_address, coin)
-                .await
-                .with_context(|| format!("cannot verify isolated leverage for {coin}"))?;
-            ensure!(
-                leverage <= 2.min(max_leverage),
-                "Hyperliquid isolated leverage exceeds the entry limit for {coin}"
-            );
-        }
-    }
-    Ok(())
-}
-
 #[path = "venue_port_live_hl_account.rs"]
 mod account;
+pub use account::{
+    HlLeverageCheckCanceled, validate_hl_entry_leverage, validate_hl_entry_leverage_cancelable,
+};
 
 /// Process-wide shared monotonic nonce pool keyed by lowercased Hyperliquid signer address.
 pub(crate) fn shared_hl_nonce_pool_for_signer(signer_address: &str) -> SharedNoncePool {
