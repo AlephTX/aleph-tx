@@ -866,6 +866,7 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
 
     def test_e2e_single_origin_exercise_passes_and_rejects_every_tamper(self):
         import copy
+
         from pair_basis_stop_capture import NS_PER_MS, WINDOW_NS, PairedAttemptEmitter
 
         stop = 2 * WINDOW_NS

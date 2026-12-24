@@ -164,7 +164,10 @@ class CapacityTests(unittest.TestCase):
         data3 = synthetic()
         rows3 = data3["trials"]["normal"]["attempts"]
         rows3[2]["terminal_proof_ms"] = 20
-        rows3.insert(3, dict(offset_ms=30, kind="order", slot=0, leg="primary", venue="hl", weight=1, terminal_proof_ms=80))
+        rows3.insert(
+            3,
+            dict(offset_ms=30, kind="order", slot=0, leg="primary", venue="hl", weight=1, terminal_proof_ms=80),
+        )
         rows3[4]["offset_ms"] = 50  # slot 0 hedge at 50ms < retry proof 80ms
         rep3 = check_capacity(data3)
         self.assertEqual(rep3["status"], "INCOMPLETE_EVIDENCE")
