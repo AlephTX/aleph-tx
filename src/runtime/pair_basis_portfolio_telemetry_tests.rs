@@ -264,6 +264,7 @@ fn sim_slot(
         toxicity_guard: Default::default(),
         entry_take_fraction: 1.0,
         leg2_liquidity_guard: Default::default(),
+        market_meta: Default::default(),
     };
     let p = SimVenuePort::new(primary, 100.0).unwrap();
     let h = SimVenuePort::new(hedge, 100.0).unwrap();

@@ -1,10 +1,11 @@
 //! Deterministic fault-injecting in-memory [`VenuePort`] for offline strategy & safety tests.
 
 use super::super::{
-    VenueAccountState, VenueMarketSpec, VenueOrderReq, VenueOrderResult, VenueOrderStatus,
-    VenuePort,
+    VenueAccountState, VenueLegFundingSample, VenueMarketSpec, VenueOrderReq, VenueOrderResult,
+    VenueOrderStatus, VenuePort,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::venue_guards::ReferenceOracleSample;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -71,6 +72,8 @@ struct SimInner {
     last_book_now_ms: Option<u64>,
     max_fast_book_age_ms: Option<u64>,
     fast_terminal_push: bool,
+    funding_sample: Option<VenueLegFundingSample>,
+    oracle_sample: Option<ReferenceOracleSample>,
 }
 
 /// Deterministic fault-injecting in-memory [`VenuePort`] for offline strategy & safety verification.
@@ -107,6 +110,8 @@ impl SimVenuePort {
                 last_book_now_ms: None,
                 max_fast_book_age_ms: None,
                 fast_terminal_push: false,
+                funding_sample: None,
+                oracle_sample: None,
             })),
         })
     }
@@ -117,6 +122,14 @@ impl SimVenuePort {
 
     pub fn clear_book(&self) {
         self.inner.lock().book = None;
+    }
+
+    pub fn set_funding_sample(&self, sample: Option<VenueLegFundingSample>) {
+        self.inner.lock().funding_sample = sample;
+    }
+
+    pub fn set_oracle_sample(&self, sample: Option<ReferenceOracleSample>) {
+        self.inner.lock().oracle_sample = sample;
     }
 
     pub fn set_tick_size(&self, tick: Decimal) {
@@ -542,5 +555,13 @@ impl VenuePort for SimVenuePort {
         let mut g = self.inner.lock();
         g.terminal_queries += 1;
         Ok(Self::poll_resting_locked(&mut g, client_order_id))
+    }
+
+    fn try_read_funding_sample(&self, _now_ms: u64) -> Option<VenueLegFundingSample> {
+        self.inner.lock().funding_sample
+    }
+
+    fn try_read_oracle_sample(&self, _now_ms: u64) -> Option<ReferenceOracleSample> {
+        self.inner.lock().oracle_sample.clone()
     }
 }

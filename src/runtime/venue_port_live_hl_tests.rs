@@ -367,6 +367,7 @@ fn fixture_port(
         },
         shm: None,
         max_shm_age_ms: 0,
+        meta: super::super::meta::VenueMetaHandle::empty(&coin, "hyperliquid:test"),
     }
 }
 

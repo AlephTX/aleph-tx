@@ -513,10 +513,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let fx_block_reason = fx_entry_blocked_reason
             .as_ref()
             .map(|_| FX_ENTRY_HOLD_REASON);
+        let funding_clock = self.venue_funding_sample(now_ms);
+        let oracle_inputs = self.venue_oracle_inputs(
+            now_ms,
+            primary_price_scale,
+            corrupt_fx_fallback,
+            &eval_primary,
+            &hedge_book,
+        );
+        let missing_funding_block = (self.cfg.market_meta.require_fresh_funding_for_entry
+            && self.cfg.market_meta.funding_settlement.enabled
+            && funding_clock.is_none())
+        .then_some("funding_sample_missing_or_stale");
         let entry_block_reason = if self.has_pending_position_confirmation() {
             Some("pending_position_confirmation")
         } else {
             fx_block_reason
+                .or(oracle_inputs.oracle_entry_block_reason)
+                .or(missing_funding_block)
         };
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
@@ -530,11 +544,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 hedge: &hedge_book,
                 daily_loss: external_daily_loss.unwrap_or(&self.daily_loss),
                 primary_lease_ok: true,
-                reference_oracle_px: self.venue_oracle_px(now_ms),
+                reference_oracle_px: oracle_inputs.reference_oracle_px,
                 regime,
             },
             BasisMarketContext {
-                funding_clock: self.venue_funding_sample(now_ms),
+                funding_clock,
+                reference_oracles: (!oracle_inputs.reference_oracles.is_empty())
+                    .then_some(oracle_inputs.reference_oracles.as_slice()),
                 entry_block_reason,
                 quote_block_reason: admission.entry_block_reason,
                 exit_refresh_quotes_ordered: admission.exit_refresh_quotes_ordered,

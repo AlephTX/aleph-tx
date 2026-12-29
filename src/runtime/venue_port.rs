@@ -757,16 +757,30 @@ pub trait VenuePort: Send + Sync {
         Ok(())
     }
 
-    /// Optional fresh funding-settlement sample from this venue (default `None`).
-    fn try_read_funding_sample(
-        &self,
-        _now_ms: u64,
-    ) -> Option<crate::strategy::basis_core::FundingClockSample> {
+    /// Optional non-blocking single-venue funding snapshot (never performs network I/O).
+    fn try_read_funding_sample(&self, _now_ms: u64) -> Option<VenueLegFundingSample> {
         None
     }
 
-    /// Optional fresh reference/oracle price from this venue (default `None`).
-    fn try_read_oracle_price(&self, _now_ms: u64) -> Option<Decimal> {
+    /// Optional non-blocking reference/oracle sample with source & receipt clocks
+    /// (never performs network I/O).
+    fn try_read_oracle_sample(
+        &self,
+        _now_ms: u64,
+    ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
         None
     }
+}
+
+/// Single-venue funding-rate and settlement-clock snapshot returned non-blockingly by [`VenuePort`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VenueLegFundingSample {
+    /// Signed funding rate per settlement period in bps (positive = longs pay shorts).
+    pub rate_bps_per_period: f64,
+    /// Settlement cadence in milliseconds (`> 0`, e.g., `3_600_000` for 1h or `28_800_000` for 8h).
+    pub period_ms: u64,
+    /// Next upcoming settlement timestamp in Unix milliseconds (`> 0`).
+    pub next_settlement_ms: u64,
+    /// Local wall receipt timestamp when this snapshot was observed (`<= now_ms`).
+    pub sampled_at_ms: u64,
 }

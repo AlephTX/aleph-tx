@@ -219,6 +219,12 @@ pub(in crate::runtime::runners::arcus_xyz) fn setup_test_env(
         min_order_size: d("0.1"),
         max_order_size: d("100"),
         min_order_notional: d("5"),
+        oracle_price: None,
+        index_price: None,
+        mark_price: None,
+        funding_rate: None,
+        next_funding_rate: None,
+        next_funding_at: None,
     };
 
     let hl_info = HyperliquidInfo::new(HlNetwork::Testnet)

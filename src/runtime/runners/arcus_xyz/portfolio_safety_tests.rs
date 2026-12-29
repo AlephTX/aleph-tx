@@ -59,6 +59,12 @@ fn mk_slot(arc_sym: &str, hl_coin: &str, mid: u16, sid: usize, mtm_pct: f64) -> 
             min_order_size: d("0.01"),
             max_order_size: d("100"),
             min_order_notional: d("5"),
+            oracle_price: None,
+            index_price: None,
+            mark_price: None,
+            funding_rate: None,
+            next_funding_rate: None,
+            next_funding_at: None,
         },
         hl_market: PerpMarket {
             asset_id: 100_000 + u32::from(mid),

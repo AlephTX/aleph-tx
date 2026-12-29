@@ -20,6 +20,7 @@ use crate::exchanges::arcus::{
     Side as ArcusSide, TimeInForce as ArcusTif, effective_tick_size_at, quantize_price_for_ticks,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
+use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -41,7 +42,7 @@ pub(crate) struct CachedArcusAccountSnap {
 
 type ArcusAccountCacheKey = (String, u8);
 type ArcusTradingCacheKey = (String, u8, String);
-type ArcusMarketsCache = Option<(Instant, Vec<ArcusMarket>)>;
+type ArcusMarketsCache = BTreeMap<String, (Instant, u64, Vec<ArcusMarket>)>;
 type ArcusTradingCache = BTreeMap<ArcusTradingCacheKey, Arc<ArcusTrading>>;
 
 static SHARED_ARCUS_MARKETS: OnceLock<AsyncMutex<ArcusMarketsCache>> = OnceLock::new();
@@ -84,17 +85,19 @@ pub(crate) fn extract_arcus_market_account_state(
     }
 }
 
-async fn cached_arcus_markets(info: &ArcusInfo) -> Result<Vec<ArcusMarket>> {
-    let cache = SHARED_ARCUS_MARKETS.get_or_init(|| AsyncMutex::new(None));
+async fn cached_arcus_markets(info: &ArcusInfo) -> Result<(Vec<ArcusMarket>, u64)> {
+    let key = info.base_url().to_owned();
+    let cache = SHARED_ARCUS_MARKETS.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
     let mut g = cache.lock().await;
-    if let Some((ts, mkts)) = g.as_ref()
+    if let Some((ts, fetched_ms, mkts)) = g.get(&key)
         && ts.elapsed() < ARCUS_MARKETS_CACHE_TTL
     {
-        return Ok(mkts.clone());
+        return Ok((mkts.clone(), *fetched_ms));
     }
     let mkts = info.markets().await?;
-    *g = Some((Instant::now(), mkts.clone()));
-    Ok(mkts)
+    let fetched_ms = SystemClock.now_unix_ms();
+    g.insert(key, (Instant::now(), fetched_ms, mkts.clone()));
+    Ok((mkts, fetched_ms))
 }
 
 async fn cached_arcus_account_snap(
@@ -170,6 +173,7 @@ pub struct ArcusLivePort {
     max_shm_age_ms: u64,
     conflicts: std::sync::Mutex<lineage::Conflicts>,
     passive_witness: Option<Arc<passive_ws::ArcusPassiveWsWitness>>,
+    meta: super::meta::VenueMetaHandle,
 }
 
 impl ArcusLivePort {
@@ -246,7 +250,14 @@ impl ArcusLivePort {
             );
             None
         };
-        let markets = cached_arcus_markets(&info).await?;
+        let (markets, fetched_ms) = cached_arcus_markets(&info).await?;
+        let meta = super::meta::arcus_meta_handle(
+            &info,
+            &spec.market,
+            &markets,
+            fetched_ms,
+            info.base_url() == ArcusNetwork::Mainnet.base_url(),
+        );
         let market = markets
             .into_iter()
             .find(|m| m.market_display_name == spec.market)
@@ -277,6 +288,7 @@ impl ArcusLivePort {
             max_shm_age_ms,
             conflicts: Default::default(),
             passive_witness,
+            meta,
         })
     }
 
@@ -668,6 +680,17 @@ impl VenuePort for ArcusLivePort {
             clean_flat_verified,
         )
         .await
+    }
+
+    fn try_read_funding_sample(&self, now_ms: u64) -> Option<super::super::VenueLegFundingSample> {
+        self.meta.try_read_funding(now_ms)
+    }
+
+    fn try_read_oracle_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
+        self.meta.try_read_oracle(now_ms)
     }
 }
 

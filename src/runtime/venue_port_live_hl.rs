@@ -27,19 +27,19 @@ use crate::exchanges::hyperliquid::{
 };
 use crate::runtime::runners::entropy_lighter::SharedHlPrivateWs;
 use crate::strategy::basis_core::NormalizedLegBook;
-use aleph_domain::SystemClock;
+use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 type HlAbstractionCache = BTreeMap<String, (Instant, String)>;
-type HlMarketsCache = BTreeMap<String, (Instant, Vec<HlMarket>)>;
+type HlMarketsCache = BTreeMap<(String, String), (Instant, u64, Vec<HlMarket>)>;
 
 static CANCEL_ORDERS: super::VerificationReads<(String, String), Vec<HlOpenOrder>> =
     super::VerificationReads::new();
@@ -96,73 +96,23 @@ async fn cached_user_abstraction(info: &HyperliquidInfo, account_address: &str) 
     Ok(val)
 }
 
-/// Fail closed when a live port requests HIP-3 `growth_mode` fees but the live exchange asset
-/// does not report `growthMode == "enabled"` (prevents silent 10x fee exposure).
-pub(crate) fn validate_hl_live_growth_mode(
-    tier: &str,
-    market: &str,
-    live_growth_mode: Option<&str>,
-) -> Result<()> {
-    if tier.eq_ignore_ascii_case("growth_mode") {
-        ensure!(
-            live_growth_mode == Some("enabled"),
-            "Hyperliquid market {market} configured with tier='growth_mode' but live growthMode is {live_growth_mode:?} (refusing 10x standard fee exposure)"
-        );
-    }
-    Ok(())
-}
-
-/// Reject portfolios/pairs that combine `>= 2` distinct Hyperliquid-family venues
-/// (`Hyperliquid`, `TradeXyz`, `Entropy`) on the SAME account unless `userAbstraction` is
-/// explicitly in isolated standard/manual DEX mode (`disabled` / `default` / `standard`),
-/// preventing shared `unifiedAccount` / `portfolioMargin` collateral double-counting.
-pub(crate) fn validate_hl_multi_dex_collateral(
-    ports: &[(VenueKind, Option<&str>, Option<&str>)],
-) -> Result<()> {
-    let mut by_acct: BTreeMap<String, (HashSet<VenueKind>, Vec<Option<&str>>)> = BTreeMap::new();
-    for &(venue, acct_opt, mode_opt) in ports {
-        if !matches!(
-            venue,
-            VenueKind::Hyperliquid | VenueKind::TradeXyz | VenueKind::Entropy
-        ) {
-            continue;
-        }
-        let Some(acct) = acct_opt
-            .map(|a| a.trim().to_ascii_lowercase())
-            .filter(|a| !a.is_empty())
-        else {
-            continue;
-        };
-        let entry = by_acct.entry(acct).or_default();
-        entry.0.insert(venue);
-        entry.1.push(mode_opt);
-    }
-    for (venues, modes) in by_acct.into_values() {
-        if venues.len() < 2 {
-            continue;
-        }
-        for mode in modes {
-            ensure!(
-                matches!(mode, Some("disabled" | "default" | "standard")),
-                "Hyperliquid account spans multiple DEXs ({venues:?}) with an unsupported userAbstraction; multi-DEX portfolios require isolated standard/disabled mode to prevent unifiedAccount/portfolioMargin collateral double-counting"
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn cached_perpetual_markets(info: &HyperliquidInfo, dex: &str) -> Result<Vec<HlMarket>> {
+async fn cached_perpetual_markets(
+    info: &HyperliquidInfo,
+    dex: &str,
+) -> Result<(Vec<HlMarket>, u64)> {
+    let key = (info.base_url().to_owned(), dex.to_owned());
     let cache = SHARED_HL_MARKETS.get_or_init(|| AsyncMutex::new(BTreeMap::new()));
     let mut g = cache.lock().await;
-    if let Some((ts, mkts)) = g.get(dex)
+    if let Some((ts, fetched_ms, mkts)) = g.get(&key)
         && ts.elapsed() < HL_META_CACHE_TTL
     {
-        return Ok(mkts.clone());
+        return Ok((mkts.clone(), *fetched_ms));
     }
     let dex_opt = (!dex.is_empty()).then_some(dex);
     let mkts = info.perpetual_markets(dex_opt).await?;
-    g.insert(dex.to_owned(), (Instant::now(), mkts.clone()));
-    Ok(mkts)
+    let fetched_ms = SystemClock.now_unix_ms();
+    g.insert(key, (Instant::now(), fetched_ms, mkts.clone()));
+    Ok((mkts, fetched_ms))
 }
 
 #[path = "venue_port_live_hl_account.rs"]
@@ -170,6 +120,7 @@ mod account;
 pub use account::{
     HlLeverageCheckCanceled, validate_hl_entry_leverage, validate_hl_entry_leverage_cancelable,
 };
+pub(crate) use account::{validate_hl_live_growth_mode, validate_hl_multi_dex_collateral};
 
 /// Process-wide shared monotonic nonce pool keyed by lowercased Hyperliquid signer address.
 pub(crate) fn shared_hl_nonce_pool_for_signer(signer_address: &str) -> SharedNoncePool {
@@ -285,6 +236,7 @@ pub struct HyperliquidLivePort {
     market: HlMarket,
     shm: Option<ShmBookPort>,
     max_shm_age_ms: u64,
+    meta: super::meta::VenueMetaHandle,
 }
 
 impl HyperliquidLivePort {
@@ -362,7 +314,7 @@ impl HyperliquidLivePort {
         .await
     }
 
-    async fn connect_with_info(
+    pub(super) async fn connect_with_info(
         spec: VenueMarketSpec,
         env: &BTreeMap<String, String>,
         shm: Option<ShmBookPort>,
@@ -421,7 +373,15 @@ impl HyperliquidLivePort {
         } else {
             cached_user_abstraction(&info, &account_address).await.ok()
         };
-        let markets = cached_perpetual_markets(&info, dex).await?;
+        let (markets, fetched_ms) = cached_perpetual_markets(&info, dex).await?;
+        let meta = super::meta::hl_meta_handle(
+            &info,
+            dex,
+            &spec.market,
+            &markets,
+            fetched_ms,
+            info.base_url() == HlNetwork::Mainnet.base_url(),
+        );
         let market = markets
             .into_iter()
             .find(|m| m.asset.name == spec.market)
@@ -450,6 +410,7 @@ impl HyperliquidLivePort {
             market,
             shm,
             max_shm_age_ms,
+            meta,
         })
     }
 
@@ -782,6 +743,17 @@ impl VenuePort for HyperliquidLivePort {
             clean_flat_verified,
         )
         .await
+    }
+
+    fn try_read_funding_sample(&self, now_ms: u64) -> Option<super::super::VenueLegFundingSample> {
+        self.meta.try_read_funding(now_ms)
+    }
+
+    fn try_read_oracle_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
+        self.meta.try_read_oracle(now_ms)
     }
 }
 

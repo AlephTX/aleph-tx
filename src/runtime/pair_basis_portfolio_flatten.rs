@@ -641,6 +641,7 @@ mod tests {
             toxicity_guard: Default::default(),
             entry_take_fraction: 1.0,
             leg2_liquidity_guard: Default::default(),
+            market_meta: Default::default(),
         };
         let now = SystemClock.now_unix_ms();
         let b = NormalizedLegBook::from_l1(

@@ -12,12 +12,10 @@ use crate::strategy::kalman_basis::{
     KalmanBasisConfig, KalmanBasisFilter, KalmanBasisSnapshot, MakerEntrySide, SessionRegime,
 };
 use crate::strategy::tail_risk::{
-    AdlDeltaAction, AdlDeltaBreakerConfig, NetDeltaSnapshot, PairedLeg, TailRiskAction,
-    evaluate_adl_delta_breaker,
+    AdlDeltaAction, AdlDeltaBreakerConfig, NetDeltaSnapshot, PairedLeg, evaluate_adl_delta_breaker,
 };
 use crate::strategy::venue_guards::{
     MultiOraclePolicy, ReferenceOracleSample, evaluate_multi_source_oracle_median,
-    evaluate_reference_oracle_divergence_bps,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Timelike, Weekday};
@@ -1614,22 +1612,12 @@ impl BasisCoreEngine {
             } else {
                 edge_pos_bp
             };
-            let funding_exit_adj_bp = if self.config.funding_settlement.enabled
-                && let Some(fc) = ctx.funding_clock
-                && fc.primary_funding_bps_per_period.is_finite()
-                && fc.hedge_funding_bps_per_period.is_finite()
-            {
-                let fs = &self.config.funding_settlement;
-                let pos_carry = if pos_sign > 0 {
-                    fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
-                } else {
-                    fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
-                };
-                (pos_carry * fs.funding_exit_weight)
-                    .clamp(-fs.max_exit_bp_adjust, fs.max_exit_bp_adjust)
-            } else {
-                0.0
-            };
+            let funding_exit_adj_bp =
+                crate::strategy::pair_basis::market_meta::funding_exit_adjustment_bps(
+                    &self.config.funding_settlement,
+                    ctx.funding_clock,
+                    pos_sign,
+                );
             let eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
             let forced_residual_exit = !ctx.corrupt_fx_fallback
                 && self.is_forced_paired_exit_for_adl_breach(primary, hedge, eff_slippage_bps);
@@ -1838,22 +1826,17 @@ impl BasisCoreEngine {
 
         match effective_oracle_px {
             Some(oracle_px) => {
-                let pair_ref = (primary.bid_px + primary.ask_px) * Decimal::new(5, 1);
-                match evaluate_reference_oracle_divergence_bps(
-                    pair_ref,
+                if !crate::strategy::pair_basis::market_meta::books_within_oracle_divergence(
+                    primary,
+                    hedge,
                     oracle_px,
                     self.config.max_oracle_divergence_bps,
                 ) {
-                    Ok((_, TailRiskAction::Normal)) => {}
-                    Ok((_, TailRiskAction::ReduceOnly))
-                    | Ok((_, TailRiskAction::HaltAndFlatten))
-                    | Err(_) => {
-                        self.reset_persist();
-                        self.counters.oracle_blocked_entries += 1;
-                        return BasisCoreAction::Hold {
-                            reason: "oracle_divergence_reduce_only",
-                        };
-                    }
+                    self.reset_persist();
+                    self.counters.oracle_blocked_entries += 1;
+                    return BasisCoreAction::Hold {
+                        reason: "oracle_divergence_reduce_only",
+                    };
                 }
             }
             None if self.config.require_reference_oracle_for_entry => {

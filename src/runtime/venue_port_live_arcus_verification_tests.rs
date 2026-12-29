@@ -20,6 +20,7 @@ impl ArcusLivePort {
         }))
         .unwrap();
         Self {
+            meta: super::super::meta::VenueMetaHandle::empty(&spec.market, "arcus"),
             spec,
             info,
             trading,

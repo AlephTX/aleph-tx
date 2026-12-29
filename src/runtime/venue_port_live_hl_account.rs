@@ -3,6 +3,7 @@
 
 use super::super::{TtlAccountCache, VerificationReads};
 use super::*;
+use std::collections::HashSet;
 
 pub(super) type DexSnapshot = (HlAccountState, Vec<HlOpenOrder>);
 pub(super) static SHARED_HL_ACCOUNT_SNAP: TtlAccountCache<(String, String), DexSnapshot> =
@@ -16,6 +17,62 @@ pub(super) async fn invalidate_hl_account_cache(account_address: &str, dex: &str
     let addr = account_address.to_ascii_lowercase();
     SHARED_HL_ACCOUNT_SNAP.invalidate(&(addr.clone(), dex.to_owned()));
     SHARED_HL_SPOT_SNAP.invalidate(&addr);
+}
+
+/// Fail closed when a live port requests HIP-3 `growth_mode` fees but the live exchange asset
+/// does not report `growthMode == "enabled"` (prevents silent 10x fee exposure).
+pub(crate) fn validate_hl_live_growth_mode(
+    tier: &str,
+    market: &str,
+    live_growth_mode: Option<&str>,
+) -> Result<()> {
+    if tier.eq_ignore_ascii_case("growth_mode") {
+        ensure!(
+            live_growth_mode == Some("enabled"),
+            "Hyperliquid market {market} configured with tier='growth_mode' but live growthMode is {live_growth_mode:?} (refusing 10x standard fee exposure)"
+        );
+    }
+    Ok(())
+}
+
+/// Reject portfolios/pairs that combine `>= 2` distinct Hyperliquid-family venues
+/// (`Hyperliquid`, `TradeXyz`, `Entropy`) on the SAME account unless `userAbstraction` is
+/// explicitly in isolated standard/manual DEX mode (`disabled` / `default` / `standard`),
+/// preventing shared `unifiedAccount` / `portfolioMargin` collateral double-counting.
+pub(crate) fn validate_hl_multi_dex_collateral(
+    ports: &[(VenueKind, Option<&str>, Option<&str>)],
+) -> Result<()> {
+    let mut by_acct: BTreeMap<String, (std::collections::HashSet<VenueKind>, Vec<Option<&str>>)> =
+        BTreeMap::new();
+    for &(venue, acct_opt, mode_opt) in ports {
+        if !matches!(
+            venue,
+            VenueKind::Hyperliquid | VenueKind::TradeXyz | VenueKind::Entropy
+        ) {
+            continue;
+        }
+        let Some(acct) = acct_opt
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let entry = by_acct.entry(acct).or_default();
+        entry.0.insert(venue);
+        entry.1.push(mode_opt);
+    }
+    for (venues, modes) in by_acct.into_values() {
+        if venues.len() < 2 {
+            continue;
+        }
+        for mode in modes {
+            ensure!(
+                matches!(mode, Some("disabled" | "default" | "standard")),
+                "Hyperliquid account spans multiple DEXs ({venues:?}) with an unsupported userAbstraction; multi-DEX portfolios require isolated standard/disabled mode to prevent unifiedAccount/portfolioMargin collateral double-counting"
+            );
+        }
+    }
+    Ok(())
 }
 
 impl HyperliquidLivePort {
@@ -170,6 +227,10 @@ impl HyperliquidLivePort {
             },
             shm: None,
             max_shm_age_ms: 0,
+            meta: super::super::meta::VenueMetaHandle::empty(
+                &format!("{dex}:TEST"),
+                "hyperliquid:test",
+            ),
         }
     }
 }

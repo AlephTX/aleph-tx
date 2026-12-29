@@ -91,6 +91,7 @@ fn live_arcus_port(address: &str, url: String) -> ArcusLivePort {
         max_shm_age_ms: 0,
         conflicts: Default::default(),
         passive_witness: None,
+        meta: super::super::meta::VenueMetaHandle::empty("TEST-USD", "arcus"),
     }
 }
 

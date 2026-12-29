@@ -117,6 +117,7 @@ pub(crate) fn test_cfg(
         toxicity_guard: Default::default(),
         entry_take_fraction: 1.0,
         leg2_liquidity_guard: Default::default(),
+        market_meta: Default::default(),
     }
 }
 
@@ -281,6 +282,18 @@ pub(crate) trait SimPortDelegate: Send + Sync {
             .resolve_order_fill_vwap(order_id, filled_qty)
             .await
     }
+    fn try_read_funding_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::runtime::venue_port::VenueLegFundingSample> {
+        self.sim().try_read_funding_sample(now_ms)
+    }
+    fn try_read_oracle_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
+        self.sim().try_read_oracle_sample(now_ms)
+    }
 }
 
 #[async_trait]
@@ -412,6 +425,18 @@ impl<T: SimPortDelegate> VenuePort for HookedPort<T> {
         filled_qty: Decimal,
     ) -> Option<Decimal> {
         self.0.resolve_order_fill_vwap(order_id, filled_qty).await
+    }
+    fn try_read_funding_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::runtime::venue_port::VenueLegFundingSample> {
+        self.0.try_read_funding_sample(now_ms)
+    }
+    fn try_read_oracle_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
+        self.0.try_read_oracle_sample(now_ms)
     }
 }
 

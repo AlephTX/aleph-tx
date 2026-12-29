@@ -13,6 +13,8 @@ mod dms;
 mod hl;
 #[path = "venue_port_live_lighter.rs"]
 mod lighter;
+#[path = "venue_port_live_meta.rs"]
+pub(crate) mod meta;
 #[path = "venue_port_live_verification.rs"]
 mod verification;
 
@@ -620,10 +622,7 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
-    fn try_read_funding_sample(
-        &self,
-        now_ms: u64,
-    ) -> Option<crate::strategy::basis_core::FundingClockSample> {
+    fn try_read_funding_sample(&self, now_ms: u64) -> Option<super::VenueLegFundingSample> {
         match self {
             Self::Arcus(p) => p.try_read_funding_sample(now_ms),
             Self::Hyperliquid(p) => p.try_read_funding_sample(now_ms),
@@ -632,12 +631,15 @@ impl VenuePort for LiveVenuePort {
         }
     }
 
-    fn try_read_oracle_price(&self, now_ms: u64) -> Option<Decimal> {
+    fn try_read_oracle_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::venue_guards::ReferenceOracleSample> {
         match self {
-            Self::Arcus(p) => p.try_read_oracle_price(now_ms),
-            Self::Hyperliquid(p) => p.try_read_oracle_price(now_ms),
-            Self::Bulk(p) => p.try_read_oracle_price(now_ms),
-            Self::Lighter(p) => p.try_read_oracle_price(now_ms),
+            Self::Arcus(p) => p.try_read_oracle_sample(now_ms),
+            Self::Hyperliquid(p) => p.try_read_oracle_sample(now_ms),
+            Self::Bulk(p) => p.try_read_oracle_sample(now_ms),
+            Self::Lighter(p) => p.try_read_oracle_sample(now_ms),
         }
     }
 }

@@ -93,6 +93,7 @@ pub struct LighterLivePort {
     step_size: Decimal,
     shm: Option<ShmBookPort>,
     max_shm_age_ms: u64,
+    meta: super::meta::VenueMetaHandle,
 }
 
 impl LighterLivePort {
@@ -157,6 +158,13 @@ impl LighterLivePort {
         };
         let tick_size = Decimal::new(1, 2);
         hydrate_spec_sizing(&mut spec, step_size, None);
+        let meta = super::meta::lighter_meta_handle(
+            &http,
+            &base_url,
+            domain_label,
+            market_id,
+            base_url == default_url,
+        );
         Ok(Self {
             spec,
             market_id,
@@ -169,6 +177,7 @@ impl LighterLivePort {
             step_size,
             shm,
             max_shm_age_ms,
+            meta,
         })
     }
 
@@ -470,6 +479,10 @@ impl VenuePort for LighterLivePort {
             .as_ref()?
             .try_read_fresh(now_ms, Some(self.max_shm_age_ms))
     }
+
+    fn try_read_funding_sample(&self, now_ms: u64) -> Option<super::super::VenueLegFundingSample> {
+        self.meta.try_read_funding(now_ms)
+    }
 }
 
 #[cfg(test)]
@@ -519,6 +532,7 @@ mod tests {
             step_size: Decimal::new(1, 2),
             shm: None,
             max_shm_age_ms: 0,
+            meta: super::super::meta::VenueMetaHandle::empty("15", "lighter:core"),
         };
         let book = port.fetch_book(1_700_000_000_000).await.unwrap();
         assert_eq!(book.bid_px, Decimal::new(14510, 2));

@@ -70,19 +70,38 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.quantize_leg_limit_price(first_leg, raw, first_buy)
     }
 
-    pub(super) fn venue_oracle_px(&self, now_ms: u64) -> Option<Decimal> {
-        self.primary
-            .try_read_oracle_price(now_ms)
-            .or_else(|| self.hedge.try_read_oracle_price(now_ms))
+    pub(super) fn venue_oracle_inputs(
+        &self,
+        now_ms: u64,
+        primary_price_scale: Decimal,
+        corrupt_fx_fallback: bool,
+        eval_primary: &NormalizedLegBook,
+        hedge_book: &NormalizedLegBook,
+    ) -> super::market_meta::ResolvedPairOracles {
+        super::market_meta::resolve_pair_oracle_inputs(
+            self.primary.try_read_oracle_sample(now_ms),
+            self.hedge.try_read_oracle_sample(now_ms),
+            primary_price_scale,
+            corrupt_fx_fallback,
+            eval_primary,
+            hedge_book,
+            now_ms,
+            self.cfg.max_venue_clock_skew_ms,
+            &self.cfg.market_meta,
+        )
     }
 
     pub(super) fn venue_funding_sample(
         &self,
         now_ms: u64,
     ) -> Option<crate::strategy::basis_core::FundingClockSample> {
-        self.primary
-            .try_read_funding_sample(now_ms)
-            .or_else(|| self.hedge.try_read_funding_sample(now_ms))
+        super::market_meta::join_leg_funding_samples(
+            self.primary.try_read_funding_sample(now_ms),
+            self.hedge.try_read_funding_sample(now_ms),
+            now_ms,
+            self.cfg.market_meta.max_funding_sample_age_ms,
+            self.cfg.market_meta.funding_settlement_sync_tol_ms,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
