@@ -17,7 +17,8 @@ use telemetry_writer::{SessionTelemetryGuard, append_telemetry_line};
 use super::config::LighterQueueMmConfig;
 use super::oms::{LighterQueueOms, OmsCommand, SideSlot, TargetBookPoll};
 use super::preflight::{
-    load_config, meta_pre_close, parse_lighter_creds_from_env_map, verify_margin_fit,
+    load_config, meta_pre_close, parse_lighter_creds_from_env_map, session_blocks_entries,
+    verify_margin_fit,
 };
 use super::venue::{
     CancelOutcome, LiveLighterQueueApi, OrderLookupStatus, PlaceOutcome, PrivateDrainSnapshot,
@@ -268,7 +269,14 @@ pub fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<serde_json::
             now_ms,
         );
         shadow_cancels += shield_cmds.len() as u64;
-        let cmds = oms.evaluate_tick(target, now_ms, false, 0.0, false, false);
+        let cmds = oms.evaluate_tick(
+            target,
+            now_ms,
+            session_blocks_entries(&cfg, now_ms),
+            0.0,
+            false,
+            false,
+        );
         for c in cmds {
             match c {
                 OmsCommand::PlaceAlo { .. } => shadow_places += 1,
@@ -554,7 +562,8 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
                 eval_now_ms,
                 priv_snap.entry_blocked
                     || consecutive_reconcile_failures != 0
-                    || api.is_waf_tripped(),
+                    || api.is_waf_tripped()
+                    || session_blocks_entries(cfg, eval_now_ms),
                 dl_util,
                 budget_cd,
                 budget_halt,

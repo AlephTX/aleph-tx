@@ -344,6 +344,34 @@ pub fn next_rwa_rth_open_ms(after_ms: u64) -> Option<u64> {
     None
 }
 
+/// Return `true` when `now_ms` falls inside the half-open NYSE/Nasdaq RTH opening guard
+/// `[09:30:00 ET - pre_open_lead_ms, 09:30:00 ET + post_open_blackout_ms)` on an actual trading day.
+///
+/// Full-day NYSE holidays and weekends return `false`; 13:00 ET half-days still open at `09:30 ET`
+/// and return `true` across the guard window. Both `pre_open_lead_ms` and `post_open_blackout_ms`
+/// are bounded to same-day opening proximity (`<= 1h` in config validation).
+#[must_use]
+pub fn is_in_nyse_rth_open_guard(
+    now_ms: u64,
+    pre_open_lead_ms: u64,
+    post_open_blackout_ms: u64,
+) -> bool {
+    if now_ms == 0 || (pre_open_lead_ms == 0 && post_open_blackout_ms == 0) {
+        return false;
+    }
+    let Some((date, _)) = utc_ms_to_et_date_minute(now_ms) else {
+        return false;
+    };
+    if us_equity_rth_close_minute_et(date).is_none() {
+        return false;
+    }
+    let Some(open_ms) = et_date_minute_to_utc_ms(date, 9 * 60 + 30) else {
+        return false;
+    };
+    now_ms >= open_ms.saturating_sub(pre_open_lead_ms)
+        && now_ms < open_ms.saturating_add(post_open_blackout_ms)
+}
+
 /// True when `now_ms` falls in a multi-day RWA closure or within `flatten_lead_ms` of a close
 /// whose subsequent reopen gap is `>= min_closure_gap_ms` (weekends, holidays, half-days).
 pub fn is_in_rwa_pre_close_flatten_window(
@@ -648,5 +676,55 @@ mod tests {
             classify_track03_utc_session(xmas_eve_14et, Some(SessionCalendarMode::NyseActualHours)),
             UtcSession::UsExtended
         );
+    }
+
+    #[test]
+    fn nyse_rth_open_guard_covers_pre_open_lead_post_blackout_and_skips_holidays() {
+        use crate::strategy::track_shadow::UtcSession;
+
+        // Normal winter EST trading day: Tue 2026-12-29 09:30:00 ET = 14:30:00 UTC.
+        let open_est = et_ms(2026, 12, 29, 9, 30);
+        // Zero lead & zero blackout always disabled.
+        assert!(!is_in_nyse_rth_open_guard(open_est, 0, 0));
+        // Pre-open lead only (5s): [09:29:55.000, 09:30:00.000) chains seamlessly into UsRth!
+        assert!(!is_in_nyse_rth_open_guard(open_est - 5_001, 5_000, 0));
+        assert!(is_in_nyse_rth_open_guard(open_est - 5_000, 5_000, 0));
+        assert!(is_in_nyse_rth_open_guard(open_est - 1, 5_000, 0));
+        assert!(!is_in_nyse_rth_open_guard(open_est, 5_000, 0));
+        assert_eq!(
+            classify_track03_utc_session(open_est, Some(SessionCalendarMode::NyseActualHours)),
+            UtcSession::UsRth
+        );
+        // Combined pre-open lead (5s) + post-open blackout (300s): [09:29:55, 09:35:00).
+        assert!(is_in_nyse_rth_open_guard(open_est - 5_000, 5_000, 300_000));
+        assert!(is_in_nyse_rth_open_guard(open_est, 5_000, 300_000));
+        assert!(is_in_nyse_rth_open_guard(
+            open_est + 299_999,
+            5_000,
+            300_000
+        ));
+        assert!(!is_in_nyse_rth_open_guard(
+            open_est + 300_000,
+            5_000,
+            300_000
+        ));
+
+        // Summer EDT trading day: Wed 2026-06-17 09:30:00 ET = 13:30:00 UTC.
+        let open_edt = et_ms(2026, 6, 17, 9, 30);
+        assert!(is_in_nyse_rth_open_guard(open_edt - 5_000, 5_000, 60_000));
+        assert!(is_in_nyse_rth_open_guard(open_edt + 59_999, 5_000, 60_000));
+        assert!(!is_in_nyse_rth_open_guard(open_edt + 60_000, 5_000, 60_000));
+
+        // Half-day (Christmas Eve 2026-12-24) still opens at 09:30 ET -> guard active.
+        let xmas_eve_open = et_ms(2026, 12, 24, 9, 30);
+        assert!(is_in_nyse_rth_open_guard(xmas_eve_open - 1_000, 5_000, 0));
+
+        // Full-day NYSE holidays (Juneteenth 2026-06-19, Christmas 2026-12-25) & weekend -> false.
+        let juneteenth_open = et_ms(2026, 6, 19, 9, 30);
+        let xmas_open = et_ms(2026, 12, 25, 9, 30);
+        let sat_open = et_ms(2026, 12, 26, 9, 30);
+        assert!(!is_in_nyse_rth_open_guard(juneteenth_open, 5_000, 300_000));
+        assert!(!is_in_nyse_rth_open_guard(xmas_open, 5_000, 300_000));
+        assert!(!is_in_nyse_rth_open_guard(sat_open, 5_000, 300_000));
     }
 }

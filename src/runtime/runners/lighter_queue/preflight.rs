@@ -78,6 +78,31 @@ pub(super) fn meta_pre_close(cfg: &LighterQueueMmConfig, now_ms: u64) -> bool {
         )
 }
 
+/// Return `true` when configured session gating or the NYSE RTH open guard blocks new opening
+/// quotes at `now_ms` (reduce-only exits remain active; OMS pulls resting/pending opening quotes).
+pub(super) fn session_blocks_entries(cfg: &LighterQueueMmConfig, now_ms: u64) -> bool {
+    use crate::strategy::rwa_calendar::{
+        SessionCalendarMode, classify_track03_utc_session, is_in_nyse_rth_open_guard,
+    };
+    if is_in_nyse_rth_open_guard(
+        now_ms,
+        cfg.pre_rth_open_cancel_lead_ms,
+        cfg.rth_open_blackout_ms,
+    ) {
+        return true;
+    }
+    if let Some(ref allowed) = cfg.allowed_utc_sessions {
+        let mode = cfg
+            .session_calendar_mode
+            .unwrap_or(SessionCalendarMode::NyseActualHours);
+        let sess = classify_track03_utc_session(now_ms, Some(mode));
+        if !allowed.contains(&sess) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validate live Lighter `orderBookDetails` metadata against the configured arm and return the
 /// live initial margin fraction in bps. Shared by both `--canary-preflight` and live startup.
 pub(crate) fn verify_contract_meta(

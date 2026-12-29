@@ -294,3 +294,62 @@ fn missing_or_non_finite_mid_fails_closed_for_gross_cap_without_nan_peak() {
     assert!(snap.peak_admitted_entry_exposure_usd.is_finite());
     assert_eq!(snap.peak_admitted_entry_exposure_usd, 0.0);
 }
+
+#[test]
+fn split_create_and_cancel_buckets_enforce_lighter_standard_40_40_limits() {
+    let cfg = Track03CapacityConfig {
+        order_budget: Some(OrderBudgetConfig {
+            window_ms: 60_000,
+            max_weight_per_window: 60,
+            entry_soft_cap_pct: 100,
+            ..OrderBudgetConfig::default()
+        }),
+        batch_quota_mode: BatchQuotaMode::PerTransaction,
+        reserve_cancel_headroom: true,
+        max_creates_per_window: Some(40),
+        max_cancels_per_window: Some(40),
+        enforce_hard_429_cooldown_ms: Some(15_000),
+        ..Track03CapacityConfig::default()
+    };
+    let mut t = Track03CapacityTracker::new(Some(&cfg)).unwrap();
+
+    // 6 creates + 42 cancels = 48 <= 60 pooled, yet cancels breach 40/60s L2CancelOrder cap!
+    t.record_tick_dispatches(1_000, 6, 40, 0);
+    let r0 = t.snapshot(0.0, 0.0);
+    assert_eq!(r0.quota_feasible, Some(true));
+    assert_eq!(r0.cancel_budget_overflow_dispatches, 0);
+    // Cancel bucket is at 40/40 -> new opening entry (needing 1 future cancel) must be blocked!
+    assert_eq!(
+        t.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 0, false),
+        Track03EntryAdmission::BlockedQuota
+    );
+    // Exempt cancel storm pushes cancels to 42/40 -> overflow + hard 429 cooldown!
+    t.record_tick_dispatches(2_000, 0, 2, 0);
+    let r1 = t.snapshot(0.0, 0.0);
+    assert_eq!(r1.quota_feasible, Some(false));
+    assert_eq!(r1.budget_overflow_dispatches, 1);
+    assert_eq!(r1.cancel_budget_overflow_dispatches, 1);
+    assert_eq!(r1.create_budget_overflow_dispatches, 0);
+    assert_eq!(r1.hard_429_triggers, 1);
+    assert!(t.is_in_hard_429_cooldown(16_999));
+    assert!(!t.is_in_hard_429_cooldown(17_000));
+
+    // Create bucket counts places + IOCs (`L2CreateOrder`): 38 places + 2 IOCs = 40/40.
+    let mut t2 = Track03CapacityTracker::new(Some(&cfg)).unwrap();
+    t2.record_tick_dispatches(1_000, 38, 0, 1);
+    // With 1 open position (owed_exits = 1) + 1 new entry -> needs 1 + (1 + 1) = 3 creates (39+3=42>40).
+    assert_eq!(
+        t2.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 1, false),
+        Track03EntryAdmission::BlockedQuota
+    );
+    // Exempt IOC #2 pushes create_tx to 40/40 (still feasible), IOC #3 pushes to 41/40 (overflow).
+    t2.record_tick_dispatches(2_000, 0, 0, 1);
+    assert_eq!(t2.snapshot(0.0, 0.0).quota_feasible, Some(true));
+    t2.record_tick_dispatches(3_000, 0, 0, 1);
+    let r2 = t2.snapshot(0.0, 0.0);
+    assert_eq!(r2.peak_1m_ioc_events, 3);
+    assert_eq!(r2.peak_1m_create_tx_events, 41);
+    assert_eq!(r2.create_budget_overflow_dispatches, 1);
+    assert_eq!(r2.cancel_budget_overflow_dispatches, 0);
+    assert_eq!(r2.quota_feasible, Some(false));
+}

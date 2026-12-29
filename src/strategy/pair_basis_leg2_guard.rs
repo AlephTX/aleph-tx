@@ -6,9 +6,7 @@
 //! volatility burst) to absorb the `250-750 ms` transit latency before Leg-2 arrives.
 //! Strictly enforced on new entries ONLY — exits and residual reductions remain permanently exempt.
 
-use crate::strategy::rwa_calendar::{
-    et_date_minute_to_utc_ms, us_equity_rth_close_minute_et, utc_ms_to_et_date_minute,
-};
+use crate::strategy::rwa_calendar::is_in_nyse_rth_open_guard;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -275,19 +273,7 @@ impl Leg2LiquidityGuardConfig {
 /// actual NYSE/Nasdaq equity trading day (holidays and weekends return `false`).
 #[must_use]
 pub fn is_in_rth_open_blackout(now_ms: u64, blackout_ms: u64) -> bool {
-    if blackout_ms == 0 || now_ms == 0 {
-        return false;
-    }
-    let Some((date, _)) = utc_ms_to_et_date_minute(now_ms) else {
-        return false;
-    };
-    if us_equity_rth_close_minute_et(date).is_none() {
-        return false;
-    }
-    let Some(open_ms) = et_date_minute_to_utc_ms(date, 9 * 60 + 30) else {
-        return false;
-    };
-    now_ms >= open_ms && now_ms < open_ms.saturating_add(blackout_ms)
+    is_in_nyse_rth_open_guard(now_ms, 0, blackout_ms)
 }
 
 /// Fail-closed entry-only freshness check for the actual sequential Leg-2 book.

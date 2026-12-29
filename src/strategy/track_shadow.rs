@@ -2447,6 +2447,14 @@ pub struct Track03ShadowConfig {
     pub capacity: Option<Track03CapacityConfig>,
     #[serde(default)]
     pub session_calendar_mode: Option<crate::strategy::rwa_calendar::SessionCalendarMode>,
+    /// Operational pre-open safety lead (ms) before NYSE `09:30:00 ET` on actual trading days
+    /// during which opening quotes are canceled and blocked while reduce-only exits remain active.
+    #[serde(default)]
+    pub pre_rth_open_cancel_lead_ms: u64,
+    /// Optional post-open blackout (ms) starting at NYSE `09:30:00 ET` on actual trading days
+    /// (`0` disables; useful when `UsRth` is enabled).
+    #[serde(default)]
+    pub rth_open_blackout_ms: u64,
 }
 
 impl Default for Track03ShadowConfig {
@@ -2462,6 +2470,8 @@ impl Default for Track03ShadowConfig {
             terminal_drain_ms: None,
             capacity: None,
             session_calendar_mode: None,
+            pre_rth_open_cancel_lead_ms: 0,
+            rth_open_blackout_ms: 0,
         }
     }
 }
@@ -3787,12 +3797,25 @@ impl Track03ShadowSession {
         };
         let caution_scale = self.cfg.defense.map_or(1.0, |c| c.caution_size_scale);
         let mut exp = self.portfolio_exposure();
-        let owed_other: u32 = (self.arms.iter().enumerate().filter(|(i, _)| *i != idx))
-            .map(|(_, a)| a.scratch_resting.len() as u32 + u32::from(a.pos_qty.abs() > 1e-12))
-            .sum();
+        let (owed_other_cancels, owed_other_exits) = self
+            .arms
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .fold((0_u32, 0_u32), |(c, e), (_, a)| {
+                (
+                    c.saturating_add(a.scratch_resting.len() as u32),
+                    e.saturating_add(u32::from(a.pos_qty.abs() > 1e-12)),
+                )
+            });
+        let rth_open_blocked = crate::strategy::rwa_calendar::is_in_nyse_rth_open_guard(
+            now_ms,
+            self.cfg.pre_rth_open_cancel_lead_ms,
+            self.cfg.rth_open_blackout_ms,
+        );
         let (placed, cancelled, kept, iocs, taker_exited, sess_blocked) = {
             let arm = &mut self.arms[idx];
-            let sess_blocked = !arm.session_allows(session);
+            let sess_blocked = !arm.session_allows(session) || rth_open_blocked;
             if sess_blocked {
                 arm.session_gated_ticks += 1;
             }
@@ -4106,17 +4129,21 @@ impl Track03ShadowSession {
                         // A discretionary passive exit competes for the same venue writes as entry
                         // quotes. Keep the reserved slots available for cancels and urgent IOCs.
                         let ord_ntl = final_qty * price.max(target_touch.mid());
-                        let owed_all = owed_other
-                            + arm.scratch_resting.len() as u32
-                            + u32::from(arm.pos_qty.abs() > 1e-12);
+                        let owed_cancels =
+                            owed_other_cancels.saturating_add(arm.scratch_resting.len() as u32);
+                        let owed_exits =
+                            owed_other_exits.saturating_add(u32::from(arm.pos_qty.abs() > 1e-12));
                         if (!reduce_only || self.capacity.reserves_cancel_headroom())
-                            && self.capacity.admit_entry_order_with_net(
+                            && self.capacity.admit_entry_order_split(
                                 now_ms,
                                 if reduce_only { 0.0 } else { exp.worst_case_usd },
                                 (!reduce_only).then(|| exp.side_net(side)),
                                 if reduce_only { 0.0 } else { ord_ntl },
-                                placed as u32 + cancelled as u32 + iocs,
-                                owed_all,
+                                (placed as u32).saturating_add(iocs),
+                                cancelled as u32,
+                                owed_cancels,
+                                owed_exits,
+                                reduce_only,
                             ) != Track03EntryAdmission::Allowed
                         {
                             continue;
@@ -6608,97 +6635,6 @@ mod tests {
         let expected_ds = ((expected_fee_cycle - rep2.gross_ex_fee_bps) / 2.0) * 100.0;
         assert!((rep2.double_sided_usd_per_m - expected_ds).abs() < 1e-6);
     }
-
-    #[test]
-    fn track01_defense_fsm_throttles_caution_blocks_entries_and_preserves_exits() {
-        let mut cfg = t1_cfg();
-        cfg.arms[0].taker_fee_bps = 0.0;
-        cfg.arms[0].strategy.taker_delay_ms = 0;
-        cfg.arms[0].strategy.max_dev_bps = 120.0;
-        cfg.defense = Some(DefenseFsmConfig {
-            caution_oracle_divergence_bps: 8.0,
-            reduce_only_oracle_divergence_bps: 30.0,
-            halt_oracle_divergence_bps: 80.0,
-            caution_size_scale: 0.50,
-            min_dwell_ms: 5_000,
-            ..DefenseFsmConfig::default()
-        });
-        let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
-        assert_eq!(s.defense_state(), Some(DefenseState::Normal));
-
-        let mut t = 1_000_u64;
-        for _ in 0..15 {
-            let _ = step_t1(
-                &mut s,
-                1002,
-                t,
-                (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
-                (10.0, 10.0),
-                utc_day_from_ms(t),
-            )
-            .unwrap();
-            t += 100;
-        }
-        // +10 bp divergence (>= 8.0 caution threshold) -> Caution scales clip $500 * 0.50 = $250!
-        let act = step_t1(
-            &mut s,
-            1002,
-            t,
-            (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
-            (10.0, 10.0),
-            utc_day_from_ms(t),
-        )
-        .unwrap();
-        assert!(matches!(act, Some(LeadLagAction::Enter { .. })));
-        assert_eq!(s.defense_state(), Some(DefenseState::Caution));
-        let r1 = s.report();
-        assert!((r1.arms[0].open_notional_usd - 250.0).abs() < 1e-6);
-        assert_eq!(r1.defense_state_transitions, 1);
-
-        // Divergence blows out (+40 bp >= 30.0 reduce_only threshold) while open -> escalates to ReduceOnly,
-        // yet exit at exit_due_ms MUST still succeed!
-        let exit_t = t + 1_200;
-        let exit_act = step_t1(
-            &mut s,
-            1002,
-            exit_t,
-            (
-                ll_touch(100.39, 100.41, exit_t),
-                ll_touch(99.99, 100.01, exit_t),
-            ),
-            (10.0, 10.0),
-            utc_day_from_ms(exit_t),
-        )
-        .unwrap();
-        assert_eq!(
-            exit_act,
-            Some(LeadLagAction::Exit {
-                side: LeadLagSide::Long
-            })
-        );
-        assert_eq!(s.defense_state(), Some(DefenseState::ReduceOnly));
-        assert_eq!(s.report().trades, 1);
-
-        // Next entry signal while still inside min_dwell_ms (ReduceOnly) is blocked!
-        let block_t = exit_t + 100;
-        let blocked = step_t1(
-            &mut s,
-            1002,
-            block_t,
-            (
-                ll_touch(100.09, 100.11, block_t),
-                ll_touch(99.99, 100.01, block_t),
-            ),
-            (10.0, 10.0),
-            utc_day_from_ms(block_t),
-        )
-        .unwrap();
-        assert_eq!(blocked, Some(LeadLagAction::Idle));
-        let r2 = s.report();
-        assert!(r2.defense_blocked_entries >= 1);
-        assert_eq!(r2.defense_state_transitions, 2);
-        assert_eq!(r2.defense_state, Some(DefenseState::ReduceOnly));
-    }
 }
 
 #[cfg(test)]
@@ -6720,3 +6656,7 @@ mod p1_tests;
 #[cfg(test)]
 #[path = "track_shadow_caution_tests.rs"]
 mod caution_tests;
+
+#[cfg(test)]
+#[path = "track_shadow_rth_guard_tests.rs"]
+mod rth_guard_tests;

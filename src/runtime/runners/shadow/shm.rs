@@ -401,6 +401,7 @@ fn shm_track03<C: Clock>(
         .collect();
     let mut last_depth_recv_ms: HashMap<u16, u64> =
         routes.keys().map(|&sym_id| (sym_id, 0_u64)).collect();
+    let mut last_housekeep_ms: u64 = 0;
     while !latch.is_triggered()
         && clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns
     {
@@ -487,6 +488,11 @@ fn shm_track03<C: Clock>(
             } else {
                 let _ = session.on_target_bbo(symbol_id, now_ms, target_touch, utc_day)?;
             }
+        }
+        let hk_now_ms = clock.now_unix_ms();
+        if hk_now_ms >= last_housekeep_ms.saturating_add(100) {
+            last_housekeep_ms = hk_now_ms;
+            let _ = session.on_wall_clock_housekeeping(hk_now_ms, utc_day_from_ms(hk_now_ms));
         }
         if !progressed {
             std::thread::sleep(Duration::from_millis(1));

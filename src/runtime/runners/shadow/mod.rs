@@ -272,6 +272,15 @@ pub enum ReplayEvent {
         #[serde(default)]
         exchange_id: Option<u8>,
     },
+    /// Feed disconnect / sequence-gap / clock-refresh lifecycle barrier retiring resting quotes.
+    Track3Barrier {
+        symbol_id: u16,
+        now_ms: u64,
+        #[serde(default)]
+        exchange_id: Option<u8>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 /// Venue execution time and a separately evidenced projection onto the collector clock.
@@ -306,7 +315,8 @@ impl ReplayEvent {
             | Self::Track2Print { now_ms, .. }
             | Self::Track3Bbo { now_ms, .. }
             | Self::Track3Ref { now_ms, .. }
-            | Self::Track3Print { now_ms, .. } => now_ms,
+            | Self::Track3Print { now_ms, .. }
+            | Self::Track3Barrier { now_ms, .. } => now_ms,
         }
     }
 
@@ -327,9 +337,9 @@ impl ReplayEvent {
             | Self::Track3Print {
                 now_ms, utc_day, ..
             } => utc_day.unwrap_or_else(|| utc_day_from_ms(now_ms)),
-            Self::Track2Ref { now_ms, .. } | Self::Track3Ref { now_ms, .. } => {
-                utc_day_from_ms(now_ms)
-            }
+            Self::Track2Ref { now_ms, .. }
+            | Self::Track3Ref { now_ms, .. }
+            | Self::Track3Barrier { now_ms, .. } => utc_day_from_ms(now_ms),
         }
     }
 }

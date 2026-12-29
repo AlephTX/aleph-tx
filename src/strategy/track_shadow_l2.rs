@@ -398,6 +398,67 @@ impl Track02ShadowSession {
 }
 
 impl Track03ShadowSession {
+    /// Wall-clock housekeeping for quiet SHM books: drains pending/deferred cancels and retires
+    /// resting opening quotes on session, NYSE RTH open guard, terminal drain, or halt boundaries
+    /// without advancing `target_feed.last_now_ms`.
+    pub fn on_wall_clock_housekeeping(&mut self, now_ms: u64, utc_day: i32) -> u32 {
+        use crate::strategy::rwa_calendar::{
+            classify_track03_utc_session, is_in_nyse_rth_open_guard,
+        };
+        if self.past_declared_end(now_ms) {
+            return 0;
+        }
+        self.check_equity_and_drawdown(now_ms, utc_day);
+        let in_drain = self.in_terminal_drain(now_ms);
+        let mut total_cancels = 0_u32;
+        for idx in 0..self.arms.len() {
+            let ms = now_ms.max(self.arms[idx].target_feed.last_now_ms.unwrap_or(now_ms));
+            self.arms[idx].drain_pending_cancels(ms);
+            let flushed = self.flush_deferred_cancels(idx, ms);
+            let sess = classify_track03_utc_session(ms, self.cfg.session_calendar_mode);
+            let rth_guard = is_in_nyse_rth_open_guard(
+                ms,
+                self.cfg.pre_rth_open_cancel_lead_ms,
+                self.cfg.rth_open_blackout_ms,
+            );
+            let blocked = !self.arms[idx].session_allows(sess)
+                || rth_guard
+                || in_drain
+                || self.halted
+                || self.arms[idx].halted;
+            let mut sent = 0_u32;
+            if blocked {
+                for pos in (0..self.arms[idx].scratch_resting.len()).rev() {
+                    let ord = &self.arms[idx].scratch_resting[pos];
+                    let (side, qty, cid_pending) = (
+                        ord.side,
+                        ord.qty,
+                        self.arms[idx].pending_cancels.is_pending(&ord.client_id),
+                    );
+                    let meta = self.arms[idx].resting_meta[pos];
+                    if cid_pending || self.arms[idx].is_pure_reducing_order(side, qty, meta) {
+                        continue;
+                    }
+                    if self.capacity.admit_cancel_or_exit(ms) {
+                        sent += u32::from(self.arms[idx].apply_cancel_at(pos, ms));
+                    } else {
+                        self.arms[idx].resting_meta[pos].cancel_deferred = true;
+                    }
+                }
+                if let Some(sched) = self.opportunity.as_mut() {
+                    sched.mark_arm_ineligible(idx, ms);
+                }
+            }
+            let arm_cancels = flushed.saturating_add(sent);
+            if arm_cancels > 0 {
+                let exp = self.portfolio_exposure();
+                self.capacity.record_step_exp(ms, 0, arm_cancels, 0, 0, exp);
+                total_cancels = total_cancels.saturating_add(arm_cancels);
+            }
+        }
+        total_cancels
+    }
+
     pub(super) fn flush_deferred_cancels(&mut self, idx: usize, now_ms: u64) -> u32 {
         if self.capacity.is_in_hard_429_cooldown(now_ms) {
             return 0;

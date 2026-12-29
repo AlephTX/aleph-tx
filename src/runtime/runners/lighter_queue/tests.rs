@@ -112,6 +112,10 @@ pub(super) fn sample_config(dir: &std::path::Path) -> LighterQueueMmConfig {
         telemetry_path: Some(dir.join("telemetry.jsonl")),
         forbidden_shared_l1_addresses: Vec::new(),
         defense: None,
+        allowed_utc_sessions: None,
+        session_calendar_mode: None,
+        pre_rth_open_cancel_lead_ms: 0,
+        rth_open_blackout_ms: 0,
         arm: LighterQueueArmConfig {
             symbol: "META".to_owned(),
             symbol_id: 1009,

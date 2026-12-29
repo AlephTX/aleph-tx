@@ -381,6 +381,28 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
                 }
             }
         }
+        ReplayEvent::Track3Barrier {
+            symbol_id,
+            now_ms,
+            exchange_id,
+            reason: _,
+        } => {
+            let arm_cfg = session
+                .config()
+                .arms
+                .iter()
+                .find(|a| a.symbol_id == symbol_id);
+            match exchange_id {
+                None => session.clear_arm_quotes(symbol_id, now_ms),
+                Some(exch_id) if arm_cfg.is_some_and(|a| a.target_exchange_id == exch_id) => {
+                    session.clear_arm_quotes(symbol_id, now_ms);
+                }
+                Some(exch_id) if arm_cfg.is_some_and(|a| a.ref_exchange_ids.contains(&exch_id)) => {
+                    session.record_venue_crossed_drop(symbol_id, exch_id);
+                }
+                Some(_) => {}
+            }
+        }
         _ => {
             bail!("Track 03 replay encountered non-Track3 event");
         }
@@ -438,6 +460,8 @@ mod tests {
             terminal_drain_ms: None,
             capacity: None,
             session_calendar_mode: None,
+            pre_rth_open_cancel_lead_ms: 0,
+            rth_open_blackout_ms: 0,
             arms: vec![Track03ArmShadowConfig {
                 symbol: "AAPL".to_string(),
                 symbol_id: 1006,
@@ -600,6 +624,8 @@ mod tests {
             terminal_drain_ms: None,
             capacity: None,
             session_calendar_mode: None,
+            pre_rth_open_cancel_lead_ms: 0,
+            rth_open_blackout_ms: 0,
             arms: vec![Track03ArmShadowConfig {
                 symbol: "AAPL".to_string(),
                 symbol_id: 1006,
@@ -650,5 +676,79 @@ mod tests {
 
         let mut s_relaxed = Track03ShadowSession::new(mk_cfg(false), 20_500).unwrap();
         assert!(dispatch_track03_event(&mut s_relaxed, missing_depth).is_ok());
+    }
+
+    #[test]
+    fn track03_replay_barrier_retires_target_quotes_and_records_ref_drop() {
+        let mut cfg = Track03ShadowConfig {
+            capital_usd: 10_000.0,
+            daily_loss_limit_pct: 0.05,
+            allowlisted_symbols: vec!["AAPL".to_string()],
+            arms: vec![Track03ArmShadowConfig {
+                symbol: "AAPL".to_string(),
+                symbol_id: 1006,
+                target_exchange_id: 8,
+                ref_exchange_ids: vec![7],
+                queue_ahead_fraction: 0.0,
+                max_l1_depth_fraction: 1.0,
+                cancel_delay_ms: 300,
+                allowed_utc_sessions: None,
+                account_fee_status: "verified_account_tier".to_string(),
+                strategy: QueuePriorityMmConfig {
+                    quote_notional_usd: 100.0,
+                    max_position_notional_usd: 200.0,
+                    lot_size: 0.01,
+                    tick_size: 0.01,
+                    min_notional_usd: 10.0,
+                    min_penny_spread_ticks: 99,
+                    min_entry_edge_bps: 0.05,
+                    max_book_age_ms: 5_000,
+                    require_fresh_reference: false,
+                    ..QueuePriorityMmConfig::default()
+                },
+                ..Track03ArmShadowConfig::default()
+            }],
+            ..Track03ShadowConfig::default()
+        };
+        cfg.arms[0].strategy.submit_rtt_ms = 0.0;
+        let t0 = 1_798_500_000_000_u64;
+        let day = utc_day_from_ms(t0);
+        let mut session = Track03ShadowSession::new(cfg, day).unwrap();
+
+        let bbo_ev: ReplayEvent = serde_json::from_str(&format!(
+            r#"{{"kind":"track3_bbo","symbol_id":1006,"now_ms":{t0},"bid":99.98,"ask":100.02,"bid_sz":20.0,"ask_sz":20.0,"recv_ms":{t0}}}"#
+        ))
+        .unwrap();
+        dispatch_track03_event(&mut session, bbo_ev).unwrap();
+        assert!(session.report().orders_placed >= 2);
+
+        // Reference venue barrier records a crossed/disconnect drop without canceling target quotes.
+        let ref_bar: ReplayEvent = serde_json::from_str(&format!(
+            r#"{{"kind":"track3_barrier","symbol_id":1006,"now_ms":{},"exchange_id":7,"reason":"disconnect"}}"#,
+            t0 + 50
+        ))
+        .unwrap();
+        dispatch_track03_event(&mut session, ref_bar).unwrap();
+        assert_eq!(session.report().arms[0].ref_feeds[0].crossed_book_drops, 1);
+        assert_eq!(session.report().cancels, 0);
+
+        // Target venue barrier schedules cancellation of all resting quotes; after cancel_delay_ms (300ms),
+        // an aggressive trade-through print cannot fill the retired quotes.
+        let tgt_bar: ReplayEvent = serde_json::from_str(&format!(
+            r#"{{"kind":"track3_barrier","symbol_id":1006,"now_ms":{},"exchange_id":8,"reason":"gap"}}"#,
+            t0 + 100
+        ))
+        .unwrap();
+        dispatch_track03_event(&mut session, tgt_bar).unwrap();
+        assert!(session.report().cancels >= 2);
+
+        let late_print: ReplayEvent = serde_json::from_str(&format!(
+            r#"{{"kind":"track3_print","symbol_id":1006,"now_ms":{},"price":99.50,"size":10.0,"is_buy_aggressor":false,"recv_ms":{}}}"#,
+            t0 + 450,
+            t0 + 450
+        ))
+        .unwrap();
+        dispatch_track03_event(&mut session, late_print).unwrap();
+        assert_eq!(session.report().maker_fills, 0);
     }
 }

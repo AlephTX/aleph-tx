@@ -269,6 +269,20 @@ pub struct LighterQueueMmConfig {
     pub forbidden_shared_l1_addresses: Vec<String>,
     #[serde(default)]
     pub defense: Option<DefenseFsmConfig>,
+    /// Optional allowed UTC/NYSE session buckets; when set, entries are blocked and resting opening
+    /// quotes are canceled outside these sessions while reduce-only exits remain active.
+    #[serde(default)]
+    pub allowed_utc_sessions: Option<Vec<crate::strategy::track_shadow::UtcSession>>,
+    /// Explicit calendar mode for `allowed_utc_sessions` (defaults to `NyseActualHours` in live
+    /// execution when `allowed_utc_sessions` is configured so EST/EDT and holidays never drift).
+    #[serde(default)]
+    pub session_calendar_mode: Option<crate::strategy::rwa_calendar::SessionCalendarMode>,
+    /// Operational pre-open safety lead (ms) before NYSE `09:30:00 ET` on actual trading days.
+    #[serde(default)]
+    pub pre_rth_open_cancel_lead_ms: u64,
+    /// Optional post-open blackout (ms) starting at NYSE `09:30:00 ET` on actual trading days.
+    #[serde(default)]
+    pub rth_open_blackout_ms: u64,
     pub arm: LighterQueueArmConfig,
 }
 
@@ -347,6 +361,22 @@ impl LighterQueueMmConfig {
                 .validate()
                 .map_err(|e| anyhow::anyhow!("invalid [defense] config: {e}"))?;
         }
+        if let Some(ref sessions) = self.allowed_utc_sessions {
+            ensure!(
+                !sessions.is_empty(),
+                "allowed_utc_sessions must be non-empty when configured"
+            );
+        }
+        ensure!(
+            self.pre_rth_open_cancel_lead_ms <= 3_600_000,
+            "pre_rth_open_cancel_lead_ms ({}) must be <= 3_600_000",
+            self.pre_rth_open_cancel_lead_ms
+        );
+        ensure!(
+            self.rth_open_blackout_ms <= 3_600_000,
+            "rth_open_blackout_ms ({}) must be <= 3_600_000",
+            self.rth_open_blackout_ms
+        );
         self.arm.validate(&self.lighter_domain)?;
         Ok(())
     }

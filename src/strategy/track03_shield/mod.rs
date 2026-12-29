@@ -292,6 +292,16 @@ pub(crate) fn validate_track03_shadow_config(
         validate_track03_capacity_config(cap_cfg)?;
     }
     ensure!(
+        cfg.pre_rth_open_cancel_lead_ms <= 3_600_000,
+        "pre_rth_open_cancel_lead_ms ({}) must be <= 3_600_000",
+        cfg.pre_rth_open_cancel_lead_ms
+    );
+    ensure!(
+        cfg.rth_open_blackout_ms <= 3_600_000,
+        "rth_open_blackout_ms ({}) must be <= 3_600_000",
+        cfg.rth_open_blackout_ms
+    );
+    ensure!(
         cfg.capital_usd.is_finite() && cfg.capital_usd > 0.0,
         "capital_usd must be finite and > 0"
     );

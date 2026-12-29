@@ -1,6 +1,7 @@
-use super::tests::{mk_touch, t2_cfg, warm_track02_session};
-use super::{Track02MakerTradePrintInput, utc_day_from_ms};
+use super::tests::{ll_touch, mk_touch, step_t1, t1_cfg, t2_cfg, warm_track02_session};
+use super::{Track01ShadowSession, Track02MakerTradePrintInput, utc_day_from_ms};
 use crate::strategy::defense_fsm::{DefenseFsmConfig, DefenseState};
+use crate::strategy::lead_lag_taker::{LeadLagAction, LeadLagSide};
 
 #[test]
 fn track02_defense_fsm_scales_caution_and_keeps_reducing_unthrottled() {
@@ -132,4 +133,91 @@ fn track02_defense_fsm_blocks_opening_quotes_and_preserves_reducing_leg() {
     let rep = s.report();
     assert!(rep.defense_state_transitions >= 1);
     assert!(rep.defense_blocked_entries >= 1);
+}
+
+#[test]
+fn track01_defense_fsm_throttles_caution_blocks_entries_and_preserves_exits() {
+    let mut cfg = t1_cfg();
+    cfg.arms[0].taker_fee_bps = 0.0;
+    cfg.arms[0].strategy.taker_delay_ms = 0;
+    cfg.arms[0].strategy.max_dev_bps = 120.0;
+    cfg.defense = Some(DefenseFsmConfig {
+        caution_oracle_divergence_bps: 8.0,
+        reduce_only_oracle_divergence_bps: 30.0,
+        halt_oracle_divergence_bps: 80.0,
+        caution_size_scale: 0.50,
+        min_dwell_ms: 5_000,
+        ..DefenseFsmConfig::default()
+    });
+    let mut s = Track01ShadowSession::new(cfg, utc_day_from_ms(1_000)).unwrap();
+    assert_eq!(s.defense_state(), Some(DefenseState::Normal));
+
+    let mut t = 1_000_u64;
+    for _ in 0..15 {
+        let _ = step_t1(
+            &mut s,
+            1002,
+            t,
+            (ll_touch(99.99, 100.01, t), ll_touch(99.99, 100.01, t)),
+            (10.0, 10.0),
+            utc_day_from_ms(t),
+        )
+        .unwrap();
+        t += 100;
+    }
+    let act = step_t1(
+        &mut s,
+        1002,
+        t,
+        (ll_touch(100.09, 100.11, t), ll_touch(99.99, 100.01, t)),
+        (10.0, 10.0),
+        utc_day_from_ms(t),
+    )
+    .unwrap();
+    assert!(matches!(act, Some(LeadLagAction::Enter { .. })));
+    assert_eq!(s.defense_state(), Some(DefenseState::Caution));
+    let r1 = s.report();
+    assert!((r1.arms[0].open_notional_usd - 250.0).abs() < 1e-6);
+    assert_eq!(r1.defense_state_transitions, 1);
+
+    let exit_t = t + 1_200;
+    let exit_act = step_t1(
+        &mut s,
+        1002,
+        exit_t,
+        (
+            ll_touch(100.39, 100.41, exit_t),
+            ll_touch(99.99, 100.01, exit_t),
+        ),
+        (10.0, 10.0),
+        utc_day_from_ms(exit_t),
+    )
+    .unwrap();
+    assert_eq!(
+        exit_act,
+        Some(LeadLagAction::Exit {
+            side: LeadLagSide::Long
+        })
+    );
+    assert_eq!(s.defense_state(), Some(DefenseState::ReduceOnly));
+    assert_eq!(s.report().trades, 1);
+
+    let block_t = exit_t + 100;
+    let blocked = step_t1(
+        &mut s,
+        1002,
+        block_t,
+        (
+            ll_touch(100.09, 100.11, block_t),
+            ll_touch(99.99, 100.01, block_t),
+        ),
+        (10.0, 10.0),
+        utc_day_from_ms(block_t),
+    )
+    .unwrap();
+    assert_eq!(blocked, Some(LeadLagAction::Idle));
+    let r2 = s.report();
+    assert!(r2.defense_blocked_entries >= 1);
+    assert_eq!(r2.defense_state_transitions, 2);
+    assert_eq!(r2.defense_state, Some(DefenseState::ReduceOnly));
 }

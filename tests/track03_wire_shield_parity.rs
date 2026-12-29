@@ -11,11 +11,6 @@ fn base_track03_cfg(lagrangian: Option<LagrangianControllerConfig>) -> Track03Sh
         daily_loss_limit_pct: 0.05,
         daily_loss_state_path: None,
         allowlisted_symbols: vec!["AAPL".to_string()],
-        defense: None,
-        declared_end_ms: None,
-        terminal_drain_ms: None,
-        capacity: None,
-        session_calendar_mode: None,
         arms: vec![Track03ArmShadowConfig {
             symbol: "AAPL".to_string(),
             symbol_id: 1006,
@@ -64,6 +59,7 @@ fn base_track03_cfg(lagrangian: Option<LagrangianControllerConfig>) -> Track03Sh
             },
             ..Track03ArmShadowConfig::default()
         }],
+        ..Track03ShadowConfig::default()
     }
 }
 

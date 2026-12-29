@@ -1,12 +1,15 @@
 use super::live::strip_target_book_for_oms;
-use super::oms::{LighterQueueOms, TargetBookPoll};
-use super::preflight::meta_pre_close;
+use super::oms::{LighterQueueOms, OmsCommand, TargetBookPoll};
+use super::preflight::{meta_pre_close, session_blocks_entries};
 use super::tests::sample_config;
 use crate::runtime::own_order_book::OwnOrderBookState;
 use crate::strategy::defense_fsm::{DefenseFsmConfig, DefenseState};
 use crate::strategy::queue_priority_mm::{QuoteSide, VenueBookUpdate};
+use crate::strategy::rwa_calendar::{SessionCalendarMode, et_date_minute_to_utc_ms};
+use crate::strategy::track_shadow::UtcSession;
 use crate::strategy::track03_shield::LeadVenueCancelShieldConfig;
 use aleph_exec::OmsSide;
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 #[test]
@@ -189,5 +192,92 @@ fn feed_gap_ms_tracks_distinct_target_updates_and_engine_evaluates_before_defens
         oms2.defense_state(),
         DefenseState::ReduceOnly,
         "same-tick engine telemetry must escalate DefenseFsm without 1-tick lag"
+    );
+}
+
+#[test]
+fn session_guard_and_rth_open_lead_block_entries_and_pull_resting_quotes() {
+    let et_ms = |y: i32, m: u32, d: u32, hh: u32, mm: u32| {
+        et_date_minute_to_utc_ms(NaiveDate::from_ymd_opt(y, m, d).unwrap(), hh * 60 + mm).unwrap()
+    };
+    let mut cfg = sample_config(&std::env::temp_dir());
+    cfg.allowed_utc_sessions = Some(vec![
+        UtcSession::OvernightAsia,
+        UtcSession::UsExtended,
+        UtcSession::Weekend,
+    ]);
+    cfg.session_calendar_mode = Some(SessionCalendarMode::NyseActualHours);
+    cfg.pre_rth_open_cancel_lead_ms = 5_000;
+    cfg.rth_open_blackout_ms = 0;
+    cfg.validate().expect("valid session guard config");
+
+    // Reject empty allowed_utc_sessions and excessive lead/blackout windows.
+    let mut bad = cfg.clone();
+    bad.allowed_utc_sessions = Some(Vec::new());
+    assert!(bad.validate().is_err());
+    bad.allowed_utc_sessions = None;
+    bad.pre_rth_open_cancel_lead_ms = 3_600_001;
+    assert!(bad.validate().is_err());
+
+    // Tue 2026-12-29 (EST): 09:30 ET = 14:30 UTC, 16:00 ET = 21:00 UTC.
+    let open_est = et_ms(2026, 12, 29, 9, 30);
+    let close_est = et_ms(2026, 12, 29, 16, 0);
+    assert!(!session_blocks_entries(&cfg, open_est - 5_001)); // 09:29:54.999 ET allowed
+    assert!(session_blocks_entries(&cfg, open_est - 5_000)); // 09:29:55.000 ET pre-open lead!
+    assert!(session_blocks_entries(&cfg, open_est)); // 09:30:00.000 ET UsRth!
+    assert!(session_blocks_entries(&cfg, close_est - 1_800_000)); // 15:30 ET (20:30 UTC) STILL blocked!
+    assert!(!session_blocks_entries(&cfg, close_est)); // 16:00 ET UsExtended resumed!
+
+    // Christmas Day holiday 2026-12-25 09:31 ET: NyseActualHours classifies as UsExtended -> allowed!
+    let xmas_0931 = et_ms(2026, 12, 25, 9, 31);
+    assert!(!session_blocks_entries(&cfg, xmas_0931));
+
+    // Verify OMS pulls active resting opening quote when session_blocks_entries flips true.
+    let mut oms = LighterQueueOms::new(
+        cfg.arm.clone(),
+        cfg.max_price_band_bps,
+        cfg.max_venue_clock_skew_ms,
+        None,
+    )
+    .expect("init oms");
+    let t_pre = open_est - 6_000;
+    oms.record_place_pending(QuoteSide::Bid, 1001, 690.00, 0.05, false, false, t_pre)
+        .expect("record place pending");
+    oms.on_order_resting(1001, Some(5001));
+    let book = VenueBookUpdate {
+        bids: vec![(690.00, 5.0)],
+        asks: vec![(690.20, 5.0)],
+        received_at_ms: open_est - 5_000,
+        source_ms: Some(open_est - 5_000),
+    };
+    let cmds = oms.evaluate_tick(
+        TargetBookPoll::Valid(book),
+        open_est - 5_000,
+        session_blocks_entries(&cfg, open_est - 5_000),
+        0.0,
+        false,
+        false,
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            OmsCommand::CancelOrder {
+                coi: 1001,
+                side: QuoteSide::Bid,
+                reason: "external_entry_blocked",
+                ..
+            }
+        )),
+        "pre-open lead must immediately cancel active resting opening quote: {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            OmsCommand::PlaceAlo {
+                reduce_only: false,
+                ..
+            }
+        )),
+        "opening placements must be blocked during pre-open lead"
     );
 }
