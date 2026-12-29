@@ -285,6 +285,7 @@ impl Track03CapacityTracker {
             0,
             owed_exempt_tx,
             0,
+            0,
             current_side_net_wc_usd.is_none() && order_notional_usd == 0.0,
         )
     }
@@ -302,6 +303,7 @@ impl Track03CapacityTracker {
         pending_cancels: u32,
         owed_cancels: u32,
         owed_exits: u32,
+        owed_opening_resting: u32,
         reduce_only: bool,
     ) -> Track03EntryAdmission {
         if self.block_entries_before_declared_start
@@ -338,7 +340,9 @@ impl Track03CapacityTracker {
         }
         if let Some(cb) = self.create_budget.as_mut() {
             let reserve = if self.reserve_cancel_headroom {
-                owed_exits.saturating_add(u32::from(!reduce_only))
+                owed_exits
+                    .saturating_add(owed_opening_resting)
+                    .saturating_add(u32::from(!reduce_only))
             } else {
                 0
             };

@@ -413,6 +413,12 @@ impl Track03ShadowSession {
         let mut total_cancels = 0_u32;
         for idx in 0..self.arms.len() {
             let ms = now_ms.max(self.arms[idx].target_feed.last_now_ms.unwrap_or(now_ms));
+            if let Some(touch) = self.arms[idx].last_valid_target_touch
+                && ms >= touch.recv_ms
+                && ms - touch.recv_ms <= self.arms[idx].cfg.strategy.max_book_age_ms
+            {
+                self.arms[idx].activate_arrivals(ms, touch, None);
+            }
             self.arms[idx].drain_pending_cancels(ms);
             let flushed = self.flush_deferred_cancels(idx, ms);
             let sess = classify_track03_utc_session(ms, self.cfg.session_calendar_mode);
@@ -426,29 +432,15 @@ impl Track03ShadowSession {
                 || in_drain
                 || self.halted
                 || self.arms[idx].halted;
-            let mut sent = 0_u32;
-            if blocked {
-                for pos in (0..self.arms[idx].scratch_resting.len()).rev() {
-                    let ord = &self.arms[idx].scratch_resting[pos];
-                    let (side, qty, cid_pending) = (
-                        ord.side,
-                        ord.qty,
-                        self.arms[idx].pending_cancels.is_pending(&ord.client_id),
-                    );
-                    let meta = self.arms[idx].resting_meta[pos];
-                    if cid_pending || self.arms[idx].is_pure_reducing_order(side, qty, meta) {
-                        continue;
-                    }
-                    if self.capacity.admit_cancel_or_exit(ms) {
-                        sent += u32::from(self.arms[idx].apply_cancel_at(pos, ms));
-                    } else {
-                        self.arms[idx].resting_meta[pos].cancel_deferred = true;
-                    }
-                }
+            let sent = if blocked {
+                let s = self.cancel_arm_resting_with_capacity(idx, ms, true);
                 if let Some(sched) = self.opportunity.as_mut() {
                     sched.mark_arm_ineligible(idx, ms);
                 }
-            }
+                s
+            } else {
+                0
+            };
             let arm_cancels = flushed.saturating_add(sent);
             if arm_cancels > 0 {
                 let exp = self.portfolio_exposure();

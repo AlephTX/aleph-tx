@@ -393,12 +393,16 @@ fn dispatch_track03_event(session: &mut Track03ShadowSession, ev: ReplayEvent) -
                 .iter()
                 .find(|a| a.symbol_id == symbol_id);
             match exchange_id {
-                None => session.clear_arm_quotes(symbol_id, now_ms),
+                None => {
+                    session.clear_arm_quotes(symbol_id, now_ms);
+                    session.retire_reference_barrier(symbol_id, None);
+                }
                 Some(exch_id) if arm_cfg.is_some_and(|a| a.target_exchange_id == exch_id) => {
                     session.clear_arm_quotes(symbol_id, now_ms);
                 }
                 Some(exch_id) if arm_cfg.is_some_and(|a| a.ref_exchange_ids.contains(&exch_id)) => {
                     session.record_venue_crossed_drop(symbol_id, exch_id);
+                    session.retire_reference_barrier(symbol_id, Some(exch_id));
                 }
                 Some(_) => {}
             }

@@ -320,7 +320,7 @@ fn split_create_and_cancel_buckets_enforce_lighter_standard_40_40_limits() {
     assert_eq!(r0.cancel_budget_overflow_dispatches, 0);
     // Cancel bucket is at 40/40 -> new opening entry (needing 1 future cancel) must be blocked!
     assert_eq!(
-        t.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 0, false),
+        t.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 0, 0, false),
         Track03EntryAdmission::BlockedQuota
     );
     // Exempt cancel storm pushes cancels to 42/40 -> overflow + hard 429 cooldown!
@@ -339,7 +339,7 @@ fn split_create_and_cancel_buckets_enforce_lighter_standard_40_40_limits() {
     t2.record_tick_dispatches(1_000, 38, 0, 1);
     // With 1 open position (owed_exits = 1) + 1 new entry -> needs 1 + (1 + 1) = 3 creates (39+3=42>40).
     assert_eq!(
-        t2.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 1, false),
+        t2.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 1, 0, false),
         Track03EntryAdmission::BlockedQuota
     );
     // Exempt IOC #2 pushes create_tx to 40/40 (still feasible), IOC #3 pushes to 41/40 (overflow).
@@ -352,4 +352,29 @@ fn split_create_and_cancel_buckets_enforce_lighter_standard_40_40_limits() {
     assert_eq!(r2.create_budget_overflow_dispatches, 1);
     assert_eq!(r2.cancel_budget_overflow_dispatches, 0);
     assert_eq!(r2.quota_feasible, Some(false));
+
+    // P1-2 regression: create_budget reserves future IOC exits for live unfilled opening quotes!
+    // At 37/40 creates used, placing opening b0 (need=2 -> 39<=40) succeeds, then same-tick opening
+    // a0 sees pending_creates=1 and owed_opening_resting=1 (b0's future exit) -> need=4 -> 41>40 BLOCKED!
+    let mut t3 = Track03CapacityTracker::new(Some(&cfg)).unwrap();
+    t3.record_tick_dispatches(1_000, 37, 0, 0);
+    assert_eq!(
+        t3.admit_entry_order_split(1_000, 0.0, Some(0.0), 100.0, 0, 0, 0, 0, 0, false),
+        Track03EntryAdmission::Allowed
+    );
+    assert_eq!(
+        t3.admit_entry_order_split(1_000, 100.0, Some(0.0), 100.0, 1, 0, 1, 0, 1, false),
+        Track03EntryAdmission::BlockedQuota
+    );
+    t3.record_tick_dispatches(1_000, 1, 0, 0);
+    // Next tick at 38/40 with 1 resting opening quote: second opening quote needs 1 + (0 + 1 + 1) = 3 -> 41>40 BLOCKED.
+    assert_eq!(
+        t3.admit_entry_order_split(2_000, 100.0, Some(0.0), 100.0, 0, 0, 1, 0, 1, false),
+        Track03EntryAdmission::BlockedQuota
+    );
+    // Even if b0 fills and exits via exempt ReduceOnlyIoc -> 39/40 <= 40, strictly quota-feasible!
+    t3.record_tick_dispatches(3_000, 0, 0, 1);
+    let r3 = t3.snapshot(0.0, 0.0);
+    assert_eq!(r3.quota_feasible, Some(true));
+    assert_eq!(r3.create_budget_overflow_dispatches, 0);
 }

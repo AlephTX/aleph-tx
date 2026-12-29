@@ -249,9 +249,32 @@ fn track03_housekeeping_respects_hard_429_cooldown_and_flushes_after_expiry() {
         .unwrap();
     assert!(s.report().capacity.hard_429_triggers >= 1);
 
-    // During cooldown [t0+100, t0+10_100), housekeeping marks AAPL's 2 opening quotes deferred.
+    // During cooldown [t0+100, t0+10_100), housekeeping marks AAPL's 2 opening quotes deferred
+    // ONCE and repeated 100ms sweeps must NOT inflate hard_429_blocked_cancels (P1-3).
     let during_cd = s.on_wall_clock_housekeeping(open_ms - 5_000, day);
     assert_eq!(during_cd, 0);
+    let blocked_after_first = s.report().capacity.hard_429_blocked_cancels;
+    assert_eq!(blocked_after_first, 2);
+    for step in 1..=5_u64 {
+        assert_eq!(
+            s.on_wall_clock_housekeeping(open_ms - 5_000 + step * 100, day),
+            0
+        );
+    }
+    assert_eq!(
+        s.report().capacity.hard_429_blocked_cancels,
+        blocked_after_first,
+        "repeated housekeeping ticks must not inflate hard_429_blocked_cancels for already-deferred quotes"
+    );
+
+    // P1-1: clear_arm_quotes during hard-429 cooldown must ALSO respect cooldown (not bypass it).
+    let triggers_before_barrier = s.report().capacity.hard_429_triggers;
+    s.clear_arm_quotes(1006, open_ms - 4_000);
+    assert_eq!(
+        s.report().capacity.hard_429_triggers,
+        triggers_before_barrier,
+        "barrier cancel during 429 cooldown must not bypass cooldown or bump hard_429_triggers"
+    );
 
     // Once cooldown expires (> t0 + 10_100), housekeeping flushes both deferred AAPL cancels!
     let after_cd = s.on_wall_clock_housekeeping(t0 + 10_200, day);
@@ -259,4 +282,174 @@ fn track03_housekeeping_respects_hard_429_cooldown_and_flushes_after_expiry() {
         after_cd, 2,
         "both deferred AAPL opening cancels must flush after 429 cooldown"
     );
+}
+
+#[test]
+fn track03_housekeeping_activates_arrivals_before_retiring_for_cancel_in_flight_attribution() {
+    let mut cfg = t3_cfg();
+    cfg.session_calendar_mode = Some(SessionCalendarMode::NyseActualHours);
+    cfg.pre_rth_open_cancel_lead_ms = 5_000;
+    cfg.arms[0].maker_activation_delay_ms = Some(200);
+    cfg.arms[0].cancel_delay_ms = 300;
+    cfg.arms[0].queue_ahead_fraction = 0.0;
+    cfg.arms[0].strategy.min_entry_edge_bps = 0.05;
+    cfg.arms[0].strategy.max_book_age_ms = 10_000;
+
+    let open_ms = et_ms(2026, 12, 29, 9, 30);
+    let t_place = open_ms - 5_300; // 09:29:54.700 ET -> active_at = 09:29:54.900 ET
+    let day = utc_day_from_ms(t_place);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    let out = s
+        .on_target_bbo(1006, t_place, t3_touch(99.98, 100.02, 20.0, t_place), day)
+        .unwrap()
+        .unwrap();
+    assert!(out.placed >= 2);
+
+    // Book goes quiet: housekeeping cancels at 09:29:55.000 (due 09:29:55.300) and drains at 09:29:55.300.
+    // Even without an intervening BBO tick, arrival at 09:29:54.900 must activate so retired_resting keeps [54.900, 55.300)!
+    assert!(s.on_wall_clock_housekeeping(open_ms - 5_000, day) >= 2);
+    assert_eq!(s.on_wall_clock_housekeeping(open_ms - 4_700, day), 0);
+
+    // Late-arriving trade print with venue event_ms = 09:29:55.200 (inside cancel-in-flight window) MUST attribute a toxic fill!
+    let filled = s
+        .on_trade_print_at_venue_time(
+            Track03TradePrintInput {
+                symbol_id: 1006,
+                now_ms: open_ms - 4_600,
+                recv_ms: open_ms - 4_600,
+                price: 99.90,
+                size: 10.0,
+                is_buy_aggressor: false,
+                utc_day: day,
+            },
+            open_ms - 4_800, // 09:29:55.200 ET
+        )
+        .unwrap();
+    assert!(
+        filled,
+        "activated quote retired by housekeeping must remain attributable in retired_resting"
+    );
+    assert_eq!(s.report().cancel_in_flight_toxic_fills, 1);
+}
+
+#[test]
+fn track03_barrier_retires_reference_freshness_and_blocks_pending_ioc_on_pre_barrier_touch() {
+    let mut cfg = t3_cfg();
+    cfg.arms[0].allowed_utc_sessions = None;
+    cfg.arms[0].ioc_exit_delay_ms = 300;
+    cfg.arms[0].queue_ahead_fraction = 0.0;
+    cfg.arms[0].strategy.require_fresh_reference = true;
+    cfg.arms[0].strategy.max_book_age_ms = 5_000;
+    cfg.arms[0].strategy.max_inventory_hold_ms = 1_000;
+    cfg.arms[0].strategy.min_entry_edge_bps = 0.05;
+    let t0 = 1_798_500_000_000_u64;
+    let day = utc_day_from_ms(t0);
+    let mut s = Track03ShadowSession::new(cfg, day).unwrap();
+
+    // Fresh reference + target touch at t0 -> places opening quotes and fills bid -> long inventory.
+    assert!(s.on_reference_touch(1006, 7, t0, t3_touch(99.99, 100.01, 20.0, t0)));
+    let out0 = s
+        .on_target_bbo(1006, t0, t3_touch(99.98, 100.02, 20.0, t0), day)
+        .unwrap()
+        .unwrap();
+    assert!(out0.placed >= 2);
+    assert!(
+        s.on_trade_print(Track03TradePrintInput {
+            symbol_id: 1006,
+            now_ms: t0 + 100,
+            recv_ms: t0 + 100,
+            price: 99.97,
+            size: 10.0,
+            is_buy_aggressor: false,
+            utc_day: day,
+        })
+        .unwrap()
+    );
+
+    // At t0 + 1_200 (> max_inventory_hold_ms=1000), queue ReduceOnlyIoc (exec_at_ms = t0 + 1_500).
+    let _ = s
+        .on_target_bbo(
+            1006,
+            t0 + 1_200,
+            t3_touch(99.98, 100.02, 20.0, t0 + 1_200),
+            day,
+        )
+        .unwrap();
+    assert_eq!(s.report().taker_exits, 0);
+
+    // Disconnect barrier on BOTH target and ref at t0 + 1_300!
+    s.clear_arm_quotes(1006, t0 + 1_300);
+    s.retire_reference_barrier(1006, Some(7));
+
+    // Target reconnects at t0 + 1_600 at much lower bid 98.00 (WITHOUT a fresh ref update):
+    // 1. Pending IOC must NOT fill against pre-barrier 99.98 touch (stale_exit_blocks >= 1, taker_exits == 0);
+    // 2. Disconnected ref venue 7 must NOT be treated as fresh -> zero new opening placements!
+    let out_re = s
+        .on_target_bbo(
+            1006,
+            t0 + 1_600,
+            t3_touch(98.00, 98.04, 20.0, t0 + 1_600),
+            day,
+        )
+        .unwrap()
+        .unwrap();
+    let rep = s.report();
+    assert_eq!(
+        rep.taker_exits, 0,
+        "pending IOC must not execute on phantom pre-barrier target touch"
+    );
+    assert!(
+        rep.stale_exit_blocks >= 1,
+        "pre-barrier target touch must trigger stale_exit_blocks"
+    );
+    assert_eq!(
+        out_re.placed, 0,
+        "disconnected reference venue must not anchor new opening quotes under require_fresh_reference"
+    );
+}
+
+#[test]
+fn track03_feed_tracker_rejects_stale_regressed_crossed_and_dedups_refs() {
+    let mut s = Track03ShadowSession::new(t3_cfg(), utc_day_from_ms(1_795_564_800_000)).unwrap();
+    let t = 1_795_564_800_000_u64;
+    let day = utc_day_from_ms(t);
+
+    assert!(s.on_reference_touch(1006, 7, t, t3_touch(99.99, 100.01, 10.0, t)));
+    assert!(!s.on_reference_touch(1006, 7, t + 50, t3_touch(99.99, 100.01, 10.0, t)));
+    assert!(!s.on_reference_touch(1006, 7, t + 6_000, t3_touch(99.99, 100.01, 10.0, t)));
+    assert!(!s.on_reference_touch(1006, 7, t + 6_100, t3_touch(99.99, 100.01, 10.0, t - 10)));
+
+    assert_eq!(
+        s.on_target_bbo(1006, t + 100, t3_touch(99.98, 100.02, 10.0, t + 100), day)
+            .unwrap()
+            .unwrap()
+            .resting_orders,
+        2
+    );
+    assert!(
+        s.on_target_bbo(1006, t + 200, t3_touch(100.05, 100.01, 10.0, t + 200), day)
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.arms[0].scratch_resting.is_empty());
+
+    assert!(
+        s.on_target_bbo(1006, t + 300, t3_touch(99.98, 100.02, 10.0, t + 50), day)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.on_target_bbo(1006, t + 6_500, t3_touch(99.98, 100.02, 10.0, t + 100), day)
+            .unwrap()
+            .is_none()
+    );
+
+    let rep = s.report();
+    assert_eq!(rep.arms[0].ref_feeds[0].stale_book_drops, 1);
+    assert_eq!(rep.arms[0].ref_feeds[0].clock_regression_drops, 1);
+    assert_eq!(rep.arms[0].target_feed.crossed_book_drops, 1);
+    assert_eq!(rep.arms[0].target_feed.clock_regression_drops, 1);
+    assert_eq!(rep.arms[0].target_feed.stale_book_drops, 1);
+    assert_eq!(rep.venue_feed_health.len(), 2);
 }

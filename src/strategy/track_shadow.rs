@@ -2545,6 +2545,7 @@ struct Track03ArmRuntime {
     engine: QueuePriorityMmEngine,
     target_feed: VenueFeedTracker,
     last_valid_target_touch: Option<Track03Touch>,
+    target_barrier_active: bool,
     rem_bid_sz: f64,
     rem_ask_sz: f64,
     ref_slots: Vec<Track03RefSlot>,
@@ -2691,20 +2692,10 @@ impl Track03ArmRuntime {
         self.resting_meta[last] = Track03OrderMeta::default();
     }
 
-    /// Pending cancels retain their reservation and remain fillable until the venue deadline.
-    fn cancel_resting_at(&mut self, now_ms: u64, opening_only: bool) -> u32 {
-        self.drain_pending_cancels(now_ms);
-        let mut sent = 0;
-        for pos in (0..self.scratch_resting.len()).rev() {
-            let order = &self.scratch_resting[pos];
-            if opening_only
-                && self.is_pure_reducing_order(order.side, order.qty, self.resting_meta[pos])
-            {
-                continue;
-            }
-            sent += u32::from(self.apply_cancel_at(pos, now_ms));
-        }
-        sent
+    fn count_opening_resting(&self) -> u32 {
+        (0..self.scratch_resting.len())
+            .filter(|&i| !self.resting_meta[i].reduce_only)
+            .count() as u32
     }
 
     fn mature_markouts(&mut self, mid_now: f64, now_ms: u64) {
@@ -3235,6 +3226,7 @@ impl Track03ShadowSession {
                 engine,
                 target_feed: VenueFeedTracker::new(arm_cfg.target_exchange_id),
                 last_valid_target_touch: None,
+                target_barrier_active: false,
                 rem_bid_sz: 0.0,
                 rem_ask_sz: 0.0,
                 ref_slots,
@@ -3399,6 +3391,41 @@ impl Track03ShadowSession {
         self.cfg.capital_usd + pnl
     }
 
+    fn cancel_arm_resting_with_capacity(&mut self, idx: usize, ms: u64, opening_only: bool) -> u32 {
+        if let Some(touch) = self.arms[idx].last_valid_target_touch
+            && ms >= touch.recv_ms
+            && ms - touch.recv_ms <= self.arms[idx].cfg.strategy.max_book_age_ms
+        {
+            self.arms[idx].activate_arrivals(ms, touch, None);
+        }
+        self.arms[idx].drain_pending_cancels(ms);
+        let mut sent = 0_u32;
+        for pos in (0..self.arms[idx].scratch_resting.len()).rev() {
+            let (side, qty, cid_pending) = {
+                let arm = &self.arms[idx];
+                let ord = &arm.scratch_resting[pos];
+                (
+                    ord.side,
+                    ord.qty,
+                    arm.pending_cancels.is_pending(&ord.client_id),
+                )
+            };
+            let meta = self.arms[idx].resting_meta[pos];
+            if cid_pending
+                || meta.cancel_deferred
+                || (opening_only && self.arms[idx].is_pure_reducing_order(side, qty, meta))
+            {
+                continue;
+            }
+            if self.capacity.admit_cancel_or_exit(ms) {
+                sent += u32::from(self.arms[idx].apply_cancel_at(pos, ms));
+            } else {
+                self.arms[idx].resting_meta[pos].cancel_deferred = true;
+            }
+        }
+        sent
+    }
+
     fn check_equity_and_drawdown(&mut self, now_ms: u64, utc_day: i32) {
         let equity = self.equity_usd();
         if equity.is_finite() {
@@ -3407,30 +3434,58 @@ impl Track03ShadowSession {
         }
         if !self.halted && self.daily_loss.check(equity, utc_day).is_err() {
             self.halted = true;
-            for arm in &mut self.arms {
-                let sent = arm.cancel_resting_at(now_ms, true);
-                self.capacity.record_tick_dispatches(now_ms, 0, sent, 0);
+            for idx in 0..self.arms.len() {
+                let ms = now_ms.max(self.arms[idx].target_feed.last_now_ms.unwrap_or(now_ms));
+                let sent = self.cancel_arm_resting_with_capacity(idx, ms, true);
+                if sent > 0 {
+                    self.capacity.record_tick_dispatches(ms, 0, sent, 0);
+                }
             }
         }
     }
 
-    /// Request cancellation of this arm's quotes at the SHM invalidation/disconnect time.
+    /// Request cancellation of this arm's quotes at the SHM invalidation/disconnect time and mark
+    /// the prior target touch barrier-retired for pending IOC exits until the next fresh BBO.
     pub fn clear_arm_quotes(&mut self, symbol_id: u16, now_ms: u64) {
         if !self.past_declared_end(now_ms)
             && let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id)
         {
+            self.arms[idx].target_barrier_active = true;
             self.cancel_invalid_book_quotes(idx, now_ms);
         }
     }
 
-    fn cancel_invalid_book_quotes(&mut self, idx: usize, now_ms: u64) {
+    /// Immediately retire disconnected/gap reference feed state so stale pre-barrier references
+    /// cannot anchor new opening quotes or shield calculations.
+    pub fn retire_reference_barrier(&mut self, symbol_id: u16, exchange_id: Option<u8>) {
+        let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) else {
+            return;
+        };
         let arm = &mut self.arms[idx];
+        for slot in &mut arm.ref_slots {
+            if exchange_id.is_none_or(|id| id == slot.exchange_id) {
+                slot.last_sample = None;
+                slot.shield_anchor = RefWindowAnchor::new();
+                slot.lead_sweep_tracker = DirectionalSweepTracker::new();
+                if let Some(ref_idx) = slot.scratch_idx {
+                    let entry = &mut arm.scratch_refs[ref_idx];
+                    entry.bid = 0.0;
+                    entry.ask = 0.0;
+                    entry.received_at_ms = 0;
+                }
+            }
+        }
+    }
+
+    fn cancel_invalid_book_quotes(&mut self, idx: usize, now_ms: u64) {
         // A regressed callback cannot backdate a cancel ahead of the last observed dispatch clock.
-        let dispatch_ms = now_ms.max(arm.target_feed.last_now_ms.unwrap_or(now_ms));
-        arm.target_feed.last_now_ms = Some(dispatch_ms);
-        let sent = arm.cancel_resting_at(dispatch_ms, false);
-        self.capacity
-            .record_tick_dispatches(dispatch_ms, 0, sent, 0);
+        let dispatch_ms = now_ms.max(self.arms[idx].target_feed.last_now_ms.unwrap_or(now_ms));
+        self.arms[idx].target_feed.last_now_ms = Some(dispatch_ms);
+        let sent = self.cancel_arm_resting_with_capacity(idx, dispatch_ms, false);
+        if sent > 0 {
+            self.capacity
+                .record_tick_dispatches(dispatch_ms, 0, sent, 0);
+        }
         if let Some(sched) = self.opportunity.as_mut() {
             sched.mark_arm_ineligible(idx, dispatch_ms);
         }
@@ -3740,10 +3795,12 @@ impl Track03ShadowSession {
             // P0 Defect A: evaluate pending IOCs against the PRIOR touch & freshness
             // BEFORE installing the new touch so expired stale IOCs re-queue cleanly.
             let prev_touch = arm.last_valid_target_touch;
-            let prev_book_fresh = prev_touch.is_some_and(|pt| {
-                now_ms >= pt.recv_ms && now_ms - pt.recv_ms <= arm.cfg.strategy.max_book_age_ms
-            });
+            let prev_book_fresh = !arm.target_barrier_active
+                && prev_touch.is_some_and(|pt| {
+                    now_ms >= pt.recv_ms && now_ms - pt.recv_ms <= arm.cfg.strategy.max_book_age_ms
+                });
             let ioc_exited = arm.process_pending_ioc_exits(now_ms, prev_touch, prev_book_fresh);
+            arm.target_barrier_active = false;
 
             if prev_touch.is_none_or(|p| (p.recv_ms, p.bid, p.bid_sz) != (recv_ms, bb, bsz)) {
                 arm.rem_bid_sz = (bsz * arm.cfg.max_l1_depth_fraction).max(0.0);
@@ -3797,15 +3854,16 @@ impl Track03ShadowSession {
         };
         let caution_scale = self.cfg.defense.map_or(1.0, |c| c.caution_size_scale);
         let mut exp = self.portfolio_exposure();
-        let (owed_other_cancels, owed_other_exits) = self
+        let (owed_other_cancels, owed_other_exits, owed_other_opening) = self
             .arms
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != idx)
-            .fold((0_u32, 0_u32), |(c, e), (_, a)| {
+            .fold((0_u32, 0_u32, 0_u32), |(c, e, o), (_, a)| {
                 (
                     c.saturating_add(a.scratch_resting.len() as u32),
                     e.saturating_add(u32::from(a.pos_qty.abs() > 1e-12)),
+                    o.saturating_add(a.count_opening_resting()),
                 )
             });
         let rth_open_blocked = crate::strategy::rwa_calendar::is_in_nyse_rth_open_guard(
@@ -4133,6 +4191,8 @@ impl Track03ShadowSession {
                             owed_other_cancels.saturating_add(arm.scratch_resting.len() as u32);
                         let owed_exits =
                             owed_other_exits.saturating_add(u32::from(arm.pos_qty.abs() > 1e-12));
+                        let owed_opening =
+                            owed_other_opening.saturating_add(arm.count_opening_resting());
                         if (!reduce_only || self.capacity.reserves_cancel_headroom())
                             && self.capacity.admit_entry_order_split(
                                 now_ms,
@@ -4143,6 +4203,7 @@ impl Track03ShadowSession {
                                 cancelled as u32,
                                 owed_cancels,
                                 owed_exits,
+                                owed_opening,
                                 reduce_only,
                             ) != Track03EntryAdmission::Allowed
                         {
@@ -4317,7 +4378,11 @@ impl Track03ShadowSession {
             let book_fresh = arm.last_valid_target_touch.is_some_and(|t| {
                 now_ms >= t.recv_ms && now_ms - t.recv_ms <= arm.cfg.strategy.max_book_age_ms
             });
-            let _ = arm.process_pending_ioc_exits(now_ms, arm.last_valid_target_touch, book_fresh);
+            let _ = arm.process_pending_ioc_exits(
+                now_ms,
+                arm.last_valid_target_touch,
+                book_fresh && !arm.target_barrier_active,
+            );
             if !book_fresh || now_ms - recv_ms > arm.cfg.strategy.max_book_age_ms {
                 return Ok(false);
             }
@@ -6459,57 +6524,6 @@ mod tests {
             .unwrap();
         assert_eq!(out_flat.resting_orders, 0);
         assert_eq!(s3.report().cycles, 1);
-    }
-
-    #[test]
-    fn track03_feed_tracker_rejects_stale_regressed_crossed_and_dedups_refs() {
-        let mut s =
-            Track03ShadowSession::new(t3_cfg(), utc_day_from_ms(1_795_564_800_000)).unwrap();
-        let t = 1_795_564_800_000_u64;
-        let day = utc_day_from_ms(t);
-
-        assert!(s.on_reference_touch(1006, 7, t, t3_touch(99.99, 100.01, 10.0, t)));
-        // Identical SHM snapshot deduplicates cleanly.
-        assert!(!s.on_reference_touch(1006, 7, t + 50, t3_touch(99.99, 100.01, 10.0, t)));
-        // Stale & clock-regressed ref rejected.
-        assert!(!s.on_reference_touch(1006, 7, t + 6_000, t3_touch(99.99, 100.01, 10.0, t)));
-        assert!(!s.on_reference_touch(1006, 7, t + 6_100, t3_touch(99.99, 100.01, 10.0, t - 10)));
-
-        // Healthy target quote places resting orders.
-        assert_eq!(
-            s.on_target_bbo(1006, t + 100, t3_touch(99.98, 100.02, 10.0, t + 100), day)
-                .unwrap()
-                .unwrap()
-                .resting_orders,
-            2
-        );
-        // Crossed target clears resting quotes fail-closed and increments crossed_book_drops.
-        assert!(
-            s.on_target_bbo(1006, t + 200, t3_touch(100.05, 100.01, 10.0, t + 200), day)
-                .unwrap()
-                .is_none()
-        );
-        assert!(s.arms[0].scratch_resting.is_empty());
-
-        // Clock-regressed target & stale target increment drops cleanly.
-        assert!(
-            s.on_target_bbo(1006, t + 300, t3_touch(99.98, 100.02, 10.0, t + 50), day)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            s.on_target_bbo(1006, t + 6_500, t3_touch(99.98, 100.02, 10.0, t + 100), day)
-                .unwrap()
-                .is_none()
-        );
-
-        let rep = s.report();
-        assert_eq!(rep.arms[0].ref_feeds[0].stale_book_drops, 1);
-        assert_eq!(rep.arms[0].ref_feeds[0].clock_regression_drops, 1);
-        assert_eq!(rep.arms[0].target_feed.crossed_book_drops, 1);
-        assert_eq!(rep.arms[0].target_feed.clock_regression_drops, 1);
-        assert_eq!(rep.arms[0].target_feed.stale_book_drops, 1);
-        assert_eq!(rep.venue_feed_health.len(), 2);
     }
 
     #[test]

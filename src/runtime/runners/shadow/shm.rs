@@ -1,6 +1,6 @@
 use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_slot, load_toml, read_shm_slots};
 use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_current_thread_core};
-use crate::shm_reader::ShmReader;
+use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::track_shadow::{
     LeadLagTouch, MakerTouch, Track01BboConfirmInput, Track01ShadowConfig, Track01ShadowSession,
     Track02MakerBboCrossInput, Track02ShadowConfig, Track02ShadowSession, Track03ShadowConfig,
@@ -406,7 +406,11 @@ fn shm_track03<C: Clock>(
         && clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns
     {
         let mut progressed = false;
-        while let Some(symbol_id) = reader.try_poll() {
+        let mut polled = 0_usize;
+        while polled < NUM_SYMBOLS
+            && let Some(symbol_id) = reader.try_poll()
+        {
+            polled += 1;
             let Some((tgt_exch, ref_exchs)) = routes.get(&symbol_id) else {
                 continue;
             };
