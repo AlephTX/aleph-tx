@@ -1,12 +1,11 @@
 //! Optional read-only [`LighterPublicTradeStream`] feed adapter for `lighter_queue_mm`.
 
 use super::super::config::LighterQueueMmConfig;
-use super::super::oms::{LighterQueueOms, OmsCommand};
+use super::super::oms::{LighterQueueOms, OmsCommand, TargetBookPoll};
 use super::super::resolve_lighter_domain;
 use crate::exchanges::lighter::public_trades_ws::{
     LighterPublicTradeEvent, LighterPublicTradeStream, LighterPublicTradeStreamConfig,
 };
-use crate::strategy::queue_priority_mm::VenueBookUpdate;
 use anyhow::Result;
 
 /// Non-blocking public trade feed driving target-only TFI & fail-closed barriers in `lighter_queue`.
@@ -49,7 +48,7 @@ impl LighterQueuePublicTradeFeed {
     pub(super) fn drain_into_oms(
         &mut self,
         oms: &mut LighterQueueOms,
-        fresh_target_book: Option<&VenueBookUpdate>,
+        target_poll: &TargetBookPoll,
         now_ms: u64,
     ) -> Vec<OmsCommand> {
         let Some(ref stream) = self.stream else {
@@ -75,7 +74,7 @@ impl LighterQueuePublicTradeFeed {
                             p.is_buy_aggressor,
                             p.received_at_ms,
                             now_ms,
-                            fresh_target_book,
+                            target_poll,
                         );
                     }
                 }
@@ -233,13 +232,14 @@ mod tests {
                 source_ms: Some(now),
                 ..book.clone()
             };
-            let cmds = feed.drain_into_oms(&mut oms, Some(&live_book), now);
+            let poll = TargetBookPoll::Valid(live_book.clone());
+            let cmds = feed.drain_into_oms(&mut oms, &poll, now);
             if !saw_print && oms.counters.public_trade_prints == 1 {
                 saw_print = true;
                 assert!(!feed.blocks_new_entries());
                 assert_eq!(oms.counters.shield_cancels, 0);
                 let _ = oms.evaluate_tick(
-                    crate::runtime::runners::lighter_queue::oms::TargetBookPoll::Valid(live_book),
+                    TargetBookPoll::Valid(live_book),
                     now,
                     false,
                     0.0,
@@ -251,13 +251,11 @@ mod tests {
             if !cmds.is_empty() {
                 barrier_cmds = cmds;
                 let _ = oms.evaluate_tick(
-                    crate::runtime::runners::lighter_queue::oms::TargetBookPoll::Valid(
-                        VenueBookUpdate {
-                            received_at_ms: now,
-                            source_ms: Some(now),
-                            ..book.clone()
-                        },
-                    ),
+                    TargetBookPoll::Valid(VenueBookUpdate {
+                        received_at_ms: now,
+                        source_ms: Some(now),
+                        ..book.clone()
+                    }),
                     now,
                     true,
                     0.0,
@@ -296,5 +294,116 @@ mod tests {
 
         drop(feed);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn stale_or_crossed_target_book_never_arms_false_sweep_cooldown() {
+        let mut cfg = sample_cfg(None);
+        cfg.arm.strategy.require_fresh_reference = false;
+        cfg.arm.strategy.sweep_cooldown_ms = 5_000;
+        cfg.arm.strategy.sweep_print_pull_ratio = 0.5;
+        cfg.arm.strategy.sweep_min_notional_usd = 10.0;
+        cfg.arm.strategy.tfi_skew_bps = 0.0;
+        let mut oms = LighterQueueOms::new(
+            cfg.arm.clone(),
+            cfg.max_price_band_bps,
+            cfg.max_venue_clock_skew_ms,
+            cfg.defense,
+        )
+        .unwrap();
+        let t0 = 1_800_000_000_000_u64;
+        // Seed last_target_book at t0 with ask=100.04.
+        let book0 = VenueBookUpdate {
+            bids: vec![(100.00, 10.0)],
+            asks: vec![(100.04, 10.0)],
+            received_at_ms: t0,
+            source_ms: Some(t0),
+        };
+        let _ = oms.evaluate_tick(TargetBookPoll::Valid(book0), t0, false, 0.0, false, false);
+        // 1. On InvalidOrCrossed poll, a trade through 100.04 (100.50) must NOT use cached
+        //    last_target_book to arm ask_sweep_until_ms.
+        assert!(oms.on_target_trade_print(
+            100.50,
+            5.0,
+            true,
+            t0 + 50,
+            t0 + 50,
+            &TargetBookPoll::InvalidOrCrossed,
+        ));
+        // 2. On stale Valid(b) poll (age 6_100ms > max_book_age_ms 5_000ms), trade through 100.04
+        //    must also NOT arm ask_sweep_until_ms.
+        let stale_book = VenueBookUpdate {
+            bids: vec![(100.00, 10.0)],
+            asks: vec![(100.04, 10.0)],
+            received_at_ms: t0 - 6_000,
+            source_ms: Some(t0 - 6_000),
+        };
+        assert!(oms.on_target_trade_print(
+            100.50,
+            5.0,
+            true,
+            t0 + 100,
+            t0 + 100,
+            &TargetBookPoll::Valid(stale_book),
+        ));
+        // Verify engine still quotes the ask cleanly at t0 + 150 (ask_sweep_until_ms == 0).
+        let fresh1 = VenueBookUpdate {
+            bids: vec![(100.00, 10.0)],
+            asks: vec![(100.04, 10.0)],
+            received_at_ms: t0 + 150,
+            source_ms: Some(t0 + 150),
+        };
+        let cmds_no_sweep = oms.evaluate_tick(
+            TargetBookPoll::Valid(fresh1.clone()),
+            t0 + 150,
+            false,
+            0.0,
+            false,
+            false,
+        );
+        assert!(
+            cmds_no_sweep.iter().any(|c| matches!(
+                c,
+                OmsCommand::PlaceAlo {
+                    side: QuoteSide::Ask,
+                    ..
+                }
+            )),
+            "stale/crossed polls must not arm false ask sweep cooldown: {cmds_no_sweep:?}"
+        );
+        // 3. Positive control: the exact same print against a FRESH Valid target book DOES arm
+        //    ask_sweep_until_ms and suppresses Ask quoting on the next tick.
+        assert!(oms.on_target_trade_print(
+            100.50,
+            5.0,
+            true,
+            t0 + 200,
+            t0 + 200,
+            &TargetBookPoll::Valid(fresh1),
+        ));
+        let fresh2 = VenueBookUpdate {
+            bids: vec![(100.00, 10.0)],
+            asks: vec![(100.04, 10.0)],
+            received_at_ms: t0 + 250,
+            source_ms: Some(t0 + 250),
+        };
+        let cmds_swept = oms.evaluate_tick(
+            TargetBookPoll::Valid(fresh2),
+            t0 + 250,
+            false,
+            0.0,
+            false,
+            false,
+        );
+        assert!(
+            !cmds_swept.iter().any(|c| matches!(
+                c,
+                OmsCommand::PlaceAlo {
+                    side: QuoteSide::Ask,
+                    ..
+                }
+            )),
+            "fresh valid target book must arm ask sweep cooldown: {cmds_swept:?}"
+        );
     }
 }

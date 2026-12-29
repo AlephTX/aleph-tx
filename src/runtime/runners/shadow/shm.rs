@@ -495,6 +495,14 @@ fn shm_track03<C: Clock>(
 ) -> Result<ShadowOutput> {
     let cfg: Track03ShadowConfig = load_toml(config_path)?;
     cfg.validate()?;
+    for arm in &cfg.arms {
+        anyhow::ensure!(
+            !arm.lead_cancel_shield
+                .is_some_and(|s| s.require_sweep_surge),
+            "arm '{}' lead_cancel_shield.require_sweep_surge is unsupported in live SHM mode (no live reference-venue trade feed)",
+            arm.symbol
+        );
+    }
     let mut trade_feeds = shm_public_trades::Track03ShmTradeFeeds::open(&cfg)?;
     let mut session = Track03ShadowSession::new(cfg, init_day)?;
     session.set_fill_evidence_mode(if trade_feeds.is_active() {

@@ -361,3 +361,153 @@ async fn stream_emits_channel_lagged_barrier_and_recovers_with_fresh_ready() {
     drop(stream);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn top_level_error_binary_invalid_utf8_cross_market_dedup_and_stale_timeout_drop() {
+    // 1. Top-level "error" object without type="error" fails closed as VenueError, and
+    //    (market_id, trade_id) dedup never collides across distinct markets.
+    let subscribed: BTreeSet<i64> = [11, 13].into_iter().collect();
+    let mut acked: BTreeSet<i64> = [11, 13].into_iter().collect();
+    let mut ready = true;
+    let mut dedup = TradeDedup::new(64);
+    let now_ms = 1_800_000_000_000_u64;
+
+    let top_err = json!({"error": {"code": 23000, "message": "rate limit"}}).to_string();
+    assert_eq!(
+        parse_public_trade_frame(
+            &top_err,
+            &subscribed,
+            &mut acked,
+            &mut ready,
+            &mut dedup,
+            now_ms
+        ),
+        Err(FrameProtocolError::VenueError)
+    );
+    let m11 = json!({
+        "type": "update/trade",
+        "channel": "trade:11",
+        "trades": [{"trade_id": 7, "market_id": 11, "timestamp": now_ms, "price": "100.0", "size": "1.0", "is_maker_ask": true}]
+    })
+    .to_string();
+    let m13 = json!({
+        "type": "update/trade",
+        "channel": "trade:13",
+        "trades": [{"trade_id": 7, "market_id": 13, "timestamp": now_ms, "price": "200.0", "size": "1.0", "is_maker_ask": false}]
+    })
+    .to_string();
+    assert!(matches!(
+        parse_public_trade_frame(&m11, &subscribed, &mut acked, &mut ready, &mut dedup, now_ms),
+        Ok(ParsedTradeFrame::Processed { prints, .. }) if prints.len() == 1 && prints[0].market_id == 11
+    ));
+    assert!(matches!(
+        parse_public_trade_frame(&m13, &subscribed, &mut acked, &mut ready, &mut dedup, now_ms),
+        Ok(ParsedTradeFrame::Processed { prints, .. }) if prints.len() == 1 && prints[0].market_id == 13
+    ));
+
+    // 2. Invalid UTF-8 Binary frame triggers ProtocolError barrier; subsequent silent connection
+    //    triggers StaleTimeout barrier promptly, and Drop completes promptly without hanging.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/stream", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        // Attempt 1: send subscribed/trade then invalid UTF-8 binary frame -> ProtocolError barrier.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        let _ = ws1.next().await;
+        ws1.send(Message::Text(
+            json!({"type": "subscribed/trade", "channel": "trade:11", "trades": []})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws1.send(Message::Binary(vec![0xff, 0xfe].into()))
+            .await
+            .unwrap();
+        let _ = ws1.next().await;
+
+        // Attempt 2: accept, send subscribed/trade, then go completely silent (ignore pings) -> StaleTimeout.
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        let _ = ws2.next().await;
+        ws2.send(Message::Text(
+            json!({"type": "subscribed/trade", "channel": "trade:11", "trades": []})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let mut cfg = LighterPublicTradeStreamConfig::for_domain(
+        LighterDomain::RobinhoodMainnet,
+        Some(&url),
+        vec![11],
+    )
+    .unwrap();
+    cfg.ping_interval = Duration::from_millis(30);
+    cfg.stale_timeout = Some(Duration::from_millis(120));
+    cfg.reconnect_backoff = ReconnectBackoff::with_limits(
+        Duration::from_millis(20),
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+    );
+    let stream = LighterPublicTradeStream::spawn(cfg).unwrap();
+
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        stream.drain_into(&mut events);
+        let saw_proto = events.iter().any(|e| {
+            matches!(
+                e,
+                LighterPublicTradeEvent::StreamBarrier {
+                    reason: TradeStreamBarrierReason::ProtocolError,
+                    ..
+                }
+            )
+        });
+        let saw_stale = events.iter().any(|e| {
+            matches!(
+                e,
+                LighterPublicTradeEvent::StreamBarrier {
+                    reason: TradeStreamBarrierReason::StaleTimeout,
+                    ..
+                }
+            )
+        });
+        if saw_proto && saw_stale {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LighterPublicTradeEvent::StreamBarrier {
+                reason: TradeStreamBarrierReason::ProtocolError,
+                ..
+            }
+        )),
+        "invalid UTF-8 binary frame must trigger ProtocolError barrier: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LighterPublicTradeEvent::StreamBarrier {
+                reason: TradeStreamBarrierReason::StaleTimeout,
+                ..
+            }
+        )),
+        "silent connection must trigger StaleTimeout barrier promptly: {events:?}"
+    );
+
+    let t_drop = std::time::Instant::now();
+    drop(stream);
+    assert!(
+        t_drop.elapsed() < Duration::from_secs(1),
+        "Drop must never hang waiting on a stalled socket"
+    );
+    srv.abort();
+}

@@ -10,6 +10,9 @@ use crate::strategy::queue_priority_mm::FastTradePrint;
 impl LighterQueueOms {
     /// Feed a validated Lighter target-venue public trade print into `QueuePriorityMmEngine`
     /// target TFI and sweep protection (never into lead-venue cancel shields).
+    ///
+    /// Sweep comparison only runs against a fresh, valid, non-crossed target book; `InvalidOrCrossed`
+    /// and stale books pass `None` so stale BBOs can never arm false sweep-pull cooldowns.
     pub fn on_target_trade_print(
         &mut self,
         price: f64,
@@ -17,7 +20,7 @@ impl LighterQueueOms {
         is_buy_aggressor: bool,
         recv_ms: u64,
         now_ms: u64,
-        fresh_target_book: Option<&VenueBookUpdate>,
+        target_poll: &TargetBookPoll,
     ) -> bool {
         if !(price.is_finite() && price > 0.0 && size.is_finite() && size > 0.0)
             || recv_ms == 0
@@ -31,7 +34,16 @@ impl LighterQueueOms {
         } else {
             QuoteSide::Ask
         };
-        let book_ref = fresh_target_book.or(self.last_target_book.as_ref());
+        let is_fresh_book = |b: &VenueBookUpdate| {
+            b.is_valid()
+                && b.received_at_ms <= now_ms.saturating_add(self.max_venue_clock_skew_ms)
+                && now_ms.saturating_sub(b.received_at_ms) <= self.arm.strategy.max_book_age_ms
+        };
+        let book_ref = match target_poll {
+            TargetBookPoll::InvalidOrCrossed => None,
+            TargetBookPoll::Valid(b) => is_fresh_book(b).then_some(b),
+            TargetBookPoll::Empty => self.last_target_book.as_ref().filter(|b| is_fresh_book(b)),
+        };
         self.engine.on_trade_print(
             FastTradePrint {
                 taker_side,

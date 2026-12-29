@@ -3468,6 +3468,17 @@ impl Track03ShadowSession {
         }
     }
 
+    /// Fail-closed barrier for a target-venue public trade stream disconnect/lag/protocol fault:
+    /// retires resting quotes and clears stale target TFI EWMA and sweep-tracker state.
+    pub fn on_target_trade_stream_barrier(&mut self, symbol_id: u16, now_ms: u64) {
+        self.clear_arm_quotes(symbol_id, now_ms);
+        if let Some(&idx) = self.arm_by_symbol_id.get(&symbol_id) {
+            let arm = &mut self.arms[idx];
+            arm.engine.reset_tfi();
+            arm.sweep_tracker = DirectionalSweepTracker::new();
+        }
+    }
+
     /// Immediately retire disconnected/gap reference feed state so stale pre-barrier references
     /// cannot anchor new opening quotes or shield calculations.
     pub fn retire_reference_barrier(&mut self, symbol_id: u16, exchange_id: Option<u8>) {

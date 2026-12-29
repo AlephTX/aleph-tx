@@ -271,11 +271,7 @@ pub fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<serde_json::
             &mut last_depth_recv_ms,
             now_ms,
         );
-        let fresh_book = match &target {
-            TargetBookPoll::Valid(b) => Some(b),
-            _ => None,
-        };
-        shield_cmds.extend(public_trades.drain_into_oms(&mut oms, fresh_book, now_ms));
+        shield_cmds.extend(public_trades.drain_into_oms(&mut oms, &target, now_ms));
         shadow_cancels += shield_cmds.len() as u64;
         let cmds = oms.evaluate_tick(
             target,
@@ -347,11 +343,7 @@ impl TickSource for ShmTickSource {
             &mut self.last_depth_recv_ms,
             now_ms,
         );
-        let fresh_book = match &target {
-            TargetBookPoll::Valid(b) => Some(b),
-            _ => None,
-        };
-        shield_cmds.extend(self.public_trades.drain_into_oms(oms, fresh_book, now_ms));
+        shield_cmds.extend(self.public_trades.drain_into_oms(oms, &target, now_ms));
         (target, shield_cmds)
     }
 

@@ -20,15 +20,23 @@
 //!   timeout, subscription ack timeout, protocol error, or bounded-queue lag overflow (forcing a
 //!   clean reconnect on lag so consumers never deadlock waiting for `Ready`).
 
+#[path = "public_trades_ws_codec.rs"]
+mod codec;
+
 use super::trading::LighterDomain;
 use super::valid_market_id;
 use super::ws_codec::{LighterWsEndpoint, resolve_lighter_ws_url};
 use crate::transport::ReconnectBackoff;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+pub(crate) use codec::{
+    FrameProtocolError, ParsedTradeFrame, TradeDedup, parse_public_trade_frame,
+};
+#[cfg(not(test))]
+use codec::{ParsedTradeFrame, TradeDedup, parse_public_trade_frame};
 use futures::{SinkExt, StreamExt};
-use serde::Deserialize;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -42,10 +50,8 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_STALE_PING_MULTIPLIER: u32 = 3;
-const EPOCH_SECS_MIN: i64 = 1_000_000_000;
-const EPOCH_SECS_MAX: i64 = 10_000_000_000;
-const EPOCH_MS_MIN: i64 = 1_000_000_000_000;
-const EPOCH_MS_MAX: i64 = 10_000_000_000_000;
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Configuration for a read-only [`LighterPublicTradeStream`].
 #[derive(Debug, Clone)]
@@ -337,218 +343,47 @@ impl Drop for LighterPublicTradeStream {
     }
 }
 
-pub(crate) struct TradeDedup {
-    seen: HashSet<i64>,
-    order: VecDeque<i64>,
-    cap: usize,
+fn emit_barrier(queue: &TradeEventQueue, reason: TradeStreamBarrierReason) {
+    let _ = queue.push_event(LighterPublicTradeEvent::StreamBarrier {
+        market_id: None,
+        reason,
+        observed_at_ms: SystemClock.now_unix_ms(),
+    });
 }
 
-impl TradeDedup {
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            seen: HashSet::with_capacity(cap.min(1_024)),
-            order: VecDeque::with_capacity(cap.min(1_024)),
-            cap: cap.max(1),
+enum SendOutcome {
+    Sent,
+    Failed,
+    Stopped,
+}
+
+async fn send_ws_bounded<S, E>(
+    sink: &mut S,
+    msg: Message,
+    stop_rx: &mut oneshot::Receiver<()>,
+) -> SendOutcome
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = &mut *stop_rx => SendOutcome::Stopped,
+        res = tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, sink.send(msg)) => match res {
+            Ok(Ok(())) => SendOutcome::Sent,
+            _ => SendOutcome::Failed,
         }
     }
+}
 
-    pub(crate) fn insert_if_new(&mut self, trade_id: i64) -> bool {
-        if trade_id <= 0 || !self.seen.insert(trade_id) {
-            return false;
-        }
-        self.order.push_back(trade_id);
-        while self.order.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
-        true
+async fn close_quietly<S, E>(sink: &mut S, stop_rx: &mut oneshot::Receiver<()>)
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = &mut *stop_rx => {}
+        _ = tokio::time::timeout(DEFAULT_CLOSE_TIMEOUT, sink.close()) => {}
     }
-}
-
-pub(crate) fn normalize_trade_channel(raw: &str) -> String {
-    raw.trim().replace(':', "/")
-}
-
-fn parse_trade_channel_market(raw_channel: &str) -> Option<i64> {
-    let norm = normalize_trade_channel(raw_channel);
-    let id = norm.strip_prefix("trade/")?.parse::<i64>().ok()?;
-    valid_market_id(id).then_some(id)
-}
-
-fn parse_positive_f64_value(val: &serde_json::Value) -> Option<f64> {
-    let parsed = match val {
-        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
-        serde_json::Value::Number(n) => n.as_f64()?,
-        _ => return None,
-    };
-    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
-}
-
-fn parse_trade_id_value(val: &serde_json::Value) -> Option<i64> {
-    let id = match val {
-        serde_json::Value::Number(n) => n.as_i64()?,
-        serde_json::Value::String(s) => s.trim().parse::<i64>().ok()?,
-        _ => return None,
-    };
-    (id > 0).then_some(id)
-}
-
-fn normalize_exchange_ts_ms(raw: Option<i64>) -> Option<u64> {
-    match raw? {
-        v if (EPOCH_MS_MIN..EPOCH_MS_MAX).contains(&v) => Some(v as u64),
-        v if (EPOCH_SECS_MIN..EPOCH_SECS_MAX).contains(&v) => Some((v as u64) * 1_000),
-        _ => None,
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct RawTradeFrame {
-    #[serde(rename = "type", default)]
-    msg_type: String,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    trades: Vec<RawTradeRow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawTradeRow {
-    #[serde(default)]
-    trade_id: serde_json::Value,
-    #[serde(default)]
-    market_id: Option<i64>,
-    #[serde(default)]
-    timestamp: Option<i64>,
-    #[serde(default)]
-    price: serde_json::Value,
-    #[serde(default)]
-    size: serde_json::Value,
-    #[serde(default)]
-    is_maker_ask: Option<bool>,
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum ParsedTradeFrame {
-    Ping,
-    Keepalive,
-    Processed {
-        became_ready: bool,
-        prints: Vec<LighterPublicTrade>,
-        skipped_invalid: u64,
-        duplicates: u64,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FrameProtocolError {
-    InvalidJson,
-    VenueError,
-    UnexpectedChannel,
-    UpdateBeforeSnapshot,
-}
-
-/// Parse one Lighter public WS text frame with strict channel normalization, snapshot dedup
-/// seeding, and fail-closed validation.
-pub(crate) fn parse_public_trade_frame(
-    raw: &str,
-    subscribed: &BTreeSet<i64>,
-    acked: &mut BTreeSet<i64>,
-    ready_emitted: &mut bool,
-    dedup: &mut TradeDedup,
-    received_at_ms: u64,
-) -> std::result::Result<ParsedTradeFrame, FrameProtocolError> {
-    let frame: RawTradeFrame =
-        serde_json::from_str(raw).map_err(|_| FrameProtocolError::InvalidJson)?;
-    match frame.msg_type.as_str() {
-        "ping" => return Ok(ParsedTradeFrame::Ping),
-        "pong" | "connected" => return Ok(ParsedTradeFrame::Keepalive),
-        "error" => return Err(FrameProtocolError::VenueError),
-        _ => {}
-    }
-    let is_snapshot = match frame.msg_type.as_str() {
-        "subscribed/trade" => true,
-        "update/trade" => false,
-        _ => return Ok(ParsedTradeFrame::Keepalive),
-    };
-    let Some(ch_raw) = frame.channel.as_deref() else {
-        return Err(FrameProtocolError::UnexpectedChannel);
-    };
-    let Some(ch_market) = parse_trade_channel_market(ch_raw) else {
-        return Err(FrameProtocolError::UnexpectedChannel);
-    };
-    if !subscribed.contains(&ch_market) {
-        return Err(FrameProtocolError::UnexpectedChannel);
-    }
-
-    if is_snapshot {
-        for row in &frame.trades {
-            if row.market_id == Some(ch_market)
-                && let Some(tid) = parse_trade_id_value(&row.trade_id)
-            {
-                let _ = dedup.insert_if_new(tid);
-            }
-        }
-        acked.insert(ch_market);
-        let became_ready = !*ready_emitted && acked.len() == subscribed.len();
-        if became_ready {
-            *ready_emitted = true;
-        }
-        return Ok(ParsedTradeFrame::Processed {
-            became_ready,
-            prints: Vec::new(),
-            skipped_invalid: 0,
-            duplicates: 0,
-        });
-    }
-
-    if !acked.contains(&ch_market) {
-        return Err(FrameProtocolError::UpdateBeforeSnapshot);
-    }
-
-    let mut prints = Vec::with_capacity(frame.trades.len());
-    let mut skipped_invalid = 0_u64;
-    let mut duplicates = 0_u64;
-    for row in &frame.trades {
-        if row.market_id != Some(ch_market) {
-            skipped_invalid += 1;
-            continue;
-        }
-        let Some(trade_id) = parse_trade_id_value(&row.trade_id) else {
-            skipped_invalid += 1;
-            continue;
-        };
-        let Some(is_maker_ask) = row.is_maker_ask else {
-            skipped_invalid += 1;
-            continue;
-        };
-        let (Some(price), Some(size)) = (
-            parse_positive_f64_value(&row.price),
-            parse_positive_f64_value(&row.size),
-        ) else {
-            skipped_invalid += 1;
-            continue;
-        };
-        if !dedup.insert_if_new(trade_id) {
-            duplicates += 1;
-            continue;
-        }
-        prints.push(LighterPublicTrade {
-            trade_id,
-            market_id: ch_market,
-            price,
-            size,
-            is_buy_aggressor: is_maker_ask,
-            exchange_ts_ms: normalize_exchange_ts_ms(row.timestamp),
-            received_at_ms,
-        });
-    }
-    Ok(ParsedTradeFrame::Processed {
-        became_ready: false,
-        prints,
-        skipped_invalid,
-        duplicates,
-    })
 }
 
 async fn run_worker(
@@ -563,21 +398,9 @@ async fn run_worker(
         if stop_rx.try_recv().is_ok() {
             return;
         }
-        let outcome =
-            run_single_connection(&cfg, &subscribed, &queue, &mut dedup, &mut stop_rx).await;
-        match outcome {
+        match run_single_connection(&cfg, &subscribed, &queue, &mut dedup, &mut stop_rx).await {
             ConnectionExit::Stopped => return,
-            ConnectionExit::Restart {
-                healthy_for,
-                barrier,
-            } => {
-                if let Some(reason) = barrier {
-                    let _ = queue.push_event(LighterPublicTradeEvent::StreamBarrier {
-                        market_id: None,
-                        reason,
-                        observed_at_ms: SystemClock.now_unix_ms(),
-                    });
-                }
+            ConnectionExit::Restart { healthy_for } => {
                 if healthy_for >= backoff.stable_after() {
                     backoff.reset();
                 }
@@ -594,10 +417,7 @@ async fn run_worker(
 
 enum ConnectionExit {
     Stopped,
-    Restart {
-        healthy_for: Duration,
-        barrier: Option<TradeStreamBarrierReason>,
-    },
+    Restart { healthy_for: Duration },
 }
 
 async fn run_single_connection(
@@ -617,9 +437,9 @@ async fn run_single_connection(
         res = connect_fut => match res {
             Ok(Ok((ws, _))) => ws,
             _ => {
+                emit_barrier(queue, TradeStreamBarrierReason::Disconnected);
                 return ConnectionExit::Restart {
                     healthy_for: Duration::ZERO,
-                    barrier: Some(TradeStreamBarrierReason::Disconnected),
                 };
             }
         }
@@ -631,11 +451,15 @@ async fn run_single_connection(
             "channel": format!("trade/{market_id}"),
         })
         .to_string();
-        if sink.send(Message::Text(sub.into())).await.is_err() {
-            return ConnectionExit::Restart {
-                healthy_for: Duration::ZERO,
-                barrier: Some(TradeStreamBarrierReason::Disconnected),
-            };
+        match send_ws_bounded(&mut sink, Message::Text(sub.into()), stop_rx).await {
+            SendOutcome::Sent => {}
+            SendOutcome::Stopped => return ConnectionExit::Stopped,
+            SendOutcome::Failed => {
+                emit_barrier(queue, TradeStreamBarrierReason::Disconnected);
+                return ConnectionExit::Restart {
+                    healthy_for: Duration::ZERO,
+                };
+            }
         }
     }
 
@@ -657,121 +481,172 @@ async fn run_single_connection(
         tokio::select! {
             biased;
             _ = &mut *stop_rx => {
-                let _ = sink.close().await;
+                // Drop socket immediately on stop so Drop::join() never blocks on half-open TCP.
                 return ConnectionExit::Stopped;
             }
             _ = tokio::time::sleep_until(sub_deadline), if !ready_emitted => {
-                let _ = sink.close().await;
-                return ConnectionExit::Restart {
-                    healthy_for,
-                    barrier: Some(TradeStreamBarrierReason::SubscriptionTimeout),
-                };
+                emit_barrier(queue, TradeStreamBarrierReason::SubscriptionTimeout);
+                close_quietly(&mut sink, stop_rx).await;
+                return ConnectionExit::Restart { healthy_for };
             }
             _ = tokio::time::sleep_until(stale_deadline) => {
-                let _ = sink.close().await;
-                return ConnectionExit::Restart {
-                    healthy_for,
-                    barrier: Some(TradeStreamBarrierReason::StaleTimeout),
-                };
+                // Emit barrier immediately and drop the half-open socket without waiting for close.
+                emit_barrier(queue, TradeStreamBarrierReason::StaleTimeout);
+                return ConnectionExit::Restart { healthy_for };
             }
             _ = ping_ticker.tick() => {
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    return ConnectionExit::Restart {
-                        healthy_for,
-                        barrier: Some(TradeStreamBarrierReason::Disconnected),
-                    };
+                match send_ws_bounded(&mut sink, Message::Ping(Vec::new().into()), stop_rx).await {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Stopped => return ConnectionExit::Stopped,
+                    SendOutcome::Failed => {
+                        emit_barrier(queue, TradeStreamBarrierReason::Disconnected);
+                        return ConnectionExit::Restart { healthy_for };
+                    }
                 }
             }
             maybe_msg = stream.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
-                        last_rx = Instant::now();
-                        let rx_ms = SystemClock.now_unix_ms();
-                        match parse_public_trade_frame(
+                        let res = handle_payload(
                             text.as_str(),
                             subscribed,
                             &mut acked,
                             &mut ready_emitted,
+                            &mut ready_since,
+                            &mut last_rx,
                             dedup,
-                            rx_ms,
-                        ) {
-                            Ok(ParsedTradeFrame::Ping) => {
-                                let pong = serde_json::json!({"type": "pong"}).to_string();
-                                if sink.send(Message::Text(pong.into())).await.is_err() {
-                                    return ConnectionExit::Restart {
-                                        healthy_for,
-                                        barrier: Some(TradeStreamBarrierReason::Disconnected),
-                                    };
-                                }
-                            }
-                            Ok(ParsedTradeFrame::Keepalive) => {}
-                            Ok(ParsedTradeFrame::Processed {
-                                became_ready,
-                                prints,
-                                skipped_invalid,
-                                duplicates,
-                            }) => {
-                                queue.record_skipped(skipped_invalid, duplicates);
-                                if became_ready {
-                                    ready_since = Some(Instant::now());
-                                    if queue.push_event(LighterPublicTradeEvent::Ready {
-                                        observed_at_ms: rx_ms,
-                                    }) == PushOutcome::Lagged
-                                    {
-                                        let _ = sink.close().await;
-                                        return ConnectionExit::Restart {
-                                            healthy_for: Duration::ZERO,
-                                            barrier: None,
-                                        };
-                                    }
-                                }
-                                if ready_emitted {
-                                    for p in prints {
-                                        if queue.push_event(LighterPublicTradeEvent::TradePrint(p))
-                                            == PushOutcome::Lagged
-                                        {
-                                            let _ = sink.close().await;
-                                            return ConnectionExit::Restart {
-                                                healthy_for: Duration::ZERO,
-                                                barrier: None,
-                                            };
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                let _ = sink.close().await;
-                                return ConnectionExit::Restart {
-                                    healthy_for,
-                                    barrier: Some(TradeStreamBarrierReason::ProtocolError),
-                                };
-                            }
+                            queue,
+                            &mut sink,
+                            stop_rx,
+                            healthy_for,
+                        )
+                        .await;
+                        if let Some(exit) = res {
+                            return exit;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let Ok(text) = std::str::from_utf8(&bytes) else {
+                            emit_barrier(queue, TradeStreamBarrierReason::ProtocolError);
+                            close_quietly(&mut sink, stop_rx).await;
+                            return ConnectionExit::Restart { healthy_for };
+                        };
+                        let res = handle_payload(
+                            text,
+                            subscribed,
+                            &mut acked,
+                            &mut ready_emitted,
+                            &mut ready_since,
+                            &mut last_rx,
+                            dedup,
+                            queue,
+                            &mut sink,
+                            stop_rx,
+                            healthy_for,
+                        )
+                        .await;
+                        if let Some(exit) = res {
+                            return exit;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last_rx = Instant::now();
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            return ConnectionExit::Restart {
-                                healthy_for,
-                                barrier: Some(TradeStreamBarrierReason::Disconnected),
-                            };
+                        match send_ws_bounded(&mut sink, Message::Pong(payload), stop_rx).await {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Stopped => return ConnectionExit::Stopped,
+                            SendOutcome::Failed => {
+                                emit_barrier(queue, TradeStreamBarrierReason::Disconnected);
+                                return ConnectionExit::Restart { healthy_for };
+                            }
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {
                         last_rx = Instant::now();
                     }
-                    Some(Ok(Message::Binary(_))) => {
-                        last_rx = Instant::now();
-                    }
                     Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                        return ConnectionExit::Restart {
-                            healthy_for,
-                            barrier: Some(TradeStreamBarrierReason::Disconnected),
-                        };
+                        emit_barrier(queue, TradeStreamBarrierReason::Disconnected);
+                        return ConnectionExit::Restart { healthy_for };
                     }
                 }
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_payload<S, E>(
+    payload: &str,
+    subscribed: &BTreeSet<i64>,
+    acked: &mut BTreeSet<i64>,
+    ready_emitted: &mut bool,
+    ready_since: &mut Option<Instant>,
+    last_rx: &mut Instant,
+    dedup: &mut TradeDedup,
+    queue: &TradeEventQueue,
+    sink: &mut S,
+    stop_rx: &mut oneshot::Receiver<()>,
+    healthy_for: Duration,
+) -> Option<ConnectionExit>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+{
+    let rx_ms = SystemClock.now_unix_ms();
+    match parse_public_trade_frame(payload, subscribed, acked, ready_emitted, dedup, rx_ms) {
+        Ok(ParsedTradeFrame::Ping) => {
+            *last_rx = Instant::now();
+            let pong = serde_json::json!({"type": "pong"}).to_string();
+            match send_ws_bounded(sink, Message::Text(pong.into()), stop_rx).await {
+                SendOutcome::Sent => None,
+                SendOutcome::Stopped => Some(ConnectionExit::Stopped),
+                SendOutcome::Failed => {
+                    emit_barrier(queue, TradeStreamBarrierReason::Disconnected);
+                    Some(ConnectionExit::Restart { healthy_for })
+                }
+            }
+        }
+        Ok(ParsedTradeFrame::Keepalive) => {
+            *last_rx = Instant::now();
+            None
+        }
+        Ok(ParsedTradeFrame::Processed {
+            became_ready,
+            prints,
+            skipped_invalid,
+            duplicates,
+        }) => {
+            *last_rx = Instant::now();
+            queue.record_skipped(skipped_invalid, duplicates);
+            if became_ready {
+                *ready_since = Some(Instant::now());
+                if queue.push_event(LighterPublicTradeEvent::Ready {
+                    observed_at_ms: rx_ms,
+                }) == PushOutcome::Lagged
+                {
+                    close_quietly(sink, stop_rx).await;
+                    return Some(ConnectionExit::Restart {
+                        healthy_for: Duration::ZERO,
+                    });
+                }
+            }
+            if *ready_emitted {
+                for p in prints {
+                    if queue.push_event(LighterPublicTradeEvent::TradePrint(p))
+                        == PushOutcome::Lagged
+                    {
+                        close_quietly(sink, stop_rx).await;
+                        return Some(ConnectionExit::Restart {
+                            healthy_for: Duration::ZERO,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        Err(_) => {
+            emit_barrier(queue, TradeStreamBarrierReason::ProtocolError);
+            close_quietly(sink, stop_rx).await;
+            Some(ConnectionExit::Restart { healthy_for })
         }
     }
 }

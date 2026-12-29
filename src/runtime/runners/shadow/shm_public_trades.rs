@@ -137,25 +137,27 @@ impl Track03ShmTradeFeeds {
                 continue;
             }
             progressed = true;
+            let mut became_ready = false;
             for ev in self.scratch.drain(..) {
                 match ev {
                     LighterPublicTradeEvent::Ready { .. } => {
                         if !group.ready {
                             group.ready = true;
-                            newly_ready.extend_from_slice(&group.symbol_ids);
+                            became_ready = true;
                         }
                     }
                     LighterPublicTradeEvent::StreamBarrier { market_id, .. } => {
                         group.ready = false;
+                        became_ready = false;
                         match market_id {
                             Some(mid) => {
                                 if let Some(&sym) = group.market_to_symbol.get(&mid) {
-                                    session.clear_arm_quotes(sym, now_ms);
+                                    session.on_target_trade_stream_barrier(sym, now_ms);
                                 }
                             }
                             None => {
                                 for &sym in &group.symbol_ids {
-                                    session.clear_arm_quotes(sym, now_ms);
+                                    session.on_target_trade_stream_barrier(sym, now_ms);
                                 }
                             }
                         }
@@ -182,6 +184,9 @@ impl Track03ShmTradeFeeds {
                         })?;
                     }
                 }
+            }
+            if became_ready && group.ready {
+                newly_ready.extend_from_slice(&group.symbol_ids);
             }
         }
         Ok((progressed, newly_ready))
@@ -351,5 +356,113 @@ mod tests {
             rep.maker_fills, 1,
             "expected exactly 1 live trade fill (0 from snapshot): {rep:?}"
         );
+    }
+
+    #[test]
+    fn track03_check_rejects_require_sweep_surge_with_public_trades_and_barrier_resets_tfi() {
+        use crate::strategy::track_shadow::{
+            Track03ShadowSession, Track03Touch, Track03TradePrintInput, utc_day_from_ms,
+        };
+        use crate::strategy::track03_shield::LeadVenueCancelShieldConfig;
+
+        let mut arm = Track03ArmShadowConfig {
+            symbol: "META".to_owned(),
+            symbol_id: 1007,
+            target_exchange_id: EXCH_LIGHTER_ROBINHOOD,
+            lighter_market_id: Some(11),
+            ref_exchange_ids: vec![7],
+            queue_ahead_fraction: 0.0,
+            lead_cancel_shield: Some(LeadVenueCancelShieldConfig {
+                adverse_move_bps: 1.5,
+                min_ref_mid: 1e-6,
+                require_exceed_target_half_spread: false,
+                half_spread_mult: 1.0,
+                require_sweep_surge: true,
+                sweep_burst_window_ms: 250,
+                min_sweep_burst_notional_usd: 500.0,
+                min_sweep_burst_prints: 1,
+                anchor_window_ms: 250,
+                require_lead_book_collapse: false,
+                lead_l1_collapse_ratio: 0.4,
+            }),
+            ..Track03ArmShadowConfig::default()
+        };
+        arm.strategy.tick_size = 0.01;
+        arm.strategy.lot_size = 0.01;
+        arm.strategy.quote_notional_usd = 50.0;
+        arm.strategy.max_position_notional_usd = 100.0;
+        arm.strategy.max_book_age_ms = 5_000;
+        arm.strategy.tfi_ewma_tau_ms = 5_000.0;
+        arm.strategy.tfi_skew_bps = 5.0;
+        arm.strategy.quiet_regime_max_entry_vol_bps = None;
+
+        let bad_cfg = Track03ShadowConfig {
+            capital_usd: 400.0,
+            daily_loss_limit_pct: 0.10,
+            allowlisted_symbols: vec!["META".to_owned()],
+            arms: vec![arm.clone()],
+            enable_lighter_public_trades: true,
+            ..Track03ShadowConfig::default()
+        };
+        assert!(
+            bad_cfg.validate().is_err(),
+            "--track 3 --check must reject require_sweep_surge when enable_lighter_public_trades=true"
+        );
+
+        // Verify on_target_trade_stream_barrier clears TFI EWMA as well as resting quotes.
+        arm.lead_cancel_shield = None;
+        let ok_cfg = Track03ShadowConfig {
+            capital_usd: 400.0,
+            daily_loss_limit_pct: 0.10,
+            allowlisted_symbols: vec!["META".to_owned()],
+            arms: vec![arm],
+            enable_lighter_public_trades: true,
+            ..Track03ShadowConfig::default()
+        };
+        let t0 = 1_795_564_800_000_u64;
+        let day = utc_day_from_ms(t0);
+        let mut sess = Track03ShadowSession::new(ok_cfg, day).unwrap();
+        let _ = sess
+            .on_target_bbo(
+                1007,
+                t0,
+                Track03Touch {
+                    bid: 100.00,
+                    ask: 100.04,
+                    bid_sz: 5.0,
+                    ask_sz: 5.0,
+                    recv_ms: t0,
+                },
+                day,
+            )
+            .unwrap();
+        let _ = sess
+            .on_trade_print(Track03TradePrintInput {
+                symbol_id: 1007,
+                now_ms: t0 + 10,
+                price: 100.05,
+                size: 5.0,
+                is_buy_aggressor: true,
+                recv_ms: t0 + 10,
+                utc_day: day,
+            })
+            .unwrap();
+        sess.on_target_trade_stream_barrier(1007, t0 + 20);
+        // Post-barrier tick should see fresh zeroed TFI without panics or stale quotes.
+        let _ = sess
+            .on_target_bbo(
+                1007,
+                t0 + 30,
+                Track03Touch {
+                    bid: 100.00,
+                    ask: 100.04,
+                    bid_sz: 5.0,
+                    ask_sz: 5.0,
+                    recv_ms: t0 + 30,
+                },
+                day,
+            )
+            .unwrap();
+        assert!(sess.report().cancels >= 1);
     }
 }

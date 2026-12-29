@@ -375,6 +375,12 @@ pub(crate) fn validate_track03_shadow_config(
                 "arm '{}' requires Lighter target_exchange_id and lighter_market_id when enable_lighter_public_trades = true",
                 arm.symbol
             );
+            ensure!(
+                !arm.lead_cancel_shield
+                    .is_some_and(|s| s.require_sweep_surge),
+                "arm '{}' lead_cancel_shield.require_sweep_surge is unsupported when enable_lighter_public_trades = true (Lighter public trades are target-venue only)",
+                arm.symbol
+            );
             lighter_exchanges.insert(arm.target_exchange_id);
         }
         let mut seen_refs = HashSet::with_capacity(arm.ref_exchange_ids.len());
