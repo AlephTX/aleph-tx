@@ -55,9 +55,8 @@ fn read_depth_slot_seqlock<S: DepthSlotWords>(
     slot: &S,
     symbol_id: u16,
     exchange_id: u8,
-    max_spins: u32,
+    mut wait: SeqlockWait,
 ) -> (Option<ShmDepthSnapshot>, u64, bool) {
-    let mut wait = SeqlockWait::new(max_spins);
     let mut torn_retries: u64 = 0;
     loop {
         let seq_before = slot.load_seq();
@@ -215,8 +214,12 @@ impl ShmDepthReader {
         // SAFETY: Constructors validated the mapped extent; bounds above keep this slot inside it.
         let slot_ptr = unsafe { self.data.add(offset).cast::<ShmDepthSnapshot>() };
         let raw_slot = RawDepthSlot(slot_ptr);
-        let (snap, retries, exhausted) =
-            read_depth_slot_seqlock(&raw_slot, symbol_id, exchange_id, DEFAULT_MAX_SPINS);
+        let (snap, retries, exhausted) = read_depth_slot_seqlock(
+            &raw_slot,
+            symbol_id,
+            exchange_id,
+            SeqlockWait::new(DEFAULT_MAX_SPINS),
+        );
         if retries > 0 {
             self.torn_retries.fetch_add(retries, Ordering::Relaxed);
         }

@@ -187,6 +187,76 @@ mod std_tests {
 
     #[cfg(not(miri))]
     #[test]
+    fn v2_open_at_tail_skips_preexisting_events_without_integrity_loss() {
+        let dir = std::env::temp_dir().join(format!(
+            "aleph_shm_tail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aleph-events-v2");
+        let mut raw = vec![0u8; V2_TOTAL_SIZE];
+        raw[0..8].copy_from_slice(&2u64.to_ne_bytes());
+        raw[8..16].copy_from_slice(&4u64.to_ne_bytes());
+        raw[16..24].copy_from_slice(&9u64.to_ne_bytes());
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut reader = ShmEventReaderV2::open_at_tail(&path).unwrap();
+        assert_eq!(reader.local_read_idx(), 2);
+        assert!(reader.try_read().is_none());
+        assert!(!reader.take_integrity_loss());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn v2_epoch_reset_with_index_regression_recovers_after_integrity_signal() {
+        let mut map = memmap2::MmapMut::map_anon(V2_TOTAL_SIZE).unwrap();
+        map[0..8].copy_from_slice(&1u64.to_ne_bytes());
+        map[8..16].copy_from_slice(&2u64.to_ne_bytes());
+        map[16..24].copy_from_slice(&2u64.to_ne_bytes());
+        let event = ShmPrivateEventV2::order_created_with(OrderCreatedV2Params {
+            sequence: 0,
+            exchange_id: 2,
+            symbol_id: 1,
+            exchange_order_id: 55,
+            client_order_id: 77,
+            order_index: 55,
+            price: 101.0,
+            size: 0.25,
+            is_ask: true,
+            timestamp_ns: 1_000,
+        });
+        // SAFETY: slot 0 lies inside the freshly mapped region.
+        unsafe {
+            std::ptr::write(map.as_mut_ptr().add(V2_HEADER_SIZE).cast(), event);
+        }
+        let mmap = map.make_read_only().unwrap();
+        let data = mmap.as_ptr();
+        let mut reader = ShmEventReaderV2 {
+            _backing: ShmBacking::Mmap(mmap),
+            data,
+            local_read_idx: 100,
+            local_epoch: 1,
+            integrity_lost: false,
+        };
+        assert!(reader.try_read().is_none());
+        assert!(reader.take_integrity_loss());
+        assert_eq!(reader.local_read_idx(), 0);
+        let recovered = reader
+            .try_read()
+            .expect("reader must resume after epoch reset");
+        assert_eq!(recovered.sequence, 0);
+        assert_eq!(recovered.client_order_id, 77);
+        assert!(!reader.take_integrity_loss());
+        assert_eq!(reader.local_read_idx(), 1);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
     fn v2_and_v1_atomic_slot_loads_preserve_all_fields() {
         let v1_orig = ShmPrivateEvent::order_filled(OrderFilledV1Params {
             sequence: 9,

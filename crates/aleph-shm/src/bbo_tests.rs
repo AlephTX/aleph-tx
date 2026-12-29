@@ -310,7 +310,10 @@ mod std_tests {
             loads: Cell::new(0),
             odd_loads: ODD_LOADS,
         };
-        let (msg, retries, exhausted) = read_bbo_slot_seqlock(&slot, DEFAULT_MAX_SPINS);
+        let wait = SeqlockWait::new(DEFAULT_MAX_SPINS);
+        #[cfg(not(miri))]
+        let wait = wait.with_test_elapsed(std::time::Duration::ZERO);
+        let (msg, retries, exhausted) = read_bbo_slot_seqlock(&slot, wait);
         assert!(exhausted.is_none());
         assert_eq!(retries, 0);
         assert_eq!(msg.timestamp_ns, 1_700_000_000_000);
@@ -516,10 +519,10 @@ mod loom_tests {
                 );
                 assert_eq!(m.feeder_receipt_ns(), m.timestamp_ns + 5_000_000);
             };
-            let (msg, _, _) = read_bbo_slot_seqlock(&*slot, 4);
+            let (msg, _, _) = read_bbo_slot_seqlock(&*slot, SeqlockWait::new(4));
             validate(&msg);
             writer.join().unwrap();
-            let (final_msg, _, exhausted) = read_bbo_slot_seqlock(&*slot, 4);
+            let (final_msg, _, exhausted) = read_bbo_slot_seqlock(&*slot, SeqlockWait::new(4));
             assert!(exhausted.is_none());
             validate(&final_msg);
             assert_eq!(final_msg.timestamp_ns, 20);

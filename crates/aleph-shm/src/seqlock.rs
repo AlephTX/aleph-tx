@@ -36,6 +36,8 @@ pub(crate) struct SeqlockWait {
     max_wait: Duration,
     #[cfg(not(any(miri, all(loom, test))))]
     slow_start: Option<Instant>,
+    #[cfg(all(test, not(any(miri, loom))))]
+    test_elapsed: Option<Duration>,
 }
 
 impl SeqlockWait {
@@ -52,7 +54,16 @@ impl SeqlockWait {
             },
             #[cfg(not(any(miri, all(loom, test))))]
             slow_start: None,
+            #[cfg(all(test, not(any(miri, loom))))]
+            test_elapsed: None,
         }
+    }
+
+    /// Scripted slot reads advance on load count, independently of host scheduling.
+    #[cfg(all(test, not(any(miri, loom))))]
+    pub(crate) fn with_test_elapsed(mut self, elapsed: Duration) -> Self {
+        self.test_elapsed = Some(elapsed);
+        self
     }
 
     #[inline(always)]
@@ -89,6 +100,8 @@ impl SeqlockWait {
     fn step_cooperative(&mut self) -> bool {
         let start = *self.slow_start.get_or_insert_with(Instant::now);
         let elapsed = start.elapsed();
+        #[cfg(test)]
+        let elapsed = self.test_elapsed.unwrap_or(elapsed);
         if elapsed >= self.max_wait {
             return false;
         }
@@ -103,4 +116,21 @@ impl SeqlockWait {
         }
         true
     }
+}
+
+#[cfg(all(test, not(any(miri, loom))))]
+#[test]
+fn cooperative_budget_expires_at_the_deadline() {
+    let deadline = Duration::from_micros(MAX_COOPERATIVE_WAIT_US);
+    let mut wait =
+        SeqlockWait::new(DEFAULT_MAX_SPINS).with_test_elapsed(deadline - Duration::from_nanos(1));
+    for _ in 0..FAST_SPINS {
+        assert!(wait.step());
+    }
+    assert!(wait.slow_start.is_none());
+    assert!(wait.step());
+    assert!(wait.slow_start.is_some());
+    wait = wait.with_test_elapsed(deadline);
+    assert!(!wait.step());
+    assert_eq!(wait.spins(), FAST_SPINS + 2);
 }

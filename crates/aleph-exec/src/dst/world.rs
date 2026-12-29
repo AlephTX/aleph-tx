@@ -76,6 +76,7 @@ struct World<'a> {
     s: Sim,
     rollover: Option<RolloverChaos>,
     hash: u64,
+    trace: super::TraceRing,
 }
 
 impl<'a> World<'a> {
@@ -91,7 +92,36 @@ impl<'a> World<'a> {
         b.saturating_mul(self.cfg.fault_scale_bps) / 10_000
     }
 
+    fn record_trace(&mut self, step: usize) {
+        let to_milli = |d: Decimal| (d * Decimal::from(1_000)).round().to_i64().unwrap_or(0);
+        self.trace.push(super::StepTrace {
+            step,
+            unix_ms: self.clk.now_unix_ms(),
+            mark_cents: (self.s.mark * Decimal::from(100))
+                .round()
+                .to_i64()
+                .unwrap_or(0),
+            pos_primary_milli: to_milli(self.s.pos[0]),
+            pos_hedge_milli: to_milli(self.s.pos[1]),
+            active_orders: self.oms.active_order_count(),
+            ws_pending: self.ws.len(),
+            fills: self.s.cnt[5],
+            reconciles: self.s.cnt[6],
+            crashes: self.s.cnt[7],
+        });
+    }
+
     fn run(mut self) -> Result<DstReport> {
+        let res = self.run_all();
+        if let Err(err) = res {
+            let dump = self.trace.format_dump();
+            let _ = std::fs::write(self.jpath.with_file_name("dst_failure_ring.txt"), &dump);
+            return Err(err.context(format!("DST last {} steps:\n{dump}", self.trace.len())));
+        }
+        res
+    }
+
+    fn run_all(&mut self) -> Result<DstReport> {
         let (n, fa) = (self.cfg.steps, self.cfg.force_all_fault_classes);
         for step in 0..n {
             self.clk.advance_ms(10 + self.rngs.clock.range(41));
@@ -141,6 +171,7 @@ impl<'a> World<'a> {
             if fc || crash_roll {
                 self.crash_and_recover(step)?;
             }
+            self.record_trace(step);
             self.verify_step(step)?;
         }
         self.drain_and_report()
@@ -608,7 +639,7 @@ impl<'a> World<'a> {
         Ok(())
     }
 
-    fn drain_and_report(mut self) -> Result<DstReport> {
+    fn drain_and_report(&mut self) -> Result<DstReport> {
         self.clk.advance_ms(25);
         for gw in &mut self.gws {
             gw.set_fault_hook(Hook::None);
@@ -684,7 +715,7 @@ impl<'a> World<'a> {
             steps_executed: self.cfg.steps,
             crashes_recovered: m[7],
             faults_injected: fi,
-            fault_counts: self.s.faults,
+            fault_counts: self.s.faults.clone(),
             orders_submitted: m[4],
             fills_applied: m[5],
             reconciliations: m[6],
@@ -756,6 +787,7 @@ pub(super) fn run_inner(cfg: &DstConfig, jpath: PathBuf) -> Result<DstReport> {
         s,
         rollover,
         hash,
+        trace: super::TraceRing::new(),
     }
     .run()
 }

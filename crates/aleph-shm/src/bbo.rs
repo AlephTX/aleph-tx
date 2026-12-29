@@ -57,9 +57,8 @@ enum BboSeqlockExhausted {
 #[inline(always)]
 fn read_bbo_slot_seqlock<S: BboSlotWords>(
     slot: &S,
-    max_spins: u32,
+    mut wait: SeqlockWait,
 ) -> (ShmBboMessage, u64, Option<BboSeqlockExhausted>) {
-    let mut wait = SeqlockWait::new(max_spins);
     let mut torn_retries: u64 = 0;
 
     loop {
@@ -244,7 +243,8 @@ impl ShmReader {
         // backing is page/64B-aligned and every slot is 64B-aligned inside the validated mapping.
         let slot_ptr = unsafe { self.data.add(offset).cast::<ShmBboMessage>() };
         let raw_slot = RawBboSlot(slot_ptr);
-        let (mut msg, retries, exhausted) = read_bbo_slot_seqlock(&raw_slot, DEFAULT_MAX_SPINS);
+        let (mut msg, retries, exhausted) =
+            read_bbo_slot_seqlock(&raw_slot, SeqlockWait::new(DEFAULT_MAX_SPINS));
         self.torn_retries = self.torn_retries.saturating_add(retries);
         if let Some(reason) = exhausted {
             self.exhausted_spins = self.exhausted_spins.saturating_add(1);

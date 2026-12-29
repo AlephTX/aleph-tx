@@ -7,6 +7,7 @@ mod world;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,74 @@ pub use rng::{DstRng, fnv1a64};
 pub use sweep::{DstSweepReport, run_dst_seed_sweep, run_dst_seed_sweep_with_cross_day};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const TRACE_RING_CAP: usize = 32;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StepTrace {
+    pub step: usize,
+    pub unix_ms: u64,
+    pub mark_cents: i64,
+    pub pos_primary_milli: i64,
+    pub pos_hedge_milli: i64,
+    pub active_orders: usize,
+    pub ws_pending: usize,
+    pub fills: u64,
+    pub reconciles: u64,
+    pub crashes: u64,
+}
+
+pub(super) struct TraceRing {
+    buf: [StepTrace; TRACE_RING_CAP],
+    len: usize,
+    next: usize,
+}
+
+impl TraceRing {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: [StepTrace::default(); TRACE_RING_CAP],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    pub(super) fn push(&mut self, entry: StepTrace) {
+        self.buf[self.next] = entry;
+        self.next = (self.next + 1) % TRACE_RING_CAP;
+        self.len = (self.len + 1).min(TRACE_RING_CAP);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn format_dump(&self) -> String {
+        let mut out = String::new();
+        let start = if self.len == TRACE_RING_CAP {
+            self.next
+        } else {
+            0
+        };
+        for offset in 0..self.len {
+            let e = self.buf[(start + offset) % TRACE_RING_CAP];
+            let _ = writeln!(
+                out,
+                "step={} ts_ms={} mark_c={} pos=[{},{}] active={} ws_q={} fills={} rec={} crash={}",
+                e.step,
+                e.unix_ms,
+                e.mark_cents,
+                e.pos_primary_milli,
+                e.pos_hedge_milli,
+                e.active_orders,
+                e.ws_pending,
+                e.fills,
+                e.reconciles,
+                e.crashes
+            );
+        }
+        out
+    }
+}
 
 /// Configuration for deterministic single-seed chaos simulation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,10 +168,24 @@ pub fn run_dst_simulation(config: &DstConfig) -> Result<DstReport> {
     ensure!(config.steps >= 1 && config.initial_capital_usd > 0.0);
     let parent = std::env::temp_dir();
     fs::create_dir_all(&parent)?;
-    let dir = create_workspace(&parent, &TMP_SEQ)?;
-    let res = world::run_inner(config, dir.join("dst_journal.jsonl"));
-    let _ = fs::remove_dir_all(&dir);
-    res
+    run_in_workspace(&parent, &TMP_SEQ, |jpath| world::run_inner(config, jpath))
+}
+
+fn run_in_workspace<T, F>(parent: &Path, sequence: &AtomicU64, runner: F) -> Result<T>
+where
+    F: FnOnce(PathBuf) -> Result<T>,
+{
+    let dir = create_workspace(parent, sequence)?;
+    match runner(dir.join("dst_journal.jsonl")) {
+        Ok(report) => {
+            let _ = fs::remove_dir_all(&dir);
+            Ok(report)
+        }
+        Err(err) => Err(err.context(format!(
+            "DST failure artifacts preserved at {}",
+            dir.display()
+        ))),
+    }
 }
 
 fn create_workspace(parent: &Path, sequence: &AtomicU64) -> io::Result<PathBuf> {
@@ -137,5 +220,38 @@ mod tests {
         assert_ne!(fresh, stale);
         assert!(!fresh_has_journal);
         assert_eq!(stale_contents, b"interrupted simulation");
+    }
+
+    #[test]
+    fn failure_preserves_workspace_and_trace_ring_keeps_latest_32_steps() {
+        let mut ring = TraceRing::new();
+        for step in 0..40 {
+            ring.push(StepTrace {
+                step,
+                unix_ms: 1_000 + step as u64,
+                ..StepTrace::default()
+            });
+        }
+        assert_eq!(ring.len(), TRACE_RING_CAP);
+        let dump = ring.format_dump();
+        let lines: Vec<_> = dump.lines().collect();
+        assert_eq!(lines.len(), TRACE_RING_CAP);
+        assert!(lines[0].starts_with("step=8 ts_ms=1008 "));
+        assert!(lines[31].starts_with("step=39 ts_ms=1039 "));
+
+        let parent = create_workspace(&std::env::temp_dir(), &TMP_SEQ).unwrap();
+        let mut captured_dir = None;
+        let err = run_in_workspace(&parent, &AtomicU64::new(1), |jpath| -> Result<()> {
+            fs::write(&jpath, b"{\"event\":\"session_start\"}\n")?;
+            fs::write(jpath.with_file_name("dst_failure_ring.txt"), &dump)?;
+            captured_dir = jpath.parent().map(Path::to_path_buf);
+            anyhow::bail!("injected invariant failure")
+        })
+        .unwrap_err();
+        let preserved = captured_dir.expect("workspace dir");
+        assert!(preserved.join("dst_journal.jsonl").exists());
+        assert!(preserved.join("dst_failure_ring.txt").exists());
+        assert!(format!("{err:#}").contains(&preserved.display().to_string()));
+        fs::remove_dir_all(&parent).unwrap();
     }
 }

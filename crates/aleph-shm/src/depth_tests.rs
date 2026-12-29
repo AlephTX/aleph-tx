@@ -352,7 +352,10 @@ mod std_tests {
             loads: Cell::new(0),
             odd_loads: ODD_LOADS,
         };
-        let (snap, retries, exhausted) = read_depth_slot_seqlock(&slot, 1, 7, DEFAULT_MAX_SPINS);
+        let wait = SeqlockWait::new(DEFAULT_MAX_SPINS);
+        #[cfg(not(miri))]
+        let wait = wait.with_test_elapsed(std::time::Duration::ZERO);
+        let (snap, retries, exhausted) = read_depth_slot_seqlock(&slot, 1, 7, wait);
         assert!(!exhausted);
         assert_eq!(retries, 0);
         let snap = snap.expect("depth snapshot must recover after odd spins");
@@ -552,11 +555,14 @@ mod loom_tests {
                 assert_eq!(snap.bids[0].price, base);
                 assert_eq!(snap.asks[DEPTH_LEVELS - 1].size, base * 3.0 + 5.0);
             };
-            if let (Some(snap), _, _) = read_depth_slot_seqlock(&*slot, SYM, EXCH, 2) {
+            if let (Some(snap), _, _) =
+                read_depth_slot_seqlock(&*slot, SYM, EXCH, SeqlockWait::new(2))
+            {
                 validate(&snap);
             }
             writer.join().unwrap();
-            let (final_snap, _, exhausted) = read_depth_slot_seqlock(&*slot, SYM, EXCH, 2);
+            let (final_snap, _, exhausted) =
+                read_depth_slot_seqlock(&*slot, SYM, EXCH, SeqlockWait::new(2));
             assert!(!exhausted);
             let final_snap = final_snap.unwrap();
             validate(&final_snap);
