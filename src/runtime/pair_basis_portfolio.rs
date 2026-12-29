@@ -397,6 +397,9 @@ where
             && !coords
                 .iter()
                 .any(PairBasisCoordinator::has_pending_position_confirmation)
+            && !coords
+                .iter()
+                .any(PairBasisCoordinator::has_active_passive_exit)
             && coords
                 .iter()
                 .all(|c| c.core().inv_primary().is_zero() && c.core().inv_hedge().is_zero())
@@ -433,6 +436,7 @@ where
             let is_confirmed_residual = coords[idx]
                 .confirmed_unplanned_residual_since_ms()
                 .is_some();
+            let is_active_passive = coords[idx].has_active_passive_exit();
             if (any_confirmed_residual || urgent_reservice || sweep_active)
                 && !is_confirmed_residual
             {
@@ -441,7 +445,7 @@ where
             if shutdown.is_triggered() {
                 break;
             }
-            if !is_confirmed_residual {
+            if !is_confirmed_residual && !is_active_passive {
                 if pass.visited(idx) {
                     continue;
                 }
@@ -640,7 +644,14 @@ where
         }
 
         let any_residual_now = reconcile::has_confirmed_residual(&coords);
-        let rec_tick = if urgent_reservice || residual_retry_yield || any_residual_now {
+        let any_active_passive_now = coords
+            .iter()
+            .any(PairBasisCoordinator::has_active_passive_exit);
+        let rec_tick = if urgent_reservice
+            || residual_retry_yield
+            || any_residual_now
+            || any_active_passive_now
+        {
             reconcile::ReconcileLoopTick {
                 urgent_imbalance: false,
                 resumed_clean_completion: false,
@@ -684,7 +695,7 @@ where
         {
             pass.reset();
         }
-        if (yield_to_sweep && extra_backoff_ms == 0)
+        if (yield_to_sweep && extra_backoff_ms == 0 && !any_active_passive_now)
             || urgent_reservice
             || rec_tick.urgent_imbalance
             || (reconcile_sweep.is_active() && !(residual_retry_yield || any_residual_now))
@@ -702,14 +713,15 @@ where
             telemetry.checkpoint_at(&coords, last_reconcile, interval, SystemClock.now_unix_ms());
         let until = if residual_retry_yield || any_residual_now {
             sleep
+        } else if any_active_passive_now {
+            telemetry::next_passive_wake_at(&coords).map_or(sleep, |w| {
+                sleep.min(w.saturating_duration_since(Instant::now()))
+            })
         } else {
             let rec_wake = reconcile_sweep
                 .checkpoint_at(deadline)
                 .saturating_duration_since(Instant::now());
-            let base = sleep.min(rec_wake);
-            telemetry::next_passive_wake_at(&coords).map_or(base, |wake| {
-                base.min(wake.saturating_duration_since(Instant::now()))
-            })
+            sleep.min(rec_wake)
         };
         telemetry::sleep_interruptible(&shutdown, until).await;
     };
@@ -727,20 +739,7 @@ where
     )
     .await;
     let all_clean = unverified_errs.is_empty() && slot_reports.len() == expected_pair_count;
-    if all_clean {
-        for c in &coords {
-            for port in [
-                c.primary_port() as &dyn VenuePort,
-                c.hedge_port() as &dyn VenuePort,
-            ] {
-                if port.supports_passive_dms()
-                    && let Err(err) = port.disarm_passive_dms_after_clean_shutdown(true).await
-                {
-                    tracing::warn!(venue = port.spec().venue.as_str(), error = %err, "passive DMS disarm failed after clean shutdown");
-                }
-            }
-        }
-    }
+    reconcile::disarm_passive_dms_if_clean(&coords, all_clean).await;
     if observe_e4_stop {
         crate::order_budget::rest_load::e4_boundary(if all_clean { 2 } else { 3 });
     }

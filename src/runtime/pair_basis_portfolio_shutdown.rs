@@ -303,9 +303,6 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
 ) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
     let mut budget =
         crate::strategy::pair_basis::ShutdownBudget::for_portfolio(start, coords.len());
-    for c in coords.iter_mut() {
-        c.clear_active_passive_exit_for_shutdown();
-    }
     let now_mono = crate::strategy::pair_basis::ShutdownBudget::mono_now();
     let remaining = budget.write_until.saturating_duration_since(now_mono);
     let initial_sweep_until = if remaining > Duration::from_secs(6) {
@@ -313,6 +310,19 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
     } else {
         budget.write_until
     };
+    for c in coords.iter_mut() {
+        if c.has_active_passive_exit()
+            && let Err(err) = c
+                .drain_active_passive_exit_for_shutdown(&now_ms, initial_sweep_until)
+                .await
+        {
+            tracing::warn!(
+                pair_id = %c.config().pair_id,
+                error = %err,
+                "pair_basis passive exit pre-shutdown drain failed; proceeding fail-closed"
+            );
+        }
+    }
     // Latch cooldowns *before* the initial cancel pass. A slow unrelated
     // venue must not let a previously active fence expire during that pass.
     if let Some(telemetry) = telemetry {
@@ -493,4 +503,29 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
         });
     }
     (slot_reports, unverified_errs)
+}
+
+pub(in super::super) async fn disarm_passive_dms_if_clean<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+    all_clean: bool,
+) {
+    if !all_clean {
+        return;
+    }
+    for c in coords {
+        for port in [
+            c.primary_port() as &dyn VenuePort,
+            c.hedge_port() as &dyn VenuePort,
+        ] {
+            if port.supports_passive_dms()
+                && let Err(err) = port.disarm_passive_dms_after_clean_shutdown(true).await
+            {
+                tracing::warn!(
+                    venue = port.spec().venue.as_str(),
+                    error = %err,
+                    "passive DMS disarm failed after clean shutdown"
+                );
+            }
+        }
+    }
 }

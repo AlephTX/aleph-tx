@@ -278,13 +278,14 @@ where
             }
         };
         let was_confirmed_residual = coord.confirmed_unplanned_residual_since_ms().is_some();
+        let has_active_passive = coord.has_active_passive_exit();
         let now = Instant::now();
         let read_at = reconcile_retry_after.unwrap_or(due);
         let mut urgent_reservice = false;
         let mut residual_retry_yield = false;
         // A retry moves the next read, never the expired submission fence.
         // Do not interrupt an already dispatched leg or its protective follow-up.
-        if was_confirmed_residual || (now < read_at && now >= poll_at) {
+        if was_confirmed_residual || has_active_passive || (now < read_at && now >= poll_at) {
             coord.set_passive_reconcile_at(Some(due));
             let step = coord
                 .step_live(clock, |_, _, ts| fx_provider(ts), blocked)
@@ -334,7 +335,9 @@ where
         }
 
         let mut urgent_imbalance = false;
-        if !(urgent_reservice || residual_retry_yield) && Instant::now() >= read_at {
+        if !(urgent_reservice || residual_retry_yield || coord.has_active_passive_exit())
+            && Instant::now() >= read_at
+        {
             match coord
                 .reconcile_from_venues_sampled(|| clock.now_unix_ms())
                 .await
@@ -418,6 +421,8 @@ where
         }
         let wake = if residual_retry_yield {
             Instant::now() + Duration::from_millis(opts.poll_ms.min(5))
+        } else if let Some(p_wake) = coord.next_passive_wake_at() {
+            poll_at.min(Instant::from_std(p_wake))
         } else {
             poll_at.min(reconcile_retry_after.unwrap_or(due))
         };
@@ -440,6 +445,17 @@ where
                 budget.rate_limited(venue);
             }
         }
+    }
+    if coord.has_active_passive_exit()
+        && let Err(err) = coord
+            .drain_active_passive_exit_for_shutdown(&|| clock.now_unix_ms(), budget.write_until)
+            .await
+    {
+        tracing::warn!(
+            pair_id = %cfg.pair_id,
+            error = %err,
+            "pair_basis passive exit pre-shutdown drain failed; proceeding fail-closed"
+        );
     }
     if let Err(err) = coord
         .flatten_for_shutdown_in(clock.now_unix_ms(), &mut budget)

@@ -15,7 +15,7 @@ pub(super) mod paired_finish;
 #[path = "pair_basis_reconcile.rs"]
 mod reconcile;
 #[path = "pair_basis_route.rs"]
-mod route;
+pub(super) mod route;
 #[path = "pair_basis_shutdown.rs"]
 mod shutdown;
 pub(crate) use reconcile::{ReconcileReadError, fresh_monotonic_fence};
@@ -48,7 +48,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) core: BasisCoreEngine,
     daily_loss: DailyLossGuard,
     portfolio_managed_daily_loss: bool,
-    journal: Option<ExecutionJournal>,
+    pub(super) journal: Option<ExecutionJournal>,
     pub(super) primary: P,
     pub(super) hedge: H,
     dust_qty: Decimal,
@@ -56,7 +56,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     seq_counter: u64,
     halted: bool,
     shutdown_state: shutdown::StopState,
-    route: route::RouteTrace,
+    pub(super) route: route::RouteTrace,
     pub(super) pending_position_confirmation: bool,
     pub(super) pending_reconcile_verification: bool,
     deferred_held_read: Option<reconcile::DeferredHeldRead>,
@@ -466,9 +466,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 reason: "coordinator_halted".to_owned(),
             });
         }
-        if self.active_passive_exit.is_some()
-            && self.confirmed_unplanned_residual_since_ms().is_none()
-        {
+        if self.active_passive_exit.is_some() {
             return self.step_active_passive_exit(clock).await;
         }
         let (raw_primary, hedge_book, fetch_ms, fetch_floor_ms) =

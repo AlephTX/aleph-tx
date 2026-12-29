@@ -611,7 +611,7 @@ async fn poll_opt<F: std::future::Future + Unpin>(opt: &mut Option<F>) -> F::Out
     }
 }
 
-fn hedge_book_allows_exit(
+pub(super) fn hedge_book_allows_exit(
     raw: &NormalizedLegBook,
     first_leg: LegRole,
     scale: Decimal,
@@ -619,6 +619,9 @@ fn hedge_book_allows_exit(
     limit_common: Decimal,
     threshold_bp: f64,
 ) -> bool {
+    if raw.bid_px <= Decimal::ZERO || raw.ask_px <= raw.bid_px {
+        return false;
+    }
     match first_leg {
         LegRole::Primary => passive_leg1_net_edge_bps(first_buy, limit_common, raw, 0.0)
             .is_some_and(|edge| edge >= threshold_bp),

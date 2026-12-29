@@ -299,9 +299,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if let Ok(ref initial) = initial_res
                 && initial.status == VenueOrderStatus::Resting
             {
-                let has_fast = match first_leg {
-                    LegRole::Primary => self.primary.has_fast_terminal_feed(),
-                    LegRole::Hedge => self.hedge.has_fast_terminal_feed(),
+                let (has_fast_term, has_fast_book) = match first_leg {
+                    LegRole::Primary => (
+                        self.primary.has_fast_terminal_feed(),
+                        self.hedge.has_fast_book_feed(),
+                    ),
+                    LegRole::Hedge => (
+                        self.hedge.has_fast_terminal_feed(),
+                        self.primary.has_fast_book_feed(),
+                    ),
                 };
                 let req = VenueOrderReq {
                     client_order_id: initial.client_order_id.clone(),
@@ -320,13 +326,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     effective_exit_bp,
                     self.cfg.passive_exit_cancel_edge_floor_bps,
                     std::time::Instant::now(),
-                    has_fast,
+                    has_fast_term,
+                )
+                .with_supervision_options(
+                    has_fast_book,
+                    self.passive_reconcile_at
+                        .map(tokio::time::Instant::into_std),
                 );
                 self.active_passive_exit = Some(Box::new(PendingPassiveExit {
                     active,
                     finish_ctx,
                     start_mono_ns,
                     had_initial_order_id: initial.exchange_order_id.is_some(),
+                    last_supervised: None,
+                    route_candidate: self.route.candidate.clone(),
                 }));
                 return Ok(PairStepOutcome::Hold {
                     reason: "passive_exit_resting".to_owned(),

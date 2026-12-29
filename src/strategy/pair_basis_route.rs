@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 #[derive(Clone, Copy)]
-pub(super) struct Calendar {
+pub(in crate::strategy::pair_basis) struct Calendar {
     pub regime: SessionRegime,
     nominal: SessionRegime,
     source: &'static str,
@@ -71,7 +71,8 @@ fn regime_label(regime: SessionRegime) -> &'static str {
     }
 }
 
-pub(super) struct Candidate {
+#[derive(Clone)]
+pub(in crate::strategy::pair_basis) struct Candidate {
     pub now_ms: u64,
     pub kind: &'static str,
     pub first_leg: LegRole,
@@ -288,7 +289,7 @@ impl Drop for LegClocksGuard {
 }
 
 #[derive(Default)]
-pub(super) struct RouteTrace {
+pub(in crate::strategy::pair_basis) struct RouteTrace {
     pub live_calendar: bool,
     pub candidate: Option<Candidate>,
     start: u64,
@@ -350,7 +351,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.seq_counter + 1,
         )
     }
-    pub(super) fn log_route(&mut self, out: &anyhow::Result<PairStepOutcome>) {
+    pub(in super::super) fn log_route(&mut self, out: &anyhow::Result<PairStepOutcome>) {
         let Some(c) = self.route.candidate.as_ref() else {
             return;
         };

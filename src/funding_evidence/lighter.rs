@@ -356,7 +356,9 @@ fn reconcile_slot(
         low = low.max(a);
         high = high.min(b);
         funding_id = Some(receipt.funding_id);
-        *witnesses += 1;
+        if rate.is_zero() || !receipt.change.is_zero() {
+            *witnesses += 1;
+        }
     }
     if *witnesses == 0 {
         return Err(Rejection::TooFewWitnesses);

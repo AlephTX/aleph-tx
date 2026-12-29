@@ -308,6 +308,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.discard_deferred_held_read();
         let fetch_now = sample_now();
         let mut latest_now = fetch_now;
+        anyhow::ensure!(
+            !self.has_active_passive_exit(),
+            "cannot reconcile slot with active passive exit"
+        );
         let (phase, reads) =
             if self.pending_position_confirmation || self.pending_reconcile_verification {
                 let verify_fence = *sweep_verify_fence;

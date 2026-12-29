@@ -418,7 +418,12 @@ fn reconcile_slot(
         .ok_or(Rejection::InconsistentLedgerPayment)?;
         low = low.max(receipt_low);
         high = high.min(receipt_high);
-        *witnesses += 1;
+        // Zero-cash dust receipts quantized within `cash_tolerance_quote` still constrain
+        // `[low, high]` above (catching large false-zero receipts), but never count toward
+        // `min_witnesses` when `funding_rate != 0`.
+        if rate.funding_rate.is_zero() || !receipt.delta.usdc.is_zero() {
+            *witnesses += 1;
+        }
     }
     if *witnesses < policy.min_witnesses {
         return Err(Rejection::TooFewWitnesses);
@@ -435,14 +440,23 @@ fn cash_bounds(
     rate: Decimal,
     error: Decimal,
 ) -> Option<(Decimal, Decimal)> {
-    if position.is_zero() || position.abs() > MAX_PRICE || cash.abs() > MAX_PRICE {
+    if error < Decimal::ZERO
+        || position.is_zero()
+        || position.abs() > MAX_PRICE
+        || cash.abs() > MAX_PRICE
+    {
         return None;
     }
     if rate.is_zero() {
         return cash.is_zero().then_some((Decimal::ZERO, Decimal::ZERO));
     }
-    let per_base = cash.checked_div(position)?;
-    if per_base.is_zero() || (per_base > Decimal::ZERO) == (rate > Decimal::ZERO) {
+    // Check raw `cash.is_zero()` before dividing so sub-`0.5e-28` nonzero opposite-sign cash
+    // cannot underflow `cash / position` to `Decimal::ZERO` and bypass sign validation.
+    if cash.is_zero() {
+        if error.is_zero() {
+            return None;
+        }
+    } else if ((cash > Decimal::ZERO) == (position > Decimal::ZERO)) == (rate > Decimal::ZERO) {
         return None;
     }
     let (a, b) = (
