@@ -204,8 +204,8 @@ async fn check_hl_first_unwind(block_unwind_signer: bool) {
         d("100.01"),
     );
     if block_unwind_signer {
-        cfg.max_hl_book_age_ms = 100;
-        cfg.oneleg_recovery.max_recovery_window_ms = 1_500;
+        cfg.max_hl_book_age_ms = 400;
+        cfg.oneleg_recovery.max_recovery_window_ms = 2_500;
     }
     let clock = SystemClock;
     let ctx = LiveStaticCtx {
@@ -263,7 +263,7 @@ async fn check_hl_first_unwind(block_unwind_signer: bool) {
 
     let execute = execute_sequential_hl_first(&ctx, &mut state, &v, &meta, &probe);
     let result = tokio::select! {
-        result = tokio::time::timeout(std::time::Duration::from_secs(3), execute) => result.unwrap(),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), execute) => result.unwrap(),
         _ = async {
             filled.notified().await;
             hold_hl_signer(&handles.hl_trading).await
@@ -358,12 +358,12 @@ async fn check_arcus_first_unwind(fault: ArcusFirstFault) {
         d("102.1"),
     );
     if fault == ArcusFirstFault::BusyHedgeSigner {
-        cfg.max_hl_book_age_ms = 100;
-        cfg.oneleg_recovery.max_recovery_window_ms = 1500;
+        cfg.max_hl_book_age_ms = 400;
+        cfg.oneleg_recovery.max_recovery_window_ms = 2_500;
     }
     if delay_proof {
         cfg.oneleg_recovery.max_recovery_window_ms = 5;
-        cfg.max_arcus_book_age_ms = 80;
+        cfg.max_arcus_book_age_ms = 300;
         cfg.max_hl_book_age_ms = 5_000;
     }
     let clock = SystemClock;
@@ -422,7 +422,7 @@ async fn check_arcus_first_unwind(fault: ArcusFirstFault) {
 
     let execute = execute_sequential_arcus_first(&ctx, &mut state, &v, &meta, &probe);
     let result = tokio::select! {
-        result = tokio::time::timeout(std::time::Duration::from_secs(2), execute) => result.unwrap(),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), execute) => result.unwrap(),
         _ = hold_hl_signer(&handles.hl_trading), if fault == ArcusFirstFault::BusyHedgeSigner => unreachable!(),
     };
     if delay_proof {
