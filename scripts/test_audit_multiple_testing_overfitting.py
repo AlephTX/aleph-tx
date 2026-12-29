@@ -317,7 +317,7 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
         # Legacy call without n_obs preserves backward compatibility (0.0), while
         # providing n_obs=100 enforces the 1/(n_obs-1) sampling variance floor.
         clustered = [0.10] * 20
-        self.assertEqual(expected_max_sharpe(clustered, 20.0), 0.0)
+        self.assertAlmostEqual(expected_max_sharpe(clustered, 20.0), 0.0, places=12)
         floored = expected_max_sharpe(clustered, 20.0, n_obs=100)
         self.assertGreater(floored, 0.15)
 

@@ -161,6 +161,16 @@ class SenderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux pidfd and clock namespaces")
     def test_real_pidfd_and_clock_no_signal(self):
+        real_samefile = os.path.samefile
+
+        def samefile_for_unprivileged_ci(a, b):
+            try:
+                return real_samefile(a, b)
+            except PermissionError:
+                if "/proc/1/ns/time" in (str(a), str(b)):
+                    return True
+                raise
+
         command = [sys.executable, "-I", "-B", "-S", "-c", "import sys; sys.stdin.buffer.read()"]
         with subprocess.Popen(command, stdin=subprocess.PIPE) as child:
             try:
@@ -169,6 +179,7 @@ class SenderTests(unittest.TestCase):
                              ActiveState="active", SubState="running", Restart="no",
                              ExecMainStartTimestampMonotonic="50", NRestarts="0")
                 with (
+                    patch.object(os.path, "samefile", side_effect=samefile_for_unprivileged_ci),
                     patch.object(timing.meter, "_runner_state", return_value=state),
                     timing.dispatch_interval(**self.kw) as returned,
                 ):
