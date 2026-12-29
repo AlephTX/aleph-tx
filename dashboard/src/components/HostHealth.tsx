@@ -10,6 +10,12 @@ const PHASE_LABELS: Record<string, string> = {
   readback: '整档回读',
 }
 
+const DISK_LEVELS = {
+  critical: { tone: 'bad', label: '空间告急 · ' },
+  warning: { tone: 'warn', label: '空间偏低 · ' },
+  ok: { tone: 'ok', label: '' },
+} as const
+
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`
@@ -72,29 +78,29 @@ export function HostHealth({
   const cpuThrottled = cpuStat?.nr_throttled ?? 0
   const cpuTone: BadgeTone = !cpuStat ? 'idle' : !cpuOk ? 'warn' : cpuThrottled > 0 ? 'warn' : 'ok'
 
-  const diskOk = Boolean(disk && disk.state !== 'unavailable' && disk.free_gib != null)
-  const freeGib = disk?.free_gib ?? null
-  const diskTone: BadgeTone = !disk
-    ? 'idle'
-    : !diskOk
-      ? 'warn'
-      : freeGib != null && freeGib < 3
-        ? 'bad'
-        : freeGib != null && freeGib < 25
-          ? 'warn'
-          : 'ok'
+  // The monitor evaluates raw bytes against the correct threshold for this mount.
+  const diskOk = disk?.state !== 'unavailable' && Number.isFinite(disk?.free_gib)
+  const diskLevel = disk?.severity ? DISK_LEVELS[disk.severity] : undefined
+  const diskTone: BadgeTone = disk && !diskOk ? 'warn' : diskLevel?.tone ?? 'idle'
   const usedPct = disk?.used_pct != null && Number.isFinite(disk.used_pct) ? Math.min(100, Math.max(0, disk.used_pct)) : null
 
   const fwProgress = flywheel?.progress
   const fwQueue = fwProgress?.queue
   const fwQuarantine = fwProgress?.quarantine
-  const fwQuarantineUnavailable = fwQuarantine?.unavailable === true
-  const fwFailed = (flywheel?.upload_failure_count ?? 0) > 0 || (flywheel?.seal_failure_count ?? 0) > 0 || (fwQueue?.rejected_count ?? 0) > 0
-  const fwTone: BadgeTone = !flywheel
-    ? 'idle'
-    : fwFailed || flywheel.backoff_active || fwQuarantineUnavailable || flywheel.journal_state === 'unavailable'
-      ? 'warn'
-      : 'ok'
+  const fwQuarantineUnavailable = fwQuarantine?.unavailable !== false
+  const unavailableScopes = new Set([...(fwProgress?.unavailable ?? []), ...(fwQueue?.unavailable ?? [])])
+  const fwJournalUnavailable = flywheel?.journal_state !== 'ok'
+  const fwBackoffUnavailable = flywheel?.backoff_active == null ||
+    (flywheel.backoff_state === 'unavailable' && !flywheel.backoff_expired_by_deadline)
+  const fwIncomplete = fwQuarantineUnavailable || fwJournalUnavailable ||
+    fwBackoffUnavailable || !fwQueue || unavailableScopes.size > 0
+  const fwFailed = (flywheel?.upload_failure_count ?? 0) > 0 ||
+    (flywheel?.seal_failure_count ?? 0) > 0 || (fwQueue?.rejected_count ?? 0) > 0
+  const fwWarning = flywheel?.backoff_active
+    ? 'Drive 退避中'
+    : fwFailed
+      ? '存在异常'
+      : fwIncomplete ? '探针不可用' : null
   const quarantineValue = fwQuarantineUnavailable
     ? '不可用'
     : `${num(fwQuarantine?.file_count, 0)} (${formatBytes(fwQuarantine?.total_bytes)})`
@@ -168,7 +174,7 @@ export function HostHealth({
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-text">磁盘空间 (Disk)</span>
             <Badge tone={diskTone}>
-              {!disk ? '未上报' : !diskOk ? '不可用' : `${num(disk.free_gib, 2)} GiB 可用`}
+              {!disk ? '未上报' : !diskOk ? '不可用' : `${diskLevel?.label ?? ''}${num(disk.free_gib, 2)} GiB 可用`}
             </Badge>
           </div>
           {diskOk && disk ? (
@@ -177,7 +183,7 @@ export function HostHealth({
               <MetricRow
                 label="剩余 / 总容量"
                 value={`${num(disk.free_gib, 2)} / ${num(disk.total_gib, 2)} GiB`}
-                valueClass={diskTone === 'bad' ? 'text-down' : diskTone === 'warn' ? 'text-warn' : 'text-up'}
+                valueClass={diskTone === 'bad' ? 'text-down' : diskTone === 'warn' ? 'text-warn' : ''}
               />
               <MetricRow label="已用占比" value={usedPct != null ? `${usedPct.toFixed(1)}%` : '—'} />
               {usedPct != null && (
@@ -200,20 +206,18 @@ export function HostHealth({
         <div className="rounded-md border border-line bg-bg/60 p-3" data-testid="host-health-flywheel">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-text">采集归档飞轮 (Flywheel)</span>
-            <Badge tone={fwTone}>
-              {!flywheel
-                ? '未上报'
-                : flywheel.backoff_active
-                  ? 'Drive 退避中'
-                  : fwFailed
-                    ? '存在异常'
-                    : fwQuarantineUnavailable || flywheel.journal_state === 'unavailable'
-                      ? '探针不可用'
-                      : '正常'}
+            <Badge tone={!flywheel ? 'idle' : fwWarning ? 'warn' : 'ok'}>
+              {!flywheel ? '未上报' : fwWarning ?? '正常'}
             </Badge>
           </div>
           {flywheel ? (
             <div className="space-y-1">
+              {fwJournalUnavailable && (
+                <p className="text-xs text-warn">
+                  暂无最新日志摘要{flywheel.upload_failure_count != null && '，日志计数来自缓存'}
+                </p>
+              )}
+              {fwBackoffUnavailable && <p className="text-xs text-warn">退避记录无法核实</p>}
               <MetricRow
                 label="待归档队列 / 隔离区"
                 value={`${num(fwQueue?.pending_count, 0)} 份 / ${quarantineValue}`}
@@ -235,23 +239,22 @@ export function HostHealth({
                 <div className="mb-1 text-[11px] font-medium text-muted">分通道状态 (Per-Lane)</div>
                 <div className="space-y-1">
                   {FLYWHEEL_LANES.map((lane) => {
-                    const active = (fwProgress?.active ?? []).find((a) => a.lane === lane)
+                    const active = (fwProgress?.active ?? []).filter((a) => a.lane === lane)
                     const rejected = (fwQueue?.rejected ?? []).filter((r) => r.lane === lane)
-                    const unavail =
-                      (fwProgress?.unavailable ?? []).includes(lane) || (fwQueue?.unavailable ?? []).includes(lane)
+                    const unavail = !fwQueue || unavailableScopes.has('root') || unavailableScopes.has(lane)
                     const laneTone: BadgeTone =
-                      rejected.length > 0 || unavail ? 'warn' : active ? 'info' : 'ok'
-                    const detail = active
-                      ? `${PHASE_LABELS[active.phase] ?? active.phase}${
-                          active.bytes_done != null && active.bytes_total
-                            ? ` ${Math.round((active.bytes_done / active.bytes_total) * 100)}%`
-                            : ''
-                        }`
-                      : rejected.length > 0
-                        ? `封存失败 ${rejected.length} (${formatBytes(rejected.reduce((acc, r) => acc + r.bytes, 0))})`
-                        : unavail
-                          ? '探针不可用'
-                          : '空闲'
+                      rejected.length > 0 || unavail ? 'warn' : active.length ? 'info' : 'ok'
+                    const details = active.map(({ phase, bytes_done, bytes_total }) => {
+                      const progress = bytes_done != null && bytes_total
+                        ? ` ${Math.round((bytes_done / bytes_total) * 100)}%`
+                        : ''
+                      return `${PHASE_LABELS[phase] ?? phase}${progress}`
+                    })
+                    if (rejected.length) {
+                      const bytes = rejected.reduce((acc, r) => acc + r.bytes, 0)
+                      details.push(`封存失败 ${rejected.length} (${formatBytes(bytes)})`)
+                    }
+                    if (unavail) details.push('探针不可用')
                     return (
                       <div
                         key={lane}
@@ -259,7 +262,9 @@ export function HostHealth({
                         className="flex items-center justify-between gap-2 text-[11px]"
                       >
                         <span className="num uppercase text-muted">{lane}</span>
-                        <Badge tone={laneTone}>{detail}</Badge>
+                        <Badge tone={laneTone}>
+                          <span className="whitespace-normal text-right">{details.join(' · ') || '空闲'}</span>
+                        </Badge>
                       </div>
                     )
                   })}

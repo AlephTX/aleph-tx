@@ -13,14 +13,18 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
+from typing import TypeGuard
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 if __package__:
+    from . import telemetry_store
     from .archive_health import stalled_archive_alerts
     from .quote_consumption import quote_alerts
 else:
+    import telemetry_store
     from archive_health import stalled_archive_alerts
     from quote_consumption import quote_alerts
 
@@ -30,7 +34,7 @@ HEARTBEAT_MIN_INTERVAL_SEC = 15.0
 HEARTBEAT_TIMEOUT_SEC = 3.0
 QUOTE_STALE_MS = 15_000
 SNAPSHOT_STALE_MS = 60_000
-BASIS_EQUITY_FRESH_MS = 120_000
+BASIS_EQUITY_FRESH_MS = telemetry_store.BASIS_EQUITY_FRESH_MS
 LOSS_WARN_FRACTION = 0.6  # warn at 60% of the configured daily loss budget
 QUOTA_WARN_THRESHOLD = 250
 QUOTA_CRIT_THRESHOLD = 50
@@ -40,6 +44,15 @@ DISK_CRIT_FREE_GIB = 3.0
 ACCOUNT_DEGRADED_ALERT_THRESHOLD = 3
 
 
+def disk_severity(free_gib: float, free_bytes: int | None, *, capture: bool) -> tuple[str, float]:
+    """Return the console severity and its alert boundary using unrounded space."""
+    actual_free = free_bytes / (1 << 30) if type(free_bytes) is int and free_bytes >= 0 else free_gib
+    if actual_free < DISK_CRIT_FREE_GIB:
+        return CRITICAL, DISK_CRIT_FREE_GIB
+    warn_gib = CAPTURE_DISK_WARN_FREE_GIB if capture else DISK_WARN_FREE_GIB
+    return (WARNING if actual_free < warn_gib else "ok"), warn_gib
+
+
 def _alert(key, severity, message):
     return {"key": key, "severity": severity, "message": message}
 
@@ -47,12 +60,15 @@ def _alert(key, severity, message):
 class AlertEvaluation(list):
     """Alert list carrying unavailable hold keys/prefixes and observed target identifiers."""
 
-    def __init__(self, alerts=(), *, hold_keys=(), hold_prefixes=(), observed_targets=None, quote_consumers=()):
+    def __init__(self, alerts=(), *, hold_keys=(), hold_prefixes=(), observed_targets=None, quote_consumers=(),
+                 session_scopes=None):
         super().__init__(alerts)
         self.hold_keys = frozenset(hold_keys)
         self.hold_prefixes = tuple(hold_prefixes)
         self.observed_targets = dict(observed_targets or {})
         self.quote_consumers = frozenset(quote_consumers)
+        # Internal only. Session identifiers must stay out of alert keys, payloads and webhooks.
+        self._session_scopes = dict(session_scopes or {})
 
 
 def _normalize_base_symbol(symbol):
@@ -67,7 +83,21 @@ def _normalize_base_symbol(symbol):
     return upper
 
 
-def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
+def _fresh_account(stamp, now_ms):
+    """Match the read-only observer's age limits for asynchronous account caches."""
+    if not isinstance(stamp, str):
+        return False
+    try:
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            return False
+        age = datetime.fromtimestamp(now_ms / 1000, timezone.utc) - at
+        return timedelta(seconds=-1) <= age <= timedelta(milliseconds=SNAPSHOT_STALE_MS)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
+def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts, now_ms):
     if not isinstance(accounts, dict) or not accounts:
         hold_prefixes.add("naked_exposure_")
         return
@@ -92,6 +122,12 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
                 and consec >= ACCOUNT_DEGRADED_ALERT_THRESHOLD
             ):
                 persistent_errors.append((venue, consec, str(snap.get("error") or "unknown")))
+            continue
+        # A stalled poller can leave state=ready indefinitely. An old flat
+        # account or offsetting leg cannot clear a previously confirmed risk.
+        if not _fresh_account(snap.get("as_of"), now_ms):
+            degraded.add(venue)
+            hold_keys.add("cross_venue_monitor_degraded")
             continue
         positions = snap.get("positions")
         if not isinstance(positions, list):
@@ -151,98 +187,190 @@ def _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, accounts):
             ))
 
 
+def _finite_reading(value):
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max
+
+
+def _valid_count(value: object) -> TypeGuard[int]:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _active_session(session):
+    if not isinstance(session, dict) or not session or session.get("stopped_ms") is not None:
+        return False
+    return telemetry_store.is_mainnet_session(session)
+
+
+def _snapshot_problem(session, snapshot, now_ms):
+    # A private order event advances last_ms without refreshing the risk snapshot.
+    # For older payloads without a snapshot clock, use their session clock.
+    last = session.get("last_ms")
+    observed = snapshot.get("ts_ms", last) if snapshot else session.get("started_ms", last)
+    started = session.get("started_ms", observed)
+    if (type(last) is not int or type(observed) is not int or type(started) is not int
+            or not 0 < started <= observed <= last <= now_ms):
+        return "策略遥测时间无效或晚于监控时钟"
+    if now_ms - observed > SNAPSHOT_STALE_MS:
+        return f"策略快照已 {(now_ms - observed) // 1000}s 未更新"
+    return None
+
+
+def _has_hedge(session):
+    exchange = session.get("exchange")
+    count, position = session.get("hedge_fills"), session.get("hedge_position")
+    return bool(session.get("hedge_account")
+                or exchange in telemetry_store.SNAPSHOT_ONLY_BASIS_EXCHANGES
+                or (isinstance(exchange, str) and exchange in telemetry_store.SEQUENTIAL_PRIMARY)
+                or (_valid_count(count) and count > 0)
+                or (_finite_reading(position) and abs(position) > telemetry_store.EPS))
+
+
+def _evaluate_imbalance(alerts, key, session, snapshot, primary_venue):
+    """Return whether the observation can resolve an earlier imbalance."""
+    exchange = session.get("exchange")
+    eps = telemetry_store.EPS
+    if exchange in telemetry_store.BASIS_ACTIVITY_EXCHANGES:
+        residual = snapshot.get("confirmed_position")
+        if not _finite_reading(residual):
+            return False
+        # Legacy Arcus portfolios can interleave one signed slot with aggregates.
+        # A nonzero slot still shows risk. A flat slot cannot clear a portfolio.
+        legacy = exchange == "arcus_xyz_portfolio" and session.get("snapshot_scope") != "portfolio"
+        if not legacy and residual < 0:
+            return False
+        if abs(residual) > eps:
+            label = "单对" if exchange == "pair_basis" else "组合"
+            if legacy:
+                label = "单槽或组合"
+            alerts.append(_alert(key, WARNING, f"{label}绝对残差 {abs(residual):.6g}"))
+        return not legacy
+
+    primary = snapshot.get("exchange_position")
+    if not _finite_reading(primary):
+        return False
+    if exchange == "arcus_xyz_basis" and "confirmed_position" in snapshot:
+        # Arcus reports both legs in one observation. Its IOC ledger can lag.
+        net = snapshot["confirmed_position"]
+    else:
+        # Inventory confirmed_position is only the primary order tracker.
+        hedge = session.get("hedge_position")
+        if not _finite_reading(hedge):
+            return False
+        net = primary + hedge
+    if not _finite_reading(net):
+        return False
+    if abs(net) > max(abs(primary) * 0.5, eps):
+        alerts.append(_alert(key, WARNING, f"两腿净敞口 {net:+.6g}（{primary_venue} {primary:+.6g}）"))
+    return True
+
+
+def _evaluate_drawdown(alerts, key, snapshot, now_ms, utc_day_start):
+    """A fallback assessment must use the paired observation's own daily guard."""
+    if snapshot.get("ts_ms", now_ms) < utc_day_start:
+        return False
+    prefix = ""
+    if snapshot.get("equity") is None:
+        paired_ts = snapshot.get("paired_equity_ts_ms")
+        if (type(paired_ts) is not int or paired_ts < utc_day_start
+                or paired_ts > snapshot.get("ts_ms", now_ms)
+                or not 0 <= now_ms - paired_ts <= BASIS_EQUITY_FRESH_MS):
+            return False
+        prefix = "paired_"
+    equity = snapshot.get(prefix + "equity")
+    start = snapshot.get(prefix + "daily_loss_start_equity")
+    limit = snapshot.get(prefix + "daily_loss_limit_pct")
+    day_start = snapshot.get(prefix + "daily_loss_day_start_ms")
+    if (type(day_start) is not int or day_start != utc_day_start
+            or not _finite_reading(equity) or not _finite_reading(start) or start <= 0
+            or not _finite_reading(limit) or not 0 < limit < 1):
+        return False
+    budget = start * limit
+    if equity <= start - budget * LOSS_WARN_FRACTION:
+        severity = CRITICAL if equity <= 0 or equity <= start - budget * 0.9 else WARNING
+        drawdown = (start - equity) / start
+        alerts.append(_alert(key, severity,
+                             f"当日回撤 {drawdown * 100:.2f}%（UTC 日亏熔断 {limit * 100:g}%）"))
+    return True
+
+
 def _evaluate_session_alerts(
     alerts,
     *,
-    unit_active,
+    hold_keys,
+    session_scopes,
     session,
     snapshot,
     now_ms,
     key_prefix="",
     primary_venue="Lighter",
-    include_quota=True,
+    inventory=True,
 ):
-    running = bool(unit_active and session and not session.get("stopped_ms"))
-    if running:
-        last = session.get("last_ms") or 0
-        if now_ms - last > SNAPSHOT_STALE_MS:
-            alerts.append(_alert(f"{key_prefix}telemetry_stale", WARNING,
-                                 f"遥测已 {(now_ms - last) // 1000}s 未更新"))
-    if (session.get("stream_lost") or 0) > 0:
-        alerts.append(_alert(f"{key_prefix}stream_lost", WARNING,
-                             f"私有流中断 {session['stream_lost']} 次"))
-    if (snapshot.get("dropped") or 0) > 0:
-        alerts.append(_alert(f"{key_prefix}telemetry_dropped", WARNING,
-                             f"遥测丢弃 {int(snapshot['dropped'])} 条"))
-
-    raw_equity = snapshot.get("equity")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    sid = session.get("session_id")
     utc_day_start = now_ms - now_ms % 86_400_000
-    if raw_equity is not None:
-        start = snapshot.get("daily_loss_start_equity") or 0
-        limit = snapshot.get("daily_loss_limit_pct") or 0
-        day_start = snapshot.get("daily_loss_day_start_ms")
-    else:
-        paired_ts = snapshot.get("paired_equity_ts_ms")
-        if (isinstance(paired_ts, (int, float))
-                and not isinstance(paired_ts, bool)
-                and paired_ts >= utc_day_start
-                and 0 <= now_ms - paired_ts <= BASIS_EQUITY_FRESH_MS):
-            raw_equity = snapshot.get("paired_equity")
-            start = snapshot.get("paired_daily_loss_start_equity") or 0
-            limit = snapshot.get("paired_daily_loss_limit_pct") or 0
-            day_start = snapshot.get("paired_daily_loss_day_start_ms")
-        else:
-            start, limit, day_start = 0, 0, None
-    equity: float | None = (
-        float(raw_equity)
-        if isinstance(raw_equity, (int, float))
-        and not isinstance(raw_equity, bool)
-        and math.isfinite(raw_equity)
-        else None
-    )
-    if (running and day_start == utc_day_start
-            and start > 0 and equity is not None and 0 < limit < 1):
-        budget = start * limit
-        if equity <= start - budget * LOSS_WARN_FRACTION:
-            severity = CRITICAL if (equity <= 0 or equity <= start - budget * 0.9) else WARNING
-            drawdown = (start - equity) / start
-            alerts.append(_alert(f"{key_prefix}drawdown", severity,
-                                 f"当日回撤 {drawdown * 100:.2f}%（UTC 日亏熔断 {limit * 100:g}%）"))
+    drawdown_key = f"{key_prefix}drawdown"
+    imbalance_key = f"{key_prefix}hedge_imbalance"
+    stream_key = f"{key_prefix}stream_lost"
+    dropped_key = f"{key_prefix}telemetry_dropped"
+    gap_key = f"{key_prefix}inventory_fill_gap"
+    quota_key = f"{key_prefix}volume_quota_low"
+    defense_key = f"{key_prefix}defense_regime"
+    stale_key = f"{key_prefix}telemetry_stale"
+    guarded = {drawdown_key, dropped_key, stream_key, defense_key}
+    if inventory:
+        guarded.update((quota_key, gap_key))
+    if _has_hedge(session):
+        guarded.add(imbalance_key)
+    if isinstance(sid, str) and sid:
+        for key in guarded | {stale_key}:
+            session_scopes[key] = (sid, utc_day_start if key == drawdown_key else None)
 
-    if running and snapshot and session.get("hedge_account"):
-        if session.get("exchange") in ("arcus_xyz_portfolio", "pair_basis_portfolio"):
-            # Multi-symbol portfolios cannot add heterogeneous share counts across tickers;
-            # build_portfolio_snapshot reports exact residual in confirmed_position.
-            net = snapshot.get("confirmed_position")
-            if (isinstance(net, (int, float))
-                    and not isinstance(net, bool)
-                    and math.isfinite(net)
-                    and abs(net) > 1e-12):
-                alerts.append(_alert(f"{key_prefix}hedge_imbalance", WARNING,
-                                     f"组合两腿净敞口 {net:+.4f}"))
-        else:
-            primary = snapshot.get("exchange_position")
-            hedge = session.get("hedge_position")
-            if (primary is not None and hedge is not None
-                    and abs(net := primary + hedge) > max(abs(primary) * 0.5, 1e-12)):
-                alerts.append(_alert(f"{key_prefix}hedge_imbalance", WARNING,
-                                     f"两腿净敞口 {net:+.4f}（{primary_venue} {primary:+.4f}）"))
+    problem = _snapshot_problem(session, snapshot, now_ms)
+    if problem:
+        alerts.append(_alert(stale_key, WARNING, problem))
+        hold_keys.update(guarded.intersection(session_scopes))
+        return
 
-    if running and snapshot:
-        if include_quota:
-            quota = snapshot.get("volume_quota_remaining")
-            if isinstance(quota, int) and not isinstance(quota, bool):
-                if quota <= QUOTA_CRIT_THRESHOLD:
-                    alerts.append(_alert(f"{key_prefix}volume_quota_low", CRITICAL,
-                                         f"Lighter 剩余成交额度过低 ({quota})"))
-                elif quota <= QUOTA_WARN_THRESHOLD:
-                    alerts.append(_alert(f"{key_prefix}volume_quota_low", WARNING,
-                                         f"Lighter 剩余成交额度偏低 ({quota})"))
-        defense = snapshot.get("defense_regime")
-        if defense == "halt":
-            alerts.append(_alert(f"{key_prefix}defense_regime", CRITICAL, "防御状态机已进入 Halt 停机保护"))
-        elif defense == "reduce_only":
-            alerts.append(_alert(f"{key_prefix}defense_regime", WARNING, "防御状态机已进入 ReduceOnly 仅平仓模式"))
+    for key, value, label, unit in (
+        (stream_key, session.get("stream_lost"), "私有流中断", "次"),
+        (dropped_key, snapshot.get("dropped"), "遥测丢弃", "条"),
+    ):
+        if _valid_count(value):
+            guarded.discard(key)
+            if value > 0:
+                alerts.append(_alert(key, WARNING, f"{label} {value} {unit}"))
+
+    if _evaluate_drawdown(alerts, drawdown_key, snapshot, now_ms, utc_day_start):
+        guarded.discard(drawdown_key)
+    if imbalance_key in guarded and _evaluate_imbalance(alerts, imbalance_key, session, snapshot, primary_venue):
+        guarded.discard(imbalance_key)
+
+    if inventory:
+        gap = session.get("inventory_fill_gap")
+        recorded, tracked = session.get("fills"), snapshot.get("fill_count")
+        if snapshot and _valid_count(gap):
+            guarded.discard(gap_key)
+            if gap:
+                alerts.append(_alert(gap_key, WARNING, f"Lighter 主腿成交账本缺少 {gap} 笔，盈亏待核实"))
+        elif gap is None and _valid_count(recorded) and _valid_count(tracked) and tracked <= recorded:
+            # A complete ledger omits the gap field. Missing counters cannot confirm recovery.
+            guarded.discard(gap_key)
+        quota = snapshot.get("volume_quota_remaining")
+        if type(quota) is int and -(2**63) <= quota < 2**63:
+            guarded.discard(quota_key)
+            if quota <= QUOTA_CRIT_THRESHOLD:
+                alerts.append(_alert(quota_key, CRITICAL, f"Lighter 剩余成交额度过低 ({quota})"))
+            elif quota <= QUOTA_WARN_THRESHOLD:
+                alerts.append(_alert(quota_key, WARNING, f"Lighter 剩余成交额度偏低 ({quota})"))
+    defense = snapshot.get("defense_regime")
+    if defense == "halt":
+        alerts.append(_alert(defense_key, CRITICAL, "防御状态机已进入 Halt 停机保护"))
+    elif defense == "reduce_only":
+        alerts.append(_alert(defense_key, WARNING, "防御状态机已进入 ReduceOnly 仅平仓模式"))
+    if defense in telemetry_store.DEFENSE_REGIMES:
+        guarded.discard(defense_key)
+    # Only a valid observation can clear a guard, and only in its own session.
+    hold_keys.update(guarded.intersection(session_scopes))
 
 
 def evaluate(status, summary, now_ms):
@@ -265,8 +393,11 @@ def evaluate(status, summary, now_ms):
                              f"Arcus-XYZ 套利策略异常退出 ({arcus.get('Result', 'unknown')})"))
     for unit_name, key, label in (
         ("aleph-tx-pair-basis", "pair_basis_failed", "PairBasis 多所组合策略"),
+        ("aleph-tx-entropy-lighter", "entropy_lighter_failed", "Entropy-Lighter 套利策略"),
+        ("aleph-tx-arcus-rh", "arcus_rh_failed", "Arcus-RH 激励做市策略"),
         ("aleph-tx-arcus-core-mu", "arcus_core_mu_failed", "Arcus-Core MU 策略"),
         ("aleph-tx-xyz-lighter", "xyz_lighter_failed", "XYZ-Lighter 套利策略"),
+        ("aleph-tx-lighter-queue-mm", "lighter_queue_mm_failed", "Lighter 队列做市策略"),
     ):
         svc = services.get(unit_name, {})
         if svc.get("ActiveState") == "failed":
@@ -276,66 +407,64 @@ def evaluate(status, summary, now_ms):
     quote_warnings, hold_prefixes, consumers = quote_alerts(status or {}, summary or {})
     alerts.extend(_alert(key, WARNING, message) for key, message in quote_warnings.items())
 
+    hold_keys = set()
+    session_scopes = {}
     unit_sessions = (summary or {}).get("unit_sessions")
     if isinstance(unit_sessions, dict):
-        emitted_missing = set()
-        for unit, entry in unit_sessions.items():
-            if isinstance(entry, dict) and services.get(unit, {}).get("ActiveState") == "active":
-                status_name = entry.get("telemetry_status")
-                if status_name == "unwired":
-                    alerts.append(_alert(f"telemetry_unwired_{unit}", WARNING, f"{unit} 正在运行，缺少策略会话遥测"))
-                elif status_name == "awaiting_session" or (entry.get("session") or {}).get("stopped_ms"):
-                    emitted_missing.add(unit)
-                    alerts.append(_alert(f"telemetry_session_missing_{unit}", WARNING,
-                                         f"{unit} 正在运行，尚未收到本次运行的策略会话"))
-        unit_specs = (
-            ("aleph-tx-live", live_active, "", "Lighter", True),
-            ("aleph-tx-arcus-xyz", arcus_active, "arcus_", "Arcus", False),
-            ("aleph-tx-pair-basis", services.get("aleph-tx-pair-basis", {}).get("ActiveState") == "active",
-             "pair_basis_", "MultiVenue", False),
-            ("aleph-tx-arcus-core-mu", services.get("aleph-tx-arcus-core-mu", {}).get("ActiveState") == "active",
-             "arcus_lighter_", "Arcus", False),
-            ("aleph-tx-xyz-lighter", services.get("aleph-tx-xyz-lighter", {}).get("ActiveState") == "active",
-             "xyz_lighter_", "TradeXYZ", False),
-        )
-        for unit, unit_active, prefix, primary_venue, include_quota in unit_specs:
+        for unit, prefix, primary_venue in (
+            ("aleph-tx-live", "", "Lighter"),
+            ("aleph-tx-arcus-xyz", "arcus_", "Arcus"),
+            ("aleph-tx-pair-basis", "pair_basis_", "MultiVenue"),
+            ("aleph-tx-entropy-lighter", "entropy_lighter_", "Entropy"),
+            ("aleph-tx-arcus-rh", "arcus_rh_", "Arcus"),
+            ("aleph-tx-arcus-core-mu", "arcus_lighter_", "Arcus"),
+            ("aleph-tx-xyz-lighter", "xyz_lighter_", "TradeXYZ"),
+            ("aleph-tx-lighter-queue-mm", "lighter_queue_mm_", "LighterRH"),
+        ):
+            if services.get(unit, {}).get("ActiveState") != "active":
+                continue
             entry = unit_sessions.get(unit)
-            if not entry:
-                if (
-                    unit_active
-                    and unit not in emitted_missing
-                    and unit in (
-                        "aleph-tx-arcus-xyz",
-                        "aleph-tx-pair-basis",
-                        "aleph-tx-arcus-core-mu",
-                        "aleph-tx-xyz-lighter",
-                    )
-                ):
-                    alerts.append(_alert(f"telemetry_session_missing_{unit}", WARNING,
-                                         f"{unit} 正在运行，尚未收到本次运行的策略会话"))
+            entry = entry if isinstance(entry, dict) else {}
+            session = entry.get("session")
+            if entry.get("telemetry_status") == "unwired":
+                alerts.append(_alert(f"telemetry_unwired_{unit}", WARNING, f"{unit} 正在运行，缺少策略会话遥测"))
+                continue
+            if entry.get("telemetry_status") == "awaiting_session" or not _active_session(session):
+                alerts.append(_alert(f"telemetry_session_missing_{unit}", WARNING,
+                                     f"{unit} 正在运行，尚未收到本次运行的策略会话"))
                 continue
             _evaluate_session_alerts(
                 alerts,
-                unit_active=unit_active,
-                session=entry.get("session") or {},
-                snapshot=entry.get("snapshot") or {},
+                hold_keys=hold_keys,
+                session_scopes=session_scopes,
+                session=session,
+                snapshot=entry.get("snapshot"),
                 now_ms=now_ms,
                 key_prefix=prefix,
                 primary_venue=primary_venue,
-                include_quota=include_quota,
+                inventory=unit == "aleph-tx-live",
             )
-    else:
-        session = (summary or {}).get("session") or {}
-        snapshot = (summary or {}).get("snapshot") or {}
-        _evaluate_session_alerts(
-            alerts,
-            unit_active=(live_active or arcus_active),
-            session=session,
-            snapshot=snapshot,
-            now_ms=now_ms,
-        )
+    elif _active_session((summary or {}).get("session")):
+        # Legacy summaries predate per-unit selection and use unprefixed alert keys.
+        exchange = summary["session"].get("exchange")
+        if exchange in telemetry_store.ARCUS_XYZ_EXCHANGES:
+            active = arcus_active
+        elif exchange in ("lighter", "lighter_robinhood"):
+            active = live_active
+        else:
+            active = live_active or arcus_active
+        if active:
+            _evaluate_session_alerts(
+                alerts,
+                hold_keys=hold_keys,
+                session_scopes=session_scopes,
+                session=summary["session"],
+                snapshot=summary.get("snapshot"),
+                now_ms=now_ms,
+                primary_venue="Arcus" if exchange in telemetry_store.ARCUS_XYZ_EXCHANGES else "Lighter",
+                inventory=exchange not in telemetry_store.ARCUS_XYZ_EXCHANGES,
+            )
 
-    hold_keys = set()
     observed_targets = {}
     status_dict = status or {}
     ingest_health = status_dict.get("ingest_health")
@@ -347,7 +476,7 @@ def evaluate(status, summary, now_ms):
                 WARNING,
                 f"遥测目录存在 {unreadable} 个无法读取的 .jsonl 文件，请检查属主与权限",
             ))
-    _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, status_dict.get("accounts"))
+    _evaluate_cross_venue_exposure(alerts, hold_keys, hold_prefixes, status_dict.get("accounts"), now_ms)
 
     if "disk" in status_dict:
         disk = status_dict.get("disk")
@@ -362,17 +491,13 @@ def evaluate(status, summary, now_ms):
                 observed_targets["disk_space_low"] = disk_target
                 flywheel_disk = status_dict.get("flywheel")
                 capture_path = flywheel_disk.get("capture_dir") if isinstance(flywheel_disk, dict) else None
-                warn_gib = DISK_WARN_FREE_GIB
-                if disk_target and disk_target == capture_path:
-                    warn_gib = CAPTURE_DISK_WARN_FREE_GIB
-                free_bytes = disk.get("free_bytes")
-                actual_free = free_bytes / (1 << 30) if type(free_bytes) is int and free_bytes >= 0 else free_gib
-                if actual_free < DISK_CRIT_FREE_GIB:
-                    alerts.append(_alert("disk_space_low", CRITICAL,
-                                         f"宿主机磁盘可用空间不足 ({free_gib:.2f} GiB < {DISK_CRIT_FREE_GIB:g} GiB)"))
-                elif actual_free < warn_gib:
-                    alerts.append(_alert("disk_space_low", WARNING,
-                                         f"宿主机磁盘可用空间偏低 ({free_gib:.2f} GiB < {warn_gib:g} GiB)"))
+                severity, threshold = disk_severity(
+                    free_gib, disk.get("free_bytes"), capture=bool(disk_target and disk_target == capture_path),
+                )
+                if severity != "ok":
+                    level = "不足" if severity == CRITICAL else "偏低"
+                    alerts.append(_alert("disk_space_low", severity,
+                                         f"宿主机磁盘可用空间{level} ({free_gib:.2f} GiB < {threshold:g} GiB)"))
             else:
                 hold_keys.add("disk_space_low")
 
@@ -467,6 +592,7 @@ def evaluate(status, summary, now_ms):
         hold_prefixes=hold_prefixes,
         observed_targets=observed_targets,
         quote_consumers=consumers,
+        session_scopes=session_scopes,
     )
 
 
@@ -479,6 +605,7 @@ class Alerter:
         self.clock = clock
         self.active = {}
         self._targets = {}
+        self._session_scopes = {}
         self._quote_consumers = frozenset()
         self._delivered = {}
         self.lock = threading.Lock()
@@ -489,12 +616,13 @@ class Alerter:
         hold_keys = getattr(alerts, "hold_keys", frozenset())
         hold_prefixes = getattr(alerts, "hold_prefixes", ())
         observed_targets = getattr(alerts, "observed_targets", {})
+        scopes = getattr(alerts, "_session_scopes", {})
         with self.lock:
             current = {}
             next_targets = {}
             for alert in alerts:
                 key = alert["key"]
-                previous = self.active.get(key)
+                previous = self.active.get(key) if scopes.get(key) == self._session_scopes.get(key) else None
                 # Keep an established critical exposure open until all accounts
                 # can verify it. The partial observation supplies current context.
                 if alert.get("coverage") == "partial" and previous and previous["severity"] == CRITICAL:
@@ -504,7 +632,7 @@ class Alerter:
                 obs_target = observed_targets.get(key, self._targets.get(key))
                 next_targets[key] = obs_target
             for key, previous in self.active.items():
-                if key in current:
+                if key in current or scopes.get(key) != self._session_scopes.get(key):
                     continue
                 prev_target = self._targets.get(key)
                 obs_target = observed_targets.get(key)
@@ -527,6 +655,7 @@ class Alerter:
                     next_targets[key] = prev_target
             self.active = current
             self._targets = next_targets
+            self._session_scopes = scopes
             self._quote_consumers = getattr(alerts, "quote_consumers", frozenset())
             snapshot = sorted(self.active.values(),
                               key=lambda a: (a["severity"] != CRITICAL, a["key"]))

@@ -10,6 +10,9 @@ Type=notify
 WatchdogSec=60s
 User=aleph-tx
 Group=aleph-tx
+CPUAffinity=0
+CPUQuota=50%
+MemoryMax=512M
 # journal: dashboard log viewer. Telemetry is read via group aleph-tx (see tmpfiles).
 SupplementaryGroups=systemd-journal
 StateDirectory=aleph-tx-monitor

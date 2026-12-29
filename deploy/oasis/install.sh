@@ -185,6 +185,21 @@ activate_release() {
   fi
   run_priv ln -sfn "$dest" "$root/.current-$release"
   run_priv mv -Tf "$root/.current-$release" "$root/current"
+  # On 2-vCPU hosts (e.g. t2d-standard-2), preserve 4-vCPU baseline unit templates while
+  # auto-installing a non-destructive drop-in pinning CPUAffinity=2 services to core 1.
+  local host_cpus
+  host_cpus=$(nproc 2>/dev/null || printf '0')
+  if [[ "$host_cpus" -eq 2 ]]; then
+    for aff_unit in aleph-tx-arcus-xyz.service aleph-tx-pair-basis.service; do
+      local dropin_dir="$systemd_dir/${aff_unit}.d"
+      local dropin_file="$dropin_dir/10-2vcpu-affinity.conf"
+      if [[ ! -e "$dropin_file" ]]; then
+        run_priv install -d -m 0755 "$dropin_dir"
+        printf '[Service]\nCPUAffinity=\nCPUAffinity=1\n' | run_priv tee "$dropin_file" >/dev/null
+        run_priv chmod 0644 "$dropin_file"
+      fi
+    done
+  fi
   if [[ "${ALEPH_RUN_PREFLIGHT_CHECK:-1}" == "1" ]]; then
     local preflight_out
     if ! preflight_out=$(run_priv "$python_bin" -E -S -B "$dest/preflight_node.py" --check \

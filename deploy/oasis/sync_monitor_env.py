@@ -29,11 +29,17 @@ PRESERVED_OPERATIONAL_KEYS = (
     "ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC",
     "ALEPH_MONITOR_RETENTION_DAYS",
     "ALEPH_MONITOR_PORT",
+    "ALEPH_DEV_COVERAGE_PATH",
+    "ALEPH_E4_SOCKET",
+    "ALEPH_E4_BOUNDARY_SOCKET",
 )
 SENSITIVE_PRESERVED_KEYS = frozenset({
     "ALEPH_MONITOR_CONTROL_TOKEN",
     "ALEPH_MONITOR_ALERT_WEBHOOK",
     "ALEPH_MONITOR_HEARTBEAT_URL",
+    "ALEPH_DEV_COVERAGE_PATH",
+    "ALEPH_E4_SOCKET",
+    "ALEPH_E4_BOUNDARY_SOCKET",
 })
 PRESERVED_PUBLIC_OVERRIDE_KEYS = (
     "ALEPH_MONITOR_HL_XYZ_ADDRESS",
@@ -66,12 +72,16 @@ def parse_dotenv(path: Path) -> dict[str, str]:
 
 
 def build_monitor_env(source_env: dict[str, str], existing_env: dict[str, str] | None = None) -> list[tuple[str, str]]:
-    """Build deterministic `(KEY, VALUE)` pairs containing zero secret material."""
+    """Import public IDs from the source and retain monitor settings only from the destination."""
     pairs: list[tuple[str, str]] = []
     existing = existing_env or {}
     for key in PRESERVED_OPERATIONAL_KEYS:
-        val = existing.get(key, "").strip()
-        if val:
+        if key not in existing:
+            continue
+        val = existing[key].strip()
+        # install.sh generates a token only when the assignment is absent.
+        # An explicit empty assignment keeps control disabled across upgrades.
+        if val or key == "ALEPH_MONITOR_CONTROL_TOKEN":
             pairs.append((key, val))
 
     source_overrides = {
@@ -120,8 +130,8 @@ def sync_monitor_env_file(source: Path, output: Path | None = None, *, dry_run: 
     source_env = parse_dotenv(source)
     existing_env = parse_dotenv(output) if (output is not None and output.is_file()) else None
     pairs = build_monitor_env(source_env, existing_env)
-    rendered = render_monitor_env(pairs, redact_sensitive=False)
     if output is not None and not dry_run:
+        rendered = render_monitor_env(pairs)
         output.parent.mkdir(parents=True, exist_ok=True)
         tmp = output.with_name(f".{output.name}.tmp.{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -142,13 +152,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Private `.env*` file to extract public IDs from")
     parser.add_argument("--output", type=Path, default=None, help="Destination monitor.env path (writes mode 0600)")
-    parser.add_argument("--dry-run", action="store_true", help="Print redacted preview without writing secrets")
+    parser.add_argument("--dry-run", action="store_true", help="Print a redacted preview without writing the file")
     args = parser.parse_args()
     if args.dry_run or args.output is None:
-        source_env = parse_dotenv(args.source)
-        existing_env = parse_dotenv(args.output) if (args.output is not None and args.output.is_file()) else None
-        pairs = build_monitor_env(source_env, existing_env)
-        sys.stdout.write(render_monitor_env(pairs, redact_sensitive=True))
+        sys.stdout.write(sync_monitor_env_file(args.source, args.output, dry_run=True))
     else:
         sync_monitor_env_file(args.source, args.output, dry_run=False)
     return 0

@@ -1,5 +1,6 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { NowContext } from '../clock'
 import { PnlChart } from './PnlChart'
 
 const mocks = vi.hoisted(() => ({ usePnl: vi.fn(), setData: [] as unknown[] }))
@@ -39,6 +40,29 @@ afterEach(() => {
 })
 
 describe('PnlChart', () => {
+  it('suspends hidden queries and resumes the selected interval on the shared clock', () => {
+    mocks.usePnl.mockReturnValue({ data: undefined })
+    const panel = (active: boolean, now: number) => (
+      <NowContext value={now}><PnlChart sessionId="s" active={active} /></NowContext>
+    )
+    const { rerender } = render(panel(false, 86_459_999))
+    expect(mocks.usePnl).toHaveBeenLastCalledWith('5m', 0, 's', false, 'mainnet')
+    rerender(panel(true, 86_460_000))
+    expect(mocks.usePnl).toHaveBeenLastCalledWith('5m', 60_000, 's', true, 'mainnet')
+  })
+
+  it('separates network cache keys and clears results when the default network changes mid-request', () => {
+    mocks.usePnl.mockReturnValue({ data: { network: 'testnet', pnl: [bucket(1, 1)], equity: [] } })
+    const { rerender } = render(<PnlChart network="Testnet" />)
+    expect(mocks.usePnl.mock.calls.at(-1)?.[4]).toBe('testnet')
+    expect(screen.getByText(/区间已实现变动/)).toBeTruthy()
+    rerender(<PnlChart network="Mainnet" />)
+    expect(mocks.usePnl.mock.calls.at(-1)?.[4]).toBe('mainnet')
+    expect(screen.getByText(/会话网络已变化/)).toBeTruthy()
+    expect(screen.queryByText(/区间已实现变动/)).toBeNull()
+    expect(mocks.setData.slice(-3)).toEqual([[], [], []])
+  })
+
   it('titles the Arcus session by its own venue and scope', () => {
     mocks.usePnl.mockReturnValue({ data: { bucket: '5m', pnl: [], equity: [] }, error: null })
     render(<PnlChart sessionId="s1" exchange="arcus_xyz_basis" />)

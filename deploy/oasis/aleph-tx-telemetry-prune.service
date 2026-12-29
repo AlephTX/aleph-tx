@@ -1,0 +1,14 @@
+[Unit]
+Description=Prune rotated AlephTX telemetry files and old SQLite rows
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=aleph-tx
+Group=aleph-tx
+ExecStart=/usr/bin/python3 -E -S -B /opt/aleph-tx/current/telemetry_store.py prune --dir /var/lib/aleph-tx-telemetry --db /var/lib/aleph-tx-monitor/telemetry.sqlite3 --max-age-days 7 --max-mb 200 --retention-days 14
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/aleph-tx-telemetry /var/lib/aleph-tx-monitor

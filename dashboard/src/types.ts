@@ -17,13 +17,14 @@ export interface Market {
   mid?: number
   spread_bps?: number
   age_ms?: number
+  optional?: boolean
 }
 
 export interface Position {
   symbol: string
   size: string
   entry: string | null
-  unrealized_pnl: string
+  unrealized_pnl: string | null
   liquidation: string | null
 }
 
@@ -32,9 +33,11 @@ export interface AccountSnapshot {
   positions?: Position[]
   as_of?: string
   error?: string
+  consecutive_errors?: number
 }
 
 export interface DiskStatus {
+  severity?: 'ok' | 'warning' | 'critical'
   state?: 'ok' | 'unavailable'
   path: string
   free_gib?: number
@@ -196,6 +199,23 @@ export interface LiveUnit {
 export interface IngestHealth {
   corrupt_lines: number
   truncated_files: number
+  unreadable_files?: number
+  unreadable_errors?: number
+}
+
+export interface AlertsResp {
+  alerts: Alert[]
+  webhook: boolean
+  heartbeat: {
+    enabled: boolean
+    interval_sec: number
+    state: 'disabled' | 'waiting' | 'ok' | 'error'
+    last_ok_ms: number | null
+    last_error: string | null
+    last_error_ms: number | null
+    consecutive_failures: number
+    ok_count: number
+  }
 }
 
 export interface StatusResp {
@@ -224,8 +244,23 @@ export interface Alert {
   since_ms: number
 }
 
+export interface BasisActivity {
+  abs_net_imbalance: number | null
+  open_slots?: number | null
+  open_notional_usd?: number | null
+  signals?: number | null
+  executions?: number | null
+  orphan_unwinds?: number | null
+  estimated_fees_usd?: number | null
+}
+
 export interface Session {
   session_id: string
+  execution_source?: 'orders' | 'hedge_fills' | 'basis_fills' | 'snapshots' | 'shadow'
+  basis_activity?: BasisActivity | null
+  snapshot_scope?: 'portfolio' | null
+  /** More inventory fills observed by the Rust tracker than present in the ledger. */
+  inventory_fill_gap?: number
   network: string | null
   exchange: string | null
   symbol: string | null
@@ -285,7 +320,18 @@ export interface BasisLegCoverage {
   observed_fees_usd: number | null
 }
 
-export type BasisFillCoverage = Record<'primary' | 'hedge', BasisLegCoverage>
+export interface BasisFillCoverage {
+  primary: BasisLegCoverage
+  hedge: BasisLegCoverage & {
+    /** Absent before stop or on older monitors, null for a stop without usable counters. */
+    lighter_fill_gaps?: {
+      pending_orders: number
+      expired_orders: number
+      queue_overflow_attempts: number
+      conflicting_orders: number
+    } | null
+  }
+}
 
 export interface BasisFill {
   session_id: string
@@ -393,7 +439,7 @@ export interface Snapshot {
   hedge_exchange_position?: number | null
   ts_ms?: number
   equity: number | null
-  session_start_equity: number
+  session_start_equity: number | null
   daily_loss_day_start_ms?: number | null
   daily_loss_start_equity?: number | null
   daily_loss_limit_pct?: number | null
@@ -417,7 +463,7 @@ export interface Snapshot {
   orders_placed: number | null
   orders_rejected: number | null
   active_orders: number | null
-  dropped: number
+  dropped: number | null
   /** Post-fill markout diagnostics; null on legacy snapshots or before warm-up. */
   markout_marked?: number | null
   markout_expired?: number | null
@@ -448,6 +494,12 @@ export interface SummaryResp {
   session: Session | null
   snapshot: Snapshot | null
   windows: { today: Window; '24h': Window; '7d': Window; all: Window }
+  checked_ms?: number
+}
+
+export interface SessionsResp {
+  sessions: Session[]
+  checked_ms?: number
 }
 
 export interface Fill {
@@ -462,10 +514,11 @@ export interface Fill {
   notional: number
   fee: number
   trade_id: number
-  realized_delta: number
-  position_after: number
-  avg_cost_after: number
-  net_pnl_after: number
+  /** Null when the inventory tracker reports missing rows in the primary ledger. */
+  realized_delta: number | null
+  position_after: number | null
+  avg_cost_after: number | null
+  net_pnl_after: number | null
   /** Absent from older servers; null for older writers. Both are unknown. */
   fee_source?: LighterFeeSource | null
 }
@@ -483,7 +536,8 @@ export interface HedgeFill {
   size: number
   notional: number
   fee: number
-  realized_delta: number
+  /** Unavailable for portfolio fills without instrument-level cost basis. */
+  realized_delta: number | null
   position_after: number
   /** 'configured_rate' = estimated from configured taker bps; null = legacy unknown. */
   fee_source?: HedgeFeeSource | null
@@ -494,8 +548,8 @@ export interface Order {
   client_order_id: number
   order_index: number | null
   side: 'buy' | 'sell' | null
-  price: number
-  size: number
+  price: number | null
+  size: number | null
   status: string
   filled: number
   fill_notional: number
@@ -516,12 +570,13 @@ export interface EquityBucket {
   t: number
   last_ts: number
   equity: number
-  position: number
-  mid: number
+  position: number | null
+  mid: number | null
 }
 
 export interface PnLResp {
   bucket: string
+  network?: string | null
   equity_session_id?: string | null
   cumulative_ledger_missing?: boolean
   window_ledger_missing?: boolean

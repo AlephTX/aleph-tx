@@ -100,6 +100,19 @@ const SAMPLE_ORDERS: Order[] = [
 ]
 
 describe('OrderBookLadder', () => {
+  it('matches the Robinhood writer to its own SHM venue without conflating Core', () => {
+    const rh = { ...LIGHTER_ETH_DEPTH, venue: 'LighterRH' }
+    render(
+      <OrderBookLadder depth={[LIGHTER_ETH_DEPTH, rh]} orders={SAMPLE_ORDERS}
+        sessionVenue="lighter_robinhood" sessionSymbol="ETH" />,
+    )
+    expect(screen.getByTestId('own-order-overlay-count')).toBeTruthy()
+    const selector = screen.getByLabelText('选择五档深度市场') as HTMLSelectElement
+    expect(selector.value).toBe('LighterRH:ETH')
+    fireEvent.change(selector, { target: { value: 'Lighter:ETH' } })
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
+  })
+
   it('renders top-5 bids/asks and overlays matching open/partial resting orders only', () => {
     render(
       <OrderBookLadder
@@ -179,6 +192,8 @@ describe('OrderBookLadder', () => {
     expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
 
     const edgeOrders: Order[] = [
+      { ...SAMPLE_ORDERS[0]!, client_order_id: 204, price: null },
+      { ...SAMPLE_ORDERS[0]!, client_order_id: 205, size: null },
       {
         ...SAMPLE_ORDERS[0]!,
         client_order_id: 201,
@@ -212,11 +227,61 @@ describe('OrderBookLadder', () => {
         sessionSymbol="ETH"
       />,
     )
-    // Order 201 has remaining === 0 (skipped), Order 203 has NaN size (skipped); only Order 202 (0.4) overlays Bid 2.
-    expect(screen.getByTestId('own-order-overlay-count').textContent).toContain('1')
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
     expect(screen.queryByTestId('own-order-bid-1')).toBeNull()
-    expect(screen.getByTestId('own-order-bid-2').textContent).toContain('0.4')
+    expect(screen.queryByTestId('own-order-bid-2')).toBeNull()
     expect(screen.queryByTestId('own-order-bid-3')).toBeNull()
+  })
+
+  it('suppresses stale or invalid overlays, spread and imbalance even with a matching session', () => {
+    const props = { orders: SAMPLE_ORDERS, sessionVenue: 'Lighter', sessionSymbol: 'ETH' }
+    const stale = { ...LIGHTER_ETH_DEPTH, state: 'stale' as const, age_ms: 15_001 }
+    const { rerender } = render(<OrderBookLadder depth={[stale]} {...props} />)
+    expect(screen.getByText(/过期/)).toBeTruthy()
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
+    expect(screen.getByTestId('depth-imbalance-value').textContent).toBe('—')
+    expect(screen.getByTestId('spread-bps-badge').textContent).toContain('—')
+
+    const locked = { ...LIGHTER_ETH_DEPTH, asks: [{ price: 3000, size: 1 }] }
+    rerender(<OrderBookLadder depth={[locked]} {...props} />)
+    expect(screen.getByText('无效深度')).toBeTruthy()
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
+    expect(screen.getByTestId('spread-bps-badge').textContent).toContain('—')
+  })
+
+  it('does not display stale or crossed top-of-book fallback prices', () => {
+    const stale = { ...MARKETS[0]!, state: 'stale', age_ms: 15_001 }
+    const { rerender } = render(<OrderBookLadder depth={[BINANCE_ETH_DEPTH]} markets={[stale]} />)
+    expect(screen.getByText('最优报价过期')).toBeTruthy()
+    expect(screen.queryByText('3,000.10')).toBeNull()
+    const crossed = { ...MARKETS[0]!, ask: 2999 }
+    rerender(<OrderBookLadder depth={[BINANCE_ETH_DEPTH]} markets={[crossed]} />)
+    expect(screen.getByText('最优报价不可用')).toBeTruthy()
+    expect(screen.queryByText('3,000.10')).toBeNull()
+  })
+
+  it('does not count an order twice across low-priced adjacent ticks', () => {
+    const depth = {
+      ...LIGHTER_ETH_DEPTH,
+      bids: [{ price: 1e-8, size: 1 }, { price: 0.9e-8, size: 1 }],
+      asks: [{ price: 1.1e-8, size: 2 }],
+    }
+    const order = { ...SAMPLE_ORDERS[0]!, price: 1e-8 }
+    render(<OrderBookLadder depth={[depth]} orders={[order]} sessionVenue="Lighter" sessionSymbol="ETH" />)
+    expect(screen.getByTestId('own-order-overlay-count').textContent).toContain('1')
+    expect(screen.queryByTestId('own-order-bid-2')).toBeNull()
+  })
+
+  it('keeps DEX namespaces distinct even when the letters and price agree', () => {
+    render(
+      <OrderBookLadder
+        depth={[{ ...LIGHTER_ETH_DEPTH, symbol: 'xyz:ETH' }]}
+        orders={SAMPLE_ORDERS}
+        sessionVenue="Lighter"
+        sessionSymbol="xyzETH"
+      />,
+    )
+    expect(screen.queryByTestId('own-order-overlay-count')).toBeNull()
   })
 
   it('handles partial/legacy DepthBook payloads omitting bids or asks without throwing', () => {
@@ -229,7 +294,7 @@ describe('OrderBookLadder', () => {
     expect(screen.getByText(/等待五档深度快照/)).toBeTruthy()
   })
 
-  it('displays SSE 5Hz emerald pill when streamMode is sse and REST 2s zinc pill otherwise', () => {
+  it('displays SSE 5Hz emerald pill when streamMode is sse and REST 3s zinc pill otherwise', () => {
     const { rerender } = render(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} streamMode="sse" />)
     const ssePill = screen.getByTestId('book-stream-mode')
     expect(ssePill.textContent).toContain('SSE 5Hz')
@@ -237,7 +302,7 @@ describe('OrderBookLadder', () => {
 
     rerender(<OrderBookLadder depth={[LIGHTER_ETH_DEPTH]} streamMode="rest" />)
     const restPill = screen.getByTestId('book-stream-mode')
-    expect(restPill.textContent).toContain('REST 2s')
+    expect(restPill.textContent).toContain('REST 3s')
     expect(restPill.className).toContain('zinc')
   })
 
@@ -325,6 +390,23 @@ describe('OrderBookLadder', () => {
     act(() => {
       vi.advanceTimersByTime(2000)
     })
+  })
+
+  it('renews a continuing move, then clears timers on market switch', () => {
+    vi.useFakeTimers()
+    const books = (price: number) => [
+      { ...LIGHTER_ETH_DEPTH, asks: [{ price, size: 1 }] },
+      { ...LIGHTER_ETH_DEPTH, symbol: 'BTC' },
+    ]
+    const { rerender } = render(<OrderBookLadder depth={books(3001)} />)
+    rerender(<OrderBookLadder depth={books(3002)} />)
+    act(() => { vi.advanceTimersByTime(900) })
+    rerender(<OrderBookLadder depth={books(3003)} />)
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(screen.getByTestId('ask-price-1').dataset.priceFlash).toBe('up')
+    fireEvent.change(screen.getByLabelText('选择五档深度市场'), { target: { value: 'Lighter:BTC' } })
+    expect(screen.getByTestId('ask-price-1').dataset.priceFlash).toBeUndefined()
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('does not enter an infinite render loop or poison cumulative depth bars on NaN/non-finite level prices or sizes', () => {

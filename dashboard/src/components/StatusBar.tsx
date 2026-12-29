@@ -73,16 +73,21 @@ export function StatusBar({
   status,
   error,
   updatedAt,
+  localNow,
   sessionStarted,
+  sessionUnconfirmed,
   sessionStopped,
 }: {
   status: StatusResp | undefined
   error: unknown
   updatedAt: number
+  localNow?: number
   sessionStarted: number | null
+  sessionUnconfirmed?: boolean
   sessionStopped: number | null
 }) {
   const now = useNow()
+  const pollNow = localNow ?? now
   const liveUnits = useMemo(() => liveUnitsOf(status), [status])
   const labels = useMemo(
     () => ({ ...LABELS, ...Object.fromEntries(liveUnits.map((u) => [u.unit, u.label])) }),
@@ -92,7 +97,7 @@ export function StatusBar({
     const state = status?.services[u.unit]?.ActiveState
     return state !== undefined && state !== 'inactive' && state !== 'failed'
   })
-  const stale = updatedAt > 0 && now - updatedAt > 15_000
+  const stale = updatedAt > 0 && pollNow - updatedAt > 15_000
   const link: { tone: BadgeTone; text: string } = error
     ? { tone: 'bad', text: '连接中断' }
     : !status
@@ -130,7 +135,7 @@ export function StatusBar({
           {sessionStarted
             ? sessionStopped
               ? `会话已结束 ${ago(sessionStopped, now)}`
-              : `会话运行 ${duration(now - sessionStarted)}`
+              : sessionUnconfirmed ? '会话心跳未确认' : `会话运行 ${duration(now - sessionStarted)}`
             : '暂无会话'}
         </div>
         {(status?.clock || status?.cpu_stat) && (
@@ -162,7 +167,7 @@ export function StatusBar({
         <div className="ml-auto flex items-center gap-4">
           <div className="hidden text-right text-[11px] leading-tight text-muted sm:block">
             <div className="num">release {status?.release?.id ?? '—'}</div>
-            <div>更新 {updatedAt ? ago(updatedAt, now) : '—'}</div>
+            <div>更新 {updatedAt ? ago(updatedAt, pollNow) : '—'}</div>
           </div>
           {status?.control_enabled && <StopButton liveActive={liveActive} units={liveUnits} />}
         </div>

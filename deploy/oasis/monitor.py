@@ -2,7 +2,6 @@
 """Loopback dashboard API: feeder quotes, services, accounts, strategy telemetry, and stop control."""
 
 import hmac
-import itertools
 import json
 import math
 import os
@@ -34,15 +33,15 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
 if __package__:
-    from .alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
+    from .alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, disk_severity, evaluate, parse_heartbeat_interval
     from .archive_health import archive_progress
     from .quote_consumption import invocation_digest, source_digest
-    from .telemetry_store import TelemetryStore
+    from .telemetry_store import TelemetryStore, is_mainnet_session
 else:
-    from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, evaluate, parse_heartbeat_interval
+    from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, disk_severity, evaluate, parse_heartbeat_interval
     from archive_health import archive_progress
     from quote_consumption import invocation_digest, source_digest
-    from telemetry_store import TelemetryStore
+    from telemetry_store import TelemetryStore, is_mainnet_session
 
 ROOT = Path(__file__).resolve().parent
 MATRIX = "/run/aleph-tx-market/aleph-matrix"
@@ -53,13 +52,17 @@ SERVICES = (
     "aleph-tx-live",
     "aleph-tx-arcus-xyz",
     "aleph-tx-pair-basis",
+    "aleph-tx-entropy-lighter",
+    "aleph-tx-arcus-rh",
     "aleph-tx-arcus-core-mu",
     "aleph-tx-xyz-lighter",
+    "aleph-tx-lighter-queue-mm",
 )
 # Layout in feeder/shm/matrix.go and feeder/shm/depth.go; IDs in feeder/exchanges/common.go.
 NUM_SYMBOLS = 2048
 NUM_EXCHANGES = 12
 BBO = struct.Struct("<IBBHQdddd16x")
+BBO_V2 = struct.Struct("<IBBHQddddQQ")
 DEPTH_LEVELS = 5
 DEPTH_HEADER_SIZE = NUM_SYMBOLS * 8
 DEPTH_SLOT = struct.Struct("<IBxHB7xQ20d72x")
@@ -90,7 +93,16 @@ DEFAULT_SSE_WRITE_TIMEOUT_S = 5.0
 DEFAULT_MAX_CONNECTIONS = 32
 DEFAULT_MAX_SSE_CLIENTS = 8
 DEFAULT_BOOK_STREAM_INTERVAL_S = 0.2
-DEFAULT_BOOK_STREAM_KEEPALIVE_S = 15.0
+DEFAULT_BOOK_STREAM_KEEPALIVE_S = 5.0
+FEEDER_METRICS_URL = os.environ.get("ALEPH_FEEDER_METRICS_URL", "http://127.0.0.1:9102/metrics").strip()
+HEALTH_CACHE_TTLS: dict[str, float] = {
+    "services": 2.0,
+    "disk": 5.0,
+    "cpu_stat": 5.0,
+    "feeder_metrics": 5.0,
+    "clock": 10.0,
+    "flywheel": 15.0,
+}
 MAX_COVERAGE_FILE_BYTES = 2_000_000
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Frame-Options", "DENY"),
@@ -148,16 +160,22 @@ LIVE_UNITS = (
     "aleph-tx-live.service",
     "aleph-tx-arcus-xyz.service",
     "aleph-tx-pair-basis.service",
+    "aleph-tx-entropy-lighter.service",
+    "aleph-tx-arcus-rh.service",
     "aleph-tx-arcus-core-mu.service",
     "aleph-tx-xyz-lighter.service",
+    "aleph-tx-lighter-queue-mm.service",
 )
 # Display names only; which units the emergency stop covers stays defined by LIVE_UNITS alone.
 LIVE_LABELS = {
     "aleph-tx-live": "实盘策略",
     "aleph-tx-arcus-xyz": "Arcus-XYZ 套利",
     "aleph-tx-pair-basis": "多所对冲组合",
+    "aleph-tx-entropy-lighter": "Entropy-Lighter 套利策略",
+    "aleph-tx-arcus-rh": "Arcus-RH 激励做市",
     "aleph-tx-arcus-core-mu": "Arcus-Core MU 策略",
     "aleph-tx-xyz-lighter": "XYZ-Lighter 套利策略",
+    "aleph-tx-lighter-queue-mm": "Lighter 队列做市",
 }
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
@@ -200,17 +218,33 @@ def read_quote(fd, exchange, symbol, now_ns):
             return None
         if len(raw) != BBO.size or len(before) != SEQUENCE.size or len(after) != SEQUENCE.size:
             return None
-        seq, msg_type, venue, asset, timestamp, bid, bid_size, ask, ask_size = BBO.unpack(raw)
+        seq, msg_type, venue, asset, timestamp, bid, bid_size, ask, ask_size, feeder_receipt_ns, _pad = (
+            BBO_V2.unpack(raw)
+        )
         if seq & 1 or before != after or raw[:4] != before:
             continue
         if (msg_type != 1 or venue != exchange or asset != symbol or timestamp == 0
                 or timestamp > now_ns + 10**9 or bid >= ask
                 or not all(math.isfinite(x) and x > 0 for x in (bid, bid_size, ask, ask_size))):
             return None
-        age_ms = max(0, (now_ns - timestamp) // 10**6)
-        return {"state": "live" if age_ms <= QUOTE_STALE_MS else "stale", "bid": bid, "ask": ask,
-                "mid": bid + (ask - bid) / 2, "spread_bps": (ask - bid) / (bid / 2 + ask / 2) * 10000,
-                "age_ms": age_ms}
+        source_age_ms = max(0, (now_ns - timestamp) // 10**6)
+        has_receipt = (
+            feeder_receipt_ns > 0
+            and feeder_receipt_ns <= now_ns + 10**9
+            and feeder_receipt_ns >= timestamp - 60 * 10**9
+        )
+        receipt_age_ms = max(0, (now_ns - feeder_receipt_ns) // 10**6) if has_receipt else None
+        age_ms = receipt_age_ms if receipt_age_ms is not None else source_age_ms
+        return {
+            "state": "live" if age_ms <= QUOTE_STALE_MS else "stale",
+            "bid": bid,
+            "ask": ask,
+            "mid": bid + (ask - bid) / 2,
+            "spread_bps": (ask - bid) / (bid / 2 + ask / 2) * 10000,
+            "age_ms": age_ms,
+            "source_age_ms": source_age_ms,
+            "receipt_age_ms": receipt_age_ms,
+        }
     return None
 
 
@@ -260,8 +294,12 @@ def read_depth(
                 sz = values[side_offset + lvl * 2 + 1]
                 if not (math.isfinite(px) and math.isfinite(sz)) or px < 0 or sz < 0:
                     return None
-                if px == 0.0 or sz == 0.0:
+                if px == 0.0 and sz == 0.0:
                     continue
+                if px == 0.0 or sz == 0.0 or len(target) != lvl:
+                    return None
+                if target and (px >= target[-1]["price"] if target is bids else px <= target[-1]["price"]):
+                    return None
                 target.append({"price": px, "size": sz})
         if not bids or not asks or bids[0]["price"] >= asks[0]["price"]:
             return None
@@ -447,7 +485,7 @@ class BookStreamHub:
         self._clients: set[queue.Queue[bytes | None]] = set()
         self._seq = 0
         self._last_fp: str | None = None
-        self._last_frame: bytes | None = None
+        self._awaiting_sample: set[queue.Queue[bytes | None]] = set()
         self._thread: threading.Thread | None = None
         self._stop_event: threading.Event | None = None
         self._closed = False
@@ -466,8 +504,9 @@ class BookStreamHub:
                 return None
             q: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
             self._clients.add(q)
-            if self._last_frame is not None:
-                q.put_nowait(self._last_frame)
+            # An idle market can have an old fingerprint. New subscribers
+            # need the next sample with a fresh timestamp and current ages.
+            self._awaiting_sample.add(q)
             if self._thread is None or not self._thread.is_alive():
                 stop_ev = threading.Event()
                 self._stop_event = stop_ev
@@ -485,6 +524,7 @@ class BookStreamHub:
         old_thread: threading.Thread | None = None
         with self._lock:
             self._clients.discard(q)
+            self._awaiting_sample.discard(q)
             if not self._clients:
                 if self._stop_event is not None:
                     self._stop_event.set()
@@ -492,7 +532,6 @@ class BookStreamHub:
                 self._thread = None
                 self._stop_event = None
                 self._last_fp = None
-                self._last_frame = None
         if old_thread is not None and old_thread.is_alive() and old_thread is not threading.current_thread():
             old_thread.join(timeout=1.0)
 
@@ -509,7 +548,7 @@ class BookStreamHub:
                 self._enqueue_drop_oldest(q, None)
             self._clients.clear()
             self._last_fp = None
-            self._last_frame = None
+            self._awaiting_sample.clear()
         if old_thread is not None and old_thread.is_alive() and old_thread is not threading.current_thread():
             old_thread.join(timeout=2.0)
 
@@ -544,7 +583,8 @@ class BookStreamHub:
                 with self._lock:
                     if stop_ev.is_set() or self._closed or not self._clients:
                         break
-                    if fp != self._last_fp:
+                    changed = fp != self._last_fp
+                    if changed or self._awaiting_sample:
                         self._seq += 1
                         body = json.dumps(
                             {
@@ -558,12 +598,21 @@ class BookStreamHub:
                         )
                         frame = f"event: book\ndata: {body}\n\n".encode("utf-8")
                         self._last_fp = fp
-                        self._last_frame = frame
+                        if changed:
+                            self._broadcast_locked(frame)
+                            last_emit = now_mono
+                        else:
+                            for client in self._awaiting_sample:
+                                self._enqueue_drop_oldest(client, frame)
+                        self._awaiting_sample.clear()
+                    if now_mono - last_emit >= self._keepalive_s:
                         last_emit = now_mono
-                        self._broadcast_locked(frame)
-                    elif now_mono - last_emit >= self._keepalive_s:
-                        last_emit = now_mono
-                        self._broadcast_locked(b": keepalive\n\n")
+                        hb = json.dumps(
+                            {"ts_ms": int(time.time() * 1000), "seq": self._seq},
+                            allow_nan=False,
+                            separators=(",", ":"),
+                        )
+                        self._broadcast_locked(f"event: heartbeat\ndata: {hb}\n\n".encode("utf-8"))
             except Exception:
                 # Never crash the background SHM broadcaster on a transient read error.
                 pass
@@ -764,10 +813,34 @@ class EgressHandler(BaseHandler):
 
     def __init__(self, path):
         self.path = path
-        self.sequence = itertools.count(1)
+        self.last_seq = self.failures = 0
         self._lock = threading.Lock()
         self.sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.sender.setblocking(False)
+
+    def publish_boundary(self, target):
+        # No history calls in the account poller. Serialize the snapshot with
+        # AE41 but send on the separate destination outside the request lock.
+        with self._lock:
+            frame = struct.pack("!4sBQQQQ", b"AE45", 1, time.monotonic_ns(), self.last_seq, self.failures, 0)
+        try:
+            self.sender.sendto(frame, target)
+        except (OSError, ValueError):
+            pass
+
+    def start_boundaries(self, target):
+        if not (os.path.isabs(target) and os.path.normpath(target) != os.path.normpath(self.path)):
+            return
+
+        def broadcast():
+            while True:
+                self.publish_boundary(target)
+                time.sleep(1)
+
+        try:
+            threading.Thread(target=broadcast, name="e4-monitor", daemon=True).start()
+        except (OSError, RuntimeError):
+            pass
 
     def https_request(self, request):
         parsed = urlsplit(request.full_url)
@@ -782,19 +855,23 @@ class EgressHandler(BaseHandler):
             kind, weight = (4, 2) if parsed.path == "/v1/positions" and request.get_method() == "GET" else (7, 0)
         else:
             return request
-        try:
-            with self._lock:
-                frame = struct.pack("!4sQQBI", b"AE41", next(self.sequence), time.monotonic_ns(), kind, weight)
-                self.sender.sendto(frame, self.path)
-        except (OSError, ValueError, OverflowError, struct.error):
-            pass  # A sequence gap invalidates measurement, never the monitor's account poll.
+        with self._lock:
+            self.last_seq += 1
+            try:
+                frame = struct.pack("!4sQQBI", b"AE41", self.last_seq, time.monotonic_ns(), kind, weight)
+                if self.sender.sendto(frame, self.path) != len(frame):
+                    self.failures += 1
+            except (OSError, ValueError, OverflowError, struct.error):
+                self.failures += 1
         return request
 
 
 def egress_opener(path):
     if os.path.isabs(path):
         try:
-            return build_opener(EgressHandler(path)).open
+            handler = EgressHandler(path)
+            handler.start_boundaries(os.environ.get("ALEPH_E4_BOUNDARY_SOCKET", ""))
+            return build_opener(handler).open
         except OSError:
             pass
     return None
@@ -835,10 +912,11 @@ def _optional_decimal_string(value):
     return decimal_string(value)
 
 
-def position(symbol, size, entry, pnl, liquidation):
-    size = decimal_string(size)
-    return {"symbol": symbol, "size": size, "entry": _optional_decimal_string(entry),
-            "unrealized_pnl": decimal_string(pnl),
+def position(symbol, size, entry, pnl, liquidation, *, optional_pnl=False):
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("missing position symbol")
+    return {"symbol": symbol.strip(), "size": decimal_string(size), "entry": _optional_decimal_string(entry),
+            "unrealized_pnl": _optional_decimal_string(pnl) if optional_pnl else decimal_string(pnl),
             "liquidation": _optional_decimal_string(liquidation)}
 
 
@@ -849,12 +927,14 @@ def lighter_positions(index, base_url="https://mainnet.zklighter.elliot.ai"):
     if data["code"] != 200:
         raise ValueError("account query failed")
     account = next(a for a in data["accounts"] if a["index"] == int(index))
+    if not isinstance(account.get("positions"), list):
+        raise ValueError("missing Lighter positions")
     rows = []
     for p in account["positions"]:
-        size = Decimal(p["position"])
+        size = Decimal(decimal_string(p["position"]))
         if size == 0:
             continue
-        if not size.is_finite() or size < 0 or p["sign"] not in (-1, 1):
+        if size < 0 or isinstance(p["sign"], bool) or p["sign"] not in (-1, 1):
             raise ValueError("invalid Lighter position")
         rows.append(position(p["symbol"], size if p["sign"] == 1 else size.copy_negate(),
                              p["avg_entry_price"], p["unrealized_pnl"], p.get("liquidation_price")))
@@ -866,8 +946,15 @@ def hyperliquid_positions(address, dex=""):
         raise ValueError("invalid wallet address")
     data = request_json("https://api.hyperliquid.xyz/info",
                         {"type": "clearinghouseState", "user": address, "dex": dex})
-    return [position(p["coin"], p["szi"], p.get("entryPx"), p["unrealizedPnl"], p.get("liquidationPx"))
-            for item in data["assetPositions"] if Decimal((p := item["position"])["szi"]) != 0]
+    if not isinstance(data.get("assetPositions"), list):
+        raise ValueError("missing Hyperliquid positions")
+    rows = []
+    for item in data["assetPositions"]:
+        p = item["position"]
+        size = Decimal(decimal_string(p["szi"]))
+        if size != 0:
+            rows.append(position(p["coin"], size, p.get("entryPx"), p["unrealizedPnl"], p.get("liquidationPx")))
+    return rows
 
 
 def arcus_positions(spec):
@@ -885,18 +972,19 @@ def arcus_positions(spec):
         msg = data.get("error", "missing Arcus positions") if isinstance(data, dict) else "invalid Arcus response"
         raise ValueError(msg)
     raw_positions = data["positions"]
+    if not isinstance(raw_positions, (list, dict)):
+        raise ValueError("invalid Arcus positions")
     items = raw_positions.values() if isinstance(raw_positions, dict) else raw_positions
     rows = []
     for item in items:
-        size = Decimal(str(item["size"]))
+        size = Decimal(decimal_string(item["size"]))
         if size == 0:
             continue
-        if not size.is_finite():
-            raise ValueError("invalid Arcus size")
-        symbol = item.get("marketDisplayName") or str(item.get("marketId", ""))
-        pnl = item.get("unrealizedPnl")
-        rows.append(position(symbol, size, item.get("entryPrice"),
-                             "0" if pnl is None else pnl, item.get("liquidationPrice")))
+        symbol = item.get("marketDisplayName") or item.get("marketId")
+        if isinstance(symbol, int) and not isinstance(symbol, bool):
+            symbol = str(symbol)
+        rows.append(position(symbol, size, item.get("entryPrice"), item.get("unrealizedPnl"),
+                             item.get("liquidationPrice"), optional_pnl=True))
     return rows
 
 
@@ -935,10 +1023,8 @@ def bulk_positions(pubkey):
                 raise ValueError("missing BULK position symbol")
             if size == 0:
                 continue
-            symbol = raw_symbol.strip()
-            pnl = item.get("unrealizedPnl")
-            rows.append(position(symbol, size, item.get("entryPrice"),
-                                 "0" if pnl is None else pnl, item.get("liquidationPrice")))
+            rows.append(position(raw_symbol, size, item.get("entryPrice"), item.get("unrealizedPnl"),
+                                 item.get("liquidationPrice"), optional_pnl=True))
     return rows
 
 
@@ -1089,6 +1175,8 @@ def journal_tail(unit, lines):
     proc = subprocess.run(["journalctl", "-u", unit + ".service", "-n", str(lines), "-o", "json",
                            "--no-pager"], capture_output=True, text=True, timeout=4, check=False,
                           **_subprocess_env_kwargs())
+    if proc.returncode:
+        raise OSError(f"journalctl exited with status {proc.returncode}")
     rows = []
     for line in proc.stdout.splitlines():
         try:
@@ -1307,10 +1395,13 @@ def disk_status(paths=(CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")):
         return {"state": "unavailable", "path": str(target), "error": type(exc).__name__}
     if usage.total <= 0:
         return {"state": "unavailable", "path": str(target), "error": "non_positive_total"}
+    free_gib = round(usage.free / (1 << 30), 2)
+    severity, _ = disk_severity(free_gib, usage.free, capture=target == Path(CAPTURE_DIR))
     return {
         "state": "ok",
+        "severity": severity,
         "path": str(target),
-        "free_gib": round(usage.free / (1 << 30), 2),
+        "free_gib": free_gib,
         "free_bytes": usage.free,
         "total_gib": round(usage.total / (1 << 30), 2),
         "used_pct": round((usage.total - usage.free) / usage.total * 100.0, 1),
@@ -1516,8 +1607,13 @@ def run_alert_pass(store, alerter, accounts=None, *, now_ms=None):
         "flywheel": flywheel_status(),
         "ingest_health": store.ingest_health(),
     }
-    ts_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    return alerter.update(evaluate(status, store.alert_summary(now_ms=ts_ms), ts_ms))
+    if now_ms is None:
+        summary = store.alert_summary()
+        ts_ms = int(time.time() * 1000)
+    else:
+        ts_ms = now_ms
+        summary = store.alert_summary(now_ms=ts_ms)
+    return alerter.update(evaluate(status, summary, ts_ms))
 
 
 def alert_loop(store, alerter, accounts=None, heartbeat=None):
@@ -1531,6 +1627,106 @@ def alert_loop(store, alerter, accounts=None, heartbeat=None):
         time.sleep(ALERT_INTERVAL)
 
 
+_PROM_SAMPLE_RE = re.compile(
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$'
+)
+_PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")
+
+
+def read_feeder_metrics(
+    url: str | None = None,
+    *,
+    timeout_s: float = 1.0,
+    max_bytes: int = 65_536,
+) -> dict[str, Any]:
+    """Read bounded loopback Prometheus metrics from the local Go feeder (`:9102/metrics`)."""
+    target = FEEDER_METRICS_URL if url is None else url.strip()
+    if not target or not _is_loopback_http_url(target):
+        return {"available": False, "error": "disabled_or_non_loopback"}
+    try:
+        req = Request(target, headers={"User-Agent": "AlephTX-Monitor"})
+        with urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read(max_bytes + 1)
+    except (OSError, ValueError, HTTPError) as exc:
+        return {"available": False, "error": type(exc).__name__}
+    if len(raw) > max_bytes:
+        return {"available": False, "error": "response_too_large"}
+    gauges: dict[str, float] = {}
+    venues: dict[str, dict[str, float]] = {}
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_SAMPLE_RE.match(line)
+        if not m:
+            continue
+        name, label_str, val_s = m.group(1), m.group(2), m.group(3)
+        try:
+            val = float(val_s)
+        except ValueError:
+            continue
+        if not math.isfinite(val):
+            continue
+        if label_str:
+            labels = dict(_PROM_LABEL_RE.findall(label_str))
+            venue = labels.get("venue")
+            if venue:
+                venues.setdefault(venue, {})[name] = val
+                continue
+        gauges[name] = val
+    return {"available": True, "metrics": gauges, "venues": venues}
+
+
+class HealthCache:
+    """Thread-safe per-probe TTL cache avoiding synchronous subprocess forks on `/api/status` & `/metrics`."""
+
+    def __init__(self, ttls: dict[str, float] | None = None) -> None:
+        self._ttls = dict(HEALTH_CACHE_TTLS if ttls is None else ttls)
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[float, Any]] = {}
+        self._inflight: dict[str, threading.Event] = {}
+
+    def get(self, key: str, loader: Any) -> Any:
+        ttl = self._ttls.get(key, 5.0)
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._entries.get(key)
+                if cached is not None and (now - cached[0]) < ttl:
+                    return cached[1]
+                wait_ev = self._inflight.get(key)
+                if wait_ev is None:
+                    ev = threading.Event()
+                    self._inflight[key] = ev
+                    break
+            wait_ev.wait(timeout=5.0)
+        loaded = False
+        val: Any = None
+        try:
+            val = loader()
+            loaded = True
+        finally:
+            with self._lock:
+                if loaded:
+                    self._entries[key] = (time.monotonic(), val)
+                done = self._inflight.pop(key, None)
+                if done is not None:
+                    done.set()
+        return val
+
+    def invalidate(self, key: str | None = None) -> None:
+        with self._lock:
+            if key is None:
+                self._entries.clear()
+            else:
+                self._entries.pop(key, None)
+
+
 class MonitorHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     release: Any
@@ -1538,6 +1734,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
     store: TelemetryStore
     alerter: Alerter
     heartbeat: DeadManHeartbeat | None = None
+    health_cache: HealthCache | None = None
     request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
     sse_write_timeout_s: float = DEFAULT_SSE_WRITE_TIMEOUT_S
     max_connections: int = DEFAULT_MAX_CONNECTIONS
@@ -1559,6 +1756,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS,
         book_stream_interval_s: float = DEFAULT_BOOK_STREAM_INTERVAL_S,
         book_stream_keepalive_s: float = DEFAULT_BOOK_STREAM_KEEPALIVE_S,
+        enable_health_cache: bool = False,
     ) -> None:
         self.request_timeout_s = float(request_timeout_s)
         self.sse_write_timeout_s = float(sse_write_timeout_s)
@@ -1568,6 +1766,7 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         self.book_stream_keepalive_s = float(book_stream_keepalive_s)
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._control_sem = threading.BoundedSemaphore(4)
+        self.health_cache = HealthCache() if enable_health_cache else None
         self.book_hub = BookStreamHub(
             interval_s=self.book_stream_interval_s,
             keepalive_s=self.book_stream_keepalive_s,
@@ -1806,15 +2005,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_book_sse(query)
         if url.path == "/metrics":
             srv = self._monitor_server
+            hc = srv.health_cache
+            probe = (lambda k, fn: hc.get(k, fn)) if hc is not None else (lambda _k, fn: fn())
             text = format_prometheus_metrics(
-                service_map=services(),
+                service_map=probe("services", services),
                 market_rows=markets(),
-                disk=disk_status(),
-                clock=chrony_status(),
-                cpu_stat=cgroup_cpu_status(),
+                disk=probe("disk", disk_status),
+                clock=probe("clock", chrony_status),
+                cpu_stat=probe("cpu_stat", cgroup_cpu_status),
                 alerts=srv.alerter.snapshot(),
                 summary=srv.store.summary(),
-                flywheel=flywheel_status(),
+                flywheel=probe("flywheel", flywheel_status),
             )
             return self.respond(text.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
         query = {key: values[-1] for key, values in parse_qs(url.query).items()}
@@ -1833,15 +2034,17 @@ class Handler(BaseHTTPRequestHandler):
         srv = self._monitor_server
         store = srv.store
         if route == "/api/status":
+            hc = srv.health_cache
+            probe = (lambda k, fn: hc.get(k, fn)) if hc is not None else (lambda _k, fn: fn())
             return {"host": socket.gethostname(), "checked_at": now_iso(),
-                    "release": srv.release, "services": services(),
+                    "release": srv.release, "services": probe("services", services),
                     "live_units": live_units(),
                     "markets": markets(), "depth": depth_books(),
                     "accounts": srv.accounts.snapshots.copy(),
-                    "disk": disk_status(),
-                    "flywheel": flywheel_status(),
-                    "clock": chrony_status(),
-                    "cpu_stat": cgroup_cpu_status(),
+                    "disk": probe("disk", disk_status),
+                    "flywheel": probe("flywheel", flywheel_status),
+                    "clock": probe("clock", chrony_status),
+                    "cpu_stat": probe("cpu_stat", cgroup_cpu_status),
                     "ingest_health": store.ingest_health(),
                     "control_enabled": bool(CONTROL_TOKEN),
                     "alerts": srv.alerter.snapshot()}
@@ -1849,18 +2052,20 @@ class Handler(BaseHTTPRequestHandler):
             hb = srv.heartbeat.status() if srv.heartbeat is not None else DeadManHeartbeat("").status()
             return {"alerts": srv.alerter.snapshot(), "webhook": bool(ALERT_WEBHOOK), "heartbeat": hb}
         if route == "/api/summary":
-            return store.summary(session_id=q.get("session"))
+            payload = store.summary(session_id=q.get("session"))
+            payload["checked_ms"] = int(time.time() * 1000)
+            return payload
         if route == "/api/fills":
             return {"fills": store.fills(limit=bounded(q.get("limit"), 200, 1000),
-                                         before_ms=int(q["before"]) if "before" in q else None,
+                                         before_ms=query_integer(q, "before"),
                                          session_id=q.get("session"))}
         if route == "/api/hedge_fills":
             return {"fills": store.hedge_fills(limit=bounded(q.get("limit"), 200, 1000),
-                                               before_ms=int(q["before"]) if "before" in q else None,
+                                               before_ms=query_integer(q, "before"),
                                                session_id=q.get("session"))}
         if route == "/api/basis_fills":
             return store.basis_fills(q.get("session"), limit=bounded(q.get("limit"), 200, 1000),
-                                     before_offset=int(q["before_offset"]) if "before_offset" in q else None)
+                                     before_offset=query_integer(q, "before_offset"))
         if route == "/api/orders":
             status = q.get("status", "open")
             if status not in ("open", "all"):
@@ -1871,10 +2076,13 @@ class Handler(BaseHTTPRequestHandler):
             bucket = q.get("bucket", "5m")
             if bucket not in store.BUCKETS:
                 raise ValueError("unsupported bucket")
-            since = int(q.get("since", 0))
+            since = query_integer(q, "since") or 0
             return store.pnl_series(bucket, since, session_id=q.get("session"))
         if route == "/api/sessions":
-            return {"sessions": store.sessions(limit=bounded(q.get("limit"), 50, 500))}
+            return {
+                "sessions": store.sessions(limit=bounded(q.get("limit"), 50, 500)),
+                "checked_ms": int(time.time() * 1000),
+            }
         if route == "/api/logs":
             try:
                 rows = journal_tail(q.get("unit", "aleph-tx-live"), bounded(q.get("lines"), 200, 1000))
@@ -1906,6 +2114,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": "策略单元已变更，请重新打开停止确认框"}, 409)
         try:
             units = stop_live()
+            if self._monitor_server.health_cache is not None:
+                self._monitor_server.health_cache.invalidate("services")
         except (OSError, subprocess.TimeoutExpired, PermissionError) as exc:
             return self.json({"error": str(exc)}, 500)
         print("live strategy stop requested from dashboard", flush=True)
@@ -1946,6 +2156,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         if str(code) not in ("200", "202"):
             super().log_request(code, size)
+
+
+def query_integer(query: dict[str, str], name: str) -> int | None:
+    """Non-negative timestamps and cursors must fit a SQLite INTEGER."""
+    if name not in query:
+        return None
+    raw = query[name]
+    if not re.fullmatch(r"[0-9]{1,19}", raw) or int(raw) > 2**63 - 1:
+        raise ValueError(f"invalid {name}")
+    return int(raw)
 
 
 def bounded(value, default, maximum):
@@ -2032,8 +2252,11 @@ def format_prometheus_metrics(
     ])
 
     session = summary.get("session") if isinstance(summary, dict) else None
+    # Unlabelled production gauges must not switch networks in a Testnet-only store.
+    if isinstance(session, dict) and not is_mainnet_session(session):
+        session = None
     lines.extend([
-        "# HELP alephtx_monitor_session_fills Fill count for the latest strategy telemetry session.",
+        "# HELP alephtx_monitor_session_fills Recorded primary fills in the latest Mainnet session.",
         "# TYPE alephtx_monitor_session_fills gauge",
     ])
     if isinstance(session, dict):
@@ -2042,7 +2265,7 @@ def format_prometheus_metrics(
             lines.append(f"alephtx_monitor_session_fills {int(fills)}")
 
     lines.extend([
-        "# HELP alephtx_monitor_session_net_pnl Realized net PnL for the latest strategy telemetry session.",
+        "# HELP alephtx_monitor_session_net_pnl Realized primary net PnL in the latest Mainnet session.",
         "# TYPE alephtx_monitor_session_net_pnl gauge",
     ])
     if isinstance(session, dict):
@@ -2167,7 +2390,8 @@ if __name__ == "__main__":
     os.environ.pop("WATCHDOG_PID", None)
     os.environ.pop("WATCHDOG_USEC", None)
     port = int(os.environ.get("ALEPH_MONITOR_PORT", "8765"))
-    server = MonitorHTTPServer(("127.0.0.1", port), Handler)
+    enable_cache = os.environ.get("ALEPH_MONITOR_HEALTH_CACHE", "1").strip().lower() not in ("0", "false", "off")
+    server = MonitorHTTPServer(("127.0.0.1", port), Handler, enable_health_cache=enable_cache)
     metadata = ROOT / "release.json"
     server.release = json.loads(metadata.read_text()) if metadata.exists() else None
     server.accounts = Accounts()

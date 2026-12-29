@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { bps, DASH, num, price, size } from '../format'
+import { isValidDepthItem, isValidMarketItem, type BookStreamMode } from '../hooks/useBookStream'
+import { STATUS_POLL_MS } from '../queries'
 import type { DepthBook, DepthLevel, Market, Order } from '../types'
 import { Badge, Card, Empty, type BadgeTone } from './ui'
 
@@ -9,7 +11,28 @@ export interface OrderBookLadderProps {
   orders?: Order[]
   sessionVenue?: string | null
   sessionSymbol?: string | null
-  streamMode?: 'sse' | 'rest'
+  streamMode?: BookStreamMode
+}
+
+export function BookStreamBadge({ mode, testId }: { mode: BookStreamMode; testId: string }) {
+  return (
+    <span
+      data-testid={testId}
+      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
+        mode === 'sse'
+          ? 'bg-emerald-500/15 text-emerald-400 ring-emerald-500/30'
+          : 'bg-zinc-500/15 text-zinc-400 ring-zinc-500/30'
+      }`}
+    >
+      {mode === 'sse' && (
+        <span
+          className="size-1.5 rounded-full bg-emerald-400 animate-pulse"
+          aria-hidden="true"
+        />
+      )}
+      {mode === 'sse' ? 'SSE 5Hz' : `REST ${STATUS_POLL_MS / 1000}s`}
+    </span>
+  )
 }
 
 interface LadderRow {
@@ -21,85 +44,19 @@ interface LadderRow {
   ownCount: number
 }
 
-type PriceFlashDir = 'up' | 'down'
-type SizePulseDir = 'inc' | 'dec'
-
-interface FlashToken<D extends string> {
-  dir: D
-  seq: number
-}
-
-interface LevelEntry {
-  price: number
-  size: number
-}
-
-interface LadderMotionStore {
-  bookKey: string | null
-  levels: Record<string, LevelEntry>
-  priceFlash: Record<string, FlashToken<PriceFlashDir>>
-  sizePulse: Record<string, FlashToken<SizePulseDir>>
-  seq: number
-}
-
-const PRICE_FLASH_MS = 1000
-const SIZE_PULSE_MS = 400
-
-const INITIAL_MOTION_STORE: LadderMotionStore = {
-  bookKey: null,
-  levels: {},
-  priceFlash: {},
-  sizePulse: {},
-  seq: 0,
-}
-
-function buildLevelSnapshot(
-  askRows: readonly LadderRow[],
-  bidRows: readonly LadderRow[],
-): Record<string, LevelEntry> {
-  const levels: Record<string, LevelEntry> = {}
-  for (const row of askRows) {
-    levels[`ask-${row.level}`] = { price: row.price, size: row.size }
-  }
-  for (const row of bidRows) {
-    levels[`bid-${row.level}`] = { price: row.price, size: row.size }
-  }
-  return levels
-}
-
-function snapshotsEqual(
-  a: Record<string, LevelEntry>,
-  b: Record<string, LevelEntry>,
-): boolean {
-  const aKeys = Object.keys(a)
-  const bKeys = Object.keys(b)
-  if (aKeys.length !== bKeys.length) return false
-  for (const key of aKeys) {
-    const ae = a[key]
-    const be = b[key]
-    if (!ae || !be) return false
-    if (!Object.is(ae.price, be.price) && !priceMatches(ae.price, be.price)) return false
-    const sameSize =
-      Object.is(ae.size, be.size) ||
-      (Number.isFinite(ae.size) &&
-        Number.isFinite(be.size) &&
-        Math.abs(ae.size - be.size) <= 1e-12)
-    if (!sameSize) return false
-  }
-  return true
-}
-
 function bookKey(book: Pick<DepthBook, 'venue' | 'symbol'>): string {
   return `${book.venue}:${book.symbol}`
 }
 
-function normToken(value: string | null | undefined): string {
-  return (value ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+function normToken(value: string | null | undefined): string | undefined {
+  // Separators are part of a market identifier, e.g. a DEX namespace.
+  return value?.trim().toLowerCase()
 }
 
 function priceMatches(a: number, b: number): boolean {
   if (!Number.isFinite(a) || !Number.isFinite(b)) return false
-  const tol = Math.max(1e-8, Math.max(Math.abs(a), Math.abs(b)) * 1e-9)
+  // An absolute floor can match several adjacent ticks on low-priced instruments.
+  const tol = Math.max(Math.abs(a), Math.abs(b)) * Number.EPSILON * 8
   return Math.abs(a - b) <= tol
 }
 
@@ -114,9 +71,9 @@ function restingOrdersForSide(
   for (const o of orders) {
     if (o.side !== side) continue
     if (o.status !== 'open' && o.status !== 'partial') continue
-    if (!priceMatches(o.price, matchPrice)) continue
-    const filled = Number.isFinite(o.filled) ? Math.max(0, o.filled) : 0
-    const remaining = Number.isFinite(o.size) ? Math.max(0, o.size - filled) : 0
+    if (o.price == null || o.size == null || !priceMatches(o.price, matchPrice)) continue
+    if (!Number.isFinite(o.size) || !Number.isFinite(o.filled) || o.filled < 0) continue
+    const remaining = o.size - o.filled
     if (remaining <= 0) continue
     total += remaining
     count += 1
@@ -129,12 +86,12 @@ function buildRows(
   side: 'buy' | 'sell',
   eligibleOrders: Order[] | undefined,
 ): LadderRow[] {
+  if (!Array.isArray(levels)) return []
   let cumulative = 0
-  return (levels ?? []).slice(0, 5).map((lvl, idx) => {
-    const lvlPrice = lvl && typeof lvl.price === 'number' ? lvl.price : Number.NaN
-    const lvlSize = lvl && typeof lvl.size === 'number' ? lvl.size : Number.NaN
-    const safeSize = Number.isFinite(lvlSize) && lvlSize > 0 ? lvlSize : 0
-    cumulative += safeSize
+  return levels.slice(0, 5).map((lvl, idx) => {
+    const lvlPrice = Number.isFinite(lvl?.price) && lvl.price > 0 ? lvl.price : Number.NaN
+    const lvlSize = Number.isFinite(lvl?.size) && lvl.size > 0 ? lvl.size : Number.NaN
+    if (Number.isFinite(lvlPrice) && Number.isFinite(lvlSize)) cumulative += lvlSize
     const own = restingOrdersForSide(eligibleOrders, side, lvlPrice)
     return {
       level: idx + 1,
@@ -147,7 +104,10 @@ function buildRows(
   })
 }
 
-function stateBadge(book: DepthBook): { tone: BadgeTone; label: string } {
+function stateBadge(book: DepthBook, valid: boolean): { tone: BadgeTone; label: string } {
+  if (!valid && (book.state === 'live' || book.state === 'stale')) {
+    return { tone: 'bad', label: '无效深度' }
+  }
   switch (book.state) {
     case 'live':
       return {
@@ -175,133 +135,102 @@ function formatImbalancePct(ratio: number): string {
   return `${pctVal > 0 ? '+' : ''}${pctVal.toFixed(1)}%`
 }
 
-function useLadderMotion(
-  activeKey: string | null,
-  askRows: readonly LadderRow[],
-  bidRows: readonly LadderRow[],
-): {
-  priceFlash: Record<string, FlashToken<PriceFlashDir>>
-  sizePulse: Record<string, FlashToken<SizePulseDir>>
-} {
-  const currentLevels = useMemo(
-    () => buildLevelSnapshot(askRows, bidRows),
-    [askRows, bidRows],
-  )
-  const [store, setStore] = useState<LadderMotionStore>(() => ({
-    ...INITIAL_MOTION_STORE,
-    bookKey: activeKey,
-    levels: currentLevels,
-  }))
-  const priceTimersRef = useRef<Map<string, { seq: number; timer: ReturnType<typeof setTimeout> }>>(
-    new Map(),
-  )
-  const sizeTimersRef = useRef<Map<string, { seq: number; timer: ReturnType<typeof setTimeout> }>>(
-    new Map(),
-  )
+interface Tick {
+  value: number
+  direction?: 'up' | 'down'
+}
 
-  if (store.bookKey !== activeKey) {
-    setStore({
-      bookKey: activeKey,
-      levels: currentLevels,
-      priceFlash: {},
-      sizePulse: {},
-      seq: store.seq + 1,
-    })
-  } else if (activeKey !== null && !snapshotsEqual(store.levels, currentLevels)) {
-    const nextSeq = store.seq + 1
-    const addedPriceFlash: Record<string, FlashToken<PriceFlashDir>> = {}
-    const addedSizePulse: Record<string, FlashToken<SizePulseDir>> = {}
-    let hasPriceDiff = false
-    let hasSizeDiff = false
-
-    for (const [key, cur] of Object.entries(currentLevels)) {
-      const prev = store.levels[key]
-      if (!prev) continue
-      if (
-        Number.isFinite(cur.price) &&
-        Number.isFinite(prev.price) &&
-        !priceMatches(cur.price, prev.price)
-      ) {
-        addedPriceFlash[key] = { dir: cur.price > prev.price ? 'up' : 'down', seq: nextSeq }
-        hasPriceDiff = true
-      }
-      if (
-        Number.isFinite(cur.size) &&
-        Number.isFinite(prev.size) &&
-        Math.abs(cur.size - prev.size) > 1e-12
-      ) {
-        addedSizePulse[key] = { dir: cur.size > prev.size ? 'inc' : 'dec', seq: nextSeq }
-        hasSizeDiff = true
-      }
-    }
-
-    setStore({
-      bookKey: activeKey,
-      levels: currentLevels,
-      priceFlash: hasPriceDiff ? { ...store.priceFlash, ...addedPriceFlash } : store.priceFlash,
-      sizePulse: hasSizeDiff ? { ...store.sizePulse, ...addedSizePulse } : store.sizePulse,
-      seq: nextSeq,
-    })
+// Each mounted level owns its timers. A fresh tick in the same direction
+// renews the highlight, while an unchanged snapshot leaves expiry untouched.
+function useTickDirection(value: number, field: 'price' | 'size') {
+  const [tick, setTick] = useState<Tick>({ value })
+  const unchanged = field === 'price'
+    ? priceMatches(tick.value, value)
+    : Math.abs(tick.value - value) <= 1e-12
+  if (!Object.is(value, tick.value) && !unchanged) {
+    const direction = Number.isFinite(value) && Number.isFinite(tick.value)
+      ? value > tick.value ? 'up' : 'down'
+      : undefined
+    setTick({ value, direction })
   }
 
   useEffect(() => {
-    const pTimers = priceTimersRef.current
-    for (const [key, entry] of pTimers) {
-      const current = store.priceFlash[key]
-      if (!current || current.seq !== entry.seq) {
-        clearTimeout(entry.timer)
-        pTimers.delete(key)
-      }
-    }
-    for (const [key, token] of Object.entries(store.priceFlash)) {
-      if (pTimers.has(key)) continue
-      const timer = setTimeout(() => {
-        pTimers.delete(key)
-        setStore((prev) => {
-          if (prev.priceFlash[key]?.seq !== token.seq) return prev
-          const updated = { ...prev.priceFlash }
-          delete updated[key]
-          return { ...prev, priceFlash: updated }
-        })
-      }, PRICE_FLASH_MS)
-      pTimers.set(key, { seq: token.seq, timer })
-    }
+    if (!tick.direction) return
+    const timer = setTimeout(() => {
+      setTick((current) => current === tick ? { value: tick.value } : current)
+    }, field === 'price' ? 1000 : 400)
+    return () => clearTimeout(timer)
+  }, [field, tick])
+  return tick.direction
+}
 
-    const sTimers = sizeTimersRef.current
-    for (const [key, entry] of sTimers) {
-      const current = store.sizePulse[key]
-      if (!current || current.seq !== entry.seq) {
-        clearTimeout(entry.timer)
-        sTimers.delete(key)
-      }
-    }
-    for (const [key, token] of Object.entries(store.sizePulse)) {
-      if (sTimers.has(key)) continue
-      const timer = setTimeout(() => {
-        sTimers.delete(key)
-        setStore((prev) => {
-          if (prev.sizePulse[key]?.seq !== token.seq) return prev
-          const updated = { ...prev.sizePulse }
-          delete updated[key]
-          return { ...prev, sizePulse: updated }
-        })
-      }, SIZE_PULSE_MS)
-      sTimers.set(key, { seq: token.seq, timer })
-    }
-  }, [store.priceFlash, store.sizePulse])
+interface LadderSideProps {
+  side: 'ask' | 'bid'
+  maxCum: number
+  live: boolean
+}
 
-  useEffect(() => {
-    const pTimers = priceTimersRef.current
-    const sTimers = sizeTimersRef.current
-    return () => {
-      for (const entry of pTimers.values()) clearTimeout(entry.timer)
-      pTimers.clear()
-      for (const entry of sTimers.values()) clearTimeout(entry.timer)
-      sTimers.clear()
-    }
-  }, [])
+function LadderLevel({ side, row, maxCum, live }: LadderSideProps & { row: LadderRow }) {
+  const isAsk = side === 'ask'
+  const barPct = Math.min(100, (row.cumulative / maxCum) * 100)
+  const pFlash = useTickDirection(live ? row.price : Number.NaN, 'price')
+  const sizeDirection = useTickDirection(live ? row.size : Number.NaN, 'size')
+  const sPulse = sizeDirection === 'up' ? 'inc' : sizeDirection === 'down' ? 'dec' : undefined
+  const priceMotionClass = pFlash ? `ladder-price-${pFlash}` : ''
+  const sizeMotionClass = sPulse ? `ladder-size-${sPulse}` : ''
+  return (
+    <div
+      role="listitem"
+      data-testid={`${side}-level-${row.level}`}
+      className={`relative grid grid-cols-4 items-center overflow-hidden rounded px-2 py-1 text-xs ${
+        row.ownCount > 0 ? 'ring-1 ring-inset ring-accent/60 bg-accent/10' : ''
+      }`}
+    >
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-y-0 right-0 transition-[width] duration-200 ${isAsk ? 'bg-down/10' : 'bg-up/10'}`}
+        style={{ width: `${barPct}%` }}
+      />
+      <span className="num relative text-muted">{isAsk ? 'A' : 'B'}{row.level}</span>
+      <span
+        key={`price-${row.price}`}
+        data-testid={`${side}-price-${row.level}`}
+        data-price-flash={pFlash}
+        className={`num relative px-1 text-right font-medium ${isAsk ? 'text-down' : 'text-up'} ${priceMotionClass}`}
+      >
+        {price(row.price)}
+      </span>
+      <span
+        key={`size-${row.size}`}
+        data-testid={`${side}-size-${row.level}`}
+        data-size-pulse={sPulse}
+        className={`num relative px-1 text-right text-text ${sizeMotionClass}`}
+      >
+        {size(row.size)}
+      </span>
+      <span className="num relative flex items-center justify-end gap-1.5 text-right text-muted">
+        {row.ownCount > 0 && (
+          <span
+            data-testid={`own-order-${side}-${row.level}`}
+            className="rounded bg-accent/20 px-1 py-0.2 text-[10px] font-semibold text-accent"
+          >
+            自有 {size(row.ownSize)}
+          </span>
+        )}
+        <span>{size(row.cumulative)}</span>
+      </span>
+    </div>
+  )
+}
 
-  return { priceFlash: store.priceFlash, sizePulse: store.sizePulse }
+function LadderSide({ rows, ...props }: LadderSideProps & { rows: readonly LadderRow[] }) {
+  const isAsk = props.side === 'ask'
+  const displayRows = isAsk ? [...rows].reverse() : rows
+  return (
+    <div className="space-y-0.5" role="list" aria-label={isAsk ? '卖盘五档' : '买盘五档'}>
+      {displayRows.map((row) => <LadderLevel key={row.level} row={row} {...props} />)}
+    </div>
+  )
 }
 
 export function OrderBookLadder({
@@ -312,43 +241,24 @@ export function OrderBookLadder({
   sessionSymbol,
   streamMode = 'rest',
 }: OrderBookLadderProps) {
-  const books = useMemo(() => depth ?? [], [depth])
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-
-  const defaultKey = useMemo(() => {
-    if (books.length === 0) return null
-    if (sessionVenue && sessionSymbol) {
-      const sv = normToken(sessionVenue)
-      const ss = normToken(sessionSymbol)
-      const matched = books.find((b) => normToken(b.venue) === sv && normToken(b.symbol) === ss)
-      if (matched) return bookKey(matched)
-    }
-    const firstLive = books.find((b) => b.state === 'live')
-    return bookKey(firstLive ?? books[0]!)
-  }, [books, sessionVenue, sessionSymbol])
-
-  const activeKey =
-    selectedKey && books.some((b) => bookKey(b) === selectedKey) ? selectedKey : defaultKey
-  const activeBook = useMemo(
-    () => books.find((b) => bookKey(b) === activeKey) ?? null,
-    [books, activeKey],
-  )
-
-  const bboFallback = useMemo(() => {
-    if (!activeBook || !markets) return null
-    return markets.find((m) => m.venue === activeBook.venue && m.symbol === activeBook.symbol) ?? null
-  }, [activeBook, markets])
-
-  const eligibleOrders = useMemo(() => {
-    if (!activeBook || !orders || orders.length === 0) return []
-    const normSessionVenue = normToken(sessionVenue)
-    const normSessionSymbol = normToken(sessionSymbol)
-    if (!normSessionVenue || !normSessionSymbol) return []
-    const venueMatch = normToken(activeBook.venue) === normSessionVenue
-    const symbolMatch = normToken(activeBook.symbol) === normSessionSymbol
-    if (!venueMatch || !symbolMatch) return []
-    return orders.filter((o) => o.status === 'open' || o.status === 'partial')
-  }, [activeBook, orders, sessionVenue, sessionSymbol])
+  const books = depth ?? []
+  const exchange = normToken(sessionVenue)
+  const venue = exchange === 'lighter_robinhood' ? 'lighterrh' : exchange
+  const symbol = normToken(sessionSymbol)
+  const sessionBook = venue && symbol
+    ? books.find((b) => normToken(b.venue) === venue && normToken(b.symbol) === symbol)
+    : undefined
+  const selected = selectedKey ? books.find((b) => bookKey(b) === selectedKey) : undefined
+  const activeBook = selected ?? sessionBook ??
+    books.find((b) => b.state === 'live' && isValidDepthItem(b)) ?? books[0]
+  const activeKey = activeBook ? bookKey(activeBook) : null
+  const valid = isValidDepthItem(activeBook)
+  const live = valid && activeBook.state === 'live'
+  const bboFallback = activeBook?.state === 'bbo_only'
+    ? markets?.find((m) => m.venue === activeBook.venue && m.symbol === activeBook.symbol)
+    : undefined
+  const eligibleOrders = live && activeBook === sessionBook ? orders : undefined
 
   const askRows = useMemo(
     () => (activeBook ? buildRows(activeBook.asks, 'sell', eligibleOrders) : []),
@@ -358,97 +268,38 @@ export function OrderBookLadder({
     () => (activeBook ? buildRows(activeBook.bids, 'buy', eligibleOrders) : []),
     [activeBook, eligibleOrders],
   )
-  const maxCum = useMemo(() => {
-    const maxAsk = askRows.length > 0 ? askRows[askRows.length - 1]!.cumulative : 0
-    const maxBid = bidRows.length > 0 ? bidRows[bidRows.length - 1]!.cumulative : 0
-    return Math.max(maxAsk, maxBid, 1e-12)
-  }, [askRows, bidRows])
+  const askVol = askRows.at(-1)?.cumulative ?? 0
+  const bidVol = bidRows.at(-1)?.cumulative ?? 0
+  const maxCum = Math.max(askVol, bidVol, 1e-12)
+  const total = bidVol + askVol
+  const matchedOwnCount = [...askRows, ...bidRows].reduce((sum, row) => sum + row.ownCount, 0)
 
-  const matchedOwnCount = useMemo(
-    () => [...askRows, ...bidRows].reduce((acc, r) => acc + r.ownCount, 0),
-    [askRows, bidRows],
-  )
-
-  const imbalance = useMemo(() => {
-    let bidVol = 0
-    for (const r of bidRows) {
-      if (Number.isFinite(r.size) && r.size > 0) bidVol += r.size
-    }
-    let askVol = 0
-    for (const r of askRows) {
-      if (Number.isFinite(r.size) && r.size > 0) askVol += r.size
-    }
-    const total = bidVol + askVol
-    if (!Number.isFinite(bidVol) || !Number.isFinite(askVol) || !Number.isFinite(total) || total <= 0) {
-      return null
-    }
-    const ratio = (bidVol - askVol) / total
-    if (!Number.isFinite(ratio)) return null
-    return {
-      bidVol,
-      askVol,
-      ratio,
-      bidPct: (bidVol / total) * 100,
-      askPct: (askVol / total) * 100,
-    }
-  }, [bidRows, askRows])
-
-  const spreadInfo = useMemo(() => {
-    const bestBid = bidRows[0]?.price
-    const bestAsk = askRows[0]?.price
-    if (bestBid !== undefined && bestAsk !== undefined) {
-      if (
-        !Number.isFinite(bestBid) ||
-        !Number.isFinite(bestAsk) ||
-        bestBid <= 0 ||
-        bestAsk <= 0 ||
-        bestAsk < bestBid
-      ) {
-        return { mid: activeBook?.mid ?? null, spreadBps: null }
+  // Preserve historical rows for diagnosis, but derive signals only from a
+  // complete, ordered and fresh two-sided book.
+  const imbalance = live && Number.isFinite(total) && total > 0
+    ? {
+        ratio: (bidVol - askVol) / total,
+        bidPct: (bidVol / total) * 100,
+        askPct: (askVol / total) * 100,
       }
-      const mid = (bestBid + bestAsk) / 2
-      if (!Number.isFinite(mid) || mid <= 0) {
-        return { mid: activeBook?.mid ?? null, spreadBps: null }
-      }
-      const spreadBps = ((bestAsk - bestBid) / mid) * 10_000
-      return {
-        mid,
-        spreadBps: Number.isFinite(spreadBps) ? spreadBps : null,
-      }
-    }
-    const fallbackSpread =
-      activeBook?.spread_bps != null &&
-      Number.isFinite(activeBook.spread_bps) &&
-      activeBook.spread_bps >= 0
-        ? activeBook.spread_bps
-        : null
-    return { mid: activeBook?.mid ?? null, spreadBps: fallbackSpread }
-  }, [bidRows, askRows, activeBook])
+    : null
+  const bestBid = bidRows[0]?.price
+  const bestAsk = askRows[0]?.price
+  let mid = null
+  let spreadBps = null
+  if (live && bestBid !== undefined && bestAsk !== undefined) {
+    mid = bestBid + (bestAsk - bestBid) / 2
+    spreadBps = ((bestAsk - bestBid) / mid) * 10_000
+  }
 
-  const motion = useLadderMotion(activeKey, askRows, bidRows)
-  const badge = activeBook ? stateBadge(activeBook) : null
+  const badge = activeBook ? stateBadge(activeBook, valid) : null
 
   return (
     <Card
       title="SHM 五档深度阶梯 (Top-5 Order Book)"
       right={
         <div className="flex flex-wrap items-center gap-2">
-          <span
-            data-testid="book-stream-mode"
-            className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
-              streamMode === 'sse'
-                ? 'bg-emerald-500/15 text-emerald-400 ring-emerald-500/30'
-                : 'bg-zinc-500/15 text-zinc-400 ring-zinc-500/30'
-            }`}
-          >
-            {streamMode === 'sse' && (
-              <span
-                className="size-1.5 rounded-full bg-emerald-400 animate-pulse"
-                aria-hidden="true"
-              />
-            )}
-            {streamMode === 'sse' ? 'SSE 5Hz' : 'REST 2s'}
-          </span>
+          <BookStreamBadge mode={streamMode} testId="book-stream-mode" />
           {matchedOwnCount > 0 && (
             <span data-testid="own-order-overlay-count">
               <Badge tone="info">自有挂单命中 {matchedOwnCount} 笔</Badge>
@@ -460,7 +311,7 @@ export function OrderBookLadder({
               aria-label="选择五档深度市场"
               value={activeKey ?? ''}
               onChange={(e) => setSelectedKey(e.target.value)}
-              className="num rounded border border-line bg-bg px-2 py-0.5 text-xs text-text outline-none focus:border-accent"
+              className="num max-w-full rounded border border-line bg-bg px-2 py-0.5 text-xs text-text outline-none focus:border-accent"
             >
               {books.map((b) => {
                 const k = bookKey(b)
@@ -486,7 +337,7 @@ export function OrderBookLadder({
           <p className="text-xs text-muted">
             该交易所仅订阅最优买卖一档 (BBO) 参考行情，不发布五档深度共享内存流。
           </p>
-          {bboFallback && (bboFallback.bid != null || bboFallback.ask != null) && (
+          {bboFallback?.state === 'live' && isValidMarketItem(bboFallback) ? (
             <div className="num inline-flex flex-wrap items-center justify-center gap-4 rounded border border-line bg-bg/70 px-3 py-1.5 text-xs">
               <span>
                 买一 <span className="text-up">{price(bboFallback.bid)}</span>
@@ -498,6 +349,8 @@ export function OrderBookLadder({
                 价差 <span className="text-muted">{bps(bboFallback.spread_bps)}</span>
               </span>
             </div>
+          ) : (
+            <Badge tone="warn">{bboFallback?.state === 'stale' ? '最优报价过期' : '最优报价不可用'}</Badge>
           )}
         </div>
       ) : activeBook.state === 'unavailable' || activeBook.state === 'waiting' ? (
@@ -507,7 +360,7 @@ export function OrderBookLadder({
             : `${activeBook.venue} ${activeBook.symbol} 等待五档深度快照`}
         </Empty>
       ) : (
-        <div className="p-3" data-testid="depth-ladder-grid">
+        <div key={activeKey} className="p-3" data-testid="depth-ladder-grid">
           <div className="mb-1.5 grid grid-cols-4 px-2 text-[11px] uppercase tracking-wider text-muted">
             <span>档位</span>
             <span className="text-right">价格</span>
@@ -515,74 +368,12 @@ export function OrderBookLadder({
             <span className="text-right">累计 / 自有挂单</span>
           </div>
 
-          {/* Asks displayed top-to-bottom from Ask 5 down to Ask 1 */}
-          <div className="space-y-0.5" role="list" aria-label="卖盘五档">
-            {[...askRows].reverse().map((row) => {
-              const barPct = Math.min(100, (row.cumulative / maxCum) * 100)
-              const slotKey = `ask-${row.level}`
-              const pFlash = motion.priceFlash[slotKey]?.dir
-              const sPulse = motion.sizePulse[slotKey]?.dir
-              const priceMotionClass =
-                pFlash === 'up'
-                  ? 'ladder-price-up'
-                  : pFlash === 'down'
-                    ? 'ladder-price-down'
-                    : ''
-              const sizeMotionClass =
-                sPulse === 'inc'
-                  ? 'ladder-size-inc'
-                  : sPulse === 'dec'
-                    ? 'ladder-size-dec'
-                    : ''
-              return (
-                <div
-                  key={slotKey}
-                  role="listitem"
-                  data-testid={`ask-level-${row.level}`}
-                  className={`relative grid grid-cols-4 items-center overflow-hidden rounded px-2 py-1 text-xs ${
-                    row.ownCount > 0 ? 'ring-1 ring-inset ring-accent/60 bg-accent/10' : ''
-                  }`}
-                >
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 right-0 bg-down/10 transition-[width] duration-200"
-                    style={{ width: `${barPct}%` }}
-                  />
-                  <span className="num relative text-muted">A{row.level}</span>
-                  <span
-                    data-testid={`ask-price-${row.level}`}
-                    data-price-flash={pFlash}
-                    className={`num relative px-1 text-right font-medium text-down ${priceMotionClass}`}
-                  >
-                    {price(row.price)}
-                  </span>
-                  <span
-                    data-testid={`ask-size-${row.level}`}
-                    data-size-pulse={sPulse}
-                    className={`num relative px-1 text-right text-text ${sizeMotionClass}`}
-                  >
-                    {size(row.size)}
-                  </span>
-                  <span className="num relative flex items-center justify-end gap-1.5 text-right text-muted">
-                    {row.ownCount > 0 && (
-                      <span
-                        data-testid={`own-order-ask-${row.level}`}
-                        className="rounded bg-accent/20 px-1 py-0.2 text-[10px] font-semibold text-accent"
-                      >
-                        自有 {size(row.ownSize)}
-                      </span>
-                    )}
-                    <span>{size(row.cumulative)}</span>
-                  </span>
-                </div>
-              )
-            })}
-          </div>
+          <LadderSide side="ask" rows={askRows} maxCum={maxCum} live={live} />
 
           {/* Spread & Mid Divider */}
           <div className="num my-1.5 flex items-center justify-between rounded border border-line bg-panel-2/70 px-2.5 py-1 text-xs">
             <span className="text-muted">
-              中间价 <strong className="text-text">{price(spreadInfo.mid)}</strong>
+              中间价 <strong className="text-text">{price(mid)}</strong>
             </span>
             <span
               data-testid="spread-bps-badge"
@@ -590,74 +381,12 @@ export function OrderBookLadder({
             >
               <span className="text-muted">价差</span>
               <strong>
-                {spreadInfo.spreadBps !== null ? `${num(spreadInfo.spreadBps, 2)} bps` : DASH}
+                {spreadBps !== null ? `${num(spreadBps, 2)} bps` : DASH}
               </strong>
             </span>
           </div>
 
-          {/* Bids displayed top-to-bottom from Bid 1 down to Bid 5 */}
-          <div className="space-y-0.5" role="list" aria-label="买盘五档">
-            {bidRows.map((row) => {
-              const barPct = Math.min(100, (row.cumulative / maxCum) * 100)
-              const slotKey = `bid-${row.level}`
-              const pFlash = motion.priceFlash[slotKey]?.dir
-              const sPulse = motion.sizePulse[slotKey]?.dir
-              const priceMotionClass =
-                pFlash === 'up'
-                  ? 'ladder-price-up'
-                  : pFlash === 'down'
-                    ? 'ladder-price-down'
-                    : ''
-              const sizeMotionClass =
-                sPulse === 'inc'
-                  ? 'ladder-size-inc'
-                  : sPulse === 'dec'
-                    ? 'ladder-size-dec'
-                    : ''
-              return (
-                <div
-                  key={slotKey}
-                  role="listitem"
-                  data-testid={`bid-level-${row.level}`}
-                  className={`relative grid grid-cols-4 items-center overflow-hidden rounded px-2 py-1 text-xs ${
-                    row.ownCount > 0 ? 'ring-1 ring-inset ring-accent/60 bg-accent/10' : ''
-                  }`}
-                >
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 right-0 bg-up/10 transition-[width] duration-200"
-                    style={{ width: `${barPct}%` }}
-                  />
-                  <span className="num relative text-muted">B{row.level}</span>
-                  <span
-                    data-testid={`bid-price-${row.level}`}
-                    data-price-flash={pFlash}
-                    className={`num relative px-1 text-right font-medium text-up ${priceMotionClass}`}
-                  >
-                    {price(row.price)}
-                  </span>
-                  <span
-                    data-testid={`bid-size-${row.level}`}
-                    data-size-pulse={sPulse}
-                    className={`num relative px-1 text-right text-text ${sizeMotionClass}`}
-                  >
-                    {size(row.size)}
-                  </span>
-                  <span className="num relative flex items-center justify-end gap-1.5 text-right text-muted">
-                    {row.ownCount > 0 && (
-                      <span
-                        data-testid={`own-order-bid-${row.level}`}
-                        className="rounded bg-accent/20 px-1 py-0.2 text-[10px] font-semibold text-accent"
-                      >
-                        自有 {size(row.ownSize)}
-                      </span>
-                    )}
-                    <span>{size(row.cumulative)}</span>
-                  </span>
-                </div>
-              )
-            })}
-          </div>
+          <LadderSide side="bid" rows={bidRows} maxCum={maxCum} live={live} />
 
           {/* Top-5 Depth Imbalance Bar */}
           <div

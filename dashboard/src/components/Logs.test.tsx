@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { api } from '../api'
+import { liveUnitsOf } from '../queries'
 import { Logs } from './Logs'
 
 afterEach(() => {
@@ -11,12 +12,9 @@ afterEach(() => {
 
 it('polls logs only in the active panel and preserves the filter when hidden', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  vi.spyOn(api, 'status').mockResolvedValue({
-    host: 'test', checked_at: '', release: null, services: {}, markets: [], accounts: {}, control_enabled: false,
-  })
   const logs = vi.spyOn(api, 'logs').mockResolvedValue({ logs: [] })
-  const panel = (active: boolean) => (
-    <QueryClientProvider client={client}><Logs active={active} defaultOpen /></QueryClientProvider>
+  const panel = (active: boolean, units = liveUnitsOf()) => (
+    <QueryClientProvider client={client}><Logs active={active} liveUnits={units} /></QueryClientProvider>
   )
   const { rerender } = render(panel(false))
   expect(logs).not.toHaveBeenCalled()
@@ -27,4 +25,7 @@ it('polls logs only in the active panel and preserves the filter when hidden', a
   expect(client.getQueryCache().find({ queryKey: ['logs', 'aleph-tx-live'] })?.isActive()).toBe(false)
   rerender(panel(true))
   expect(screen.getByDisplayValue('quote')).toBeTruthy()
+  rerender(panel(true, [{ unit: 'aleph-tx-pair-basis', label: '基差' }]))
+  await waitFor(() => expect(logs).toHaveBeenCalledWith('aleph-tx-pair-basis', 300))
+  expect(screen.getByRole('button', { name: '基差' }).getAttribute('aria-pressed')).toBe('true')
 })

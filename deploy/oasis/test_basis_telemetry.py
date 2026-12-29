@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,14 +8,86 @@ from unittest.mock import Mock
 if __package__:
     from .alerts import evaluate
     from .monitor import Handler
-    from .telemetry_store import TelemetryStore
+    from .telemetry_store import SCHEMA, TelemetryStore
 else:
     from alerts import evaluate
     from monitor import Handler
-    from telemetry_store import TelemetryStore
+    from telemetry_store import SCHEMA, TelemetryStore
 
 
 class BasisTelemetryTest(unittest.TestCase):
+    def test_lighter_queue_counters_are_per_stop_not_trade_counts_and_survive_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "telemetry.sqlite3"
+            gaps = {"pending_orders": 2, "expired_orders": 3, "queue_overflow_attempts": 5,
+                    "conflicting_orders": 1}
+            zero = dict.fromkeys(gaps, 0)
+            routes = ("arcus_lighter_basis", "trade_xyz_lighter_basis", "entropy_lighter_basis")
+            for route in routes:
+                rows = [
+                    {"type": "session", "session_id": route, "ts_ms": 100, "exchange": route,
+                     "network": "Testnet", "hedge_account": "42", "hedge_market_id": "9"},
+                    {"type": "stopped", "ts_ms": 105, "session_id": "other", "lighter_fill_gaps": zero},
+                    {"type": "stopped", "ts_ms": 110, "lighter_fill_gaps": {**gaps, "unexpected": "ignore"}},
+                    {"type": "stopped", "ts_ms": 120, "lighter_fill_gaps": zero},
+                ]
+                (root / f"{route}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+            store = TelemetryStore(path, root)
+            store.ingest()
+            store.db.execute("UPDATE ingest_offsets SET offset=0")
+            store.ingest()
+            store.db.close()
+            for db in (path, ":memory:"):
+                store = TelemetryStore(db, root)
+                self.addCleanup(store.db.close)
+                store.ingest()
+                handler = object.__new__(Handler)
+                handler.server = Mock(store=store)
+                for route in routes:
+                    page = handler.api("/api/basis_fills", {"session": route})
+                    assert isinstance(page, dict)
+                    session = store.summary(200, route)["session"]
+                    self.assertEqual(session["stopped_ms"], 110)
+                    self.assertNotIn("lighter_pending_orders", session)
+                    self.assertEqual(session["basis_fill_coverage"], page["coverage"])
+                    self.assertEqual(page["fills"], [])
+                    self.assertNotIn("lighter_fill_gaps", page["coverage"]["primary"])
+                    hedge = page["coverage"]["hedge"]
+                    self.assertEqual(hedge["lighter_fill_gaps"], gaps)
+                    self.assertEqual((hedge["observed_count"], hedge["conflicted_count"]), (0, 0))
+                    self.assertEqual(hedge["coverage"], "partial")
+                    self.assertIsNone(session["combined_pnl"])
+
+    def test_lighter_queue_unknown_is_distinct_from_zero_after_upgrade_and_invalid_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "legacy.sqlite3"
+            old = sqlite3.connect(path)
+            old.executescript(SCHEMA)
+            old.execute("INSERT INTO sessions(session_id,exchange,started_ms,last_ms,stopped_ms)"
+                        " VALUES ('old','arcus_lighter_basis',100,110,110)")
+            old.commit()
+            old.close()
+            store = TelemetryStore(path, root)
+            self.addCleanup(store.db.close)
+            self.assertIsNone(store.basis_fills("old")["coverage"]["hedge"]["lighter_fill_gaps"])
+            zero = {"pending_orders": 0, "expired_orders": 0, "queue_overflow_attempts": 0,
+                    "conflicting_orders": 0}
+            malformed = [None, [], {"pending_orders": 0}]
+            malformed.extend({**zero, "pending_orders": bad} for bad in (-1, 1.5, True, "1", 2**53))
+            for i, counts in enumerate([zero, *malformed]):
+                sid = f"test-{i}"
+                rows = [
+                    {"type": "session", "session_id": sid, "exchange": "entropy_lighter_basis", "ts_ms": 100},
+                    {"type": "stopped", "ts_ms": 120, "lighter_fill_gaps": counts},
+                ]
+                (root / f"{sid}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
+            store.ingest()
+            self.assertEqual(store.basis_fills("test-0")["coverage"]["hedge"]["lighter_fill_gaps"], zero)
+            for i in range(1, len(malformed) + 1):
+                self.assertIsNone(store.basis_fills(f"test-{i}")["coverage"]["hedge"]["lighter_fill_gaps"])
+
     def test_owned_trades_are_idempotent_partial_evidence_with_currency_and_stable_paging(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -259,6 +332,13 @@ class BasisTelemetryTest(unittest.TestCase):
             self.assertIsNotNone(store.session("unclosed"))
 
             write("verified-restart", {**old, "ts_ms": next_time}, end)
+            # A quarantined header is not evidence that the previous runner stopped.
+            store.db.execute("INSERT INTO held_history VALUES ('verified-restart')")
+            self.assertTrue(store.pnl_series(since_ms=today)["window_ledger_missing"])
+            self.assertIsNone(store.summary(now)["windows"]["today"]["net_pnl"])
+            store.prune_expired(1, now)
+            self.assertIsNotNone(store.session("unclosed"))
+            store.db.execute("DELETE FROM held_history WHERE session_id='verified-restart'")
             known = store.summary(now)["windows"]["today"]
             self.assertEqual((known["fills"], known["net_pnl"]), (2, 1.25))
             series = store.pnl_series(since_ms=today)

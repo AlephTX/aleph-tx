@@ -1,6 +1,7 @@
 // HTTP client for the monitor backend (deploy/oasis/monitor.py).
 
 import type {
+  AlertsResp,
   BasisFill,
   BasisFillCoverage,
   CoverageResp,
@@ -9,7 +10,7 @@ import type {
   LogLine,
   Order,
   PnLResp,
-  Session,
+  SessionsResp,
   StatusResp,
   StopResp,
   SummaryResp,
@@ -75,18 +76,32 @@ const withQuery = (path: string, params: Record<string, string | number | undefi
 
 export const api = {
   status: () => call<StatusResp>('/status'),
+  alerts: () => call<AlertsResp>('/alerts'),
   summary: (session?: string) => call<SummaryResp>(withQuery('/summary', { session })),
   fills: (limit = 200, before?: number, session?: string) =>
     call<{ fills: Fill[] }>(withQuery('/fills', { limit, before, session })),
   hedgeFills: (limit = 200, before?: number, session?: string) =>
     call<{ fills: HedgeFill[] }>(withQuery('/hedge_fills', { limit, before, session })),
-  basisFills: (session: string, limit = 200) =>
-    call<{ fills: BasisFill[]; coverage: BasisFillCoverage }>(withQuery('/basis_fills', { session, limit })),
+  basisFills: async (session: string, limit = 200, beforeOffset?: number) => {
+    // The monitor caps responses at 1,000 rows. Ask for one extra so a full
+    // final page has no next cursor, even if the live session keeps growing.
+    if (!Number.isInteger(limit) || limit < 1 || limit >= 1000) {
+      throw new RangeError('基差成交分页大小应为 1 至 999 的整数')
+    }
+    const { fills, coverage } = await call<{ fills: BasisFill[]; coverage: BasisFillCoverage }>(
+      withQuery('/basis_fills', { session, limit: limit + 1, before_offset: beforeOffset }),
+    )
+    return {
+      coverage,
+      fills: fills.slice(0, limit),
+      nextBeforeOffset: fills.length > limit ? fills[limit - 1]?.offset : undefined,
+    }
+  },
   orders: (status: 'open' | 'all' = 'open', limit = 200, session?: string) =>
     call<{ orders: Order[] }>(withQuery('/orders', { status, limit, session })),
   pnl: (bucket: string, since = 0, session?: string) =>
     call<PnLResp>(withQuery('/pnl', { bucket, since, session })),
-  sessions: (limit = 50) => call<{ sessions: Session[] }>(withQuery('/sessions', { limit })),
+  sessions: (limit = 50) => call<SessionsResp>(withQuery('/sessions', { limit })),
   logs: (unit: string, lines = 200) => call<{ logs: LogLine[] }>(withQuery('/logs', { unit, lines })),
   coverage: () => call<CoverageResp>('/research/coverage'),
   stopLive: (token: string, expectedUnits: string[], signal?: AbortSignal) =>

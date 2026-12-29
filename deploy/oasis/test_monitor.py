@@ -156,6 +156,16 @@ class CgroupCpuStatTest(unittest.TestCase):
 
 
 class PrometheusMetricsAndWatchdogTest(unittest.TestCase):
+    def test_session_gauges_never_export_shadow_or_testnet_values(self) -> None:
+        for exchange, network in (("lighter", "Testnet"), ("lighter_shadow", "Mainnet"),
+                                  ("lighter_robinhood_shadow", None)):
+            text = monitor.format_prometheus_metrics(
+                service_map={}, market_rows=[], disk=None, clock={}, cpu_stat={}, alerts=[],
+                summary={"session": {"fills": 11, "net_pnl": 1.5, "network": network, "exchange": exchange}},
+            )
+            self.assertFalse(any(line.startswith("alephtx_monitor_session_") for line in text.splitlines()))
+            self.assertIn("alephtx_monitor_up 1", text)
+
     def test_format_prometheus_metrics_emits_expected_series_and_omits_unknowns(self) -> None:
         text = monitor.format_prometheus_metrics(
             service_map={
@@ -514,9 +524,10 @@ class FlywheelMonitorTest(unittest.TestCase):
         fake_store = mock.MagicMock()
         fake_store.alert_summary.return_value = {}
         fake_accounts = mock.MagicMock()
+        stamp = "2026-12-06T02:43:20+00:00"
         fake_accounts.snapshots = {
-            "Arcus": {"state": "ready", "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
-            "Lighter": {"state": "ready", "positions": []},
+            "Arcus": {"state": "ready", "as_of": stamp, "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
+            "Lighter": {"state": "ready", "as_of": stamp, "positions": []},
         }
         alerter = Alerter("")
         with (
@@ -605,7 +616,7 @@ class LiveStopScopeTest(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 payload = json.loads(body)
                 live_units = payload["live_units"]
-                self.assertEqual(len(live_units), 5)
+                self.assertEqual(len(live_units), 8)
                 self.assertEqual(
                     [entry["unit"] for entry in live_units],
                     [unit.removesuffix(".service") for unit in monitor.LIVE_UNITS],
@@ -627,7 +638,7 @@ class LiveStopScopeTest(unittest.TestCase):
         self.assertEqual(argv[:3], ["systemctl", "stop", "--no-block"])
         self.assertEqual(argv[3:], list(monitor.LIVE_UNITS))
         self.assertEqual([u["unit"] for u in receipt_units], [u.removesuffix(".service") for u in argv[3:]])
-        self.assertEqual(len(argv[3:]), 5)
+        self.assertEqual(len(argv[3:]), 8)
 
         denied = subprocess.CompletedProcess(["systemctl"], 1, stdout="", stderr="Access denied")
         with mock.patch.object(monitor.subprocess, "run", return_value=denied):
@@ -700,6 +711,22 @@ class ShmDepthReaderTest(unittest.TestCase):
                 self.assertEqual(stale["age_ms"], 20000)
             finally:
                 os.close(fd)
+
+    def test_rejects_unordered_duplicates_and_partially_empty_depth_levels(self) -> None:
+        now_ns = 20_000_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "depth"
+            cases: list[tuple[list[tuple[float, float]], list[tuple[float, float]]]] = [
+                ([(98, 1), (99, 1)], [(101, 1)]),
+                ([(99, 1)], [(101, 1), (101, 2)]),
+                ([(99, 1), (0, 0), (98, 1)], [(101, 1)]),
+                ([(99, 1)], [(101, 1), (102, 0)]),
+            ]
+            for bids, asks in cases:
+                with self.subTest(bids=bids, asks=asks):
+                    _write_depth_shm_file(path, slots=[(1002, 2, 2, 2, 1002, now_ns, bids, asks)])
+                    with path.open("rb") as stream:
+                        self.assertIsNone(monitor.read_depth(stream.fileno(), 2, 1002, now_ns))
 
     def test_rejects_odd_seqlock_torn_read_identity_mismatch_and_bad_magic(self) -> None:
         now_ns = 1_796_525_000_000_000_000
@@ -819,6 +846,48 @@ def _read_sse_frame(resp: http.client.HTTPResponse) -> str:
                 return "\n".join(lines)
             continue
         lines.append(line)
+
+
+class DashboardApiTest(unittest.TestCase):
+    def test_invalid_ranges_are_client_errors_not_server_disconnects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server, port, thread = _start_test_server(Path(tmp))
+            try:
+                for query in ("pnl?since=-1", "fills?before=9223372036854775808",
+                              "hedge_fills?before=bad", "basis_fills?before_offset=1.5"):
+                    with self.subTest(query=query):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                        try:
+                            conn.request("GET", "/api/" + query)
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, 400)
+                            self.assertIn("invalid", json.loads(response.read())["error"])
+                        finally:
+                            conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                server.store.db.close()
+                thread.join(timeout=2)
+
+    def test_disk_severity_uses_exact_bytes_and_the_capture_threshold(self) -> None:
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(monitor, "CAPTURE_DIR", tmp):
+            for free, severity in ((41 * gib, "ok"), (41 * gib - 1, "warning"),
+                                   (3 * gib, "warning"), (3 * gib - 1, "critical")):
+                usage = mock.Mock(free=free, total=100 * gib)
+                with mock.patch.object(monitor.shutil, "disk_usage", return_value=usage):
+                    disk = monitor.disk_status((tmp,))
+                    assert disk is not None
+                    self.assertEqual(disk["severity"], severity)
+                    self.assertEqual(disk["free_gib"], round(free / gib, 2))
+                    self.assertEqual(monitor.disk_severity(30, None, capture=False)[0], "ok")
+
+    def test_journal_failure_is_not_an_empty_success(self) -> None:
+        result = subprocess.CompletedProcess([], 1, stdout="", stderr="synthetic failure")
+        with mock.patch.object(monitor.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(OSError, "status 1"):
+                monitor.journal_tail("aleph-tx-monitor", 10)
 
 
 class SecurityHardeningAndControlTest(unittest.TestCase):
@@ -992,6 +1061,24 @@ class SecurityHardeningAndControlTest(unittest.TestCase):
 
 
 class BookStreamSseTest(unittest.TestCase):
+    def test_late_subscriber_gets_current_age_without_replaying_old_frame(self) -> None:
+        age = 10
+        hub = monitor.BookStreamHub(interval_s=0.02, markets_fn=lambda: [{"age_ms": age}], depth_fn=list)
+        self.addCleanup(hub.close)
+        first = hub.subscribe()
+        assert first is not None
+        frame = first.get(timeout=2)
+        assert frame is not None
+        self.assertIn(b'"age_ms":10', frame)
+        age = 900
+        second = hub.subscribe()
+        assert second is not None
+        fresh = second.get(timeout=2)
+        assert fresh is not None
+        self.assertIn(b'"age_ms":900', fresh)
+        self.assertTrue(first.empty())
+
+
     def test_sse_streams_initial_and_updated_shm_frames_with_zero_subprocesses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1050,20 +1137,25 @@ class BookStreamSseTest(unittest.TestCase):
                     depth1 = next(d for d in frame1["depth"] if d["venue"] == "Lighter" and d["symbol"] == "ETH")
                     self.assertEqual(depth1["bids"][0]["price"], 3000.0)
 
-                    # Mutate SHM files and confirm an updated SSE frame reflects both books.
+                    # Publish complete files. Opening the active file with "wb"
+                    # briefly removes its header while the poller is reading it.
                     now_ns2 = time.time_ns()
+                    next_matrix = matrix_path.with_suffix(".next")
+                    next_depth = depth_path.with_suffix(".next")
                     _write_matrix_shm_file(
-                        matrix_path,
+                        next_matrix,
                         [(1002, 2, 4, now_ns2 - 20_000_000, 3001.0, 2.5, 3001.5, 1.8)],
                     )
                     _write_depth_shm_file(
-                        depth_path,
+                        next_depth,
                         slots=[(1002, 2, 4, 2, 1002, now_ns2 - 20_000_000, [(3001.0, 2.5)], [(3001.5, 1.8)])],
                     )
+                    next_matrix.replace(matrix_path)
+                    next_depth.replace(depth_path)
                     frame2: dict[str, object] | None = None
                     for _ in range(3):
                         nxt_raw = _read_sse_frame(resp)
-                        if nxt_raw == ": keepalive":
+                        if nxt_raw == ": keepalive" or nxt_raw.startswith("event: heartbeat\n"):
                             continue
                         nxt_lines = nxt_raw.splitlines()
                         self.assertEqual(nxt_lines[0], "event: book")
@@ -1076,7 +1168,8 @@ class BookStreamSseTest(unittest.TestCase):
                             d for d in candidate["depth"]
                             if d["venue"] == "Lighter" and d["symbol"] == "ETH"
                         )
-                        if eth_c.get("bid") == 3001.0 and depth_c["bids"][0]["price"] == 3001.0:
+                        # BBO and depth are independent publications. Either can advance first.
+                        if eth_c.get("bid") == 3001.0 and depth_c["bids"] and depth_c["bids"][0]["price"] == 3001.0:
                             frame2 = candidate
                             break
                     self.assertIsNotNone(frame2)
@@ -1188,9 +1281,13 @@ class BookStreamSseTest(unittest.TestCase):
                     c_bad.close()
                     self.assertEqual(r_bad.status, 400)
 
-                    # Keepalive arrives on idle plain stream without duplicating book frames.
+                    # Named heartbeat arrives on idle plain stream without duplicating book frames.
                     keepalive = _read_sse_frame(r1)
-                    self.assertEqual(keepalive, ": keepalive")
+                    hb_lines = keepalive.splitlines()
+                    self.assertEqual(hb_lines[0], "event: heartbeat")
+                    hb_body = json.loads(hb_lines[1].removeprefix("data: "))
+                    self.assertIsInstance(hb_body["ts_ms"], int)
+                    self.assertGreaterEqual(hb_body["seq"], 1)
                     r1.close()
                     r2.close()
             finally:
@@ -1498,8 +1595,11 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
             "Id=aleph-tx-live.service\nLoadState=loaded\nActiveState=inactive",
             "Id=aleph-tx-arcus-xyz.service\nLoadState=loaded\nActiveState=inactive",
             "Id=aleph-tx-pair-basis.service\nLoadState=loaded\nActiveState=active",
+            "Id=aleph-tx-entropy-lighter.service\nLoadState=not-found\nActiveState=inactive",
+            "Id=aleph-tx-arcus-rh.service\nLoadState=not-found\nActiveState=inactive",
             "Id=aleph-tx-arcus-core-mu.service\nLoadState=not-found\nActiveState=inactive",
             "Id=aleph-tx-xyz-lighter.service\nLoadState=not-found\nActiveState=active",
+            "Id=aleph-tx-lighter-queue-mm.service\nLoadState=not-found\nActiveState=inactive",
         ])
         calls: list[list[str]] = []
 
@@ -1511,7 +1611,7 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
 
         with mock.patch.object(monitor.subprocess, "run", side_effect=fake_run):
             receipt = monitor.stop_live()
-        self.assertEqual(len(receipt), 5)
+        self.assertEqual(len(receipt), 8)
         self.assertEqual(len(calls), 2)
         self.assertEqual(
             calls[1],
@@ -1571,6 +1671,38 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
             self.assertNotIn("NOTIFY_SOCKET", env)
             self.assertNotIn("WATCHDOG_PID", env)
             self.assertNotIn("WATCHDOG_USEC", env)
+
+    def test_account_positions_keep_optional_pnl_unknown_and_explicit_zero_distinct(self) -> None:
+        for fetch, account, key in (
+            (monitor.arcus_positions, "0x" + "1" * 40, "marketDisplayName"),
+            (monitor.bulk_positions, "1" * 32, "symbol"),
+        ):
+            row = {key: "SYNTH", "size": "0.1"}
+            payload = {"positions": [row, {**row, "unrealizedPnl": None}, {**row, "unrealizedPnl": 0}]}
+            with self.subTest(venue=key), mock.patch.object(monitor, "request_json", return_value=payload):
+                self.assertEqual([p["unrealized_pnl"] for p in fetch(account)], [None, None, "0"])
+            for invalid in ({"unrealizedPnl": False}, {"unrealizedPnl": "NaN"}, {"size": False}):
+                with (
+                    self.subTest(venue=key, invalid=invalid),
+                    mock.patch.object(monitor, "request_json", return_value={"positions": [{**row, **invalid}]}),
+                    self.assertRaises(ValueError),
+                ):
+                    fetch(account)
+
+    def test_malformed_or_missing_account_evidence_cannot_look_flat(self) -> None:
+        with mock.patch.object(monitor, "request_json", return_value={"positions": ""}), self.assertRaises(ValueError):
+            monitor.arcus_positions("0x" + "1" * 40)
+        for value in ("", [{"position": {"coin": "SYNTH", "szi": "1", "unrealizedPnl": None}}]):
+            with (
+                mock.patch.object(monitor, "request_json", return_value={"assetPositions": value}),
+                self.assertRaises(ValueError),
+            ):
+                monitor.hyperliquid_positions("0x" + "1" * 40)
+        row = {"symbol": "SYNTH", "position": "1", "sign": 1, "avg_entry_price": "1", "unrealized_pnl": None}
+        for positions in ("", [row], [{**row, "position": False}], [{**row, "sign": True, "unrealized_pnl": 0}]):
+            payload = {"code": 200, "accounts": [{"index": 1, "positions": positions}]}
+            with mock.patch.object(monitor, "request_json", return_value=payload), self.assertRaises(ValueError):
+                monitor.lighter_positions("1")
 
     def test_bulk_positions_fails_closed_and_decimal_string_handles_floats_bools_and_empty(self) -> None:
         pubkey = "11111111111111111111111111111111"
@@ -1715,6 +1847,81 @@ class QuoteAndDepthStaleBoundaryTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 thread.join(timeout=2)
+
+
+class Wave3MonitorUpgradeTest(unittest.TestCase):
+    def test_read_quote_uses_abi_v2_feeder_receipt_ns_for_quiet_markets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "matrix"
+            buf = bytearray(monitor.NUM_SYMBOLS * 8 + monitor.NUM_SYMBOLS * monitor.NUM_EXCHANGES * monitor.BBO.size)
+            exchange, symbol = 7, 1003
+            now_ns = 1_800_000_000_000_000_000
+            source_ns = now_ns - 30_000_000_000  # 30s old source timestamp
+            receipt_ns = now_ns - 100_000_000  # 100ms fresh feeder receipt
+            off = monitor.NUM_SYMBOLS * 8 + (symbol * monitor.NUM_EXCHANGES + exchange) * monitor.BBO.size
+            monitor.BBO_V2.pack_into(buf, off, 4, 1, exchange, symbol, source_ns, 100.0, 2.0, 100.2, 3.0, receipt_ns, 0)
+            path.write_bytes(buf)
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                q = monitor.read_quote(fd, exchange, symbol, now_ns)
+            finally:
+                os.close(fd)
+            assert q is not None
+            self.assertEqual(q["state"], "live")
+            self.assertEqual(q["age_ms"], 100)
+            self.assertEqual(q["source_age_ms"], 30_000)
+            self.assertEqual(q["receipt_age_ms"], 100)
+
+    def test_health_cache_coalesces_concurrent_probes_and_invalidates_on_demand(self) -> None:
+        cache = monitor.HealthCache(ttls={"services": 10.0})
+        calls = 0
+        lock = threading.Lock()
+
+        def loader() -> dict[str, str]:
+            nonlocal calls
+            time.sleep(0.03)
+            with lock:
+                calls += 1
+                return {"n": str(calls)}
+
+        results: list[dict[str, str]] = []
+        threads = [threading.Thread(target=lambda: results.append(cache.get("services", loader))) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2)
+        self.assertEqual(len(results), 16)
+        self.assertEqual(calls, 1)
+        cache.invalidate("services")
+        after = cache.get("services", loader)
+        self.assertEqual(after, {"n": "2"})
+
+    def test_read_feeder_metrics_rejects_non_loopback_and_parses_venue_series(self) -> None:
+        bad = monitor.read_feeder_metrics("http://example.com:9102/metrics")
+        self.assertFalse(bad["available"])
+
+        sample = (
+            b'# HELP alephtx_feeder_up Feeder up\n'
+            b'alephtx_feeder_up 1\n'
+            b'alephtx_feeder_venue_bbo_writes_total{venue="arcus"} 42\n'
+            b'alephtx_feeder_arcus_delta_seq_gaps_total{venue="arcus"} 0\n'
+        )
+
+        class _FakeResp:
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self, _n: int = -1) -> bytes:
+                return sample
+
+        with mock.patch.object(monitor, "urlopen", return_value=_FakeResp()):
+            parsed = monitor.read_feeder_metrics("http://127.0.0.1:9102/metrics")
+        self.assertTrue(parsed["available"])
+        self.assertEqual(parsed["metrics"]["alephtx_feeder_up"], 1.0)
+        self.assertEqual(parsed["venues"]["arcus"]["alephtx_feeder_venue_bbo_writes_total"], 42.0)
 
 
 if __name__ == "__main__":

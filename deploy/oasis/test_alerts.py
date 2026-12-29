@@ -9,6 +9,7 @@ import time
 import unittest
 from collections import namedtuple
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -49,6 +50,10 @@ DAY_START = 20_000 * DAY_MS
 NOW = DAY_START + 10_000_000
 
 
+def as_of(offset_ms=0):
+    return datetime.fromtimestamp((NOW + offset_ms) / 1000, timezone.utc).isoformat()
+
+
 def status(live="active", feeder="active", markets=None, result="success"):
     return {"services": {"aleph-tx-feeder": {"ActiveState": feeder},
                          "aleph-tx-live": {"ActiveState": live, "Result": result}},
@@ -56,7 +61,7 @@ def status(live="active", feeder="active", markets=None, result="success"):
             [{"venue": "Lighter", "symbol": "ETH", "state": "live"}]}
 
 
-def summary(start=1000.0, equity=1000.0, last=NOW, **session):
+def summary(start=1000.0, equity: float | None = 1000.0, last=NOW, **session):
     return {"session": {"last_ms": last, "stopped_ms": None, "stream_lost": 0, **session},
             "snapshot": {"session_start_equity": start, "equity": equity, "dropped": 0,
                          "daily_loss_day_start_ms": DAY_START,
@@ -123,6 +128,66 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(keys(evaluate(status(), naked, NOW)), ["hedge_imbalance", "stream_lost"])
         hedge_only = summary(hedge_account="0xabc", hedge_position=-0.1)
         self.assertEqual(keys(evaluate(status(), hedge_only, NOW)), ["hedge_imbalance"])
+
+    def test_private_counters_belong_to_the_running_production_session(self):
+        entry = summary(session_id="inventory", stream_lost=1, exchange="lighter")
+        entry["snapshot"]["dropped"] = 2
+        unit = "aleph-tx-live"
+        data = {"unit_sessions": {unit: entry}}
+        self.assertEqual(keys(evaluate(status(), data, NOW)), ["stream_lost", "telemetry_dropped"])
+        self.assertEqual(evaluate(status(live="inactive"), data, NOW), [])
+        self.assertEqual(evaluate(status(live="inactive"), entry, NOW), [])
+        arcus_only = status(live="inactive")
+        arcus_only["services"]["aleph-tx-arcus-xyz"] = {"ActiveState": "active"}
+        self.assertEqual(evaluate(arcus_only, entry, NOW), [])
+        for patch in ({"network": "Testnet"}, {"exchange": "lighter_robinhood_shadow"},
+                      {"exchange": "lighter_shadow"}, {"stopped_ms": NOW}):
+            with self.subTest(patch=patch):
+                inactive = {**entry, "session": {**entry["session"], **patch}}
+                self.assertEqual(evaluate(status(), inactive, NOW), [])
+                self.assertEqual(keys(evaluate(status(), {"unit_sessions": {unit: inactive}}, NOW)),
+                                 [f"telemetry_session_missing_{unit}"])
+        for missing in ({}, {unit: None}, {unit: {"telemetry_status": "ok", "session": None}},
+                        {unit: {"telemetry_status": "awaiting_session"}}):
+            self.assertEqual(keys(evaluate(status(), {"unit_sessions": missing}, NOW)),
+                             [f"telemetry_session_missing_{unit}"])
+
+    def test_private_order_updates_do_not_extend_first_snapshot_deadline(self):
+        entry = summary(session_id="inventory", started_ms=NOW - alerts_mod.SNAPSHOT_STALE_MS)
+        entry["snapshot"].clear()
+        self.assertEqual(evaluate(status(), entry, NOW), [])
+        entry["session"]["last_ms"] = NOW + 1
+        self.assertEqual(keys(evaluate(status(), entry, NOW + 1)), ["telemetry_stale"])
+        entry["snapshot"] = {"ts_ms": NOW + 1}
+        self.assertEqual(evaluate(status(), entry, NOW + 1), [])
+
+    def test_legacy_hedge_fills_or_position_identify_inventory_hedges(self):
+        for hedge in ({"hedge_fills": 1, "hedge_position": 0}, {"hedge_position": -2}):
+            with self.subTest(hedge=hedge):
+                entry = summary(exchange="lighter", lighter_pos=1, **hedge)
+                entry["snapshot"]["confirmed_position"] = 0
+                self.assertEqual(keys(evaluate(status(), entry, NOW)), ["hedge_imbalance"])
+        single = summary(exchange="lighter", lighter_pos=1, hedge_fills=0, hedge_position=0)
+        self.assertEqual(evaluate(status(), single, NOW), [])
+
+    def test_single_arcus_uses_same_snapshot_net_with_existing_threshold(self):
+        unit = "aleph-tx-arcus-xyz"
+        st = {"services": {unit: {"ActiveState": "active"}}}
+        entry = summary(session_id="single", exchange="arcus_xyz_basis", lighter_pos=2, hedge_position=0)
+        data = {"unit_sessions": {unit: entry}}
+        alerter = Alerter()
+        # Without a net field the old two-leg calculation remains available.
+        warning = ["arcus_hedge_imbalance"]
+        self.assertEqual(keys(alerter.update(evaluate(st, data, NOW))), warning)
+        for invalid in (None, False, "0", float("nan")):
+            entry["snapshot"]["confirmed_position"] = invalid
+            self.assertEqual(keys(alerter.update(evaluate(st, data, NOW))), warning)
+        for net in (0, 1, -1):
+            entry["snapshot"]["confirmed_position"] = net
+            self.assertEqual(alerter.update(evaluate(st, data, NOW)), [])
+        entry["session"]["hedge_position"] = -2
+        entry["snapshot"]["confirmed_position"] = -1.01
+        self.assertEqual(keys(alerter.update(evaluate(st, data, NOW))), warning)
 
     def test_portfolio_hedge_imbalance_uses_confirmed_residual_not_cross_ticker_sum(self):
         # Multi-symbol portfolio holding hedged NBIS (+0.46/-0.46) + RKLB (-0.35/+0.35)
@@ -312,7 +377,7 @@ class EvaluateTest(unittest.TestCase):
     def test_unit_sessions_isolate_stopped_strategy_from_active_strategy_alerts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Active Lighter session (running, stale telemetry + drawdown + halt defense) started earlier.
+            # Active Lighter session started earlier. Its risk becomes stale on the second pass.
             (root / "live_sess.jsonl").write_text("\n".join(json.dumps(r) for r in (
                 {
                     "type": "session",
@@ -370,16 +435,170 @@ class EvaluateTest(unittest.TestCase):
                     },
                     "markets": [{"venue": "Lighter", "symbol": "ETH", "state": "live"}],
                 }
-                got = keys(evaluate(st, store.alert_summary(now_ms=NOW), NOW))
-                self.assertIn("telemetry_stale", got)
-                self.assertIn("drawdown", got)
-                self.assertIn("hedge_imbalance", got)
-                self.assertIn("defense_regime", got)
+                alerter = Alerter()
+                earlier = NOW - 120_000
+                active = alerter.update(evaluate(st, store.alert_summary(now_ms=earlier), earlier))
+                self.assertEqual(keys(active), ["defense_regime", "drawdown", "hedge_imbalance"])
+                stale = evaluate(st, store.alert_summary(now_ms=NOW), NOW)
+                self.assertEqual(keys(stale), ["telemetry_stale"])
+                self.assertEqual(keys(alerter.update(stale)), [*keys(active), "telemetry_stale"])
             finally:
                 store.db.close()
 
 
 class AlerterTest(unittest.TestCase):
+    def test_inventory_fill_gap_requires_a_fresh_positive_count_and_proven_recovery(self):
+        unit = "aleph-tx-live"
+        entry = summary(session_id="inventory", exchange="lighter", fills=1, inventory_fill_gap=2)
+        entry["snapshot"].update(ts_ms=NOW, fill_count=3)
+        data = {"unit_sessions": {unit: entry}}
+        alerter = Alerter()
+        raised = alerter.update(evaluate(status(), data, NOW))
+        self.assertEqual([(a["key"], a["severity"]) for a in raised], [("inventory_fill_gap", WARNING)])
+        self.assertIn("2 笔", raised[0]["message"])
+        self.assertEqual(keys(evaluate(status(), data, NOW + alerts_mod.SNAPSHOT_STALE_MS + 1)),
+                         ["telemetry_stale"])
+        for invalid in (True, -1, "2", 0.5, float("nan")):
+            entry["session"]["inventory_fill_gap"] = invalid
+            self.assertEqual(alerter.update(evaluate(status(), data, NOW)), raised)
+        del entry["session"]["inventory_fill_gap"]
+        entry["snapshot"]["fill_count"] = None
+        self.assertEqual(alerter.update(evaluate(status(), data, NOW)), raised)
+        entry["snapshot"]["fill_count"] = 1
+        self.assertEqual(alerter.update(evaluate(status(), data, NOW)), [])
+
+    def test_arcus_legacy_slot_can_raise_but_cannot_clear_portfolio_risk(self):
+        unit = "aleph-tx-arcus-xyz"
+        st = {"services": {unit: {"ActiveState": "active"}}}
+        entry = summary(session_id="portfolio", exchange="arcus_xyz_portfolio")
+        alerter = Alerter()
+
+        def observe(residual):
+            entry["snapshot"]["confirmed_position"] = residual
+            return alerter.update(evaluate(st, {"unit_sessions": {unit: entry}}, NOW))
+
+        self.assertEqual(observe(0), [])
+        raised = observe(-0.02)
+        self.assertEqual(keys(raised), ["arcus_hedge_imbalance"])
+        self.assertIn("单槽", raised[0]["message"])
+        self.assertEqual(observe(0), raised)
+        entry["session"]["snapshot_scope"] = "portfolio"
+        self.assertEqual(observe(-0.01), raised)
+        self.assertEqual(observe(0), [])
+        self.assertEqual(keys(observe(0.05)), ["arcus_hedge_imbalance"])
+        self.assertEqual(observe(0), [])
+
+    def test_stale_or_future_snapshot_cannot_trigger_or_clear_risk(self):
+        alerter = Alerter()
+        entry = summary(session_id="inventory", equity=910, hedge_account="synthetic",
+                        hedge_position=0, lighter_pos=1)
+        snap = entry["snapshot"]
+        snap.update(ts_ms=NOW, defense_regime="halt", volume_quota_remaining=0)
+        raised = alerter.update(evaluate(status(), entry, NOW))
+        self.assertEqual(keys(raised), ["defense_regime", "drawdown", "volume_quota_low", "hedge_imbalance"])
+        snap.update(equity=1000, defense_regime="normal", volume_quota_remaining=400, exchange_position=0)
+        for field, data in (("last_ms", entry["session"]), ("ts_ms", snap)):
+            for bad_time in (None, False, "invalid", NOW + 1, NOW - alerts_mod.SNAPSHOT_STALE_MS - 1):
+                with self.subTest(field=field, value=bad_time):
+                    data[field] = bad_time
+                    result = evaluate(status(), entry, NOW)
+                    self.assertEqual(keys(result), ["telemetry_stale"])
+                    active = alerter.update(result)
+                    self.assertEqual([a for a in active if a["key"] != "telemetry_stale"], raised)
+                    data[field] = NOW
+        snap["ts_ms"] = NOW - alerts_mod.SNAPSHOT_STALE_MS
+        self.assertEqual(alerter.update(evaluate(status(), entry, NOW)), [])
+
+    def test_invalid_readings_hold_session_guards_until_valid_recovery_or_restart(self):
+        entry = summary(session_id="inventory", stream_lost=1)
+        entry["snapshot"].update(dropped=2, volume_quota_remaining=10, defense_regime="reduce_only")
+        alerter = Alerter()
+        raised = alerter.update(evaluate(status(), entry, NOW))
+        self.assertEqual(keys(raised), ["volume_quota_low", "defense_regime", "stream_lost", "telemetry_dropped"])
+        for invalid in (None, False, float("inf"), "unknown"):
+            entry["session"]["stream_lost"] = invalid
+            entry["snapshot"].update(dropped=invalid, volume_quota_remaining=invalid, defense_regime=invalid)
+            self.assertEqual(alerter.update(evaluate(status(), entry, NOW)), raised)
+        entry["session"]["session_id"] = "next"
+        self.assertEqual(alerter.update(evaluate(status(), entry, NOW)), [])
+
+    def test_missing_portfolio_readings_hold_only_existing_alerts_until_recovery(self):
+        st = status(live="inactive")
+        unit = "aleph-tx-pair-basis"
+        st["services"][unit] = {"ActiveState": "active"}
+        sent = []
+        alerter = Alerter("test-webhook", post=lambda url, body: sent.append(body))
+        sid = "synthetic-private-session"
+
+        def observe(equity, residual):
+            entry = summary(session_id=sid, exchange="pair_basis_portfolio", hedge_account="multi_venue",
+                            equity=equity)
+            entry["snapshot"]["confirmed_position"] = residual
+            active = alerter.update(evaluate(st, {"unit_sessions": {unit: entry}}, NOW))
+            return [a for a in active if a["key"] != "pair_basis_quote_scope"]
+
+        self.assertEqual(observe(None, None), [])
+        raised = observe(910, 0.25)
+        self.assertEqual(keys(raised), ["pair_basis_drawdown", "pair_basis_hedge_imbalance"])
+        notifications = len(sent)
+        self.assertEqual(observe(None, None), raised)
+        self.assertEqual(observe(float("nan"), False), raised)
+        self.assertEqual(len(sent), notifications)
+        self.assertEqual(observe(1000, None), raised[1:])
+        self.assertEqual(observe(None, 0), [])
+        self.assertEqual(len(sent), notifications + 2)
+        self.assertNotIn(sid, json.dumps([raised, sent]))
+
+    def test_missing_readings_cannot_carry_alerts_to_another_session_or_day(self):
+        def sample(sid="s1", **kwargs):
+            return summary(session_id=sid, hedge_account="synthetic", **kwargs)
+
+        for reason in ("inactive", "stopped", "replacement", "next_day"):
+            with self.subTest(reason=reason):
+                alerter = Alerter()
+                first = sample(equity=910, lighter_pos=1, hedge_position=0)
+                self.assertEqual(keys(alerter.update(evaluate(status(), first, NOW))),
+                                 ["drawdown", "hedge_imbalance"])
+                missing = sample(equity=None, lighter_pos=None, hedge_position=None)
+                self.assertEqual(keys(alerter.update(evaluate(status(), missing, NOW))),
+                                 ["drawdown", "hedge_imbalance"])
+                st = status(live="inactive" if reason == "inactive" else "active")
+                if reason == "stopped":
+                    missing["session"]["stopped_ms"] = NOW
+                if reason == "replacement":
+                    missing["session"]["session_id"] = "s2"
+                now = NOW + DAY_MS if reason == "next_day" else NOW
+                missing["session"]["last_ms"] = now
+                self.assertEqual(keys(alerter.update(evaluate(st, missing, now))),
+                                 ["hedge_imbalance"] if reason == "next_day" else [])
+
+    def test_only_fresh_paired_equity_can_resolve_an_existing_drawdown(self):
+        times = iter([10, 20, 30, 40])
+        alerter = Alerter(clock=lambda: next(times))
+        for sid, since in (("first", 10_000), ("replacement", 20_000)):
+            current = summary(session_id=sid, equity=900)
+            active, = alerter.update(evaluate(status(), current, NOW))
+            self.assertEqual(active["since_ms"], since)
+        missing = summary(session_id="replacement", equity=None)
+        missing["snapshot"].update(
+            paired_equity=1000, paired_equity_ts_ms=NOW - alerts_mod.BASIS_EQUITY_FRESH_MS - 1,
+            paired_daily_loss_day_start_ms=DAY_START, paired_daily_loss_start_equity=1000,
+            paired_daily_loss_limit_pct=0.05,
+        )
+        self.assertEqual(keys(alerter.update(evaluate(status(), missing, NOW))), ["drawdown"])
+        missing["snapshot"]["paired_equity_ts_ms"] = NOW
+        self.assertEqual(alerter.update(evaluate(status(), missing, NOW)), [])
+
+    def test_single_pair_uses_confirmed_residual_in_generic_summary(self):
+        entry = summary(session_id="single", exchange="pair_basis", hedge_account="synthetic")
+        alerter = Alerter()
+        entry["snapshot"]["confirmed_position"] = 0.25
+        self.assertEqual(keys(alerter.update(evaluate(status(), entry, NOW))), ["hedge_imbalance"])
+        entry["snapshot"] = {}
+        self.assertEqual(keys(alerter.update(evaluate(status(), entry, NOW))), ["hedge_imbalance"])
+        entry["snapshot"] = {"confirmed_position": 0}
+        self.assertEqual(alerter.update(evaluate(status(), entry, NOW)), [])
+
     def test_drawdown_escalation_refreshes_message_and_notifies_once(self):
         calls = []
         times = iter([10, 20, 30])
@@ -578,6 +797,8 @@ class RestartedDrawdownTest(unittest.TestCase):
         # Rust generated these snapshots by reopening the actual guard state.
         fixture = Path(__file__).parent / "fixtures" / "restarted_daily_loss.jsonl"
         session, startup, later, _stopped = map(json.loads, fixture.read_text().splitlines())
+        # Replay the synthetic guard snapshots under a production unit's network scope.
+        session["network"] = "Mainnet"
         self.assertEqual(startup["daily_loss_day_start_ms"], DAY_START)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -693,9 +914,10 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
             "services": {"aleph-tx-feeder": {"ActiveState": "active"}},
             "markets": [],
             "accounts": {
-                "Arcus": {"state": "ready", "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
-                "Lighter": {"state": "ready", "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
-                "TradeXYZ": {"state": "ready", "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
+                "Arcus": {"state": "ready", "as_of": as_of(), "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
+                "Lighter": {"state": "ready", "as_of": as_of(), "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
+                "TradeXYZ": {"state": "ready", "as_of": as_of(),
+                             "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
                 "BULK": {"state": "unconfigured"},
             },
         }
@@ -725,8 +947,9 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
             **st,
             "accounts": {
                 "Arcus": {"state": "error", "error": "timeout"},
-                "Lighter": {"state": "ready", "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
-                "TradeXYZ": {"state": "ready", "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
+                "Lighter": {"state": "ready", "as_of": as_of(), "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
+                "TradeXYZ": {"state": "ready", "as_of": as_of(),
+                             "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
             },
         }
         held = alerter.update(evaluate(arcus_down, summary(), NOW))
@@ -738,19 +961,82 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         flat = {
             **st,
             "accounts": {
-                "Arcus": {"state": "ready", "positions": []},
-                "Lighter": {"state": "ready", "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
-                "TradeXYZ": {"state": "ready", "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
+                "Arcus": {"state": "ready", "as_of": as_of(), "positions": []},
+                "Lighter": {"state": "ready", "as_of": as_of(), "positions": [{"symbol": "NVDA", "size": "-0.384"}]},
+                "TradeXYZ": {"state": "ready", "as_of": as_of(),
+                             "positions": [{"symbol": "xyz:NVDA", "size": "0.384"}]},
             },
         }
         self.assertEqual(alerter.update(evaluate(flat, summary(), NOW)), [])
         self.assertEqual(len(sent), 2)
         self.assertIn("[resolved]", sent[1]["text"])
 
+    def test_untrusted_hedge_never_resolves_confirmed_exposure(self):
+        for invalid in (as_of(-60_001), as_of(1_001), None, "not-a-date", "2026-01-01T00:00:00", 0):
+            with self.subTest(invalid=invalid):
+                post = mock.Mock()
+                clock = mock.Mock(return_value=NOW / 1000)
+                alerter = Alerter("https://hooks.example/x", post=post, clock=clock)
+                other: dict[str, object] = {"state": "ready", "positions": [], "as_of": as_of()}
+                st = {"accounts": {
+                    "Lighter": dict(state="ready", as_of=as_of(), positions=[dict(symbol="TEST", size="2")]),
+                    "Arcus": other,
+                }}
+                first = alerter.update(evaluate(st, {}, NOW))
+                self.assertEqual(keys(first), ["naked_exposure_TEST"])
+                other["positions"] = [dict(symbol="TEST", size="-2")]
+                if invalid is None:
+                    del other["as_of"]
+                else:
+                    other["as_of"] = invalid
+                clock.return_value += 1
+                pending = alerter.update(evaluate(st, {}, NOW))
+                self.assertEqual(keys(pending), keys(first))
+                self.assertEqual(pending[0]["severity"], CRITICAL)
+                self.assertEqual(pending[0]["since_ms"], first[0]["since_ms"])
+                self.assertEqual(pending[0]["coverage"], "partial")
+                self.assertEqual(post.call_count, 1)
+                other["as_of"] = as_of()
+                self.assertEqual(alerter.update(evaluate(st, {}, NOW)), [])
+                self.assertEqual(post.call_count, 2)
+                self.assertIn("[resolved]", post.call_args.args[1]["text"])
+
+    def test_stale_position_not_counted_and_stale_flat_holds_previous_alert(self):
+        item = dict(state="ready", positions=[dict(symbol="TEST", size="1")], as_of=as_of(-90_000))
+        st = {"accounts": {"Lighter": item}}
+        self.assertEqual(evaluate(st, {}, NOW), [])
+        alerter = Alerter("")
+        item["as_of"] = as_of()
+        first = alerter.update(evaluate(st, {}, NOW))
+        item.update(positions=[], as_of=as_of(-90_000))
+        held = alerter.update(evaluate(st, {}, NOW))
+        self.assertEqual(keys(held), keys(first))
+        self.assertEqual(held[0]["coverage"], "held")
+        self.assertEqual(held[0]["severity"], CRITICAL)
+        item["as_of"] = as_of()
+        self.assertEqual(alerter.update(evaluate(st, {}, NOW)), [])
+
+    def test_freshness_limits_are_inclusive_and_timezone_aware(self):
+        for ts in (as_of(-60_000), as_of(1_000), as_of().replace("+00:00", "Z")):
+            item = dict(state="ready", positions=[dict(symbol="TEST", size="1")], as_of=ts)
+            got = evaluate({"accounts": {"Lighter": item}}, {}, NOW)
+            self.assertEqual([(a["key"], a["severity"]) for a in got], [("naked_exposure_TEST", CRITICAL)])
+
+    def test_degraded_poller_not_recovered_by_expired_ready_cache(self):
+        alerter = Alerter("")
+        item = dict(state="error", consecutive_errors=3, error="timeout")
+        st = {"accounts": {"Arcus": item}}
+        first = alerter.update(evaluate(st, {}, NOW))
+        self.assertEqual(keys(first), ["cross_venue_monitor_degraded"])
+        st = {"accounts": {"Arcus": dict(state="ready", as_of=as_of(-60_001), positions=[])}}
+        self.assertEqual(alerter.update(evaluate(st, {}, NOW)), first)
+        st["accounts"]["Arcus"]["as_of"] = as_of()
+        self.assertEqual(alerter.update(evaluate(st, {}, NOW)), [])
+
     def test_persistent_account_poller_degradation_emits_critical_without_clearing_holds(self):
         base_accounts = {
-            "Arcus": {"state": "ready", "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
-            "Lighter": {"state": "ready", "positions": []},
+            "Arcus": {"state": "ready", "as_of": as_of(), "positions": [{"symbol": "MU-USD", "size": "0.02"}]},
+            "Lighter": {"state": "ready", "as_of": as_of(), "positions": []},
         }
         st_base = {"services": {"aleph-tx-feeder": {"ActiveState": "active"}}, "markets": [], "accounts": base_accounts}
         alerter = Alerter("")
@@ -787,7 +1073,7 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
             **st_base,
             "accounts": {
                 "Arcus": {"state": "error", "error": "timeout", "consecutive_errors": 1},
-                "Lighter": {"state": "ready", "positions": []},
+                "Lighter": {"state": "ready", "as_of": as_of(), "positions": []},
             },
         }
         res_stag = alerter.update(evaluate(staggered, summary(), NOW))
@@ -797,8 +1083,8 @@ class CrossVenueExposureAndNewUnitsTest(unittest.TestCase):
         recovered = {
             **st_base,
             "accounts": {
-                "Arcus": {"state": "ready", "positions": []},
-                "Lighter": {"state": "ready", "positions": []},
+                "Arcus": {"state": "ready", "as_of": as_of(), "positions": []},
+                "Lighter": {"state": "ready", "as_of": as_of(), "positions": []},
             },
         }
         self.assertEqual(alerter.update(evaluate(recovered, summary(), NOW)), [])
@@ -1095,6 +1381,29 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
         self.assertIn("telemetry_session_missing_aleph-tx-pair-basis", got)
         self.assertIn("telemetry_session_missing_aleph-tx-arcus-xyz", got)
         self.assertIn("telemetry_unreadable_files", got)
+
+    def test_eight_trading_units_match_across_polkit_scripts_monitor_and_telemetry(self):
+        import telemetry_store
+
+        oasis_dir = Path(__file__).resolve().parent
+        expected = {
+            "aleph-tx-live.service",
+            "aleph-tx-arcus-xyz.service",
+            "aleph-tx-pair-basis.service",
+            "aleph-tx-entropy-lighter.service",
+            "aleph-tx-arcus-rh.service",
+            "aleph-tx-arcus-core-mu.service",
+            "aleph-tx-xyz-lighter.service",
+            "aleph-tx-lighter-queue-mm.service",
+        }
+        polkit_src = (oasis_dir / "50-aleph-tx-monitor.rules").read_text(encoding="utf-8")
+        for unit in expected:
+            self.assertIn(f'"{unit}": true', polkit_src)
+        self.assertEqual(set(monitor.LIVE_UNITS), expected)
+        bare = {u.removesuffix(".service") for u in expected}
+        self.assertEqual(set(monitor.LIVE_LABELS), bare)
+        self.assertTrue(bare.issubset(set(monitor.SERVICES)))
+        self.assertEqual(set(telemetry_store.UNIT_EXCHANGE_FILTERS), bare)
 
 
 if __name__ == "__main__":

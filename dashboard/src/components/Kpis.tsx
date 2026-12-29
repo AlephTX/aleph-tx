@@ -1,9 +1,14 @@
 import { useState, type ReactNode } from 'react'
 import {
   dailyLossBudget,
+  executionSource,
+  hasBasisActivity,
+  isShadow,
+  classifySession,
   primaryVenueLabel,
   markoutSummary,
   sessionEfficiency,
+  sessionState,
   type GuardSeverity,
 } from '../analytics'
 import { useNow } from '../clock'
@@ -41,8 +46,12 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
   const s = summary?.session
   const snap = summary?.snapshot
   const position = snap?.exchange_position ?? s?.position
+  const activity = hasBasisActivity(s?.exchange)
+  const inventory = !s || executionSource(s) === 'orders'
   const valuation = sessionValuation(s)
   const primary = primaryVenueLabel(s?.session_id, s?.exchange)
+  const arcusXyz = s?.exchange === 'arcus_xyz_basis'
+  const hedgedInventory = inventory && classifySession(s).kind === 'hedged'
   const displayEquity = snap?.equity ?? snap?.paired_equity ?? null
   const displayPrimaryEquity =
     snap?.equity == null ? (snap?.paired_primary_equity ?? null) : (snap?.primary_equity ?? null)
@@ -52,17 +61,48 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
     s?.equity_change ??
     (snap?.equity == null &&
     snap?.paired_equity != null &&
-    snap.session_start_equity > 0
+    snap.session_start_equity != null && snap.session_start_equity > 0
       ? snap.paired_equity - snap.session_start_equity
       : null)
+  if (isShadow(s?.exchange)) {
+    return (
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="影子参考价" value={price(snap?.mid && snap.mid > 0 ? snap.mid : null)} />
+        <Stat label="模拟报价价差" value={bps(snap?.spread_bps)} />
+        <Stat label="模拟挂单" value={num(snap?.active_orders, 0)} />
+        <Stat label="模拟提交订单" value={num(snap?.orders_placed, 0)} />
+      </div>
+    )
+  }
+  if (activity) {
+    const metrics = s?.basis_activity
+    const single = s?.exchange === 'pair_basis'
+    const pair = single || s?.exchange === 'pair_basis_portfolio'
+    return (
+      <div className={`grid grid-cols-2 gap-3 ${single ? 'lg:grid-cols-4' : pair ? 'lg:grid-cols-5' : 'lg:grid-cols-3'}`}>
+        <Stat label={single ? '双腿权益' : pair ? '组合权益' : '策略估算权益'} value={usd(snap?.equity)} sub={<>起始 {usd(snap?.session_start_equity)}</>} />
+        <Stat label="权益变化" value={signedUsd(s?.equity_change)} valueClass={toneClass[tone(s?.equity_change)]}
+          sub="包含交易以外的资金变动" />
+        {pair && (
+          <>
+            {!single && <Stat label="持仓槽位" value={num(metrics?.open_slots, 0)} />}
+            <Stat label="持仓名义金额" value={usd(metrics?.open_notional_usd)} />
+          </>
+        )}
+        <Stat label={single ? '两腿绝对残差' : '各槽绝对残差之和'} value={size(metrics?.abs_net_imbalance)}
+          valueClass={metrics?.abs_net_imbalance ? 'text-warn' : ''}
+          sub={!pair && s?.snapshot_scope !== 'portfolio' ? '历史快照范围未核实' : '按各品种原始数量计算'} />
+      </div>
+    )
+  }
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Stat
-          label="账户权益"
+          label={arcusXyz ? '策略估算权益' : hedgedInventory ? 'Lighter 主账户权益' : '账户权益'}
           value={usd(displayEquity)}
           sub={
-            snap?.observed_ms != null
+            arcusXyz ? '分配本金及两腿损益' : snap?.observed_ms != null
               ? <>
                   {primary} {usd(displayPrimaryEquity)} · Lighter {usd(displayHedgeEquity)}
                   {snap.equity == null && snap.paired_equity != null ? ' (配对)' : ''}
@@ -81,7 +121,7 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
             </>
           }
         />
-        {s?.hedge_account && (
+        {classifySession(s).kind === 'hedged' && (
           <Stat
             label="组合盈亏（含对冲）"
             value={signedUsd(s?.combined_pnl)}
@@ -96,7 +136,7 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
           />
         )}
         <Stat
-          label="权益变化"
+          label={hedgedInventory ? '主账户权益变化' : '权益变化'}
           value={signedUsd(displayEquityChange)}
           valueClass={toneClass[tone(displayEquityChange)]}
           sub={<>起始 {usd(snap?.session_start_equity)}</>}
@@ -111,25 +151,31 @@ export function Headline({ summary }: { summary: SummaryResp | undefined }) {
             </>
           }
         />
-        <Stat
-          label="会话成交额"
-          value={compactUsd(s?.volume)}
-          sub={
-            <>
-              {num(s?.fills, 0)} 笔 · 买 {compactUsd(s?.buy_volume)} / 卖 {compactUsd(s?.sell_volume)}
-            </>
-          }
-        />
-        <Stat
-          label="挂单 / 价差"
-          value={
-            <>
-              {num(snap?.active_orders ?? s?.open_orders, 0)}
-              <span className="text-sm text-muted"> 单</span>
-            </>
-          }
-          sub={<>报价价差 {bps(snap?.spread_bps)}</>}
-        />
+        {inventory ? (
+          <>
+            <Stat
+              label={s?.inventory_fill_gap ? '已记录主腿成交额' : hedgedInventory ? '主腿成交额' : '会话成交额'}
+              value={compactUsd(s?.volume)}
+              sub={
+                <>
+                  {num(s?.fills, 0)} 笔 · 买 {compactUsd(s?.buy_volume)} / 卖 {compactUsd(s?.sell_volume)}
+                </>
+              }
+            />
+            <Stat
+              label="挂单 / 价差"
+              value={
+                <>
+                  {num(snap?.active_orders ?? s?.open_orders, 0)}
+                  <span className="text-sm text-muted"> 单</span>
+                </>
+              }
+              sub={<>报价价差 {bps(snap?.spread_bps)}</>}
+            />
+          </>
+        ) : (
+          <Stat label="两腿净敞口" value={size(snap?.confirmed_position)} sub="策略快照" />
+        )}
       </div>
       {valuation && (
         <div className="text-xs text-muted" data-testid="valuation-notes">
@@ -174,7 +220,10 @@ function WindowRow({
 export function DailyLossGuardCard({ summary }: { summary: SummaryResp | undefined }) {
   const now = useNow()
   const s = summary?.session
-  const budget = dailyLossBudget(summary?.snapshot, now, Boolean(s?.stopped_ms))
+  const snapshot = summary?.snapshot
+  const live = s && sessionState(s, now) === 'active' && snapshot &&
+    sessionState({ last_ms: snapshot.ts_ms ?? null, stopped_ms: null }, now) === 'active'
+  const budget = dailyLossBudget(snapshot, now, !live)
   const barPct =
     budget.usedFraction !== null ? Math.min(100, Math.max(0, budget.usedFraction * 100)) : 0
   const barColor =
@@ -197,7 +246,8 @@ export function DailyLossGuardCard({ summary }: { summary: SummaryResp | undefin
 
   return (
     <Card
-      title="UTC 日亏熔断护栏"
+      title={s && executionSource(s) === 'orders' && classifySession(s).kind === 'hedged'
+        ? 'Lighter 主账户 UTC 日亏熔断护栏' : 'UTC 日亏熔断护栏'}
       right={
         <Badge tone={stateBadge.tone} dot={budget.state === 'active_utc_day'}>
           {stateBadge.text}
@@ -320,7 +370,7 @@ export function SessionEfficiencyCard({ summary }: { summary: SummaryResp | unde
       right={eff ? <Badge tone={eff.archetype.tone}>{eff.archetype.shortLabel}</Badge> : null}
     >
       <div className="grid grid-cols-2 gap-x-5 px-4 py-3">
-        <WindowRow label="双腿总成交额" value={compactUsd(eff?.grossVolume)} />
+        <WindowRow label={summary?.session?.inventory_fill_gap ? '已记录总成交额' : '会话总成交额'} value={compactUsd(eff?.grossVolume)} />
         <WindowRow
           label="已实现合并净利"
           value={signedUsd(eff?.realizedCombinedNet)}
@@ -348,7 +398,7 @@ export function SessionEfficiencyCard({ summary }: { summary: SummaryResp | unde
           valueClass={eff?.grossVolume != null && eff.grossVolume > 0 && eff.realizedCombinedNet != null && eff.realizedCombinedNet >= 0 ? 'text-up' : ''}
         />
         <WindowRow
-          label="双腿净敞口"
+          label={eff?.archetype.kind === 'hedged' ? '两腿净敞口' : '会话净敞口'}
           value={eff ? size(eff.netExposure) : '—'}
           valueClass={eff?.isFlat === false ? 'text-warn' : ''}
         />
@@ -385,6 +435,9 @@ export function Performance({ summary, sessionId }: { summary: SummaryResp | und
         </div>
       }
     >
+      {w?.net_pnl === null && (
+        <p className="px-4 pt-3 text-xs text-warn">所选时段缺少完整主腿成交账本，无法计算交易绩效。</p>
+      )}
       <div className="grid grid-cols-1 gap-x-6 px-4 py-2 sm:grid-cols-2">
         <WindowRow label="净盈亏" value={signedUsd(w?.net_pnl)} valueClass={toneClass[tone(w?.net_pnl)]} />
         <WindowRow label="净收益率" value={bps(w?.net_bps)} valueClass={toneClass[tone(w?.net_bps)]} />
@@ -419,6 +472,40 @@ function quotaTone(quota: number | null | undefined): { tone: BadgeTone; textCla
   return { tone: 'ok', textClass: 'text-up' }
 }
 
+export function BasisActivityCard({ summary }: { summary: SummaryResp | undefined }) {
+  const session = summary?.session
+  const metrics = session?.basis_activity
+  const pair = session?.exchange === 'pair_basis' || session?.exchange === 'pair_basis_portfolio'
+  const arcusSingle = session?.exchange === 'arcus_xyz_basis'
+  const title = arcusSingle ? '对冲腿执行概况' : session?.exchange === 'pair_basis' ? '单对执行概况' : '组合执行概况'
+  return (
+    <Card title={title} right={<Badge tone="info">{pair ? '会话快照' : '成交记录'}</Badge>}>
+      {pair && !metrics ? (
+        <p className="px-4 py-3 text-sm text-muted">暂无执行快照指标</p>
+      ) : pair && metrics ? (
+        <div className="grid gap-x-6 px-4 py-3 sm:grid-cols-2">
+          <WindowRow label="开平仓信号" value={num(metrics.signals, 0)} />
+          <WindowRow label="开平仓执行" value={num(metrics.executions, 0)} />
+          <WindowRow label="孤腿回补" value={num(metrics.orphan_unwinds, 0)}
+            valueClass={metrics.orphan_unwinds ? 'text-warn' : ''} />
+          <WindowRow label="估算手续费" value={usd(metrics.estimated_fees_usd, 4)} />
+        </div>
+      ) : (
+        <div className="px-4 py-3">
+          <WindowRow label="已记录对冲成交" value={num(session?.hedge_fills, 0)} />
+          <WindowRow label="已记录对冲成交额" value={usd(session?.hedge_volume)} />
+          {arcusSingle && <WindowRow label="对冲腿持仓" value={size(session?.hedge_position)} />}
+        </div>
+      )}
+      <p className="border-t border-line px-4 py-2 text-xs text-muted">
+        {pair ? '开平仓执行次数来自策略计数。该策略未上报委托与逐笔成交。'
+          : arcusSingle ? '仅有对冲腿逐笔记录，无法推算主腿或组合盈亏。'
+            : '对冲记录缺少逐笔品种信息，无法跨品种计算平均成本和持仓盈亏。'}
+      </p>
+    </Card>
+  )
+}
+
 export function Risk({ summary }: { summary: SummaryResp | undefined }) {
   const snap = summary?.snapshot
   const s = summary?.session
@@ -426,6 +513,8 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
   const defense = defenseRegimeBadge(snap?.defense_regime)
   const quota = snap?.volume_quota_remaining
   const qStyle = quotaTone(quota)
+  const activity = hasBasisActivity(s?.exchange)
+  const inventory = !s || executionSource(s) === 'orders'
   return (
     <Card
       title="风险与执行"
@@ -443,46 +532,67 @@ export function Risk({ summary }: { summary: SummaryResp | undefined }) {
       }
     >
       <div className="grid grid-cols-1 gap-x-6 px-4 py-2 sm:grid-cols-2">
-        <WindowRow label="交易所持仓" value={size(snap?.exchange_position)} />
-        <WindowRow
-          label={s?.hedge_account ? '两腿净敞口' : '已确认持仓'}
-          value={size(snap?.confirmed_position)}
-        />
-        <WindowRow label="报价用持仓" value={size(snap?.quote_position)} />
-        <WindowRow label="在途敞口" value={size(snap?.pending_exposure)} />
-        <WindowRow label="最坏多头" value={size(snap?.worst_case_long)} />
-        <WindowRow label="最坏空头" value={size(snap?.worst_case_short)} />
-        <WindowRow
-          label="防御状态机"
-          value={<Badge tone={defense.tone}>{defense.label}</Badge>}
-        />
-        <WindowRow
-          label="Lighter 剩余额度"
-          value={num(quota, 0)}
-          valueClass={qStyle.textClass}
-        />
-        <WindowRow label="逆向选择分" value={num(snap?.adverse_selection, 3)} />
-        <WindowRow
-          label="保证金占用"
-          value={pct(snap?.margin_usage)}
-          valueClass={warn((snap?.margin_usage ?? 0) > 0.5)}
-        />
-        <WindowRow
-          label="下单 / 拒单"
-          value={`${num(snap?.orders_placed, 0)} / ${num(snap?.orders_rejected, 0)}`}
-          valueClass={warn((snap?.orders_rejected ?? 0) > 0)}
-        />
-        <WindowRow
-          label="私有流中断"
-          value={num(s?.stream_lost, 0)}
-          valueClass={warn((s?.stream_lost ?? 0) > 0)}
-        />
+        {inventory ? (
+          <>
+            <WindowRow label="交易所持仓" value={size(snap?.exchange_position)} />
+            <WindowRow
+              label={classifySession(s).kind === 'hedged' ? '主腿已确认持仓' : '已确认持仓'}
+              value={size(snap?.confirmed_position)}
+            />
+            {classifySession(s).kind === 'hedged' && (
+              <WindowRow label="对冲腿会话持仓" value={size(s?.hedge_position)} />
+            )}
+            <WindowRow label="报价用持仓" value={size(snap?.quote_position)} />
+            <WindowRow label="在途敞口" value={size(snap?.pending_exposure)} />
+            <WindowRow label="最坏多头" value={size(snap?.worst_case_long)} />
+            <WindowRow label="最坏空头" value={size(snap?.worst_case_short)} />
+            <WindowRow
+              label="Lighter 剩余额度"
+              value={num(quota, 0)}
+              valueClass={qStyle.textClass}
+            />
+            <WindowRow label="逆向选择分" value={num(snap?.adverse_selection, 3)} />
+            <WindowRow
+              label="提交订单 / 失败批次"
+              value={`${num(snap?.orders_placed, 0)} / ${num(snap?.orders_rejected, 0)}`}
+              valueClass={warn((snap?.orders_rejected ?? 0) > 0)}
+            />
+            {s?.inventory_fill_gap != null && s.inventory_fill_gap > 0 && (
+              <WindowRow label="主腿成交记录缺口" value={num(s.inventory_fill_gap, 0)} valueClass="text-warn" />
+            )}
+            <WindowRow
+              label="私有流中断"
+              value={num(s?.stream_lost, 0)}
+              valueClass={warn((s?.stream_lost ?? 0) > 0)}
+            />
+          </>
+        ) : activity ? (
+          <>
+            <WindowRow label="绝对残差" value={size(s?.basis_activity?.abs_net_imbalance)} />
+            {s?.exchange !== 'arcus_xyz_portfolio' && (
+              <WindowRow label="可用保证金" value={usd(snap?.available_balance)} />
+            )}
+          </>
+        ) : (
+          <>
+            <WindowRow label="主腿持仓" value={size(snap?.exchange_position)} />
+            <WindowRow label="对冲腿持仓" value={size(s?.hedge_position)} />
+            <WindowRow label="两腿净敞口" value={size(snap?.confirmed_position)} />
+          </>
+        )}
+        {(inventory || (activity && s?.exchange !== 'arcus_xyz_portfolio')) && (
+          <WindowRow
+            label="保证金占用"
+            value={pct(snap?.margin_usage)}
+            valueClass={warn((snap?.margin_usage ?? 0) > 0.5)}
+          />
+        )}
         <WindowRow
           label="遥测丢弃"
           value={num(snap?.dropped, 0)}
           valueClass={warn((snap?.dropped ?? 0) > 0)}
         />
-        <WindowRow label="账户 / 网络" value={s ? `#${s.account ?? '—'} · ${s.network ?? '—'}` : '—'} />
+        <WindowRow label="网络" value={s?.network ?? '—'} />
       </div>
     </Card>
   )

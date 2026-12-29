@@ -234,6 +234,7 @@ def _join_systemd_continuations(text: str) -> list[str]:
 
 
 _SYSTEMD_LIST_DIRECTIVES = frozenset({
+    "CPUAffinity",
     "ConditionPathExists",
     "EnvironmentFile",
     "ExecStartPre",
@@ -346,6 +347,8 @@ def parse_systemd_service(path: Path, *, dropins_root: Path | None = None) -> di
     raw_wd = attrs.get("WorkingDirectory", [""])[-1].strip()
     wd_clean = _strip_quotes(raw_wd.lstrip("-").strip()) if raw_wd else ""
 
+    cpu_affinity = [tok for entry in attrs.get("CPUAffinity", []) for tok in entry.replace(",", " ").split() if tok]
+
     return {
         "unit": path.name,
         "condition_paths": cond_paths,
@@ -356,6 +359,7 @@ def parse_systemd_service(path: Path, *, dropins_root: Path | None = None) -> di
         "protect_system": attrs.get("ProtectSystem", [""])[-1].lower(),
         "state_directories": [x for e in attrs.get("StateDirectory", []) for x in e.split()],
         "read_write_paths": rw_paths,
+        "cpu_affinity": cpu_affinity,
         "exec_start_pre": exec_pre,
         "exec_starts": exec_main,
         "toml_refs": list(dict.fromkeys(toml_refs)),
@@ -1334,18 +1338,76 @@ def check_release_executables(
     return violations
 
 
+def _expand_cpu_affinity_tokens(tokens: list[str]) -> tuple[list[int], list[str]]:
+    cpus: list[int] = []
+    invalid: list[str] = []
+    for raw in tokens:
+        if raw.lower() == "numa":
+            continue
+        if "-" in raw:
+            parts = raw.split("-", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                lo, hi = int(parts[0]), int(parts[1])
+                if lo <= hi:
+                    cpus.extend(range(lo, hi + 1))
+                    continue
+            invalid.append(raw)
+        elif raw.isdigit():
+            cpus.append(int(raw))
+        else:
+            invalid.append(raw)
+    return cpus, invalid
+
+
+def check_cpu_affinity(service: dict[str, Any], cpu_count: int | None) -> list[dict[str, Any]]:
+    """Reject effective `CPUAffinity` pinning to nonexistent CPU indices on the host."""
+    if cpu_count is None or cpu_count <= 0:
+        return []
+    tokens = service.get("cpu_affinity") or []
+    if not tokens:
+        return []
+    cpus, invalid = _expand_cpu_affinity_tokens(tokens)
+    violations: list[dict[str, Any]] = []
+    for bad in invalid:
+        violations.append({
+            "check": "cpu_affinity",
+            "code": "invalid_cpu_affinity",
+            "unit": service["unit"],
+            "token": bad,
+            "cpu_count": cpu_count,
+        })
+    oob = sorted({c for c in cpus if c >= cpu_count})
+    if oob:
+        violations.append({
+            "check": "cpu_affinity",
+            "code": "cpu_affinity_out_of_range",
+            "unit": service["unit"],
+            "cpus": oob,
+            "cpu_count": cpu_count,
+        })
+    return violations
+
+
 def check_account_locks(service: dict[str, Any], var_lib_root: Path) -> list[dict[str, Any]]:
     """Audit the shared lock root before either live route enters its systemd namespace."""
     if _is_non_live_shadow_service(service):
         return []
     unit = service["unit"]
-    if unit not in {"aleph-tx-pair-basis.service", "aleph-tx-arcus-xyz.service"}:
+    if unit not in {
+        "aleph-tx-pair-basis.service",
+        "aleph-tx-arcus-xyz.service",
+        "aleph-tx-live.service",
+    }:
         for cmd in service["exec_starts"]:
             try:
                 tokens = _unwrap_exec_tokens(shlex.split(cmd))
             except ValueError:
                 continue
-            if tokens and Path(tokens[0].lstrip("-@:+!")).name in {"pair_basis", "arcus_xyz_basis"}:
+            if tokens and Path(tokens[0].lstrip("-@:+!")).name in {
+                "pair_basis",
+                "arcus_xyz_basis",
+                "lighter_inventory_mm",
+            }:
                 break
         else:
             return []
@@ -1985,6 +2047,7 @@ def run_preflight_node(
     service_user: str | None = None,
     var_lib_root: Path = Path("/var/lib"),
     release_dir: Path | None = None,
+    cpu_count: int | None = None,
 ) -> dict[str, Any]:
     """Run all node-wide preflight checks and return a redacted report dict."""
     violations: list[dict[str, Any]] = []
@@ -2016,6 +2079,7 @@ def run_preflight_node(
                     dormant_units.append(unit_path.name)
                 continue
             violations.extend(check_account_locks(info, var_lib_root))
+            violations.extend(check_cpu_affinity(info, cpu_count))
             violations.extend(check_release_executables(info, release_dir))
             if info["toml_refs"]:
                 scanned_units.append(unit_path.name)
@@ -2106,6 +2170,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--feeder-toml", type=Path, default=None)
     ap.add_argument("--service-user", default=None)
     ap.add_argument("--release-dir", type=Path, default=None)
+    ap.add_argument("--cpu-count", type=int, default=os.cpu_count())
     ap.add_argument("--check", action="store_true", help="Accepted for explicit read-only invocation parity")
     ap.add_argument("--check-release-units", action="store_true")
     ap.add_argument("--restore-unit", action="append", default=[])
@@ -2132,6 +2197,7 @@ def main(argv: list[str] | None = None) -> int:
         feeder_toml=args.feeder_toml,
         service_user=args.service_user,
         release_dir=args.release_dir,
+        cpu_count=args.cpu_count,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["passed"] else 1

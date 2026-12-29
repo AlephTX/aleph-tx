@@ -11,6 +11,8 @@ Type=notify
 WatchdogSec=60s
 User=aleph-tx
 Group=aleph-tx
+CPUAffinity=0
+MemoryMax=512M
 Nice=10
 Environment="RCLONE_CONFIG=/etc/aleph-tx/rclone.conf"
 Environment="ALEPH_PUBLIC_BRONZE_REMOTE="

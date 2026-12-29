@@ -7,12 +7,19 @@ import {
   dailyLossBudget,
   markoutSummary,
   primaryVenueLabel,
+  resolveServerNow,
   sessionEfficiency,
+  sessionState,
+  executionSource,
+  isShadow,
+  isTestnet,
 } from './analytics'
 import { NowContext } from './clock'
 import {
   DailyLossGuardCard,
+  Headline,
   MarkoutQualityCard,
+  Risk,
   SessionEfficiencyCard,
 } from './components/Kpis'
 import { HedgeFillFee, HedgeFillPrice, Markets, Sessions } from './components/Tables'
@@ -25,6 +32,127 @@ const cost = costSummary as unknown as SummaryResp
 const legacy = legacySummary as unknown as SummaryResp
 
 describe('strategy analytics & guard invariants', () => {
+  it('treats simulated order activity as observations even on monitors that infer an orders ledger', () => {
+    for (const exchange of ['lighter_shadow', ' LIGHTER_ROBINHOOD_SHADOW ']) {
+      const session: Session = { ...cost.session!, exchange, execution_source: 'orders', position: 0 }
+      expect(isShadow(exchange)).toBe(true)
+      expect(executionSource(session)).toBe('shadow')
+      expect(classifySession(session).shortLabel).toBe('影子观测')
+      expect(sessionEfficiency(session)).toMatchObject({
+        netExposure: null, isFlat: null, totalFills: null, grossVolume: null,
+        realizedCombinedNet: null, markedCombinedPnl: null,
+      })
+    }
+    expect(isShadow('lighter_robinhood')).toBe(false)
+    expect(isTestnet(' Testnet ')).toBe(true)
+    expect(isTestnet('Mainnet')).toBe(false)
+    expect(isTestnet(null)).toBe(false)
+  })
+
+  it('keeps primary account risk separate from hedged session exposure and batch errors', () => {
+    const summary: SummaryResp = {
+      ...cost,
+      session: { ...cost.session!, position: 2, hedge_position: -2, inventory_fill_gap: 1 },
+      snapshot: { ...cost.snapshot!, confirmed_position: 2, orders_placed: 5, orders_rejected: 1 },
+    }
+    const risk = renderToStaticMarkup(createElement(Risk, { summary }))
+    expect(risk).toContain('主腿已确认持仓')
+    expect(risk).toContain('对冲腿会话持仓')
+    expect(risk).toContain('提交订单 / 失败批次')
+    expect(risk).toContain('主腿成交记录缺口')
+    expect(risk).not.toContain('两腿净敞口')
+    const headline = renderToStaticMarkup(createElement(Headline, { summary }))
+    expect(headline).toContain('Lighter 主账户权益')
+    expect(headline).toContain('已记录主腿成交额')
+    expect(headline).toContain('组合盈亏（含对冲）')
+  })
+
+  it('treats an old or future snapshot as historical even after a recent session event', () => {
+    const dayStart = 1_763_164_800_000
+    const now = dayStart + 90_000
+    const badge = (ts_ms: number) => {
+      const summary: SummaryResp = {
+        ...cost,
+        session: { ...cost.session!, last_ms: now, stopped_ms: null },
+        snapshot: { ...cost.snapshot!, ts_ms, equity: 1000, daily_loss_day_start_ms: dayStart,
+          daily_loss_start_equity: 1000, daily_loss_limit_pct: 0.02 },
+      }
+      return renderToStaticMarkup(createElement(NowContext, { value: now },
+        createElement(DailyLossGuardCard, { summary })))
+    }
+    expect(badge(now - 60_000)).toContain('生效中')
+    expect(badge(now - 60_001)).toContain('历史快照')
+    expect(badge(now + 1)).not.toContain('生效中')
+  })
+
+  it('labels allocated Arcus equity and suppresses an unscoped historical portfolio residual', () => {
+    const summary: SummaryResp = {
+      ...cost,
+      session: { ...cost.session!, exchange: 'arcus_xyz_portfolio', execution_source: 'hedge_fills',
+        basis_activity: { abs_net_imbalance: null } },
+    }
+    const portfolio = renderToStaticMarkup(createElement(Headline, { summary }))
+    expect(portfolio).toContain('策略估算权益')
+    expect(portfolio).toContain('历史快照范围未核实')
+    summary.session!.exchange = 'arcus_xyz_basis'
+    const single = renderToStaticMarkup(createElement(Headline, { summary }))
+    expect(single).toContain('策略估算权益')
+    expect(single).not.toContain('保证金')
+  })
+
+  it('requires fresh, ordered heartbeat times for an active session', () => {
+    const at = (last_ms: number | null, stopped_ms: number | null = null) =>
+      sessionState({ last_ms, stopped_ms }, 90_000)
+    expect(at(30_000)).toBe('active')
+    expect(at(29_999)).toBe('unconfirmed')
+    expect(at(90_001)).toBe('unconfirmed')
+    expect(at(null)).toBe('unconfirmed')
+    expect(at(90_000, 90_000)).toBe('stopped')
+
+    // Browser clock behind VPS by 5 seconds must align to VPS `checked_at`/`checked_ms`
+    // while still rejecting a truly future-tampered `last_ms > serverNow`.
+    const vpsNow = 1_796_525_000_000
+    const laggedBrowser = vpsNow - 5_000
+    const aligned = resolveServerNow(laggedBrowser + 250, [
+      { serverMs: vpsNow - 100, updatedAt: laggedBrowser, error: null },
+      { serverMs: vpsNow, updatedAt: laggedBrowser + 50, error: null },
+      { serverMs: vpsNow + 99_999, updatedAt: laggedBrowser + 50, error: new Error('ignore errored') },
+    ])
+    expect(aligned).toBe(vpsNow + 200)
+    expect(sessionState({ last_ms: vpsNow + 100, stopped_ms: null }, aligned)).toBe('active')
+    expect(sessionState({ last_ms: aligned + 1, stopped_ms: null }, aligned)).toBe('unconfirmed')
+    // Falls back cleanly to browserNow when no healthy server clock anchor exists.
+    expect(resolveServerNow(laggedBrowser, [{ serverMs: vpsNow, updatedAt: laggedBrowser, error: new Error('down') }]))
+      .toBe(laggedBrowser)
+  })
+
+  it('identifies legacy routes and never infers flat exposure from portfolio placeholders', () => {
+    const original = cost.session!
+    for (const exchange of ['pair_basis', 'pair_basis_portfolio', 'arcus_xyz_portfolio']) {
+      const session = { ...original, exchange, execution_source: undefined, position: 0, hedge_position: 0 }
+      expect(executionSource(session)).toBe(exchange === 'arcus_xyz_portfolio' ? 'hedge_fills' : 'snapshots')
+      expect(sessionEfficiency(session)).toMatchObject({ netExposure: null, isFlat: null, totalFills: null })
+    }
+    const hedged = sessionEfficiency({ ...original, hedge_account: null })!
+    expect(hedged.archetype.kind).toBe('hedged')
+    expect(hedged.totalFills).toBe(original.fills! + original.hedge_fills!)
+  })
+
+  it('compares configured venues even without Lighter and never switches a stale reference', () => {
+    const rows: Market[] = [
+      { venue: 'TradeXYZ', symbol: 'SYNTH', state: 'live', mid: 101 },
+      { venue: 'Arcus', symbol: 'SYNTH', state: 'live', mid: 100 },
+      { venue: 'Entropy', symbol: 'OTHER', state: 'live', mid: 1 },
+    ]
+    expect(crossVenueSpreads(rows)).toEqual([{
+      symbol: 'SYNTH', reference: 'Arcus', comparisons: [{ venue: 'TradeXYZ', bps: 100 }],
+    }])
+    rows.push({ venue: 'Lighter', symbol: 'SYNTH', state: 'stale', mid: 90 })
+    const result = crossVenueSpreads(rows)[0]!
+    expect(result.reference).toBe('Lighter')
+    expect(result.comparisons.every((item) => item.bps === null)).toBe(true)
+  })
+
   it('uses the primary venue and preserves unknown basis turnover and PnL', () => {
     for (const [exchange, label] of [
       ['arcus_lighter_basis', 'Arcus'], ['trade_xyz_lighter_basis', 'TradeXYZ'], ['entropy_lighter_basis', 'Entropy'],
@@ -87,6 +215,8 @@ describe('strategy analytics & guard invariants', () => {
     const profitSession: Session = {
       ...turnoverSession,
       hedge_account: null,
+      hedge_fills: 0,
+      hedge_position: 0,
       hedge_volume: 0,
       hedge_net_pnl: 0,
       volume: 1_000_000,
@@ -212,12 +342,12 @@ describe('strategy analytics & guard invariants', () => {
     ]
     const rows = crossVenueSpreads(markets)
     const eth = rows.find((r) => r.symbol === 'ETH')!
-    expect(eth.hlVsLighterBps).toBeCloseTo(5.0, 6)
-    expect(eth.binanceVsLighterBps).toBeNull() // stale Binance feed excluded
+    expect(eth.comparisons.find((c) => c.venue === 'Hyperliquid')?.bps).toBeCloseTo(5.0, 6)
+    expect(eth.comparisons.find((c) => c.venue === 'Binance')?.bps).toBeNull() // stale Binance feed excluded
 
     const btc = rows.find((r) => r.symbol === 'BTC')!
-    expect(btc.hlVsLighterBps).toBeNull()
-    expect(btc.binanceVsLighterBps).toBeCloseTo(-5.0, 6)
+    expect(btc.comparisons.find((c) => c.venue === 'Hyperliquid')?.bps).toBeNull()
+    expect(btc.comparisons.find((c) => c.venue === 'Binance')?.bps).toBeCloseTo(-5.0, 6)
 
     const sampleHedge: HedgeFill = {
       session_id: 's1',

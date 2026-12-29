@@ -108,6 +108,37 @@ class StoreTest(unittest.TestCase):
         self.assertAlmostEqual(orders[1]["price"], 2000.0)
         self.assertEqual(len(self.store.fills()), 2)
 
+    def test_zero_cursor_is_an_exclusive_bound_for_both_ledgers(self):
+        self.write({"type": "session", "ts_ms": 1}, fill(2, "buy", 10, 1, 0, 1),
+                   {"type": "hedge_fill", "ts_ms": 2, "side": "sell", "price": 10,
+                    "size": 1, "client_order_id": "synthetic"})
+        self.store.ingest()
+        for query in (self.store.fills, self.store.hedge_fills):
+            self.assertEqual(len(query(before_ms=3)), 1)
+            self.assertEqual(query(before_ms=2), [])
+            self.assertEqual(query(before_ms=0), [])
+
+    def test_held_history_stays_out_of_console_queries_but_preserves_evidence(self):
+        self.write({"type": "session", "ts_ms": 1}, fill(2, "buy", 10, 1, 0, 1),
+                   {"type": "hedge_fill", "ts_ms": 2, "side": "sell", "price": 10,
+                    "size": 1, "client_order_id": "synthetic"})
+        self.store.ingest()
+        self.store.db.execute("INSERT INTO held_history VALUES ('s1')")
+        self.assertEqual(self.store.sessions(), [])
+        self.assertEqual(self.store.summary()["windows"]["all"]["fills"], 0)
+        self.assertEqual(self.store.pnl_series()["pnl"], [])
+        for query in (self.store.summary, self.store.pnl_series):
+            with self.assertRaisesRegex(ValueError, "unknown session"):
+                query(session_id="s1")
+        self.assertEqual(self.store.orders("all", session_id="s1"), [])
+        for query in (self.store.fills, self.store.hedge_fills):
+            self.assertEqual(query(), [])
+            self.assertEqual(query(session_id="s1"), [])
+        self.store.db.execute("DELETE FROM held_history")
+        self.assertEqual(len(self.store.fills()), 1)
+        self.assertEqual(len(self.store.hedge_fills()), 1)
+        self.assertEqual(len(self.store.orders("all")), 1)
+
     def test_queue_events_hold_their_checkpoint_without_claiming_inventory(self):
         self.write({"type": "session", "ts_ms": 1000})
         for event in ("fill", "markout", "session_summary"):
@@ -954,7 +985,16 @@ class DashboardContractTest(unittest.TestCase):
               {"type": "snapshot", "ts_ms": 6_100, "mid": 2005.0, "equity": 1000.0,
                "session_start_equity": 1000.0, "mark_source": "lighter_book",
                "mark_sampled_ms": 6_000, "mark_feed_ms": 4_000}]
-    CASES = {"cost": ("cost_session.jsonl", 10_000), "mark": ("mark_session.jsonl", 3_606_000),
+    PAIR = [
+        {"type": "session", "ts_ms": 1000, "exchange": "pair_basis_portfolio",
+         "symbol": "SYNTH", "network": "Testnet", "hedge_account": "multi_venue", "account": 0},
+        {"type": "snapshot", "ts_ms": 2000, "equity": 1002, "session_start_equity": 1000,
+         "available_balance": 501, "margin_usage": 0.5, "confirmed_position": 0.125, "pending_exposure": 450,
+         "active_orders": 3, "orders_placed": 17, "orders_rejected": 2, "fill_count": 9, "total_fees": 0.375,
+         "defense_regime": "normal", "exchange_position": 0, "dropped": 0},
+    ]
+    CASES = {"portfolio": (PAIR, 3000),
+             "cost": ("cost_session.jsonl", 10_000), "mark": ("mark_session.jsonl", 3_606_000),
              "legacy": (LEGACY, 10_000), "skewed": (SKEWED, 5_000)}
 
     def query(self, source, ask):
@@ -978,24 +1018,123 @@ class DashboardContractTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(produced, indent=1, sort_keys=True) + "\n")
         expected = json.loads(path.read_text())
-        comparable = produced
-        if name.startswith("summary_") and isinstance(produced, dict) and isinstance(expected, dict):
-            comparable = json.loads(json.dumps(produced))
-            if isinstance(comparable.get("session"), dict) and isinstance(expected.get("session"), dict):
-                self.assertIn("equity_attribution", comparable["session"])
-                attr = comparable["session"]["equity_attribution"]
-                self.assertIsInstance(attr, dict)
-                self.assertIn(attr["drift_flag"], ("ok", "transfer_or_funding_drift", "incomplete"))
-                if "equity_attribution" not in expected["session"]:
-                    comparable["session"].pop("equity_attribution", None)
-            if isinstance(comparable.get("snapshot"), dict) and isinstance(expected.get("snapshot"), dict):
-                for col in ("funding_usd", "transfer_usd"):
-                    self.assertIn(col, comparable["snapshot"])
-                    if col not in expected["snapshot"]:
-                        self.assertIsNone(comparable["snapshot"][col])
-                        comparable["snapshot"].pop(col, None)
         with self.subTest(name):
-            self.assertEqual(comparable, expected)
+            self.assertEqual(produced, expected)
+
+    def test_portfolio_counters_are_not_a_fill_ledger(self):
+        session = self.query(self.PAIR, lambda store: store.sessions(now_ms=3000)[0])
+        summary = self.query(self.PAIR, lambda store: store.summary(now_ms=3000))
+        self.assertEqual(session, summary["session"])
+        self.assertEqual(session["execution_source"], "snapshots")
+        self.assertEqual(session["basis_activity"], {
+            "abs_net_imbalance": 0.125, "open_notional_usd": 450, "open_slots": 3,
+            "signals": 17, "executions": 9, "orphan_unwinds": 2, "estimated_fees_usd": 0.375,
+        })
+        self.assertEqual(summary["snapshot"]["confirmed_position"], 0.125)
+        for field in ("position", "hedge_position", "volume", "hedge_volume", "fills", "hedge_fills",
+                      "open_orders", "rejected", "fees", "hedge_fees", "hedge_total_pnl", "combined_pnl"):
+            self.assertIsNone(session[field], field)
+        self.assertEqual(session["valuation"]["hedge"]["quality"], "unknown")
+        self.assertEqual(session["equity_change"], 2)
+        missing = self.query(self.PAIR[:1], lambda store: store.summary())
+        self.assertIsNone(missing["session"]["basis_activity"])
+        partial = self.query([self.PAIR[0], {"type": "snapshot", "ts_ms": 2000, "active_orders": 0}],
+                             lambda store: store.summary())
+        self.assertEqual(partial["session"]["basis_activity"]["open_slots"], 0)
+        self.assertIsNone(partial["session"]["basis_activity"]["orphan_unwinds"])
+
+    def test_single_pair_snapshot_has_no_slot_count_or_portfolio_unit(self):
+        records = [{**self.PAIR[0], "exchange": "pair_basis"}, {**self.PAIR[1], "active_orders": 0}]
+        summary = self.query(records, lambda store: store.summary())
+        session = summary["session"]
+        self.assertEqual(session["execution_source"], "snapshots")
+        self.assertNotIn("open_slots", session["basis_activity"])
+        self.assertEqual(session["basis_activity"]["orphan_unwinds"], 2)
+        self.assertIsNone(session["hedge_total_pnl"])
+        self.assertIsNone(summary["windows"]["all"]["net_pnl"])
+        self.assertIsNone(self.query(records, lambda store: store.latest_session_for_unit("aleph-tx-pair-basis")))
+
+    def test_arcus_preserves_hedge_observations_without_adding_unrelated_positions(self):
+        for route in ("arcus_xyz_portfolio", "arcus_xyz_basis"):
+            records = [
+                {"type": "session", "ts_ms": 1000, "exchange": route},
+                {"type": "hedge_fill", "ts_ms": 1100, "side": "sell", "price": 5, "size": 2,
+                 "client_order_id": "example", "price_source": "fill"},
+                {"type": "snapshot", "ts_ms": 1200, "exchange_position": 2, "confirmed_position": 0},
+            ]
+            session, scoped, unscoped = self.query(records, lambda store: (
+                store.summary()["session"], store.hedge_fills(session_id="s"), store.hedge_fills(),
+            ))
+            self.assertEqual(session["execution_source"], "hedge_fills")
+            self.assertEqual(session["hedge_fills"], 1)
+            self.assertEqual(scoped, unscoped)
+            self.assertNotIn("_invalid_cost", scoped[0])
+            self.assertEqual(scoped[0]["realized_delta"], None if route == "arcus_xyz_portfolio" else 0)
+            self.assertIsNone(session["volume"])
+            if route == "arcus_xyz_portfolio":
+                self.assertEqual(session["basis_activity"], {"abs_net_imbalance": None})
+                self.assertIsNone(session["hedge_position"])
+                self.assertIsNone(session["hedge_total_pnl"])
+            else:
+                self.assertEqual((session["position"], session["hedge_position"]), (2, -2))
+
+    def test_portfolio_snapshot_scope_is_required_to_claim_a_flat_book(self):
+        for scope, expected in (("portfolio", 0), ("slot", None), (None, None)):
+            records = [
+                {"type": "session", "ts_ms": 1000, "exchange": "arcus_xyz_portfolio", "snapshot_scope": scope},
+                {"type": "snapshot", "ts_ms": 1100, "confirmed_position": 0, "exchange_position": 1,
+                 "mid": 100, "equity": 2500},
+            ]
+            session, series = self.query(records, lambda store: (store.sessions()[0], store.pnl_series()))
+            self.assertEqual(session["basis_activity"]["abs_net_imbalance"], expected)
+            self.assertIsNone(series["equity"][0]["position"])
+            self.assertIsNone(series["equity"][0]["mid"])
+            self.assertEqual(series["equity"][0]["equity"], 2500)
+
+    def test_arcus_single_uses_same_frame_positions_despite_missing_hedge_fill(self):
+        records = [
+            {"type": "session", "ts_ms": 1000, "exchange": "arcus_xyz_basis"},
+            {"type": "snapshot", "ts_ms": 1100, "confirmed_position": 0, "exchange_position": 2,
+             "mid": 100, "available_balance": 0, "margin_usage": 0, "dropped": 1},
+        ]
+        result = self.query(records, lambda store: store.summary())
+        session = result["session"]
+        self.assertEqual((session["position"], session["hedge_position"]), (2, -2))
+        self.assertIsNone(session["hedge_total_pnl"])
+        self.assertIsNone(session["hedge_avg_cost"])
+        self.assertIn("hedge_inventory_reconciliation", session["valuation"]["missing"])
+        self.assertIsNone(result["snapshot"]["available_balance"])
+        self.assertIsNone(result["snapshot"]["margin_usage"])
+
+    def test_tracker_fill_gap_invalidates_session_windows_and_cumulative_pnl(self):
+        for exchange in ("lighter", "lighter_robinhood"):
+            records = [
+                {"type": "session", "ts_ms": 1000, "exchange": exchange},
+                fill(1100, "buy", 100, 1, 0, 1, fee_source="explicit_zero"),
+                {"type": "snapshot", "ts_ms": 1200, "mid": 110, "fill_count": 2,
+                 "equity": 1020, "session_start_equity": 1000},
+            ]
+            for sid in ("s", None):
+                summary, series, rows = self.query(records, lambda store, sid=sid: (
+                    store.summary(session_id=sid), store.pnl_series(session_id=sid), store.fills(session_id=sid),
+                ))
+                self.assertEqual(rows[0]["price"], 100)
+                for column in ("realized_delta", "position_after", "avg_cost_after", "net_pnl_after"):
+                    self.assertIsNone(rows[0][column])
+                session = summary["session"]
+                self.assertEqual(session["inventory_fill_gap"], 1)
+                self.assertEqual(session["fills"], 1)
+                self.assertIsNone(session["total_pnl"])
+                self.assertIsNone(session["position"])
+                self.assertEqual(session["equity_attribution"]["drift_flag"], "incomplete")
+                self.assertIsNone(summary["windows"]["all"]["net_pnl"])
+                self.assertIsNone(series["pnl"][0]["cumulative"])
+                self.assertIsNone(series["pnl"][0]["net"])
+            # An older counter can legitimately trail an incoming fill.
+            records[-1]["fill_count"] = 0
+            result = self.query(records, lambda store: store.summary())
+            self.assertEqual(result["session"]["total_pnl"], 10)
+            self.assertNotIn("inventory_fill_gap", result["session"])
 
     def test_dashboard_fixtures_match_the_store(self):
         for name, (source, now_ms) in self.CASES.items():
@@ -1331,7 +1470,7 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             self.assertEqual(xyz_rows[0]["symbol"], "xyz:ANT")
             arc_rows = monitor.arcus_positions(f"{arc_addr}:1")
             self.assertEqual(arc_rows[0]["symbol"], "ANT-USD")
-            self.assertEqual(arc_rows[0]["unrealized_pnl"], "0")
+            self.assertIsNone(arc_rows[0]["unrealized_pnl"])
             bulk_rows = monitor.bulk_positions(bulk_key)
             self.assertEqual(len(bulk_rows), 1)
             self.assertEqual(bulk_rows[0]["symbol"], "NVDA-USD")
@@ -1402,7 +1541,37 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             for forbidden in forbidden_items:
                 self.assertNotIn(forbidden, rendered)
 
-    def test_sync_monitor_env_dry_run_redacts_tokens_and_webhooks(self):
+    def test_sync_monitor_env_keeps_disabled_control_and_coverage_only_from_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "source.env"
+            dst = Path(tmp) / "monitor.env"
+            src.write_text(
+                "LIGHTER_ACCOUNT_INDEX=77\n"
+                "ALEPH_MONITOR_CONTROL_TOKEN=ignored-source-value\n"
+                "ALEPH_DEV_COVERAGE_PATH=/ignored-source.json\n",
+                encoding="utf-8",
+            )
+            # A first install has no destination settings to carry forward.
+            sync_monitor_env.sync_monitor_env_file(src, dst)
+            self.assertEqual(sync_monitor_env.parse_dotenv(dst), {"ALEPH_MONITOR_LIGHTER_INDEX": "77"})
+
+            dst.write_text(
+                "ALEPH_MONITOR_CONTROL_TOKEN=\n"
+                "ALEPH_DEV_COVERAGE_PATH=/synthetic/selection.json\n",
+                encoding="utf-8",
+            )
+            sync_monitor_env.sync_monitor_env_file(src, dst)
+            expected = dst.read_bytes()
+            self.assertIn(b"ALEPH_MONITOR_CONTROL_TOKEN=\n", expected)
+            self.assertEqual(sync_monitor_env.parse_dotenv(dst), {
+                "ALEPH_MONITOR_LIGHTER_INDEX": "77",
+                "ALEPH_MONITOR_CONTROL_TOKEN": "",
+                "ALEPH_DEV_COVERAGE_PATH": "/synthetic/selection.json",
+            })
+            sync_monitor_env.sync_monitor_env_file(src, dst)
+            self.assertEqual(dst.read_bytes(), expected)
+
+    def test_sync_monitor_env_dry_run_redacts_tokens_webhooks_and_coverage_path(self):
         import subprocess
         import sys
 
@@ -1414,23 +1583,28 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
             tok = "tok_should_never_leak_to_stdout"
             hook = "https://hooks.example.com/services/SECRET_WEBHOOK"
             hb_url = "https://hc-ping.com/SECRET_HEARTBEAT_UUID"
+            coverage_path = "/synthetic/selection.json"
             dst.write_text(
                 f"ALEPH_MONITOR_CONTROL_TOKEN={tok}\n"
                 f"ALEPH_MONITOR_ALERT_WEBHOOK={hook}\n"
                 f"ALEPH_MONITOR_HEARTBEAT_URL={hb_url}\n"
+                f"ALEPH_DEV_COVERAGE_PATH={coverage_path}\n"
                 "ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=60\n"
                 "ALEPH_MONITOR_PORT=8765\n",
                 encoding="utf-8",
             )
+            original = dst.read_bytes()
             preview = sync_monitor_env.sync_monitor_env_file(src, dst, dry_run=True)
             self.assertIn("ALEPH_MONITOR_CONTROL_TOKEN=<redacted>", preview)
             self.assertIn("ALEPH_MONITOR_ALERT_WEBHOOK=<redacted>", preview)
             self.assertIn("ALEPH_MONITOR_HEARTBEAT_URL=<redacted>", preview)
+            self.assertIn("ALEPH_DEV_COVERAGE_PATH=<redacted>", preview)
             self.assertIn("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=60", preview)
             self.assertIn("ALEPH_MONITOR_HL_ADDRESS=0x1111111111111111111111111111111111111111", preview)
             self.assertNotIn(tok, preview)
             self.assertNotIn(hook, preview)
             self.assertNotIn(hb_url, preview)
+            self.assertNotIn(coverage_path, preview)
 
             script = Path(__file__).resolve().parent / "sync_monitor_env.py"
             proc = subprocess.run(
@@ -1439,15 +1613,89 @@ class MultiSessionAndMarketsTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertNotIn(tok, proc.stdout)
-            self.assertNotIn(hook, proc.stdout)
-            self.assertNotIn(hb_url, proc.stdout)
-            self.assertIn("ALEPH_MONITOR_CONTROL_TOKEN=<redacted>", proc.stdout)
-            self.assertIn("ALEPH_MONITOR_HEARTBEAT_URL=<redacted>", proc.stdout)
-            self.assertIn("ALEPH_MONITOR_HEARTBEAT_INTERVAL_SEC=60", proc.stdout)
-            # dry-run must leave dst untouched
-            self.assertIn(tok, dst.read_text(encoding="utf-8"))
-            self.assertIn(hb_url, dst.read_text(encoding="utf-8"))
+            self.assertEqual(proc.stdout, preview)
+            self.assertEqual(proc.stderr, "")
+            self.assertEqual(dst.read_bytes(), original)
+
+    def test_sync_monitor_env_preserves_e4_sockets_only_from_destination_and_redacts_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "source.env"
+            dst = root / "monitor.env"
+            src.write_text(
+                "LIGHTER_ACCOUNT_INDEX=77\n"
+                "ALEPH_E4_SOCKET=/ignored/from/source/rest.sock\n"
+                "ALEPH_E4_BOUNDARY_SOCKET=/ignored/from/source/boundary.sock\n",
+                encoding="utf-8",
+            )
+            sync_monitor_env.sync_monitor_env_file(src, dst)
+            self.assertEqual(sync_monitor_env.parse_dotenv(dst), {"ALEPH_MONITOR_LIGHTER_INDEX": "77"})
+
+            dst.write_text(
+                "ALEPH_E4_SOCKET=/run/aleph-e4/rest.sock\n"
+                "ALEPH_E4_BOUNDARY_SOCKET=/run/aleph-e4/boundary.sock\n",
+                encoding="utf-8",
+            )
+            rendered = sync_monitor_env.sync_monitor_env_file(src, dst)
+            self.assertIn("ALEPH_E4_SOCKET=/run/aleph-e4/rest.sock", rendered)
+            self.assertIn("ALEPH_E4_BOUNDARY_SOCKET=/run/aleph-e4/boundary.sock", rendered)
+            preview = sync_monitor_env.sync_monitor_env_file(src, dst, dry_run=True)
+            self.assertIn("ALEPH_E4_SOCKET=<redacted>", preview)
+            self.assertIn("ALEPH_E4_BOUNDARY_SOCKET=<redacted>", preview)
+            self.assertNotIn("/run/aleph-e4/rest.sock", preview)
+            self.assertNotIn("/run/aleph-e4/boundary.sock", preview)
+
+    def test_run_alert_pass_samples_clock_after_alert_summary_lock(self):
+        from unittest import mock
+
+        class RacingStore:
+            def __init__(self):
+                self.calls = 0
+
+            def ingest_health(self):
+                return {"corrupt_lines": 0, "truncated_files": 0}
+
+            def alert_summary(self, now_ms=None):
+                self.calls += 1
+                self.seen_now_ms = now_ms
+                # Simulate ingest_loop committing a heartbeat 5ms after run_alert_pass entered.
+                ts = 1_796_525_000_005
+                return {
+                    "session": None,
+                    "snapshot": None,
+                    "unit_sessions": {
+                        "aleph-tx-pair-basis": {
+                            "session": {
+                                "session_id": "s1",
+                                "network": "mainnet",
+                                "exchange": "pair_basis_portfolio",
+                                "started_ms": ts - 10_000,
+                                "last_ms": ts,
+                                "stopped_ms": None,
+                                "snapshot_scope": "portfolio",
+                            },
+                            "snapshot": {
+                                "ts_ms": ts,
+                                "confirmed_position": 0.0,
+                            },
+                        }
+                    },
+                }
+
+        store = RacingStore()
+        alerter = alerts.Alerter()
+        # First time.time() is inside run_alert_pass AFTER store.alert_summary() returns!
+        with (
+            mock.patch.object(monitor, "markets", return_value=[]),
+            mock.patch.object(monitor, "services", return_value={}),
+            mock.patch.object(monitor, "source_digest", return_value={}),
+            mock.patch.object(monitor, "disk_status", return_value={}),
+            mock.patch.object(monitor, "flywheel_status", return_value={}),
+            mock.patch.object(monitor.time, "time", return_value=1_796_525_000.010),
+        ):
+            active = monitor.run_alert_pass(store, alerter)
+        self.assertIsNone(store.seen_now_ms)
+        self.assertFalse(any("telemetry_stale" in a["key"] for a in active), active)
 
     def test_tmpfiles_leaves_telemetry_expiry_to_ingest_offsets(self):
         config = Path(__file__).with_name("aleph-tx-telemetry.conf").read_text().splitlines()
@@ -2287,7 +2535,7 @@ class EquityAttributionTest(unittest.TestCase):
             "drift_flag": "ok",
         })
 
-    def test_hedged_session_uses_combined_pnl_and_both_legs(self):
+    def test_hedged_inventory_attributes_only_the_account_that_reported_equity(self):
         self.write(
             {"type": "session", "ts_ms": 1_000, "network": "Mainnet", "exchange": "lighter",
              "symbol": "ETH", "market_id": 0, "account": 7, "hedge_account": "0xaa"},
@@ -2296,16 +2544,18 @@ class EquityAttributionTest(unittest.TestCase):
              "side": "sell", "price": 2002.0, "price_source": "fill", "size": 1.0, "fee": 0.3,
              "fee_source": "configured_rate", "position_after": -1.0},
             # Mid=2010: lighter uPnL=+10.0, hedge uPnL=-8.0, total fees=0.5 -> combined=+1.5.
-            {"type": "snapshot", "ts_ms": 1_300, "equity": 1001.5, "session_start_equity": 1000.0,
+            {"type": "snapshot", "ts_ms": 1_300, "equity": 1009.8, "session_start_equity": 1000.0,
              "mid": 2010.0},
         )
         self.store.ingest()
-        attr = self.store.summary(now_ms=2_000)["session"]["equity_attribution"]
-        self.assertEqual(attr["equity_change_usd"], 1.5)
+        session = self.store.summary(now_ms=2_000)["session"]
+        self.assertAlmostEqual(session["combined_pnl"], 1.5)
+        attr = session["equity_attribution"]
+        self.assertAlmostEqual(attr["equity_change_usd"], 9.8)
         self.assertEqual(attr["realized_pnl_usd"], 0.0)
-        self.assertAlmostEqual(attr["unrealized_pnl_usd"], 2.0)
-        self.assertAlmostEqual(attr["fees_usd"], -0.5)
-        self.assertAlmostEqual(attr["explained_pnl_usd"], 1.5)
+        self.assertAlmostEqual(attr["unrealized_pnl_usd"], 10.0)
+        self.assertAlmostEqual(attr["fees_usd"], -0.2)
+        self.assertAlmostEqual(attr["explained_pnl_usd"], 9.8)
         self.assertEqual(attr["unexplained_drift_usd"], 0.0)
         self.assertEqual(attr["drift_flag"], "ok")
 

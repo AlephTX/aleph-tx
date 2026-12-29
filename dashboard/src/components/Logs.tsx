@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
-import { useLiveUnits, useLogs } from '../queries'
+import { useLogs } from '../queries'
+import type { LiveUnit } from '../types'
 import { Card, Empty, ErrorNote } from './ui'
 
 const EXTRA_UNITS = [
@@ -16,14 +17,14 @@ const LEVEL_CLASS: Record<string, string> = {
   notice: 'text-accent',
 }
 
-export function Logs({ active, defaultOpen = false }: { active: boolean; defaultOpen?: boolean }) {
-  const liveUnits = useLiveUnits()
+export function Logs({ active, liveUnits }: { active: boolean; liveUnits: LiveUnit[] }) {
   const units = useMemo(
     () => [...liveUnits.map((u) => [u.unit, u.label] as const), ...EXTRA_UNITS],
     [liveUnits],
   )
-  const [open, setOpen] = useState(defaultOpen)
-  const [unit, setUnit] = useState<string>(liveUnits[0]?.unit ?? 'aleph-tx-live')
+  const [open, setOpen] = useState(true)
+  const [selectedUnit, setUnit] = useState<string>()
+  const unit = units.find(([name]) => name === selectedUnit)?.[0] ?? units[0]![0]
   const [filter, setFilter] = useState('')
   const { data, error, isFetching } = useLogs(unit, active && open)
   const lines = useMemo(() => {
@@ -49,11 +50,12 @@ export function Logs({ active, defaultOpen = false }: { active: boolean; default
               aria-label="过滤服务日志"
               className="w-40 rounded border border-line bg-bg px-2 py-0.5 text-xs outline-none focus:border-accent"
             />
-            <div className="flex rounded-md bg-bg p-0.5 text-xs">
+            <div className="flex flex-wrap rounded-md bg-bg p-0.5 text-xs">
               {units.map(([u, label]) => (
                 <button
                   key={u}
                   type="button"
+                  aria-pressed={u === unit}
                   onClick={() => setUnit(u)}
                   className={`rounded px-2 py-0.5 ${u === unit ? 'bg-panel-2 text-text' : 'text-muted hover:text-text'}`}
                 >
@@ -68,7 +70,7 @@ export function Logs({ active, defaultOpen = false }: { active: boolean; default
       {open && (
         <>
           <ErrorNote error={error} />
-          {lines.length === 0 ? (
+          {error ? null : lines.length === 0 ? (
             <Empty>{data ? '无日志' : '加载中…'}</Empty>
           ) : (
             <pre className="num max-h-[32rem] overflow-auto px-4 py-2 text-[11.5px] leading-5">

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { StatusResp, SummaryResp } from '../types'
+import type { FlywheelStatus, StatusResp, SummaryResp } from '../types'
 import { HostHealth } from './HostHealth'
 import { Risk } from './Kpis'
 import { StatusBar } from './StatusBar'
@@ -166,6 +166,47 @@ function makeSummary(defenseRegime: string | null, volumeQuotaRemaining: number 
 }
 
 describe('HostHealth, StatusBar telemetry, and Risk defense/quota rendering', () => {
+  it('uses monitor severity even when the rounded free space appears sufficient', () => {
+    const disk = { path: '/synthetic', free_gib: 41, free_bytes: 41 * 2 ** 30 - 1 }
+    const { rerender } = render(<HostHealth disk={{ ...disk, severity: 'warning' }} />)
+    expect(screen.getByText('空间偏低 · 41.00 GiB 可用')).toBeTruthy()
+    rerender(<HostHealth disk={{ ...disk, severity: 'ok' }} />)
+    expect(screen.getByText('41.00 GiB 可用').className).toContain('text-up')
+    rerender(<HostHealth disk={{ path: '/synthetic', free_gib: 3, severity: 'critical' }} />)
+    expect(screen.getByText('空间告急 · 3.00 GiB 可用')).toBeTruthy()
+    rerender(<HostHealth disk={disk} />)
+    expect(screen.getByText('41.00 GiB 可用').className).toContain('text-muted')
+  })
+
+  it('keeps incomplete archive probes distinct from healthy and idle states', () => {
+    const progress = {
+      active: [],
+      unavailable: [],
+      queue: { pending_count: 0, oldest: null, rejected_count: 0, rejected_bytes: 0, rejected: [], unavailable: [] },
+      quarantine: { file_count: 0, total_bytes: 0, unavailable: false },
+    }
+    const healthy: FlywheelStatus = {
+      backoff_active: false, journal_state: 'ok', upload_failure_count: 0, progress,
+    }
+    const { rerender } = render(<HostHealth flywheel={healthy} />)
+    expect(screen.getByText('正常')).toBeTruthy()
+    rerender(<HostHealth flywheel={{ ...healthy, journal_state: 'no_summary' }} />)
+    expect(screen.queryByText('正常')).toBeNull()
+    expect(screen.getByText(/日志计数来自缓存/)).toBeTruthy()
+    rerender(<HostHealth flywheel={{ ...healthy, backoff_active: null, backoff_state: 'unavailable' }} />)
+    expect(screen.getByText('退避记录无法核实')).toBeTruthy()
+    expect(screen.queryByText('正常')).toBeNull()
+    for (const partial of [
+      undefined,
+      { ...progress, unavailable: ['root'] },
+      { ...progress, queue: { ...progress.queue, unavailable: ['bulk'] } },
+    ]) {
+      rerender(<HostHealth flywheel={{ ...healthy, progress: partial }} />)
+      expect(screen.queryByText('正常')).toBeNull()
+      expect(screen.getByTestId('flywheel-lane-bulk').textContent).toContain('探针不可用')
+    }
+  })
+
   it('renders clock, cpu_stat, disk, and per-lane flywheel metrics in HostHealth', () => {
     render(
       <HostHealth

@@ -1,11 +1,19 @@
 // The dashboard's emergency stop: user aleph-tx may stop live strategy units and nothing else.
 polkit.addRule(function (action, subject) {
   var unit = action.lookup("unit");
+  var allowed = {
+    "aleph-tx-live.service": true,
+    "aleph-tx-arcus-xyz.service": true,
+    "aleph-tx-pair-basis.service": true,
+    "aleph-tx-entropy-lighter.service": true,
+    "aleph-tx-arcus-rh.service": true,
+    "aleph-tx-arcus-core-mu.service": true,
+    "aleph-tx-xyz-lighter.service": true,
+    "aleph-tx-lighter-queue-mm.service": true
+  };
   if (action.id == "org.freedesktop.systemd1.manage-units" &&
       subject.user == "aleph-tx" &&
-      (unit == "aleph-tx-live.service" || unit == "aleph-tx-arcus-xyz.service" ||
-       unit == "aleph-tx-pair-basis.service" ||
-       unit == "aleph-tx-arcus-core-mu.service" || unit == "aleph-tx-xyz-lighter.service") &&
+      allowed[unit] === true &&
       action.lookup("verb") == "stop") {
     return polkit.Result.YES;
   }

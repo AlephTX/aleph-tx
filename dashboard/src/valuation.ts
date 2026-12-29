@@ -73,6 +73,9 @@ const FUNDING_NOTE = '资金费未计入'
 const MISSING: Record<string, string> = {
   mark_price: '无有效标记价，浮动盈亏未知',
   mark_time: '标记价观测时间未知，仅知快照写入时间',
+  pair_basis_fill_ledger: '基差策略未上报逐笔成交账本，交易盈亏与成交额未知',
+  lighter_fill_ledger_incomplete: 'Lighter 逐笔记录少于策略成交计数，成交额仅含已记录部分，盈亏未知',
+  hedge_inventory_reconciliation: '对冲成交记录无法核实当前对冲持仓，成本与盈亏未知',
   arcus_fill_ledger: '缺少 Arcus 主腿成交账本，合计盈亏未知',
   arcus_fill_ledger_incomplete: 'Arcus 主腿逐笔成交覆盖不完整，合计盈亏未知',
   trade_xyz_fill_ledger: '缺少 TradeXYZ 主腿成交账本',

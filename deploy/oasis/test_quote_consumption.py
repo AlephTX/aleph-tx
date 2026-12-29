@@ -46,7 +46,11 @@ def inputs(*, pair="active", live="inactive", state="stale", optional=True):
         "session": {"exchange": PAIR_ROUTE, "last_ms": NOW, "stopped_ms": None},
         "snapshot": {"confirmed_position": 0.0}, "quote_consumption": manifest(),
     }
-    return status, {"unit_sessions": {PAIR_UNIT: entry}}
+    units = {PAIR_UNIT: entry}
+    if live == "active":
+        units[LIVE] = {"telemetry_status": "ok", "session": {"exchange": "lighter", "last_ms": NOW},
+                       "snapshot": {"ts_ms": NOW}}
+    return status, {"unit_sessions": units}
 
 
 def warning_keys(status, summary):

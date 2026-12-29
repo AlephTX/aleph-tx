@@ -273,6 +273,11 @@ ExecStart=/opt/aleph-tx/current/bin/entropy_lighter_basis \\
                 encoding="utf-8",
             )
             self.assertEqual(codes(), {"missing_account_lock_read_write_path"})
+            unit.write_text(
+                service + "ExecStart=/opt/aleph-tx/current/release-lock-exec.sh /bin/lighter_inventory_mm --live\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(codes(), {"missing_account_lock_read_write_path"})
 
             # Shipped live trading unit files must wrap ExecStartPre & ExecStart with release-lock-exec.sh.
             oasis_dir = Path(__file__).resolve().parent
@@ -1859,6 +1864,47 @@ ExecStart=/opt/aleph-tx/current/bin/pair_basis --portfolio-canary /etc/aleph-tx/
             "pairs": [{"pair_id": "rest_only", "shm_symbol_id": 0}],
         }
         self.assertEqual(preflight_node.check_feeder_alignment(Path("rest_pb.toml"), rest_pb_port, feeder_cfg), [])
+
+    def test_cpu_affinity_rejects_oob_on_2vcpu_and_accepts_dropin_override(self) -> None:
+        oasis_dir = Path(__file__).resolve().parent
+        # Verify polkit emergency-stop allowlist covers all 8 live trading units.
+        polkit_src = (oasis_dir / "50-aleph-tx-monitor.rules").read_text(encoding="utf-8")
+        for unit in (
+            "aleph-tx-live.service",
+            "aleph-tx-arcus-xyz.service",
+            "aleph-tx-pair-basis.service",
+            "aleph-tx-entropy-lighter.service",
+            "aleph-tx-arcus-rh.service",
+            "aleph-tx-arcus-core-mu.service",
+            "aleph-tx-xyz-lighter.service",
+            "aleph-tx-lighter-queue-mm.service",
+        ):
+            self.assertIn(unit, polkit_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            sysd = root / "systemd"
+            sysd.mkdir()
+            unit_path = sysd / "aleph-tx-pair-basis.service"
+            unit_path.write_text(
+                "[Service]\nUser=aleph-tx-trader\nCPUAffinity=2\nExecStart=/bin/pair_basis --portfolio-canary\n",
+                encoding="utf-8",
+            )
+            parsed = preflight_node.parse_systemd_service(unit_path)
+            self.assertEqual(preflight_node.check_cpu_affinity(parsed, cpu_count=4), [])
+            viols = preflight_node.check_cpu_affinity(parsed, cpu_count=2)
+            self.assertEqual([v["code"] for v in viols], ["cpu_affinity_out_of_range"])
+            self.assertEqual(viols[0]["cpus"], [2])
+
+            dropin_dir = sysd / "aleph-tx-pair-basis.service.d"
+            dropin_dir.mkdir()
+            (dropin_dir / "10-2vcpu-affinity.conf").write_text(
+                "[Service]\nCPUAffinity=\nCPUAffinity=1\n",
+                encoding="utf-8",
+            )
+            parsed_override = preflight_node.parse_systemd_service(unit_path)
+            self.assertEqual(parsed_override["cpu_affinity"], ["1"])
+            self.assertEqual(preflight_node.check_cpu_affinity(parsed_override, cpu_count=2), [])
 
 
 if __name__ == "__main__":

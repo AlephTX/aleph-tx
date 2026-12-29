@@ -2,8 +2,13 @@ import { useMemo, useState } from 'react'
 import {
   classifySession,
   crossVenueSpreads,
+  hasBasisActivity,
+  isShadow,
+  isTestnet,
   sessionEfficiency,
   sessionDuration,
+  sessionState,
+  type SessionState,
   type SessionArchetype,
 } from '../analytics'
 import { useNow } from '../clock'
@@ -34,6 +39,7 @@ import type {
   Session,
 } from '../types'
 import { feeSourceBadge, hedgeFeeSourceBadge, hedgePriceSourceBadge } from '../valuation'
+import { BookStreamBadge } from './OrderBookLadder'
 import { Badge, Card, ErrorNote, Side, Signed, Table, type Column } from './ui'
 
 type SideFilter = 'all' | 'buy' | 'sell'
@@ -73,18 +79,17 @@ function Elapsed({ since }: { since: number }) {
   return <>{duration(useNow() - since)}</>
 }
 
-function SessionState({ session: s }: { session: Session }) {
+function SessionBadge({ session }: { session: Session }) {
   const now = useNow()
-  if (s.stopped_ms) return <Badge tone="idle">已停止</Badge>
-  // Snapshots arrive every housekeeping cycle; two minutes of silence means trouble.
-  if (s.last_ms == null) return <Badge tone="idle">心跳未知</Badge>
-  if (now - s.last_ms < 120_000)
-    return (
-      <Badge tone="ok" dot>
-        运行中
-      </Badge>
-    )
-  return <Badge tone="warn">无心跳 {ago(s.last_ms, now)}</Badge>
+  switch (sessionState(session, now)) {
+    case 'stopped':
+      return <Badge tone="idle">已停止</Badge>
+    case 'active':
+      return <Badge tone="ok" dot>运行中</Badge>
+    case 'unconfirmed':
+      if (session.last_ms == null) return <Badge tone="idle">心跳未知</Badge>
+      return <Badge tone="warn">{session.last_ms > now ? '心跳时间异常' : `无心跳 ${ago(session.last_ms, now)}`}</Badge>
+  }
 }
 
 const ORDER_STATUS: Record<string, string> = {
@@ -94,6 +99,9 @@ const ORDER_STATUS: Record<string, string> = {
   canceled: '已撤',
   rejected: '拒绝',
 }
+
+const orderNotional = (order: Order) =>
+  order.price != null && order.price > 0 && order.size != null && order.size > 0 ? order.price * order.size : null
 
 const orderCols: Column<Order>[] = [
   { key: 'side', label: '方向', render: (o) => <Side side={o.side} /> },
@@ -122,8 +130,8 @@ const orderCols: Column<Order>[] = [
     key: 'notional',
     label: '名义',
     align: 'right',
-    sortValue: (o) => o.price * o.size,
-    render: (o) => usd(o.price * o.size),
+    sortValue: orderNotional,
+    render: (o) => usd(orderNotional(o)),
   },
   { key: 'status', label: '状态', render: (o) => ORDER_STATUS[o.status] ?? o.status },
   {
@@ -179,7 +187,7 @@ export function OrdersPanel({ sessionId, active = true }: { sessionId?: string; 
         columns={orderCols}
         rows={rows}
         rowKey={(o) => `${o.session_id}:${o.client_order_id}`}
-        empty={status === 'open' ? '无在途挂单' : '暂无委托记录'}
+        empty={error ? '委托状态未知' : !data ? '正在读取委托…' : status === 'open' ? '无在途挂单' : '暂无委托记录'}
         maxHeight="max-h-96"
       />
     </Card>
@@ -289,7 +297,7 @@ export function RecentFills({ fills, error }: { fills: Fill[] | undefined; error
         columns={fillCols}
         rows={rows}
         rowKey={(f) => `${f.session_id}:${f.offset}`}
-        empty="暂无成交"
+        empty={error ? '成交状态未知' : fills ? '暂无成交' : '正在读取成交…'}
         maxHeight="max-h-[28rem]"
       />
     </Card>
@@ -352,14 +360,20 @@ const hedgeFillCols: Column<HedgeFill>[] = [
   },
 ]
 
+// The legacy hedge records lack a symbol. Their running average cost crosses
+// instruments in a portfolio and cannot establish a per-fill realized result.
+const portfolioHedgeCols = hedgeFillCols.filter((col) => col.key !== 'rpnl')
+
 export function HedgeFills({
   fills,
   error,
   hedgeAccount,
+  portfolio = false,
 }: {
   fills: HedgeFill[] | undefined
   error: unknown
   hedgeAccount?: string | null
+  portfolio?: boolean
 }) {
   const [side, setSide] = useState<SideFilter>('all')
   const rows = useMemo(() => {
@@ -374,16 +388,16 @@ export function HedgeFills({
 
   return (
     <Card
-      title={`对冲腿成交 (IOC) · ${rows.length}${shortAcct ? ` · ${shortAcct}` : ''}`}
+      title={`对冲腿成交 · ${rows.length}${shortAcct ? ` · ${shortAcct}` : ''}`}
       right={<Segmented options={SIDE_FILTERS} value={side} onChange={setSide} />}
     >
       <ErrorNote error={error} />
       <Table
         caption="对冲腿成交明细"
-        columns={hedgeFillCols}
+        columns={portfolio ? portfolioHedgeCols : hedgeFillCols}
         rows={rows}
         rowKey={(f) => `${f.session_id}:${f.offset}`}
-        empty={hedgeAccount ? '该会话暂无对冲成交' : '当前会话未启用跨所对冲腿'}
+        empty={error ? '成交状态未知' : fills ? '该会话暂无对冲成交' : '正在读取成交…'}
         maxHeight="max-h-[28rem]"
       />
     </Card>
@@ -453,27 +467,8 @@ export function Markets({
   const basisRows = useMemo(() => crossVenueSpreads(markets), [markets])
   return (
     <Card
-      title="共享内存实时盘口矩阵 (SHM: Lighter / Hyperliquid / Binance)"
-      right={
-        streamMode ? (
-          <span
-            data-testid="markets-stream-mode"
-            className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
-              streamMode === 'sse'
-                ? 'bg-emerald-500/15 text-emerald-400 ring-emerald-500/30'
-                : 'bg-zinc-500/15 text-zinc-400 ring-zinc-500/30'
-            }`}
-          >
-            {streamMode === 'sse' && (
-              <span
-                className="size-1.5 rounded-full bg-emerald-400 animate-pulse"
-                aria-hidden="true"
-              />
-            )}
-            {streamMode === 'sse' ? 'SSE 5Hz' : 'REST 2s'}
-          </span>
-        ) : undefined
-      }
+      title={`共享内存盘口矩阵 · ${markets?.length ?? 0} 个市场`}
+      right={streamMode && <BookStreamBadge mode={streamMode} testId="markets-stream-mode" />}
     >
       <Table
         caption="SHM 实时盘口矩阵"
@@ -484,16 +479,16 @@ export function Markets({
       />
       {basisRows.length > 0 && (
         <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 border-t border-line px-4 py-2 text-xs">
-          <span className="font-medium text-muted">跨所实时参考基差 (vs Lighter)：</span>
+          <span className="font-medium text-muted">跨所实时参考基差</span>
           {basisRows.map((row) => (
-            <span key={row.symbol} className="num inline-flex items-center gap-2">
-              <span className="font-semibold text-text">{row.symbol}</span>
-              <span className="text-muted">HL</span>
-              <span className={toneClass[tone(row.hlVsLighterBps)]}>{bps(row.hlVsLighterBps)}</span>
-              <span className="text-muted">· Binance</span>
-              <span className={toneClass[tone(row.binanceVsLighterBps)]}>
-                {bps(row.binanceVsLighterBps)}
-              </span>
+            <span key={row.symbol} className="num inline-flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-text">{row.symbol} · 基准 {row.reference}</span>
+              {row.comparisons.map((quote) => (
+                <span key={quote.venue}>
+                  <span className="text-muted">{quote.venue} </span>
+                  <span className={toneClass[tone(quote.bps)]}>{bps(quote.bps)}</span>
+                </span>
+              ))}
             </span>
           ))}
         </div>
@@ -535,35 +530,70 @@ const positionCols: Column<Position & { venue: string }>[] = [
   },
 ]
 
+function hasPositions(snapshot: AccountSnapshot): snapshot is AccountSnapshot & { positions: Position[] } {
+  return snapshot.state === 'ready' && Array.isArray(snapshot.positions)
+}
+
+function AccountBadge({ venue, snapshot }: { venue: string; snapshot: AccountSnapshot }) {
+  if (hasPositions(snapshot)) {
+    return (
+      <Badge tone="ok">
+        {venue} · {snapshot.as_of ? dateTime(Date.parse(snapshot.as_of)) : '时间未知'}
+      </Badge>
+    )
+  }
+  if (snapshot.state === 'unconfigured') return <Badge tone="idle">{venue} · 未配置</Badge>
+  if (snapshot.state === 'waiting') return <Badge tone="warn">{venue} · 等待中</Badge>
+  return (
+    <Badge tone="bad">
+      {venue} · {snapshot.consecutive_errors ? `连续失败 ${snapshot.consecutive_errors} 次` : '数据不可用'}
+    </Badge>
+  )
+}
+
 export function Accounts({ accounts }: { accounts: Record<string, AccountSnapshot> | undefined }) {
   const entries = Object.entries(accounts ?? {})
-  const rows = entries.flatMap(([venue, a]) => (a.positions ?? []).map((p) => ({ ...p, venue })))
+  const configured = entries.filter(([, a]) => a.state !== 'unconfigured')
+  const incomplete = configured.some(([, a]) => !hasPositions(a))
+  const rows = configured.flatMap(([venue, a]) => (
+    hasPositions(a) ? a.positions.map((p) => ({ ...p, venue })) : []
+  ))
+  const empty = !accounts
+    ? '账户快照不可用'
+    : !configured.length
+      ? '未配置账户监控'
+      : incomplete
+        ? '账户数据不完整，无法确认是否有持仓'
+        : '已查询账户均无持仓'
   return (
     <Card
-      title="交易所链上实时持仓"
+      title="交易所账户持仓快照"
       right={
         <div className="flex flex-wrap gap-1.5">
           {entries.map(([venue, a]) => (
             <span key={venue} title={a.error ?? a.as_of ?? ''}>
-              <Badge tone={a.state === 'ready' ? 'ok' : a.state === 'error' ? 'bad' : 'idle'}>{venue}</Badge>
+              <AccountBadge venue={venue} snapshot={a} />
             </span>
           ))}
         </div>
       }
     >
+      {incomplete && rows.length > 0 && (
+        <p role="status" className="px-4 py-2 text-xs text-warn">账户数据不完整，仅展示已查询到的持仓。</p>
+      )}
       <Table
-        caption="交易所链上实时持仓"
+        caption="交易所账户持仓快照"
         columns={positionCols}
         rows={rows}
         rowKey={(p) => `${p.venue}:${p.symbol}`}
-        empty="无持仓"
+        empty={empty}
       />
     </Card>
   )
 }
 
 type ArchetypeFilter = 'all' | SessionArchetype
-type RunStateFilter = 'all' | 'active' | 'stopped'
+type RunStateFilter = 'all' | SessionState
 
 export function Sessions({
   sessions,
@@ -576,17 +606,16 @@ export function Sessions({
   selectedSessionId?: string
   onSelectSession?: (sessionId: string | undefined) => void
 }) {
+  const now = useNow()
   const [archFilter, setArchFilter] = useState<ArchetypeFilter>('all')
   const [stateFilter, setStateFilter] = useState<RunStateFilter>('all')
 
   const filtered = useMemo(() => {
     return (sessions ?? []).filter((s) => {
       if (archFilter !== 'all' && classifySession(s).kind !== archFilter) return false
-      if (stateFilter === 'active' && s.stopped_ms !== null) return false
-      if (stateFilter === 'stopped' && s.stopped_ms === null) return false
-      return true
+      return stateFilter === 'all' || sessionState(s, now) === stateFilter
     })
-  }, [sessions, archFilter, stateFilter])
+  }, [sessions, archFilter, stateFilter, now])
 
   const sessionCols = useMemo<Column<Session>[]>(
     () => [
@@ -606,7 +635,7 @@ export function Sessions({
       {
         key: 'state',
         label: '状态',
-        render: (s) => <SessionState session={s} />,
+        render: (s) => <SessionBadge session={s} />,
       },
       {
         key: 'mode',
@@ -624,7 +653,10 @@ export function Sessions({
         render: (s) => (
           <span>
             {s.exchange ?? '—'} {s.symbol ?? ''}{' '}
-            <span className="num text-xs text-muted">#{s.account ?? '—'}</span>
+            {isTestnet(s.network) && <Badge tone="warn">测试网</Badge>}
+            {!isShadow(s.exchange) && !hasBasisActivity(s.exchange) && s.account != null && (
+              <span className="num text-xs text-muted">#{s.account}</span>
+            )}
           </span>
         ),
       },
@@ -672,27 +704,40 @@ export function Sessions({
         label: '双腿笔数',
         align: 'right',
         sortValue: (s) => sessionEfficiency(s)?.totalFills,
-        render: (s) =>
-          s.hedge_account ? `${num(s.fills, 0)} + ${num(s.hedge_fills, 0)}` : num(s.fills, 0),
+        render: (s) => {
+          if (hasBasisActivity(s.exchange) || isShadow(s.exchange)) return '—'
+          return classifySession(s).kind === 'hedged'
+            ? `${num(s.fills, 0)} + ${num(s.hedge_fills, 0)}`
+            : num(s.fills, 0)
+        },
       },
       {
         key: 'pos',
-        label: '净敞口',
+        label: '净敞口 / 组合残差',
         align: 'right',
         sortValue: (s) => {
-          const n = sessionEfficiency(s)?.netExposure
+          const n = s.basis_activity?.abs_net_imbalance ?? sessionEfficiency(s)?.netExposure
           return n == null ? null : Math.abs(n)
         },
-        render: (s) => size(sessionEfficiency(s)?.netExposure),
+        render: (s) => hasBasisActivity(s.exchange)
+          ? `绝对残差 ${size(s.basis_activity?.abs_net_imbalance)}`
+          : size(sessionEfficiency(s)?.netExposure),
       },
       {
         key: 'issues',
         label: '异常',
         align: 'right',
-        sortValue: (s) => s.stream_lost == null || s.rejected == null ? null : s.stream_lost + s.rejected,
-        render: (s) => (
+        sortValue: (s) => hasBasisActivity(s.exchange) ? s.basis_activity?.orphan_unwinds
+          : s.stream_lost == null || s.rejected == null ? null : s.stream_lost + s.rejected,
+        render: (s) => s.inventory_fill_gap ? (
+          <span className="text-warn">成交缺口 {num(s.inventory_fill_gap, 0)}</span>
+        ) : isShadow(s.exchange) ? '—' : hasBasisActivity(s.exchange) ? (
+          <span className={s.basis_activity?.orphan_unwinds ? 'text-warn' : 'text-muted'}>
+            回补 {num(s.basis_activity?.orphan_unwinds, 0)}
+          </span>
+        ) : (
           <span className={(s.stream_lost ?? 0) > 0 || (s.rejected ?? 0) > 0 ? 'text-warn' : 'text-muted'}>
-            断流 {num(s.stream_lost, 0)} · 拒单 {num(s.rejected, 0)}
+            断流 {num(s.stream_lost, 0)} · 拒单事件 {num(s.rejected, 0)}
           </span>
         ),
       },
@@ -744,6 +789,7 @@ export function Sessions({
               ['all', '全部状态'],
               ['active', '运行中'],
               ['stopped', '已停止'],
+              ['unconfirmed', '心跳异常'],
             ]}
             value={stateFilter}
             onChange={setStateFilter}

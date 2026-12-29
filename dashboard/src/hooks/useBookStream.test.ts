@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DepthBook, Market } from '../types'
 import { parseBookStreamFrame, useBookStream } from './useBookStream'
@@ -74,7 +74,12 @@ const SAMPLE_DEPTH: DepthBook[] = [
   },
 ]
 
-const originalEventSource = globalThis.EventSource
+const SAMPLE_FRAME = {
+  ts_ms: 1_796_525_000_000,
+  seq: 7,
+  markets: SAMPLE_MARKETS,
+  depth: SAMPLE_DEPTH,
+}
 
 describe('useBookStream', () => {
   beforeEach(() => {
@@ -83,11 +88,9 @@ describe('useBookStream', () => {
   })
 
   afterEach(() => {
-    if (originalEventSource === undefined) {
-      vi.unstubAllGlobals()
-    } else {
-      vi.stubGlobal('EventSource', originalEventSource)
-    }
+    cleanup()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 
   it('does not connect when disabled and returns REST fallback state', () => {
@@ -237,31 +240,174 @@ describe('useBookStream', () => {
     expect(second.closed).toBe(true)
   })
 
-  it('parseBookStreamFrame rejects invalid JSON, non-array shapes, and malformed item elements', () => {
-    expect(parseBookStreamFrame('')).toBeNull()
-    expect(parseBookStreamFrame('123')).toBeNull()
-    expect(parseBookStreamFrame('[]')).toBeNull()
-    expect(parseBookStreamFrame('{"markets":[]}')).toBeNull()
-    expect(parseBookStreamFrame('{"markets":[null],"depth":[]}')).toBeNull()
-    expect(parseBookStreamFrame('{"markets":[{"venue":123,"symbol":"ETH"}],"depth":[]}')).toBeNull()
-    expect(parseBookStreamFrame('{"markets":[],"depth":[null]}')).toBeNull()
-    expect(parseBookStreamFrame('{"markets":[],"depth":[{"venue":"Lighter"}]}')).toBeNull()
-    expect(
-      parseBookStreamFrame(
-        '{"markets":[],"depth":[{"venue":"Lighter","symbol":"ETH","bids":"bad"}]}',
-      ),
-    ).toBeNull()
-    expect(
-      parseBookStreamFrame(
-        '{"markets":[],"depth":[{"venue":"Lighter","symbol":"ETH","bids":[null]}]}',
-      ),
-    ).toBeNull()
-    expect(parseBookStreamFrame('{"markets":[],"depth":[]}')).toEqual({
-      ts_ms: 0,
-      seq: 0,
-      markets: [],
-      depth: [],
+  it('validates envelope, price, state and top-five ordering before publishing an entire frame', () => {
+    expect(parseBookStreamFrame('{invalid')).toBeNull()
+    expect(parseBookStreamFrame('{"markets":[],"depth":[]}')).toBeNull()
+    for (const override of [
+      { seq: 0 }, { seq: 2.5 }, { ts_ms: -1 }, { ts_ms: null },
+      { markets: null }, { markets: [null] }, { depth: {} }, { depth: [null] },
+    ]) {
+      expect(parseBookStreamFrame(JSON.stringify({ ...SAMPLE_FRAME, ...override }))).toBeNull()
+    }
+    for (const override of [
+      { venue: '' }, { symbol: 123 }, { state: 'unknown' }, { state: 'waiting' },
+      { bid: 0 }, { ask: '3000' }, { ask: 3000 }, { mid: 3100 },
+      { age_ms: -1 }, { age_ms: 15_001 }, { spread_bps: -1 },
+    ]) {
+      const markets = [{ ...SAMPLE_MARKETS[0], ...override }]
+      expect(parseBookStreamFrame(JSON.stringify({ ...SAMPLE_FRAME, markets }))).toBeNull()
+    }
+    const top = SAMPLE_DEPTH[0]!.bids[0]!
+    for (const override of [
+      { bids: 'bad' }, { bids: [null] }, { bids: [{}] }, { asks: [] }, { state: 'bbo_only' },
+      { bids: [{ ...top, size: 0 }] }, { bids: [{ ...top, price: 3001 }] },
+      { bids: [top, top] }, { bids: [top, { ...top, price: 3000.1 }] },
+      { asks: Array.from({ length: 6 }, (_, i) => ({ price: 3001 + i, size: 1 })) },
+    ]) {
+      const depth = [{ ...SAMPLE_DEPTH[0], ...override }]
+      expect(parseBookStreamFrame(JSON.stringify({ ...SAMPLE_FRAME, depth }))).toBeNull()
+    }
+  })
+
+  it('accepts monitor fallbacks, partial depth and the inclusive live cutoff', () => {
+    const frame = {
+      ...SAMPLE_FRAME,
+      markets: [
+        { ...SAMPLE_MARKETS[0], age_ms: 15_000 },
+        { venue: 'Binance', symbol: 'ETH', state: 'waiting' },
+      ],
+      depth: [
+        { ...SAMPLE_DEPTH[0], state: 'stale', age_ms: 15_001 },
+        { venue: 'Binance', symbol: 'ETH', state: 'bbo_only', bids: [], asks: [] },
+        { venue: 'Hyperliquid', symbol: 'ETH', state: 'unavailable', bids: [], asks: [] },
+      ],
+    }
+    expect(parseBookStreamFrame(JSON.stringify(frame))).toEqual(frame)
+  })
+
+  it('expires a silent stream, ignores duplicate or regressing sequences and accepts a restarted hub', () => {
+    vi.useFakeTimers()
+    const { result, unmount } = renderHook(() => useBookStream(true))
+    const source = MockEventSource.instances[0]!
+    const emit = (seq: number) => source.emit('book', JSON.stringify({ ...SAMPLE_FRAME, seq }))
+    act(() => {
+      emit(7)
+      vi.advanceTimersByTime(14_999)
+      emit(6)
+      emit(7)
+      source.emit('book', JSON.stringify({ ...SAMPLE_FRAME, seq: 8, ts_ms: SAMPLE_FRAME.ts_ms - 1 }))
+      source.emit('book', '{}')
     })
+    expect(result.current.seq).toBe(7)
+    act(() => { vi.advanceTimersByTime(1) })
+    expect(result.current.mode).toBe('rest')
+    expect(result.current.depth).toBeUndefined()
+    expect(source.closed).toBe(false)
+    act(() => emit(7))
+    expect(result.current.mode).toBe('rest')
+    act(() => emit(8))
+    expect(result.current.mode).toBe('sse')
+    act(() => {
+      source.triggerError()
+      emit(1)
+    })
+    expect(result.current.seq).toBe(1)
+    unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps SSE alive on named heartbeat events while honestly aging quiet quotes', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const { result, rerender, unmount } = renderHook((now: number) => useBookStream(true, undefined, now), {
+      initialProps: 10_000,
+    })
+    const source = MockEventSource.instances[0]!
+    act(() => {
+      source.emit('book', JSON.stringify({ ...SAMPLE_FRAME, seq: 1 }))
+    })
+    expect(result.current.mode).toBe('sse')
+    expect(result.current.markets?.[0]?.age_ms).toBe(50)
+
+    // Advance 20s in 5s steps with named heartbeats: stays 'sse' (no REST bounce),
+    // while quote age honestly advances past QUOTE_STALE_MS (20_050ms -> 'stale').
+    for (let step = 1; step <= 4; step += 1) {
+      act(() => {
+        vi.advanceTimersByTime(5_000)
+        source.emit('heartbeat', JSON.stringify({ ts_ms: SAMPLE_FRAME.ts_ms + step * 5_000, seq: 1 }))
+      })
+    }
+    rerender(30_000)
+    expect(result.current.mode).toBe('sse')
+    expect(result.current.markets?.[0]).toMatchObject({ age_ms: 20_050, state: 'stale' })
+    unmount()
+  })
+
+  it('uses server timestamps to prefer newer REST data without resubscribing', () => {
+    const { result, rerender } = renderHook((checked: string) => useBookStream(true, {
+      data: { markets: [], checked_at: checked },
+      dataUpdatedAt: 100,
+      error: null,
+    }, 101), {
+      initialProps: new Date(SAMPLE_FRAME.ts_ms + 1000).toISOString(),
+    })
+    const source = MockEventSource.instances[0]!
+    act(() => source.emit('book', JSON.stringify(SAMPLE_FRAME)))
+    expect(result.current.mode).toBe('rest')
+    const updated = { ...SAMPLE_FRAME, seq: 8, ts_ms: SAMPLE_FRAME.ts_ms + 1500 }
+    act(() => source.emit('book', JSON.stringify(updated)))
+    expect(result.current.mode).toBe('sse')
+    rerender(new Date(SAMPLE_FRAME.ts_ms + 2000).toISOString())
+    expect(result.current.mode).toBe('rest')
+    expect(MockEventSource.instances).toHaveLength(1)
+  })
+
+  it('ages both quote sources independently without mutating the cached snapshots', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1000)
+    const data = {
+      checked_at: new Date(SAMPLE_FRAME.ts_ms - 1000).toISOString(),
+      markets: [{ ...SAMPLE_MARKETS[0]!, age_ms: 14_900 }],
+      depth: SAMPLE_DEPTH,
+    }
+    const status = { data, dataUpdatedAt: 1000, error: null }
+    const { result, rerender } = renderHook((now: number) => useBookStream(true, status, now), {
+      initialProps: 1100,
+    })
+    expect(result.current.markets?.[0]).toMatchObject({ state: 'live', age_ms: 15_000 })
+    rerender(1101)
+    expect(result.current.markets?.[0]).toMatchObject({ state: 'stale', age_ms: 15_001 })
+    expect(result.current.depth?.[0]).toMatchObject({ state: 'live', age_ms: 151 })
+    const source = MockEventSource.instances[0]!
+    const depth = [{ ...SAMPLE_DEPTH[0], age_ms: 14_900 }]
+    act(() => source.emit('book', JSON.stringify({ ...SAMPLE_FRAME, depth })))
+    expect(result.current.depth?.[0]).toMatchObject({ state: 'stale', age_ms: 15_001 })
+    expect(result.current.markets?.[0]).toMatchObject({ state: 'live', age_ms: 151 })
+    rerender(1200)
+    expect(result.current.depth?.[0]?.age_ms).toBe(15_100)
+    act(() => source.triggerError())
+    expect(result.current.markets?.[0]?.age_ms).toBe(15_100)
+    expect(data.markets[0]?.age_ms).toBe(14_900)
+    expect(data.depth[0]?.age_ms).toBe(50)
+    rerender(16_001)
+    expect(result.current.markets).toBeUndefined()
+    expect(result.current.depth).toBeUndefined()
+  })
+
+  it('does not serve an errored or malformed status cache when SSE is disabled', () => {
+    const data = {
+      checked_at: new Date(SAMPLE_FRAME.ts_ms).toISOString(),
+      markets: [{ ...SAMPLE_MARKETS[0]!, bid: 0 }, ...SAMPLE_MARKETS],
+      depth: [{ ...SAMPLE_DEPTH[0]!, bids: [] }],
+    }
+    const { result, rerender } = renderHook((error: Error | null) => useBookStream(false, {
+      data, dataUpdatedAt: 1000, error,
+    }, 1000), { initialProps: null as Error | null })
+    expect(result.current.markets).toEqual(SAMPLE_MARKETS)
+    expect(result.current.depth).toEqual([])
+    rerender(new Error('offline'))
+    expect(result.current.markets).toBeUndefined()
+    expect(result.current.depth).toBeUndefined()
   })
 
   it('resets store snapshot to REST state on unmount/re-mount (StrictMode-safe)', () => {
@@ -364,6 +510,33 @@ describe('useBookStream', () => {
         vi.advanceTimersByTime(60_000)
       })
       expect(MockEventSource.instances).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps fresh live SSE book when /api/status refetch errors with a newer cached checked_at', () => {
+    const now = 1_796_525_010_000
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(now)
+      const erroredStatus = {
+        data: {
+          checked_at: new Date(SAMPLE_FRAME.ts_ms + 5_000).toISOString(),
+          markets: SAMPLE_MARKETS,
+          depth: SAMPLE_DEPTH,
+        },
+        dataUpdatedAt: now - 100,
+        error: new Error('transient 502'),
+      }
+      const { result } = renderHook(() => useBookStream(true, erroredStatus, now))
+      const source = MockEventSource.instances[0]!
+      act(() => {
+        source.emit('book', JSON.stringify(SAMPLE_FRAME))
+      })
+      expect(result.current.mode).toBe('sse')
+      expect(result.current.markets).toEqual(SAMPLE_MARKETS)
+      expect(result.current.depth).toEqual(SAMPLE_DEPTH)
     } finally {
       vi.useRealTimers()
     }

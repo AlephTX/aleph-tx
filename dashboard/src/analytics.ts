@@ -13,6 +13,9 @@ export const DAILY_LOSS_CRITICAL_FRACTION = 0.9
 
 export function primaryVenueLabel(sessionId?: string, exchange?: string | null): string {
   if (!sessionId) return '全场所'
+  if (exchange === 'pair_basis') return 'Pair Basis'
+  if (exchange === 'pair_basis_portfolio') return 'Pair Basis 组合'
+  if (exchange === 'arcus_xyz_portfolio') return 'Arcus × XYZ 组合'
   if (exchange === 'arcus_xyz_basis' || exchange === 'arcus_lighter_basis') return 'Arcus'
   if (exchange === 'entropy_lighter_basis') return 'Entropy'
   if (exchange === 'trade_xyz_lighter_basis') return 'TradeXYZ'
@@ -20,9 +23,75 @@ export function primaryVenueLabel(sessionId?: string, exchange?: string | null):
   return exchange || '主场所'
 }
 
+export type SessionState = 'active' | 'stopped' | 'unconfirmed'
+
+export interface ServerClockAnchor {
+  serverMs: number | null | undefined
+  updatedAt: number
+  error?: unknown
+}
+
+/**
+ * Align browser wall time to the VPS server clock domain using the freshest
+ * healthy monitor response timestamp plus local elapsed monotonic/wall delta.
+ * Eliminates false `last_ms > now` (`unconfirmed`) flips under browser-vs-VPS
+ * clock skew or REST RTT jitter while keeping strict `last <= now` tamper checks.
+ */
+export function resolveServerNow(browserNow: number, anchors: readonly ServerClockAnchor[]): number {
+  let best: number | null = null
+  for (const anchor of anchors) {
+    if (anchor.error) continue
+    const srv = anchor.serverMs
+    if (srv == null || !Number.isFinite(srv) || srv <= 0) continue
+    if (!Number.isFinite(anchor.updatedAt) || anchor.updatedAt <= 0) continue
+    const projected = srv + Math.max(0, browserNow - anchor.updatedAt)
+    if (best === null || projected > best) best = projected
+  }
+  return best ?? browserNow
+}
+
+/** A missing end marker alone cannot establish that a runner is still active. */
+export function sessionState(
+  session: Pick<Session, 'last_ms' | 'stopped_ms'>,
+  now: number,
+): SessionState {
+  if (session.stopped_ms != null) return 'stopped'
+  const last = session.last_ms
+  // SNAPSHOT_STALE_MS in deploy/oasis/alerts.py
+  return last != null && last <= now && now - last <= 60_000 ? 'active' : 'unconfirmed'
+}
+
 export function sessionDuration(s: Pick<Session, 'started_ms' | 'last_ms' | 'stopped_ms'>): number | null {
   const end = s.stopped_ms ?? s.last_ms
   return s.started_ms !== null && end !== null && end >= s.started_ms ? end - s.started_ms : null
+}
+
+export function isPortfolio(exchange: Session['exchange'] | undefined): boolean {
+  return exchange === 'pair_basis_portfolio' || exchange === 'arcus_xyz_portfolio'
+}
+
+export function hasBasisActivity(exchange: Session['exchange'] | undefined): boolean {
+  return exchange === 'pair_basis' || isPortfolio(exchange)
+}
+
+export function isShadow(exchange?: string | null): boolean {
+  const name = exchange?.trim().toLowerCase()
+  return name === 'lighter_shadow' || name === 'lighter_robinhood_shadow'
+}
+
+export function isTestnet(network?: string | null): boolean {
+  return network?.trim().toLowerCase() === 'testnet'
+}
+
+/** Fall back to known writer capabilities during a rolling monitor upgrade. */
+export function executionSource(session: Session): NonNullable<Session['execution_source']> {
+  if (isShadow(session.exchange)) return 'shadow'
+  if (session.execution_source) return session.execution_source
+  if (session.basis_fill_coverage) return 'basis_fills'
+  if (session.exchange === 'arcus_xyz_basis' || session.exchange === 'arcus_xyz_portfolio') return 'hedge_fills'
+  if (session.exchange === 'pair_basis_portfolio' || session.exchange?.endsWith('_basis') ||
+      session.valuation?.missing.some((key) => key.startsWith('lighter_hedge_fill_ledger'))) return 'snapshots'
+  return 'orders'
 }
 
 export type SessionArchetype = 'hedged' | 'single_leg'
@@ -36,11 +105,19 @@ export interface ArchetypeMeta {
 
 /** Structural execution mode observed in session telemetry (never guesses
  * unrecorded off-ledger intent and never merges budgets across sessions). */
-export function classifySession(s: (Pick<Session, 'hedge_account'> & Partial<Pick<Session, 'exchange'>>) | null | undefined): ArchetypeMeta {
+export function classifySession(
+  s: Partial<Pick<Session, 'exchange' | 'hedge_account' | 'hedge_fills' | 'hedge_position'>> | null | undefined,
+): ArchetypeMeta {
+  if (isShadow(s?.exchange)) {
+    return { kind: 'single_leg', label: '影子观测（模拟）', shortLabel: '影子观测', tone: 'info' }
+  }
+  if (isPortfolio(s?.exchange)) {
+    return { kind: 'hedged', label: '跨场所基差组合', shortLabel: '基差组合', tone: 'info' }
+  }
   if (s?.exchange?.endsWith('_basis')) {
     return { kind: 'hedged', label: '跨场所基差策略', shortLabel: '双腿基差', tone: 'info' }
   }
-  if (s?.hedge_account) {
+  if (s?.hedge_account || (s?.hedge_fills ?? 0) > 0 || Math.abs(s?.hedge_position ?? 0) > EPS) {
     return {
       kind: 'hedged',
       label: '双腿对冲 (Maker + IOC Hedge)',
@@ -58,16 +135,12 @@ export function classifySession(s: (Pick<Session, 'hedge_account'> & Partial<Pic
 
 export interface SessionEfficiency {
   archetype: ArchetypeMeta
-  lighterVolume: number | null
-  hedgeVolume: number | null
   grossVolume: number | null
   totalFills: number | null
   /** Realized cash PnL net of booked/estimated fees (excludes unrealized & funding). */
   realizedCombinedNet: number | null
   /** Marked total PnL across both legs; null when an open leg lacks a valid mark. */
   markedCombinedPnl: number | null
-  /** Lighter net realized return in bps of Lighter turnover; null when volume == 0. */
-  lighterRealizedBps: number | null
   /** Combined realized return in bps of gross 2-leg turnover; null when grossVolume == 0. */
   combinedRealizedBps: number | null
   /** Realized net cost in USD per $1M gross turnover (<0 means net realized profit). */
@@ -81,33 +154,37 @@ export interface SessionEfficiency {
 
 export function sessionEfficiency(s: Session | null | undefined): SessionEfficiency | null {
   if (!s) return null
-  const lighterVolume = s.volume
-  const hedgeVolume = s.hedge_volume
-  const grossVolume = lighterVolume == null || hedgeVolume == null ? null : lighterVolume + hedgeVolume
-  const totalFills = s.fills == null || s.hedge_fills == null ? null : s.fills + s.hedge_fills
-  const hedgeNet = s.hedge_account ? s.hedge_net_pnl : 0
-  const realizedCombinedNet = s.net_pnl == null || hedgeNet == null ? null : s.net_pnl + hedgeNet
-  const markedCombinedPnl = s.hedge_account ? s.combined_pnl : s.total_pnl
-  const lighterRealizedBps = s.net_pnl != null && lighterVolume != null && lighterVolume > 0 ? (s.net_pnl / lighterVolume) * 10_000 : null
-  const combinedRealizedBps = realizedCombinedNet != null && grossVolume != null && grossVolume > 0 ? (realizedCombinedNet / grossVolume) * 10_000 : null
-  const costUsdPerMillionGross =
-    realizedCombinedNet != null && grossVolume != null && grossVolume > 0 ? (-realizedCombinedNet / grossVolume) * 1_000_000 : null
+  const archetype = classifySession(s)
+  const hedged = archetype.kind === 'hedged'
+  const source = executionSource(s)
+  const hasLedger = source === 'orders'
+  const hedgeVolume = hedged ? s.hedge_volume : 0
+  const hedgeFills = hedged ? s.hedge_fills : 0
+  const grossVolume = !hasLedger || s.volume == null || hedgeVolume == null ? null : s.volume + hedgeVolume
+  const totalFills = !hasLedger || s.fills == null || hedgeFills == null ? null : s.fills + hedgeFills
+  const hedgeNet = hedged ? s.hedge_net_pnl : 0
+  const realizedCombinedNet = !hasLedger || s.net_pnl == null || hedgeNet == null ? null : s.net_pnl + hedgeNet
+  const markedCombinedPnl = !hasLedger ? null : hedged ? s.combined_pnl : s.total_pnl
+  const returnRate = realizedCombinedNet != null && grossVolume != null && grossVolume > 0
+    ? realizedCombinedNet / grossVolume
+    : null
+  const combinedRealizedBps = returnRate == null ? null : returnRate * 10_000
+  const costUsdPerMillionGross = returnRate == null ? null : -returnRate * 1_000_000
   const volumePerDollarLoss =
     realizedCombinedNet != null && realizedCombinedNet < -EPS && grossVolume != null && grossVolume > 0
       ? grossVolume / Math.abs(realizedCombinedNet)
       : null
-  const hedgePosition = s.hedge_account ? s.hedge_position : 0
+  const hedgePosition = source === 'shadow' || hasBasisActivity(s.exchange) ? null : hedged ? s.hedge_position : 0
   const netExposure = s.position == null || hedgePosition == null ? null : s.position + hedgePosition
-  const isFlat = s.position == null || hedgePosition == null ? null : Math.abs(s.position) <= EPS && Math.abs(hedgePosition) <= EPS
+  const isFlat = s.position == null || hedgePosition == null
+    ? null
+    : Math.abs(s.position) <= EPS && Math.abs(hedgePosition) <= EPS
   return {
-    archetype: classifySession(s),
-    lighterVolume,
-    hedgeVolume,
+    archetype,
     grossVolume,
     totalFills,
     realizedCombinedNet,
     markedCombinedPnl,
-    lighterRealizedBps,
     combinedRealizedBps,
     costUsdPerMillionGross,
     volumePerDollarLoss,
@@ -280,39 +357,30 @@ export function markoutSummary(snap: Snapshot | null | undefined): MarkoutSummar
 
 export interface CrossVenueSpreadRow {
   symbol: string
-  lighterMid: number | null
-  hyperliquidMid: number | null
-  binanceMid: number | null
-  hlVsLighterBps: number | null
-  binanceVsLighterBps: number | null
+  reference: string
+  comparisons: { venue: string; bps: number | null }[]
 }
 
-/** Computes live cross-venue mid basis (in bps vs Lighter) across the 6 SHM slots
- * when quotes are live; stale or waiting feeds remain null rather than stale math. */
+/** Use a stable reference per configured symbol, even while its quote is stale. */
 export function crossVenueSpreads(markets: Market[] | undefined): CrossVenueSpreadRow[] {
-  if (!markets || markets.length === 0) return []
-  const symbols = Array.from(new Set(markets.map((m) => m.symbol)))
-  const liveMid = (venue: string, symbol: string): number | null => {
-    const m = markets.find((row) => row.venue === venue && row.symbol === symbol)
-    if (!m || m.state !== 'live' || typeof m.mid !== 'number' || !Number.isFinite(m.mid) || m.mid <= 0) {
-      return null
-    }
-    return m.mid
+  const bySymbol = new Map<string, Map<string, number | null>>()
+  for (const { symbol, venue, state, mid } of markets ?? []) {
+    const quotes = bySymbol.get(symbol) ?? new Map<string, number | null>()
+    quotes.set(venue, state === 'live' && mid != null && Number.isFinite(mid) && mid > 0 ? mid : null)
+    bySymbol.set(symbol, quotes)
   }
-  const relBps = (ref: number | null, base: number | null): number | null =>
-    ref !== null && base !== null && base > 0 ? ((ref - base) / base) * 10_000 : null
 
-  return symbols.map((symbol) => {
-    const lighterMid = liveMid('Lighter', symbol)
-    const hyperliquidMid = liveMid('Hyperliquid', symbol)
-    const binanceMid = liveMid('Binance', symbol)
-    return {
-      symbol,
-      lighterMid,
-      hyperliquidMid,
-      binanceMid,
-      hlVsLighterBps: relBps(hyperliquidMid, lighterMid),
-      binanceVsLighterBps: relBps(binanceMid, lighterMid),
-    }
-  })
+  const rows: CrossVenueSpreadRow[] = []
+  for (const [symbol, quotes] of bySymbol) {
+    if (quotes.size < 2) continue
+    const reference = quotes.has('Lighter') ? 'Lighter' : [...quotes.keys()].sort()[0]!
+    const base = quotes.get(reference)
+    quotes.delete(reference)
+    const comparisons = Array.from(quotes, ([venue, mid]) => ({
+      venue,
+      bps: base == null || mid == null ? null : ((mid - base) / base) * 10_000,
+    }))
+    rows.push({ symbol, reference, comparisons })
+  }
+  return rows
 }

@@ -13,6 +13,7 @@ import {
 import { compactUsd, num, signedUsd } from '../format'
 import { usePnl, type Bucket } from '../queries'
 import { primaryVenueLabel } from '../analytics'
+import { useNow } from '../clock'
 import { Card, Empty, ErrorNote } from './ui'
 
 const RANGES: { label: string; bucket: Bucket; span: number }[] = [
@@ -27,19 +28,28 @@ const css = (name: string) => getComputedStyle(document.documentElement).getProp
 const ts = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp
 
 export function PnlChart({
+  active = true,
   sessionId,
   exchange,
+  network,
 }: {
+  active?: boolean
   sessionId?: string
   exchange?: string | null
+  network?: string | null
 }) {
   const [range, setRange] = useState(1)
   const [showEquity, setShowEquity] = useState(true)
   const [showVolume, setShowVolume] = useState(false)
   const r = RANGES[range] ?? RANGES[1]!
-  // Round `since` to the bucket so the query key stays stable between polls.
-  const [since] = useSinceFor(r.span)
-  const { data, error } = usePnl(r.bucket, since, sessionId)
+  // Refresh the rolling window once a minute on the console's shared clock.
+  const minute = Math.floor(useNow() / 60_000) * 60_000
+  const since = r.span > 0 ? Math.max(0, minute - r.span) : 0
+  const scope = network?.trim().toLowerCase() ?? 'mainnet'
+  const { data: series, error } = usePnl(r.bucket, since, sessionId, active, scope)
+  // The default network may switch between summary and series requests.
+  const changedNetwork = series?.network != null && series.network !== scope
+  const data = changedNetwork ? undefined : series
   const venue = primaryVenueLabel(sessionId, exchange)
   const host = useRef<HTMLDivElement>(null)
   const chart = useRef<IChartApi | null>(null)
@@ -182,6 +192,7 @@ export function PnlChart({
       }
     >
       <ErrorNote error={error} />
+      {changedNetwork && <p className="px-4 pt-2 text-xs text-warn">会话网络已变化，等待数据刷新。</p>}
       {(data?.cumulative_ledger_missing ?? data?.pnl.some((p) => p.cumulative === null)) && (
         <p className="px-4 pt-2 text-xs text-warn">{sessionId ? venue + ' ' : '部分会话'}主账本缺失，累计净盈亏不可用</p>
       )}
@@ -218,14 +229,4 @@ export function PnlChart({
       )}
     </Card>
   )
-}
-
-/** Window start, refreshed once a minute so the query key changes slowly. */
-function useSinceFor(span: number): [number] {
-  const [tick, setTick] = useState(() => Math.floor(Date.now() / 60_000))
-  useEffect(() => {
-    const id = setInterval(() => setTick(Math.floor(Date.now() / 60_000)), 60_000)
-    return () => clearInterval(id)
-  }, [])
-  return [span > 0 ? tick * 60_000 - span : 0]
 }
