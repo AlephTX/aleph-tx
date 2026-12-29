@@ -14,6 +14,7 @@ mod signing;
 pub mod ws_codec;
 pub mod ws_exec;
 
+pub(crate) use abstraction::HlAssetContextMeta;
 pub use abstraction::{
     AgentSetAbstractionAction, HyperliquidAbstractionMode, UpdateIsolatedMarginAction,
     UpdateLeverageAction,

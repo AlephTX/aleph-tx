@@ -8,7 +8,7 @@
 
 use super::super::VenueLegFundingSample;
 use crate::exchanges::arcus::{ArcusInfo, Market as ArcusMarket};
-use crate::exchanges::hyperliquid::{HyperliquidInfo, PerpMarket as HlMarket};
+use crate::exchanges::hyperliquid::{HlAssetContextMeta, HyperliquidInfo, PerpMarket as HlMarket};
 use crate::strategy::venue_guards::ReferenceOracleSample;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
@@ -22,6 +22,12 @@ use std::time::Duration;
 
 pub(crate) const HOUR_MS: u64 = 3_600_000;
 const META_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const TOP_OF_HOUR_POLL_LEAD_MS: u64 = 250;
+const SETTLEMENT_ROLLOVER_GRACE_MS: u64 = 2_000;
+const META_BACKOFF_BASE_MS: u64 = 15_000;
+const META_BACKOFF_CAP_MS: u64 = 120_000;
+const HL_META_POLL_WEIGHT: u32 = 20;
+const HL_META_POLL_BUDGET_CAP: u32 = 900;
 const MAX_CLOCK_RACE_CLAMP_MS: u64 = 1_000;
 const MAX_ABS_FUNDING_BPS_PER_PERIOD: f64 = 500.0;
 const EPOCH_MS_MIN: i64 = 1_000_000_000_000;
@@ -97,9 +103,21 @@ impl VenueMetaStore {
         if !(f.rate_bps_per_period.is_finite()
             && f.rate_bps_per_period.abs() <= MAX_ABS_FUNDING_BPS_PER_PERIOD
             && f.period_ms > 0
-            && f.next_settlement_ms >= now_ms)
+            && f.next_settlement_ms > 0)
         {
             return None;
+        }
+        // Bridge the brief top-of-hour refresh window (<= 2s while the HH:00:00.250 poll completes)
+        // by advancing `next_settlement_ms` by one period; fail closed to `None` beyond 2s.
+        if f.next_settlement_ms < now_ms {
+            let overdue_ms = now_ms.saturating_sub(f.next_settlement_ms);
+            if overdue_ms > SETTLEMENT_ROLLOVER_GRACE_MS {
+                return None;
+            }
+            f.next_settlement_ms = f.next_settlement_ms.checked_add(f.period_ms)?;
+            if f.next_settlement_ms < now_ms {
+                return None;
+            }
         }
         Some(f)
     }
@@ -196,6 +214,36 @@ pub(crate) fn next_top_of_hour_ms(now_ms: u64) -> Option<u64> {
     (now_ms / HOUR_MS).checked_add(1)?.checked_mul(HOUR_MS)
 }
 
+/// Schedule the next background poll delay: honors exponential backoff on errors/429s, and when
+/// healthy aligns wakes shortly after `HH:00:00.250` so hourly funding never drops across rollover.
+pub(crate) fn next_poll_delay(now_ms: u64, backoff_ms: u64) -> Duration {
+    if backoff_ms > 0 {
+        return Duration::from_millis(backoff_ms);
+    }
+    let base_ms = META_POLL_INTERVAL.as_millis() as u64;
+    if let Some(next_hour_ms) = next_top_of_hour_ms(now_ms) {
+        let target_ms = next_hour_ms.saturating_add(TOP_OF_HOUR_POLL_LEAD_MS);
+        let until_hour_ms = target_ms.saturating_sub(now_ms);
+        if until_hour_ms > 0 && until_hour_ms < base_ms {
+            return Duration::from_millis(until_hour_ms);
+        }
+    }
+    META_POLL_INTERVAL
+}
+
+fn next_backoff_ms(prev_ms: u64) -> u64 {
+    if prev_ms == 0 {
+        META_BACKOFF_BASE_MS
+    } else {
+        prev_ms.saturating_mul(2).min(META_BACKOFF_CAP_MS)
+    }
+}
+
+fn is_rate_limit_err(err: &anyhow::Error) -> bool {
+    let category = super::super::verification_error(err);
+    super::super::looks_like_rate_limit(&category)
+}
+
 fn parse_strict_positive_decimal(raw: Option<&str>) -> Option<Decimal> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -223,17 +271,15 @@ fn normalize_arcus_next_funding_ms(raw: Option<i64>, fallback_now_ms: u64) -> Op
     }
 }
 
-/// Build an immutable market-meta snapshot from Hyperliquid `metaAndAssetCtxs` (`PerpMarket`).
-/// Duplicate market names fail closed (omitted).
-pub(crate) fn build_hl_meta_map(
-    markets: &[HlMarket],
+fn build_hl_meta_map_from_iter<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Decimal, Decimal)>,
     observed_at_ms: u64,
 ) -> BTreeMap<String, CachedLegMeta> {
     let mut out = BTreeMap::new();
     let mut dupes = HashSet::new();
     let next_settle = next_top_of_hour_ms(observed_at_ms);
-    for m in markets {
-        let key = m.asset.name.clone();
+    for (name, oracle_price, hourly_funding) in entries {
+        let key = name.to_owned();
         if dupes.contains(&key) {
             continue;
         }
@@ -243,7 +289,7 @@ pub(crate) fn build_hl_meta_map(
             continue;
         }
         let funding = next_settle.and_then(|ns| {
-            let bps = m.hourly_funding.to_f64()? * 10_000.0;
+            let bps = hourly_funding.to_f64()? * 10_000.0;
             (bps.is_finite() && bps.abs() <= MAX_ABS_FUNDING_BPS_PER_PERIOD).then_some(
                 VenueLegFundingSample {
                     rate_bps_per_period: bps,
@@ -253,7 +299,7 @@ pub(crate) fn build_hl_meta_map(
                 },
             )
         });
-        let oracle_px = (m.oracle_price > Decimal::ZERO).then_some(m.oracle_price);
+        let oracle_px = (oracle_price > Decimal::ZERO).then_some(oracle_price);
         out.insert(
             key,
             CachedLegMeta {
@@ -265,6 +311,32 @@ pub(crate) fn build_hl_meta_map(
         );
     }
     out
+}
+
+/// Build an immutable market-meta snapshot from Hyperliquid `metaAndAssetCtxs` (`PerpMarket`).
+/// Duplicate market names fail closed (omitted).
+pub(crate) fn build_hl_meta_map(
+    markets: &[HlMarket],
+    observed_at_ms: u64,
+) -> BTreeMap<String, CachedLegMeta> {
+    build_hl_meta_map_from_iter(
+        markets
+            .iter()
+            .map(|m| (m.asset.name.as_str(), m.oracle_price, m.hourly_funding)),
+        observed_at_ms,
+    )
+}
+
+pub(crate) fn build_hl_context_meta_map(
+    contexts: &[HlAssetContextMeta],
+    observed_at_ms: u64,
+) -> BTreeMap<String, CachedLegMeta> {
+    build_hl_meta_map_from_iter(
+        contexts
+            .iter()
+            .map(|c| (c.name.as_str(), c.oracle_price, c.hourly_funding)),
+        observed_at_ms,
+    )
 }
 
 /// Build an immutable market-meta snapshot from Arcus `GET /v1/markets`.
@@ -408,34 +480,33 @@ type RegistryKey = (&'static str, String, String);
 
 struct RegistryEntry {
     store: VenueMetaStore,
-    poller_started: bool,
+    poller: Option<tokio::task::JoinHandle<()>>,
 }
 
 static META_REGISTRY: OnceLock<StdMutex<BTreeMap<RegistryKey, RegistryEntry>>> = OnceLock::new();
 
-fn registry_get_or_init(
-    key: RegistryKey,
-    start_poller: bool,
-) -> (VenueMetaStore, Option<tokio::runtime::Handle>) {
-    let runtime = if start_poller {
-        tokio::runtime::Handle::try_current().ok()
-    } else {
-        None
-    };
+fn registry_get_or_init<F>(key: RegistryKey, start_poller: bool, spawn_poller: F) -> VenueMetaStore
+where
+    F: FnOnce(&tokio::runtime::Handle, VenueMetaStore) -> tokio::task::JoinHandle<()>,
+{
+    let runtime = start_poller
+        .then(|| tokio::runtime::Handle::try_current().ok())
+        .flatten();
     let reg = META_REGISTRY.get_or_init(|| StdMutex::new(BTreeMap::new()));
     let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
     let entry = g.entry(key).or_insert_with(|| RegistryEntry {
         store: VenueMetaStore::new(),
-        poller_started: false,
+        poller: None,
     });
-    let spawn_handle = match runtime {
-        Some(h) if !entry.poller_started => {
-            entry.poller_started = true;
-            Some(h)
-        }
-        _ => None,
-    };
-    (entry.store.clone(), spawn_handle)
+    if let Some(handle) = runtime
+        && entry
+            .poller
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    {
+        entry.poller = Some(spawn_poller(&handle, entry.store.clone()));
+    }
+    entry.store.clone()
 }
 
 /// Seed and optionally start the deduplicated background Hyperliquid market-meta poller.
@@ -448,35 +519,51 @@ pub(crate) fn hl_meta_handle(
     spawn_poller: bool,
 ) -> VenueMetaHandle {
     let key = ("hl", info.base_url().to_owned(), dex.to_owned());
-    let (store, spawn_handle) = registry_get_or_init(key, spawn_poller);
-    store.replace_if_newer(
-        build_hl_meta_map(initial_markets, initial_observed_at_ms),
-        initial_observed_at_ms,
-    );
-    if let Some(handle) = spawn_handle {
-        let poll_info = info.clone();
-        let poll_dex = dex.to_owned();
-        let poll_store = store.clone();
+    let poll_info = info.clone();
+    let poll_dex = dex.to_owned();
+    let store = registry_get_or_init(key, spawn_poller, |handle, poll_store| {
         handle.spawn(async move {
-            let mut ticker = tokio::time::interval(META_POLL_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await; // initial seed already populated synchronously
+            let mut backoff_ms = 0_u64;
             loop {
-                ticker.tick().await;
+                let sleep_for = next_poll_delay(SystemClock.now_unix_ms(), backoff_ms);
+                tokio::time::sleep(sleep_for).await;
+                let ts = SystemClock.now_unix_ms();
                 if crate::order_budget::rest_load::shared_venue_cooldown_until_ms("hyperliquid")
-                    > SystemClock.now_unix_ms()
+                    > ts
+                    || crate::order_budget::rest_load::hl_wait_ms_for_budget(
+                        HL_META_POLL_WEIGHT,
+                        HL_META_POLL_BUDGET_CAP,
+                    ) > 0
                 {
                     continue;
                 }
                 let dex_opt = (!poll_dex.is_empty()).then_some(poll_dex.as_str());
-                if let Ok(Ok(mkts)) = super::watch_quota(poll_info.perpetual_markets(dex_opt)).await
-                {
-                    let ts = SystemClock.now_unix_ms();
-                    poll_store.replace_if_newer(build_hl_meta_map(&mkts, ts), ts);
+                match poll_info.asset_contexts(dex_opt).await {
+                    Ok(ctxs) => {
+                        backoff_ms = 0;
+                        let done_ms = SystemClock.now_unix_ms();
+                        poll_store
+                            .replace_if_newer(build_hl_context_meta_map(&ctxs, done_ms), done_ms);
+                    }
+                    Err(err) if is_rate_limit_err(&err) => {
+                        backoff_ms = next_backoff_ms(backoff_ms);
+                        let until = SystemClock.now_unix_ms().saturating_add(backoff_ms);
+                        crate::order_budget::rest_load::record_venue_cooldown_by_name(
+                            "hyperliquid",
+                            until,
+                        );
+                    }
+                    Err(_) => {
+                        backoff_ms = next_backoff_ms(backoff_ms);
+                    }
                 }
             }
-        });
-    }
+        })
+    });
+    store.replace_if_newer(
+        build_hl_meta_map(initial_markets, initial_observed_at_ms),
+        initial_observed_at_ms,
+    );
     let source_id = if dex.is_empty() {
         "hyperliquid".to_owned()
     } else {
@@ -494,60 +581,77 @@ pub(crate) fn arcus_meta_handle(
     spawn_poller: bool,
 ) -> VenueMetaHandle {
     let key = ("arcus", info.base_url().to_owned(), String::new());
-    let (store, spawn_handle) = registry_get_or_init(key, spawn_poller);
+    let poll_info = info.clone();
+    let store = registry_get_or_init(key, spawn_poller, |handle, poll_store| {
+        handle.spawn(async move {
+            let mut backoff_ms = 0_u64;
+            loop {
+                let sleep_for = next_poll_delay(SystemClock.now_unix_ms(), backoff_ms);
+                tokio::time::sleep(sleep_for).await;
+                let ts = SystemClock.now_unix_ms();
+                if crate::order_budget::rest_load::shared_venue_cooldown_until_ms("arcus") > ts {
+                    continue;
+                }
+                match poll_info.markets().await {
+                    Ok(mkts) => {
+                        backoff_ms = 0;
+                        let done_ms = SystemClock.now_unix_ms();
+                        poll_store.replace_if_newer(build_arcus_meta_map(&mkts, done_ms), done_ms);
+                    }
+                    Err(err) if is_rate_limit_err(&err) => {
+                        backoff_ms = next_backoff_ms(backoff_ms);
+                        let until = SystemClock.now_unix_ms().saturating_add(backoff_ms);
+                        crate::order_budget::rest_load::record_venue_cooldown_by_name(
+                            "arcus", until,
+                        );
+                    }
+                    Err(_) => {
+                        backoff_ms = next_backoff_ms(backoff_ms);
+                    }
+                }
+            }
+        })
+    });
     store.replace_if_newer(
         build_arcus_meta_map(initial_markets, initial_observed_at_ms),
         initial_observed_at_ms,
     );
-    if let Some(handle) = spawn_handle {
-        let poll_info = info.clone();
-        let poll_store = store.clone();
-        handle.spawn(async move {
-            let mut ticker = tokio::time::interval(META_POLL_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                if crate::order_budget::rest_load::shared_venue_cooldown_until_ms("arcus")
-                    > SystemClock.now_unix_ms()
-                {
-                    continue;
-                }
-                if let Ok(Ok(mkts)) = super::watch_quota(poll_info.markets()).await {
-                    let ts = SystemClock.now_unix_ms();
-                    poll_store.replace_if_newer(build_arcus_meta_map(&mkts, ts), ts);
-                }
-            }
-        });
-    }
     VenueMetaHandle::new(store, market, "arcus")
 }
 
-/// Initialize and optionally start the deduplicated background Lighter funding-rate poller.
+/// Initialize, optionally seed, and start the deduplicated background Lighter funding-rate poller.
 pub(crate) fn lighter_meta_handle(
     http: &reqwest::Client,
     base_url: &str,
     domain_label: &str,
     market_id: i64,
+    initial_seed: Option<(BTreeMap<String, CachedLegMeta>, u64)>,
     spawn_poller: bool,
 ) -> VenueMetaHandle {
     let key = ("lighter", base_url.to_owned(), domain_label.to_owned());
-    let (store, spawn_handle) = registry_get_or_init(key, spawn_poller);
-    if let Some(handle) = spawn_handle {
-        let poll_http = http.clone();
-        let poll_url = base_url.to_owned();
-        let poll_store = store.clone();
+    let poll_http = http.clone();
+    let poll_url = base_url.to_owned();
+    let store = registry_get_or_init(key, spawn_poller, |handle, poll_store| {
         handle.spawn(async move {
-            let mut ticker = tokio::time::interval(META_POLL_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut backoff_ms = 0_u64;
             loop {
-                ticker.tick().await;
+                let sleep_for = next_poll_delay(SystemClock.now_unix_ms(), backoff_ms);
+                tokio::time::sleep(sleep_for).await;
                 let ts = SystemClock.now_unix_ms();
-                if let Ok(map) = fetch_lighter_funding_map(&poll_http, &poll_url, ts).await {
-                    poll_store.replace_if_newer(map, ts);
+                match fetch_lighter_funding_map(&poll_http, &poll_url, ts).await {
+                    Ok(map) => {
+                        backoff_ms = 0;
+                        poll_store.replace_if_newer(map, ts);
+                    }
+                    Err(_) => {
+                        backoff_ms = next_backoff_ms(backoff_ms);
+                    }
                 }
             }
-        });
+        })
+    });
+    if let Some((map, observed_ms)) = initial_seed {
+        store.replace_if_newer(map, observed_ms);
     }
     VenueMetaHandle::new(
         store,

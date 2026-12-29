@@ -363,6 +363,7 @@ async fn single_oracle_mode_catches_hedge_divergence_and_inter_oracle_conflict()
         matches!(div_h, PairStepOutcome::Hold { ref reason } if reason == "oracle_divergence_reduce_only"),
         "expected hedge divergence block, got {div_h:?}"
     );
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 1);
 
     // Case B: Books agree near 100.20, but primary oracle (100.00) and hedge oracle (100.40)
     // conflict by 40 bp (> 25 bp) -> MUST NOT mask conflict by blindly averaging to 100.20!
@@ -386,6 +387,7 @@ async fn single_oracle_mode_catches_hedge_divergence_and_inter_oracle_conflict()
         matches!(conflict, PairStepOutcome::Hold { ref reason } if reason == "oracle_divergence_reduce_only"),
         "expected inter-oracle conflict block, got {conflict:?}"
     );
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 2);
 
     // Case C: Missing both oracles with require_reference_oracle_for_entry=true -> fails closed.
     let t2 = t1 + 100;
@@ -398,6 +400,131 @@ async fn single_oracle_mode_catches_hedge_divergence_and_inter_oracle_conflict()
         matches!(missing, PairStepOutcome::Hold { ref reason } if reason == "oracle_missing_reduce_only"),
         "expected oracle_missing_reduce_only, got {missing:?}"
     );
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 3);
+
+    // Case D: Future-skewed oracle receipt fails closed and increments oracle_blocked_entries.
+    let t3 = t2 + 100;
+    p.set_book(mk_book(t3, "100.08", "100.10"));
+    h.set_book(mk_book(t3, "100.30", "100.32"));
+    p.set_oracle_sample(Some(ReferenceOracleSample {
+        source_id: "hyperliquid:xyz".into(),
+        price: dec("100.10"),
+        source_ms: t3 + 5_000,
+        receipt_ms: t3 + 5_000,
+    }));
+    let invalid = coord.step(t3, None, SessionRegime::UsRth).await.unwrap();
+    assert!(
+        matches!(invalid, PairStepOutcome::Hold { ref reason } if reason == "oracle_invalid_reduce_only"),
+        "expected oracle_invalid_reduce_only, got {invalid:?}"
+    );
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 4);
+}
+
+#[tokio::test]
+async fn fx_block_takes_precedence_over_oracle_and_multi_oracle_guards_hedge_mid() {
+    let mut cfg: PairBasisConfig = test_support::test_cfg(
+        "arcus_xyz_fx_vs_oracle",
+        mk_spec(VenueKind::Arcus, "NVDA-USD", "USDG"),
+        mk_spec(VenueKind::TradeXyz, "xyz:NVDA", "USDC"),
+    );
+    cfg.max_order_usd = 50.0;
+    cfg.cross_stablecoin_max_depeg_bps = 30.0;
+    cfg.market_meta.max_oracle_divergence_bps = 25.0;
+    cfg.market_meta.multi_oracle = Some(MultiOraclePolicy {
+        min_sources: 2,
+        max_oracle_age_ms: 5_000,
+        max_future_skew_ms: 2_000,
+        max_inter_source_spread_bps: 15.0,
+    });
+    cfg.validate().unwrap();
+
+    let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+    let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+    let mut coord =
+        PairBasisCoordinator::new(cfg.clone(), p.clone(), h.clone(), 400.0, 20_000, None).unwrap();
+    let t0 = 1_700_000_000_000_u64;
+
+    // 1. Unit invariant: untrusted FX omits primary oracle instead of scaling it by 1:1.
+    let raw_p = ReferenceOracleSample {
+        source_id: "arcus".into(),
+        price: dec("100.25"),
+        source_ms: t0 - 100,
+        receipt_ms: t0 - 100,
+    };
+    let raw_h = ReferenceOracleSample {
+        source_id: "hyperliquid:xyz".into(),
+        price: dec("100.00"),
+        source_ms: t0 - 100,
+        receipt_ms: t0 - 100,
+    };
+    let untrusted = resolve_pair_oracle_inputs(
+        Some(raw_p.clone()),
+        Some(raw_h.clone()),
+        Decimal::ONE,
+        true,
+        &mk_book(t0, "99.99", "100.01"),
+        &mk_book(t0, "100.24", "100.26"),
+        t0,
+        cfg.max_venue_clock_skew_ms,
+        &cfg.market_meta,
+    );
+    assert_eq!(untrusted.reference_oracles.len(), 1);
+    assert_eq!(
+        untrusted.reference_oracles[0].source_id,
+        "hedge:hyperliquid:xyz"
+    );
+
+    // 2. Missing FX with active multi_oracle MUST preserve FX block + fx_blocks without tripping
+    //    multi_oracle_consensus_failed or incrementing oracle_blocked_entries.
+    p.set_book(mk_book(t0, "99.99", "100.01"));
+    h.set_book(mk_book(t0, "100.24", "100.26"));
+    p.set_oracle_sample(Some(raw_p));
+    h.set_oracle_sample(Some(raw_h));
+    let no_fx = coord.step(t0, None, SessionRegime::UsRth).await.unwrap();
+    assert!(
+        matches!(no_fx, PairStepOutcome::Hold { ref reason } if reason.contains("fx")),
+        "expected FX hold reason when FX is missing, got {no_fx:?}"
+    );
+    assert_eq!(coord.metrics().fx_blocks, 1);
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 0);
+
+    // 3. Depegged FX (-100 bp > 30 bp) MUST also increment fx_blocks and NOT oracle_blocked_entries.
+    let t1 = t0 + 100;
+    p.set_book(mk_book(t1, "99.99", "100.01"));
+    h.set_book(mk_book(t1, "100.24", "100.26"));
+    let depeg = coord
+        .step(
+            t1,
+            Some(FxQuote::new(0.9900, 1.0, t1)),
+            SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(depeg, PairStepOutcome::Hold { ref reason } if reason.contains("depeg")),
+        "expected FX depeg reason, got {depeg:?}"
+    );
+    assert_eq!(coord.metrics().fx_blocks, 2);
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 0);
+
+    // 4. With valid FX + valid multi-oracle consensus (~100.00), diverged hedge_mid (100.50, +50bp)
+    //    MUST still be caught by multi_oracle dual-leg check and increment oracle_blocked_entries.
+    let t2 = t1 + 100;
+    p.set_book(mk_book(t2, "100.24", "100.26")); // * 0.9975 = ~100.00 USDC
+    h.set_book(mk_book(t2, "100.49", "100.51")); // +50 bp above 100.00 consensus
+    let div_multi = coord
+        .step(
+            t2,
+            Some(FxQuote::new(0.9975, 1.0, t2)),
+            SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(div_multi, PairStepOutcome::Hold { ref reason } if reason == "oracle_divergence_reduce_only"),
+        "expected multi_oracle hedge divergence block, got {div_multi:?}"
+    );
+    assert_eq!(coord.core().counters.oracle_blocked_entries, 1);
 }
 
 #[test]

@@ -1,9 +1,21 @@
 //! Hyperliquid L1 `agentSetAbstraction` action (`i` = disabled/Standard, `u` = unifiedAccount, `p` = portfolioMargin).
 
+use super::model::{AssetContext, PerpMeta};
 use super::{HyperliquidInfo, HyperliquidTrading, SubmissionError};
 use anyhow::{Result, bail, ensure};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::str::FromStr;
+
+/// Lightweight funding + oracle metadata parsed directly from `metaAndAssetCtxs` without
+/// querying `perpDexs` (saves 20 REST weight per HIP-3 refresh and omits `asset_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HlAssetContextMeta {
+    pub(crate) name: String,
+    pub(crate) oracle_price: Decimal,
+    pub(crate) hourly_funding: Decimal,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HyperliquidAbstractionMode {
@@ -109,6 +121,52 @@ impl UpdateIsolatedMarginAction {
 }
 
 impl HyperliquidInfo {
+    /// Fetch per-market funding + oracle context via `metaAndAssetCtxs` alone (weight 20; no
+    /// `perpDexs` lookup) for non-trading metadata refreshers.
+    pub(crate) async fn asset_contexts(
+        &self,
+        dex: Option<&str>,
+    ) -> Result<Vec<HlAssetContextMeta>> {
+        let dex = dex.unwrap_or("");
+        let (meta, contexts): (PerpMeta, Vec<AssetContext>) = self
+            .info(serde_json::json!({"type": "metaAndAssetCtxs", "dex": dex}))
+            .await?;
+        ensure!(
+            meta.universe.len() == contexts.len(),
+            "Hyperliquid metaAndAssetCtxs length mismatch"
+        );
+        let mut out = Vec::with_capacity(meta.universe.len());
+        for (asset, ctx) in meta.universe.into_iter().zip(contexts) {
+            ensure!(
+                !asset.name.is_empty(),
+                "Hyperliquid asset name must not be empty"
+            );
+            ensure!(
+                if dex.is_empty() {
+                    !asset.name.contains(':')
+                } else {
+                    asset
+                        .name
+                        .strip_prefix(dex)
+                        .is_some_and(|suffix| suffix.starts_with(':') && suffix.len() > 1)
+                },
+                "Hyperliquid asset name does not match requested dex namespace"
+            );
+            let oracle_price = Decimal::from_str(ctx.oracle_px.trim())?;
+            let hourly_funding = Decimal::from_str(ctx.funding.trim())?;
+            ensure!(
+                oracle_price > Decimal::ZERO,
+                "Hyperliquid oracle price must be positive"
+            );
+            out.push(HlAssetContextMeta {
+                name: asset.name,
+                oracle_price,
+                hourly_funding,
+            });
+        }
+        Ok(out)
+    }
+
     /// Read the configured leverage even for a flat account. HIP-3 coins include the DEX prefix.
     pub(crate) async fn isolated_leverage(&self, account: &str, coin: &str) -> Result<u32> {
         #[derive(Deserialize)]

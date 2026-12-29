@@ -1,4 +1,5 @@
 use super::super::hl::HyperliquidLivePort;
+use super::super::lighter::LighterLivePort;
 use super::super::verification::tests::mock_exchange;
 use super::*;
 use crate::exchanges::hyperliquid::{HyperliquidInfo, Network as HlNetwork};
@@ -135,8 +136,13 @@ fn meta_store_enforces_monotonic_anti_rollback_race_clamp_and_nonblocking_try_lo
     assert!(handle.try_read_oracle(t2 - 1_500).is_none());
     assert!(handle.try_read_funding(t2 - 1_500).is_none());
 
-    // Past next_settlement_ms fails closed to None.
-    assert!(handle.try_read_funding(t2 + 1_000_001).is_none());
+    // Brief post-settlement rollover grace (<= 2_000ms) advances next_settlement_ms by 1 period;
+    // past 2_000ms fails closed to None.
+    let grace = handle
+        .try_read_funding(t2 + 1_000_500)
+        .expect("within 2s top-of-hour rollover grace");
+    assert_eq!(grace.next_settlement_ms, t2 + 1_000_000 + HOUR_MS);
+    assert!(handle.try_read_funding(t2 + 1_002_001).is_none());
 
     // Contended lock NEVER blocks: returns None immediately.
     let _hold = store.inner.lock().unwrap();
@@ -232,4 +238,143 @@ async fn lighter_funding_rates_parser_converts_8h_to_hourly_filters_venue_and_dr
     assert!((m13.funding.unwrap().rate_bps_per_period + 2.0).abs() < 1e-9);
     // Duplicate market_id 14 omitted fail-closed.
     assert!(!map.contains_key("14"));
+}
+
+#[tokio::test]
+async fn top_of_hour_poll_alignment_and_registry_poller_respawn() {
+    // 11:59:50.000 -> wakes at 12:00:00.250 (10_250ms), NOT 15_000ms.
+    let ten_sec_before_hour = HOUR_MS * 500_000 - 10_000;
+    assert_eq!(
+        next_poll_delay(ten_sec_before_hour, 0),
+        Duration::from_millis(10_250)
+    );
+    // Active 429 backoff always wins over top-of-hour alignment.
+    assert_eq!(
+        next_poll_delay(ten_sec_before_hour, 30_000),
+        Duration::from_millis(30_000)
+    );
+    // Right after HH:00:00.250 returns to normal 15s cadence.
+    assert_eq!(
+        next_poll_delay(HOUR_MS * 500_000 + 250, 0),
+        META_POLL_INTERVAL
+    );
+
+    // Registry respawns poller after prior JoinHandle finishes (e.g. runtime drop or task exit).
+    let key = (
+        "test_respawn",
+        "http://127.0.0.1:0/respawn".to_owned(),
+        String::new(),
+    );
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let s1 = Arc::clone(&spawns);
+    let _ = registry_get_or_init(key.clone(), true, move |handle, _| {
+        s1.fetch_add(1, Ordering::SeqCst);
+        handle.spawn(async {})
+    });
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let s2 = Arc::clone(&spawns);
+    let _ = registry_get_or_init(key.clone(), true, move |handle, _| {
+        s2.fetch_add(1, Ordering::SeqCst);
+        handle.spawn(async { tokio::time::sleep(Duration::from_secs(60)).await })
+    });
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    // Live poller is NOT duplicated on subsequent call.
+    let s3 = Arc::clone(&spawns);
+    let _ = registry_get_or_init(key.clone(), true, move |handle, _| {
+        s3.fetch_add(1, Ordering::SeqCst);
+        handle.spawn(async {})
+    });
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    if let Some(reg) = META_REGISTRY.get()
+        && let Ok(mut g) = reg.lock()
+        && let Some(entry) = g.remove(&key)
+        && let Some(h) = entry.poller
+    {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn hl_asset_contexts_omits_perp_dexs_and_lighter_connect_seeds_custom_url() {
+    let perp_dex_calls = Arc::new(AtomicUsize::new(0));
+    let ctx_calls = Arc::new(AtomicUsize::new(0));
+    let pd = Arc::clone(&perp_dex_calls);
+    let cc = Arc::clone(&ctx_calls);
+    let hl_url = mock_exchange(move |_path, body| match body["type"].as_str() {
+        Some("perpDexs") => {
+            pd.fetch_add(1, Ordering::SeqCst);
+            json!([null, {"name": "xyz"}])
+        }
+        Some("metaAndAssetCtxs") => {
+            cc.fetch_add(1, Ordering::SeqCst);
+            json!([
+                {"universe": [{"name": "xyz:NVDA", "szDecimals": 2, "maxLeverage": 10}]},
+                [{"funding": "0.0003", "markPx": "152.10", "oraclePx": "152.00", "openInterest": "500"}]
+            ])
+        }
+        _ => json!({}),
+    })
+    .await;
+
+    let info = HyperliquidInfo::new(HlNetwork::Testnet)
+        .unwrap()
+        .with_test_url(hl_url);
+    let ctxs = info.asset_contexts(Some("xyz")).await.unwrap();
+    assert_eq!(perp_dex_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctxs.len(), 1);
+    assert_eq!(ctxs[0].name, "xyz:NVDA");
+    assert_eq!(ctxs[0].oracle_price, Decimal::new(15200, 2));
+
+    // LighterLivePort::connect with custom LIGHTER_API_URL seeds funding synchronously AND
+    // registers a live background poller (no longer disabled when base_url != default_url).
+    let lighter_url = mock_exchange(|path, _| match path {
+        "/api/v1/funding-rates" => json!({
+            "code": 200,
+            "funding_rates": [{"exchange": "lighter", "market_id": 11, "rate": "0.0008"}]
+        }),
+        _ => json!({"code": 200}),
+    })
+    .await;
+    let spec: VenueMarketSpec = serde_json::from_value(json!({
+        "venue": "lighter",
+        "market": "11",
+        "maker_fee_bps": 0.0,
+        "taker_fee_bps": 0.0
+    }))
+    .unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("LIGHTER_API_URL".to_owned(), lighter_url.clone());
+    env.insert("LIGHTER_ACCOUNT_INDEX".to_owned(), "42".to_owned());
+    let port = LighterLivePort::connect(spec, &env, None, 250, false)
+        .await
+        .unwrap();
+    let now_ms = SystemClock.now_unix_ms();
+    let f = port
+        .try_read_funding_sample(now_ms)
+        .expect("Lighter connect must synchronously seed funding on custom URL");
+    assert!((f.rate_bps_per_period - 1.0).abs() < 1e-9);
+    let key = ("lighter", lighter_url, "core".to_owned());
+    let poller_alive = META_REGISTRY
+        .get()
+        .and_then(|reg| reg.lock().ok())
+        .and_then(|g| {
+            g.get(&key)
+                .and_then(|e| e.poller.as_ref().map(|h| !h.is_finished()))
+        })
+        .unwrap_or(false);
+    assert!(
+        poller_alive,
+        "custom LIGHTER_API_URL must still spawn poller"
+    );
+    if let Some(reg) = META_REGISTRY.get()
+        && let Ok(mut g) = reg.lock()
+        && let Some(entry) = g.remove(&key)
+        && let Some(h) = entry.poller
+    {
+        h.abort();
+    }
 }

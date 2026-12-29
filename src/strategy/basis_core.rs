@@ -12,10 +12,12 @@ use crate::strategy::kalman_basis::{
     KalmanBasisConfig, KalmanBasisFilter, KalmanBasisSnapshot, MakerEntrySide, SessionRegime,
 };
 use crate::strategy::tail_risk::{
-    AdlDeltaAction, AdlDeltaBreakerConfig, NetDeltaSnapshot, PairedLeg, evaluate_adl_delta_breaker,
+    AdlDeltaAction, AdlDeltaBreakerConfig, NetDeltaSnapshot, PairedLeg, TailRiskAction,
+    evaluate_adl_delta_breaker,
 };
 use crate::strategy::venue_guards::{
     MultiOraclePolicy, ReferenceOracleSample, evaluate_multi_source_oracle_median,
+    evaluate_reference_oracle_divergence_bps,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Timelike, Weekday};
@@ -893,6 +895,9 @@ pub struct BasisMarketContext<'a> {
     pub session_regime_override: Option<SessionRegime>,
     /// External entry gate that clears entry persistence while leaving risk reductions available.
     pub entry_block_reason: Option<&'static str>,
+    /// External oracle gate (dual-leg divergence, inter-oracle conflict, or invalid oracle clock)
+    /// that clears entry persistence and increments `counters.oracle_blocked_entries`.
+    pub oracle_entry_block_reason: Option<&'static str>,
     /// Quote-admission gate (e.g. time regression, same-ms conflict, or duplicate original-receipt
     /// expiry) that short-circuits new entries and non-timeout refresh checks while preserving
     /// Priority 0/1 emergency reductions and timeout exits.
@@ -1808,45 +1813,59 @@ impl BasisCoreEngine {
             (1.0, eff_slippage_bps)
         };
 
-        let effective_oracle_px = if let Some(ref policy) = self.config.multi_oracle {
-            let samples = ctx.reference_oracles.unwrap_or(&[]);
-            match evaluate_multi_source_oracle_median(now_ms, samples, policy) {
-                Ok(consensus) => Some(consensus.median_price),
-                Err(_) => {
-                    self.reset_persist();
-                    self.counters.oracle_blocked_entries += 1;
-                    return BasisCoreAction::Hold {
-                        reason: "multi_oracle_consensus_failed",
-                    };
-                }
-            }
-        } else {
-            reference_oracle_px
-        };
-
-        match effective_oracle_px {
-            Some(oracle_px) => {
-                if !crate::strategy::pair_basis::market_meta::books_within_oracle_divergence(
-                    primary,
-                    hedge,
-                    oracle_px,
-                    self.config.max_oracle_divergence_bps,
-                ) {
-                    self.reset_persist();
-                    self.counters.oracle_blocked_entries += 1;
-                    return BasisCoreAction::Hold {
-                        reason: "oracle_divergence_reduce_only",
-                    };
-                }
-            }
-            None if self.config.require_reference_oracle_for_entry => {
+        let outer_entry_blocked = matches!(
+            ctx.entry_block_reason,
+            Some("cross_stablecoin_fx_blocked" | "pending_position_confirmation")
+        );
+        if !outer_entry_blocked {
+            if let Some(reason) = ctx.oracle_entry_block_reason {
                 self.reset_persist();
                 self.counters.oracle_blocked_entries += 1;
-                return BasisCoreAction::Hold {
-                    reason: "oracle_missing_reduce_only",
-                };
+                return BasisCoreAction::Hold { reason };
             }
-            None => {}
+            let effective_oracle_px = if let Some(ref policy) = self.config.multi_oracle {
+                let samples = ctx.reference_oracles.unwrap_or(&[]);
+                match evaluate_multi_source_oracle_median(now_ms, samples, policy) {
+                    Ok(consensus) => Some(consensus.median_price),
+                    Err(_) => {
+                        self.reset_persist();
+                        self.counters.oracle_blocked_entries += 1;
+                        return BasisCoreAction::Hold {
+                            reason: "multi_oracle_consensus_failed",
+                        };
+                    }
+                }
+            } else {
+                reference_oracle_px
+            };
+
+            match effective_oracle_px {
+                Some(oracle_px) => {
+                    let pair_ref = (primary.bid_px + primary.ask_px) * Decimal::new(5, 1);
+                    if !matches!(
+                        evaluate_reference_oracle_divergence_bps(
+                            pair_ref,
+                            oracle_px,
+                            self.config.max_oracle_divergence_bps,
+                        ),
+                        Ok((_, TailRiskAction::Normal))
+                    ) {
+                        self.reset_persist();
+                        self.counters.oracle_blocked_entries += 1;
+                        return BasisCoreAction::Hold {
+                            reason: "oracle_divergence_reduce_only",
+                        };
+                    }
+                }
+                None if self.config.require_reference_oracle_for_entry => {
+                    self.reset_persist();
+                    self.counters.oracle_blocked_entries += 1;
+                    return BasisCoreAction::Hold {
+                        reason: "oracle_missing_reduce_only",
+                    };
+                }
+                None => {}
+            }
         }
 
         let min_entry_usd = self.constraints.min_entry_notional_usd();

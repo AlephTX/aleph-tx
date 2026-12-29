@@ -74,7 +74,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &self,
         now_ms: u64,
         primary_price_scale: Decimal,
-        corrupt_fx_fallback: bool,
+        primary_fx_untrusted: bool,
         eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
     ) -> super::market_meta::ResolvedPairOracles {
@@ -82,7 +82,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.primary.try_read_oracle_sample(now_ms),
             self.hedge.try_read_oracle_sample(now_ms),
             primary_price_scale,
-            corrupt_fx_fallback,
+            primary_fx_untrusted,
             eval_primary,
             hedge_book,
             now_ms,

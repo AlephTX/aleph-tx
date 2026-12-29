@@ -513,11 +513,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let fx_block_reason = fx_entry_blocked_reason
             .as_ref()
             .map(|_| FX_ENTRY_HOLD_REASON);
+        let primary_fx_untrusted = corrupt_fx_fallback || fx_entry_blocked_reason.is_some();
         let funding_clock = self.venue_funding_sample(now_ms);
         let oracle_inputs = self.venue_oracle_inputs(
             now_ms,
             primary_price_scale,
-            corrupt_fx_fallback,
+            primary_fx_untrusted,
             &eval_primary,
             &hedge_book,
         );
@@ -528,9 +529,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let entry_block_reason = if self.has_pending_position_confirmation() {
             Some("pending_position_confirmation")
         } else {
-            fx_block_reason
-                .or(oracle_inputs.oracle_entry_block_reason)
-                .or(missing_funding_block)
+            fx_block_reason.or(missing_funding_block)
         };
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
@@ -552,6 +551,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 reference_oracles: (!oracle_inputs.reference_oracles.is_empty())
                     .then_some(oracle_inputs.reference_oracles.as_slice()),
                 entry_block_reason,
+                oracle_entry_block_reason: oracle_inputs.oracle_entry_block_reason,
                 quote_block_reason: admission.entry_block_reason,
                 exit_refresh_quotes_ordered: admission.exit_refresh_quotes_ordered,
                 hedge_quote_blocked: admission.hedge_quote_blocked,

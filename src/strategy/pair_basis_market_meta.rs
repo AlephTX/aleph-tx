@@ -17,7 +17,8 @@ use crate::runtime::venue_port::VenueLegFundingSample;
 use crate::strategy::basis_core::{FundingClockSample, FundingSettlementConfig, NormalizedLegBook};
 use crate::strategy::tail_risk::TailRiskAction;
 use crate::strategy::venue_guards::{
-    MultiOraclePolicy, ReferenceOracleSample, evaluate_reference_oracle_divergence_bps,
+    MultiOraclePolicy, ReferenceOracleSample, evaluate_multi_source_oracle_median,
+    evaluate_reference_oracle_divergence_bps,
 };
 use anyhow::{Result, ensure};
 use rust_decimal::Decimal;
@@ -289,18 +290,19 @@ fn prepare_oracle_sample(
 /// Resolve primary + hedge oracle feeds into hedge quote currency for [`BasisCoreEngine`].
 ///
 /// - Multiplies `primary`'s raw oracle by `primary_price_scale` (omitting `primary` whenever
-///   `corrupt_fx_fallback` is true so a broken cross-stablecoin FX fallback never fabricates a
-///   scaled oracle).
-/// - In `multi_oracle` mode, passes scaled distinct-source samples directly to `BasisCoreEngine`
-///   for strict quorum + spread consensus (`evaluate_multi_source_oracle_median`).
-/// - In single-oracle mode, requires inter-oracle consistency plus per-leg mid agreement whenever
-///   both legs publish fresh oracles, and fails closed on corrupted/future-skewed oracle clocks.
+///   `primary_fx_untrusted` is true so an unscaled `1:1` or broken cross-stablecoin FX fallback
+///   never fabricates a scaled oracle).
+/// - In `multi_oracle` mode, passes scaled distinct-source samples to `BasisCoreEngine` for
+///   strict quorum + spread consensus and verifies both `eval_primary` and `hedge_book` mids
+///   against the consensus median.
+/// - In single-oracle mode, requires inter-oracle consistency plus dual-leg mid agreement and
+///   fails closed on corrupted/future-skewed oracle clocks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_pair_oracle_inputs(
     primary_raw: Option<ReferenceOracleSample>,
     hedge_raw: Option<ReferenceOracleSample>,
     primary_price_scale: Decimal,
-    corrupt_fx_fallback: bool,
+    primary_fx_untrusted: bool,
     eval_primary: &NormalizedLegBook,
     hedge_book: &NormalizedLegBook,
     now_ms: u64,
@@ -310,8 +312,9 @@ pub(crate) fn resolve_pair_oracle_inputs(
     if let Some(policy) = &meta.multi_oracle {
         let mut samples = Vec::with_capacity(2);
         let mut invalid = false;
-        if !corrupt_fx_fallback && let Some(raw) = primary_raw {
+        if !primary_fx_untrusted && let Some(raw) = primary_raw {
             if let Some(scaled) = raw.price.checked_mul(primary_price_scale)
+                && scaled > Decimal::ZERO
                 && !raw.source_id.trim().is_empty()
                 && primary_price_scale > Decimal::ZERO
             {
@@ -326,7 +329,7 @@ pub(crate) fn resolve_pair_oracle_inputs(
             }
         }
         if let Some(raw) = hedge_raw {
-            if !raw.source_id.trim().is_empty() {
+            if raw.price > Decimal::ZERO && !raw.source_id.trim().is_empty() {
                 samples.push(ReferenceOracleSample {
                     source_id: format!("hedge:{}", raw.source_id.trim()),
                     price: raw.price,
@@ -337,15 +340,28 @@ pub(crate) fn resolve_pair_oracle_inputs(
                 invalid = true;
             }
         }
-        let _ = policy;
+        let reference_oracles = if invalid { Vec::new() } else { samples };
+        let oracle_entry_block_reason = if !invalid
+            && let Ok(consensus) =
+                evaluate_multi_source_oracle_median(now_ms, &reference_oracles, policy)
+            && !books_within_oracle_divergence(
+                eval_primary,
+                hedge_book,
+                consensus.median_price,
+                meta.max_oracle_divergence_bps,
+            ) {
+            Some("oracle_divergence_reduce_only")
+        } else {
+            None
+        };
         return ResolvedPairOracles {
             reference_oracle_px: None,
-            reference_oracles: if invalid { Vec::new() } else { samples },
-            oracle_entry_block_reason: None,
+            reference_oracles,
+            oracle_entry_block_reason,
         };
     }
 
-    let p_check = if corrupt_fx_fallback {
+    let p_check = if primary_fx_untrusted {
         None
     } else {
         primary_raw.map(|r| {
@@ -422,18 +438,32 @@ pub(crate) fn resolve_pair_oracle_inputs(
                 .checked_add(h.price)
                 .and_then(|s| s.checked_div(Decimal::TWO))
                 .unwrap_or_else(|| p.price + (h.price - p.price) / Decimal::TWO);
+            let books_ok = books_within_oracle_divergence(
+                eval_primary,
+                hedge_book,
+                consensus,
+                meta.max_oracle_divergence_bps,
+            );
             ResolvedPairOracles {
                 reference_oracle_px: Some(consensus),
                 reference_oracles: vec![p, h],
-                oracle_entry_block_reason: (!(inter_ok && legs_ok))
+                oracle_entry_block_reason: (!(inter_ok && legs_ok && books_ok))
                     .then_some("oracle_divergence_reduce_only"),
             }
         }
-        (Some(only), None) | (None, Some(only)) => ResolvedPairOracles {
-            reference_oracle_px: Some(only.price),
-            reference_oracles: vec![only],
-            oracle_entry_block_reason: None,
-        },
+        (Some(only), None) | (None, Some(only)) => {
+            let books_ok = books_within_oracle_divergence(
+                eval_primary,
+                hedge_book,
+                only.price,
+                meta.max_oracle_divergence_bps,
+            );
+            ResolvedPairOracles {
+                reference_oracle_px: Some(only.price),
+                reference_oracles: vec![only],
+                oracle_entry_block_reason: (!books_ok).then_some("oracle_divergence_reduce_only"),
+            }
+        }
         (None, None) => ResolvedPairOracles {
             reference_oracle_px: None,
             reference_oracles: Vec::new(),

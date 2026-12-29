@@ -15,6 +15,7 @@ use super::{
 use crate::exchange::{OrderParams, OrderType, Side as LighterSide};
 use crate::exchanges::lighter::trading::{LighterCredentials, LighterDomain, LighterTrading};
 use crate::strategy::basis_core::NormalizedLegBook;
+use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -118,9 +119,8 @@ impl LighterLivePort {
         } else {
             (LighterDomain::CoreMainnet, "core")
         };
-        let default_url = domain.rest_url();
         let base_url = env_val(env, &["LIGHTER_API_URL"])
-            .unwrap_or(default_url)
+            .unwrap_or_else(|| domain.rest_url())
             .trim_end_matches('/')
             .to_owned();
         let http = reqwest::Client::builder()
@@ -158,12 +158,22 @@ impl LighterLivePort {
         };
         let tick_size = Decimal::new(1, 2);
         hydrate_spec_sizing(&mut spec, step_size, None);
+        let seed_ms = SystemClock.now_unix_ms();
+        let initial_seed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::meta::fetch_lighter_funding_map(&http, &base_url, seed_ms),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|map| (map, seed_ms));
         let meta = super::meta::lighter_meta_handle(
             &http,
             &base_url,
             domain_label,
             market_id,
-            base_url == default_url,
+            initial_seed,
+            true,
         );
         Ok(Self {
             spec,
