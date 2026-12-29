@@ -219,7 +219,7 @@ async fn shutdown_38_slots_one_or_all_unknown_receipts_and_expired_window() {
         &mut coords,
         None,
         || T0,
-        Instant::now() - Duration::from_secs(42),
+        Instant::now() - Duration::from_secs(82),
         None,
     )
     .await;
@@ -260,6 +260,12 @@ async fn shutdown_proof_budget_inherits_existing_cooldown_before_any_pair_write(
         assert_eq!(errs.len(), if blocked == "arcus" { 23 } else { 38 });
         for (i, (p, h)) in ports.into_iter().enumerate() {
             let clean = blocked == "arcus" && i < 15;
+            if blocked == "arcus" && i >= 15 || blocked == "entropy" && i < 15 {
+                assert_eq!((p.sim.cancel_calls(), p.sim.account_queries()), (0, 0));
+            }
+            if blocked == "entropy" {
+                assert_eq!((h.sim.cancel_calls(), h.sim.account_queries()), (0, 0));
+            }
             assert_eq!(reports[i].clean_shutdown_verified, clean);
             assert_eq!(p.sim.submitted_orders().len(), usize::from(clean));
             assert_eq!(h.sim.submitted_orders().len(), usize::from(clean));
@@ -650,7 +656,8 @@ async fn flat_shutdown_retries_final_sweep_after_initial_capped_timeout() {
         assert_eq!(errs.len(), 1);
     }
 
-    // Shared HL family cooldown: Entropy 429 blocks retrying TradeXyz timeout on the same pool.
+    // Entropy's immediate 429 precedes the first TradeXYZ poll. Even the
+    // initial TradeXYZ request (and thus the injected timeout) must be skipped.
     {
         use crate::strategy::pair_basis::test_support::{test_cfg, test_spec};
         let p_spec = test_spec(VenueKind::Entropy, "io:NVDA");
@@ -682,10 +689,16 @@ async fn flat_shutdown_retries_final_sweep_after_initial_capped_timeout() {
         assert_eq!(p_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             h_calls.load(Ordering::SeqCst),
-            1,
-            "Entropy 429 shares HL pool cooldown and must suppress TradeXyz retry"
+            0,
+            "Entropy 429 bars a later initial TradeXYZ cancel as well as its retry"
         );
         assert!(!reports[0].clean_shutdown_verified);
         assert_eq!(errs.len(), 1);
     }
 }
+
+#[path = "pair_basis_portfolio_stop_fence_tests.rs"]
+mod fences;
+
+#[path = "pair_basis_portfolio_interrupt_tests.rs"]
+mod interrupt;

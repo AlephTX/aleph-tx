@@ -7,7 +7,9 @@ pub(super) use super::same_kernel_helpers::{
 };
 use super::*;
 use crate::strategy::sequential_basis::{SequentialLeg, SequentialState};
-use crate::strategy::track02_allocator::{EdgePerQuotaAllocator, PairOpportunity};
+use crate::strategy::track02_allocator::{
+    EdgePerQuotaAllocator, PairOpportunity, QuotaAllocationContext,
+};
 
 /// Per-symbol breakdown inside [`PortfolioBasisReplayReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,19 +120,15 @@ pub(super) fn evaluate_portfolio_entry_gate(
     }
     if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state {
         let n = ctx.manifest.entries.len();
-        let used_margin: f64 = ctx
-            .sym_reserved_gross
-            .iter()
-            .enumerate()
-            .map(|(i, &g)| {
-                let mult = if ctx.sym_off_hours[i] {
-                    alloc_cfg.off_hours_imr_multiplier.max(1.0)
-                } else {
-                    1.0
-                };
-                0.5 * g * ctx.sym_imrs[i] * mult
-            })
-            .sum();
+        let sym_existing_margin = |i: usize| {
+            let mult = if ctx.sym_off_hours[i] {
+                alloc_cfg.off_hours_imr_multiplier.max(1.0)
+            } else {
+                1.0
+            };
+            0.5 * ctx.sym_reserved_gross[i] * ctx.sym_imrs[i] * mult
+        };
+        let used_margin: f64 = (0..n).map(sym_existing_margin).sum();
         let cap_margin = gross_cap.map_or(ctx.total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
         let avail_margin = (cap_margin - used_margin).max(0.0);
         let opps: Vec<PairOpportunity> = (0..n)
@@ -157,9 +155,22 @@ pub(super) fn evaluate_portfolio_entry_gate(
                 },
                 base_imr_fraction: ctx.sym_imrs[i],
                 is_off_hours: ctx.sym_off_hours[i],
+                actionable: i == ctx.sym_idx
+                    || (ctx.sym_edges_bps[i].is_finite()
+                        && ctx.sym_edges_bps[i] >= ctx.configs[i].core.entry_bp
+                        && ctx.sym_edges_bps[i] <= ctx.configs[i].core.max_entry_bp),
+                expected_api_weight: 1.0,
+                existing_symbol_margin_usd: sym_existing_margin(i),
             })
             .collect();
-        let allocs = EdgePerQuotaAllocator::new(*alloc_cfg).allocate(&opps, avail_margin);
+        let allocs = EdgePerQuotaAllocator::new(*alloc_cfg).allocate_with_context(
+            &opps,
+            avail_margin,
+            QuotaAllocationContext {
+                total_margin_budget_usd: Some(cap_margin),
+                api_weight_shadow_price_usd: 0.0,
+            },
+        );
         let target_sym = &ctx.manifest.entries[ctx.sym_idx].symbol;
         let ok = allocs
             .iter()

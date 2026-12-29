@@ -447,6 +447,7 @@ mod tests {
             side: ArcusSide::Buy,
             status: "OPEN".to_owned(),
             price: dec("100.0"),
+            cancel_reason: None,
             original_size: dec("0.2"),
             remaining_size: dec("0.2"),
             created_at: None,

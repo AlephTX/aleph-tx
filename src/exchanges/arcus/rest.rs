@@ -2,6 +2,7 @@ use super::{
     Account, ArcusInfo, ArcusSigner, CancelLease, LimitOrder, Market, ModifyOrder, Network,
     ScheduledCancelReceipt, Side, SignedRequest,
 };
+use crate::order_budget::rest_load::ArcusHttp;
 use anyhow::{Context, Result, ensure};
 use reqwest::{RequestBuilder, StatusCode};
 use rust_decimal::Decimal;
@@ -92,16 +93,30 @@ fn default_rate_limit_reason() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitPool {
-    pub used: u64,
+    /// The venue reports negative usage for bonus credits. Keep it for diagnostics.
+    pub used: i64,
     pub cap: u64,
+    /// Relative delay in milliseconds, not an exchange wall-clock timestamp.
     #[serde(default)]
     pub next_available_ms: Option<u64>,
 }
 
 impl RateLimitPool {
-    /// Remaining points in this pool (`cap.saturating_sub(used)`).
+    /// Wire values are signed int64. If usage is below capacity, the venue
+    /// cannot simultaneously report a pending drip timer, even with credits.
+    pub(crate) fn consistent(&self) -> bool {
+        let delay = self.next_available_ms.unwrap_or(0);
+        i64::try_from(self.cap)
+            .is_ok_and(|cap| i64::try_from(delay).is_ok() && (delay == 0 || self.used >= cap))
+    }
+
+    /// Never budget bonus credits, or wrap a negative wire value into a large debit.
+    pub(crate) fn charged_usage(&self) -> u64 {
+        self.used.max(0) as u64
+    }
+
     pub fn remaining(&self) -> u64 {
-        self.cap.saturating_sub(self.used)
+        self.cap.saturating_sub(self.charged_usage())
     }
 }
 
@@ -179,9 +194,46 @@ impl ArcusTrading {
         })
     }
 
+    /// Access the underlying read-only [`ArcusInfo`] HTTP client.
+    pub fn info(&self) -> &ArcusInfo {
+        &self.info
+    }
+
+    /// Trading account bound to this signer.
+    pub fn account(&self) -> &Account {
+        &self.signer.account
+    }
+
     /// Warm the dedicated order-execution HTTP/TLS connection pool before first submission.
     pub async fn warm_http(&self) -> Result<()> {
         self.info.warm_http().await
+    }
+
+    /// Sign a limit order into a WebSocket `"post"` payload for [`super::ws_codec::ArcusWsCodec`].
+    pub fn prepare_limit_ws_post(
+        &self,
+        market: &Market,
+        order: LimitOrder<'_>,
+    ) -> Result<super::ws_codec::ArcusWsSignedPost> {
+        let signed = self.signer.place_limit(market, order, self.timestamp()?)?;
+        super::ws_codec::ArcusWsSignedPost::from_signed_request(signed)
+    }
+
+    /// Sign a single-order cancel into a WebSocket `"post"` payload.
+    pub fn prepare_cancel_ws_post(
+        &self,
+        market_id: u16,
+        client_id: &str,
+        order_id: Option<&str>,
+    ) -> Result<super::ws_codec::ArcusWsSignedPost> {
+        let signed = if let Some(oid) = order_id {
+            self.signer
+                .cancel_by_order_id(market_id, oid, self.timestamp()?)?
+        } else {
+            self.signer
+                .cancel_by_client_id(market_id, client_id, self.timestamp()?)?
+        };
+        super::ws_codec::ArcusWsSignedPost::from_signed_request(signed)
     }
 
     pub async fn place_limit(
@@ -330,10 +382,8 @@ impl ArcusTrading {
             .schedule_cancel(market_id, deadline_us, self.timestamp()?)?;
         let path = request.path;
         let uncertain = |message| ExecutionError::Uncertain { path, message };
-        if self.info.base_url.starts_with("https://") {
-            crate::order_budget::rest_load::arcus_action(path);
-        }
-        let response = self
+        let mut attempt = ArcusHttp::post(self.info.base_url.starts_with("https://"), path);
+        let builder = self
             .info
             .client
             .post(format!("{}{path}", self.info.base_url))
@@ -341,10 +391,12 @@ impl ArcusTrading {
             .header("X-API-Key", request.api_key)
             .header("X-Timestamp", request.timestamp_ns.to_string())
             .header("X-Signature", request.signature)
-            .json(&request.body)
-            .send()
+            .json(&request.body);
+        let response = attempt
+            .send(builder, || false)
             .await
             .map_err(|_| uncertain("schedule transport failed".into()))?;
+        let _ = attempt.received(&response);
         let status = response.status();
         if status == StatusCode::OK {
             let receipt: ScheduledCancelReceipt = response
@@ -405,10 +457,8 @@ impl ArcusTrading {
     async fn submit(&self, request: SignedRequest) -> Result<OrderReceipt> {
         let path = request.path;
         let uncertain = |message| ExecutionError::Uncertain { path, message };
-        if self.info.base_url.starts_with("https://") {
-            crate::order_budget::rest_load::arcus_action(path);
-        }
-        let response = self
+        let mut attempt = ArcusHttp::post(self.info.base_url.starts_with("https://"), path);
+        let builder = self
             .info
             .client
             .post(format!("{}{path}", self.info.base_url))
@@ -416,10 +466,14 @@ impl ArcusTrading {
             .header("X-API-Key", request.api_key)
             .header("X-Timestamp", request.timestamp_ns.to_string())
             .header("X-Signature", request.signature)
-            .json(&request.body)
-            .send()
+            .json(&request.body);
+        let response = attempt
+            .send(builder, || {
+                request.body["reduceOnly"] == true && request.body["timeInForce"] == "IOC"
+            })
             .await
             .map_err(|error| uncertain(error.to_string()))?;
+        let placement = attempt.received(&response);
         let status = response.status();
         let retry_after_header_ms = response
             .headers()
@@ -446,6 +500,15 @@ impl ArcusTrading {
             {
                 return Err(uncertain("invalid or uncorrelated receipt".into()).into());
             }
+            // Use the lookup's exact path encoding: a literal "%2F" in an
+            // identifier must never attest a different order containing "/".
+            if let (Some(placement), Some(oid)) = (placement, receipt.order_id.as_deref())
+                && let Ok(url) = self.info.order_url(oid)
+                && let Some(segment) = url.path_segments().and_then(|mut parts| parts.next_back())
+            {
+                let account = &self.signer.account;
+                placement.confirm(&account.address, account.index, segment);
+            }
             return Ok(receipt);
         }
 
@@ -468,6 +531,8 @@ pub struct Order {
     pub market_id: u16,
     pub side: Side,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     pub price: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -710,16 +775,30 @@ impl ArcusInfo {
         #[derive(Deserialize)]
         struct Response {
             orders: Vec<Order>,
+            total: Option<usize>,
         }
-        Ok(self
+        let page = self
             .send_read_only_get(|| {
                 self.scoped_orders_request(path, account, window, market_id, statuses)
             })
             .await?
             .error_for_status()?
             .json::<Response>()
-            .await?
-            .orders)
+            .await?;
+        if path == "/v1/openOrders"
+            && let Some(total) = page.total
+        {
+            // A short page supplies absence evidence for *every* market
+            // omitted from it. Never trust that evidence against its count.
+            // Full pages can still be read by bounded pagination callers.
+            let len = page.orders.len();
+            let full = len > 0 && window.limit.map(usize::from) == Some(len);
+            ensure!(
+                total == len || (full && total > len),
+                "Arcus open-order count mismatch"
+            );
+        }
+        Ok(page.orders)
     }
 
     pub async fn fills(&self, account: &Account, window: &HistoryWindow) -> Result<Vec<Fill>> {
@@ -777,35 +856,6 @@ impl ArcusInfo {
             .positions)
     }
 
-    /// Query `GET /v1/rateLimit?address=<0x...>&accountIndex=<n>` and assert that the
-    /// echoed `accountIndex` matches the requested index (guards silent fallback to `0`).
-    pub async fn rate_limit(&self, address: &str, account_index: u32) -> Result<RateLimitSnapshot> {
-        super::super::hyperliquid::validate_hex(address, 20)?;
-        let normalized_address = address.to_ascii_lowercase();
-        let url = format!("{}/v1/rateLimit", self.base_url);
-        let snapshot: RateLimitSnapshot = self
-            .send_read_only_get(|| {
-                self.client
-                    .get(&url)
-                    .query(&[("address", normalized_address.as_str())])
-                    .query(&[("accountIndex", account_index)])
-            })
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        ensure!(
-            snapshot.account_index == account_index,
-            "Arcus /v1/rateLimit accountIndex mismatch: expected {account_index}, got {}",
-            snapshot.account_index
-        );
-        ensure!(
-            snapshot.address.eq_ignore_ascii_case(&normalized_address),
-            "Arcus /v1/rateLimit address mismatch"
-        );
-        Ok(snapshot)
-    }
-
     fn account_get(&self, path: &str, account: &Account) -> RequestBuilder {
         self.account_query(self.client.get(format!("{}{path}", self.base_url)), account)
     }
@@ -825,6 +875,16 @@ impl ArcusInfo {
 mod tests {
     mod cancel_all_tests;
     mod cancel_lease_tests;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    mod e4_http_tests;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    mod e4_witness_tests;
     mod open_orders_tests;
     mod place_receipt_tests;
     mod position_tests;

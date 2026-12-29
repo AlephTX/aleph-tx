@@ -59,6 +59,15 @@ pub(crate) struct LiveStaticCtx<'a> {
     pub(crate) defer_shutdown_to_portfolio: Option<std::sync::Mutex<Option<String>>>,
 }
 
+impl LiveStaticCtx<'_> {
+    /// A delegated slot shares the fill stream, but only its portfolio coordinator
+    /// can publish a session snapshot or close the writer.
+    pub(super) fn session_telemetry(&self) -> Option<&TelemetrySink> {
+        self.telemetry
+            .filter(|_| self.defer_shutdown_to_portfolio.is_none())
+    }
+}
+
 pub(crate) struct LiveMutableState {
     pub(crate) shm_feed: Option<super::venues::ShmBookFeed>,
     pub(crate) engine: ArcusXyzBasisEngine,
@@ -505,7 +514,7 @@ pub(crate) async fn finalize_reconciled_intent(
                 }
                 Ok(None) if attempt + 1 < RECONCILE_MAX_ATTEMPTS => {}
                 Ok(None) => {
-                    if let Some(sink) = ctx.telemetry {
+                    if let Some(sink) = ctx.session_telemetry() {
                         let _ = sink.stopped().await;
                     }
                     bail!(
@@ -522,7 +531,7 @@ pub(crate) async fn finalize_reconciled_intent(
                         || params.arc_ctx.is_some()
                             && is_fatal_verify_error(&HlSubmitOutcome::CanceledAck, &err_msg);
                     if is_fatal_verify || attempt + 1 >= RECONCILE_MAX_ATTEMPTS {
-                        if let Some(sink) = ctx.telemetry {
+                        if let Some(sink) = ctx.session_telemetry() {
                             let _ = sink.stopped().await;
                         }
                         return Err(err);

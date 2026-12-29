@@ -8,6 +8,7 @@
 mod attribution;
 mod capacity;
 mod lagrangian;
+mod opportunity;
 mod shield;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ pub use lagrangian::{
     ArmWindowObservation, LagrangianControllerConfig, LagrangianTurnoverController,
     keep_exceeds_target_scale, scaled_entry_qty,
 };
+pub use opportunity::{Track03OpportunityArmSpec, Track03OpportunityScheduler};
 pub use shield::{
     DirectionalSweepTracker, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
     RefAnchorObservation, RefWindowAnchor,
@@ -86,6 +88,7 @@ pub fn compute_print_fill_qty(
         QuoteSide::Bid => price < ord_px - tol,
     };
     if trades_through {
+        *queue_ahead = 0.0;
         let fill = ord_qty.min(*rem_print);
         *rem_print = (*rem_print - fill).max(0.0);
         fill
@@ -469,4 +472,35 @@ pub(crate) fn validate_track03_shadow_config(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod print_fill_tests {
+    use super::*;
+
+    #[test]
+    fn compute_print_fill_qty_trades_through_zeroes_queue_ahead() {
+        let mut rem = 5.0;
+        let mut qa = 20.0;
+        let filled =
+            compute_print_fill_qty(QuoteSide::Bid, 100.0, 2.0, 1e-9, 99.5, &mut rem, &mut qa);
+        assert!((filled - 2.0).abs() < 1e-12);
+        assert_eq!(qa, 0.0, "trades_through must clear residual queue_ahead");
+        assert!((rem - 3.0).abs() < 1e-12);
+
+        let mut rem_ask = 1.0;
+        let mut qa_ask = 15.0;
+        let filled_ask = compute_print_fill_qty(
+            QuoteSide::Ask,
+            100.0,
+            3.0,
+            1e-9,
+            100.5,
+            &mut rem_ask,
+            &mut qa_ask,
+        );
+        assert!((filled_ask - 1.0).abs() < 1e-12);
+        assert_eq!(qa_ask, 0.0);
+        assert_eq!(rem_ask, 0.0);
+    }
 }

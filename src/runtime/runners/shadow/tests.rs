@@ -350,6 +350,7 @@ fn decode_shm_slot_distinguishes_empty_invalid_crossed_and_valid() {
             bid_sz: 5.0,
             ask_sz: 5.0,
             recv_ms: 1_794_712_726_000,
+            feeder_receipt_ms: None,
         })
     );
 }

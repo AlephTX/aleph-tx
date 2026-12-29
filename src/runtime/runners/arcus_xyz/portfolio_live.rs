@@ -62,6 +62,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// Older portfolio sessions mixed signed slot residuals with portfolio totals.
+/// Only sessions with this marker guarantee portfolio-wide snapshots.
+pub(super) fn portfolio_session_header(session: &SessionInfo) -> impl serde::Serialize {
+    #[derive(serde::Serialize)]
+    struct Header<'a> {
+        #[serde(flatten)]
+        session: &'a SessionInfo,
+        snapshot_scope: &'static str,
+    }
+    Header {
+        session,
+        snapshot_scope: "portfolio",
+    }
+}
+
 /// Live multi-symbol portfolio canary runner.
 pub async fn run_portfolio_canary(
     config_path: &Path,
@@ -129,7 +144,7 @@ pub async fn run_portfolio_canary(
         basis.persist(&p_cfg)?;
     }
 
-    let telemetry = TelemetrySink::from_env(&SessionInfo {
+    let session = SessionInfo {
         session_id: format!("arcus-xyz-portfolio-{}", clock.now_unix_ms()),
         network: base.network.clone(),
         exchange: "arcus_xyz_portfolio".into(),
@@ -137,7 +152,9 @@ pub async fn run_portfolio_canary(
         market_id: 0,
         account: i64::from(handles.arc_account_index),
         hedge_account: Some(handles.hl_account.clone()),
-    });
+    };
+    let telemetry =
+        TelemetrySink::from_env_record(&session.session_id, &portfolio_session_header(&session));
     let gateway =
         LiveVenueGateway::http_only(VenueId::ARCUS, *clock, Arc::new(DirectLegGatewayBackend))?;
     let mut dms_supervisor = build_dms_supervisor(DmsLeaseSpec {
@@ -609,6 +626,8 @@ async fn run_portfolio_loop(
                     // zero-fill IOCs keep the 6s refresh cadence to avoid extra /info weight.
                     if positions_changed {
                         cached_batch = None;
+                        // Publish the restored portfolio immediately after a fill.
+                        last_snapshot_mono_ns = None;
                     }
                 }
                 PortfolioSlotStep::Shutdown { signal } => {

@@ -12,6 +12,17 @@ use crate::strategy::pair_basis::protective_unwind_price;
 use anyhow::{Result, bail, ensure};
 use std::time::{Duration, Instant};
 
+/// Only a successful, unchanged, exactly matched first read of a held
+/// portfolio slot can be continued across a cooperative stop. Never create
+/// this receipt for an error, a cooldown skip, or an imbalance.
+pub(super) struct DeferredHeldRead {
+    finished: Instant,
+    observed_ms: u64,
+    seq: u64,
+    primary: rust_decimal::Decimal,
+    hedge: rust_decimal::Decimal,
+}
+
 const UNWIND_BOOK_FETCH_TIMEOUT_MS: u64 = 300;
 
 /// Keep failures from both completed reads. Never retain the underlying
@@ -245,7 +256,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// entries/scale-ins are allowed (e.g. after a shared-venue `429` skipped this slot in a
     /// portfolio reconcile sweep). Preserves any already-confirmed unplanned residual fast path.
     pub fn mark_reconcile_unverified(&mut self) {
+        self.discard_deferred_held_read();
         self.pending_reconcile_verification = true;
+    }
+
+    /// Invalidate only the option to finish this first read during shutdown.
+    /// Keep all pending confirmations and normal sweep retry policy intact.
+    pub(crate) fn discard_deferred_held_read(&mut self) {
+        self.deferred_held_read = None;
     }
 
     /// Reconcile authoritative positions from both venues using a live clock sampler.
@@ -285,6 +303,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         sweep_verify_fence: &mut Instant,
         recheck_held: bool,
     ) -> Result<(VenueAccountState, VenueAccountState)> {
+        // A new attempt supersedes any earlier deferred first read, even
+        // if this attempt is cancelled before it receives a response.
+        self.discard_deferred_held_read();
         let fetch_now = sample_now();
         let mut latest_now = fetch_now;
         let (phase, reads) =
@@ -333,7 +354,32 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         {
             // Do not commit a possible false-flat or reset the holding clock. The
             // follow-up goes through the ordinary fresh + independent ADL confirmation.
+            let transferable = self.portfolio_managed_daily_loss
+                && !self.pending_reconcile_verification
+                && !self.core.in_flight()
+                && !self.halted
+                && !self.cfg.dry_run
+                && self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.unresolved_count() == 0)
+                && fetch_now != 0
+                && p_acct.observed_at_ms == fetch_now
+                && h_acct.observed_at_ms == fetch_now
+                && p_acct.position_qty == self.core.inv_primary()
+                && h_acct.position_qty == self.core.inv_hedge()
+                && !p_acct.position_qty.is_zero()
+                && p_acct.position_qty == -h_acct.position_qty;
             self.mark_reconcile_unverified();
+            if transferable {
+                self.deferred_held_read = Some(DeferredHeldRead {
+                    finished: Instant::now(),
+                    observed_ms: fetch_now,
+                    seq: self.seq_counter,
+                    primary: p_acct.position_qty,
+                    hedge: h_acct.position_qty,
+                });
+            }
             return Ok((p_acct, h_acct));
         }
         if !was_pending && suspected {
@@ -368,18 +414,68 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 );
             }
         }
+        let post_now = sample_now().max(latest_now);
+        self.commit_reconcile_round(
+            p_acct,
+            h_acct,
+            post_now,
+            (suspected || was_pending).then_some((fetch_now, (!was_pending).then_some(latest_now))),
+        )?;
+        Ok((p_acct, h_acct))
+    }
+
+    /// Complete the ordinary held-slot second read with the shared,
+    /// post-cancel account round. The caller has already checked both
+    /// timestamps, authority, cancellations, domain fences and open orders.
+    pub(super) fn finish_deferred_held_read(
+        &mut self,
+        fence: Instant,
+        round_ms: u64,
+        now_ms: u64,
+        primary: VenueAccountState,
+        hedge: VenueAccountState,
+    ) -> Result<()> {
+        let Some(first) = self.deferred_held_read.take() else {
+            return Ok(());
+        };
+        ensure!(
+            self.pending_reconcile_verification
+                && !self.pending_position_confirmation
+                && !self.core.in_flight()
+                && self.seq_counter == first.seq
+                && self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.unresolved_count() == 0)
+                && fence > first.finished
+                && first.observed_ms <= round_ms
+                && self.core.inv_primary() == first.primary
+                && self.core.inv_hedge() == first.hedge
+                && primary.position_qty == first.primary
+                && hedge.position_qty == first.hedge,
+            "interrupted held-slot recheck lacks matching independent read"
+        );
+        self.commit_reconcile_round(primary, hedge, now_ms, None)
+    }
+
+    fn commit_reconcile_round(
+        &mut self,
+        p_acct: VenueAccountState,
+        h_acct: VenueAccountState,
+        post_now: u64,
+        imbalance: Option<(u64, Option<u64>)>,
+    ) -> Result<()> {
         self.pending_position_confirmation = false;
         self.pending_reconcile_verification = false;
-        let post_now = sample_now().max(latest_now);
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);
         if !self.has_open_position() {
             self.route
                 .end_deferral(post_now, &self.cfg.pair_id, "reconciled_flat");
         }
-        if suspected || was_pending {
+        if let Some((fetch_now, detected_ms)) = imbalance {
             tracing::info!(pair_id=%self.cfg.pair_id, read_started_ms=fetch_now,
-                detected_ms=(!was_pending).then_some(latest_now), verified_ms=post_now,
+                detected_ms, verified_ms=post_now,
                 confirmed_since_ms=self.confirmed_unplanned_residual_since_ms(),
                 "pair_basis_imbalance_verification");
         }
@@ -390,6 +486,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 return Err(err);
             }
         }
-        Ok((p_acct, h_acct))
+        Ok(())
     }
 }

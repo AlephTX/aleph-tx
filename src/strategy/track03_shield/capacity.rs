@@ -13,6 +13,26 @@ fn default_true() -> bool {
     true
 }
 
+fn default_arm_rotation_dwell_ms() -> u64 {
+    60_000
+}
+
+fn default_arm_rotation_hysteresis_ratio() -> f64 {
+    0.15
+}
+
+fn default_opportunity_ewma_halflife_ms() -> u64 {
+    15_000
+}
+
+fn default_opportunity_vol_floor_bps() -> f64 {
+    0.25
+}
+
+fn default_opportunity_fairness_halflife_ms() -> u64 {
+    1_800_000
+}
+
 /// Optional capacity, order-budget, and pre-start gating config for Track 03 shadow sessions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,6 +54,36 @@ pub struct Track03CapacityConfig {
     /// simulated HTTP 429 cooldown that blocks both new entries and cancels until cooldown expires.
     #[serde(default)]
     pub enforce_hard_429_cooldown_ms: Option<u64>,
+    /// Optional hard cap on how many arms may simultaneously place NEW risk-increasing opening
+    /// quotes, ranked causally by online `net_spread_bps / sigma_1s_bps`. Cancels, shields, and
+    /// reduce-only exits are never blocked. `None` disables the scheduler (default).
+    #[serde(default)]
+    pub max_active_opening_arms: Option<usize>,
+    /// Minimum dwell time (ms) an eligible arm keeps its Top-K opening slot before a stronger
+    /// challenger may displace it.
+    #[serde(default = "default_arm_rotation_dwell_ms")]
+    pub arm_rotation_dwell_ms: u64,
+    /// Challenger score must exceed weakest dwell-expired incumbent by this fractional margin.
+    #[serde(default = "default_arm_rotation_hysteresis_ratio")]
+    pub arm_rotation_hysteresis_ratio: f64,
+    /// Exponential half-life (ms) for online spread and realized-variance EWMA.
+    #[serde(default = "default_opportunity_ewma_halflife_ms")]
+    pub opportunity_ewma_halflife_ms: u64,
+    /// Volatility floor (bps / sqrt(s)) in the opportunity score denominator.
+    #[serde(default = "default_opportunity_vol_floor_bps")]
+    pub opportunity_vol_floor_bps: f64,
+    /// When `true`, rotated-out arms also retire existing resting opening quotes (`Keep` -> cancel).
+    #[serde(default)]
+    pub retire_inactive_opening_quotes: bool,
+    /// Causal active-slot time-share fairness dampener gain (`0.0` = disabled). When `> 0`, an
+    /// arm whose exponentially smoothed active time share exceeds `min(1, K / N)` has its score
+    /// divided by `1 + gain * (share_i - target).max(0)`. Uses only past active time (zero PnL
+    /// or future lookahead).
+    #[serde(default)]
+    pub opportunity_fairness_gain: f64,
+    /// Half-life (ms) of the causal active-slot time-share EWMA (default 30 min).
+    #[serde(default = "default_opportunity_fairness_halflife_ms")]
+    pub opportunity_fairness_halflife_ms: u64,
 }
 
 impl Default for Track03CapacityConfig {
@@ -47,6 +97,14 @@ impl Default for Track03CapacityConfig {
             portfolio_max_net_notional_usd: None,
             reserve_cancel_headroom: true,
             enforce_hard_429_cooldown_ms: None,
+            max_active_opening_arms: None,
+            arm_rotation_dwell_ms: default_arm_rotation_dwell_ms(),
+            arm_rotation_hysteresis_ratio: default_arm_rotation_hysteresis_ratio(),
+            opportunity_ewma_halflife_ms: default_opportunity_ewma_halflife_ms(),
+            opportunity_vol_floor_bps: default_opportunity_vol_floor_bps(),
+            retire_inactive_opening_quotes: false,
+            opportunity_fairness_gain: 0.0,
+            opportunity_fairness_halflife_ms: default_opportunity_fairness_halflife_ms(),
         }
     }
 }
@@ -74,6 +132,40 @@ pub fn validate_track03_capacity_config(cfg: &Track03CapacityConfig) -> Result<(
             "capacity.enforce_hard_429_cooldown_ms must be > 0 when set"
         );
     }
+    if let Some(k) = cfg.max_active_opening_arms {
+        ensure!(
+            k >= 1,
+            "capacity.max_active_opening_arms must be >= 1 when set"
+        );
+    }
+    ensure!(
+        cfg.arm_rotation_dwell_ms <= 3_600_000,
+        "capacity.arm_rotation_dwell_ms must be <= 3_600_000"
+    );
+    ensure!(
+        cfg.arm_rotation_hysteresis_ratio.is_finite()
+            && (0.0..=10.0).contains(&cfg.arm_rotation_hysteresis_ratio),
+        "capacity.arm_rotation_hysteresis_ratio must be finite and in [0.0, 10.0]"
+    );
+    ensure!(
+        (500..=600_000).contains(&cfg.opportunity_ewma_halflife_ms),
+        "capacity.opportunity_ewma_halflife_ms must be in [500, 600_000]"
+    );
+    ensure!(
+        cfg.opportunity_vol_floor_bps.is_finite()
+            && cfg.opportunity_vol_floor_bps > 0.0
+            && cfg.opportunity_vol_floor_bps <= 50.0,
+        "capacity.opportunity_vol_floor_bps must be finite and in (0.0, 50.0]"
+    );
+    ensure!(
+        cfg.opportunity_fairness_gain.is_finite()
+            && (0.0..=50.0).contains(&cfg.opportunity_fairness_gain),
+        "capacity.opportunity_fairness_gain must be finite and in [0.0, 50.0]"
+    );
+    ensure!(
+        (10_000..=14_400_000).contains(&cfg.opportunity_fairness_halflife_ms),
+        "capacity.opportunity_fairness_halflife_ms must be in [10_000, 14_400_000]"
+    );
     Ok(())
 }
 
@@ -195,6 +287,8 @@ pub struct Track03CapacityReport {
     pub hard_429_triggers: u64,
     pub hard_429_blocked_entries: u64,
     pub hard_429_blocked_cancels: u64,
+    pub opportunity_scheduler_blocked_entries: u64,
+    pub opportunity_scheduler_rotations: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -531,6 +625,17 @@ impl Track03CapacityTracker {
 
     /// Export final capacity and maker-denominator telemetry snapshot.
     pub fn snapshot(&self, net_pnl_usd: f64, maker_volume_usd: f64) -> Track03CapacityReport {
+        self.snapshot_with_scheduler(net_pnl_usd, maker_volume_usd, 0, 0)
+    }
+
+    /// Export final capacity snapshot including Top-K opportunity-scheduler counters.
+    pub fn snapshot_with_scheduler(
+        &self,
+        net_pnl_usd: f64,
+        maker_volume_usd: f64,
+        opportunity_scheduler_blocked_entries: u64,
+        opportunity_scheduler_rotations: u64,
+    ) -> Track03CapacityReport {
         let maker_only_usd_per_m = if maker_volume_usd > 0.0 {
             -net_pnl_usd / (maker_volume_usd / 1_000_000.0)
         } else {
@@ -565,6 +670,8 @@ impl Track03CapacityTracker {
             hard_429_triggers: self.hard_429_triggers,
             hard_429_blocked_entries: self.hard_429_blocked_entries,
             hard_429_blocked_cancels: self.hard_429_blocked_cancels,
+            opportunity_scheduler_blocked_entries,
+            opportunity_scheduler_rotations,
         }
     }
 }

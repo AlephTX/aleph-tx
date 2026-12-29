@@ -8,17 +8,28 @@
 
 #[path = "pair_basis_dispatch.rs"]
 pub(crate) mod dispatch;
+#[path = "pair_basis_entry_limits.rs"]
+mod entry_limits;
 #[path = "pair_basis_exec.rs"]
 mod exec;
 pub(crate) use exec::entry::SlotValuation;
 pub(crate) use exec::{
-    MIN_FLATTEN_SLIPPAGE_BPS, ReconcileReadError, ShutdownBudget, fresh_monotonic_fence,
+    MIN_FLATTEN_SLIPPAGE_BPS, ReconcileReadError, ShutdownBudget, SweepFences,
+    fresh_monotonic_fence,
 };
 #[path = "pair_basis_ids.rs"]
 pub(crate) mod ids;
+#[path = "pair_basis_leg2_guard.rs"]
+mod leg2_guard;
+pub use leg2_guard::{
+    Leg2LiquidityGuardConfig, Leg2LiquidityGuardOverride, PassiveExitFeeScaledIocConfig,
+};
 #[path = "pair_basis_passive.rs"]
-mod passive;
+pub mod passive;
 
+#[cfg(test)]
+#[path = "pair_basis_entry_limits_tests.rs"]
+mod entry_limits_tests;
 #[cfg(test)]
 #[path = "pair_basis_prelaunch_tests.rs"]
 mod prelaunch_tests;
@@ -187,6 +198,10 @@ fn default_orphan_unwind_cooldown_ms() -> u64 {
     30_000
 }
 
+fn default_entry_take_fraction() -> f64 {
+    1.0
+}
+
 /// Pure venue-agnostic TOML/JSON configuration for any two-venue basis pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -231,8 +246,9 @@ pub struct PairBasisConfig {
     pub shm_bbo_path: Option<String>,
     #[serde(default)]
     pub shm_depth_path: Option<String>,
-    /// Optional economic net-edge floor (bps after 4-leg roundtrip taker fees against Leg-2 touch)
-    /// for Leg-1 IOC limits, reusing [`OneLegRecoveryConfig`]'s edge-bounded entry & exit guards.
+    /// Optional entry floor in bps at both final limits, after reserving two taker fees
+    /// per leg at its entry notional. Also enables legacy convergence-exit pricing.
+    /// Does not gate hedging, forced exits or recovery, or guarantee round-trip P&L.
     #[serde(default)]
     pub leg1_edge_bounded_min_net_bps: Option<f64>,
     /// Optional resting wait window (ms) for Exit-Only `PostOnly` Leg-1 orders on non-timed-out
@@ -256,6 +272,9 @@ pub struct PairBasisConfig {
     /// exits active outside US RTH.
     #[serde(default)]
     pub passive_exit_disable_during_us_rth: bool,
+    /// Optional fee-adaptive US RTH conditional IOC exit rule (`None` disables; default off).
+    #[serde(default)]
+    pub passive_exit_rth_fee_scaled_ioc: Option<PassiveExitFeeScaledIocConfig>,
     /// Per-slot entry cooldown (ms) armed after an entry experiences an orphan unwind so toxic or
     /// thin-book symbols do not bleed via immediate repeat re-entries (`0` disables; exits exempt).
     #[serde(default = "default_orphan_unwind_cooldown_ms")]
@@ -280,6 +299,12 @@ pub struct PairBasisConfig {
     /// (exits and unplanned residual recovery remain permanently exempt).
     #[serde(default)]
     pub toxicity_guard: BasisToxicityGuardConfig,
+    /// Fraction of fee-filtered matched profitable L2 depth consumed per entry (`(0.0, 1.0]`, default `1.0`).
+    #[serde(default = "default_entry_take_fraction")]
+    pub entry_take_fraction: f64,
+    /// Optional causal entry-only Leg-2 liquidity coverage & freshness guard (exits exempt).
+    #[serde(default)]
+    pub leg2_liquidity_guard: Leg2LiquidityGuardConfig,
 }
 
 impl PairBasisConfig {
@@ -318,7 +343,7 @@ impl PairBasisConfig {
             hedge_entry_fee_bps: self.hedge.taker_fee_bps,
             hedge_exit_fee_bps: self.hedge.taker_fee_bps,
             fee_rebate_bps: 0.0,
-            take_fraction: 1.0,
+            take_fraction: self.entry_take_fraction,
             session_bands: None,
             toxicity_guard: self.toxicity_guard,
         }
@@ -330,6 +355,13 @@ impl PairBasisConfig {
 
     pub fn validate(&self) -> Result<PairCapabilityAudit> {
         ensure!(!self.pair_id.trim().is_empty(), "pair_id must not be empty");
+        ensure!(
+            self.entry_take_fraction.is_finite()
+                && self.entry_take_fraction > 0.0
+                && self.entry_take_fraction <= 1.0,
+            "entry_take_fraction must be finite and in (0.0, 1.0]"
+        );
+        self.leg2_liquidity_guard.validate()?;
         let audit = audit_pair_capabilities(&self.primary, &self.hedge, self.dual_taker_required)?;
         self.to_basis_core_config().validate()?;
         self.to_leg_constraints()?;
@@ -383,6 +415,9 @@ impl PairBasisConfig {
                 bypass_bp.is_finite() && (-50.0..=200.0).contains(&bypass_bp),
                 "passive_exit_ioc_bypass_edge_bp must be finite and in [-50, 200]"
             );
+        }
+        if let Some(fee_cfg) = self.passive_exit_rth_fee_scaled_ioc {
+            fee_cfg.validate()?;
         }
         match (self.exit_taper_start_ms, self.exit_taper_floor_bp) {
             (Some(start_ms), Some(floor_bp)) => {
@@ -473,12 +508,17 @@ impl PairBasisConfig {
         }
     }
 
-    /// Apply optional economic edge-bounded Leg-1 IOC limits (reusing [`OneLegRecoveryConfig`])
-    /// while leaving Leg-2 and forced time-stop exits untouched.
+    /// Native limits before venue rounding. An infeasible entry returns zero prices.
+    /// The coordinator uses actual venue rounding when evaluating bounded entries.
     #[must_use]
     pub fn bound_pair_limits(&self, ctx: PairLimitContext<'_>) -> (Decimal, Decimal) {
         if self.leg1_edge_bounded_min_net_bps.is_none() || (ctx.reduce_only && ctx.timed_out) {
             return (ctx.primary_native_limit, ctx.hedge_native_limit);
+        }
+        if !ctx.reduce_only {
+            return self
+                .bounded_entry_limits(ctx, |_, px, _| Some(px))
+                .unwrap_or_default();
         }
         let scale = if ctx.primary_price_scale > Decimal::ZERO {
             ctx.primary_price_scale
@@ -513,24 +553,13 @@ impl PairBasisConfig {
         } else {
             second_book.ask_px
         };
-        let bounded_eval = if ctx.reduce_only {
-            rec.edge_bounded_leg1_exit_ioc_limit(
-                first_buy,
-                first_touch,
-                second_touch,
-                ctx.effective_exit_bp,
-                fallback_eval,
-            )
-        } else {
-            let rt_fee_bps = 2.0 * (self.primary.taker_fee_bps + self.hedge.taker_fee_bps);
-            rec.edge_bounded_leg1_ioc_limit(
-                first_buy,
-                first_touch,
-                second_touch,
-                rt_fee_bps,
-                fallback_eval,
-            )
-        };
+        let bounded_eval = rec.edge_bounded_leg1_exit_ioc_limit(
+            first_buy,
+            first_touch,
+            second_touch,
+            ctx.effective_exit_bp,
+            fallback_eval,
+        );
         match ctx.first_leg {
             LegRole::Primary => ((bounded_eval / scale).normalize(), ctx.hedge_native_limit),
             LegRole::Hedge => (ctx.primary_native_limit, bounded_eval),
@@ -566,12 +595,31 @@ pub struct PairBasisMetrics {
     pub passive_exit_fills: u64,
     pub passive_exit_ioc_bypasses: u64,
     pub timeout_exit_deferrals: u64,
+    /// Subtotal of priceable fills on completed paired steps, excluding unknowns.
     pub total_est_fees_usd: f64,
+    pub incomplete_cash_cycles: u64,
     pub orphan_unwinds: u64,
+    pub leg2_liquidity_blocks: u64,
     pub cooldown_blocks: u64,
     pub uncertain_halts: u64,
     pub best_long_primary_edge_bp: f64,
     pub best_short_primary_edge_bp: f64,
+    pub observed_arrival_ewma_ms: Option<f64>,
+    pub observed_arrival_samples: u64,
+    pub arrival_latency_gated_fallbacks: u64,
+}
+
+/// Signed execution cash for one paired step. These estimates exclude inventory
+/// marks and funding. Reconciled PnL requires statements and the account bridge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairCycleCash {
+    pub fx_basis: &'static str,
+    pub unwind_avg_px: Option<Decimal>,
+    pub trade_cash_usd: Option<Decimal>,
+    pub est_fee_usd: Option<Decimal>,
+    pub est_net_cash_usd: Option<Decimal>,
+    /// Gross cash from reversing unmatched entry quantity at the actual unwind VWAP.
+    pub entry_unwind_round_trip_usd: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -595,9 +643,13 @@ pub enum PairStepOutcome {
         residual: Decimal,
         first_avg_px: Option<Decimal>,
         second_avg_px: Option<Decimal>,
+        /// Gross price spread on matched quantity only, before any entry reversal.
         realized_edge_bps: Option<f64>,
+        /// Standard fee schedule of the pair, independent of the actual fill quantities.
         est_cycle_fee_bps: f64,
+        /// Legacy priced subtotal. Use cash.est_fee_usd for a complete estimate.
         est_fee_usd: f64,
+        cash: Box<PairCycleCash>,
         exec_ms: u64,
     },
     SingleLegReduced {

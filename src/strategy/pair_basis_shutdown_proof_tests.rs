@@ -12,6 +12,19 @@ use std::sync::Mutex;
 #[path = "pair_basis_shutdown_guard_tests.rs"]
 mod guards;
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+#[path = "pair_basis_shutdown_e4_tests.rs"]
+mod e4;
+
+#[path = "pair_basis_shutdown_pool_tests.rs"]
+mod pool;
+
+#[path = "pair_basis_shutdown_residual_tests.rs"]
+mod residual;
+
 const T: u64 = 1_700_000_000_000;
 struct LostReply {
     inner: SimVenuePort,
@@ -25,6 +38,7 @@ impl VenuePort for LostReply {
         self.inner.spec()
     }
     async fn fetch_book(&self, now: u64) -> Result<NormalizedLegBook> {
+        self.wait_for_peer_limit("defer_book").await;
         if self.fault == "book_429" {
             bail!("synthetic HTTP 429");
         }
@@ -34,6 +48,7 @@ impl VenuePort for LostReply {
         self.inner.fetch_book(now).await
     }
     async fn fetch_account(&self, now: u64) -> Result<VenueAccountState> {
+        self.wait_for_peer_limit("defer_position").await;
         let mut st = self.inner.fetch_account(now).await?;
         if self.fault == "preexisting_orders" {
             st.open_orders_count = 1;
@@ -69,6 +84,9 @@ impl VenuePort for LostReply {
         *self.response.lock().unwrap() = Some(ack.clone());
         match self.fault {
             "normal" | "slow_reprice" => return Ok(ack),
+            "limit_filled" | "limit_header" | "limit_rejected" | "limit_malformed" => {
+                return guards::limited_ack(self.fault, ack);
+            }
             "slow_ack" | "slow_stale" => {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 if self.fault == "slow_ack" {
@@ -145,7 +163,39 @@ impl VenuePort for LostReply {
             "inconclusive" => return Ok(RecoveryLookup::Inconclusive),
             "timeout" => bail!("simulated lookup failure"),
             "lookup_429" => bail!("synthetic HTTP 429"),
-            "submit_429" => panic!("must not query while throttled"),
+            "lookup_limit_filled" => actual.reason = Some("HTTP 429".into()),
+            "lookup_429_stall" => {
+                use crate::order_budget::rest_load::ArcusHttp;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let url = format!("http://{}/v1/order/synthetic", listener.local_addr()?);
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .retry(reqwest::retry::never())
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                let sender = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut bytes = [0; 1024];
+                    assert!(socket.read(&mut bytes).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 100\r\n\r\n")
+                        .await
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    _ = sender => unreachable!(),
+                    response = client.get(url).send() => {
+                        ArcusHttp::default().received(&response?);
+                        return std::future::pending().await;
+                    }
+                }
+            }
+            "submit_429" | "limit_filled" | "limit_header" | "limit_rejected"
+            | "limit_malformed" => {
+                panic!("must not query while throttled")
+            }
             "cid" => actual.client_order_id.push('x'),
             "oid" => actual.exchange_order_id = None,
             "over" => actual.filled_qty += Decimal::ONE,
@@ -564,7 +614,8 @@ async fn shutdown_38_loss_capacity_reserves_both_legs_before_each_pair() -> Resu
 }
 
 #[tokio::test]
-async fn shutdown_rate_limit_stops_new_pairs_preserves_residual_reductions() -> Result<()> {
+async fn shutdown_rate_limit_stops_new_pairs_and_same_family_excess_or_single_writes() -> Result<()>
+{
     for fault in ["lookup_429", "submit_429"] {
         let mut budget = super::super::ShutdownBudget::new(std::time::Instant::now());
         let (cfg, p, h) = matched_pair()?;
@@ -575,31 +626,27 @@ async fn shutdown_rate_limit_stops_new_pairs_preserves_residual_reductions() -> 
         assert!(c.flatten_for_shutdown_in(T, &mut budget).await.is_err());
         assert!(h.submitted_orders().is_empty());
         assert!(c.verify_clean_shutdown(T + 1).await.is_err());
-        for (pp, hh, want_p, want_h) in [(2, -2, 0, 0), (4, -2, 1, 0), (2, -4, 0, 1), (0, -2, 0, 1)]
-        {
+        for (pp, hh) in [(2, -2), (4, -2), (2, -4), (0, -2), (2, 0), (2, 2)] {
             let (cfg, p, h) = matched_pair()?;
             p.set_position(Decimal::new(pp, 1));
             h.set_position(Decimal::new(hh, 1));
             let mut c = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, None)?;
-            let clean = pp == 0;
-            assert_eq!(
-                c.flatten_for_shutdown_in(T, &mut budget).await.is_ok(),
-                clean
-            );
-            assert_eq!(p.submitted_orders().len(), want_p);
-            assert_eq!(h.submitted_orders().len(), want_h);
-            assert_eq!(p.position() + h.position(), Decimal::ZERO);
-            assert_eq!(c.verify_clean_shutdown(T + 1).await.is_ok(), clean);
+            assert!(c.flatten_for_shutdown_in(T, &mut budget).await.is_err());
+            assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+            assert_eq!((p.book_queries(), h.book_queries()), (0, 0));
+            assert_eq!(p.position(), Decimal::new(pp, 1));
+            assert_eq!(h.position(), Decimal::new(hh, 1));
+            assert!(c.verify_clean_shutdown(T + 1).await.is_err());
         }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn shutdown_unsupported_bulk_preserves_matched_position() -> Result<()> {
+async fn shutdown_unsupported_venue_preserves_matched_position() -> Result<()> {
     for short in [false, true] {
         let (mut cfg, _, _) = matched_pair()?;
-        cfg.primary = spec(VenueKind::Bulk, "TEST-USD");
+        cfg.primary = spec(VenueKind::Lighter, "TEST-USD");
         cfg.primary.asset_class = "crypto".into();
         cfg.hedge = spec(VenueKind::Hyperliquid, "TEST");
         cfg.hedge.asset_class = "crypto".into();

@@ -10,7 +10,8 @@ use crate::shm_depth_reader::ShmDepthReader;
 use crate::shm_reader::ShmBboMessage;
 use crate::shm_reader::{NUM_EXCHANGES, NUM_SYMBOLS, ShmReader};
 use anyhow::{Result, ensure};
-use depth::{BookReadStats, DepthOutcome, validated_fast_depth_levels};
+use depth::{BookReadStats, resolve_fast_depth};
+pub use depth::{DepthOutcome, DepthProvenance};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -325,7 +326,7 @@ pub struct GenericShmBookFeed {
     depth: Option<ShmDepthReader>,
     depth_status: DepthStatus,
     depth_fallback_count: u64,
-    reads: [BookReadStats; NUM_EXCHANGES],
+    pub(super) reads: [BookReadStats; NUM_EXCHANGES],
     symbol_id: u16,
     primary_exchange_id: u8,
     hedge_exchange_id: u8,
@@ -371,6 +372,14 @@ impl GenericShmBookFeed {
         self.depth_fallback_count
     }
 
+    /// Last observed L2 depth alignment provenance for `exchange_id`.
+    #[must_use]
+    pub fn last_depth_provenance(&self, exchange_id: u8) -> Option<DepthProvenance> {
+        self.reads
+            .get(usize::from(exchange_id))
+            .and_then(|s| s.last_provenance)
+    }
+
     pub(crate) fn emit_read_totals(&mut self, reader: u64) {
         for (exchange_id, stats) in self.reads.iter_mut().enumerate() {
             stats.emit_if_changed(self.symbol_id, exchange_id, reader);
@@ -383,6 +392,7 @@ impl GenericShmBookFeed {
         let msg = self.bbo.read_slot(self.symbol_id, exchange_id);
         if msg.is_none() {
             stats.failed += 1;
+            stats.last_provenance = None;
         }
         msg
     }
@@ -433,14 +443,16 @@ impl GenericShmBookFeed {
         convert: impl FnOnce(FastBookSnapshot, &mut DepthOutcome) -> Option<T>,
     ) -> Option<T> {
         let mut outcome = DepthOutcome::Valid;
+        let mut depth_ts_ns = None;
         let book = self
-            .decode_msg_fast(msg, exchange_id, &mut outcome)
+            .decode_msg_fast(msg, exchange_id, &mut outcome, &mut depth_ts_ns)
             .and_then(|fast| convert(fast, &mut outcome));
         let stats = &mut self.reads[usize::from(exchange_id)];
         if book.is_some() {
-            stats.observe(&msg, outcome);
+            stats.observe(&msg, outcome, depth_ts_ns);
         } else {
             stats.failed += 1;
+            stats.last_provenance = None;
         }
         book
     }
@@ -530,6 +542,7 @@ impl GenericShmBookFeed {
         msg: ShmBboMessage,
         exchange_id: u8,
         outcome: &mut DepthOutcome,
+        out_depth_ts_ns: &mut Option<u64>,
     ) -> Option<FastBookSnapshot> {
         if msg.timestamp_ns == 0
             || msg.msg_type != 1
@@ -554,42 +567,15 @@ impl GenericShmBookFeed {
             return None;
         }
 
-        let l1_fallback = || {
-            (
-                FastPriceLevels::from_l1(msg.bid_price, msg.bid_size),
-                FastPriceLevels::from_l1(msg.ask_price, msg.ask_size),
-            )
-        };
-        let (bids, asks) = match self.depth.as_ref() {
-            Some(depth_reader) => {
-                let depth_snap = depth_reader.read_depth(self.symbol_id, exchange_id);
-                let depth_ts_ns = depth_snap.as_ref().map(|s| s.timestamp_ns);
-                match validated_fast_depth_levels(depth_snap.as_ref(), &msg) {
-                    Ok(levels) => levels,
-                    Err(reason) => {
-                        *outcome = reason;
-                        self.depth_fallback_count += 1;
-                        let count = self.depth_fallback_count;
-                        if count == 1 || count.is_multiple_of(50_000) {
-                            tracing::warn!(
-                                symbol_id = self.symbol_id,
-                                exchange_id,
-                                bbo_ts_ns = msg.timestamp_ns,
-                                ?depth_ts_ns,
-                                ?reason,
-                                depth_fallback_count = count,
-                                "SHM L2 depth degraded to L1 BBO fallback"
-                            );
-                        }
-                        l1_fallback()
-                    }
-                }
-            }
-            None => {
-                *outcome = DepthOutcome::Detached;
-                l1_fallback()
-            }
-        };
+        let (bids, asks) = resolve_fast_depth(
+            self.depth.as_ref(),
+            self.symbol_id,
+            exchange_id,
+            &msg,
+            &mut self.depth_fallback_count,
+            outcome,
+            out_depth_ts_ns,
+        );
 
         Some(FastBookSnapshot {
             source_ms: slot_ms,

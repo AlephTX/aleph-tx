@@ -5,13 +5,16 @@
 //! reconciliation, and mandatory fail-closed shutdown verification across ANY two [`VenuePort`]s.
 
 #[cfg(test)]
+#[path = "pair_basis_runner_shutdown_tests.rs"]
+mod shutdown_tests;
+#[cfg(test)]
 #[path = "pair_basis_runner_tests.rs"]
 mod tests;
 
 use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::pair_basis_portfolio::{
-    connect_live_pair, lock_journals, read_history, sanitize_id,
+    connect_live_pair, lock_journals, read_history, sanitize_id, verify_single_after_shutdown,
 };
 use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::live::{load_env_files, validate_live_ports_hl_safety};
@@ -246,6 +249,7 @@ where
     let mut due = started + interval;
     let mut poll_at = started;
     let mut reconcile_retry_after: Option<Instant> = None;
+    let mut reconcile_limited = [false; 2];
     let mut last_snapshot = started;
     let mut consecutive_reconcile_err: u32 = 0;
     let mut consecutive_hard_reconcile_err: u32 = 0;
@@ -356,13 +360,21 @@ where
                         crate::runtime::venue_port::looks_like_transient_outage(&err_str);
                     // A mixed 401/429 counts toward the hard limit while
                     // retaining the longer retry delay required by the 429.
-                    let mixed_hard = err
-                        .downcast_ref::<crate::strategy::pair_basis::ReconcileReadError>()
-                        .is_some_and(|e| {
-                            e.legs.iter().flatten().any(|msg| {
-                                !crate::runtime::venue_port::looks_like_transient_outage(msg)
-                            })
-                        });
+                    let reads =
+                        err.downcast_ref::<crate::strategy::pair_basis::ReconcileReadError>();
+                    let mixed_hard = reads.is_some_and(|e| {
+                        e.legs.iter().flatten().any(|msg| {
+                            !crate::runtime::venue_port::looks_like_transient_outage(msg)
+                        })
+                    });
+                    // Retain only the typed per-leg categories. Neither a
+                    // mixed failure nor the pair name can implicate a peer.
+                    reconcile_limited = reads.map_or([false; 2], |e| {
+                        e.legs.each_ref().map(|leg| {
+                            leg.as_deref()
+                                .is_some_and(crate::runtime::venue_port::looks_like_rate_limit)
+                        })
+                    });
                     if !transient || mixed_hard {
                         consecutive_hard_reconcile_err =
                             consecutive_hard_reconcile_err.saturating_add(1);
@@ -416,6 +428,19 @@ where
 
     // Gracefully flatten non-halted live legs, then enforce fail-closed shutdown verification.
     let mut budget = crate::strategy::pair_basis::ShutdownBudget::new(shutdown.shutdown_start());
+    // Latch an active reconciliation throttle before even the first cancel.
+    // A completed retry clears reconcile_retry_after. During shutdown the
+    // shared family fence cannot expire or be released by a timer.
+    if reconcile_retry_after.is_some_and(|until| Instant::now() < until) {
+        for (venue, limited) in [cfg.primary.venue, cfg.hedge.venue]
+            .into_iter()
+            .zip(reconcile_limited)
+        {
+            if limited {
+                budget.rate_limited(venue);
+            }
+        }
+    }
     if let Err(err) = coord
         .flatten_for_shutdown_in(clock.now_unix_ms(), &mut budget)
         .await
@@ -431,7 +456,7 @@ where
     } else {
         tokio::time::timeout_at(
             budget.verify_until.into(),
-            coord.verify_clean_shutdown_since(clock.now_unix_ms(), budget.last_fence),
+            verify_single_after_shutdown(&mut coord, || clock.now_unix_ms(), &budget),
         )
         .await
         .context("shutdown verification deadline")

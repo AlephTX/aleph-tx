@@ -2,7 +2,9 @@
 
 use crate::runtime::venue_port::{LegRole, PairCapabilityAudit, VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::BasisToxicityGuardConfig;
-use crate::strategy::pair_basis::PairBasisConfig;
+use crate::strategy::pair_basis::{
+    Leg2LiquidityGuardOverride, PairBasisConfig, PassiveExitFeeScaledIocConfig,
+};
 use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -58,6 +60,8 @@ pub struct PairPortfolioSlotOverride {
     #[serde(default)]
     pub passive_exit_disable_during_us_rth: Option<bool>,
     #[serde(default)]
+    pub passive_exit_rth_fee_scaled_ioc: Option<PassiveExitFeeScaledIocConfig>,
+    #[serde(default)]
     pub exit_taper_start_ms: Option<u64>,
     #[serde(default)]
     pub exit_taper_floor_bp: Option<f64>,
@@ -67,6 +71,10 @@ pub struct PairPortfolioSlotOverride {
     pub spread_cost_entry_coeff: Option<f64>,
     #[serde(default)]
     pub toxicity_guard: Option<BasisToxicityGuardConfig>,
+    #[serde(default)]
+    pub entry_take_fraction: Option<f64>,
+    #[serde(default)]
+    pub leg2_liquidity_guard: Option<Leg2LiquidityGuardOverride>,
     #[serde(default)]
     pub clip_usd: Option<f64>,
     #[serde(default)]
@@ -93,12 +101,30 @@ fn default_max_venue_leverage() -> f64 {
     1.5
 }
 
+/// Accounting basis for comparing open exposure + incoming clip against `portfolio_max_notional_usd`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortfolioNotionalCapBasis {
+    /// Legacy one-side notional sum (`sum(max(|p|, |h|) * mid) + clip <= cap`).
+    #[default]
+    LegacyOneSide,
+    /// Conservative two-leg gross notional (`2 * (sum(open) + clip) <= cap`), aligned with replay.
+    TwoLegGross,
+}
+
 /// Multi-symbol exchange-agnostic portfolio configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairPortfolioConfig {
     pub portfolio_id: String,
     pub portfolio_max_notional_usd: f64,
+    /// Optional notional-cap accounting basis (`legacy_one_side` default, `two_leg_gross` recommended).
+    #[serde(default)]
+    pub notional_cap_basis: PortfolioNotionalCapBasis,
+    /// Optional inverse-volatility + stressed-correlation risk cap plan that strictly tightens
+    /// per-slot `clip_usd` / `max_notional_usd` caps at startup via [`crate::strategy::portfolio_risk::allocate_basis_portfolio_caps`].
+    #[serde(default)]
+    pub risk_cap_plan: Option<crate::strategy::portfolio_risk::BasisPortfolioCapRequest>,
     /// Block new entries on any slot when either leg's venue reports margin utilization at or above
     /// this fraction (`(equity - available) / equity`, default `0.70`). Exits remain exempt.
     #[serde(default = "default_max_venue_margin_util")]
@@ -207,6 +233,9 @@ impl PairPortfolioConfig {
             if let Some(v) = slot.passive_exit_disable_during_us_rth {
                 cfg.passive_exit_disable_during_us_rth = v;
             }
+            if let Some(v) = slot.passive_exit_rth_fee_scaled_ioc {
+                cfg.passive_exit_rth_fee_scaled_ioc = Some(v);
+            }
             if let Some(v) = slot.exit_taper_start_ms {
                 cfg.exit_taper_start_ms = Some(v);
             }
@@ -221,6 +250,12 @@ impl PairPortfolioConfig {
             }
             if let Some(v) = slot.toxicity_guard {
                 cfg.toxicity_guard = v;
+            }
+            if let Some(v) = slot.entry_take_fraction {
+                cfg.entry_take_fraction = v;
+            }
+            if let Some(ov) = &slot.leg2_liquidity_guard {
+                cfg.leg2_liquidity_guard = cfg.leg2_liquidity_guard.apply_override(ov);
             }
             if let Some(v) = slot.clip_usd {
                 cfg.clip_usd = v;
@@ -247,6 +282,45 @@ impl PairPortfolioConfig {
                 .validate()
                 .with_context(|| format!("validating portfolio slot {}", cfg.pair_id))?;
             out.push((cfg, audit));
+        }
+        if let Some(req) = &self.risk_cap_plan {
+            let plan = crate::strategy::portfolio_risk::allocate_basis_portfolio_caps(req)
+                .map_err(|err| anyhow::anyhow!("invalid portfolio risk_cap_plan: {err}"))?;
+            let by_sym: std::collections::BTreeMap<String, (f64, f64)> = plan
+                .allocations
+                .into_iter()
+                .map(|a| {
+                    (
+                        a.symbol.trim().to_ascii_uppercase(),
+                        (a.max_notional_usd, a.clip_usd),
+                    )
+                })
+                .collect();
+            for (cfg, audit) in &mut out {
+                let pair_key = cfg.pair_id.trim().to_ascii_uppercase();
+                let base_key = cfg
+                    .primary
+                    .market
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or(&cfg.primary.market)
+                    .split('-')
+                    .next()
+                    .unwrap_or(&cfg.primary.market)
+                    .trim()
+                    .to_ascii_uppercase();
+                if let Some(&(max_ntl, clip)) =
+                    by_sym.get(&pair_key).or_else(|| by_sym.get(&base_key))
+                {
+                    cfg.max_notional_usd = cfg.max_notional_usd.min(max_ntl);
+                    cfg.max_total_notional_usd = cfg.max_total_notional_usd.min(max_ntl);
+                    cfg.clip_usd = cfg.clip_usd.min(clip).min(cfg.max_notional_usd);
+                    cfg.max_order_usd = cfg.max_order_usd.min(cfg.clip_usd);
+                    *audit = cfg.validate().with_context(|| {
+                        format!("re-validating risk-clamped slot {}", cfg.pair_id)
+                    })?;
+                }
+            }
         }
         crate::strategy::pair_basis::OrderIdentityScope::portfolio(&self.portfolio_id)
             .check_slots(out.iter().map(|(cfg, _)| cfg))?;
@@ -492,5 +566,135 @@ first_leg_override = "primary"
         nan_cfg.pairs[1].passive_exit_cancel_edge_floor_bps = Some(f64::NAN);
         let err = format!("{:#}", nan_cfg.expand_and_validate().unwrap_err());
         assert!(err.contains("passive_exit_cancel_edge_floor_bps"), "{err}");
+    }
+
+    #[test]
+    fn per_slot_entry_take_fraction_and_leg2_liquidity_guard_inherit_override_and_validate() {
+        let toml_str = sample_portfolio_toml(
+            "entry_take_fraction = 0.5\nleg2_liquidity_guard = { enabled = true, min_coverage_ratio = 2.5, l1_only_min_coverage_ratio = 4.0, require_l2_depth = false, max_leg2_book_age_ms = 750 }",
+            "passive_exit_wait_ms = 0",
+        );
+        let cfg: PairPortfolioConfig = toml::from_str(&toml_str).unwrap();
+        let expanded = cfg.expand_and_validate().unwrap();
+        assert!((expanded[0].0.entry_take_fraction - 1.0).abs() < 1e-12);
+        assert!(!expanded[0].0.leg2_liquidity_guard.enabled);
+        assert!((expanded[1].0.entry_take_fraction - 0.5).abs() < 1e-12);
+        assert!(expanded[1].0.leg2_liquidity_guard.enabled);
+        assert!((expanded[1].0.leg2_liquidity_guard.min_coverage_ratio - 2.5).abs() < 1e-12);
+        assert!(
+            (expanded[1]
+                .0
+                .leg2_liquidity_guard
+                .l1_only_min_coverage_ratio
+                - 4.0)
+                .abs()
+                < 1e-12
+        );
+        assert_eq!(expanded[1].0.leg2_liquidity_guard.max_leg2_book_age_ms, 750);
+        assert!((expanded[1].0.to_basis_core_config().take_fraction - 0.5).abs() < 1e-12);
+
+        for (bad_override, expected_substr) in [
+            ("entry_take_fraction = 0.0", "entry_take_fraction"),
+            ("entry_take_fraction = 1.5", "entry_take_fraction"),
+            (
+                "leg2_liquidity_guard = { enabled = true, min_coverage_ratio = 0.9 }",
+                "min_coverage_ratio",
+            ),
+            (
+                "leg2_liquidity_guard = { enabled = true, min_coverage_ratio = 3.0, l1_only_min_coverage_ratio = 2.0 }",
+                "l1_only_min_coverage_ratio",
+            ),
+        ] {
+            let bad_toml = sample_portfolio_toml(bad_override, "passive_exit_wait_ms = 0");
+            let bad_cfg: PairPortfolioConfig = toml::from_str(&bad_toml).unwrap();
+            let err = format!("{:#}", bad_cfg.expand_and_validate().unwrap_err());
+            assert!(
+                err.contains(expected_substr),
+                "bad override `{bad_override}` expected `{expected_substr}`, got `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn per_slot_leg2_liquidity_guard_partial_override_inherits_base_and_explicit_disable_works() {
+        let toml_str = sample_portfolio_toml(
+            "leg2_liquidity_guard = { min_coverage_ratio = 2.5 }",
+            "passive_exit_wait_ms = 0\nleg2_liquidity_guard = { enabled = false }",
+        )
+        .replace(
+            "[base]",
+            "[base]\nleg2_liquidity_guard = { enabled = true, max_leg2_book_age_ms = 750, rth_open_blackout_ms = 300000, max_leg2_abs_move_bps = 15.0 }",
+        );
+        let cfg: PairPortfolioConfig = toml::from_str(&toml_str).unwrap();
+        let expanded = cfg.expand_and_validate().unwrap();
+
+        // Slot 0 inherits base verbatim.
+        let s0 = expanded[0].0.leg2_liquidity_guard;
+        assert!(s0.enabled);
+        assert_eq!(s0.max_leg2_book_age_ms, 750);
+        assert_eq!(s0.rth_open_blackout_ms, 300_000);
+        assert!((s0.min_coverage_ratio - 2.0).abs() < 1e-12);
+        assert!((s0.max_leg2_abs_move_bps - 15.0).abs() < 1e-12);
+
+        // Slot 1 overrides ONLY `min_coverage_ratio` -> MUST keep base `enabled=true` and timers!
+        let s1 = expanded[1].0.leg2_liquidity_guard;
+        assert!(
+            s1.enabled,
+            "partial override must inherit base enabled=true"
+        );
+        assert_eq!(s1.max_leg2_book_age_ms, 750);
+        assert_eq!(s1.rth_open_blackout_ms, 300_000);
+        assert!((s1.max_leg2_abs_move_bps - 15.0).abs() < 1e-12);
+        assert!((s1.min_coverage_ratio - 2.5).abs() < 1e-12);
+        assert!((s1.l1_only_min_coverage_ratio - 3.0).abs() < 1e-12);
+
+        // Slot 2 explicitly disables guard -> enabled=false while keeping remaining base values.
+        let s2 = expanded[2].0.leg2_liquidity_guard;
+        assert!(!s2.enabled);
+        assert_eq!(s2.max_leg2_book_age_ms, 750);
+        assert_eq!(s2.rth_open_blackout_ms, 300_000);
+    }
+
+    #[test]
+    fn risk_cap_plan_tightens_high_vol_slot_and_rejects_invalid_matrix() {
+        let base_toml = sample_portfolio_toml(
+            "clip_usd = 20.0\nmax_notional_usd = 40.0",
+            "passive_exit_wait_ms = 0",
+        );
+        let mut cfg: PairPortfolioConfig = toml::from_str(&base_toml).unwrap();
+        cfg.notional_cap_basis = PortfolioNotionalCapBasis::TwoLegGross;
+        cfg.risk_cap_plan = Some(crate::strategy::portfolio_risk::BasisPortfolioCapRequest {
+            total_cap_usd: 60.0,
+            min_symbol_cap_usd: 15.0,
+            max_symbol_cap_usd: 45.0,
+            clip_fraction: 0.5,
+            stress_rho_floor: 0.7,
+            symbols: vec![
+                crate::strategy::portfolio_risk::BasisSymbolInput {
+                    symbol: "MU".into(),
+                    sigma_bps: 10.0,
+                },
+                crate::strategy::portfolio_risk::BasisSymbolInput {
+                    symbol: "NVDA".into(),
+                    sigma_bps: 40.0,
+                },
+            ],
+            corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        });
+        let expanded = cfg.expand_and_validate().unwrap();
+        let nvda = &expanded
+            .iter()
+            .find(|(c, _)| c.primary.market.contains("NVDA"))
+            .unwrap()
+            .0;
+        assert!(
+            nvda.max_notional_usd < 40.0,
+            "high-vol NVDA must be tightened"
+        );
+        assert!(nvda.clip_usd <= nvda.max_notional_usd * 0.5 + 1e-6);
+
+        // Negative volatility in risk_cap_plan MUST fail closed.
+        cfg.risk_cap_plan.as_mut().unwrap().symbols[0].sigma_bps = -1.0;
+        assert!(cfg.expand_and_validate().is_err());
     }
 }

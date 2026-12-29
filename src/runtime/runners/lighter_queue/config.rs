@@ -205,6 +205,13 @@ impl LighterQueueArmConfig {
             self.strategy.max_position_notional_usd,
             self.strategy.quote_notional_usd
         );
+        if let Some(ref shield) = self.lead_cancel_shield {
+            ensure!(
+                !shield.require_sweep_surge,
+                "arm '{}' lead_cancel_shield.require_sweep_surge is unsupported by lighter_queue_mm (no public trade sweep feed wired)",
+                self.symbol
+            );
+        }
         Ok(())
     }
 }

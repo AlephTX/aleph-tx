@@ -104,7 +104,7 @@ pub(super) fn align_depth_snapshot(
     *last_depth_recv_ms = depth_recv_ms;
     Some(FastBookSnapshot {
         source_ms: depth_recv_ms,
-        feeder_receipt_ms: Some(depth_recv_ms),
+        feeder_receipt_ms: l1_slot.feeder_receipt_ms,
         bid_px: best_bid.price,
         bid_sz: best_bid.size,
         ask_px: best_ask.price,
@@ -138,6 +138,7 @@ mod tests {
             bid_sz: 5.0,
             ask_sz: 5.0,
             recv_ms,
+            feeder_receipt_ms: Some(recv_ms + 7),
         }
     }
 
@@ -167,10 +168,23 @@ mod tests {
         let snap = align_depth_snapshot(&depth, &l1, DEFAULT_MAX_L2_L1_SKEW_MS, &mut watermark)
             .expect("aligned L2 snapshot");
         assert_eq!(watermark, 10_050);
+        assert_eq!(snap.source_ms, 10_050);
+        assert_eq!(snap.feeder_receipt_ms, Some(10_007));
         assert_eq!(snap.bids.len(), 5);
         assert_eq!(snap.asks.len(), 5);
         assert!((snap.bid_px - 99.99).abs() < 1e-12);
         assert!((snap.ask_px - 100.01).abs() < 1e-12);
+
+        let mut l1_legacy = sample_l1(10_050);
+        l1_legacy.feeder_receipt_ms = None;
+        let snap_legacy = align_depth_snapshot(
+            &sample_depth(10_060, 99.99, 100.01),
+            &l1_legacy,
+            DEFAULT_MAX_L2_L1_SKEW_MS,
+            &mut watermark,
+        )
+        .expect("legacy L1 without feeder_receipt_ms preserves None");
+        assert_eq!(snap_legacy.feeder_receipt_ms, None);
     }
 
     #[test]

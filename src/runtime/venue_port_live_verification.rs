@@ -328,6 +328,21 @@ impl<K: Ord, T> VerificationReads<K, T> {
         }
     }
 
+    /// Peek only. A busy, interrupted, failed or superseded round is missing.
+    /// Never create a cache entry or start the request on a miss.
+    pub(super) fn completed(&self, key: &K, fence: Instant) -> Option<(u64, Arc<T>)> {
+        let cell = {
+            let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+            let (current, cell) = latest.get(key)?;
+            if *current != fence {
+                return None;
+            }
+            Arc::clone(cell)
+        };
+        let result = cell.try_lock().ok()?;
+        result.as_ref()?.as_ref().ok().cloned()
+    }
+
     pub(super) async fn read(
         &self,
         key: K,

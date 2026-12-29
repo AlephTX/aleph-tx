@@ -351,6 +351,7 @@ async fn s1_p1_4_p1_5_p1_6_p1_7_p2_9_classifiers_shm_freshness_ws_and_bulk_guard
         side: ArcusSide::Buy,
         status: "CANCELED".to_owned(),
         price: d("100.00"),
+        cancel_reason: None,
         original_size: d("0.10"),
         remaining_size: Decimal::ZERO,
         created_at: None,
@@ -760,4 +761,36 @@ async fn shutdown_arcus_proof_bounds_history_and_deduplicates_account_reads() {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3 + 4 + 3 * round);
     }
+}
+
+#[tokio::test]
+async fn shutdown_order_pool_is_fresh_scoped_and_redacted() {
+    let address = format!("0x{}", "a7".repeat(20));
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let url = super::verification::tests::mock_exchange({
+        let address = address.clone();
+        let calls = calls.clone();
+        move |path, _| {
+            assert_eq!(path, "/v1/rateLimit");
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            json!({"address":if *n==3 {"omit-private-details"} else {&address},
+                "accountIndex": if *n==4 {0} else {1},
+                "order":{"used":*n, "cap":if *n==2 {2} else {10}, "nextAvailableMs": if *n==2 || *n==5 {5000} else {0}},
+                "cancel":{"used":0, "cap":20}})
+        }
+    })
+    .await;
+    let port = loopback_arcus_port(address.clone(), url);
+    for expected in [(1, 10, Some(0)), (2, 2, Some(5000))] {
+        let snap = port.shutdown_order_pool().await.unwrap().unwrap();
+        assert_eq!((snap.used, snap.cap, snap.next_available_ms), expected);
+    }
+    // Wrong address, wrong account, then a positive timer despite available capacity.
+    for _ in 0..3 {
+        let err = port.shutdown_order_pool().await.unwrap_err();
+        let detail = format!("{err:#}");
+        assert!(!detail.contains("omit-private-details") && !detail.contains(&address));
+    }
+    assert_eq!(*calls.lock().unwrap(), 5);
 }

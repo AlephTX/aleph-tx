@@ -490,11 +490,13 @@ async fn r337_single_pair_runner_excludes_account_rtt_skips_poll_sleep_and_enfor
         }
         async fn fetch_account_since(
             &self,
-            _now_ms: u64,
+            now_ms: u64,
             _min_fresh_at: std::time::Instant,
         ) -> Result<VenueAccountState> {
+            // The real verification cache stamps this request's start.
+            // Completion advances the clock used for the 200 ms deadline.
             self.clock.advance_ms(self.rtt_ms);
-            self.sim.fetch_account(self.clock.now_unix_ms()).await
+            self.sim.fetch_account(now_ms).await
         }
         async fn submit_order(&self, req: &VenueOrderReq) -> Result<VenueOrderResult> {
             let res = self.sim.submit_order(req).await?;

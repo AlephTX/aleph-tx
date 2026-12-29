@@ -1,5 +1,130 @@
 use super::*;
 
+#[test]
+fn signed_pool_usage_never_budgets_bonus_points() {
+    for (used, left) in [(i64::MIN, 12), (-5, 12), (0, 12), (12, 0), (i64::MAX, 0)] {
+        let pool: crate::exchanges::arcus::RateLimitPool =
+            serde_json::from_value(json!({"used":used,"cap":12})).unwrap();
+        assert_eq!(pool.used, used);
+        assert_eq!(pool.remaining(), left);
+    }
+    for invalid in [json!(u64::MAX), json!(-0.1), json!("-1")] {
+        assert!(
+            serde_json::from_value::<crate::exchanges::arcus::RateLimitPool>(
+                json!({"used":invalid,"cap":12})
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn pool_usage_respects_signed_wire_bounds_and_negative_credit_timer() {
+    use crate::exchanges::arcus::RateLimitPool;
+    for (used, cap, delay, valid) in [
+        (-1, 0, 1, false),
+        (-1, 12, 1, false),
+        (-1, 12, 0, true),
+        (0, u64::MAX, 0, false),
+        (12, 12, u64::MAX, false),
+        (12, 12, 10_000, true),
+        (13, 12, 0, true),
+    ] {
+        assert_eq!(
+            RateLimitPool {
+                used,
+                cap,
+                next_available_ms: Some(delay)
+            }
+            .consistent(),
+            valid
+        );
+    }
+}
+
+fn pool_response(address: &str, index: u32) -> Value {
+    json!({
+        "address": address,
+        "accountIndex": index,
+        "order": {"used": 12, "cap": 12, "nextAvailableMs": 60_u64},
+        "cancel": {"used": 1, "cap": 20}
+    })
+}
+
+#[tokio::test]
+async fn rate_limit_once_requires_success_and_both_account_identifiers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = ArcusInfo::new(Network::Testnet)
+        .unwrap()
+        .with_test_url(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        for (status, address, index) in [
+            ("200 OK", ADDRESS, 2),
+            ("200 OK", ADDRESS, 0),
+            ("200 OK", "0x2222222222222222222222222222222222222222", 2),
+            ("429 Too Many Requests", ADDRESS, 2),
+            ("302 Found", ADDRESS, 2),
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, line, _, _) = read_request(socket).await;
+            assert_eq!(
+                line,
+                format!("GET /v1/rateLimit?address={ADDRESS}&accountIndex=2 HTTP/1.1\r\n")
+            );
+            respond(socket, status, pool_response(address, index)).await;
+        }
+    });
+    let snapshot = info.rate_limit_once(ADDRESS, 2).await.unwrap();
+    assert_eq!(snapshot.order.remaining(), 0);
+    assert_eq!(snapshot.order.next_available_ms, Some(60));
+    assert_eq!(snapshot.cancel.remaining(), 19);
+    for reason in [
+        "accountIndex mismatch",
+        "address mismatch",
+        "429",
+        "unexpected",
+    ] {
+        let err = info.rate_limit_once(ADDRESS, 2).await.unwrap_err();
+        assert!(err.to_string().contains(reason));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rate_limit_once_does_not_retry_disconnect_while_normal_get_recovers() {
+    for once in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = ArcusInfo::new(Network::Testnet)
+            .unwrap()
+            .with_test_url(format!("http://{}", listener.local_addr().unwrap()));
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, line, _, _) = read_request(socket).await;
+            assert!(line.starts_with("GET /v1/rateLimit?"));
+            drop(socket);
+            // Count an actual retry until the request returns, without relying
+            // on a fixed quiet interval after the forced pre-response EOF.
+            tokio::select! {
+                connection = listener.accept() => {
+                    let (socket, _, _, _) = read_request(connection.unwrap().0).await;
+                    respond(socket, "200 OK", pool_response(ADDRESS, 2)).await;
+                    2
+                }
+                _ = finished => 1,
+            }
+        });
+        let result = if once {
+            info.rate_limit_once(ADDRESS, 2).await
+        } else {
+            info.rate_limit(ADDRESS, 2).await
+        };
+        let _ = done.send(());
+        assert_eq!(server.await.unwrap(), if once { 1 } else { 2 });
+        assert_eq!(result.is_err(), once);
+    }
+}
+
 #[tokio::test]
 async fn rate_limit_validates_account_index_and_parses_pools() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

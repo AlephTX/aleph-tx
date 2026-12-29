@@ -5,6 +5,18 @@ use super::*;
 /// the HL terminal proof when `orderStatus(cloid)` lags (`unknownOid`).
 #[tokio::test]
 async fn filled_ack_hedges_arcus_before_hl_reconcile_and_uses_oid_fallback() {
+    check_reconciled_fast_hedge(false).await;
+}
+
+#[tokio::test]
+async fn portfolio_slot_publishes_only_the_reconciled_hedge_fill() {
+    check_reconciled_fast_hedge(true).await;
+}
+
+async fn check_reconciled_fast_hedge(portfolio: bool) {
+    use crate::runtime::runners::arcus_xyz::portfolio_live::portfolio_session_header;
+    use crate::telemetry_sink::{SessionInfo, TelemetrySink};
+
     let mock = Arc::new(Mutex::new(MockVenueState {
         hl_hide_cloid_lookup: true,
         hl_require_arcus_before_oid_found: true,
@@ -30,6 +42,30 @@ async fn filled_ack_hedges_arcus_before_hl_reconcile_and_uses_oid_fallback() {
         d("100.0"),
         d("100.01"),
     );
+    let session = SessionInfo {
+        session_id: "fast-hedge".into(),
+        network: "testnet".into(),
+        exchange: if portfolio {
+            "arcus_xyz_portfolio"
+        } else {
+            "arcus_xyz_basis"
+        }
+        .into(),
+        symbol: cfg.arcus_symbol.clone(),
+        market_id: 0,
+        account: 0,
+        hedge_account: None,
+    };
+    let sink = if portfolio {
+        TelemetrySink::open_record(
+            &root,
+            &session.session_id,
+            &portfolio_session_header(&session),
+        )
+    } else {
+        TelemetrySink::open(&root, &session)
+    }
+    .expect("open synthetic telemetry");
     let clock = SystemClock;
     let ctx = LiveStaticCtx {
         pegs: tokio::sync::watch::channel(Default::default()).1,
@@ -37,12 +73,12 @@ async fn filled_ack_hedges_arcus_before_hl_reconcile_and_uses_oid_fallback() {
         cfg: &cfg,
         journal: &journal,
         exposure_ledger: default_live_exposure_ledger(),
-        telemetry: None,
+        telemetry: Some(&sink),
         session_start_equity: 1000.0,
         gateway: &gateway,
         clock: &clock,
         shutdown_done: std::sync::atomic::AtomicBool::new(false),
-        defer_shutdown_to_portfolio: None,
+        defer_shutdown_to_portfolio: portfolio.then(|| Mutex::new(None)),
     };
     let meta = PairOrderMeta {
         direction_arcus_buy: true,
@@ -88,6 +124,33 @@ async fn filled_ack_hedges_arcus_before_hl_reconcile_and_uses_oid_fallback() {
     assert_eq!(state.engine.inv_xyz(), d("-0.5"));
     assert_eq!(state.basis.arc.position(), d("0.5"));
     assert_eq!(journal.unresolved_count(), 0);
+    assert_eq!(ctx.session_telemetry().is_none(), portfolio);
+    sink.stopped()
+        .await
+        .expect("coordinator can drain the sink");
+    let events: Vec<Value> = fs::read_to_string(root.join("fast-hedge.jsonl"))
+        .expect("read synthetic telemetry")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("telemetry JSON"))
+        .collect();
+    let kinds: Vec<_> = events
+        .iter()
+        .map(|e| e["type"].as_str().expect("record type"))
+        .collect();
+    if portfolio {
+        assert_eq!(kinds, ["session", "hedge_fill", "stopped"]);
+        assert_eq!(events[0]["snapshot_scope"], "portfolio");
+    } else {
+        assert_eq!(kinds, ["session", "hedge_fill", "snapshot", "stopped"]);
+        assert!(events[0].get("snapshot_scope").is_none());
+        assert_eq!(events[2]["exchange_position"], 0.5);
+        assert_eq!(events[2]["confirmed_position"], 0.0);
+    }
+    assert_eq!(events[0]["exchange"], session.exchange);
+    assert!(events[0]["ts_ms"].is_u64());
+    assert!(events[0]["git_commit"].is_string());
+    assert!(events[0]["build_profile"].is_string());
+    assert_eq!(events[1]["position_after"], -0.5);
     let g = mock.lock().unwrap();
     assert_eq!(g.arc_placed, vec![(true, false, d("0.5"))]);
     assert_eq!(g.hl_placed, vec![(false, false, d("0.5"))]);

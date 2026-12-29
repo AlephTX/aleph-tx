@@ -253,10 +253,16 @@ pub fn strip_own_resting_orders_with_tolerance(
         return StrippedBook::invalid_empty();
     }
 
-    let (bids, bid_len, stripped_bid_qty) =
-        strip_side(raw_bids, own_orders, OmsSide::Buy, price_tolerance);
-    let (asks, ask_len, stripped_ask_qty) =
-        strip_side(raw_asks, own_orders, OmsSide::Sell, price_tolerance);
+    let Some((bids, bid_len, stripped_bid_qty)) =
+        strip_side(raw_bids, own_orders, OmsSide::Buy, price_tolerance)
+    else {
+        return StrippedBook::invalid_empty();
+    };
+    let Some((asks, ask_len, stripped_ask_qty)) =
+        strip_side(raw_asks, own_orders, OmsSide::Sell, price_tolerance)
+    else {
+        return StrippedBook::invalid_empty();
+    };
     StrippedBook {
         bids,
         bid_len,
@@ -305,7 +311,42 @@ fn strip_side(
     own_orders: &[OwnOrderQuote],
     side: OmsSide,
     price_tolerance: Decimal,
-) -> ([BookLevel; MAX_BOOK_LEVELS], usize, Decimal) {
+) -> Option<([BookLevel; MAX_BOOK_LEVELS], usize, Decimal)> {
+    // Enforce single-consumption conservation and fail closed whenever a strippable
+    // own order has invalid fields or matches more than one active book level under
+    // a non-zero price tolerance (preventing double-subtraction across adjacent ticks).
+    for o in own_orders {
+        if o.side != side || !o.state.is_strippable() {
+            continue;
+        }
+        if o.remaining_qty < Decimal::ZERO {
+            return None;
+        }
+        if o.remaining_qty == Decimal::ZERO {
+            continue;
+        }
+        if o.price <= Decimal::ZERO {
+            return None;
+        }
+        if price_tolerance > Decimal::ZERO {
+            let mut matched_levels = 0usize;
+            for level in raw_levels {
+                if level.price <= Decimal::ZERO || level.qty <= Decimal::ZERO {
+                    continue;
+                }
+                if o.price
+                    .checked_sub(level.price)
+                    .is_some_and(|diff| diff.abs() <= price_tolerance)
+                {
+                    matched_levels += 1;
+                    if matched_levels > 1 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = [BookLevel::default(); MAX_BOOK_LEVELS];
     let mut out_len = 0usize;
     let mut total_stripped = Decimal::ZERO;
@@ -338,7 +379,7 @@ fn strip_side(
         }
     }
 
-    (out, out_len, total_stripped)
+    Some((out, out_len, total_stripped))
 }
 
 #[cfg(test)]
@@ -562,5 +603,69 @@ mod tests {
             }],
         );
         assert_eq!(stripped_q.best_bid(), Some(lvl("3000.00", "3.0")));
+    }
+
+    #[test]
+    fn non_zero_tolerance_ambiguity_fails_closed_and_preserves_conservation() {
+        let bids = [lvl("100.00", "1"), lvl("99.99", "1"), lvl("99.98", "1")];
+        let asks = [lvl("100.05", "1"), lvl("100.06", "1"), lvl("100.07", "1")];
+        let own_bid = [OwnOrderQuote {
+            side: OmsSide::Buy,
+            price: d("100.00"),
+            remaining_qty: d("1"),
+            state: OwnOrderBookState::Resting,
+        }];
+
+        // Exact match (tolerance = 0): strips 1 from 100.00 only, advancing L1 to 99.99.
+        let exact = strip_own_resting_orders(&bids, &asks, &own_bid);
+        assert!(exact.is_valid());
+        assert_eq!(exact.best_bid(), Some(lvl("99.99", "1")));
+        assert_eq!(exact.stripped_bid_qty, d("1"));
+
+        // Ambiguous tolerance = 0.01 covers both 100.00 and 99.99: MUST fail closed
+        // instead of double-subtracting qty=2 and advancing L1 to 99.98!
+        let ambig_bid = strip_own_resting_orders_with_tolerance(&bids, &asks, &own_bid, d("0.01"));
+        assert!(!ambig_bid.is_valid());
+        assert_eq!(ambig_bid.mid_price(), None);
+        assert_eq!(ambig_bid.touch_microprice(), None);
+        assert_eq!(ambig_bid.stripped_bid_qty, Decimal::ZERO);
+
+        // Ask-side ambiguity also fails closed.
+        let own_ask = [OwnOrderQuote {
+            side: OmsSide::Sell,
+            price: d("100.05"),
+            remaining_qty: d("1"),
+            state: OwnOrderBookState::PendingCancel,
+        }];
+        let ambig_ask = strip_own_resting_orders_with_tolerance(&bids, &asks, &own_ask, d("0.01"));
+        assert!(!ambig_ask.is_valid());
+        assert_eq!(ambig_ask.mid_price(), None);
+
+        // Non-zero tolerance matching a UNIQUE level succeeds and conserves quantity.
+        let wide_bids = [lvl("100.00", "5"), lvl("99.90", "10")];
+        let unique_own = [OwnOrderQuote {
+            side: OmsSide::Buy,
+            price: d("100.005"),
+            remaining_qty: d("2"),
+            state: OwnOrderBookState::Resting,
+        }];
+        let unique =
+            strip_own_resting_orders_with_tolerance(&wide_bids, &asks, &unique_own, d("0.01"));
+        assert!(unique.is_valid());
+        assert_eq!(unique.best_bid(), Some(lvl("100.00", "3")));
+        assert_eq!(unique.stripped_bid_qty, d("2"));
+
+        // Non-strippable (PendingCreate/Terminal) orders never trigger ambiguity failure.
+        let non_strippable = [OwnOrderQuote {
+            side: OmsSide::Buy,
+            price: d("100.00"),
+            remaining_qty: d("1"),
+            state: OwnOrderBookState::PendingCreate,
+        }];
+        let ignored =
+            strip_own_resting_orders_with_tolerance(&bids, &asks, &non_strippable, d("0.01"));
+        assert!(ignored.is_valid());
+        assert_eq!(ignored.best_bid(), Some(lvl("100.00", "1")));
+        assert_eq!(ignored.stripped_bid_qty, Decimal::ZERO);
     }
 }

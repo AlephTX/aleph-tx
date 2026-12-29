@@ -158,7 +158,7 @@ async fn connect_strategy(
     let stats = ipc.join("aleph-account-stats");
     let depth = ipc.join("aleph-depth");
     let (mut event_reader, shm_reader, account_reader, depth_reader) = tokio::try_join!(
-        wait_for_resource(&events, |path| Ok(ShmEventReaderV2::new(path)?)),
+        wait_for_resource(&events, |path| Ok(ShmEventReaderV2::open_at_tail(path)?)),
         wait_for_resource(&market, |path| ShmReader::open(path, 2048)),
         wait_for_resource(&stats, |path| Ok(AccountStatsReader::open(path)?)),
         async {
@@ -171,7 +171,6 @@ async fn connect_strategy(
             }
         },
     )?;
-    event_reader.skip_to_end();
     let latch = ShutdownLatch::new();
     let panic_guard =
         LivePanicHookGuard::install("lighter_inventory_mm", latch.clone()).with_watch(stop.clone());
@@ -186,10 +185,6 @@ async fn connect_strategy(
         async move {
             let mut idle_backoff = PRIVATE_EVENT_BACKOFF_MIN;
             loop {
-                if event_reader.write_idx() < event_reader.local_read_idx() {
-                    event_reader.skip_to_end();
-                    event_tracker.reset_event_sequence();
-                }
                 let mut processed = false;
                 while let Some(event) = event_reader.try_read() {
                     processed = true;
@@ -214,6 +209,7 @@ async fn connect_strategy(
                 }
                 if event_reader.take_integrity_loss() {
                     event_tracker.require_reconciliation();
+                    event_tracker.reset_event_sequence();
                 }
                 if processed {
                     idle_backoff = next_private_event_backoff(idle_backoff, true);

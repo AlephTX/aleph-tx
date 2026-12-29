@@ -27,8 +27,39 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Acquire cross-route POSIX `flock` account locks for a live `entropy_lighter` session.
+pub(super) fn lock_live_handles(
+    handles: &LiveHandles,
+) -> Result<Vec<crate::runtime::app_harness::ProcessLockGuard>> {
+    crate::runtime::account_locks::lock_hl_lighter_live(
+        &handles.cfg.network,
+        &handles.hl_account,
+        None,
+        handles.lighter_domain.lock_slug(),
+        handles.lighter_creds.account_index(),
+        &handles.lighter_creds.all_api_key_indices(),
+        i32::try_from(handles.cfg.lighter_market_id)
+            .context("lighter_market_id out of i32 range")?,
+    )
+}
+
+/// Resolve the persistent per-lane Lighter nonce high-water directory,
+/// defaulting to the parent directory of `cfg.journal_path` (or `"state"`).
+pub(in crate::runtime::runners) fn resolved_nonce_high_water_dir(
+    cfg: &EntropyLighterConfig,
+) -> PathBuf {
+    if let Some(ref dir) = cfg.nonce_high_water_dir {
+        return dir.clone();
+    }
+    cfg.journal_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("state"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct QuietDefectsPreflight {
@@ -366,7 +397,8 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         cfg.lighter_static_precision.clone(),
         Some(&waf_breaker),
     )
-    .await?;
+    .await?
+    .with_nonce_high_water_dir(resolved_nonce_high_water_dir(cfg))?;
     lt_client.validate_symbol(&cfg.lighter_symbol)?;
     lt_client.set_order_tracker(Arc::clone(&lighter_tracker));
     let lt_open = lt_client

@@ -446,7 +446,11 @@ pub async fn run_portfolio_live_canary(
     let shutdown = ShutdownLatch::new();
     let drain = ShutdownLatch::new();
     let _panic_guard = LivePanicHookGuard::install("pair_basis_portfolio", shutdown.clone());
-    let _sig = AbortGuard(shutdown.install_signal_handlers()?);
+    let _sig = AbortGuard(shutdown.install_signal_handlers_with(move || {
+        if require_signer {
+            crate::order_budget::rest_load::e4_boundary(1);
+        }
+    })?);
     let _usr1 = AbortGuard(drain.install_usr1_handler()?);
     let _accounts = if require_signer {
         let guards =
@@ -503,12 +507,15 @@ pub async fn run_portfolio_live_canary(
         None
     };
     let max_fx_age = cfg.base.cross_stablecoin_max_fx_age_ms;
-    run_guarded_portfolio_loop_with_drain(
+    run_guarded_portfolio_loop_with_policy(
         &cfg.portfolio_id,
         PortfolioRiskCaps {
             portfolio_max_notional_usd: cfg.portfolio_max_notional_usd,
             max_venue_margin_util: cfg.max_venue_margin_util,
             max_venue_leverage: cfg.max_venue_leverage,
+        },
+        super::PortfolioLoopPolicy {
+            notional_cap_basis: cfg.notional_cap_basis,
         },
         connected,
         &opts,

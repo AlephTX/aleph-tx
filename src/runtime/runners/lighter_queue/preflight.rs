@@ -67,9 +67,10 @@ pub(crate) fn canonical_symbol_matches(config_sym: &str, venue_sym: &str) -> boo
 pub(super) fn meta_pre_close(cfg: &LighterQueueMmConfig, now_ms: u64) -> bool {
     use crate::strategy::rwa_calendar::{
         DEFAULT_MULTI_DAY_GAP_MS, DEFAULT_RWA_FLATTEN_LEAD_MS, is_in_rwa_pre_close_flatten_window,
+        is_rwa_equity_symbol,
     };
     cfg.lighter_domain == "robinhood"
-        && canonical_symbol_matches("META", &cfg.arm.symbol)
+        && is_rwa_equity_symbol(&cfg.arm.symbol)
         && is_in_rwa_pre_close_flatten_window(
             now_ms,
             DEFAULT_RWA_FLATTEN_LEAD_MS,
@@ -357,18 +358,22 @@ pub async fn run_canary_preflight(
                 );
             }
         };
+        let tgt_rx_ms = tgt.feeder_receipt_ms.unwrap_or(tgt.recv_ms);
         ensure!(
-            tgt.recv_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms),
-            "SHM target book timestamp {} exceeds now {} by more than max_venue_clock_skew_ms={}",
+            tgt_rx_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms),
+            "SHM target book receipt timestamp {} (source_ms={}) exceeds now {} by more than max_venue_clock_skew_ms={}",
+            tgt_rx_ms,
             tgt.recv_ms,
             check_now,
             cfg.max_venue_clock_skew_ms
         );
-        let age_ms = check_now.saturating_sub(tgt.recv_ms);
+        let age_ms = check_now.saturating_sub(tgt_rx_ms);
         ensure!(
             age_ms <= cfg.arm.strategy.max_book_age_ms,
-            "SHM target book is stale ({age_ms}ms > max_book_age_ms={}ms)",
-            cfg.arm.strategy.max_book_age_ms
+            "SHM target book is stale ({age_ms}ms > max_book_age_ms={}ms; feeder_receipt_ms={:?}, source_ms={})",
+            cfg.arm.strategy.max_book_age_ms,
+            tgt.feeder_receipt_ms,
+            tgt.recv_ms
         );
         let fresh_refs = cfg
             .arm
@@ -378,7 +383,8 @@ pub async fn run_canary_preflight(
                 matches!(
                     decode_shm_slot(&slots, ex, cfg.arm.symbol_id),
                     ShmSlotDecode::Valid(r)
-                        if r.recv_ms <= check_now.saturating_add(cfg.max_venue_clock_skew_ms)
+                        if r.feeder_receipt_ms.unwrap_or(r.recv_ms)
+                            <= check_now.saturating_add(cfg.max_venue_clock_skew_ms)
                 )
             })
             .count();
@@ -397,6 +403,8 @@ pub async fn run_canary_preflight(
             "target_bid": tgt.bid,
             "target_ask": tgt.ask,
             "age_ms": age_ms,
+            "feeder_receipt_ms": tgt.feeder_receipt_ms,
+            "source_ms": tgt.recv_ms,
             "active_refs": fresh_refs,
         })
     } else {
@@ -500,6 +508,66 @@ mod shm_isolation_tests {
             read_shm_tick_into_oms(&mut reader2, None, &cfg, &mut oms, &mut last_depth, now_ms);
         assert!(matches!(tgt2, TargetBookPoll::Empty));
         assert_eq!(reader2.exhausted_spins(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_shm_tick_prefers_abi_v2_feeder_receipt_ms_over_stale_venue_ts() {
+        let dir = std::env::temp_dir().join(format!("lqm_shm_rx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = sample_config(&dir);
+        cfg.arm.ref_exchange_ids = vec![EXCH_LIGHTER];
+        let path = dir.join("bbo.shm");
+        let (sid, now_ms, hdr) = (cfg.arm.symbol_id, 1_797_548_355_000_u64, NUM_SYMBOLS * 8);
+        let venue_ms = now_ms - 12_000;
+        let receipt_ms = now_ms - 15;
+        let slot_sz = std::mem::size_of::<ShmBboMessage>();
+        let mut buf = vec![0_u8; hdr + NUM_SYMBOLS * NUM_EXCHANGES * slot_sz];
+        buf[hdr + 48..hdr + 64].copy_from_slice(&SHM_MAGIC_V12);
+        for (exch, bid, ask) in [
+            (EXCH_LIGHTER, 500.0, 500.2),
+            (EXCH_LIGHTER_ROBINHOOD, 500.05, 500.15),
+        ] {
+            let mut msg = ShmBboMessage {
+                seqlock: 2,
+                msg_type: 1,
+                exchange_id: exch,
+                symbol_id: sid,
+                timestamp_ns: venue_ms * 1_000_000,
+                bid_price: bid,
+                bid_size: 5.0,
+                ask_price: ask,
+                ask_size: 5.0,
+                _reserved: [0; 16],
+            };
+            msg.set_feeder_receipt_ns(receipt_ms * 1_000_000);
+            let off = hdr + (usize::from(sid) * NUM_EXCHANGES + usize::from(exch)) * slot_sz;
+            // SAFETY: `ShmBboMessage` is a `#[repr(C)]` plain struct of size `slot_sz`.
+            let raw = unsafe {
+                std::slice::from_raw_parts((&msg as *const ShmBboMessage).cast::<u8>(), slot_sz)
+            };
+            buf[off..off + slot_sz].copy_from_slice(raw);
+        }
+        std::fs::write(&path, &buf).unwrap();
+
+        let mut oms = LighterQueueOms::new(
+            cfg.arm.clone(),
+            cfg.max_price_band_bps,
+            cfg.max_venue_clock_skew_ms,
+            cfg.defense,
+        )
+        .unwrap();
+        let mut reader = ShmReader::open(path.to_str().unwrap(), NUM_SYMBOLS).unwrap();
+        let mut last_depth = 0_u64;
+        let (tgt, _) =
+            read_shm_tick_into_oms(&mut reader, None, &cfg, &mut oms, &mut last_depth, now_ms);
+        match tgt {
+            TargetBookPoll::Valid(upd) => {
+                assert_eq!(upd.received_at_ms, receipt_ms);
+                assert_eq!(upd.source_ms, Some(venue_ms));
+            }
+            other => panic!("expected Valid update, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -60,7 +60,8 @@ fn arcus_order_matches_intent(
     } else {
         ArcusSide::Sell
     };
-    order.order_id == order_id
+    crate::exchanges::arcus::order_reason_consistent(&order.status, order.cancel_reason.as_deref())
+        && order.order_id == order_id
         && order.market_id == market_id
         && order
             .client_id
@@ -74,7 +75,7 @@ fn arcus_order_matches_intent(
         && order.remaining_size <= qty
 }
 
-fn is_arcus_open_status(status_upper: &str) -> bool {
+pub(super) fn is_arcus_open_status(status_upper: &str) -> bool {
     matches!(
         status_upper,
         "OPEN" | "NEW" | "PENDING" | "PARTIALLY_FILLED"
@@ -83,7 +84,7 @@ fn is_arcus_open_status(status_upper: &str) -> bool {
 
 /// Classify a terminal Arcus status string into `(VenueOrderStatus, include_reason)`.
 /// Returns `Ok(None)` while still resting and `Err` on contradictory fill sizes or unknown statuses.
-fn classify_arcus_status(
+pub(super) fn classify_arcus_status(
     status_upper: &str,
     original_size: Decimal,
     filled: Decimal,
@@ -181,6 +182,13 @@ pub(crate) fn classify_arcus_order_lookup(
             && order.remaining_size <= order.original_size,
         "Arcus order lookup remaining size outside original quantity"
     );
+    ensure!(
+        crate::exchanges::arcus::order_reason_consistent(
+            &order.status,
+            order.cancel_reason.as_deref()
+        ),
+        "Arcus order cancellation is transitional or unrecognized"
+    );
     let filled = order.original_size - order.remaining_size;
     let status_upper = order.status.to_ascii_uppercase();
     let Some((status, include_reason)) =
@@ -266,6 +274,43 @@ pub(crate) fn classify_hl_exec_status_for_tif(
         };
     }
     classify_hl_exec_status(client_order_id, expected_qty, status)
+}
+
+/// Match the complete prepared request before trusting any terminal quantities.
+/// Recovery reads it from the journal. Passive supervision repeats native price rounding.
+pub(crate) fn classify_hl_lookup_for_request(
+    req: &VenueOrderReq,
+    market: &str,
+    oid: Option<u64>,
+    lookup: HlOrderLookup,
+) -> Result<Option<VenueOrderResult>> {
+    if let HlOrderLookup::Found(loc) = &lookup {
+        let original = loc
+            .order
+            .original_size
+            .as_deref()
+            .context("missing HL size")?;
+        ensure!(
+            Decimal::from_str_exact(original)? == req.qty
+                && req.limit_price > Decimal::ZERO
+                && Decimal::from_str_exact(&loc.order.limit_px)? == req.limit_price
+                && loc.order.side == if req.is_buy { "B" } else { "A" },
+            "HL order lookup request mismatch"
+        );
+        ensure!(
+            req.tif == OrderTimeInForce::Ioc
+                || loc.status != "filled"
+                || Decimal::from_str_exact(&loc.order.sz)?.is_zero(),
+            "HL non-IOC filled status with remainder requires reconciliation"
+        );
+    }
+    classify_hl_order_lookup_with_fill_px_policy(
+        &req.client_order_id,
+        market,
+        oid,
+        lookup,
+        req.tif == OrderTimeInForce::PostOnly,
+    )
 }
 
 /// Convert a Hyperliquid `orderStatus` or private-WS `orderUpdates` lookup into a terminal

@@ -1,8 +1,14 @@
 //! Common account locks across pair_basis and arcus_xyz. Independent of journal roots.
-use super::{app_harness::ProcessLockGuard, venue_port::live::LiveVenuePort};
+use super::{
+    account_locks::{
+        LockMode, arcus_account_scope, bulk_account_scope, hl_account_scope, lighter_account_scope,
+        lock_specs,
+    },
+    app_harness::ProcessLockGuard,
+    venue_port::live::LiveVenuePort,
+};
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 /// Changing the state root resets both the order epochs and the daily loss baseline.
 pub(crate) fn check_live_state_dir(dir: &Path) -> Result<()> {
@@ -23,16 +29,10 @@ fn check_state_root(dir: &Path, expected: &Path) -> Result<()> {
 }
 
 pub(crate) fn arcus_scope(network: &str, address: &str, index: u8) -> String {
-    digest(format!(
-        "{network}/arcus/{}/{index}",
-        address.to_ascii_lowercase()
-    ))
+    arcus_account_scope(network, address, index)
 }
 pub(crate) fn hl_scope(network: &str, account: &str) -> String {
-    digest(format!("{network}/hl/{}", account.to_ascii_lowercase()))
-}
-fn digest(scope: String) -> String {
-    hex::encode(Sha256::digest(scope.as_bytes()))
+    hl_account_scope(network, account)
 }
 
 pub(crate) fn lock_live<'a>(
@@ -48,52 +48,20 @@ pub(crate) fn live_scope(p: &LiveVenuePort) -> String {
             let (address, index) = arc.account_key();
             arcus_scope("mainnet", address, index)
         }
-        LiveVenuePort::Bulk(bulk) => digest(format!("mainnet/bulk/{}", bulk.account_pubkey())),
+        LiveVenuePort::Bulk(bulk) => bulk_account_scope("mainnet", bulk.account_pubkey()),
+        LiveVenuePort::Lighter(lt) => lighter_account_scope(lt.domain_label(), lt.account_index()),
     }
 }
 
 pub(crate) fn lock_scopes(
     scopes: impl IntoIterator<Item = String>,
 ) -> Result<Vec<ProcessLockGuard>> {
-    // A per-process override would defeat cross-route mutual exclusion on Oasis.
-    #[cfg(target_os = "linux")]
-    let root = Path::new("/var/lib/aleph-tx/locks");
-    #[cfg(not(target_os = "linux"))]
-    let configured = std::env::var_os("ALEPH_ACCOUNT_LOCK_DIR")
-        .ok_or_else(|| anyhow::anyhow!("non-Linux account locks require ALEPH_ACCOUNT_LOCK_DIR"))?;
-    #[cfg(not(target_os = "linux"))]
-    let root = Path::new(&configured);
-    lock_at(root, scopes)
+    lock_specs(scopes.into_iter().map(|s| (s, LockMode::Exclusive)))
 }
 
+#[cfg(test)]
 fn lock_at(root: &Path, scopes: impl IntoIterator<Item = String>) -> Result<Vec<ProcessLockGuard>> {
-    let meta = root.symlink_metadata()?;
-    ensure!(
-        meta.is_dir() && root.is_absolute() && root.canonicalize()?.as_os_str() == root.as_os_str(),
-        "shared trading locks require a canonical directory without symlinks"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            meta.permissions().mode() & 0o7777 == 0o700,
-            "shared trading lock directory must have mode 0700"
-        );
-    }
-    scopes
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|key| {
-            ensure!(
-                key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid account lock scope"
-            );
-            let path = root.join(key);
-            ensure!(!path.is_symlink(), "symlinked account lock");
-            ProcessLockGuard::acquire(path)
-        })
-        .collect()
+    super::account_locks::lock_specs_at(root, scopes.into_iter().map(|s| (s, LockMode::Exclusive)))
 }
 
 #[cfg(test)]

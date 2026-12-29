@@ -741,19 +741,17 @@ impl HyperliquidTrading {
             }
         }
     }
-}
-
-impl HyperliquidTrading {
-    pub(super) fn record_live_action_weight(&self, items: usize) {
+    pub(super) fn record_live_action_weight(&self, items: usize, response_type: &str) {
         if self.info.base_url == self.info.network.base_url() {
-            crate::order_budget::rest_load::hl_action(items);
+            crate::order_budget::rest_load::hl_action(items, response_type);
         }
     }
 }
 
 impl PreparedSubmission<'_> {
     pub async fn send(self) -> Result<Vec<ExecutionStatus>> {
-        self.client.record_live_action_weight(self.expected);
+        self.client
+            .record_live_action_weight(self.expected, self.response_type);
         let response = self
             .client
             .info
@@ -762,18 +760,23 @@ impl PreparedSubmission<'_> {
             .await
             .map_err(|err| SubmissionError::Uncertain(err.to_string()))?;
         let status = response.status();
+        // Never let a stalled body erase a 429. A proxy's non-2xx
+        // response cannot prove a terminal rejection.
+        if !status.is_success() {
+            return Err(SubmissionError::Uncertain(format!("HTTP {status}")).into());
+        }
         let body = response
             .text()
             .await
             .map_err(|err| SubmissionError::Uncertain(err.to_string()))?;
-        // Non-2xx proxies/server responses cannot reliably prove a transaction was rejected.
-        if !status.is_success() {
-            return Err(SubmissionError::Uncertain(format!("HTTP {status}")).into());
-        }
         self.client
             .parse_execution_response_with_expiry(&body, self.response_type, self.expected)
     }
 }
+
+#[cfg(test)]
+#[path = "client_limit_tests.rs"]
+mod limit_tests;
 
 fn unix_ms() -> Result<u64> {
     Ok(u64::try_from(

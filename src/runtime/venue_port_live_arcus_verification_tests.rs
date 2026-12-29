@@ -4,25 +4,50 @@ use super::super::verification::tests::mock_exchange;
 use super::*;
 use serde_json::{Value, json};
 
+impl ArcusLivePort {
+    pub(in super::super) fn for_test(
+        spec: VenueMarketSpec,
+        info: ArcusInfo,
+        trading: Option<Arc<ArcusTrading>>,
+        account: ArcusAccount,
+    ) -> Self {
+        let cache_key = (account.address().to_ascii_lowercase(), account.index());
+        let market = serde_json::from_value(serde_json::json!({
+            "marketId": 53, "marketDisplayName": spec.market, "status": "ONLINE",
+            "type": "PERPETUAL", "baseAsset": "TEST", "quoteAsset": "USD",
+            "tickSize": "0.01", "stepSize": "0.01", "minOrderSize": "0.01",
+            "maxOrderSize": "10", "minOrderNotional": "1"
+        }))
+        .unwrap();
+        Self {
+            spec,
+            info,
+            trading,
+            account,
+            cache_key,
+            market,
+            shm: None,
+            max_shm_age_ms: 0,
+            conflicts: Default::default(),
+            passive_witness: None,
+        }
+    }
+}
+
 fn fixture_port(address: &str, url: String) -> ArcusLivePort {
-    ArcusLivePort {
-        spec: serde_json::from_value(json!({"venue":"arcus","market":"TEST-USD",
-            "maker_fee_bps":0,"taker_fee_bps":1}))
+    let mut port = ArcusLivePort::for_test(
+        serde_json::from_value(
+            json!({"venue":"arcus","market":"TEST-USD","maker_fee_bps":0,"taker_fee_bps":1}),
+        )
         .unwrap(),
-        info: ArcusInfo::new(ArcusNetwork::Testnet)
+        ArcusInfo::new(ArcusNetwork::Testnet)
             .unwrap()
             .with_test_url(url),
-        trading: None,
-        account: ArcusAccount::new(address, 1).unwrap(),
-        cache_key: (address.to_owned(), 1),
-        market: serde_json::from_value(json!({"marketId":7,"marketDisplayName":"TEST-USD",
-            "status":"ONLINE","type":"PERPETUAL","baseAsset":"TEST","quoteAsset":"USD",
-            "tickSize":"1","stepSize":"1","minOrderSize":"1","maxOrderSize":"10",
-            "minOrderNotional":"1"}))
-        .unwrap(),
-        shm: None,
-        max_shm_age_ms: 0,
-    }
+        None,
+        ArcusAccount::new(address, 1).unwrap(),
+    );
+    port.market = serde_json::from_value(json!({"marketId":7,"marketDisplayName":"TEST-USD","status":"ONLINE","type":"PERPETUAL","baseAsset":"TEST","quoteAsset":"USD","tickSize":"1","stepSize":"1","minOrderSize":"1","maxOrderSize":"10","minOrderNotional":"1"})).unwrap();
+    port
 }
 
 #[tokio::test]
@@ -68,12 +93,17 @@ async fn pair_basis_arcus_cancel_sweep_lists_once_and_keeps_market_scope() {
         .collect();
     for round in 1..=3 {
         let fence = Instant::now();
+        // A fenced pass reads only the authoritative order index. An order on
+        // market 7 must never spill into market 8 or trigger an action.
+        for (idx, p) in ports.iter().enumerate() {
+            let proof = p.shutdown_open_orders_absent_since(round, fence).await;
+            let blocked = round == 2 || (round == 1 && idx == 0);
+            assert_eq!(proof.ok(), (!blocked).then_some(0));
+        }
+        assert_eq!(*calls.lock().unwrap(), (round, usize::from(round > 1)));
         let reads = ports.iter().map(|p| p.cancel_all_since(round, fence));
-        for (idx, result) in futures::future::join_all(reads)
-            .await
-            .into_iter()
-            .enumerate()
-        {
+        let results = futures::future::join_all(reads).await;
+        for (idx, result) in results.into_iter().enumerate() {
             if round == 2 {
                 assert!(result.is_err());
             } else {

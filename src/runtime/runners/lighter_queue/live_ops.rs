@@ -602,6 +602,12 @@ pub async fn run_flatten_once(
         cfg.arm.market_id
     ));
     let _lock = ProcessLockGuard::acquire(&lock_path)?;
+    let _host_locks = crate::runtime::account_locks::lock_lighter_market_live(
+        domain.lock_slug(),
+        creds.account_index(),
+        &creds.all_api_key_indices(),
+        i32::try_from(cfg.arm.market_id).context("lighter market_id out of i32 range")?,
+    )?;
     let api = LiveLighterQueueApi::connect(&cfg, creds).await?;
     flatten_once_with_api(&cfg, &api, &SystemClock, true).await
 }

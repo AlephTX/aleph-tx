@@ -1350,6 +1350,7 @@ mod rate_limit;
 pub(crate) mod rest_load;
 pub use rate_limit::looks_like_rate_limit_error;
 pub(crate) use rate_limit::{mentions_http_status, mentions_labeled_code};
+pub use rest_load::start_e4_producer;
 
 /// Official Arcus per-IP base read weights and post-flight per-item charge helpers.
 pub const ARCUS_IP_WEIGHT_ORDER: u32 = 2;
@@ -2328,6 +2329,7 @@ pub enum ArcusCancelStrategy {
 pub struct ArcusPoolState {
     pub used: u64,
     pub cap: u64,
+    /// Local Unix millisecond deadline. A zero value means no reported delay.
     pub next_available_ms: u64,
 }
 
@@ -2502,6 +2504,21 @@ impl ArcusThreePoolBudget {
         expected_account_index: u32,
         resp: &crate::exchanges::arcus::RateLimitSnapshot,
     ) -> Result<()> {
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?;
+        self.sync_rate_limit_snapshot_at(expected_account_index, resp, now_ms)
+    }
+
+    /// Convert the venue's relative delays once, in the caller's admission clock domain.
+    pub fn sync_rate_limit_snapshot_at(
+        &mut self,
+        expected_account_index: u32,
+        resp: &crate::exchanges::arcus::RateLimitSnapshot,
+        observed_ms: u64,
+    ) -> Result<()> {
         ensure!(
             expected_account_index == self.account_index,
             "Arcus budget accountIndex mismatch: expected {expected_account_index}, budget={}",
@@ -2512,16 +2529,29 @@ impl ArcusThreePoolBudget {
             "Arcus /v1/rateLimit accountIndex mismatch: expected {expected_account_index}, got {}",
             resp.account_index
         );
-        self.order_pool = ArcusPoolState {
-            used: resp.order.used,
-            cap: resp.order.cap,
-            next_available_ms: resp.order.next_available_ms.unwrap_or(0),
+        let convert = |pool: crate::exchanges::arcus::RateLimitPool| -> Result<ArcusPoolState> {
+            let delay = pool.next_available_ms.unwrap_or(0);
+            ensure!(
+                pool.consistent(),
+                "Arcus pool delay contradicts available capacity"
+            );
+            Ok(ArcusPoolState {
+                used: pool.charged_usage(),
+                cap: pool.cap,
+                next_available_ms: if delay == 0 {
+                    0
+                } else {
+                    observed_ms
+                        .checked_add(delay)
+                        .ok_or_else(|| anyhow::anyhow!("Arcus pool deadline overflow"))?
+                },
+            })
         };
-        self.cancel_pool = ArcusPoolState {
-            used: resp.cancel.used,
-            cap: resp.cancel.cap,
-            next_available_ms: resp.cancel.next_available_ms.unwrap_or(0),
-        };
+        // Never combine an updated order pool with a rejected cancel snapshot.
+        let order = convert(resp.order)?;
+        let cancel = convert(resp.cancel)?;
+        self.order_pool = order;
+        self.cancel_pool = cancel;
         Ok(())
     }
 
@@ -3371,6 +3401,75 @@ mod tests {
     }
 
     #[test]
+    fn arcus_pool_delay_is_relative_and_never_creates_headroom() {
+        use crate::exchanges::arcus::{RateLimitPool, RateLimitSnapshot};
+        let mut budget = ArcusThreePoolBudget::new(2, 0., Default::default()).unwrap();
+        let mut snapshot = RateLimitSnapshot {
+            address: "synthetic".into(),
+            account_index: 2,
+            order: RateLimitPool {
+                used: 10,
+                cap: 10,
+                next_available_ms: Some(60),
+            },
+            cancel: RateLimitPool {
+                used: 9,
+                cap: 10,
+                next_available_ms: Some(0),
+            },
+        };
+        let now = 1_700_000_000_000;
+        budget
+            .sync_rate_limit_snapshot_at(2, &snapshot, now)
+            .unwrap();
+        let entry = OrderIntentClass::RiskIncreasingEntry;
+        assert_eq!(budget.cancel_pool().next_available_ms, 0);
+        assert_eq!(
+            budget.admit_order_write(now + 59, entry),
+            BudgetDecision::BlockedCooldown { remaining_ms: 1 }
+        );
+        assert!(matches!(
+            budget.admit_order_write(now + 60, entry),
+            BudgetDecision::BlockedHardCap { .. }
+        ));
+        let original = (budget.order_pool(), budget.cancel_pool());
+        snapshot.order.next_available_ms = Some(120);
+        snapshot.cancel.next_available_ms = Some(1);
+        assert!(
+            budget
+                .sync_rate_limit_snapshot_at(2, &snapshot, now)
+                .is_err()
+        );
+        snapshot.cancel.used = 10;
+        snapshot.cancel.next_available_ms = Some(u64::MAX);
+        assert!(
+            budget
+                .sync_rate_limit_snapshot_at(2, &snapshot, now)
+                .is_err()
+        );
+        assert_eq!((budget.order_pool(), budget.cancel_pool()), original);
+        snapshot.order.used = -3;
+        snapshot.cancel.next_available_ms = Some(0);
+        assert!(
+            budget
+                .sync_rate_limit_snapshot_at(2, &snapshot, now)
+                .is_err()
+        );
+        assert_eq!((budget.order_pool(), budget.cancel_pool()), original);
+        snapshot.order.next_available_ms = Some(0);
+        budget.record_write_rate_limit(now, Some(90));
+        budget
+            .sync_rate_limit_snapshot_at(2, &snapshot, now)
+            .unwrap();
+        assert_eq!(budget.order_pool().used, 0);
+        assert_eq!(budget.order_pool().remaining(), snapshot.order.cap);
+        assert_eq!(
+            budget.admit_order_write(now + 20, entry),
+            BudgetDecision::BlockedCooldown { remaining_ms: 70 }
+        );
+    }
+
+    #[test]
     fn arcus_post_flight_weight_and_lighter_hard_cap_admit_work() {
         assert_eq!(arcus_fills_post_flight_weight(19), 0);
         assert_eq!(arcus_fills_post_flight_weight(20), 1);
@@ -4111,96 +4210,7 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[test]
-    fn shared_portfolio_gross_ledger_worker() {
-        let Ok(path) = std::env::var("ALEPH_MP_PORTFOLIO_LEDGER") else {
-            return;
-        };
-        let slot_id = std::env::var("ALEPH_MP_SLOT_ID").unwrap();
-        let add_usd: f64 = std::env::var("ALEPH_MP_ADD_USD").unwrap().parse().unwrap();
-        let cap_usd: f64 = std::env::var("ALEPH_MP_CAP_USD").unwrap().parse().unwrap();
-        let ledger = SharedPortfolioGrossLedger::open(path).unwrap();
-        let dec = ledger
-            .try_reserve_entry(&slot_id, 0.0, add_usd, cap_usd, 30_000)
-            .unwrap();
-        println!("PORTFOLIO_DECISION {}", u8::from(dec.is_allowed()));
-    }
-
-    #[test]
-    fn multiprocess_shared_portfolio_gross_ledger_strictly_bounds_500_cap() {
-        let dir = std::env::temp_dir().join(format!("aleph-mp-pcap-{}", uuid::Uuid::new_v4()));
-        let ledger_path = dir.join("shared_portfolio_gross.json");
-        let ledger = SharedPortfolioGrossLedger::open(&ledger_path).unwrap();
-        let exe = std::env::current_exe().unwrap();
-
-        let spawn_batch = |range: std::ops::Range<u32>| -> u32 {
-            let children: Vec<_> = range
-                .map(|idx| {
-                    std::process::Command::new(&exe)
-                        .args([
-                            "--exact",
-                            "order_budget::tests::shared_portfolio_gross_ledger_worker",
-                            "--nocapture",
-                        ])
-                        .env("ALEPH_MP_PORTFOLIO_LEDGER", &ledger_path)
-                        .env("ALEPH_MP_SLOT_ID", format!("sym_{idx}"))
-                        .env("ALEPH_MP_ADD_USD", "100.0")
-                        .env("ALEPH_MP_CAP_USD", "500.0")
-                        .stdout(std::process::Stdio::piped())
-                        .spawn()
-                        .unwrap()
-                })
-                .collect();
-            children
-                .into_iter()
-                .map(|ch| {
-                    let out = ch.wait_with_output().unwrap();
-                    assert!(out.status.success(), "portfolio worker failed: {out:?}");
-                    String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .find(|l| l.starts_with("PORTFOLIO_DECISION "))
-                        .unwrap()
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap()
-                        .parse::<u32>()
-                        .unwrap()
-                })
-                .sum()
-        };
-
-        let allowed = spawn_batch(0..12);
-        assert_eq!(allowed, 5, "exact 5/12 processes allowed under $500 cap");
-        assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
-
-        // Simulated crashed slot (`dead_pid_slot`) MUST stay reserved fail-closed until reconciled.
-        assert!(
-            ledger
-                .try_reserve_entry("extra_sym", 0.0, 100.0, 500.0, 30_100)
-                .unwrap()
-                == PortfolioCapDecision::Blocked {
-                    current_total_usd: 500.0,
-                    requested_add_usd: 100.0,
-                    cap_usd: 500.0,
-                }
-        );
-
-        // Two slots close back to flat via sync_slot_gross -> exactly 2 more $100 entries fit.
-        let raw_state: SharedPortfolioGrossState =
-            serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
-        let occupied: Vec<String> = raw_state.slots.keys().take(2).cloned().collect();
-        let mut cleared = 0u32;
-        for sid in &occupied {
-            ledger.sync_slot_gross(sid, 0.0, 0.0, 30_300).unwrap();
-            cleared += 1;
-        }
-        assert_eq!(cleared, 2);
-
-        let next_allowed = spawn_batch(20..24);
-        assert_eq!(next_allowed, 2);
-        assert!((ledger.total_reserved_gross_usd().unwrap() - 500.0).abs() < 1e-6);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
+
+#[cfg(test)]
+mod mp_tests;

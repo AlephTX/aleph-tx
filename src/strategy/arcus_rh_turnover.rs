@@ -405,6 +405,8 @@ pub struct ArcusRhTurnoverConfig {
     /// (`lighter_rest.qta`, `lighter_create.qta`, `lighter_cancel.qta`, `lighter_modify.qta`).
     #[serde(default)]
     pub rh_shared_quota_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub nonce_high_water_dir: Option<PathBuf>,
     /// Forbidden EVM L1 addresses (e.g. Track 2's L1 address) that Track 3 must never share.
     #[serde(default)]
     pub forbidden_shared_l1_addresses: Vec<String>,
@@ -487,12 +489,23 @@ impl Default for ArcusRhTurnoverConfig {
             journal_path: default_journal_path(),
             daily_loss_state_path: default_daily_loss_state_path(),
             rh_shared_quota_dir: None,
+            nonce_high_water_dir: None,
             forbidden_shared_l1_addresses: Vec::new(),
         }
     }
 }
 
 impl ArcusRhTurnoverConfig {
+    /// Directory for durable Lighter nonce high-water files (defaults to `journal_path`'s parent).
+    pub fn resolved_nonce_high_water_dir(&self) -> PathBuf {
+        self.nonce_high_water_dir.clone().unwrap_or_else(|| {
+            self.journal_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        })
+    }
+
     /// Effective offline replay hedge latency (`ms`), using `replay_hedge_delay_ms` if set or
     /// `hedge_delay_ms` (`330 ms` default) otherwise.
     #[inline]

@@ -554,11 +554,11 @@ async fn edge_bounded_leg1_limit_tightens_entry_and_normal_exit_but_preserves_ti
 
     let p = SimVenuePort::new(p_spec, 500.0).expect("sim p");
     let h = SimVenuePort::new(h_spec, 500.0).expect("sim h");
-    // Entry: primary ask = 100.00, hedge bid = 100.12 (+12 bp raw).
+    // Entry: primary ask = 100.00, hedge bid = 100.27 (+27 bp raw).
     // Static 15bp slip would allow buy up to 100.15 (negative edge!), whereas
-    // edge-bounded limit must cap Leg-1 buy at 100.12 * (1 - 0.00056) = 100.0639328!
+    // edge-bounded limit must cap Leg-1 buy at the hedge sell floor (100.119595) less the net hurdle.
     p.set_book(book(T0, "99.99", "100.00"));
-    h.set_book(book(T0, "100.12", "100.13"));
+    h.set_book(book(T0, "100.27", "100.28"));
     p.push_outcome(SimOrderOutcome::FillFull);
     h.push_outcome(SimOrderOutcome::FillFull);
 
@@ -579,7 +579,7 @@ async fn edge_bounded_leg1_limit_tightens_entry_and_normal_exit_but_preserves_ti
     let entry_lim = p.submitted_orders()[0].limit_price;
     assert!(
         entry_lim > Decimal::new(10006, 2) && entry_lim < Decimal::new(10007, 2),
-        "expected edge-bounded entry buy limit ~100.0639, got {entry_lim}"
+        "expected edge-bounded entry buy limit ~100.0635, got {entry_lim}"
     );
 
     // Normal convergence exit (timed_out=false): primary bid=100.05, hedge ask=100.03.

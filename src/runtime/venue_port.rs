@@ -3,12 +3,20 @@
 #[path = "venue_port_adapters.rs"]
 pub mod adapters;
 
+#[path = "venue_port_backoff.rs"]
+mod backoff;
+
 #[path = "venue_port_live.rs"]
 pub mod live;
 
 #[cfg(test)]
 #[path = "venue_port_tests.rs"]
 mod tests;
+
+pub(crate) use backoff::{
+    looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms, quantize_price_for_tick,
+    transient_error_backoff_ms,
+};
 
 use crate::strategy::basis_core::{BasisLegConstraints, NormalizedLegBook};
 use crate::venues::{
@@ -19,104 +27,9 @@ use crate::venues::{
 use aleph_domain::VenueId;
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Instant};
-
-/// Conservatively align a limit price onto `tick` (`<= px` for buys, `>= px` for sells).
-pub(crate) fn quantize_price_for_tick(px: Decimal, tick: Decimal, is_buy: bool) -> Decimal {
-    if tick <= Decimal::ZERO {
-        return px;
-    }
-    let strat = if is_buy {
-        RoundingStrategy::ToNegativeInfinity
-    } else {
-        RoundingStrategy::ToPositiveInfinity
-    };
-    let units = (px / tick).round_dp_with_strategy(0, strat);
-    (units * tick).normalize()
-}
-
-/// Detect HTTP 429 / exchange rate-limit responses in error chains without venue-specific imports.
-pub(crate) fn looks_like_rate_limit(msg: &str) -> bool {
-    crate::order_budget::looks_like_rate_limit_error(msg) || msg.contains("(429")
-}
-
-/// True when `lower` (already ASCII-lowercased) contains an explicit HTTP status label in `500..600`
-/// (including Cloudflare 520–530 origin outage codes) or `408` Request Timeout.
-fn mentions_transient_http_status(lower: &str) -> bool {
-    for prefix in ["http ", "status server error (", "status client error ("] {
-        for tail in lower.split(prefix).skip(1) {
-            let digits = tail
-                .split(|c: char| !c.is_ascii_digit())
-                .next()
-                .unwrap_or("");
-            if digits.len() == 3
-                && let Ok(code) = digits.parse::<u16>()
-                && (code == 408 || (500..600).contains(&code))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Back off on transport failures and transient HTTP responses. Fail fast on auth/schema errors.
-pub(crate) fn looks_like_transient_outage(msg: &str) -> bool {
-    if looks_like_rate_limit(msg) {
-        return true;
-    }
-    let lower = msg.to_ascii_lowercase();
-    if mentions_transient_http_status(&lower) {
-        return true;
-    }
-    [
-        "500 internal",
-        "502 bad gateway",
-        "503 service unavailable",
-        "504 gateway timeout",
-        "timeout",
-        "timed out",
-        "connection failed",
-        "connection reset",
-        "connection error",
-        "connection closed before message completed",
-        "error reading a body from connection",
-        "error sending request",
-        "broken pipe",
-        "unexpected eof",
-        "temporarily unavailable",
-        "goaway",
-        "http2 error",
-        "dns error",
-        "network unreachable",
-        "rest book fallback cooling down",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-/// Shared exponential backoff (`2s -> 4s -> 8s -> 15s` on 429; `250ms -> 500ms -> 1s -> ... -> 15s`
-/// on generic transient network/502 errors), independent of configured periodic reconcile intervals.
-pub(crate) fn transient_error_backoff_ms(consecutive_errs: u32, rate_limited: bool) -> u64 {
-    const MAX_BACKOFF_MS: u64 = 15_000;
-    let shift = consecutive_errs.saturating_sub(1).min(6);
-    let base = if rate_limited { 2_000_u64 } else { 250_u64 };
-    base.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_MS)
-}
-
-/// Non-regressive exponential backoff for venue-level 429 / HTTP 5xx / transport outages
-/// (`2s -> 4s -> 8s -> 15s -> 30s`).
-pub(crate) fn outage_backoff_ms(consecutive_errs: u32) -> u64 {
-    match consecutive_errs {
-        0 | 1 => 2_000,
-        2 => 4_000,
-        3 => 8_000,
-        4 => 15_000,
-        _ => 30_000,
-    }
-}
 
 /// Only a fixed category or validated numeric HTTP status may cross the private
 /// account boundary. Exchange errors can contain credentials, account URLs or bodies.
@@ -593,26 +506,11 @@ pub struct VenueOrderResult {
     pub reason: Option<String>,
 }
 
-/// Authoritative account state snapshot returned by a [`VenuePort`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct VenueAccountState {
-    pub equity_usd: f64,
-    pub available_margin_usd: f64,
-    pub position_qty: Decimal,
-    pub open_orders_count: usize,
-    pub observed_at_ms: u64,
-    pub is_authoritative: bool,
-}
-
-/// Absence of a terminal is usually inconclusive. Only explicit, typed
-/// negative answers can enter the operator-attestation path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryLookup {
-    Terminal(VenueOrderResult),
-    NotFound,
-    Unsupported,
-    Inconclusive,
-}
+#[path = "venue_port_evidence.rs"]
+mod evidence;
+pub use evidence::{
+    RecoveryLookup, ShutdownObservationWindow, ShutdownOrderPool, VenueAccountState,
+};
 
 /// Called synchronously after local validation, before a venue may transmit.
 /// The arguments are the final quantized order and the numeric market ID, if available.
@@ -622,14 +520,21 @@ pub type BeforeSend<'a> = dyn FnMut(&VenueOrderReq, Option<u32>) -> Result<()> +
 #[async_trait]
 pub trait VenuePort: Send + Sync {
     fn spec(&self) -> &VenueMarketSpec;
-
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook>;
-
     async fn fetch_account(&self, now_ms: u64) -> Result<VenueAccountState>;
 
-    /// Read for a post-write verification round. All legs in a round must receive the
-    /// same fence, with a strictly later fence after any further write. Cached ports
-    /// must override this and exclude every request started before the fence.
+    /// Live ports require a durable record of in-flight submissions.
+    fn requires_shutdown_journal(&self) -> bool {
+        false
+    }
+
+    /// Live Arcus ports must return fresh, identity-checked pool data or fail.
+    async fn shutdown_order_pool(&self) -> Result<Option<ShutdownOrderPool>> {
+        Ok(None)
+    }
+
+    /// Share one fence per round, advancing after every write. Cached ports
+    /// must override this and exclude all requests started before the fence.
     async fn fetch_account_since(
         &self,
         now_ms: u64,
@@ -702,6 +607,24 @@ pub trait VenuePort: Send + Sync {
         self.cancel_all().await
     }
 
+    /// Post-write verification on a fenced venue. Use only the ordinary sweep's
+    /// bounded, authoritative order list. Never sign, cancel or fall back to a
+    /// write. Only a proven empty market may yield Ok(0).
+    async fn shutdown_open_orders_absent_since(
+        &self,
+        _now_ms: u64,
+        _min_fresh_at: Instant,
+    ) -> Result<usize> {
+        anyhow::bail!("read-only shutdown order proof unavailable")
+    }
+
+    /// Inspect an omitted market using only two completed, exact-scope
+    /// final-sweep reads. Never refresh, wait, authorize an order or certify
+    /// shutdown. Require both listings to be empty for this market.
+    fn shutdown_observed_position(&self, _window: ShutdownObservationWindow) -> Option<Decimal> {
+        None
+    }
+
     /// Exchange price tick at `price`, when known from live market metadata (used for strictly
     /// non-crossing inside-spread Post-Only pricing).
     fn price_tick_at(&self, _price: Decimal) -> Option<Decimal> {
@@ -757,6 +680,24 @@ pub trait VenuePort: Send + Sync {
         None
     }
 
+    /// Bind passive observations to the prepared lot count and side when supported.
+    fn try_poll_passive_terminal_fast(
+        &self,
+        req: &VenueOrderReq,
+        exchange_order_id: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        self.try_poll_order_terminal_fast(&req.client_order_id, exchange_order_id)
+    }
+
+    async fn query_passive_terminal_urgent(
+        &self,
+        req: &VenueOrderReq,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        self.query_order_terminal_urgent(&req.client_order_id, exchange_order_id)
+            .await
+    }
+
     /// Cancel a single resting order identified by client order ID (and optional exchange order ID).
     async fn cancel_order(
         &self,
@@ -794,6 +735,38 @@ pub trait VenuePort: Send + Sync {
         _order_id: &str,
         _filled_qty: Decimal,
     ) -> Option<Decimal> {
+        None
+    }
+
+    /// True when this live port supports exchange-side Dead Man's Switch protection for resting
+    /// passive (`PostOnly`) orders.
+    fn supports_passive_dms(&self) -> bool {
+        false
+    }
+
+    /// Arm or renew the account-level passive DMS lease before submitting a resting passive order.
+    async fn ensure_passive_dms_armed(&self, _now_ms: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Disarm account-level passive DMS ONLY after verified clean flat shutdown.
+    async fn disarm_passive_dms_after_clean_shutdown(
+        &self,
+        _clean_flat_verified: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional fresh funding-settlement sample from this venue (default `None`).
+    fn try_read_funding_sample(
+        &self,
+        _now_ms: u64,
+    ) -> Option<crate::strategy::basis_core::FundingClockSample> {
+        None
+    }
+
+    /// Optional fresh reference/oracle price from this venue (default `None`).
+    fn try_read_oracle_price(&self, _now_ms: u64) -> Option<Decimal> {
         None
     }
 }

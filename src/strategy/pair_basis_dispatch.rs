@@ -1,7 +1,9 @@
 //! Shared write-ahead boundary for ordinary and emergency pair orders.
 
+use crate::order_budget::rest_load::StopOrderTrace;
 use crate::runtime::venue_port::{
     OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus, VenuePort,
+    looks_like_rate_limit,
 };
 use aleph_domain::JournalNs;
 use aleph_exec::journal::ExecutionJournalRecord as Record;
@@ -27,10 +29,11 @@ pub(crate) async fn submit_journaled_urgent(
 }
 
 /// Retain the actual prepared request only for a stop-time lookup. No new wire identifiers.
-#[derive(Default)]
-pub(super) struct ShutdownEvidence {
+pub(super) struct ShutdownEvidence<'a> {
+    pub(super) trace: &'a StopOrderTrace,
     pub(super) prepared: Option<(VenueOrderReq, u32)>,
     pub(super) inconsistent: bool,
+    pub(super) limited: bool,
 }
 
 pub(crate) fn terminal_matches(
@@ -53,6 +56,22 @@ pub(crate) fn terminal_matches(
         }
 }
 
+pub(super) fn response_matches(
+    req: &VenueOrderReq,
+    oid: Option<&str>,
+    result: &VenueOrderResult,
+) -> bool {
+    match result.status {
+        VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting => {
+            result.client_order_id == req.client_order_id
+                && oid.is_none_or(|id| Some(id) == result.exchange_order_id.as_deref())
+                && result.filled_qty >= rust_decimal::Decimal::ZERO
+                && result.filled_qty <= req.qty
+        }
+        _ => terminal_matches(req, oid, result),
+    }
+}
+
 pub(crate) async fn submit_journaled_mode(
     port: &dyn VenuePort,
     req: &VenueOrderReq,
@@ -69,7 +88,7 @@ pub(super) async fn submit_observed(
     now_ms: u64,
     urgent: bool,
     mut append: impl FnMut(Record) -> Result<()> + Send,
-    mut evidence: Option<&mut ShutdownEvidence>,
+    mut evidence: Option<&mut ShutdownEvidence<'_>>,
 ) -> Result<VenueOrderResult> {
     let mut pending = false;
     let spec = port.spec();
@@ -89,6 +108,17 @@ pub(super) async fn submit_observed(
             !pending && wire.client_order_id == req.client_order_id,
             "unexpected prepared order identity"
         );
+        // Passive supervision keeps the pre-checked lot quantity for later lookups.
+        // Do not transmit if native preparation changed the order it would supervise.
+        if req.tif == OrderTimeInForce::PostOnly {
+            ensure!(
+                wire.tif == req.tif
+                    && wire.is_buy == req.is_buy
+                    && wire.reduce_only == req.reduce_only
+                    && wire.qty == req.qty,
+                "inconsistent passive wire order"
+            );
+        }
         let tif = match wire.tif {
             OrderTimeInForce::Ioc => "ioc",
             OrderTimeInForce::PostOnly => "post_only",
@@ -120,24 +150,24 @@ pub(super) async fn submit_observed(
         pending = true;
         Ok(())
     };
-    let result = if urgent {
+    if req.tif == OrderTimeInForce::PostOnly && port.supports_passive_dms() {
+        port.ensure_passive_dms_armed(now_ms).await?;
+    }
+    let mut result = if urgent {
         port.submit_with_journal_urgent(req, &mut before_send)
             .await?
     } else {
         port.submit_with_journal(req, &mut before_send).await?
     };
     if let Some(obs) = evidence {
+        // Capture a throttle even if the adapter also returned a mismatched
+        // order, or a later journal failure obscures its original reason.
+        obs.limited = obs.trace.saw_arcus_limit()
+            || result.reason.as_deref().is_some_and(looks_like_rate_limit);
         let valid = !obs.inconsistent
             && result.client_order_id == req.client_order_id
             && match obs.prepared.as_ref() {
-                Some((wire, _)) => {
-                    terminal_matches(wire, None, &result)
-                        || (matches!(
-                            result.status,
-                            VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
-                        ) && result.filled_qty >= rust_decimal::Decimal::ZERO
-                            && result.filled_qty <= wire.qty)
-                }
+                Some((wire, _)) => response_matches(wire, None, &result),
                 None => {
                     result.status == VenueOrderStatus::Rejected
                         && result.exchange_order_id.is_none()
@@ -146,11 +176,26 @@ pub(super) async fn submit_observed(
             };
         obs.inconsistent = !valid;
         ensure!(valid, "inconsistent shutdown order response");
+        if pending && obs.limited {
+            // The header and adapter disagree about finality. Only retain an
+            // optional order ID for reconciliation. Do this before result_record
+            // could close the durable intent as filled, partial, or rejected.
+            result.status = VenueOrderStatus::UncertainTimeout;
+            result.filled_qty = rust_decimal::Decimal::ZERO;
+            result.avg_fill_price = None;
+        }
     }
     ensure!(
         result.client_order_id == req.client_order_id,
         "venue returned a mismatched client id"
     );
+    if pending && req.tif == OrderTimeInForce::PostOnly && !response_matches(req, None, &result) {
+        // Keep the exchange ID for recovery. Contradictory sizes cannot close the intent.
+        result.status = VenueOrderStatus::UncertainTimeout;
+        result.filled_qty = rust_decimal::Decimal::ZERO;
+        result.avg_fill_price = None;
+        result.reason = Some("passive_contradictory_receipt".into());
+    }
     if !pending {
         ensure!(
             result.status == VenueOrderStatus::Rejected

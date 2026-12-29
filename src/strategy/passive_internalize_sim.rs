@@ -11,11 +11,12 @@ pub use sim_book::{
 
 use sim_book::{
     FillKind, SIM_QTY_EPS, SimRestingOrder, SlotEvents, available_ioc_depth, cancel_if_present,
-    floor_qty, mid_f64, step_slot,
+    floor_qty, mid_f64, step_slot_with_depletion,
 };
 
 use crate::order_budget::{BudgetDecision, LighterStandardBudget, LighterTxType, OrderIntentClass};
 use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::basis_replay::{BookDepletionMode, LegBookDepletion};
 use crate::strategy::defense_fsm::DefenseState;
 use crate::strategy::passive_internalize::{
     InternalizeDecision, InternalizeTickInput, PairLeg, PassiveInternalizeController,
@@ -52,6 +53,8 @@ pub fn run_passive_internalize_sim(
     let mut p_ask: Option<SimRestingOrder> = None;
     let mut h_bid: Option<SimRestingOrder> = None;
     let mut h_ask: Option<SimRestingOrder> = None;
+    let mut primary_dep = LegBookDepletion::with_mode(BookDepletionMode::CausalDeltaPessimistic);
+    let mut hedge_dep = LegBookDepletion::with_mode(BookDepletionMode::CausalDeltaPessimistic);
 
     let mut sim = SimAccounting::new(cfg.initial_capital_usd);
     let mut prev_ms = 0_u64;
@@ -66,6 +69,8 @@ pub fn run_passive_internalize_sim(
         let p_mid = mid_f64(&frame.primary);
         let h_mid = mid_f64(&frame.hedge);
         let eq_pre_fill = sim.mark_to_market_equity(p_mid, h_mid);
+        let _ = primary_dep.sync_book(&frame.primary);
+        let _ = hedge_dep.sync_book(&frame.hedge);
 
         for (leg, slot_opt, book, spec) in [
             (
@@ -86,7 +91,11 @@ pub fn run_passive_internalize_sim(
             let mut slot_events = SlotEvents::default();
             // Always pass live updated sim.net_qty() after each prior leg fill inside the frame (P0-1).
             let live_net = sim.net_qty();
-            let fill = step_slot(
+            let dep = match leg {
+                PairLeg::Primary => &mut primary_dep,
+                PairLeg::Hedge => &mut hedge_dep,
+            };
+            let fill = step_slot_with_depletion(
                 frame.now_ms,
                 slot_opt,
                 book,
@@ -94,6 +103,7 @@ pub fn run_passive_internalize_sim(
                 cfg.spec.max_book_age_ms,
                 live_net,
                 &mut slot_events,
+                Some(dep),
             );
             sim.alo_rejected_crossing += slot_events.alo_rejected_crossing;
             sim.alo_rejected_stale_book += slot_events.alo_rejected_stale_book;

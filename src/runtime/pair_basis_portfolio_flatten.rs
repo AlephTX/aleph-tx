@@ -631,12 +631,15 @@ mod tests {
             passive_exit_cancel_edge_floor_bps: 0.5,
             passive_exit_ioc_bypass_edge_bp: None,
             passive_exit_disable_during_us_rth: false,
+            passive_exit_rth_fee_scaled_ioc: None,
             orphan_unwind_cooldown_ms: 0,
             exit_taper_start_ms: None,
             exit_taper_floor_bp: None,
             timeout_exit_min_edge_bp: None,
             spread_cost_entry_coeff: 0.0,
             toxicity_guard: Default::default(),
+            entry_take_fraction: 1.0,
+            leg2_liquidity_guard: Default::default(),
         };
         let now = SystemClock.now_unix_ms();
         let b = NormalizedLegBook::from_l1(

@@ -1,9 +1,10 @@
 //! Stop-only evidence and shared deadlines. A timeout never proves zero fill.
 use super::super::leg2::slices::{SlicePlanRequest, is_slice_venue_legal};
 use super::{PairBasisCoordinator, fresh_monotonic_fence};
+use crate::order_budget::rest_load::{ReceiptGap, StopOrderTrace};
 use crate::runtime::venue_port::{
-    LegRole, OrderTimeInForce, RecoveryLookup, VenueOrderReq, VenueOrderStatus, VenuePort,
-    looks_like_rate_limit, verification_error,
+    LegRole, OrderTimeInForce, RecoveryLookup, VenueKind, VenueOrderReq, VenueOrderStatus,
+    VenuePort, looks_like_rate_limit, verification_error,
 };
 use crate::strategy::pair_basis::{dispatch, ids::OrderPurpose};
 use aleph_domain::JournalNs;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(in crate::strategy::pair_basis::exec) struct StopState {
+    pub(super) dispatched: bool,
     pub(super) unverified: bool,
     pub(super) journal_error: bool,
 }
@@ -67,6 +69,9 @@ pub(super) struct StopPass<'a> {
     pub allowance: Duration,
     pub sent: bool,
     pub paired: bool,
+    /// One portfolio-only continuation. Any uncertain receipt disarms it,
+    /// including a subsequently proven terminal from the recovery path.
+    pub allow_residual: bool,
     pub standby: Duration,
     pub now_ms: u64,
     pub start: Instant,
@@ -118,6 +123,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             !self.shutdown_state.journal_error && !self.shutdown_state.unverified,
             "unverified shutdown dispatch"
         );
+        // Recheck before each IOC, including a dependent hedge and residual.
+        self.check_shutdown_intents()?;
         let req = VenueOrderReq {
             client_order_id: self.allocate_id(order.leg, OrderPurpose::Shutdown)?,
             is_buy: order.limits.is_buy,
@@ -138,79 +145,91 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.shutdown_state.journal_error = true;
             bail!("shutdown order identity already pending")
         }
-        let mut observation = dispatch::ShutdownEvidence::default();
         let mut local_pre_send_abort = false;
         let mut pending_persisted = false;
+        let venue = port.spec().venue;
+        let trace = StopOrderTrace::new(
+            pass.budget
+                .e4_slot
+                .filter(|_| venue == VenueKind::Arcus || venue.is_hyperliquid_family()),
+            order.leg == LegRole::Hedge,
+            venue == VenueKind::Arcus,
+        );
+        let mut observation = dispatch::ShutdownEvidence {
+            trace: &trace,
+            prepared: None,
+            inconsistent: false,
+            limited: false,
+        };
         let journal = &mut self.journal;
         let state = &mut self.shutdown_state;
-        let result = tokio::time::timeout_at(
-            deadline.into(),
-            dispatch::submit_observed(
-                port,
-                &req,
-                now,
-                true,
-                |record| {
-                    let check_fresh = |phase: &str| {
-                        ensure!(
-                            ShutdownBudget::mono_now() < deadline
-                                && pass.now() <= order.valid_until_ms,
-                            "shutdown order or quote expired {phase}"
-                        );
-                        Ok(())
-                    };
-                    if let aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate {
-                        price,
-                        ..
-                    } = &record
-                    {
-                        // Some ports apply native precision after the generic tick check.
-                        if let Err(err) = price
-                            .parse::<Decimal>()
-                            .map_err(anyhow::Error::from)
-                            .and_then(|px| order.check_price(px))
-                            .and_then(|()| check_fresh("before journal"))
-                        {
-                            local_pre_send_abort = true;
-                            return Err(anyhow::Error::new(LocalPreSendAbort(err)));
-                        }
-                    }
-                    if let Some(j) = journal
-                        && let Err(err) = j.append(&record)
-                    {
-                        state.journal_error = true;
-                        return Err(err);
-                    }
-                    if matches!(
-                        record,
-                        aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate { .. }
-                    ) {
-                        pending_persisted = true;
-                        if let Err(err) = check_fresh("before send") {
-                            // Do NOT write IntentCancelledLocally until submit_observed returns
-                            // our exact sentinel, so a buggy port that ignores before_send Err
-                            // can never cancel an actually-transmitted order on disk.
-                            local_pre_send_abort = true;
-                            return Err(anyhow::Error::new(LocalPreSendAbort(err)));
-                        }
-                    }
+        let submit = dispatch::submit_observed(
+            port,
+            &req,
+            now,
+            true,
+            |record| {
+                let check_fresh = |phase: &str| {
+                    ensure!(
+                        ShutdownBudget::mono_now() < deadline && pass.now() <= order.valid_until_ms,
+                        "shutdown order or quote expired {phase}"
+                    );
                     Ok(())
-                },
-                Some(&mut observation),
-            ),
-        )
-        .await;
+                };
+                if let aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate {
+                    price,
+                    ..
+                } = &record
+                {
+                    // Some ports apply native precision after the generic tick check.
+                    if let Err(err) = price
+                        .parse::<Decimal>()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|px| order.check_price(px))
+                        .and_then(|()| check_fresh("before journal"))
+                    {
+                        local_pre_send_abort = true;
+                        return Err(anyhow::Error::new(LocalPreSendAbort(err)));
+                    }
+                }
+                if let Some(j) = journal
+                    && let Err(err) = j.append(&record)
+                {
+                    state.journal_error = true;
+                    return Err(err);
+                }
+                if matches!(
+                    record,
+                    aleph_exec::journal::ExecutionJournalRecord::IntentPendingCreate { .. }
+                ) {
+                    pending_persisted = true;
+                    if let Err(err) = check_fresh("before send") {
+                        // Do NOT write IntentCancelledLocally until submit_observed returns
+                        // our exact sentinel, so a buggy port that ignores before_send Err
+                        // can never cancel an actually-transmitted order on disk.
+                        local_pre_send_abort = true;
+                        return Err(anyhow::Error::new(LocalPreSendAbort(err)));
+                    }
+                    if journal
+                        .as_ref()
+                        .is_some_and(|j| j.is_unresolved(&req.client_order_id))
+                    {
+                        trace.arm();
+                    }
+                }
+                Ok(())
+            },
+            Some(&mut observation),
+        );
+        let result = tokio::time::timeout_at(deadline.into(), trace.scope(submit)).await;
         let sign = if req.is_buy {
             Decimal::ONE
         } else {
             -Decimal::ONE
         };
-        let venue = port.spec().venue;
-        let limited = match &result {
-            Ok(Err(e)) => looks_like_rate_limit(&verification_error(e)),
-            Ok(Ok(r)) => r.reason.as_deref().is_some_and(looks_like_rate_limit),
-            _ => false,
-        };
+        let limited = trace.saw_arcus_limit()
+            || observation.limited
+            || matches!(&result, Ok(Err(e)) if looks_like_rate_limit(&verification_error(e)));
         if limited {
             pass.budget.rate_limited(venue);
         }
@@ -245,13 +264,31 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             !self.shutdown_state.journal_error && !observation.inconsistent,
             "shutdown dispatch evidence inconsistent"
         );
+        let expired = result.is_err();
         let ack = match result {
             Ok(Ok(r))
-                if !matches!(
-                    r.status,
-                    VenueOrderStatus::Resting | VenueOrderStatus::UncertainTimeout
-                ) =>
+                if !limited
+                    && !matches!(
+                        r.status,
+                        VenueOrderStatus::Resting | VenueOrderStatus::UncertainTimeout
+                    ) =>
             {
+                pass.allow_residual &= r
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && matches!(r.reason.as_deref(), None | Some("partial_fill"))
+                    && self
+                        .journal
+                        .as_ref()
+                        .is_some_and(|j| j.unresolved_count() == 0);
+                if self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| !j.is_unresolved(&req.client_order_id))
+                {
+                    trace.terminal(req.qty, r.filled_qty, false);
+                }
                 return Ok((r.filled_qty * sign, false));
             }
             Ok(Ok(r)) => Some(r),
@@ -260,25 +297,30 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let Some((wire, market)) = observation.prepared else {
             bail!("shutdown failed before send")
         };
+        pass.allow_residual = false;
+        trace.gap(if limited {
+            ReceiptGap::Limited
+        } else if expired {
+            ReceiptGap::Deadline
+        } else {
+            ReceiptGap::Unknown
+        });
         let uncertain_ms = pass.now();
         tracing::warn!(pair_id=%self.cfg.pair_id,leg=order.leg.as_str(),uncertain_ms,"pair_basis_shutdown_receipt_unknown");
+        // A placement limit isn't a rejection. Leave the journal pending,
+        // without even starting lookup, irrespective of probe weight.
+        ensure!(!limited, "shutdown submission rate limited");
         let oid = ack.as_ref().and_then(|r| r.exchange_order_id.as_deref());
 
-        let start = pass.start;
-        let base = pass.now_ms;
-        let clock = || {
-            base.saturating_add(
-                ShutdownBudget::mono_now()
-                    .saturating_duration_since(start)
-                    .as_millis() as u64,
-            )
-        };
+        // Preserve a separate header latch even if the probe times out.
+        // Only a matching direct receipt can carry the placement binding.
+        let lookup = trace.recovery_latch(oid.is_some());
         let confirmed = pass
             .budget
             .probe(
                 &mut pass.allowance,
                 Reads::lookup(venue, oid.is_some())?,
-                async {
+                lookup.scope(async {
                     let RecoveryLookup::Terminal(res) = port
                         .shutdown_lookup(
                             &wire,
@@ -291,14 +333,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         bail!("shutdown order lacks positive terminal evidence")
                     };
                     ensure!(
+                        !res.reason.as_deref().is_some_and(looks_like_rate_limit),
+                        "shutdown lookup rate limited"
+                    );
+                    ensure!(
                         dispatch::terminal_matches(&wire, oid, &res)
                             && ack.as_ref().is_none_or(|r| r.filled_qty <= res.filled_qty),
                         "contradictory shutdown terminal"
                     );
                     Ok(res)
-                },
+                }),
             )
-            .await?;
+            .await;
+        if lookup.saw_arcus_limit() {
+            pass.budget.rate_limited(venue);
+            bail!("shutdown lookup rate limited");
+        }
+        let confirmed = confirmed?;
         // Terminal evidence survives a delayed or contradictory account snapshot.
         if let Some(j) = self.journal.as_ref() {
             ensure!(
@@ -314,6 +365,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.shutdown_state.journal_error = true;
                 bail!("shutdown terminal append failed")
             }
+            trace.terminal(wire.qty, confirmed.filled_qty, true);
         }
 
         tracing::info!(pair_id=%self.cfg.pair_id,leg=order.leg.as_str(),uncertain_ms,confirmed_ms=pass.now(),"pair_basis_shutdown_terminal_proven");
@@ -325,39 +377,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             LegRole::Primary => p += delta,
             LegRole::Hedge => h += delta,
         }
-        let (vp, vh) = (self.cfg.primary.venue, self.cfg.hedge.venue);
-        let cost = Reads::round(vp, vh)?;
         for attempt in 0..2 {
-            let round = fresh_monotonic_fence(pass.budget.last_fence);
-            pass.budget.last_fence = Some(round);
-            let ts = clock();
-            let polled = std::sync::atomic::AtomicBool::new(false);
-            let (a, b) = pass
-                .budget
-                .probe(&mut pass.allowance, cost, async {
-                    polled.store(true, std::sync::atomic::Ordering::Relaxed);
-                    Ok(tokio::join!(
-                        self.primary.shutdown_position(ts, round),
-                        self.hedge.shutdown_position(ts, round)
-                    ))
-                })
-                .await
-                .inspect_err(|_| {
-                    // Only fence both domains if the join actually started; a pre-start
-                    // probe refusal cannot have dropped an in-flight 429 from either leg.
-                    if polled.load(std::sync::atomic::Ordering::Relaxed) {
-                        pass.budget.rate_limited(vp);
-                        pass.budget.rate_limited(vh);
-                    }
-                })?;
-            let a = pass.budget.checked_read(vp, a);
-            let b = pass.budget.checked_read(vh, b);
-            let ((t1, a), (t2, b)) = (a?, b?);
-            let now = clock();
-            ensure!(
-                t1.min(t2) >= ts && t1.max(t2) <= now,
-                "shutdown account proof stale"
-            );
+            let (a, b) = self.fresh_stop_positions(pass).await?;
             if a == p && b == h {
                 break;
             }
@@ -371,5 +392,48 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             );
         }
         Ok((confirmed.filled_qty * sign, true))
+    }
+
+    /// Require a new common fence, exact source timestamps and no open orders.
+    pub(super) async fn fresh_stop_positions(
+        &self,
+        pass: &mut StopPass<'_>,
+    ) -> Result<(Decimal, Decimal)> {
+        let (vp, vh) = (self.cfg.primary.venue, self.cfg.hedge.venue);
+        let cost = Reads::round(vp, vh)?;
+        let round = fresh_monotonic_fence(pass.budget.last_fence);
+        pass.budget.last_fence = Some(round);
+        let ts = pass.now();
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let (a, b) = pass
+            .budget
+            .probe(&mut pass.allowance, cost, async {
+                polled.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(super::SweepFences::read_pair(
+                    vp,
+                    vh,
+                    self.primary.shutdown_position(ts, round),
+                    self.hedge.shutdown_position(ts, round),
+                )
+                .await)
+            })
+            .await
+            .inspect_err(|_| {
+                // Only fence both domains if the join actually started; a pre-start
+                // probe refusal cannot have dropped an in-flight 429 from either leg.
+                if polled.load(std::sync::atomic::Ordering::Relaxed) {
+                    pass.budget.rate_limited(vp);
+                    pass.budget.rate_limited(vh);
+                }
+            })?;
+        let a = pass.budget.checked_read(vp, a);
+        let b = pass.budget.checked_read(vh, b);
+        let ((t1, a), (t2, b)) = (a?, b?);
+        let now = pass.now();
+        ensure!(
+            t1.min(t2) >= ts && t1.max(t2) <= now,
+            "shutdown account proof stale"
+        );
+        Ok((a, b))
     }
 }

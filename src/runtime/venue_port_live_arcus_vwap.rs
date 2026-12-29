@@ -26,16 +26,15 @@ pub(super) enum ArcusReceiptPollOutcome {
 /// 429 or non-408 client errors so rate-limit storms are never amplified.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn poll_arcus_order_receipt_with_budget(
-    info: &ArcusInfo,
-    account: &ArcusAccount,
+    port: &super::ArcusLivePort,
     req: &VenueOrderReq,
     oid: &str,
-    market_id: u16,
     qty: Decimal,
     px: Decimal,
     backoff_ms: &[u64],
     total_budget: Duration,
 ) -> ArcusReceiptPollOutcome {
+    let (info, account, market_id) = (&port.info, &port.account, port.market.market_id);
     if oid.trim().is_empty() || backoff_ms.is_empty() {
         return ArcusReceiptPollOutcome::Uncertain("arcus_receipt_requires_reconcile");
     }
@@ -54,6 +53,9 @@ pub(super) async fn poll_arcus_order_receipt_with_budget(
             reason = "arcus_receipt_budget_exhausted";
             break;
         }
+        if !port.lineage_clear(Some(oid), Some(&req.client_order_id)) {
+            return ArcusReceiptPollOutcome::Uncertain(super::lineage::CONFLICT);
+        }
         let lookup = async {
             if req.reduce_only && req.tif == OrderTimeInForce::Ioc {
                 info.order_once(account, oid).await
@@ -70,6 +72,9 @@ pub(super) async fn poll_arcus_order_receipt_with_budget(
         };
         match fetched {
             Ok(Some(ord)) => {
+                if !port.observe_order(&ord, &req.client_order_id) {
+                    return ArcusReceiptPollOutcome::Uncertain(super::lineage::CONFLICT);
+                }
                 if let Some((status, filled)) =
                     terminal_arcus_order_fill(&ord, req, oid, market_id, qty, px)
                 {
@@ -95,6 +100,30 @@ pub(super) async fn poll_arcus_order_receipt_with_budget(
         }
     }
     ArcusReceiptPollOutcome::Uncertain(reason)
+}
+
+impl super::ArcusLivePort {
+    pub(super) async fn resolve_fill_vwap(
+        &self,
+        order_id: &str,
+        filled_qty: Decimal,
+    ) -> Option<Decimal> {
+        if !self.lineage_clear(Some(order_id), None) {
+            return None;
+        }
+        if let Some(vwap) = self.resolve_fill_vwap_fast(order_id, filled_qty) {
+            return self.lineage_clear(Some(order_id), None).then_some(vwap);
+        }
+        let price = resolve_fill_vwap(
+            &self.info,
+            &self.account,
+            self.market.market_id,
+            order_id,
+            filled_qty,
+        )
+        .await?;
+        self.lineage_clear(Some(order_id), None).then_some(price)
+    }
 }
 
 pub(super) async fn resolve_fill_vwap(

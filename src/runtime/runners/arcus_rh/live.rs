@@ -13,7 +13,8 @@ use super::reconcile::handle_private_ws_event;
 use super::venues::{CanaryVenueApi, LiveVenueApi, ensure_rh_standard_account};
 use super::{
     arcus_network, build_cancel_lease_policy, build_http_client, build_rh_budget,
-    lighter_hedge_base_url, read_env_map, read_shm_books_raw, validate_lot_multiple,
+    lighter_hedge_base_url, read_env_map, read_shm_books_raw, strip_arcus_own_resting_book,
+    validate_lot_multiple,
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::exchanges::arcus::{
@@ -36,6 +37,7 @@ use crate::runtime::panic_guard::{LiveLoopPanic, LivePanicHookGuard, catch_unwin
 use crate::runtime::runners::common_preflight::{
     ensure_arcus_usd_quote, validate_arcus_market_preflight,
 };
+use crate::runtime::runners::entropy_lighter::latency_summary::emit_latency_histogram_summary;
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
 use crate::strategy::arcus_rh_turnover::{
     ArcusMakerOms, ArcusRhTurnoverConfig, ArcusRhTurnoverEngine, journal_ns_from_ms,
@@ -115,7 +117,11 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
         let _ = arcus_budget
             .ip_read
             .try_acquire(startup_ms, ARCUS_IP_WEIGHT_RATE_LIMIT);
-        arcus_budget.sync_rate_limit_snapshot(u32::from(api.arcus_account().index()), rl_snap)?;
+        arcus_budget.sync_rate_limit_snapshot_at(
+            u32::from(api.arcus_account().index()),
+            rl_snap,
+            startup_ms,
+        )?;
     }
     rh_budget.record_dispatch(startup_ms, 3);
 
@@ -159,11 +165,26 @@ pub(crate) async fn init_live_runtime<C: Clock + 'static>(
 
     let max_skew_us = cfg.max_venue_clock_skew_ms.max(2_000) * 1_000;
     let last_fill_ts_us = clock.now_unix_ms().saturating_sub(max_skew_us / 1_000) * 1_000;
-    let gateway = LiveVenueGateway::http_only(
-        VenueId::ARCUS,
-        clock.clone(),
-        Arc::new(DirectLegGatewayBackend),
-    )?;
+    let gateway = if let Some((trading, market)) = api.arcus_gateway_components() {
+        let mut markets = std::collections::BTreeMap::new();
+        markets.insert(market.market_id, market);
+        let ws_url = cfg
+            .ws_first_execution
+            .then(|| api.arcus_ws_url().map(str::to_owned))
+            .flatten();
+        crate::runtime::arcus_gateway::build_arcus_live_gateway(
+            clock.clone(),
+            trading,
+            markets,
+            ws_url,
+        )?
+    } else {
+        LiveVenueGateway::http_only(
+            VenueId::ARCUS,
+            clock.clone(),
+            Arc::new(DirectLegGatewayBackend),
+        )?
+    };
 
     let pretrade = PreTradeRiskPipeline::new(cfg.max_inventory_usd)?;
     // A missing lease receipt leaves a venue-side mutation unresolved on restart.
@@ -226,11 +247,13 @@ impl std::error::Error for StartupRejection {
     }
 }
 
-pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
+#[allow(clippy::too_many_arguments)]
+async fn run_canary_live_inner_with_depth<C: Clock + 'static>(
     cfg: &ArcusRhTurnoverConfig,
     journal: &mut ExecutionJournal,
     api: &dyn CanaryVenueApi,
     shm_reader: &mut ShmReader,
+    depth_reader: Option<&aleph_shm::ShmDepthReader>,
     shutdown: impl Future<Output = &'static str>,
     opts: CanaryLoopOptions,
     clock: &C,
@@ -342,7 +365,15 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
             sync_ws_and_rest_fills(&mut rt, &mut tctx, ws_rx.as_mut()).await?;
 
             let now_ms = tctx.clock.now_unix_ms();
-            let (arc_book, rh_book) = read_shm_books_raw(shm_reader, tctx.cfg, now_ms);
+            let (raw_arc_book, rh_book) = read_shm_books_raw(shm_reader, tctx.cfg, now_ms);
+            let arc_book = strip_arcus_own_resting_book(
+                &rt.oms,
+                raw_arc_book,
+                depth_reader,
+                tctx.cfg.symbol_id,
+                tctx.cfg.arcus_exchange_id,
+                tctx.cfg.tick_size,
+            );
             if rh_book.is_valid() {
                 tctx.api.rh_set_max_worst_case_position(
                     tctx.cfg.max_inventory_usd / rh_book.mid().max(1e-6),
@@ -386,6 +417,12 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
                     cost_per_m = m.cost_per_m_combined_usd,
                     halted = m.halted,
                     "live canary heartbeat"
+                );
+                emit_latency_histogram_summary(
+                    "arcus_rh_turnover",
+                    &tctx.cfg.arcus_symbol,
+                    "heartbeat",
+                    rt.gateway.latency_histogram(),
                 );
             }
 
@@ -455,6 +492,12 @@ pub(crate) async fn run_canary_live_inner<C: Clock + 'static>(
             let _ = disp.release_terminal("arcus_rh_shutdown");
         }
     }
+    emit_latency_histogram_summary(
+        "arcus_rh_turnover",
+        &cfg.arcus_symbol,
+        "shutdown",
+        rt.gateway.latency_histogram(),
+    );
     rt.gateway.shutdown().await;
     loop_result
 }
@@ -479,15 +522,18 @@ pub(crate) async fn run_canary_live_with_api<C: Clock + 'static>(
 
     let mut shm_reader = ShmReader::open(&cfg.bbo_shm_path, NUM_SYMBOLS)
         .with_context(|| format!("live canary requires BBO SHM at {}", cfg.bbo_shm_path))?;
+    let depth_reader =
+        super::super::shadow::depth::open_optional_depth_reader(&cfg.bbo_shm_path, NUM_SYMBOLS);
 
     let res = catch_unwind_result(
         "arcus_rh_turnover",
         &ShutdownLatch::new(),
-        run_canary_live_inner(
+        run_canary_live_inner_with_depth(
             cfg,
             &mut journal,
             api,
             &mut shm_reader,
+            depth_reader.as_ref(),
             shutdown,
             opts,
             clock,
@@ -522,6 +568,7 @@ async fn build_live_venue_api(
     validate_env_l1_isolation(cfg, &arc_addr, &env_map)?;
     let (rh_account_idx, _rh_chain) = validate_lighter_rh_env(cfg, &env_map)?;
     let lighter_creds = LighterCredentials::from_env(|k| env_map.get(k).cloned())?;
+    let lighter_key_indices = lighter_creds.all_api_key_indices();
     let expected_domain = if cfg.lighter_domain == "core" {
         LighterDomain::CoreMainnet
     } else {
@@ -533,25 +580,39 @@ async fn build_live_venue_api(
         cfg.lighter_domain
     );
 
-    let arc_net = arcus_network(&cfg.network)?;
-    let rh_url = lighter_hedge_base_url(&cfg.network, &cfg.lighter_domain)?;
-    let http = build_http_client()?;
-    let arc_info = ArcusInfo::new(arc_net)?;
-    let arc_trading = ArcusTrading::new(arc_net, ArcusSigner::new(arc_key, &arc_addr, arc_idx)?)?;
-    let _ = arc_trading.warm_http().await;
-
-    let waf_breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
     let ws_domain = super::lighter_ws::ArcusLighterWs::resolve_lighter_domain(
         &cfg.network,
         &cfg.lighter_domain,
     )?;
+    let _account_locks = crate::runtime::account_locks::lock_arcus_lighter_live(
+        &cfg.network,
+        arc_account.address(),
+        arc_account.index(),
+        ws_domain.lock_slug(),
+        rh_account_idx,
+        &lighter_key_indices,
+        i32::try_from(cfg.lighter_rh_market_id).context("lighter_rh_market_id out of i32 range")?,
+    )?;
+
+    let arc_net = arcus_network(&cfg.network)?;
+    let rh_url = lighter_hedge_base_url(&cfg.network, &cfg.lighter_domain)?;
+    let http = build_http_client()?;
+    let arc_info = ArcusInfo::new(arc_net)?;
+    let arc_trading = Arc::new(ArcusTrading::new(
+        arc_net,
+        ArcusSigner::new(arc_key, &arc_addr, arc_idx)?,
+    )?);
+    let _ = arc_trading.warm_http().await;
+
+    let waf_breaker = crate::exchanges::lighter::rest_guard::RestWafCircuitBreaker::new();
     let lighter_trading = LighterTrading::with_credentials_and_precision(
         cfg.lighter_rh_market_id,
         lighter_creds,
         cfg.lighter_static_precision.clone(),
         Some(&waf_breaker),
     )
-    .await?;
+    .await?
+    .with_nonce_high_water_dir(cfg.resolved_nonce_high_water_dir())?;
     lighter_trading.validate_symbol(&cfg.symbol)?;
     lighter_trading
         .validate_precision(cfg.tick_size, cfg.lot_size)
@@ -585,6 +646,7 @@ async fn build_live_venue_api(
     let clock = SystemClock;
     Ok((
         LiveVenueApi {
+            _account_locks,
             arc_net,
             arc_account,
             arc_market,

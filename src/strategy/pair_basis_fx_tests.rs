@@ -1,9 +1,12 @@
 use super::*;
+use aleph_domain::VirtualClock;
 
 type FxPersistenceCase<'a> = (&'a str, &'a [(u64, Option<f64>)], Option<u64>, u64);
 
 #[tokio::test]
 async fn invalid_fx_resets_and_blocks_cross_currency_entry_persistence_six_cases() {
+    // At the 249/250 ms boundary, wall-clock time spent fetching simulated
+    // books must not contribute to the synthetic persistence interval.
     for dry_run in [true, false] {
         // Case 1: unsampled until 250ms -> arms at 250, still waiting at 499, enters at 500.
         // Case 2: healthy at 0ms -> enters at 250.
@@ -82,7 +85,7 @@ async fn invalid_fx_resets_and_blocks_cross_currency_entry_persistence_six_cases
                 h.set_book(book(now, "100.20", "100.22"));
                 let fx = primary_usd.map(|px| FxQuote::new(px, 1.0, now));
                 let outcome = coord
-                    .step(now, fx, SessionRegime::UsRth)
+                    .step_live(&VirtualClock::new(now), |_, _, _| fx, |_| None)
                     .await
                     .expect("step");
                 if Some(elapsed) == enter_at {
@@ -150,7 +153,7 @@ async fn same_currency_persist_and_zero_persist_and_open_exit_under_missing_fx_r
         sp.set_book(book(now, "99.98", "100.00"));
         sh.set_book(book(now, "100.20", "100.22"));
         let out = same_coord
-            .step(now, None, SessionRegime::UsRth)
+            .step_live(&VirtualClock::new(now), |_, _, _| None, |_| None)
             .await
             .unwrap();
         assert_eq!(

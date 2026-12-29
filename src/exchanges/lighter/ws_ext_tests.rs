@@ -613,8 +613,10 @@ async fn w6_5_typed_21104_reject_without_text_clears_nonce_init_and_resyncs() {
                 1 | 2 => ("200 OK", r#"{"code":200,"nonce":5}"#),
                 _ => ("200 OK", r#"{"code":200,"nonce":3}"#),
             };
+            // This fixture serves exactly one response per accepted socket.
+            // Do not let the client pool it while the peer is closing.
             let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             let _ = sock.write_all(resp.as_bytes()).await;

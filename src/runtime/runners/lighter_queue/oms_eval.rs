@@ -210,6 +210,79 @@ impl LighterQueueOms {
         out
     }
 
+    /// Return stack-allocated own resting / pending-cancel quotes eligible for public L2 stripping.
+    /// Excludes unconfirmed `PlacePending` orders (including cancels sent before resting ack).
+    pub fn own_strippable_quotes(
+        &self,
+    ) -> ([crate::runtime::own_order_book::OwnOrderQuote; 2], usize) {
+        use crate::runtime::own_order_book::{OwnOrderBookState, OwnOrderQuote};
+        use aleph_exec::OmsSide;
+        use rust_decimal::Decimal;
+
+        let tick = Decimal::new(1, u32::from(self.arm.price_decimals));
+        let dummy = OwnOrderQuote {
+            side: OmsSide::Buy,
+            price: Decimal::ZERO,
+            remaining_qty: Decimal::ZERO,
+            state: OwnOrderBookState::Terminal,
+        };
+        let mut out = [dummy; 2];
+        let mut len = 0_usize;
+        for (side, slot) in [
+            (OmsSide::Buy, &self.bid_slot),
+            (OmsSide::Sell, &self.ask_slot),
+        ] {
+            let (price, rem, state) = match *slot {
+                SideSlot::Resting {
+                    price,
+                    qty,
+                    filled_qty,
+                    ..
+                } => (
+                    price,
+                    (qty - filled_qty).max(0.0),
+                    OwnOrderBookState::Resting,
+                ),
+                SideSlot::CancelPending {
+                    price,
+                    qty,
+                    filled_qty,
+                    was_place_pending: false,
+                    ..
+                } => (
+                    price,
+                    (qty - filled_qty).max(0.0),
+                    OwnOrderBookState::PendingCancel,
+                ),
+                _ => continue,
+            };
+            if rem <= self.arm.dust_tolerance() {
+                continue;
+            }
+            if tick > Decimal::ZERO
+                && let (Some(px_raw), Some(qty_dec)) = (
+                    Decimal::from_f64_retain(price),
+                    Decimal::from_f64_retain(rem),
+                )
+                && let Some(px_q) = px_raw
+                    .checked_div(tick)
+                    .map(|d| d.round())
+                    .and_then(|d| d.checked_mul(tick))
+                && px_q > Decimal::ZERO
+                && qty_dec > Decimal::ZERO
+            {
+                out[len] = OwnOrderQuote {
+                    side,
+                    price: px_q,
+                    remaining_qty: qty_dec,
+                    state,
+                };
+                len += 1;
+            }
+        }
+        (out, len)
+    }
+
     /// Return cancel commands for all currently active (`Resting` or `PlacePending`) orders whose
     /// cancel retry backoff has elapsed at `now_ms`.
     pub fn cancel_all_active_cmds(&self, reason: &'static str, now_ms: u64) -> Vec<OmsCommand> {
@@ -249,14 +322,9 @@ impl LighterQueueOms {
             return cmds;
         }
         let first_tick_ms = *self.first_tick_ms.get_or_insert(now_ms);
-        let feed_gap_ms = if self.last_tick_ms == 0 {
-            0
-        } else {
-            now_ms.saturating_sub(self.last_tick_ms)
-        };
         self.last_tick_ms = now_ms;
 
-        let active_target = match target {
+        let (active_target, feed_gap_ms) = match target {
             TargetBookPoll::InvalidOrCrossed => {
                 self.last_target_book = None;
                 self.counters.stale_book_cancels += 1;
@@ -270,18 +338,83 @@ impl LighterQueueOms {
                     self.counters.stale_book_cancels += 1;
                     return self.cancel_all_active_cmds("invalid_target_book", now_ms);
                 }
+                let gap = if self.last_distinct_target_recv_ms == 0 {
+                    0
+                } else if b.received_at_ms > self.last_distinct_target_recv_ms {
+                    b.received_at_ms
+                        .saturating_sub(self.last_distinct_target_recv_ms)
+                } else {
+                    now_ms.saturating_sub(self.last_distinct_target_recv_ms)
+                };
+                if b.received_at_ms > self.last_distinct_target_recv_ms {
+                    self.last_distinct_target_recv_ms = b.received_at_ms;
+                }
                 self.last_target_recv_ms = b.received_at_ms;
                 self.last_target_book = Some(b.clone());
-                (now_ms.saturating_sub(b.received_at_ms) <= self.arm.strategy.max_book_age_ms)
-                    .then_some(b)
+                let fresh = (now_ms.saturating_sub(b.received_at_ms)
+                    <= self.arm.strategy.max_book_age_ms)
+                    .then_some(b);
+                (fresh, gap)
             }
-            TargetBookPoll::Empty => None,
+            TargetBookPoll::Empty => {
+                let gap = if self.last_distinct_target_recv_ms == 0 {
+                    0
+                } else {
+                    now_ms.saturating_sub(self.last_distinct_target_recv_ms)
+                };
+                (None, gap)
+            }
         };
 
         let target_age_ms = if self.last_target_recv_ms == 0 {
             now_ms.saturating_sub(first_tick_ms)
         } else {
             now_ms.saturating_sub(self.last_target_recv_ms)
+        };
+
+        // Evaluate strategy engine first when a fresh target book is available so DefenseFsm
+        // observes same-tick volatility, lead-gap, and matured markout telemetry.
+        let raw_actions = if active_target.is_some() {
+            let mut resting_quotes = Vec::with_capacity(2);
+            for side in [QuoteSide::Bid, QuoteSide::Ask] {
+                if let SideSlot::Resting {
+                    coi,
+                    price,
+                    qty,
+                    filled_qty,
+                    placed_at_ms,
+                    ..
+                } = *self.slot_ref(side)
+                {
+                    let rem = (qty - filled_qty).max(0.0);
+                    if rem > self.arm.dust_tolerance() {
+                        resting_quotes.push(RestingQuote {
+                            client_id: coi.to_string(),
+                            side,
+                            price,
+                            qty: rem,
+                            level_idx: 0,
+                            placed_at_ms,
+                        });
+                    }
+                }
+            }
+            let refs: Vec<ReferenceBookUpdate> = self
+                .ref_slots
+                .iter()
+                .filter_map(|s| s.book.clone())
+                .collect();
+            let inv = InventoryState {
+                target_qty: self.pos_qty,
+                external_net_qty: 0.0,
+                inventory_since_ms: self.inventory_since_ms,
+                realized_pnl_usd: self.realized_pnl_usd,
+                unrealized_pnl_usd: self.unrealized_pnl_usd(),
+            };
+            self.engine
+                .evaluate(active_target.as_ref(), &refs, &resting_quotes, inv, now_ms)
+        } else {
+            Vec::new()
         };
 
         let telem = self.engine.telemetry();
@@ -335,48 +468,6 @@ impl LighterQueueOms {
             }
             return cmds;
         }
-
-        let mut resting_quotes = Vec::with_capacity(2);
-        for side in [QuoteSide::Bid, QuoteSide::Ask] {
-            if let SideSlot::Resting {
-                coi,
-                price,
-                qty,
-                filled_qty,
-                placed_at_ms,
-                ..
-            } = *self.slot_ref(side)
-            {
-                let rem = (qty - filled_qty).max(0.0);
-                if rem > self.arm.dust_tolerance() {
-                    resting_quotes.push(RestingQuote {
-                        client_id: coi.to_string(),
-                        side,
-                        price,
-                        qty: rem,
-                        level_idx: 0,
-                        placed_at_ms,
-                    });
-                }
-            }
-        }
-
-        let refs: Vec<ReferenceBookUpdate> = self
-            .ref_slots
-            .iter()
-            .filter_map(|s| s.book.clone())
-            .collect();
-        let inv = InventoryState {
-            target_qty: self.pos_qty,
-            external_net_qty: 0.0,
-            inventory_since_ms: self.inventory_since_ms,
-            realized_pnl_usd: self.realized_pnl_usd,
-            unrealized_pnl_usd: self.unrealized_pnl_usd(),
-        };
-
-        let raw_actions =
-            self.engine
-                .evaluate(active_target.as_ref(), &refs, &resting_quotes, inv, now_ms);
 
         let mut cancels = Vec::new();
         let mut requested_ioc = None;

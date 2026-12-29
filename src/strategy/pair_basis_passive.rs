@@ -6,6 +6,8 @@
 //! can capture spread + maker fees on normal convergence exits while fast-canceling on live
 //! hedge-leg edge degradation and fail-closing if post-cancel terminal state cannot be verified.
 use super::{PairBasisCoordinator, scale_book_prices};
+#[path = "pair_basis_passive_nonblocking.rs"]
+pub mod nonblocking;
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, VenueOrderReq, VenueOrderResult, VenueOrderStatus, VenuePort,
 };
@@ -68,6 +70,21 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.quantize_leg_limit_price(first_leg, raw, first_buy)
     }
 
+    pub(super) fn venue_oracle_px(&self, now_ms: u64) -> Option<Decimal> {
+        self.primary
+            .try_read_oracle_price(now_ms)
+            .or_else(|| self.hedge.try_read_oracle_price(now_ms))
+    }
+
+    pub(super) fn venue_funding_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::basis_core::FundingClockSample> {
+        self.primary
+            .try_read_funding_sample(now_ms)
+            .or_else(|| self.hedge.try_read_funding_sample(now_ms))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_passive_leg1_exit(
         &mut self,
@@ -95,6 +112,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             )
             .await?;
         let was_resting = initial.status == VenueOrderStatus::Resting;
+        let had_order_id = initial.exchange_order_id.is_some();
         let wait_started = Instant::now();
         let second_leg = first_leg.other();
         let primary = &self.primary;
@@ -143,12 +161,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if let Some((_, _, obs_ms)) = last_supervised {
             passive_end_ms = passive_end_ms.max(obs_ms);
         }
-        if was_resting
-            && !matches!(
-                settled.status,
-                VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
-            )
-        {
+        // If the first order ID arrived while supervising, retain it for recovery
+        // even without a terminal. result_record writes an unresolved acceptance.
+        let terminal = !matches!(
+            settled.status,
+            VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
+        );
+        if was_resting && (terminal || (!had_order_id && settled.exchange_order_id.is_some())) {
             self.journal_terminal(&settled, passive_end_ms)?;
         }
         Ok((settled, last_supervised, passive_end_ms))
@@ -372,11 +391,36 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
     .await
 }
 
+/// Both lookup paths classify quantities against exchange-reported original size.
+/// Also bind each update to our order and never roll back an observed partial fill.
+fn observe_passive_receipt(
+    req: &VenueOrderReq,
+    progress: &mut VenueOrderResult,
+    update: VenueOrderResult,
+) -> Option<VenueOrderResult> {
+    let oid = progress.exchange_order_id.as_deref();
+    if !super::dispatch::response_matches(req, oid, &update)
+        || update.filled_qty < progress.filled_qty
+    {
+        return Some(VenueOrderResult {
+            status: VenueOrderStatus::UncertainTimeout,
+            reason: Some("passive_contradictory_receipt".into()),
+            ..progress.clone()
+        });
+    }
+    if update.status == VenueOrderStatus::Resting {
+        *progress = update;
+        None
+    } else {
+        Some(update)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     first_port: &F,
     second_port: &S,
-    initial: VenueOrderResult,
+    mut initial: VenueOrderResult,
     req: &VenueOrderReq,
     first_leg: LegRole,
     primary_price_scale: Decimal,
@@ -396,7 +440,6 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     } else {
         Decimal::ONE
     };
-    let oid = initial.exchange_order_id.as_deref();
     let threshold_bp = exit_bp - cancel_edge_floor_bps;
     let limit_common = match first_leg {
         LegRole::Primary => req.limit_price * scale,
@@ -423,8 +466,9 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
         let elapsed_ms = u64::try_from(loop_now.saturating_duration_since(started).as_millis())
             .unwrap_or(u64::MAX);
         let live_now_ms = sample_now().max(now_ms.saturating_add(elapsed_ms));
-        if let Some(term) = first_port.try_poll_order_terminal_fast(&req.client_order_id, oid)
-            && term.status != VenueOrderStatus::Resting
+        if let Some(update) =
+            first_port.try_poll_passive_terminal_fast(req, initial.exchange_order_id.as_deref())
+            && let Some(term) = observe_passive_receipt(req, &mut initial, update)
         {
             return Ok(term);
         }
@@ -468,7 +512,14 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
         if terminal_poll.is_none() && loop_now >= next_terminal_poll {
             next_terminal_poll =
                 loop_now + Duration::from_millis(PASSIVE_TERMINAL_POLL_INTERVAL_MS);
-            terminal_poll = Some(first_port.query_order_terminal_urgent(&req.client_order_id, oid));
+            // Own only this poll's ID. A fast update may supply a previously absent
+            // ID while the REST query is still in flight.
+            let oid = initial.exchange_order_id.clone();
+            terminal_poll = Some(Box::pin(async move {
+                first_port
+                    .query_passive_terminal_urgent(req, oid.as_deref())
+                    .await
+            }));
         }
         // These read futures stay in flight between ticks. A slow response cannot
         // delay the fast-feed checks or move the configured cancel deadline.
@@ -479,7 +530,9 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 terminal_poll = None;
                 next_terminal_poll = next_terminal_poll
                     .max(Instant::now() + Duration::from_millis(PASSIVE_TERMINAL_POLL_INTERVAL_MS));
-                if let Ok(Some(term)) = result && term.status != VenueOrderStatus::Resting {
+                if let Ok(Some(update)) = result
+                    && let Some(term) = observe_passive_receipt(req, &mut initial, update)
+                {
                     return Ok(term);
                 }
             }
@@ -520,36 +573,34 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     drop(book_poll);
 
     let cancel_ok = first_port
-        .cancel_order(&req.client_order_id, oid)
+        .cancel_order(&req.client_order_id, initial.exchange_order_id.as_deref())
         .await
         .is_ok();
     for delay_ms in POST_CANCEL_POLL_BACKOFF_MS {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        if let Some(term) = first_port.try_poll_order_terminal_fast(&req.client_order_id, oid)
-            && term.status != VenueOrderStatus::Resting
+        if let Some(update) =
+            first_port.try_poll_passive_terminal_fast(req, initial.exchange_order_id.as_deref())
+            && let Some(term) = observe_passive_receipt(req, &mut initial, update)
         {
             return Ok(term);
         }
-        if let Ok(Some(term)) = first_port
-            .query_order_terminal_urgent(&req.client_order_id, oid)
+        if let Ok(Some(update)) = first_port
+            .query_passive_terminal_urgent(req, initial.exchange_order_id.as_deref())
             .await
-            && term.status != VenueOrderStatus::Resting
+            && let Some(term) = observe_passive_receipt(req, &mut initial, update)
         {
             return Ok(term);
         }
     }
 
     Ok(VenueOrderResult {
-        client_order_id: req.client_order_id.clone(),
-        exchange_order_id: initial.exchange_order_id,
         status: VenueOrderStatus::UncertainTimeout,
-        filled_qty: Decimal::ZERO,
-        avg_fill_price: None,
         reason: Some(format!(
             "passive_post_cancel_unverified(reason={cancel_reason},cancel_ok={cancel_ok})"
         )),
+        ..initial
     })
 }
 

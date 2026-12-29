@@ -715,6 +715,20 @@ impl ReconcileSweepState {
             }
         }
 
+        // A sibling failure can occur before or after a slot's first read.
+        // Its cooldown may expire during a yield, but the interrupted sweep
+        // still has a failed domain. Never carry those first reads into stop.
+        if !self.failed_domains.is_empty() {
+            for coord in coords.iter_mut() {
+                let cfg = coord.config();
+                if [cfg.primary.venue, cfg.hedge.venue]
+                    .into_iter()
+                    .any(|v| self.failed_domains.contains_key(outage_domain(v.as_str())))
+                {
+                    coord.discard_deferred_held_read();
+                }
+            }
+        }
         self.last_verify_fence = Some(sweep_verify_fence);
         let completed = !halted && idx >= coords.len() && !self.need_recheck;
         self.next_slot_idx = (!completed).then_some(idx);
@@ -745,7 +759,10 @@ impl ReconcileSweepState {
 mod shutdown;
 #[cfg(test)]
 pub(super) use shutdown::shutdown_and_verify_portfolio;
+pub(super) use shutdown::shutdown_and_verify_portfolio_observed;
+#[cfg(test)]
 pub(super) use shutdown::shutdown_and_verify_portfolio_since;
+pub(in crate::runtime) use shutdown::verify_single_after_shutdown;
 
 /// One-shot helper for unit tests calling a single sweep pass at fixed timestamp `rec_now`.
 #[cfg(test)]

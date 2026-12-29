@@ -7,8 +7,12 @@ mod arcus;
 mod bulk;
 #[path = "venue_port_live_classify.rs"]
 mod classify;
+#[path = "venue_port_live_dms.rs"]
+mod dms;
 #[path = "venue_port_live_hl.rs"]
 mod hl;
+#[path = "venue_port_live_lighter.rs"]
+mod lighter;
 #[path = "venue_port_live_verification.rs"]
 mod verification;
 
@@ -16,18 +20,19 @@ pub use arcus::ArcusLivePort;
 pub use bulk::BulkLivePort;
 #[cfg(test)]
 pub(crate) use bulk::classify_bulk_order_receipt;
-#[cfg(test)]
-pub(crate) use classify::classify_hl_exec_status;
 pub(crate) use classify::{
-    classify_arcus_order_lookup, classify_hl_exec_status_for_tif, classify_hl_order_lookup,
-    classify_hl_order_lookup_with_fill_px_policy, compute_arcus_order_vwap, is_arcus_order_open,
+    classify_arcus_order_lookup, classify_hl_exec_status_for_tif, classify_hl_lookup_for_request,
+    classify_hl_order_lookup, compute_arcus_order_vwap, is_arcus_order_open,
     parse_hl_market_position, terminal_arcus_order_fill,
 };
+#[cfg(test)]
+pub(crate) use classify::{classify_hl_exec_status, classify_hl_order_lookup_with_fill_px_policy};
 pub use hl::{
     HlLeverageCheckCanceled, HyperliquidLivePort, validate_hl_entry_leverage,
     validate_hl_entry_leverage_cancelable,
 };
 pub(crate) use hl::{validate_hl_live_growth_mode, validate_hl_multi_dex_collateral};
+pub use lighter::LighterLivePort;
 
 use super::adapters::ShmBookPort;
 use super::{
@@ -164,6 +169,7 @@ pub enum LiveVenuePort {
     Arcus(ArcusLivePort),
     Hyperliquid(HyperliquidLivePort),
     Bulk(BulkLivePort),
+    Lighter(Box<LighterLivePort>),
 }
 
 impl LiveVenuePort {
@@ -172,27 +178,28 @@ impl LiveVenuePort {
             Self::Arcus(p) => p.has_signer(),
             Self::Hyperliquid(p) => p.has_signer(),
             Self::Bulk(p) => p.has_signer(),
+            Self::Lighter(p) => p.has_signer(),
         }
     }
 
     pub fn hl_user_abstraction(&self) -> Option<&str> {
         match self {
             Self::Hyperliquid(p) => p.user_abstraction(),
-            Self::Arcus(_) | Self::Bulk(_) => None,
+            Self::Arcus(_) | Self::Bulk(_) | Self::Lighter(_) => None,
         }
     }
 
     pub fn hl_account_address(&self) -> Option<&str> {
         match self {
             Self::Hyperliquid(p) => Some(p.account_address()),
-            Self::Arcus(_) | Self::Bulk(_) => None,
+            Self::Arcus(_) | Self::Bulk(_) | Self::Lighter(_) => None,
         }
     }
 
     pub fn hl_growth_mode(&self) -> Option<&str> {
         match self {
             Self::Hyperliquid(p) => p.growth_mode(),
-            Self::Arcus(_) | Self::Bulk(_) => None,
+            Self::Arcus(_) | Self::Bulk(_) | Self::Lighter(_) => None,
         }
     }
 }
@@ -219,6 +226,17 @@ pub fn validate_live_ports_hl_safety(ports: &[(&VenueMarketSpec, &LiveVenuePort)
 
 #[async_trait]
 impl VenuePort for LiveVenuePort {
+    fn requires_shutdown_journal(&self) -> bool {
+        true
+    }
+
+    async fn shutdown_order_pool(&self) -> Result<Option<super::ShutdownOrderPool>> {
+        match self {
+            Self::Arcus(port) => port.shutdown_order_pool().await,
+            Self::Hyperliquid(_) | Self::Bulk(_) | Self::Lighter(_) => Ok(None),
+        }
+    }
+
     fn recovery_scope(&self) -> Option<String> {
         Some(crate::runtime::pair_basis_locks::live_scope(self))
     }
@@ -233,7 +251,8 @@ impl VenuePort for LiveVenuePort {
         match self {
             Self::Arcus(p) => p.lookup_recovery(req, oid, market_id, intent_ns).await,
             Self::Hyperliquid(p) => p.lookup_recovery(req, oid, market_id).await,
-            Self::Bulk(_) => Ok(super::RecoveryLookup::Unsupported),
+            Self::Bulk(p) => p.lookup_recovery(req, oid).await,
+            Self::Lighter(_) => Ok(super::RecoveryLookup::Unsupported),
         }
     }
 
@@ -258,6 +277,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.spec(),
             Self::Hyperliquid(p) => p.spec(),
             Self::Bulk(p) => p.spec(),
+            Self::Lighter(p) => p.spec(),
         }
     }
 
@@ -266,6 +286,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.fetch_book(now_ms).await,
             Self::Hyperliquid(p) => p.fetch_book(now_ms).await,
             Self::Bulk(p) => p.fetch_book(now_ms).await,
+            Self::Lighter(p) => p.fetch_book(now_ms).await,
         }
     }
 
@@ -274,6 +295,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.fetch_account(now_ms).await,
             Self::Hyperliquid(p) => p.fetch_account(now_ms).await,
             Self::Bulk(p) => p.fetch_account(now_ms).await,
+            Self::Lighter(p) => p.fetch_account(now_ms).await,
         }
     }
 
@@ -286,6 +308,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
             Self::Hyperliquid(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
             Self::Bulk(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
+            Self::Lighter(p) => p.fetch_account_since(now_ms, min_fresh_at).await,
         }
     }
 
@@ -294,6 +317,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.shutdown_position(ms, fence).await,
             Self::Hyperliquid(p) => p.shutdown_position(ms, fence).await,
             Self::Bulk(p) => p.shutdown_position(ms, fence).await,
+            Self::Lighter(p) => p.shutdown_position(ms, fence).await,
         }
     }
 
@@ -306,6 +330,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.submit_with_journal(req, before_send).await,
             Self::Hyperliquid(p) => p.submit_with_journal(req, before_send).await,
             Self::Bulk(p) => p.submit_with_journal(req, before_send).await,
+            Self::Lighter(p) => p.submit_with_journal(req, before_send).await,
         }
     }
 
@@ -318,6 +343,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.submit_with_journal_urgent(req, before_send).await,
             Self::Hyperliquid(p) => p.submit_with_journal_urgent(req, before_send).await,
             Self::Bulk(p) => p.submit_with_journal_urgent(req, before_send).await,
+            Self::Lighter(p) => p.submit_with_journal_urgent(req, before_send).await,
         }
     }
 
@@ -326,6 +352,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.submit_order(req).await,
             Self::Hyperliquid(p) => p.submit_order(req).await,
             Self::Bulk(p) => p.submit_order(req).await,
+            Self::Lighter(p) => p.submit_order(req).await,
         }
     }
 
@@ -334,6 +361,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.cancel_all().await,
             Self::Hyperliquid(p) => p.cancel_all().await,
             Self::Bulk(p) => p.cancel_all().await,
+            Self::Lighter(p) => p.cancel_all().await,
         }
     }
 
@@ -342,6 +370,42 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
             Self::Hyperliquid(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
             Self::Bulk(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
+            Self::Lighter(p) => p.cancel_all_since(now_ms, min_fresh_at).await,
+        }
+    }
+
+    async fn shutdown_open_orders_absent_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: Instant,
+    ) -> Result<usize> {
+        match self {
+            Self::Arcus(p) => {
+                p.shutdown_open_orders_absent_since(now_ms, min_fresh_at)
+                    .await
+            }
+            Self::Hyperliquid(p) => {
+                p.shutdown_open_orders_absent_since(now_ms, min_fresh_at)
+                    .await
+            }
+            Self::Bulk(p) => {
+                p.shutdown_open_orders_absent_since(now_ms, min_fresh_at)
+                    .await
+            }
+            Self::Lighter(p) => {
+                p.shutdown_open_orders_absent_since(now_ms, min_fresh_at)
+                    .await
+            }
+        }
+    }
+
+    fn shutdown_observed_position(
+        &self,
+        window: super::ShutdownObservationWindow,
+    ) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.shutdown_observed_position(window),
+            _ => None,
         }
     }
 
@@ -350,17 +414,23 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.price_tick_at(price),
             Self::Hyperliquid(p) => p.price_tick_at(price),
             Self::Bulk(p) => p.price_tick_at(price),
+            Self::Lighter(p) => p.price_tick_at(price),
         }
     }
 
     fn has_price_quantizer(&self) -> bool {
-        !matches!(self, Self::Bulk(p) if !p.has_price_quantizer())
+        match self {
+            Self::Bulk(p) => p.has_price_quantizer(),
+            Self::Lighter(p) => p.has_price_quantizer(),
+            Self::Arcus(_) | Self::Hyperliquid(_) => true,
+        }
     }
     fn quantize_limit_price(&self, price: Decimal, is_buy: bool) -> Option<Decimal> {
         match self {
             Self::Arcus(p) => p.quantize_limit_price(price, is_buy),
             Self::Hyperliquid(p) => p.quantize_limit_price(price, is_buy),
             Self::Bulk(p) => p.quantize_limit_price(price, is_buy),
+            Self::Lighter(p) => p.quantize_limit_price(price, is_buy),
         }
     }
 
@@ -369,6 +439,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.has_fast_book_feed(),
             Self::Hyperliquid(p) => p.has_fast_book_feed(),
             Self::Bulk(p) => p.has_fast_book_feed(),
+            Self::Lighter(p) => p.has_fast_book_feed(),
         }
     }
 
@@ -377,6 +448,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.try_read_fast_book(now_ms),
             Self::Hyperliquid(p) => p.try_read_fast_book(now_ms),
             Self::Bulk(p) => p.try_read_fast_book(now_ms),
+            Self::Lighter(p) => p.try_read_fast_book(now_ms),
         }
     }
 
@@ -385,6 +457,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.has_fast_terminal_feed(),
             Self::Hyperliquid(p) => p.has_fast_terminal_feed(),
             Self::Bulk(p) => p.has_fast_terminal_feed(),
+            Self::Lighter(p) => p.has_fast_terminal_feed(),
         }
     }
 
@@ -399,6 +472,33 @@ impl VenuePort for LiveVenuePort {
                 p.try_poll_order_terminal_fast(client_order_id, exchange_order_id)
             }
             Self::Bulk(p) => p.try_poll_order_terminal_fast(client_order_id, exchange_order_id),
+            Self::Lighter(p) => p.try_poll_order_terminal_fast(client_order_id, exchange_order_id),
+        }
+    }
+
+    fn try_poll_passive_terminal_fast(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        match self {
+            Self::Arcus(p) => p.try_poll_passive_terminal_fast(req, oid),
+            Self::Hyperliquid(p) => p.try_poll_passive_terminal_fast(req, oid),
+            Self::Bulk(p) => p.try_poll_passive_terminal_fast(req, oid),
+            Self::Lighter(p) => p.try_poll_passive_terminal_fast(req, oid),
+        }
+    }
+
+    async fn query_passive_terminal_urgent(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        match self {
+            Self::Arcus(p) => p.query_passive_terminal_urgent(req, oid).await,
+            Self::Hyperliquid(p) => p.query_passive_terminal_urgent(req, oid).await,
+            Self::Bulk(p) => p.query_passive_terminal_urgent(req, oid).await,
+            Self::Lighter(p) => p.query_passive_terminal_urgent(req, oid).await,
         }
     }
 
@@ -411,6 +511,7 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.cancel_order(client_order_id, exchange_order_id).await,
             Self::Hyperliquid(p) => p.cancel_order(client_order_id, exchange_order_id).await,
             Self::Bulk(p) => p.cancel_order(client_order_id, exchange_order_id).await,
+            Self::Lighter(p) => p.cancel_order(client_order_id, exchange_order_id).await,
         }
     }
 
@@ -429,6 +530,10 @@ impl VenuePort for LiveVenuePort {
                     .await
             }
             Self::Bulk(p) => {
+                p.query_order_terminal(client_order_id, exchange_order_id)
+                    .await
+            }
+            Self::Lighter(p) => {
                 p.query_order_terminal(client_order_id, exchange_order_id)
                     .await
             }
@@ -453,6 +558,10 @@ impl VenuePort for LiveVenuePort {
                 p.query_order_terminal_urgent(client_order_id, exchange_order_id)
                     .await
             }
+            Self::Lighter(p) => {
+                p.query_order_terminal_urgent(client_order_id, exchange_order_id)
+                    .await
+            }
         }
     }
 
@@ -465,6 +574,70 @@ impl VenuePort for LiveVenuePort {
             Self::Arcus(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
             Self::Hyperliquid(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
             Self::Bulk(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
+            Self::Lighter(p) => p.resolve_order_fill_vwap(order_id, filled_qty).await,
+        }
+    }
+
+    fn supports_passive_dms(&self) -> bool {
+        match self {
+            Self::Arcus(p) => p.supports_passive_dms(),
+            Self::Hyperliquid(p) => p.supports_passive_dms(),
+            Self::Bulk(p) => p.supports_passive_dms(),
+            Self::Lighter(p) => p.supports_passive_dms(),
+        }
+    }
+
+    async fn ensure_passive_dms_armed(&self, now_ms: u64) -> Result<()> {
+        match self {
+            Self::Arcus(p) => p.ensure_passive_dms_armed(now_ms).await,
+            Self::Hyperliquid(p) => p.ensure_passive_dms_armed(now_ms).await,
+            Self::Bulk(p) => p.ensure_passive_dms_armed(now_ms).await,
+            Self::Lighter(p) => p.ensure_passive_dms_armed(now_ms).await,
+        }
+    }
+
+    async fn disarm_passive_dms_after_clean_shutdown(
+        &self,
+        clean_flat_verified: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Arcus(p) => {
+                p.disarm_passive_dms_after_clean_shutdown(clean_flat_verified)
+                    .await
+            }
+            Self::Hyperliquid(p) => {
+                p.disarm_passive_dms_after_clean_shutdown(clean_flat_verified)
+                    .await
+            }
+            Self::Bulk(p) => {
+                p.disarm_passive_dms_after_clean_shutdown(clean_flat_verified)
+                    .await
+            }
+            Self::Lighter(p) => {
+                p.disarm_passive_dms_after_clean_shutdown(clean_flat_verified)
+                    .await
+            }
+        }
+    }
+
+    fn try_read_funding_sample(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::strategy::basis_core::FundingClockSample> {
+        match self {
+            Self::Arcus(p) => p.try_read_funding_sample(now_ms),
+            Self::Hyperliquid(p) => p.try_read_funding_sample(now_ms),
+            Self::Bulk(p) => p.try_read_funding_sample(now_ms),
+            Self::Lighter(p) => p.try_read_funding_sample(now_ms),
+        }
+    }
+
+    fn try_read_oracle_price(&self, now_ms: u64) -> Option<Decimal> {
+        match self {
+            Self::Arcus(p) => p.try_read_oracle_price(now_ms),
+            Self::Hyperliquid(p) => p.try_read_oracle_price(now_ms),
+            Self::Bulk(p) => p.try_read_oracle_price(now_ms),
+            Self::Lighter(p) => p.try_read_oracle_price(now_ms),
         }
     }
 }
@@ -490,6 +663,9 @@ pub async fn connect_live_port(
         VenueKind::Bulk => Ok(LiveVenuePort::Bulk(
             BulkLivePort::connect(spec, env, shm, max_shm_age_ms, require_signer).await?,
         )),
+        VenueKind::Lighter => Ok(LiveVenuePort::Lighter(Box::new(
+            LighterLivePort::connect(spec, env, shm, max_shm_age_ms, require_signer).await?,
+        ))),
         other => bail!("live VenuePort adapter not yet wired for venue {other}"),
     }
 }

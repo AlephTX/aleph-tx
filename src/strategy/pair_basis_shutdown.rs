@@ -5,10 +5,12 @@
 mod budget;
 #[path = "pair_basis_shutdown_flatten.rs"]
 mod flatten;
+#[path = "pair_basis_shutdown_pool.rs"]
+mod pool;
 #[path = "pair_basis_shutdown_proof.rs"]
 mod proof;
 pub(super) use super::reconcile::fresh_monotonic_fence;
-pub(crate) use budget::ShutdownBudget;
+pub(crate) use budget::{ShutdownBudget, SweepFences};
 pub(crate) use flatten::MIN_FLATTEN_SLIPPAGE_BPS;
 pub(super) use proof::StopState;
 
@@ -24,6 +26,39 @@ use rust_decimal::Decimal;
 use std::time::Instant;
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    // The two venue snapshots do not cover a request still in transit.
+    // Never let a later flat observation erase an unresolved local write.
+    fn check_shutdown_intents(&self) -> Result<()> {
+        ensure!(
+            !self.core.in_flight() && !self.has_pending_position_confirmation(),
+            "shutdown has pending execution or position confirmation"
+        );
+        match self.journal.as_ref() {
+            Some(j) => ensure!(
+                j.unresolved_count() == 0,
+                "shutdown has unresolved journal intents"
+            ),
+            None => ensure!(
+                self.cfg.dry_run
+                    || !(self.primary.requires_shutdown_journal()
+                        || self.hedge.requires_shutdown_journal()),
+                "shutdown missing execution journal"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Only for reporting paired observations on an omitted shutdown leg.
+    /// Never conveys permission to submit, release an intent or restart.
+    pub(crate) fn shutdown_has_undispatched_journal(&self) -> bool {
+        !self.cfg.dry_run
+            && !self.shutdown_state.dispatched
+            && !self.shutdown_state.unverified
+            && !self.shutdown_state.journal_error
+            && self.journal.is_some()
+            && self.check_shutdown_intents().is_ok()
+    }
+
     pub async fn cancel_orders_for_shutdown(
         &self,
         now_ms: u64,
@@ -84,6 +119,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub fn finalize_clean_shutdown_verification(
         &mut self,
         now_ms: u64,
+        cancels: (Result<usize>, Result<usize>),
+        accounts: (Result<VenueAccountState>, Result<VenueAccountState>),
+    ) -> Result<()> {
+        self.finalize_shutdown_round(now_ms, now_ms, cancels, accounts)
+    }
+
+    pub(crate) fn finalize_shutdown_round(
+        &mut self,
+        round_ms: u64,
+        now_ms: u64,
         (c1, c2): (Result<usize>, Result<usize>),
         (a1, a2): (Result<VenueAccountState>, Result<VenueAccountState>),
     ) -> Result<()> {
@@ -94,6 +139,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             "shutdown_unverified: journal failure"
         );
         let mut failures: Vec<String> = Vec::new();
+        if let Err(err) = self.check_shutdown_intents() {
+            failures.push(err.to_string());
+        }
         if self.shutdown_state.unverified {
             failures.push("uncertain_shutdown_dispatch".to_owned());
         }
@@ -107,6 +155,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             match acct_res {
                 Err(err) => failures.push(format!("{label}_account_query_failed:{err}")),
                 Ok(st) => {
+                    if st.observed_at_ms == 0 || !(round_ms..=now_ms).contains(&st.observed_at_ms) {
+                        failures.push(format!("{label}_account_outside_shutdown_round"));
+                    }
                     if !st.is_authoritative {
                         failures.push(format!("{label}_account_non_authoritative"));
                     }

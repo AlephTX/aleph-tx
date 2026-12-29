@@ -1,6 +1,133 @@
 use super::*;
 
 #[tokio::test]
+async fn arcus_get_proof_requires_a_complete_200_even_with_valid_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = local_client(&listener);
+    let cases = [
+        "200 OK",
+        "202 Accepted",
+        "206 Partial Content",
+        "302 Found",
+        "307 Temporary Redirect",
+        "200 OK\r\nContent-Range: items 0-0/5",
+        "200 OK\r\nLink: </next>; rel=\"next\"",
+    ];
+    let server = tokio::spawn(async move {
+        let terminal = json!({
+            "orderId":"synthetic", "marketId":7, "side":"BUY", "status":"FILLED",
+            "price":"100", "originalSize":"1", "remainingSize":"0", "updatedAt":1
+        });
+        for status in cases {
+            for body in [
+                terminal.clone(),
+                terminal.clone(),
+                json!({"orders":[]}),
+                json!({"positions":{}}),
+                json!({"accountIndex":2, "address":ADDRESS, "netQuoteBalance":"2",
+                       "equity":"2", "freeCollateral":"2", "sequenceNumber":1}),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, line, _, _) = read_request(socket).await;
+                assert!(line.starts_with("GET "));
+                respond(socket, status, body).await;
+            }
+        }
+    });
+    let info = &client.info;
+    let account = &client.signer.account;
+    let mut mismatches = Vec::new();
+    for status in cases {
+        let accepted = [
+            matches!(info.order_once(account, "synthetic").await, Ok(Some(_))),
+            matches!(info.order(account, "synthetic").await, Ok(Some(_))),
+            info.complete_market_open_orders(account, 7, 100)
+                .await
+                .is_ok(),
+            info.positions(account).await.is_ok(),
+            info.account(account).await.is_ok(),
+        ];
+        if accepted != [status == "200 OK"; 5] {
+            mismatches.push((status, accepted));
+        }
+    }
+    server.await.unwrap();
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[tokio::test]
+async fn arcus_get_proof_keeps_explicit_history_page_links() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = local_client(&listener);
+    let server = tokio::spawn(async move {
+        for page in [json!({"orders":[]}), json!({"fills":[]})] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, _, _, _) = read_request(socket).await;
+            respond(socket, "200 OK\r\nLink: </next>; rel=\"next\"", page).await;
+        }
+    });
+    let account = &client.signer.account;
+    let window = HistoryWindow {
+        limit: Some(1),
+        ..HistoryWindow::default()
+    };
+    assert!(
+        client
+            .info
+            .order_history(account, &window)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .info
+            .fills(account, &window)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn arcus_get_proof_preserves_missing_order_and_throttle_semantics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = local_client(&listener);
+    let server = tokio::spawn(async move {
+        for status in [
+            "404 Not Found",
+            "429 Too Many Requests",
+            "429 Too Many Requests",
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, _, _, _) = read_request(socket).await;
+            respond(socket, status, json!({})).await;
+        }
+    });
+    let info = &client.info;
+    let account = &client.signer.account;
+    assert!(
+        info.order_once(account, "synthetic")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for error in [
+        info.order_once(account, "synthetic").await.unwrap_err(),
+        info.order(account, "synthetic").await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn position_pages_require_unique_matching_market_ids() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let trading = local_client(&listener);
@@ -170,6 +297,7 @@ mod recycle {
                 .timeout(Duration::from_secs(3))
                 .build()
                 .unwrap();
+            let (consumed, wait_for_client) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 let mut first = respond_first(&listener).await;
                 assert_eq!(headers(&mut first).await, 3);
@@ -180,6 +308,10 @@ mod recycle {
                     .unwrap();
                 if code == 0 {
                     let _second = respond_first(&listener).await;
+                    // Do not drop the socket with unread SETTINGS acknowledgements
+                    // while the client is still consuming the successful retry.
+                    // A TCP reset here would test a second, unrelated failure.
+                    let _ = wait_for_client.await;
                 }
             });
             let info = &trading.info;
@@ -203,6 +335,7 @@ mod recycle {
                 response.unwrap().json::<Value>().await.unwrap(),
                 json!({"positions":{}})
             );
+            consumed.send(()).unwrap();
             server.await.unwrap();
         }
     }

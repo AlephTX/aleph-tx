@@ -18,6 +18,10 @@ use aleph_tx::strategy::passive_internalize_sim::SimLegSpec;
 use aleph_tx::strategy::quant_alpha_v2::{
     MonotonicToxicityClassifier, ToxicityFeatures, VolNormalizedSignal, VolNormalizerConfig,
 };
+use aleph_tx::strategy::queue_priority_mm::{
+    InventoryState, MmAction, QueuePriorityMmConfig, QueuePriorityMmEngine, ReferenceBookUpdate,
+    VenueBookUpdate,
+};
 use aleph_tx::strategy::single_venue_rh_sim::{
     SingleVenueRhConfig, SingleVenueRhController, SingleVenueTickInput,
 };
@@ -479,5 +483,53 @@ fn single_venue_rh_quote_zero_alloc_hotpath() {
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations in 1,000 single-venue RH ticks, got {allocs}"
+    );
+}
+
+#[test]
+fn queue_priority_mm_zero_alloc_hotpath() {
+    let cfg = QueuePriorityMmConfig {
+        require_validated_lead_ref: false,
+        ..Default::default()
+    };
+    let mut eng = QueuePriorityMmEngine::new(cfg).unwrap();
+    let mut target = VenueBookUpdate {
+        bids: vec![(100.00, 10.0), (99.99, 12.0), (99.98, 15.0)],
+        asks: vec![(100.10, 10.0), (100.11, 12.0), (100.12, 15.0)],
+        received_at_ms: 10_000,
+        source_ms: Some(10_000),
+    };
+    let mut refs = [ReferenceBookUpdate {
+        venue_id: "lighter_core".to_owned(),
+        bid: 100.03,
+        ask: 100.07,
+        received_at_ms: 10_000,
+    }];
+    let inv = InventoryState::default();
+    let mut out: Vec<MmAction> = Vec::with_capacity(16);
+
+    // Warm up venue key registration and fixed-capacity RefLeadState ring buffers.
+    eng.evaluate_into(Some(&target), &refs, &[], inv, 10_000, &mut out);
+    assert!(!out.is_empty());
+
+    let counter = ScopedThreadAllocCounter::enter();
+    for step in 1_u64..=10_000 {
+        let now_ms = 10_000 + step * 50;
+        let jitter = ((step % 5) as f64) * 0.01;
+        target.bids[0].0 = 100.00 + jitter;
+        target.asks[0].0 = 100.10 + jitter;
+        target.received_at_ms = now_ms;
+        target.source_ms = Some(now_ms);
+        refs[0].bid = 100.03 + jitter;
+        refs[0].ask = 100.07 + jitter;
+        refs[0].received_at_ms = now_ms;
+        eng.evaluate_into(Some(&target), &refs, &[], inv, now_ms, &mut out);
+        black_box(out.len());
+    }
+    let allocs = counter.allocs();
+    drop(counter);
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in 10,000 QueuePriorityMmEngine steady-state ticks, got {allocs}"
     );
 }

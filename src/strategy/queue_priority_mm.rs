@@ -11,6 +11,9 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
+#[path = "queue_priority_mm_hotpath.rs"]
+mod hotpath;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuoteSide {
@@ -188,6 +191,13 @@ pub struct QueuePriorityMmConfig {
     pub inventory_skew_bps_per_full_limit: f64,
     /// Retain existing resting quote without resetting FIFO queue if within N ticks of target.
     pub max_queue_keep_ticks: u32,
+    /// Minimum dwell (ms) before benign `reprice_out_of_band` cancels an opening quote (`0` disables).
+    /// Never delays crossing, edge-loss, shield, sweep, TFI, toxicity, cap, or reducing-exit cancels.
+    #[serde(default)]
+    pub min_opening_quote_dwell_ms: u64,
+    /// Scale-invariant deadband (bps) around `desired_px` keeping a safe opening quote (`0.0` disables).
+    #[serde(default)]
+    pub opening_requote_deadband_bps: f64,
     /// Pull side immediately if a fast trade print consumes >= ratio of L1 (above `sweep_min_notional_usd`) or trades strictly through touch.
     pub sweep_print_pull_ratio: f64,
     /// Minimum notional USD required before L1 size-ratio trade-print sweep protection triggers (`0.0` disables notional floor).
@@ -323,6 +333,8 @@ impl Default for QueuePriorityMmConfig {
             basis_ewma_tau_ms: 120_000.0,
             inventory_skew_bps_per_full_limit: 1.5,
             max_queue_keep_ticks: 2,
+            min_opening_quote_dwell_ms: 0,
+            opening_requote_deadband_bps: 0.0,
             sweep_print_pull_ratio: 0.60,
             sweep_min_notional_usd: 0.0,
             sweep_cooldown_ms: 1_500,
@@ -539,6 +551,16 @@ impl QueuePriorityMmConfig {
         ensure!(
             self.basis_ewma_tau_ms.is_finite() && self.basis_ewma_tau_ms > 0.0,
             "basis_ewma_tau_ms must be positive"
+        );
+        ensure!(
+            self.min_opening_quote_dwell_ms <= 60_000,
+            "min_opening_quote_dwell_ms must be <= 60_000"
+        );
+        ensure!(
+            self.opening_requote_deadband_bps.is_finite()
+                && self.opening_requote_deadband_bps >= 0.0
+                && self.opening_requote_deadband_bps <= 50.0,
+            "opening_requote_deadband_bps must be finite and in [0, 50]"
         );
         ensure!(
             self.sweep_print_pull_ratio.is_finite() && self.sweep_print_pull_ratio > 0.0,
@@ -859,6 +881,16 @@ struct RefLeadState {
 }
 
 impl RefLeadState {
+    fn with_fixed_capacity() -> Self {
+        Self {
+            history: VecDeque::with_capacity(64),
+            pending: VecDeque::with_capacity(64),
+            samples: 0,
+            lead_score_ewma_bps: 0.0,
+            last_signal_ms: None,
+        }
+    }
+
     fn observe_and_mature(
         &mut self,
         now_ms: u64,
@@ -1162,21 +1194,22 @@ impl QueuePriorityMmEngine {
         }
     }
 
-    fn update_realized_vol(&mut self, now_ms: u64, mid: f64) {
-        if let Some((prev_ms, prev_mid)) = self.last_mid_for_vol
-            && now_ms > prev_ms
-            && prev_mid > 0.0
-            && mid > 0.0
-        {
-            let dt_s = (now_ms - prev_ms) as f64 / 1000.0;
-            if dt_s > 0.0 && dt_s <= 10.0 {
-                let ret_bps = (mid / prev_mid).ln() * 10_000.0;
-                let inst_var = ((ret_bps * ret_bps) / dt_s).min(400.0);
-                let alpha = 1.0 - (-dt_s / 15.0).exp();
-                self.var_bps2_per_s = (1.0 - alpha) * self.var_bps2_per_s + alpha * inst_var;
+    fn update_realized_vol(&mut self, book_ts_ms: u64, mid: f64) {
+        if let Some((prev_ms, prev_mid)) = self.last_mid_for_vol {
+            if book_ts_ms <= prev_ms {
+                return;
+            }
+            if prev_mid > 0.0 && mid > 0.0 {
+                let dt_s = (book_ts_ms - prev_ms) as f64 / 1000.0;
+                if dt_s > 0.0 && dt_s <= 10.0 {
+                    let ret_bps = (mid / prev_mid).ln() * 10_000.0;
+                    let inst_var = ((ret_bps * ret_bps) / dt_s).min(400.0);
+                    let alpha = 1.0 - (-dt_s / 15.0).exp();
+                    self.var_bps2_per_s = (1.0 - alpha) * self.var_bps2_per_s + alpha * inst_var;
+                }
             }
         }
-        self.last_mid_for_vol = Some((now_ms, mid));
+        self.last_mid_for_vol = Some((book_ts_ms, mid));
     }
 
     fn mature_fill_markouts(&mut self, now_ms: u64, target_mid: f64) {
@@ -1247,6 +1280,21 @@ impl QueuePriorityMmEngine {
         now_ms: u64,
     ) -> Vec<MmAction> {
         let mut actions = Vec::new();
+        self.evaluate_into(target, references, resting, inventory, now_ms, &mut actions);
+        actions
+    }
+
+    /// Zero-allocation hotpath variant of [`Self::evaluate`] reusing `actions`.
+    pub fn evaluate_into(
+        &mut self,
+        target: Option<&VenueBookUpdate>,
+        references: &[ReferenceBookUpdate],
+        resting: &[RestingQuote],
+        inventory: InventoryState,
+        now_ms: u64,
+        actions: &mut Vec<MmAction>,
+    ) {
+        actions.clear();
 
         // 1. Check inventory finiteness & session drawdown halt invariant (fail-closed on NaN/Inf).
         let total_pnl = inventory.realized_pnl_usd + inventory.unrealized_pnl_usd;
@@ -1254,28 +1302,34 @@ impl QueuePriorityMmEngine {
             || !inventory.external_net_qty.is_finite()
             || !total_pnl.is_finite()
         {
-            return cancel_all_resting(resting, "invalid_inventory_state");
+            hotpath::push_cancel_all(resting, "invalid_inventory_state", actions);
+            return;
         }
         if let Some(reason) = self.halted_reason {
-            return self.fail_closed_with_flatten(target, resting, inventory, reason);
+            self.fail_closed_with_flatten_into(target, resting, inventory, reason, actions);
+            return;
         }
         if total_pnl <= -self.cfg.max_session_loss_usd {
             self.halted_reason = Some("session_loss_breaker");
-            return self.fail_closed_with_flatten(
+            self.fail_closed_with_flatten_into(
                 target,
                 resting,
                 inventory,
                 "session_loss_breaker",
+                actions,
             );
+            return;
         }
 
         // 2. Validate target book freshness & integrity (fail-closed cancel).
         let Some(book) = target else {
-            return cancel_all_resting(resting, "missing_target_book");
+            hotpath::push_cancel_all(resting, "missing_target_book", actions);
+            return;
         };
         if !book.is_valid() || now_ms.saturating_sub(book.received_at_ms) > self.cfg.max_book_age_ms
         {
-            return cancel_all_resting(resting, "stale_or_invalid_target_book");
+            hotpath::push_cancel_all(resting, "stale_or_invalid_target_book", actions);
+            return;
         }
         let (best_bid, best_bid_sz) = book.best_bid().expect("validated");
         let (best_ask, best_ask_sz) = book.best_ask().expect("validated");
@@ -1295,13 +1349,14 @@ impl QueuePriorityMmEngine {
             self.cfg.obi_ewma_tau_ms,
             self.cfg.max_book_age_ms,
         );
-        self.update_realized_vol(now_ms, target_mid);
+        let book_ts_ms = hotpath::canonical_book_ts_ms(book, self.cfg.max_book_age_ms);
+        self.update_realized_vol(book_ts_ms, target_mid);
         self.mature_fill_markouts(now_ms, target_mid);
 
         // 3. Evaluate external reference anchor(s), causal lead validation, & basis EWMA.
         let mut fresh_valid_count = 0usize;
         let (mut fresh_ref_buf, mut fresh_ref_len) = ([0.0_f64; 8], 0usize);
-        let mut lead_validated_mids = Vec::new();
+        let (mut lead_buf, mut lead_len) = ([0.0_f64; 8], 0usize);
         let mut max_validated_lead_score_bps = 0.0_f64;
         for r in references {
             if now_ms.saturating_sub(r.received_at_ms) > self.cfg.max_book_age_ms {
@@ -1325,7 +1380,13 @@ impl QueuePriorityMmEngine {
                 fresh_ref_buf[fresh_ref_len] = r_mid;
                 fresh_ref_len += 1;
             }
-            let state = self.ref_lead_states.entry(r.venue_id.clone()).or_default();
+            let state = if let Some(existing) = self.ref_lead_states.get_mut(&r.venue_id) {
+                existing
+            } else {
+                self.ref_lead_states
+                    .entry(r.venue_id.clone())
+                    .or_insert_with(RefLeadState::with_fixed_capacity)
+            };
             state.observe_and_mature(
                 now_ms,
                 r_mid,
@@ -1342,19 +1403,21 @@ impl QueuePriorityMmEngine {
                     max_validated_lead_score_bps.max(state.lead_score_ewma_bps);
             }
             let lead_ok = !self.cfg.require_validated_lead_ref || validated_by_samples;
-            if lead_ok {
-                lead_validated_mids.push(r_mid);
+            if lead_ok && lead_len < lead_buf.len() {
+                lead_buf[lead_len] = r_mid;
+                lead_len += 1;
             }
         }
 
         if (!references.is_empty() || self.cfg.require_fresh_reference) && fresh_valid_count == 0 {
             self.reset_basis_if_expired(now_ms);
-            return cancel_all_resting(resting, "stale_reference_book");
+            hotpath::push_cancel_all(resting, "stale_reference_book", actions);
+            return;
         }
 
-        let validated_lead_ref_count = lead_validated_mids.len();
-        let (fair_value, lead_gap_bps) = if !lead_validated_mids.is_empty() {
-            let ref_mid = median_f64(&lead_validated_mids);
+        let validated_lead_ref_count = lead_len;
+        let (fair_value, lead_gap_bps) = if lead_len > 0 {
+            let ref_mid = hotpath::median_f64_stack(&lead_buf[..lead_len]);
             self.update_basis_ewma(ref_mid, target_mid, now_ms);
             let raw_basis_bps = (ref_mid / target_mid).ln() * 10_000.0;
             let ewma = self.basis_ewma_bps.unwrap_or(raw_basis_bps);
@@ -1436,7 +1499,7 @@ impl QueuePriorityMmEngine {
         }
 
         let fresh_ref_mid =
-            (fresh_ref_len > 0).then(|| median_f64(&fresh_ref_buf[..fresh_ref_len]));
+            (fresh_ref_len > 0).then(|| hotpath::median_f64_stack(&fresh_ref_buf[..fresh_ref_len]));
         let mut target_inv_ratio = self.directional_state.update(
             &self.cfg.directional_bias,
             now_ms,
@@ -1474,14 +1537,14 @@ impl QueuePriorityMmEngine {
                     QuoteSide::Bid => round_tick_up(best_ask * 1.001, self.cfg.tick_size),
                     QuoteSide::Ask => round_tick_down(best_bid * 0.999, self.cfg.tick_size),
                 };
-                actions.extend(cancel_all_resting(resting, "inventory_hold_timeout"));
+                hotpath::push_cancel_all(resting, "inventory_hold_timeout", actions);
                 actions.push(MmAction::ReduceOnlyIoc {
                     side: close_side,
                     limit_price,
                     qty,
                     reason: "inventory_hold_timeout",
                 });
-                return actions;
+                return;
             }
         }
 
@@ -1576,11 +1639,8 @@ impl QueuePriorityMmEngine {
                 (QuoteSide::Ask, _, false) => "sweep_print_pull_ask",
             };
 
-            let side_resting: Vec<&RestingQuote> =
-                resting.iter().filter(|r| r.side == side).collect();
-
             if danger {
-                for r in side_resting {
+                for r in resting.iter().filter(|r| r.side == side) {
                     actions.push(MmAction::Cancel {
                         client_id: r.client_id.clone(),
                         side,
@@ -1728,7 +1788,9 @@ impl QueuePriorityMmEngine {
                     QuoteSide::Ask => desired_px <= best_bid,
                 };
 
-                let existing = side_resting.iter().find(|r| r.level_idx == lvl);
+                let existing = resting
+                    .iter()
+                    .find(|r| r.side == side && r.level_idx == lvl);
 
                 if !edge_ok || crosses_touch || desired_px <= 0.0 {
                     if let Some(r) = existing {
@@ -1758,9 +1820,19 @@ impl QueuePriorityMmEngine {
                         r_edge_bps >= reducing_edge_floor_bps
                     };
                     // Keep resting queue priority while order stays non-crossing, clears edge,
-                    // sits within `max_queue_keep_ticks` of desired_px, stays within position cap,
-                    // and is not an opening order blocked by quiet-regime or TFI veto gates.
-                    let within_keep = tick_diff <= self.cfg.max_queue_keep_ticks;
+                    // sits within keep ticks / scale-invariant deadband / opening dwell, stays
+                    // within position cap, and is not blocked by quiet-regime/TFI/toxicity gates.
+                    let price_diff_bps = (r.price - desired_px).abs() / desired_px * 10_000.0;
+                    let within_deadband = !is_reducing
+                        && self.cfg.opening_requote_deadband_bps > 0.0
+                        && price_diff_bps <= self.cfg.opening_requote_deadband_bps;
+                    let within_dwell = !is_reducing
+                        && self.cfg.min_opening_quote_dwell_ms > 0
+                        && now_ms.saturating_sub(r.placed_at_ms)
+                            < self.cfg.min_opening_quote_dwell_ms;
+                    let within_keep = tick_diff <= self.cfg.max_queue_keep_ticks
+                        || within_deadband
+                        || within_dwell;
                     let better_reducing_penny = is_reducing
                         && self.cfg.reduce_only_penny_ticks > 0
                         && match side {
@@ -1888,7 +1960,7 @@ impl QueuePriorityMmEngine {
             }
 
             // Cancel any leftover resting orders at levels >= ladder_levels.
-            for r in side_resting {
+            for r in resting.iter().filter(|r| r.side == side) {
                 if r.level_idx >= self.cfg.ladder_levels {
                     actions.push(MmAction::Cancel {
                         client_id: r.client_id.clone(),
@@ -1898,8 +1970,6 @@ impl QueuePriorityMmEngine {
                 }
             }
         }
-
-        actions
     }
 
     pub fn reset_tfi(&mut self) {
@@ -2005,14 +2075,15 @@ impl QueuePriorityMmEngine {
         self.last_basis_update_ms = Some(now_ms);
     }
 
-    fn fail_closed_with_flatten(
+    fn fail_closed_with_flatten_into(
         &self,
         target: Option<&VenueBookUpdate>,
         resting: &[RestingQuote],
         inventory: InventoryState,
         reason: &'static str,
-    ) -> Vec<MmAction> {
-        let mut actions = cancel_all_resting(resting, reason);
+        actions: &mut Vec<MmAction>,
+    ) {
+        hotpath::push_cancel_all(resting, reason, actions);
         if let Some(book) = target
             && let (Some((bid, _)), Some((ask, _))) = (book.best_bid(), book.best_ask())
             && bid < ask
@@ -2037,29 +2108,6 @@ impl QueuePriorityMmEngine {
             }
         }
         actions.push(MmAction::Halt { reason });
-        actions
-    }
-}
-
-fn cancel_all_resting(resting: &[RestingQuote], reason: &'static str) -> Vec<MmAction> {
-    resting
-        .iter()
-        .map(|r| MmAction::Cancel {
-            client_id: r.client_id.clone(),
-            side: r.side,
-            reason,
-        })
-        .collect()
-}
-
-fn median_f64(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    if n.is_multiple_of(2) {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    } else {
-        sorted[n / 2]
     }
 }
 

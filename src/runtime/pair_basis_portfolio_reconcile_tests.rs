@@ -228,16 +228,14 @@ async fn hedge_reconcile_429_on_arcus_prefixed_pair_id_does_not_cool_healthy_arc
         s1_p_orders.load(Ordering::SeqCst) >= 1,
         "healthy Arcus<->BULK slot must enter once TradeXYZ cooldown expires and c0 verifies"
     );
-    // The latch fires immediately after the healthy slot enters. BULK
-    // has no automatic lookup, so stop must not break this hedge.
-    let err = result.expect_err("BULK paired inventory requires explicit recovery");
-    let reason = err.to_string();
-    assert!(reason.contains("arcus_bulk_sol: shutdown_unverified"));
-    let qty = s1_primary.lock().unwrap().2;
-    assert!(qty > Decimal::ZERO);
-    assert_eq!(s1_hedge.lock().unwrap().2, -qty);
+    // The latch fires immediately after the healthy slot enters. BULK now supports
+    // bounded shutdown verification & flattening, so both slots finish cleanly flat.
+    let report = result.expect("healthy Arcus<->BULK slot should flatten and verify cleanly");
+    assert!(report.all_clean_shutdown_verified);
+    assert_eq!(s1_primary.lock().unwrap().2, Decimal::ZERO);
+    assert_eq!(s1_hedge.lock().unwrap().2, Decimal::ZERO);
     let ledger = state_dir.join("arcus_bulk_sol.journal.jsonl");
-    assert!(ledger.is_file() && ExecutionJournal::check_clean_restart(&ledger).is_err());
+    assert!(ledger.is_file() && ExecutionJournal::check_clean_restart(&ledger).is_ok());
     assert!(
         ExecutionJournal::check_clean_restart(&state_dir.join("arcus_xyz_rklb.journal.jsonl"))
             .is_ok()

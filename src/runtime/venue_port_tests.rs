@@ -263,6 +263,7 @@ fn arcus_direct_lookup_requires_matching_terminal_evidence() {
         side: Side::Buy,
         status: String::from(status),
         price: req.limit_price,
+        cancel_reason: None,
         original_size: req.qty,
         remaining_size: remaining,
         created_at: Some(1_750_000_000_000),
@@ -297,6 +298,32 @@ fn arcus_direct_lookup_requires_matching_terminal_evidence() {
         classify(&snapshot("REJECTED", Decimal::ONE)),
         Some((VenueOrderStatus::Rejected, Decimal::ZERO))
     );
+    // REST history, direct lookup and passive WS must agree on the first half of a modify.
+    for reason in ["MODIFY_CANCELED", "future_reason", ""] {
+        let mut row = serde_json::to_value(snapshot("CANCELED", half)).unwrap();
+        row["cancelReason"] = reason.into();
+        let order: Order = serde_json::from_value(row).unwrap();
+        assert_eq!(classify(&order), None);
+        assert!(
+            super::live::classify_arcus_order_lookup(
+                &order,
+                &req.client_order_id,
+                Some("synthetic-order"),
+                7
+            )
+            .is_err()
+        );
+    }
+    let mut halted = snapshot("CANCELED", half);
+    halted.cancel_reason = Some("MARKET_HALTED".into());
+    assert_eq!(
+        classify(&halted),
+        Some((VenueOrderStatus::PartialFill, half))
+    );
+    halted.status = "FILLED".into();
+    halted.remaining_size = Decimal::ZERO;
+    assert_eq!(classify(&halted), None);
+    assert_eq!(classify(&snapshot("UNTRIGGERED", Decimal::ONE)), None);
     let mut wrong_client = snapshot("FILLED", Decimal::ZERO);
     wrong_client.client_id = Some("other-intent".to_owned());
     assert_eq!(classify(&wrong_client), None);
@@ -650,6 +677,7 @@ fn arcus_order_lookup_and_spec_sizing_hydration_are_strict() {
         market_id: 46,
         side: ArcusSide::Buy,
         price: Decimal::new(10005, 2),
+        cancel_reason: None,
         original_size: Decimal::new(2, 1),
         remaining_size: rem,
         status: status.into(),

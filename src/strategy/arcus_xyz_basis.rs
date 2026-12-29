@@ -2444,52 +2444,48 @@ fn arcus_order_matches_intent<'a>(
     direct_order: Option<&'a ArcusOrder>,
     order_history: &'a [ArcusOrder],
 ) -> Result<ArcusOrderMatch<'a>> {
-    let mut chosen: Option<&ArcusOrder> = None;
+    // Resolve the OID before filtering. A history row without a CID can
+    // precede the row that binds its OID to this intent.
+    let cid = Some(intent.client_id.as_str());
+    let Some(chosen) = direct_order.or_else(|| {
+        order_history
+            .iter()
+            .find(|o| o.client_id.as_deref() == cid || Some(o.order_id.as_str()) == expected_oid)
+    }) else {
+        return Ok(ArcusOrderMatch::None);
+    };
+    let oid = expected_oid.unwrap_or(&chosen.order_id);
+    let history = order_history
+        .iter()
+        .filter(|o| o.client_id.as_deref() == cid || o.order_id == oid);
     let mut pending_propagation = false;
-    if let Some(direct) = direct_order {
+    for order in direct_order.into_iter().chain(history) {
         ensure!(
-            expected_oid.is_none_or(|eid| direct.order_id == eid)
-                && direct.market_id == intent.market_id
-                && direct
+            order.market_id == intent.market_id
+                && order
                     .client_id
                     .as_deref()
-                    .is_none_or(|cid| cid == intent.client_id),
-            "Arcus direct order {} disagrees with journaled intent",
-            direct.order_id
+                    .is_none_or(|c| c == intent.client_id)
+                && order.order_id == oid,
+            "Arcus order disagrees with journaled intent"
         );
-        chosen = Some(direct);
-    }
-    for hist in order_history {
-        let matches = hist.client_id.as_deref() == Some(intent.client_id.as_str())
-            || expected_oid.is_some_and(|eid| hist.order_id == eid)
-            || chosen.is_some_and(|prev| hist.order_id == prev.order_id);
-        if !matches {
-            continue;
-        }
+        // A transitional row cannot be hidden behind an otherwise identical cancel.
+        // The live verifier treats conflicting evidence as fatal across polling rounds.
         ensure!(
-            hist.market_id == intent.market_id
-                && hist
-                    .client_id
-                    .as_deref()
-                    .is_none_or(|cid| cid == intent.client_id)
-                && expected_oid.is_none_or(|eid| hist.order_id == eid),
-            "Arcus history order {} disagrees with journaled intent",
-            hist.order_id
+            crate::exchanges::arcus::order_reason_consistent(
+                &order.status,
+                order.cancel_reason.as_deref()
+            ),
+            "conflicting Arcus cancellation evidence (transitional or unrecognized)"
         );
-        if let Some(prev) = chosen {
-            if validate_matching_arcus_order_pair(intent, prev, hist)? {
-                pending_propagation = true;
-            }
-        } else {
-            chosen = Some(hist);
+        if !std::ptr::eq(order, chosen) {
+            pending_propagation |= validate_matching_arcus_order_pair(intent, chosen, order)?;
         }
     }
     if pending_propagation {
         Ok(ArcusOrderMatch::PendingPropagation)
-    } else if let Some(order) = chosen {
-        Ok(ArcusOrderMatch::Matched(order))
     } else {
-        Ok(ArcusOrderMatch::None)
+        Ok(ArcusOrderMatch::Matched(chosen))
     }
 }
 
@@ -4318,6 +4314,7 @@ mod tests {
             side: ArcusSide::Buy,
             status: "FILLED".into(),
             price: d("100.0"),
+            cancel_reason: None,
             original_size: d("1.0"),
             remaining_size: Decimal::ZERO,
             created_at: Some(10_000_100),
@@ -4411,6 +4408,7 @@ mod tests {
             side: arc_order.side,
             status: "OPEN".into(),
             price: arc_order.price,
+            cancel_reason: None,
             original_size: arc_order.original_size,
             remaining_size: arc_order.original_size,
             created_at: arc_order.created_at,
@@ -4565,6 +4563,7 @@ mod tests {
             side: arc_order.side,
             status: arc_order.status.clone(),
             price: arc_order.price,
+            cancel_reason: None,
             original_size: arc_order.original_size,
             remaining_size: arc_order.remaining_size,
             created_at: arc_order.created_at,
@@ -4607,18 +4606,56 @@ mod tests {
             None
         );
 
-        let hist_canceled = ArcusOrder {
+        let canceled = || ArcusOrder {
             order_id: arc_order.order_id.clone(),
             client_id: arc_order.client_id.clone(),
             market_id: 7,
             side: arc_order.side,
             status: "CANCELED".into(),
             price: arc_order.price,
+            cancel_reason: None,
             original_size: arc_order.original_size,
             remaining_size: d("1.0"),
             created_at: arc_order.created_at,
             updated_at: arc_order.updated_at,
         };
+        let check_cancel = |direct: Option<&ArcusOrder>, history: &[ArcusOrder]| {
+            verify_arcus_leg_terminal(
+                &intent,
+                &ambiguous,
+                direct,
+                &[],
+                history,
+                &[],
+                Decimal::ZERO,
+            )
+        };
+        assert!(
+            check_cancel(Some(&canceled()), &[canceled()])
+                .unwrap()
+                .is_some()
+        );
+        for reason in ["MODIFY_CANCELED", "UNKNOWN_CANCEL"] {
+            let transitional = || ArcusOrder {
+                cancel_reason: Some(reason.into()),
+                ..canceled()
+            };
+            assert!(check_cancel(Some(&canceled()), &[transitional()]).is_err());
+            assert!(check_cancel(Some(&transitional()), &[canceled()]).is_err());
+            assert!(check_cancel(None, &[canceled(), transitional()]).is_err());
+            let mut anonymous = transitional();
+            anonymous.client_id = None;
+            assert!(check_cancel(None, &[anonymous, canceled()]).is_err());
+            let mut unrelated = transitional();
+            unrelated.order_id = "unrelated".into();
+            unrelated.client_id = None;
+            assert!(
+                check_cancel(Some(&canceled()), &[unrelated])
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let hist_canceled = canceled();
         assert!(
             verify_arcus_leg_terminal(
                 &intent,

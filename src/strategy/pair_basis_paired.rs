@@ -1,12 +1,13 @@
 //! Paired two-leg and single-leg emergency execution methods for [`super::PairBasisCoordinator`].
 
+use super::cash::{CycleFills, CycleReport};
 use super::route::PairPlan;
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, OrderTimeInForce, VenueOrderStatus, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::ids::OrderPurpose;
-use crate::strategy::pair_basis::{PairStepOutcome, protective_unwind_price};
+use crate::strategy::pair_basis::{FxQuote, PairStepOutcome, protective_unwind_price};
 use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
@@ -55,7 +56,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         hedge_native_limit: Decimal,
         reduce_only: bool,
         timed_out: bool,
+        shadow_edges: Option<(f64, f64)>,
         primary_price_scale: Decimal,
+        decision_fx: Option<FxQuote>,
         primary_book: &NormalizedLegBook,
         eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
@@ -77,20 +80,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             regime,
             reduce_only && self.route.live_calendar,
         );
-        let PairPlan {
-            first_buy,
-            first_step,
-            second_buy,
-            second_px,
-            second_step,
-            first_book,
-            second_book,
-            effective_exit_bp,
-            passive_eligible,
-            bypass,
-            reason,
-            resolved,
-        } = self.plan_pair(
+        let plan = self.plan_pair(
             first_leg,
             direction_primary_buy,
             qty,
@@ -102,48 +92,71 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             primary_book,
             eval_primary,
             hedge_book,
+            admission,
             now_ms,
             decision.regime,
         );
-        self.route.candidate = Some(super::route::Candidate {
-            now_ms,
-            kind,
-            first_leg,
-            calendar: decision,
+        self.route.candidate =
+            Some(plan.to_candidate(now_ms, kind, first_leg, decision, qty, timed_out));
+        let (first_age_rx, second_age_rx) = plan.effective_receipt_pair();
+        let PairPlan {
+            first_buy,
+            first_step,
+            second_buy,
+            second_px,
+            second_step,
+            first_book,
+            second_book,
+            first_levels,
+            second_levels,
+            second_visible_qty,
+            leg2_coverage_ratio,
+            effective_exit_bp,
+            passive_eligible,
             reason,
-            eligible: passive_eligible,
-            timed_out,
-            bypass,
-            plan: resolved.map(|(_, _, passive)| if passive { "post_only" } else { "ioc" }),
-            quantity: qty,
-            levels: [
-                if first_buy {
-                    first_book.asks.len()
-                } else {
-                    first_book.bids.len()
-                },
-                if second_buy {
-                    second_book.asks.len()
-                } else {
-                    second_book.bids.len()
-                },
-            ],
-        });
-        if self.cfg.dry_run {
-            self.clear_in_flight_no_fill(now_ms);
-            return Ok(PairStepOutcome::ShadowSignal {
-                action_kind: "exit_pair_ioc",
-                raw_edge_bp: None,
-                req_edge_bp: None,
-                qty: Some(qty),
-            });
-        }
+            resolved,
+            ..
+        } = plan;
         let Some((effective_qty, effective_first_wire_px, use_passive_first_leg)) = resolved else {
             self.core.reset_persist();
-            self.core.clear_undispatched_in_flight();
+            if !reduce_only && reason == "entry_net_edge_floor" {
+                self.core.clear_undispatched_in_flight();
+                return Ok(PairStepOutcome::Hold {
+                    reason: reason.to_owned(),
+                });
+            }
+            if self.cfg.dry_run {
+                if reduce_only {
+                    self.clear_in_flight_no_fill(now_ms);
+                } else {
+                    self.core.clear_undispatched_in_flight();
+                    if super::super::leg2_guard::is_leg2_guard_block_reason(reason) {
+                        self.metrics.leg2_liquidity_blocks += 1;
+                    }
+                }
+                let hold_reason = if !reduce_only
+                    && super::super::leg2_guard::is_leg2_guard_block_reason(reason)
+                {
+                    reason.to_owned()
+                } else {
+                    "pair_order_unfeasible_under_venue_limits".to_owned()
+                };
+                return Ok(PairStepOutcome::Hold {
+                    reason: hold_reason,
+                });
+            }
             if reduce_only {
+                self.clear_in_flight_no_fill(now_ms);
                 self.core
                     .mark_paired_exit_venue_unfeasible(now_ms, qty, eval_primary, hedge_book);
+            } else {
+                self.core.clear_undispatched_in_flight();
+                if super::super::leg2_guard::is_leg2_guard_block_reason(reason) {
+                    self.metrics.leg2_liquidity_blocks += 1;
+                    return Ok(PairStepOutcome::Hold {
+                        reason: reason.to_owned(),
+                    });
+                }
             }
             return Ok(self.hold_or_forced_exit_halt(
                 reduce_only,
@@ -151,11 +164,37 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 "pair_order_unfeasible_under_venue_limits".to_owned(),
             ));
         };
-        if passive_eligible && !use_passive_first_leg {
-            self.metrics.passive_exit_ioc_bypasses += 1;
+        if self.cfg.dry_run {
+            if reduce_only {
+                self.clear_in_flight_no_fill(now_ms);
+            } else {
+                self.core.clear_undispatched_in_flight();
+            }
+            return Ok(PairStepOutcome::ShadowSignal {
+                action_kind: if reduce_only {
+                    "exit_pair_ioc"
+                } else {
+                    "enter_pair_ioc"
+                },
+                raw_edge_bp: shadow_edges.map(|(raw, _)| raw),
+                req_edge_bp: shadow_edges.map(|(_, req)| req),
+                qty: Some(effective_qty),
+            });
         }
+        self.record_passive_exit_route(passive_eligible, use_passive_first_leg, reason);
 
         let exec_started = std::time::Instant::now();
+        let mut clocks = self.start_leg_clocks(
+            kind,
+            first_leg,
+            use_passive_first_leg,
+            now_ms,
+            (first_book, first_age_rx, second_book, second_age_rx),
+            [first_levels, second_levels],
+            second_visible_qty,
+            leg2_coverage_ratio,
+            exec_started,
+        );
         let start_mono_ns = clock.now_monotonic_ns().0;
         let sample_now = || {
             let elapsed = clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) / 1_000_000;
@@ -205,27 +244,43 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let sample_now = || sample_now().max(passive_end_ms);
         let post_leg1_ms = sample_now();
         let mut latest_ms = post_leg1_ms;
+        clocks.set_seq_end(self.decision_range().3);
         let leg1 = match leg1_res {
-            Ok(res) => res,
+            Ok(res) => {
+                clocks.leg1_done_ms = Some(post_leg1_ms);
+                let rtt = post_leg1_ms.saturating_sub(clocks.leg1_dispatch_ms);
+                if !use_passive_first_leg && (rtt > 0 || res.exchange_order_id.is_some()) {
+                    self.record_execution_arrival_ms(rtt as f64);
+                }
+                res
+            }
             Err(err) => {
                 if let Some(block) = err.downcast_ref::<super::entry::Blocked>() {
                     self.core.clear_undispatched_in_flight();
+                    if super::super::leg2_guard::is_leg2_guard_block_reason(&block.reason) {
+                        self.metrics.leg2_liquidity_blocks += 1;
+                    }
+                    clocks.terminal_status = "entry_blocked";
                     return Ok(PairStepOutcome::Hold {
                         reason: block.reason.clone(),
                     });
                 }
+                clocks.leg1_done_ms = Some(post_leg1_ms);
                 self.clear_in_flight_no_fill(post_leg1_ms);
                 if use_passive_first_leg || self.journal.is_some() {
                     self.halted = true;
                     self.metrics.uncertain_halts += 1;
                 }
+                clocks.terminal_status = "leg1_dispatch_err";
                 return Err(err);
             }
         };
+        clocks.first_filled = leg1.filled_qty;
         if leg1.status == VenueOrderStatus::UncertainTimeout {
             self.clear_in_flight_no_fill(post_leg1_ms);
             self.halted = true;
             self.metrics.uncertain_halts += 1;
+            clocks.terminal_status = "leg1_uncertain";
             return Ok(PairStepOutcome::HaltedUncertain {
                 client_order_id: leg1.client_order_id,
                 leg: first_leg,
@@ -234,6 +289,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         if leg1.filled_qty <= Decimal::ZERO {
             self.clear_in_flight_no_fill(post_leg1_ms);
+            clocks.terminal_status = "leg1_zero_fill";
             return Ok(self.hold_or_forced_exit_halt(
                 reduce_only,
                 post_leg1_ms,
@@ -295,6 +351,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         );
                         self.halted = true;
                         self.metrics.uncertain_halts += 1;
+                        clocks.mark_terminal(
+                            "leg2_reprice_err",
+                            self.decision_range().3,
+                            leg1.filled_qty,
+                        );
                         return Err(err);
                     }
                 };
@@ -305,6 +366,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             } else {
                 second_px
             };
+            clocks.leg2_dispatch_ms = Some(leg2_dispatch_ms);
+            clocks.leg2_reprice_receipt_ms = repricing.as_ref().map(|r| {
+                let (tb, _, _, _) = r.selected_book(
+                    second_book,
+                    second_order,
+                    now_ms,
+                    supervised_second.as_ref(),
+                );
+                tb.receipt_ms
+            });
             let second_leg_pos = self.leg_position(second_leg);
             let leg2_out = self
                 .dispatch_cap_compliant_slices(
@@ -332,6 +403,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 };
             latest_ms = post_leg2_ms;
+            clocks.leg2_done_ms = Some(post_leg2_ms);
+            let leg2_rtt = post_leg2_ms.saturating_sub(leg2_dispatch_ms);
+            if leg2_err.is_none() && (leg2_rtt > 0 || leg2_filled > Decimal::ZERO) {
+                self.record_execution_arrival_ms(leg2_rtt as f64);
+            }
+            clocks.second_filled = leg2_filled;
+            clocks.residual = (leg1.filled_qty - leg2_filled).max(Decimal::ZERO);
+            clocks.set_seq_end(self.decision_range().3);
             second_filled = leg2_filled;
             second_avg_px = leg2_avg_px;
             second_slices = leg2_slices;
@@ -384,6 +463,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 );
                 self.halted = true;
                 self.metrics.uncertain_halts += 1;
+                clocks.terminal_status = "leg2_dispatch_err";
                 return Err(err);
             }
             if let Some(halt) = halt_out {
@@ -401,12 +481,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 if matches!(halt, PairStepOutcome::HaltedUncertain { .. }) {
                     self.metrics.uncertain_halts += 1;
                 }
+                clocks.terminal_status = "leg2_halt";
                 return Ok(halt);
             }
         }
 
         let mut residual = (leg1.filled_qty - second_filled).max(Decimal::ZERO);
         let mut orphan_unwound = Decimal::ZERO;
+        let mut unwind_avg_px = None;
         let mut first_leg_unwound = Decimal::ZERO;
         if residual > self.dust_qty {
             let fetch_ms = sample_now().max(latest_ms);
@@ -524,6 +606,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         );
                         self.halted = true;
                         self.metrics.uncertain_halts += 1;
+                        clocks.mark_terminal("unwind_price_err", self.decision_range().3, residual);
                         return Err(err);
                     }
                 };
@@ -531,6 +614,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     Some(order) => (order, unwind_ms),
                     None => (fallback_order, fallback_obs_ms),
                 };
+                clocks.unwind_dispatch_ms = Some(unwind_ms);
                 let unwind_out = self
                     .dispatch_cap_compliant_slices(
                         rec_leg,
@@ -557,7 +641,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 };
                 latest_ms = post_unwind_ms;
+                clocks.unwind_done_ms = Some(post_unwind_ms);
                 orphan_unwound = u_filled;
+                unwind_avg_px = u_avg_px;
+                clocks.orphan_unwound = orphan_unwound;
+                clocks.set_seq_end(self.decision_range().3);
                 if orphan_unwound > Decimal::ZERO {
                     self.book_order.record_traded_book(
                         rec_leg,
@@ -606,6 +694,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     );
                     self.halted = true;
                     self.metrics.uncertain_halts += 1;
+                    clocks.second_filled = second_filled;
+                    clocks.residual = (residual - orphan_unwound).max(Decimal::ZERO);
+                    clocks.terminal_status = "unwind_dispatch_err";
                     return Err(err);
                 }
                 if let Some(halt) = u_halt {
@@ -624,6 +715,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     if matches!(halt, PairStepOutcome::HaltedUncertain { .. }) {
                         self.metrics.uncertain_halts += 1;
                     }
+                    clocks.second_filled = second_filled;
+                    clocks.residual = (residual - orphan_unwound).max(Decimal::ZERO);
+                    clocks.terminal_status = "unwind_halt";
                     return Ok(halt);
                 }
                 residual = (residual - orphan_unwound).max(Decimal::ZERO);
@@ -658,21 +752,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             )
             .await;
         let done_ms = sample_now().max(latest_ms);
-        let realized_edge_bps = metrics::compute_realized_pair_edge_bps(
-            first_leg,
-            first_buy,
-            first_avg_px,
-            second_avg_px,
-            primary_price_scale,
-        );
-        let (est_cycle_fee_bps, est_fee_usd) = metrics::estimate_cycle_fees(
-            &self.cfg,
-            first_leg,
-            use_passive_first_leg,
-            (leg1.filled_qty, second_filled, first_leg_unwound),
-            (first_avg_px, second_avg_px, self.book_order.last_mid.mid_px),
-        );
-        self.metrics.total_est_fees_usd += est_fee_usd;
+        clocks.second_filled = second_filled;
+        clocks.orphan_unwound = orphan_unwound;
+        let status = if residual > self.dust_qty {
+            "paired_with_residual"
+        } else {
+            "paired_executed"
+        };
+        clocks.mark_terminal(status, self.decision_range().3, residual);
+        drop(clocks);
         if use_passive_first_leg && leg1.filled_qty > Decimal::ZERO {
             self.metrics.passive_exit_fills += 1;
         }
@@ -687,20 +775,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             done_ms,
         );
 
-        Ok(PairStepOutcome::PairedExecuted {
-            kind,
-            first_leg,
-            first_leg_passive: use_passive_first_leg,
-            first_filled: leg1.filled_qty,
-            second_filled,
-            orphan_unwound,
-            residual,
-            first_avg_px,
-            second_avg_px,
-            realized_edge_bps,
-            est_cycle_fee_bps,
-            est_fee_usd,
-            exec_ms,
-        })
+        Ok(self.report_paired_cash(
+            CycleFills {
+                first_leg,
+                first_buy,
+                passive: use_passive_first_leg,
+                first: (leg1.filled_qty, first_avg_px),
+                second: (second_filled, second_avg_px),
+                entry_unwound: first_leg_unwound,
+                unwind_avg_px,
+            },
+            CycleReport {
+                kind,
+                exec_ms,
+                residual,
+                orphan_unwound,
+            },
+            primary_price_scale,
+            decision_fx,
+        ))
     }
 }

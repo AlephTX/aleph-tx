@@ -12,8 +12,8 @@ use super::super::{
 };
 use super::{
     LiveVenuePort, SHARED_REST_BOOK_GUARD, classify_hl_exec_status_for_tif,
-    classify_hl_order_lookup, classify_hl_order_lookup_with_fill_px_policy, derive_hl_cloid,
-    env_val, hydrate_spec_sizing, parse_hl_market_position,
+    classify_hl_lookup_for_request, derive_hl_cloid, env_val, hydrate_spec_sizing,
+    parse_hl_market_position,
 };
 use crate::exchanges::hyperliquid::{
     AccountState as HlAccountState, CancelAction, CancelByCloidAction, CancelByCloidWire,
@@ -288,11 +288,7 @@ pub struct HyperliquidLivePort {
 }
 
 impl HyperliquidLivePort {
-    async fn cancel_market(&self, sweep: Option<(u64, Instant)>) -> Result<usize> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("HyperliquidLivePort is read-only (no signing key configured)")?;
+    async fn market_orders(&self, sweep: Option<(u64, Instant)>) -> Result<Vec<CancelWire>> {
         let read = self
             .info
             .open_orders_for_dex(&self.account_address, &self.dex);
@@ -306,14 +302,21 @@ impl HyperliquidLivePort {
         } else {
             Arc::new(read.await?)
         };
-        let cancels: Vec<CancelWire> = orders
+        Ok(orders
             .iter()
             .filter(|o| o.coin == self.spec.market)
             .map(|o| CancelWire {
                 a: self.market.asset_id,
                 o: o.oid,
             })
-            .collect();
+            .collect())
+    }
+    async fn cancel_market(&self, sweep: Option<(u64, Instant)>) -> Result<usize> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("HyperliquidLivePort is read-only (no signing key configured)")?;
+        let cancels = self.market_orders(sweep).await?;
         let count = cancels.len();
         // Always invalidate cached account/open-order snapshots before returning so
         // shutdown `cancel_all() -> fetch_account()` never reuses a pre-shutdown cached zero.
@@ -458,6 +461,24 @@ impl HyperliquidLivePort {
         self.user_abstraction.as_deref()
     }
 
+    fn normalize_hl_order(&self, req: &VenueOrderReq) -> Result<PerpOrder> {
+        let tif = match req.tif {
+            OrderTimeInForce::Ioc => HlTif::Ioc,
+            OrderTimeInForce::PostOnly => HlTif::Alo,
+            OrderTimeInForce::Gtc => HlTif::Gtc,
+        };
+        let cloid = derive_hl_cloid(&req.client_order_id);
+        let raw_order = PerpOrder {
+            is_buy: req.is_buy,
+            limit_price: req.limit_price,
+            size: req.qty,
+            reduce_only: req.reduce_only,
+            time_in_force: tif,
+            client_order_id: Some(cloid),
+        };
+        self.market.asset.normalize_order(raw_order)
+    }
+
     pub(super) async fn lookup_recovery(
         &self,
         req: &VenueOrderReq,
@@ -488,26 +509,11 @@ impl HyperliquidLivePort {
             }
             HlOrderLookup::Unknown => return Ok(RecoveryLookup::Inconclusive),
         };
-        ensure!(
-            loc.order.cloid.is_some()
-                && Decimal::from_str_exact(&loc.order.limit_px)? == req.limit_price
-                && loc.order.side == if req.is_buy { "B" } else { "A" }
-                && Decimal::from_str_exact(
-                    loc.order
-                        .original_size
-                        .as_deref()
-                        .context("missing HL size")?
-                )? == req.qty,
-            "HL recovery request mismatch"
-        );
-        Ok(classify_hl_order_lookup_with_fill_px_policy(
-            &req.client_order_id,
-            &self.spec.market,
-            oid,
-            lookup,
-            req.tif == OrderTimeInForce::PostOnly,
-        )?
-        .map_or(RecoveryLookup::Inconclusive, RecoveryLookup::Terminal))
+        ensure!(loc.order.cloid.is_some(), "HL recovery request mismatch");
+        Ok(
+            classify_hl_lookup_for_request(req, &self.spec.market, oid, lookup)?
+                .map_or(RecoveryLookup::Inconclusive, RecoveryLookup::Terminal),
+        )
     }
 
     pub fn account_address(&self) -> &str {
@@ -521,6 +527,10 @@ impl HyperliquidLivePort {
 
 #[async_trait]
 impl VenuePort for HyperliquidLivePort {
+    fn requires_shutdown_journal(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> &VenueMarketSpec {
         &self.spec
     }
@@ -575,21 +585,7 @@ impl VenuePort for HyperliquidLivePort {
             .trading
             .as_ref()
             .context("HyperliquidLivePort is read-only (no signing key configured)")?;
-        let tif = match req.tif {
-            OrderTimeInForce::Ioc => HlTif::Ioc,
-            OrderTimeInForce::PostOnly => HlTif::Alo,
-            OrderTimeInForce::Gtc => HlTif::Gtc,
-        };
-        let cloid = derive_hl_cloid(&req.client_order_id);
-        let raw_order = PerpOrder {
-            is_buy: req.is_buy,
-            limit_price: req.limit_price,
-            size: req.qty,
-            reduce_only: req.reduce_only,
-            time_in_force: tif,
-            client_order_id: Some(cloid),
-        };
-        let norm = match self.market.asset.normalize_order(raw_order) {
+        let norm = match self.normalize_hl_order(req) {
             Ok(n) => n,
             Err(err) => {
                 return Ok(VenueOrderResult {
@@ -664,6 +660,14 @@ impl VenuePort for HyperliquidLivePort {
         self.cancel_market(Some((now_ms, min_fresh_at))).await
     }
 
+    async fn shutdown_open_orders_absent_since(&self, ms: u64, fence: Instant) -> Result<usize> {
+        ensure!(
+            self.market_orders(Some((ms, fence))).await?.is_empty(),
+            "open Hyperliquid orders on a fenced market"
+        );
+        Ok(0)
+    }
+
     fn has_price_quantizer(&self) -> bool {
         true
     }
@@ -686,26 +690,29 @@ impl VenuePort for HyperliquidLivePort {
         self.private_ws.as_ref().is_some_and(|ws| ws.is_ready())
     }
 
+    fn try_poll_passive_terminal_fast(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        self.poll_hl_terminal(&req.client_order_id, Some(req), oid)
+    }
+
+    async fn query_passive_terminal_urgent(
+        &self,
+        req: &VenueOrderReq,
+        oid: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        self.query_hl_terminal(&req.client_order_id, Some(req), oid)
+            .await
+    }
+
     fn try_poll_order_terminal_fast(
         &self,
         client_order_id: &str,
         exchange_order_id: Option<&str>,
     ) -> Option<VenueOrderResult> {
-        let ws = self.private_ws.as_ref()?;
-        if !ws.is_ready() {
-            return None;
-        }
-        let cloid = derive_hl_cloid(client_order_id);
-        let oid = exchange_order_id.map(str::parse::<u64>).transpose().ok()?;
-        let loc = ws.lookup_order(&cloid, oid.unwrap_or(0))?;
-        classify_hl_order_lookup(
-            client_order_id,
-            &self.spec.market,
-            oid,
-            HlOrderLookup::Found(loc),
-        )
-        .ok()
-        .flatten()
+        self.poll_hl_terminal(client_order_id, None, exchange_order_id)
     }
 
     async fn cancel_order(
@@ -746,39 +753,41 @@ impl VenuePort for HyperliquidLivePort {
         client_order_id: &str,
         exchange_order_id: Option<&str>,
     ) -> Result<Option<VenueOrderResult>> {
-        if let Some(term) = self.try_poll_order_terminal_fast(client_order_id, exchange_order_id) {
-            return Ok(Some(term));
-        }
-        let cloid = derive_hl_cloid(client_order_id);
-        let oid = exchange_order_id
-            .map(str::parse::<u64>)
-            .transpose()
-            .context("invalid expected Hyperliquid exchange order ID")?;
-        let mut lookup = self
-            .info
-            .order_by_client_id(&self.account_address, &cloid)
-            .await?;
-        if matches!(lookup, HlOrderLookup::Unknown)
-            && let Some(oid) = oid
-        {
-            lookup = self.info.order_by_oid(&self.account_address, oid).await?;
-        }
-        classify_hl_order_lookup(client_order_id, &self.spec.market, oid, lookup)
+        self.query_hl_terminal(client_order_id, None, exchange_order_id)
+            .await
+    }
+
+    fn supports_passive_dms(&self) -> bool {
+        self.trading.is_some()
+    }
+
+    async fn ensure_passive_dms_armed(&self, now_ms: u64) -> Result<()> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("HyperliquidLivePort is read-only")?;
+        super::dms::ensure_hl_passive_dms_armed(&self.account_address, trading, now_ms).await
+    }
+
+    async fn disarm_passive_dms_after_clean_shutdown(
+        &self,
+        clean_flat_verified: bool,
+    ) -> Result<()> {
+        let Some(trading) = self.trading.as_ref() else {
+            return Ok(());
+        };
+        super::dms::disarm_hl_passive_dms_after_clean_shutdown(
+            &self.account_address,
+            trading,
+            clean_flat_verified,
+        )
+        .await
     }
 }
 
-fn is_hl_cancel_already_terminal(status: &ExecutionStatus) -> bool {
-    match status {
-        ExecutionStatus::Canceled => true,
-        ExecutionStatus::Rejected { reason } => {
-            let r = reason.to_ascii_lowercase();
-            r.contains("already canceled")
-                || r.contains("never placed")
-                || r.contains("already filled")
-        }
-        _ => false,
-    }
-}
+#[path = "venue_port_live_hl_terminal.rs"]
+mod terminal;
+use terminal::is_hl_cancel_already_terminal;
 
 #[cfg(test)]
 #[path = "venue_port_live_hl_tests.rs"]

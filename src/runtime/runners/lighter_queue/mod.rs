@@ -22,6 +22,8 @@ pub mod oms;
 pub mod preflight;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wave2;
 pub mod venue;
 
 pub use cli::{Command, parse_command, run_cli};

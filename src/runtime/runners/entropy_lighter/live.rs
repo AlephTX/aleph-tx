@@ -56,19 +56,16 @@ pub async fn run_canary_live(
     clock: &SystemClock,
 ) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let lock_path = cfg.journal_path.with_extension("lock");
-    let _process_lock = ProcessLockGuard::acquire(&lock_path)?;
+    let _process_lock = ProcessLockGuard::acquire(cfg.journal_path.with_extension("lock"))?;
     let pin_core = std::env::var("ALEPH_PIN_CORE")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    if let Err(err) = pin_current_thread_core(pin_core) {
-        tracing::warn!(error = %err, "core affinity pinning skipped in live runner");
-    }
-    if let Err(err) = lock_current_memory() {
-        tracing::warn!(error = %err, "mlockall(MCL_CURRENT) skipped in live runner");
-    }
+        .and_then(|v| v.parse().ok());
+    let _ = pin_current_thread_core(pin_core)
+        .inspect_err(|err| tracing::warn!(%err, "core pin skipped"));
+    let _ = lock_current_memory().inspect_err(|err| tracing::warn!(%err, "mlockall skipped"));
 
     let (handles, _report) = run_preflight_checks(&cfg, env_path, true, clock).await?;
+    let _host_locks = super::preflight::lock_live_handles(&handles)?;
     if let Some(ref warn) = handles.l1_isolation.warning {
         eprintln!(
             "{}",

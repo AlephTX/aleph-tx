@@ -745,4 +745,37 @@ async fn resolve_lighter_market_detail_uses_static_precision_with_zero_http_unde
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn should_replace_hl_order_enforces_monotonic_remaining_size_at_same_timestamp() {
+    let mk = |sz: &str, ts: u64, status: &str| LocatedOrder {
+        order: OpenOrder {
+            coin: "io:NVDA".to_owned(),
+            side: "B".to_owned(),
+            limit_px: "130.0".to_owned(),
+            sz: sz.to_owned(),
+            oid: 42,
+            timestamp: 1_000,
+            cloid: Some("0x0042".to_owned()),
+            original_size: Some("1.0".to_owned()),
+        },
+        status: status.to_owned(),
+        status_timestamp: ts,
+    };
+    let partial = mk("0.4", 2_000, "open");
+    let stale_full = mk("1.0", 2_000, "open");
+    let further_partial = mk("0.2", 2_000, "open");
+    assert!(!super::ws_state::should_replace_hl_order(
+        &partial,
+        &stale_full
+    ));
+    assert!(super::ws_state::should_replace_hl_order(
+        &partial,
+        &further_partial
+    ));
+    assert!(super::ws_state::should_replace_hl_order(
+        &partial,
+        &mk("0.0", 2_000, "filled")
+    ));
+}
+
 mod markout;

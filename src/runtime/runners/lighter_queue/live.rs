@@ -5,11 +5,14 @@
 mod ops;
 #[path = "live_reconcile.rs"]
 mod reconcile;
+#[path = "telemetry_writer.rs"]
+mod telemetry_writer;
 #[cfg(test)]
 pub(super) use ops::flatten_once_with_api;
 pub use ops::run_flatten_once;
 use ops::{dispatch_command, perform_clean_shutdown};
 use reconcile::{apply_drained_fills, reconcile_inflight_orders};
+use telemetry_writer::{SessionTelemetryGuard, append_telemetry_line};
 
 use super::config::LighterQueueMmConfig;
 use super::oms::{LighterQueueOms, OmsCommand, SideSlot, TargetBookPoll};
@@ -31,6 +34,7 @@ use crate::runtime::app_harness::{
     ProcessLockGuard, ShutdownLatch, await_shutdown_signal, lock_current_memory,
     pin_current_thread_core,
 };
+use crate::runtime::own_order_book::{BookLevel, MAX_BOOK_LEVELS, strip_own_resting_orders};
 use crate::runtime::panic_guard::{LiveLoopPanic, LivePanicHookGuard, catch_unwind_result};
 use crate::runtime::runners::shadow::{ShmSlotDecode, decode_shm_message};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
@@ -38,10 +42,10 @@ use crate::strategy::queue_priority_mm::{QuoteSide, VenueBookUpdate, quantize_do
 use aleph_abi::DEPTH_LEVELS;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, bail, ensure};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -103,20 +107,52 @@ fn build_budget(cfg: &LighterQueueMmConfig) -> Result<LighterStandardBudget> {
     Ok(budget)
 }
 
-fn append_telemetry_line(path: Option<&Path>, payload: &serde_json::Value) {
-    let Some(p) = path else {
-        return;
-    };
-    if let Some(parent) = p.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
+pub(super) fn strip_target_book_for_oms(
+    mut book: VenueBookUpdate,
+    oms: &LighterQueueOms,
+) -> TargetBookPoll {
+    let (own_quotes, own_len) = oms.own_strippable_quotes();
+    if own_len == 0 {
+        return TargetBookPoll::Valid(book);
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p)
-        && let Ok(line) = serde_json::to_string(payload)
-    {
-        let _ = writeln!(f, "{line}");
+    let tick = Decimal::new(1, u32::from(oms.arm().price_decimals));
+    let mut raw_bids = [BookLevel::default(); MAX_BOOK_LEVELS];
+    let mut b_len = 0_usize;
+    for &(px, sz) in book.bids.iter().take(MAX_BOOK_LEVELS) {
+        let Some(lvl) = BookLevel::from_f64_quantized(px, sz, tick) else {
+            return TargetBookPoll::InvalidOrCrossed;
+        };
+        raw_bids[b_len] = lvl;
+        b_len += 1;
     }
+    let mut raw_asks = [BookLevel::default(); MAX_BOOK_LEVELS];
+    let mut a_len = 0_usize;
+    for &(px, sz) in book.asks.iter().take(MAX_BOOK_LEVELS) {
+        let Some(lvl) = BookLevel::from_f64_quantized(px, sz, tick) else {
+            return TargetBookPoll::InvalidOrCrossed;
+        };
+        raw_asks[a_len] = lvl;
+        a_len += 1;
+    }
+    let stripped = strip_own_resting_orders(
+        &raw_bids[..b_len],
+        &raw_asks[..a_len],
+        &own_quotes[..own_len],
+    );
+    if !stripped.is_valid() {
+        return TargetBookPoll::InvalidOrCrossed;
+    }
+    book.bids = stripped
+        .bids()
+        .iter()
+        .filter_map(|l| Some((l.price.to_f64()?, l.qty.to_f64()?)))
+        .collect();
+    book.asks = stripped
+        .asks()
+        .iter()
+        .filter_map(|l| Some((l.price.to_f64()?, l.qty.to_f64()?)))
+        .collect();
+    TargetBookPoll::Valid(book)
 }
 
 pub(super) fn read_shm_tick_into_oms(
@@ -133,8 +169,9 @@ pub(super) fn read_shm_tick_into_oms(
         if let ShmSlotDecode::Valid(r) =
             decode_shm_message(reader.read_slot(sid, ref_exch), ref_exch, sid)
         {
+            let ref_rx_ms = r.feeder_receipt_ms.unwrap_or(r.recv_ms);
             let cmds = oms.on_reference_bbo(
-                ref_exch, r.bid, r.bid_sz, r.ask, r.ask_sz, r.recv_ms, now_ms,
+                ref_exch, r.bid, r.bid_sz, r.ask, r.ask_sz, ref_rx_ms, now_ms,
             );
             shield_cmds.extend(cmds);
         }
@@ -145,6 +182,7 @@ pub(super) fn read_shm_tick_into_oms(
         sid,
     ) {
         ShmSlotDecode::Valid(t) => {
+            let tgt_rx_ms = t.feeder_receipt_ms.unwrap_or(t.recv_ms);
             if let Some(dr) = depth_reader
                 && let Some(l2) = super::super::shadow::depth::decode_aligned_l2_snapshot(
                     dr,
@@ -169,19 +207,25 @@ pub(super) fn read_shm_tick_into_oms(
                     .take(DEPTH_LEVELS)
                     .map(|l| (l.price, l.size))
                     .collect();
-                TargetBookPoll::Valid(VenueBookUpdate {
-                    bids,
-                    asks,
-                    received_at_ms: t.recv_ms,
-                    source_ms: Some(t.recv_ms),
-                })
+                strip_target_book_for_oms(
+                    VenueBookUpdate {
+                        bids,
+                        asks,
+                        received_at_ms: l2.feeder_receipt_ms.unwrap_or(tgt_rx_ms),
+                        source_ms: Some(t.recv_ms),
+                    },
+                    oms,
+                )
             } else {
-                TargetBookPoll::Valid(VenueBookUpdate {
-                    bids: vec![(t.bid, t.bid_sz)],
-                    asks: vec![(t.ask, t.ask_sz)],
-                    received_at_ms: t.recv_ms,
-                    source_ms: Some(t.recv_ms),
-                })
+                strip_target_book_for_oms(
+                    VenueBookUpdate {
+                        bids: vec![(t.bid, t.bid_sz)],
+                        asks: vec![(t.ask, t.ask_sz)],
+                        received_at_ms: tgt_rx_ms,
+                        source_ms: Some(t.recv_ms),
+                    },
+                    oms,
+                )
             }
         }
         ShmSlotDecode::InvalidOrCrossed => TargetBookPoll::InvalidOrCrossed,
@@ -306,6 +350,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
         ws_ready,
         "Lighter private WS did not reach ready snapshot within 10s; refusing live startup"
     );
+    let _telemetry_guard = SessionTelemetryGuard::open(cfg.telemetry_path.as_deref());
 
     let startup_ms = clock.now_unix_ms();
     ensure!(
@@ -628,6 +673,12 @@ pub async fn run_canary_live(
         cfg.arm.market_id
     ));
     let _lock = ProcessLockGuard::acquire(&lock_path)?;
+    let _host_locks = crate::runtime::account_locks::lock_lighter_market_live(
+        domain.lock_slug(),
+        creds.account_index(),
+        &creds.all_api_key_indices(),
+        i32::try_from(cfg.arm.market_id).context("lighter market_id out of i32 range")?,
+    )?;
 
     if let Err(err) = pin_current_thread_core(
         std::env::var("ALEPH_PIN_CORE")

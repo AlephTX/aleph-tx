@@ -589,3 +589,47 @@ fn aepe_cancels_on_drain_and_keeps_conservative_entry_fee_gate() {
     assert!((rep.terminal_inv_primary - 0.0).abs() < 1e-9);
     assert!((rep.terminal_inv_hedge - 0.0).abs() < 1e-9);
 }
+
+#[test]
+fn causal_delta_pessimistic_depletion_preserves_queue_and_partial_refresh() {
+    // Direct unit check: consuming 0.6 out of 1.0 then seeing displayed size tick to 1.01
+    // (or drop by 0.1 to 0.9) retains monotonic residual consumption under CausalDeltaPessimistic.
+    let mut leg = LegSideDepletion::with_mode(BookDepletionMode::CausalDeltaPessimistic);
+    let lvl0 = vec![(dec("100.00"), dec("1.0"))];
+    assert_eq!(
+        leg.sync_and_remaining(&lvl0),
+        vec![(dec("100.00"), dec("1.0"))]
+    );
+    leg.record_fill(&lvl0, dec("0.6"));
+    // +0.01 size refresh must NOT wipe 0.6 prior consumption: remaining = 1.01 - 0.6 = 0.41.
+    assert_eq!(
+        leg.sync_and_remaining(&[(dec("100.00"), dec("1.01"))]),
+        vec![(dec("100.00"), dec("0.41"))]
+    );
+    // Size drop of 0.21 (1.01 -> 0.80) absorbs 0.21 of prior 0.60 consumption -> consumed'=0.39, rem=0.41.
+    assert_eq!(
+        leg.sync_and_remaining(&[(dec("100.00"), dec("0.80"))]),
+        vec![(dec("100.00"), dec("0.41"))]
+    );
+
+    // Same-kernel passive replay: two distinct snapshots showing the SAME unchanged crossing
+    // ask (0.4) must NOT double-deplete a 0.6 queue-ahead under CausalDeltaPessimistic.
+    let mut cfg = base_same_kernel_cfg(1_000, 2_000);
+    cfg.core.max_notional_usd = 100.0;
+    cfg.core.max_total_notional_usd = 100.0;
+    cfg.primary_taker_fee_bps = 0.90;
+    cfg.primary_maker_fee_bps = Some(0.30);
+    cfg.execution_latency.cancel_delay_ms = 0;
+    cfg.execution_latency.book_depletion_mode = BookDepletionMode::CausalDeltaPessimistic;
+    cfg.track02_extensions = Some(Track02ExtensionsConfig {
+        leg1_passive_wait_ms: 500,
+        leg1_passive_queue_ahead_fraction: 1.0,
+        ..Track02ExtensionsConfig::default()
+    });
+    let entry = frame_with_primary(1_000, "99.99", "0.6", "100.00", "50");
+    let cross1 = frame_with_primary(1_050, "99.97", "50", "99.98", "0.4");
+    let cross2 = frame_with_primary(1_060, "99.97", "50", "99.98", "0.4");
+    let rep = run_same_kernel_basis_replay(&cfg, &[entry, cross1, cross2]).unwrap();
+    assert_eq!(rep.terminal_inv_primary, 0.0);
+    assert_eq!(passive(&rep).filled_resting, 0);
+}

@@ -612,3 +612,59 @@ async fn hl_rest_fallback_unwraps_submission_error_before_rate_limit_check() {
     }
     srv.abort();
 }
+
+#[tokio::test]
+async fn hl_ws_exec_outer_timeout_drop_still_records_live_action_weight() {
+    use std::os::unix::net::UnixDatagram;
+    let srv = MockWsServer::start(|_conn_idx, mut ws| async move {
+        // Hold the connection open and never reply so outer `timeout_at` cancels `submit_action`.
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+
+    let mut session = HyperliquidWsExecSession::spawn_with_url_and_keepalive(
+        srv.ws_url(),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(session.wait_connected(Duration::from_secs(2)).await);
+
+    let trading =
+        HyperliquidTrading::unsigned_for_test(HyperliquidInfo::new(Network::Mainnet).unwrap());
+    let op = trading
+        .sign_order_ws_op(
+            &sample_order_action("0x606627febc4649810000000000000301"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let tag = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let attempts_path = std::path::PathBuf::from(format!("/tmp/aleph-ws-a-{tag}.sock"));
+    let events_path = std::path::PathBuf::from(format!("/tmp/aleph-ws-e-{tag}.sock"));
+    let rx_attempts = UnixDatagram::bind(&attempts_path).unwrap();
+    rx_attempts.set_nonblocking(true).unwrap();
+
+    crate::order_budget::rest_load::with_test_sender(&attempts_path, &events_path, async {
+        let cancel = tokio::time::timeout(
+            Duration::from_millis(25),
+            session.submit_action(op, "order", 1, &trading, None, None::<&SystemClock>),
+        )
+        .await;
+        assert!(cancel.is_err(), "outer timeout must cancel submit_action");
+    })
+    .await;
+
+    let mut buf = [0u8; 64];
+    let n = rx_attempts
+        .recv(&mut buf)
+        .expect("WeightDropGuard must emit AE41 HlAction even when submit_action is dropped");
+    assert_eq!(n, 25);
+    assert_eq!(&buf[..4], b"AE41");
+    assert_eq!(buf[20], 2, "expected Kind::HlAction (2)");
+
+    session.shutdown().await;
+    let _ = std::fs::remove_file(&attempts_path);
+    let _ = std::fs::remove_file(&events_path);
+}

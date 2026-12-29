@@ -45,6 +45,17 @@ pub fn live_rwa_session_regime_at(now_ms: u64) -> SessionRegime {
     resolve_session_regime(now_ms, SessionCalendarMode::NyseActualHours)
 }
 
+/// Live pair session regime: uses NYSE actual hours (holidays & early-close half-days) for
+/// equity pairs and nominal UTC hours for 24/7 crypto pairs.
+#[inline]
+pub fn live_pair_session_regime_at(now_ms: u64, is_equity_pair: bool) -> SessionRegime {
+    if is_equity_pair {
+        live_rwa_session_regime_at(now_ms)
+    } else {
+        crate::strategy::basis_core::session_regime_at(now_ms)
+    }
+}
+
 /// Build a live RWA [`BasisMarketContext`] bound to [`SessionCalendarMode::NyseActualHours`].
 #[inline]
 pub fn live_rwa_market_context(
@@ -133,6 +144,34 @@ pub const US_EQUITY_EARLY_CLOSES_1300_ET: &[(i32, u32, u32)] = &[
     (2028, 7, 3),
     (2028, 11, 24),
 ];
+
+/// Sorted canonical US equity / ETF RWA tickers subject to NYSE/Nasdaq pre-close flatten windows.
+pub const US_RWA_EQUITY_TICKERS: &[&str] = &[
+    "AAPL", "AMD", "AMZN", "AVGO", "COIN", "CRCL", "GLD", "GOOG", "GOOGL", "HOOD", "INTC", "IWM",
+    "META", "MSFT", "MSTR", "MU", "NDX", "NFLX", "NVDA", "PLTR", "QQQ", "SLV", "SPX", "SPY",
+    "TSLA",
+];
+
+/// Return `true` when `symbol` normalizes (stripping venue prefixes like `xyz:`/`io:` and
+/// quote suffixes like `-USD`/`-PERP`/`USD`) to a known US equity/ETF RWA ticker.
+#[must_use]
+pub fn is_rwa_equity_symbol(symbol: &str) -> bool {
+    let base = symbol
+        .trim()
+        .rsplit_once(':')
+        .map_or(symbol.trim(), |(_, rhs)| rhs)
+        .trim()
+        .to_ascii_uppercase();
+    if base.is_empty() {
+        return false;
+    }
+    let ticker = base
+        .strip_suffix("-USD")
+        .or_else(|| base.strip_suffix("-PERP"))
+        .or_else(|| base.strip_suffix("USD").filter(|s| !s.is_empty()))
+        .unwrap_or(&base);
+    US_RWA_EQUITY_TICKERS.binary_search(&ticker).is_ok()
+}
 
 #[inline]
 fn nth_sunday_of_month(year: i32, month: u32, nth: u32) -> NaiveDate {
@@ -540,6 +579,20 @@ mod tests {
                 US_EQUITY_HOLIDAYS.binary_search(d).is_err(),
                 "date {d:?} cannot be both a full-day holiday and an early close"
             );
+        }
+        assert!(US_RWA_EQUITY_TICKERS.windows(2).all(|w| w[0] < w[1]));
+        for sym in [
+            "META",
+            "NVDA-USD",
+            "xyz:MU",
+            "io:AAPL-PERP",
+            "SPY",
+            "TSLAUSD",
+        ] {
+            assert!(is_rwa_equity_symbol(sym), "expected RWA equity for {sym}");
+        }
+        for sym in ["", "BTC", "ETH-USD", "SOL-PERP", "OTHER", "USD"] {
+            assert!(!is_rwa_equity_symbol(sym), "expected non-RWA for {sym}");
         }
     }
 }

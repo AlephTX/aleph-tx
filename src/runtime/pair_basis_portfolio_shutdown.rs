@@ -1,10 +1,16 @@
 //! Stop sweeps share one verification fence per round and one proof budget.
 use super::super::PortfolioLiveSlotReport;
 use super::*;
-use crate::runtime::venue_port::VenueAccountState;
+use crate::runtime::venue_port::{ShutdownObservationWindow, VenueAccountState, VenueKind};
+
+#[path = "pair_basis_portfolio_fenced_observation.rs"]
+mod fenced_observation;
+use crate::strategy::pair_basis::{ShutdownBudget, SweepFences};
 use futures::future::{BoxFuture, join_all};
+use rust_decimal::prelude::ToPrimitive;
 
 type LegResults<T> = (anyhow::Result<T>, anyhow::Result<T>);
+type OptionalLegResults<T> = (Option<anyhow::Result<T>>, Option<anyhow::Result<T>>);
 
 /// Cap the initial pre-flatten sweep so one hung venue cannot exhaust the 30s
 /// write window and starve unrelated healthy venues of flatten time.
@@ -19,9 +25,10 @@ async fn venue_round<P: VenuePort, H: VenuePort, T>(
     now_ms: &impl Fn() -> u64,
     fence: Instant,
     until: Instant,
+    fences: &SweepFences,
     include_leg: impl Fn(usize, bool) -> bool,
     request: impl for<'a> Fn(&'a dyn VenuePort, bool, u64, Instant) -> BoxFuture<'a, anyhow::Result<T>>,
-) -> Vec<(Option<anyhow::Result<T>>, Option<anyhow::Result<T>>)> {
+) -> Vec<OptionalLegResults<T>> {
     let mut lanes = BTreeMap::new();
     let mut selected: Vec<[bool; 2]> = vec![[false, false]; coords.len()];
     for (slot, c) in coords.iter().enumerate() {
@@ -45,7 +52,8 @@ async fn venue_round<P: VenuePort, H: VenuePort, T>(
                 break;
             }
             let task = request(port, dry, now_ms(), fence);
-            let Ok(reply) = tokio::time::timeout_at(until.into(), task).await else {
+            let guarded = fences.run(port.spec().venue, task);
+            let Ok(reply) = tokio::time::timeout_at(until.into(), guarded).await else {
                 break;
             };
             results.push((slot, leg, reply));
@@ -77,15 +85,21 @@ async fn stop_sweep_selected<P: VenuePort, H: VenuePort>(
     now_ms: &impl Fn() -> u64,
     previous: Option<Instant>,
     until: Instant,
+    budget: &ShutdownBudget,
+    observe_final_round: bool,
     include_leg: impl Fn(usize, bool) -> bool,
 ) -> (
-    Vec<(Option<anyhow::Result<usize>>, Option<anyhow::Result<usize>>)>,
-    Vec<(
-        Option<anyhow::Result<VenueAccountState>>,
-        Option<anyhow::Result<VenueAccountState>>,
-    )>,
-    Instant,
+    Vec<OptionalLegResults<usize>>,
+    Vec<OptionalLegResults<VenueAccountState>>,
+    ShutdownObservationWindow,
 ) {
+    let fences = SweepFences::default();
+    let phase4_ns = if observe_final_round {
+        crate::order_budget::rest_load::e4_boundary(4)
+    } else {
+        None
+    };
+    let list_start_ms = now_ms();
     let cancel_fence = fresh_monotonic_fence(previous);
     // Reserve the second half for post-cancel reads. Both phases still
     // respect the original absolute deadline and share one fence each.
@@ -97,10 +111,17 @@ async fn stop_sweep_selected<P: VenuePort, H: VenuePort>(
         now_ms,
         cancel_fence,
         cancel_until,
+        &fences,
         &include_leg,
         |port, dry, ms, fence| {
             if dry {
                 Box::pin(std::future::ready(Ok(0)))
+            } else if budget.is_rate_limited(port.spec().venue) {
+                Box::pin(async move {
+                    let count = port.shutdown_open_orders_absent_since(ms, fence).await?;
+                    anyhow::ensure!(count == 0, "missing shutdown order absence proof");
+                    Ok(0)
+                })
             } else {
                 port.cancel_all_since(ms, fence)
             }
@@ -108,26 +129,48 @@ async fn stop_sweep_selected<P: VenuePort, H: VenuePort>(
     )
     .await;
     let acct_fence = fresh_monotonic_fence(Some(cancel_fence));
+    if observe_final_round {
+        crate::order_budget::rest_load::e4_boundary_after(5, phase4_ns);
+    }
+    // Verification caches coalesce a whole venue round. A slot may
+    // legitimately get an earlier request's timestamp from that round,
+    // never a pre-cancel snapshot or a time beyond its own request.
+    let round_ms = now_ms();
     let accounts = venue_round(
         coords,
         now_ms,
         acct_fence,
         until,
+        &fences,
         &include_leg,
-        |port, _, ms, fence| port.fetch_account_since(ms, fence),
+        |port, _, ms, fence| {
+            Box::pin(async move {
+                let st = port.fetch_account_since(ms, fence).await?;
+                anyhow::ensure!(
+                    st.observed_at_ms != 0 && (round_ms..=ms).contains(&st.observed_at_ms),
+                    "shutdown account outside post-cancel round"
+                );
+                Ok(st)
+            })
+        },
     )
     .await;
-    (cancels, accounts, acct_fence)
+    let window = ShutdownObservationWindow {
+        list_fence: cancel_fence,
+        account_fence: acct_fence,
+        list_start_ms,
+        account_start_ms: round_ms,
+        end_ms: now_ms(),
+    };
+    (cancels, accounts, window)
 }
 
-fn unwrap_leg_pair<T>(
-    pair: (Option<anyhow::Result<T>>, Option<anyhow::Result<T>>),
-) -> LegResults<T> {
+fn unwrap_leg_pair<T>(pair: OptionalLegResults<T>) -> LegResults<T> {
     (
         pair.0
-            .unwrap_or_else(|| Err(anyhow::anyhow!("shutdown round deadline"))),
+            .unwrap_or_else(|| Err(anyhow::anyhow!("shutdown leg omitted from sweep"))),
         pair.1
-            .unwrap_or_else(|| Err(anyhow::anyhow!("shutdown round deadline"))),
+            .unwrap_or_else(|| Err(anyhow::anyhow!("shutdown leg omitted from sweep"))),
     )
 }
 
@@ -136,17 +179,81 @@ async fn stop_sweep<P: VenuePort, H: VenuePort>(
     now_ms: &impl Fn() -> u64,
     previous: Option<Instant>,
     until: Instant,
+    budget: &ShutdownBudget,
 ) -> (
     Vec<LegResults<usize>>,
     Vec<LegResults<VenueAccountState>>,
     Instant,
+    u64,
 ) {
-    let (cancels, accounts, acct_fence) =
-        stop_sweep_selected(coords, now_ms, previous, until, |_, _| true).await;
+    let (cancels, accounts, window) = stop_sweep_selected(
+        coords,
+        now_ms,
+        previous,
+        until,
+        budget,
+        false,
+        |idx, primary| {
+            let cfg = coords[idx].config();
+            !budget.is_rate_limited(if primary {
+                cfg.primary.venue
+            } else {
+                cfg.hedge.venue
+            })
+        },
+    )
+    .await;
     (
         cancels.into_iter().map(unwrap_leg_pair).collect(),
         accounts.into_iter().map(unwrap_leg_pair).collect(),
-        acct_fence,
+        window.account_fence,
+        window.account_start_ms,
+    )
+}
+
+// A retry must replace the whole pair. If a later slot has fenced one
+// venue, its skipped leg cannot inherit a successful pre-retry snapshot.
+fn verified_pair<T>((original, retry): (LegResults<T>, OptionalLegResults<T>)) -> LegResults<T> {
+    match retry {
+        (None, None) => original,
+        pair => unwrap_leg_pair(pair),
+    }
+}
+
+/// A single-pair runner must carry the original submission fences through
+/// verification too. A fresh timestamp alone would allow a second write
+/// via cancel_all_since in the very family that just throttled an order.
+pub(in crate::runtime) async fn verify_single_after_shutdown<P: VenuePort, H: VenuePort>(
+    coord: &mut PairBasisCoordinator<P, H>,
+    now_ms: impl Fn() -> u64,
+    budget: &ShutdownBudget,
+) -> anyhow::Result<()> {
+    let (cancels, accounts, window) = stop_sweep_selected(
+        std::slice::from_ref(coord),
+        &now_ms,
+        budget.last_fence,
+        budget.verify_until,
+        budget,
+        false,
+        |_, primary| {
+            let venue = if primary {
+                coord.config().primary.venue
+            } else {
+                coord.config().hedge.venue
+            };
+            !budget.is_rate_limited(venue)
+                || (coord.shutdown_dispatched() && budget.can_read_fenced_sweep(venue))
+        },
+    )
+    .await;
+    let Some((cancel, account)) = cancels.into_iter().zip(accounts).next() else {
+        anyhow::bail!("missing shutdown verification round")
+    };
+    coord.finalize_shutdown_round(
+        window.account_start_ms,
+        now_ms(),
+        unwrap_leg_pair(cancel),
+        unwrap_leg_pair(account),
     )
 }
 
@@ -167,6 +274,7 @@ pub(in super::super) async fn shutdown_and_verify_portfolio<P: VenuePort, H: Ven
     .await
 }
 
+#[cfg(test)]
 pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, H: VenuePort>(
     coords: &mut [PairBasisCoordinator<P, H>],
     prev_verify_fence: Option<Instant>,
@@ -174,7 +282,27 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
     start: Instant,
     telemetry: Option<&PortfolioTelemetry>,
 ) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
-    let mut budget = crate::strategy::pair_basis::ShutdownBudget::new(start);
+    shutdown_and_verify_portfolio_observed(
+        coords,
+        prev_verify_fence,
+        now_ms,
+        start,
+        telemetry,
+        false,
+    )
+    .await
+}
+
+pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePort, H: VenuePort>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    prev_verify_fence: Option<Instant>,
+    now_ms: impl Fn() -> u64,
+    start: Instant,
+    telemetry: Option<&PortfolioTelemetry>,
+    observe_e4_stop: bool,
+) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
+    let mut budget =
+        crate::strategy::pair_basis::ShutdownBudget::for_portfolio(start, coords.len());
     let now_mono = crate::strategy::pair_basis::ShutdownBudget::mono_now();
     let remaining = budget.write_until.saturating_duration_since(now_mono);
     let initial_sweep_until = if remaining > Duration::from_secs(6) {
@@ -182,32 +310,78 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
     } else {
         budget.write_until
     };
-    let (cancels, accts, acct_fence) =
-        stop_sweep(coords, &now_ms, prev_verify_fence, initial_sweep_until).await;
+    // Latch cooldowns *before* the initial cancel pass. A slow unrelated
+    // venue must not let a previously active fence expire during that pass.
+    if let Some(telemetry) = telemetry {
+        let now = now_ms();
+        for c in coords.iter() {
+            for venue in [c.config().primary.venue, c.config().hedge.venue] {
+                if telemetry.venue_in_cooldown(venue.as_str(), now) {
+                    budget.rate_limited(venue);
+                }
+            }
+        }
+    }
+    let (cancels, accts, acct_fence, round_ms) = stop_sweep(
+        coords,
+        &now_ms,
+        prev_verify_fence,
+        initial_sweep_until,
+        &budget,
+    )
+    .await;
     budget.last_fence = Some(acct_fence);
-    let now = now_ms();
     for ((c, cancel), account) in coords.iter().zip(&cancels).zip(&accts) {
         for (v, cancel, acct) in [
             (c.config().primary.venue, &cancel.0, &account.0),
             (c.config().hedge.venue, &cancel.1, &account.1),
         ] {
-            if telemetry.is_some_and(|t| t.venue_in_cooldown(v.as_str(), now))
-                || [cancel.as_ref().err(), acct.as_ref().err()]
-                    .into_iter()
-                    .flatten()
-                    .any(|e| {
-                        looks_like_rate_limit(&crate::runtime::venue_port::verification_error(e))
-                    })
-            {
-                budget.rate_limited(v);
-            }
+            budget.observe_initial_leg(v, cancel, acct);
         }
     }
     let mut any_flatten_dispatched = false;
     let mut slot_dispatched = vec![false; coords.len()];
-    for (idx, c) in coords.iter_mut().enumerate() {
+    // Risk-prioritized stable flatten order: unhedged single-leg residuals first
+    // (descending residual magnitude), paired open positions next (descending open
+    // notional), and already-flat slots last (ties preserve original slot order).
+    let mut flatten_order: Vec<usize> = (0..coords.len()).collect();
+    flatten_order.sort_by(|&a, &b| {
+        let key = |idx: usize| -> (u8, i64) {
+            let p = accts[idx]
+                .0
+                .as_ref()
+                .map_or(rust_decimal::Decimal::ZERO, |s| s.position_qty);
+            let h = accts[idx]
+                .1
+                .as_ref()
+                .map_or(rust_decimal::Decimal::ZERO, |s| s.position_qty);
+            let residual = (p + h).abs();
+            let gross = p.abs().max(h.abs());
+            let open_ntl = coords[idx].open_notional_usd().max(0.0);
+            if !residual.is_zero() {
+                let score = (residual.to_f64().unwrap_or(0.0) * 1_000_000.0 + open_ntl) as i64;
+                (0, -score)
+            } else if !gross.is_zero() {
+                let score = (open_ntl * 1_000.0 + gross.to_f64().unwrap_or(0.0) * 1_000.0) as i64;
+                (1, -score)
+            } else {
+                (2, 0)
+            }
+        };
+        key(a).cmp(&key(b))
+    });
+    for idx in flatten_order {
+        let c = &mut coords[idx];
+        budget.set_e4_slot(idx);
         let (dispatched, res) = c
-            .flatten_prepared_in(now_ms(), &cancels[idx], &accts[idx], &mut budget)
+            .flatten_prepared_round(
+                Some(acct_fence),
+                round_ms,
+                now_ms(),
+                &cancels[idx],
+                &accts[idx],
+                &mut budget,
+            )
             .await;
         slot_dispatched[idx] = dispatched;
         any_flatten_dispatched |= dispatched;
@@ -223,9 +397,10 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
         crate::strategy::pair_basis::ShutdownBudget::mono_now() >= budget.write_until;
     // Per-leg selective verification mask:
     // - Slots with real flatten writes ALWAYS require post-write verification on both legs.
-    // - Without writes, only failed legs on non-rate-limited venues (respecting shared HL
-    //   family cooldown in `budget.is_rate_limited`) are retried so an unrelated timeout on
-    //   one venue never hammers a rate-limited venue or needlessly re-scans already clean legs.
+    //   A fenced family may use the reserved read-only listing and account round only.
+    // - Without writes, retry both legs of an affected slot together.
+    //   Do not combine an old flat sibling with a later post-cancel read.
+    //   Never retry fenced domains just because their peer timed out.
     let retry_mask: Vec<[bool; 2]> = coords
         .iter()
         .enumerate()
@@ -234,47 +409,75 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_since<P: VenuePort, 
             let h_venue = c.config().hedge.venue;
             let p_failed = cancels[idx].0.is_err() || accts[idx].0.is_err();
             let h_failed = cancels[idx].1.is_err() || accts[idx].1.is_err();
-            let p_retry = if any_flatten_dispatched {
-                slot_dispatched[idx] || !budget.is_rate_limited(p_venue)
-            } else {
-                !budget.is_rate_limited(p_venue) && (p_failed || write_window_expired)
+            let select = |venue| {
+                if budget.is_rate_limited(venue) {
+                    slot_dispatched[idx] && budget.can_read_fenced_sweep(venue)
+                } else {
+                    any_flatten_dispatched || p_failed || h_failed || write_window_expired
+                }
             };
-            let h_retry = if any_flatten_dispatched {
-                slot_dispatched[idx] || !budget.is_rate_limited(h_venue)
-            } else {
-                !budget.is_rate_limited(h_venue) && (h_failed || write_window_expired)
-            };
-            [p_retry, h_retry]
+            [select(p_venue), select(h_venue)]
         })
         .collect();
     let any_selected = retry_mask.iter().any(|[p, h]| *p || *h);
-    let (verify_cancels, verify_accts) = if any_selected {
-        let (fc, fa, _) = stop_sweep_selected(
+    let must_refresh = any_flatten_dispatched || write_window_expired;
+    let mut final_ms = round_ms;
+    let (verify_cancels, verify_accts) = if any_selected || must_refresh {
+        let (mut fc, fa, window) = stop_sweep_selected(
             coords,
             &now_ms,
             budget.last_fence,
             budget.verify_until,
+            &budget,
+            observe_e4_stop,
             |slot, is_primary| retry_mask[slot][usize::from(!is_primary)],
         )
         .await;
-        let merged_cancels = cancels
-            .into_iter()
-            .zip(fc)
-            .map(|((p0, h0), (p1, h1))| (p1.unwrap_or(p0), h1.unwrap_or(h0)))
-            .collect();
-        let merged_accts = accts
-            .into_iter()
-            .zip(fa)
-            .map(|((p0, h0), (p1, h1))| (p1.unwrap_or(p0), h1.unwrap_or(h0)))
-            .collect();
-        (merged_cancels, merged_accts)
+        if must_refresh {
+            final_ms = window.account_start_ms;
+            if any_flatten_dispatched && budget.is_rate_limited(VenueKind::Arcus) {
+                for (i, coord) in coords.iter().enumerate() {
+                    // Keep the primary omitted and unverified. Even a complete
+                    // observation can only explain an existing failure.
+                    if coord.config().primary.venue == VenueKind::Arcus
+                        && !slot_dispatched[i]
+                        && fc[i].0.is_none()
+                        && fa[i].0.is_none()
+                    {
+                        let reason = fenced_observation::classify(
+                            coord,
+                            &cancels[i],
+                            &accts[i],
+                            round_ms,
+                            (&fc[i].1, &fa[i].1),
+                            window,
+                            budget.verify_until,
+                        );
+                        fc[i].0 = Some(Err(anyhow::anyhow!(
+                            "shutdown leg omitted from sweep ({reason})"
+                        )));
+                    }
+                }
+            }
+            // No pre-write or expired evidence, even for an initially flat
+            // sibling market skipped because it shares a locked domain.
+            (
+                fc.into_iter().map(unwrap_leg_pair).collect(),
+                fa.into_iter().map(unwrap_leg_pair).collect(),
+            )
+        } else {
+            (
+                cancels.into_iter().zip(fc).map(verified_pair).collect(),
+                accts.into_iter().zip(fa).map(verified_pair).collect(),
+            )
+        }
     } else {
         (cancels, accts)
     };
     let mut unverified_errs = Vec::new();
     let mut slot_reports = Vec::with_capacity(coords.len());
     for ((c, slot_cancels), slot_accts) in coords.iter_mut().zip(verify_cancels).zip(verify_accts) {
-        let res = c.finalize_clean_shutdown_verification(now_ms(), slot_cancels, slot_accts);
+        let res = c.finalize_shutdown_round(final_ms, now_ms(), slot_cancels, slot_accts);
         if let Err(err) = &res {
             unverified_errs.push(format!("{}: {err}", c.config().pair_id));
         }

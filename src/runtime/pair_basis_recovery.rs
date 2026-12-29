@@ -356,12 +356,14 @@ impl Prior {
                         .now_unix_ms()
                         .checked_sub(journal_ns.0 / 1_000_000)
                         .context("journal clock ahead")?;
+                    let is_bulk_local_blocker =
+                        is_bulk_local_unverified_blocker(port.spec().venue, oid);
                     ensure!(
                         account != "-"
                             && target.contains(cid)
                             && opts.reconcile_journal
                             && tif == OrderTimeInForce::Ioc
-                            && oid.is_none()
+                            && allow_manual_attestation_oid(port.spec().venue, oid)
                             && journal_ns.0 > 0
                             && elapsed >= 60_000
                             && flat_rounds >= 2
@@ -372,7 +374,7 @@ impl Prior {
                     );
                     attested += 1;
                     evidence.push(serde_json::json!({"cid":cid,"source":"operator_unwitnessed_ioc_v1","ticket":ticket,
-                      "elapsed_ms":elapsed,"flat_rounds":flat_rounds,"lookup":format!("{other:?}"),"market":market,"scope":account,"initial_cancel_succeeded":true}));
+                      "elapsed_ms":elapsed,"flat_rounds":flat_rounds,"lookup":format!("{other:?}"),"market":market,"scope":account,"initial_cancel_succeeded":true,"unverified_local_blocker":is_bulk_local_blocker}));
                 }
             }
             resolved.push(cid.clone());
@@ -388,5 +390,46 @@ impl Prior {
             evidence,
             attested,
         })
+    }
+}
+
+const BULK_LOCAL_UNVERIFIED_PREFIX: &str = "bulk-local-unverified:";
+
+pub(crate) fn is_bulk_local_unverified_blocker(venue: VenueKind, oid: Option<&str>) -> bool {
+    venue == VenueKind::Bulk
+        && oid.is_some_and(|id| {
+            id.strip_prefix(BULK_LOCAL_UNVERIFIED_PREFIX)
+                .is_some_and(|rest| !rest.trim().is_empty())
+        })
+}
+
+pub(crate) fn allow_manual_attestation_oid(venue: VenueKind, oid: Option<&str>) -> bool {
+    oid.is_none() || is_bulk_local_unverified_blocker(venue, oid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_attestation_oid_permits_none_or_bulk_local_unverified_blocker_only() {
+        assert!(allow_manual_attestation_oid(VenueKind::Bulk, None));
+        assert!(allow_manual_attestation_oid(VenueKind::Arcus, None));
+        assert!(allow_manual_attestation_oid(
+            VenueKind::Bulk,
+            Some("bulk-local-unverified:abc123")
+        ));
+        assert!(!allow_manual_attestation_oid(
+            VenueKind::Bulk,
+            Some("bulk-local-unverified:")
+        ));
+        assert!(!allow_manual_attestation_oid(
+            VenueKind::Bulk,
+            Some("3xJ9RealBase58Oid")
+        ));
+        assert!(!allow_manual_attestation_oid(
+            VenueKind::Arcus,
+            Some("bulk-local-unverified:abc123")
+        ));
     }
 }

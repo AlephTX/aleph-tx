@@ -749,6 +749,8 @@ pub struct EntropyLighterConfig {
     #[serde(default)]
     pub kill_switch_path: Option<PathBuf>,
     #[serde(default)]
+    pub nonce_high_water_dir: Option<PathBuf>,
+    #[serde(default)]
     pub portfolio_cap: SharedPortfolioCapConfig,
 
     pub session_bands: SessionBandsConfig,
@@ -828,6 +830,7 @@ impl Default for EntropyLighterConfig {
             daily_loss_state_path: PathBuf::from("state/entropy_lighter_basis_daily_loss.json"),
             is_telemetry_path: Some(PathBuf::from("state/entropy_lighter_basis_is.ndjson")),
             kill_switch_path: None,
+            nonce_high_water_dir: None,
             portfolio_cap: SharedPortfolioCapConfig::default(),
             session_bands: SessionBandsConfig::default(),
             orphan_unwind: SequentialOrphanUnwindConfig::default(),
@@ -5278,22 +5281,16 @@ mod fault_injection_tests {
             (h1.join().unwrap(), h2.join().unwrap())
         });
 
-        let results = [&res_a, &res_b];
-        let allowed_count = results
-            .iter()
-            .filter(|a| matches!(a, SequentialAction::DispatchLeg1 { .. }))
-            .count();
-        let blocked_count = results
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a,
-                    SequentialAction::Hold {
-                        reason: "rate_budget_blocked"
-                    }
-                )
-            })
-            .count();
+        let (mut allowed_count, mut blocked_count) = (0usize, 0usize);
+        for a in [&res_a, &res_b] {
+            match a {
+                SequentialAction::DispatchLeg1 { .. } => allowed_count += 1,
+                SequentialAction::Hold { reason } if *reason == "rate_budget_blocked" => {
+                    blocked_count += 1;
+                }
+                _ => {}
+            }
+        }
         assert_eq!(allowed_count, 1, "at 39/40 strictly 1 instance may pass");
         assert_eq!(blocked_count, 1, "second instance MUST see 40/40 and block");
         let _ = std::fs::remove_dir_all(&dir);

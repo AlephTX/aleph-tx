@@ -25,6 +25,14 @@ pub(crate) fn passive_leg1_net_edge_bps(
     Some(spread / limit * 10_000.0 - roundtrip_fee_bps)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
 /// Candidate Track 02 relative-value / basis pair evaluated for quota allocation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PairOpportunity {
@@ -37,6 +45,17 @@ pub struct PairOpportunity {
     pub base_imr_fraction: f64,
     /// Whether either venue/symbol is currently in off-hours / weekend thin-margin regime.
     pub is_off_hours: bool,
+    /// Whether this symbol is currently actionable (passes its own entry threshold/gates).
+    /// Non-actionable siblings are skipped so they cannot phantom-starve live candidates.
+    #[serde(default = "default_true")]
+    pub actionable: bool,
+    /// Expected exchange API/tx weight per clip (default `1.0`), penalized by
+    /// [`QuotaAllocationContext::api_weight_shadow_price_usd`].
+    #[serde(default = "default_one")]
+    pub expected_api_weight: f64,
+    /// Existing reserved margin (USD) already held by this symbol on open/in-flight positions.
+    #[serde(default)]
+    pub existing_symbol_margin_usd: f64,
 }
 
 /// Ranked allocation decision produced by [`EdgePerQuotaAllocator`].
@@ -69,6 +88,20 @@ impl Default for EdgePerQuotaConfig {
             max_single_symbol_quota_share: 0.45,
         }
     }
+}
+
+/// Runtime budget context for [`EdgePerQuotaAllocator::allocate_with_context`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaAllocationContext {
+    /// Total portfolio margin cap (USD) used to anchor `max_single_symbol_quota_share`
+    /// instead of shrinking the single-symbol ceiling as remaining margin falls.
+    /// When `None`, falls back to `available_margin_usd` (legacy behavior).
+    #[serde(default)]
+    pub total_margin_budget_usd: Option<f64>,
+    /// Shadow price (USD per unit `expected_api_weight`) folded into effective quota cost.
+    /// `0.0` (default) preserves bit-identical legacy edge/IMR ranking.
+    #[serde(default)]
+    pub api_weight_shadow_price_usd: f64,
 }
 
 /// Edge-per-quota allocator dedicated strictly to Track 02 basis margin budgets.
@@ -119,14 +152,42 @@ impl EdgePerQuotaAllocator {
         candidates: &[PairOpportunity],
         available_margin_usd: f64,
     ) -> Vec<QuotaAllocation> {
+        self.allocate_with_context(
+            candidates,
+            available_margin_usd,
+            QuotaAllocationContext::default(),
+        )
+    }
+
+    /// Rank and allocate `available_margin_usd` across actionable `candidates` using total
+    /// portfolio margin cap, per-symbol existing margin, and optional API-weight shadow pricing.
+    #[must_use]
+    pub fn allocate_with_context(
+        &self,
+        candidates: &[PairOpportunity],
+        available_margin_usd: f64,
+        ctx: QuotaAllocationContext,
+    ) -> Vec<QuotaAllocation> {
         if !available_margin_usd.is_finite() || available_margin_usd <= 0.0 {
             return Vec::new();
         }
-        let max_symbol_margin = available_margin_usd * self.cfg.max_single_symbol_quota_share;
+        let budget_base = ctx
+            .total_margin_budget_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(available_margin_usd);
+        let max_symbol_margin = budget_base * self.cfg.max_single_symbol_quota_share;
+        let shadow_price = if ctx.api_weight_shadow_price_usd.is_finite()
+            && ctx.api_weight_shadow_price_usd > 0.0
+        {
+            ctx.api_weight_shadow_price_usd
+        } else {
+            0.0
+        };
         let mut scored: Vec<(f64, f64, &PairOpportunity)> = candidates
             .iter()
             .filter_map(|c| {
-                if !c.net_expected_edge_bps.is_finite()
+                if !c.actionable
+                    || !c.net_expected_edge_bps.is_finite()
                     || !c.requested_notional_usd.is_finite()
                     || !c.base_imr_fraction.is_finite()
                     || c.requested_notional_usd <= 0.0
@@ -141,7 +202,14 @@ impl EdgePerQuotaAllocator {
                     1.0
                 };
                 let eff_imr = (c.base_imr_fraction * mult).max(1e-4);
-                let efficiency = c.net_expected_edge_bps / eff_imr;
+                let api_w = if c.expected_api_weight.is_finite() && c.expected_api_weight > 0.0 {
+                    c.expected_api_weight
+                } else {
+                    0.0
+                };
+                let eff_cost_frac =
+                    (eff_imr + (api_w * shadow_price) / c.requested_notional_usd).max(1e-4);
+                let efficiency = c.net_expected_edge_bps / eff_cost_frac;
                 (eff_imr.is_finite() && efficiency.is_finite()).then_some((efficiency, eff_imr, c))
             })
             .collect();
@@ -159,9 +227,16 @@ impl EdgePerQuotaAllocator {
             if remaining_margin <= 1e-9 {
                 break;
             }
+            let existing = if cand.existing_symbol_margin_usd.is_finite()
+                && cand.existing_symbol_margin_usd > 0.0
+            {
+                cand.existing_symbol_margin_usd
+            } else {
+                0.0
+            };
             let symbol_margin = remaining_margin_by_symbol
                 .entry(cand.symbol.as_str())
-                .or_insert(max_symbol_margin);
+                .or_insert_with(|| (max_symbol_margin - existing).max(0.0));
             let desired_margin = cand.requested_notional_usd * eff_imr;
             let alloc_margin = desired_margin.min(*symbol_margin).min(remaining_margin);
             if alloc_margin <= 1e-9 {
@@ -701,3 +776,7 @@ impl crate::strategy::sequential_basis::EntropyLighterConfig {
 #[cfg(test)]
 #[path = "track02_allocator_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "track02_allocator_upgrade_tests.rs"]
+mod upgrade_tests;

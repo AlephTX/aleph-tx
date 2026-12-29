@@ -8,11 +8,25 @@ use crate::strategy::pair_basis::PairBasisConfig;
 use aleph_domain::{Clock, SystemClock};
 use rust_decimal::Decimal;
 
+#[test]
+fn cash_tests_legacy_net_edge_only_for_clean_paired_fills() {
+    let net = |complete, unwind, residual| {
+        cash::clean_net_edge_bps(Some(20.0), 3.15, complete, unwind, residual)
+    };
+    let zero = Decimal::ZERO;
+    let half = Decimal::new(5, 1);
+    assert_eq!(net(true, zero, zero), Some(16.85));
+    assert_eq!(net(true, half, zero), None);
+    assert_eq!(net(true, zero, half), None);
+    assert_eq!(net(false, zero, zero), None);
+}
+
 fn blank_tel() -> PortfolioTelemetry {
     PortfolioTelemetry {
         sink: None,
         pending_session: None,
         venue_accounts: BTreeMap::new(),
+        venue_intra_margin_consumed: BTreeMap::new(),
         venue_cooldowns: BTreeMap::new(),
         session_start_equity: 0.0,
         daily_loss: None,
@@ -48,6 +62,47 @@ fn venue_equity_is_deduplicated_across_heterogeneous_slots() {
     tel.record_venue_account("entropy", &acct(20.0, 5.0));
     assert!(!tel.venue_allows_entry("entropy", 0.0, 10.0, 0.70, 1.5));
     assert!(!tel.venue_allows_entry("bulk", 0.0, 10.0, 0.70, 1.5));
+
+    // Intra-window burst entries reduce effective available margin until reconcile refreshes it.
+    tel.record_venue_account("arcus", &acct(100.0, 50.0));
+    assert!(tel.venue_allows_entry("arcus", 0.0, 20.0, 0.70, 1.5));
+    tel.record_intra_window_margin_entry("arcus", 21.0);
+    assert!(!tel.venue_allows_entry("arcus", 0.0, 20.0, 0.70, 1.5));
+    tel.release_intra_window_margin_exit("arcus", 10.0);
+    assert!(tel.venue_allows_entry("arcus", 0.0, 20.0, 0.70, 1.5));
+    tel.record_intra_window_margin_entry("arcus", 15.0);
+    assert!(!tel.venue_allows_entry("arcus", 0.0, 20.0, 0.70, 1.5));
+    tel.record_venue_account("arcus", &acct(100.0, 50.0));
+    assert!(tel.venue_allows_entry("arcus", 0.0, 20.0, 0.70, 1.5));
+
+    // TwoLegGross basis doubles open + incoming clip notional against the portfolio cap.
+    let win = Some((0, u64::MAX));
+    assert_eq!(
+        portfolio_notional_entry_block_reason_with_basis(
+            win,
+            1_000,
+            40.0,
+            20.0,
+            100.0,
+            true,
+            true,
+            super::super::config::PortfolioNotionalCapBasis::LegacyOneSide,
+        ),
+        None
+    );
+    assert_eq!(
+        portfolio_notional_entry_block_reason_with_basis(
+            win,
+            1_000,
+            40.0,
+            20.0,
+            100.0,
+            true,
+            true,
+            super::super::config::PortfolioNotionalCapBasis::TwoLegGross,
+        ),
+        Some("portfolio_notional_cap")
+    );
 }
 
 #[test]
@@ -74,6 +129,8 @@ fn snapshot_emits_daily_loss_fields_and_portfolio_halt_regime() {
     assert!((snap_dl.daily_loss_start_equity - 200.0).abs() < 1e-9);
     assert!((snap_dl.daily_loss_limit_pct - 0.05).abs() < 1e-9);
     assert_eq!(snap.defense_regime, Some("normal"));
+    assert_eq!((snap.active_orders, snap.orders_rejected), (0, 0));
+    assert_eq!(snap.pending_exposure, 0.0);
 
     tel.set_portfolio_halted(true);
     let halted_snap = tel.build_snapshot(&empty);
@@ -197,12 +254,15 @@ fn sim_slot(
         passive_exit_cancel_edge_floor_bps: 0.5,
         passive_exit_ioc_bypass_edge_bp: None,
         passive_exit_disable_during_us_rth: false,
+        passive_exit_rth_fee_scaled_ioc: None,
         orphan_unwind_cooldown_ms: 0,
         exit_taper_start_ms: None,
         exit_taper_floor_bp: None,
         timeout_exit_min_edge_bp: None,
         spread_cost_entry_coeff: 0.0,
         toxicity_guard: Default::default(),
+        entry_take_fraction: 1.0,
+        leg2_liquidity_guard: Default::default(),
     };
     let p = SimVenuePort::new(primary, 100.0).unwrap();
     let h = SimVenuePort::new(hedge, 100.0).unwrap();
@@ -561,4 +621,84 @@ async fn prepare_from_slots_defers_telemetry_file_creation_until_open_session() 
     assert!(content.contains("\"quote_consumption\""));
     assert!(content.contains("\"type\":\"stopped\""));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn portfolio_loop_two_leg_gross_policy_blocks_second_slot_when_gross_cap_exceeded() {
+    use super::super::{
+        PortfolioLoopPolicy, PortfolioNotionalCapBasis, run_guarded_portfolio_loop_with_policy,
+    };
+    let now = SystemClock.now_unix_ms();
+    let run_with_basis = |basis: PortfolioNotionalCapBasis| async move {
+        let state_dir = std::env::temp_dir().join(format!("pb-gross-{}", uuid::Uuid::new_v4()));
+        let opts = PairBasisRunOptions {
+            state_dir: state_dir.clone(),
+            confirm_live_canary: true,
+            poll_ms: 10,
+            reconcile_interval_ms: 60_000,
+            max_duration_secs: None,
+            ..Default::default()
+        };
+        let p_spec = sim_spec(VenueKind::TradeXyz, "xyz:NVDA", "USDC", 0.9);
+        let h_spec = sim_spec(VenueKind::Entropy, "io:NVDA", "USDC", 0.9);
+        let p2_spec = sim_spec(VenueKind::TradeXyz, "xyz:AMD", "USDC", 0.9);
+        let h2_spec = sim_spec(VenueKind::Entropy, "io:AMD", "USDC", 0.9);
+        let s1 = sim_slot(
+            "nvda",
+            p_spec,
+            h_spec,
+            6.0,
+            sim_book(now, 10012, 10013),
+            sim_book(now, 10000, 10001),
+        );
+        let s2 = sim_slot(
+            "amd",
+            p2_spec,
+            h2_spec,
+            6.0,
+            sim_book(now, 10012, 10013),
+            sim_book(now, 10000, 10001),
+        );
+        let latch = ShutdownLatch::new();
+        let latch_bg = latch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            latch_bg.trigger();
+        });
+        let rep = run_guarded_portfolio_loop_with_policy(
+            "gross_cap_e2e",
+            PortfolioRiskCaps {
+                portfolio_max_notional_usd: 50.0,
+                max_venue_margin_util: 0.95,
+                max_venue_leverage: 10.0,
+            },
+            PortfolioLoopPolicy {
+                notional_cap_basis: basis,
+            },
+            vec![s1, s2],
+            &opts,
+            latch,
+            ShutdownLatch::new(),
+            |_, _, _| None,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&state_dir);
+        rep.pairs
+            .iter()
+            .map(|p| p.metrics.executed_entries)
+            .sum::<u64>()
+    };
+
+    // With $50 cap and two $20 clips:
+    // - LegacyOneSide: 20 + 20 = 40 <= 50 -> BOTH slots enter (2 entries).
+    // - TwoLegGross:   2 * 20 = 40 <= 50 (slot 1 enters), 2 * (20 + 20) = 80 > 50 (slot 2 blocked -> 1 entry).
+    assert_eq!(
+        run_with_basis(PortfolioNotionalCapBasis::LegacyOneSide).await,
+        2
+    );
+    assert_eq!(
+        run_with_basis(PortfolioNotionalCapBasis::TwoLegGross).await,
+        1
+    );
 }

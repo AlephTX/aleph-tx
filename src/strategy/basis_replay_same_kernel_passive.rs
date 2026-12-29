@@ -402,6 +402,13 @@ impl same_kernel::SameKernelSession<'_> {
             strict_cross_depth(eff.as_ref().unwrap_or(raw), ord.is_buy, ord.limit_price);
         let consumed_ahead = raw_cross.min(rest.queue_ahead_remaining);
         rest.queue_ahead_remaining -= consumed_ahead;
+        if consumed_ahead > Decimal::ZERO
+            && self.cfg.execution_latency.book_depletion_mode
+                == BookDepletionMode::CausalDeltaPessimistic
+            && let Some(dep) = self.depletion.as_mut()
+        {
+            dep.record_fill(PairedLeg::Primary, raw, ord.is_buy, consumed_ahead);
+        }
         if raw_cross == Decimal::ZERO {
             rest.had_prior_queue_depletion = false;
         } else if consumed_ahead > Decimal::ZERO {

@@ -282,10 +282,25 @@ impl BulkLivePort {
     }
 
     async fn full_account(&self) -> Result<BulkFullAccount> {
+        crate::order_budget::rest_load::bulk_req(1);
         match &self.trading {
             Some(t) => t.full_account().await,
             None => self.info.full_account(&self.account_pubkey).await,
         }
+    }
+
+    pub(super) async fn lookup_recovery(
+        &self,
+        _req: &VenueOrderReq,
+        oid: Option<&str>,
+    ) -> Result<super::super::RecoveryLookup> {
+        let acct = self.full_account().await?;
+        if acct.unattributed_open_orders > 0
+            || oid.is_some_and(|id| acct.has_open_order_id(&self.spec.market, id))
+        {
+            return Ok(super::super::RecoveryLookup::Inconclusive);
+        }
+        Ok(super::super::RecoveryLookup::Unsupported)
     }
 
     fn project_account(&self, acct: &BulkFullAccount, now_ms: u64) -> VenueAccountState {
@@ -302,6 +317,10 @@ impl BulkLivePort {
 
 #[async_trait]
 impl VenuePort for BulkLivePort {
+    fn requires_shutdown_journal(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> &VenueMarketSpec {
         &self.spec
     }
@@ -313,7 +332,10 @@ impl VenuePort for BulkLivePort {
             return Ok(book);
         }
         let bbo = SHARED_REST_BOOK_GUARD
-            .fetch_book(self.info.base_url(), || self.info.bbo(&self.spec.market))
+            .fetch_book(self.info.base_url(), || {
+                crate::order_budget::rest_load::bulk_req(1);
+                self.info.bbo(&self.spec.market)
+            })
             .await?;
         let bid = bbo.bid.context("BULK BBO missing bid")?;
         let ask = bbo.ask.context("BULK BBO missing ask")?;
@@ -443,6 +465,29 @@ impl VenuePort for BulkLivePort {
 
     async fn cancel_all_since(&self, now_ms: u64, min_fresh_at: Instant) -> Result<usize> {
         self.cancel_market(Some((now_ms, min_fresh_at))).await
+    }
+
+    async fn shutdown_open_orders_absent_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: Instant,
+    ) -> Result<usize> {
+        let (_, acct) = VERIFY_BULK
+            .read(
+                self.account_pubkey.clone(),
+                now_ms,
+                min_fresh_at,
+                self.full_account(),
+            )
+            .await
+            .context("BULK shutdown order absence verification")?;
+        let open = acct.open_orders_for(&self.spec.market);
+        ensure!(
+            open == 0,
+            "BULK market {} still has {open} open orders during shutdown verification",
+            self.spec.market
+        );
+        Ok(0)
     }
 
     fn has_price_quantizer(&self) -> bool {
@@ -696,5 +741,46 @@ mod tests {
         assert_eq!(zero_res.reason.as_deref(), Some("quantized_price_zero"));
         assert!(!zero_px_journaled, "zero quantized price must not journal");
         assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pair_basis_bulk_shutdown_order_absence_and_recovery_lookup() {
+        use super::super::super::RecoveryLookup;
+        let acct = crate::exchanges::bulk::encode_base58(&[33u8; 32]);
+        let url = mock_exchange(|p, _| {
+            assert_eq!(p, "/account");
+            json!({"margin":{"totalMargin":100,"availableMargin":80},"positions":[],"openOrders":[{"symbol":"BUSY-USD","oid":"oid-42"}]})
+        })
+        .await;
+        let mk = |m: &str| {
+            let spec = serde_json::from_value(
+                json!({"venue":"bulk","market":m,"maker_fee_bps":0,"taker_fee_bps":1}),
+            )
+            .unwrap();
+            LiveVenuePort::Bulk(BulkLivePort::for_test(
+                spec,
+                BulkInfo::with_base(Some(url.clone())).unwrap(),
+                acct.clone(),
+                None,
+            ))
+        };
+        let (flat, busy, fence) = (mk("FLAT-USD"), mk("BUSY-USD"), Instant::now());
+        let ok0 = flat.shutdown_open_orders_absent_since(10, fence).await;
+        let err1 = busy.shutdown_open_orders_absent_since(10, fence).await;
+        assert_eq!(ok0.unwrap(), 0);
+        assert!(err1.is_err());
+        let req = VenueOrderReq {
+            client_order_id: "c1".into(),
+            is_buy: true,
+            qty: Decimal::ONE,
+            limit_price: Decimal::from(10),
+            tif: OrderTimeInForce::Ioc,
+            reduce_only: false,
+        };
+        let ns = aleph_domain::JournalNs(1);
+        let r1 = busy.recovery_lookup(&req, Some("oid-42"), 0, ns).await;
+        let r2 = flat.recovery_lookup(&req, Some("oid-99"), 0, ns).await;
+        assert!(matches!(r1.unwrap(), RecoveryLookup::Inconclusive));
+        assert!(matches!(r2.unwrap(), RecoveryLookup::Unsupported));
     }
 }

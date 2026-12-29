@@ -152,85 +152,145 @@ async fn incident_0933z_hl_502_outage_preserves_arcus_hedge_instead_of_creating_
 }
 
 #[tokio::test]
-async fn outage_shutdown_flattens_only_excess_on_healthy_leg_and_full_unhedged_or_same_sign() {
+async fn shutdown_outage_never_sizes_from_peer_cache_even_with_apparent_excess() -> Result<()> {
+    for err in ["HTTP 502", "HTTP 503"] {
+        for cached in [Decimal::new(16, 2), Decimal::ZERO, Decimal::new(-16, 2)] {
+            for actual in [cached, Decimal::new(30, 2)] {
+                let (cfg, p, h) = guard_pair()?;
+                h.set_position(actual);
+                let mut c =
+                    PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, None)?;
+                c.core.reconcile_positions(p.position(), cached, T0, T0, T0);
+                let before = (p.position(), h.position());
+                let (sent, result) = c
+                    .flatten_prepared_for_shutdown(
+                        T0,
+                        &(Ok(0), Ok(0)),
+                        &(p.fetch_account(T0).await, Err(anyhow::anyhow!(err))),
+                    )
+                    .await;
+                assert!(
+                    !sent && result.is_err() && c.is_halted(),
+                    "{err}/{cached}/{actual}"
+                );
+                assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+                assert_eq!((p.book_queries(), h.book_queries()), (0, 0));
+                assert_eq!((p.position(), h.position()), before);
+                assert_eq!(c.core().inv_hedge(), cached);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn guard_pair() -> Result<(PairBasisConfig, SimVenuePort, SimVenuePort)> {
     let primary = spec(VenueKind::Arcus, "MRNA-USD");
     let hedge = spec(VenueKind::TradeXyz, "xyz:MRNA");
+    let cfg = cfg_for("guard_mrna", primary.clone(), hedge.clone());
+    let p = SimVenuePort::new(primary, 200.)?;
+    let h = SimVenuePort::new(hedge, 200.)?;
+    for port in [&p, &h] {
+        port.set_book(book(T0, "239.70", "239.80"));
+    }
+    p.set_position(Decimal::new(-30, 2));
+    h.set_position(Decimal::new(30, 2));
+    Ok((cfg, p, h))
+}
 
-    // 1. Excess unhedged short on Arcus (-0.30 vs HL +0.16): closes ONLY 0.14, keeping -0.16/+0.16.
-    {
-        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
-        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
-        p.set_book(book(T0, "239.70", "239.80"));
-        p.set_position(Decimal::new(-30, 2));
-        h.set_position(Decimal::new(16, 2));
-        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-        let mut coord = PairBasisCoordinator::new(
-            cfg_for("excess_mrna", primary.clone(), hedge.clone()),
-            p.clone(),
-            h.clone(),
-            200.0,
-            20_000,
-            None,
-        )
-        .unwrap();
-        coord
-            .core
-            .reconcile_positions(Decimal::new(-30, 2), Decimal::new(16, 2), T0, T0, T0);
-        let (dispatched, res) = coord
-            .flatten_prepared_for_shutdown(
-                T0 + 100,
-                &(Ok(0), Err(anyhow::anyhow!("HL 502"))),
-                &(
-                    Ok(p.fetch_account(T0 + 100).await.unwrap()),
-                    Err(anyhow::anyhow!("HL 502")),
-                ),
-            )
-            .await;
-        assert!(dispatched);
-        assert!(res.is_err());
+#[tokio::test]
+async fn shutdown_guard_refuses_pending_before_first_order_and_false_clean() -> Result<()> {
+    use aleph_exec::journal::ExecutionJournalRecord;
+    for fault in ["different_intent", "position", "reconcile"] {
+        let (cfg, p, h) = guard_pair()?;
+        let dir = std::env::temp_dir().join(format!("pb-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let mut j = ExecutionJournal::open_and_check_restart(&dir.join("journal.jsonl"))?;
+        j.write_session_start("pair_basis", "test", fault, JournalNs(T0 * 1_000_000))?;
+        if fault == "different_intent" {
+            j.append(&ExecutionJournalRecord::IntentPendingCreate {
+                client_id: "earlier-unrelated-order".into(),
+                market_id: 42,
+                venue: "trade_xyz".into(),
+                side: "buy".into(),
+                qty: "0.2".into(),
+                price: "239.70".into(),
+                journal_ns: JournalNs(T0 * 1_000_000),
+                kind: None,
+            })?;
+        }
+        let mut c = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, Some(j))?;
+        c.pending_position_confirmation = fault == "position";
+        c.pending_reconcile_verification = fault == "reconcile";
+        assert!(c.flatten_for_shutdown(T0).await.is_err(), "{fault}");
+        assert!(c.is_halted() && !c.shutdown_dispatched());
+        assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+        assert_eq!((p.book_queries(), h.book_queries()), (0, 0));
+        assert_eq!(
+            c.journal.as_ref().unwrap().unresolved_count(),
+            usize::from(fault == "different_intent")
+        );
+        p.set_position(Decimal::ZERO);
+        h.set_position(Decimal::ZERO);
+        assert!(c.verify_clean_shutdown(T0 + 1).await.is_err());
+        drop(c);
+        assert!(ExecutionJournal::check_clean_restart(&dir.join("journal.jsonl")).is_err());
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_guard_rejects_bad_round_and_conflicting_inventory() -> Result<()> {
+    for primary in [true, false] {
+        for fault in ["stale", "future", "orders", "unauthoritative", "false_flat"] {
+            let (cfg, p, h) = guard_pair()?;
+            let mut c = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, None)?;
+            c.core
+                .reconcile_positions(p.position(), h.position(), T0, T0, T0);
+            let (mut a, mut b) = (p.fetch_account(T0).await?, h.fetch_account(T0).await?);
+            let bad = if primary { &mut a } else { &mut b };
+            match fault {
+                "stale" => bad.observed_at_ms -= 1,
+                "future" => bad.observed_at_ms += 1,
+                "orders" => bad.open_orders_count = 1,
+                "unauthoritative" => bad.is_authoritative = false,
+                _ => bad.position_qty = Decimal::ZERO,
+            }
+            let (sent, res) = c
+                .flatten_prepared_for_shutdown(T0, &(Ok(0), Ok(0)), &(Ok(a), Ok(b)))
+                .await;
+            assert!(!sent && res.is_err() && c.is_halted(), "{primary}/{fault}");
+            assert!(p.submitted_orders().is_empty() && h.submitted_orders().is_empty());
+            assert_eq!(
+                (c.core().inv_primary(), c.core().inv_hedge()),
+                (p.position(), h.position())
+            );
+            if fault != "false_flat" {
+                a.position_qty = Decimal::ZERO;
+                b.position_qty = Decimal::ZERO;
+                assert!(
+                    c.finalize_clean_shutdown_verification(T0, (Ok(0), Ok(0)), (Ok(a), Ok(b)))
+                        .is_err()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_guard_retains_confirmed_single_and_same_sign_reductions() -> Result<()> {
+    for other in [Decimal::ZERO, Decimal::new(-16, 2)] {
+        let (cfg, p, h) = guard_pair()?;
+        h.set_position(other);
+        let mut c = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400., 20_000, None)?;
+        c.flatten_for_shutdown(T0).await?;
         assert_eq!(p.submitted_orders().len(), 1);
-        assert_eq!(p.submitted_orders()[0].qty, Decimal::new(14, 2));
-        assert_eq!(p.position(), Decimal::new(-16, 2));
-        assert_eq!(p.position() + h.position(), Decimal::ZERO);
+        assert_eq!(h.submitted_orders().len(), usize::from(!other.is_zero()));
+        assert_eq!((p.position(), h.position()), (Decimal::ZERO, Decimal::ZERO));
+        c.verify_clean_shutdown(T0 + 1).await?;
     }
-
-    // 2. Unhedged healthy leg (other leg locally flat) -> still flattens full 0.16 to 0.
-    // 3. Same-sign double directional exposure (-0.16 / -0.16) -> still flattens full 0.16 to 0.
-    for (name, other_local) in [
-        ("unhedged_flat", Decimal::ZERO),
-        ("same_sign", Decimal::new(-16, 2)),
-    ] {
-        let p = SimVenuePort::new(primary.clone(), 100.0).unwrap();
-        let h = SimVenuePort::new(hedge.clone(), 100.0).unwrap();
-        p.set_book(book(T0, "239.70", "239.80"));
-        p.set_position(Decimal::new(-16, 2));
-        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-        let mut coord = PairBasisCoordinator::new(
-            cfg_for(name, primary.clone(), hedge.clone()),
-            p.clone(),
-            h.clone(),
-            200.0,
-            20_000,
-            None,
-        )
-        .unwrap();
-        coord
-            .core
-            .reconcile_positions(Decimal::new(-16, 2), other_local, T0, T0, T0);
-        let (dispatched, res) = coord
-            .flatten_prepared_for_shutdown(
-                T0 + 100,
-                &(Ok(0), Err(anyhow::anyhow!("HL 502"))),
-                &(
-                    Ok(p.fetch_account(T0 + 100).await.unwrap()),
-                    Err(anyhow::anyhow!("HL 502")),
-                ),
-            )
-            .await;
-        assert!(dispatched, "{name}");
-        assert!(res.is_err(), "{name}");
-        assert_eq!(p.position(), Decimal::ZERO, "{name}");
-    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -429,7 +489,9 @@ async fn unhedged_case3_reject_halts_and_substep_primary_dust_does_not_block_hed
     }
 }
 
-#[tokio::test]
+// Preparation adds elapsed monotonic time to T0. Let only the scripted
+// backoffs advance that clock so host scheduling cannot change the first read.
+#[tokio::test(start_paused = true)]
 async fn shutdown_flatten_paces_local_rate_budget_but_fails_fast_on_outage_cooldown() {
     struct ScriptedBookPort {
         inner: SimVenuePort,
@@ -499,7 +561,7 @@ async fn shutdown_flatten_paces_local_rate_budget_but_fails_fast_on_outage_coold
         let ts = seen_ts.lock().unwrap().clone();
         assert_eq!(ts.len(), 3);
         assert_eq!(ts[0], T0);
-        assert!(ts[2] >= ts[1] && ts[1] >= ts[0]);
+        assert!(ts[2] > ts[1] && ts[1] > ts[0]);
         assert_eq!(p_sim.position(), Decimal::ZERO);
         assert_eq!(h_sim.position(), Decimal::ZERO);
     }

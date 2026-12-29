@@ -51,6 +51,15 @@ pub async fn run_flatten_once(
     let (lighter_creds, _) =
         validate_lighter_core_env_and_l1_isolation(&cfg, &env_map, &hl_account)?;
     let (hl_net, lighter_domain) = parse_networks(&cfg.network)?;
+    let _host_locks = crate::runtime::account_locks::lock_hl_lighter_live(
+        &cfg.network,
+        &hl_account,
+        Some(&hl_signer.address()),
+        lighter_domain.lock_slug(),
+        lighter_creds.account_index(),
+        &lighter_creds.all_api_key_indices(),
+        i32::try_from(cfg.lighter_market_id).context("lighter_market_id out of i32 range")?,
+    )?;
 
     let hl_info = HyperliquidInfo::new(hl_net)?;
     hl_info.validate_agent(&hl_signer, &hl_master).await?;
@@ -63,7 +72,8 @@ pub async fn run_flatten_once(
         cfg.lighter_static_precision.clone(),
         Some(&waf_breaker),
     )
-    .await?;
+    .await?
+    .with_nonce_high_water_dir(super::preflight::resolved_nonce_high_water_dir(&cfg))?;
     lt_client.validate_symbol(&cfg.lighter_symbol)?;
     let lighter_tracker = std::sync::Arc::new(crate::order_tracker::OrderTracker::new());
     let ws = super::ws_state::EntropyLighterWsBundle::spawn_live(

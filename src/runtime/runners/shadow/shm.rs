@@ -532,6 +532,19 @@ mod shm_isolation_tests {
                 bid_sz: 5.0,
                 ask_sz: 4.0,
                 recv_ms: 1_794_712_726_000,
+                feeder_receipt_ms: None,
+            })
+        );
+        msg.set_feeder_receipt_ns(1_794_712_726_012_000_000);
+        assert_eq!(
+            decode_shm_message(Some(msg), 2, 1002),
+            ShmSlotDecode::Valid(ShmSlotData {
+                bid: 100.0,
+                ask: 100.2,
+                bid_sz: 5.0,
+                ask_sz: 4.0,
+                recv_ms: 1_794_712_726_000,
+                feeder_receipt_ms: Some(1_794_712_726_012),
             })
         );
     }

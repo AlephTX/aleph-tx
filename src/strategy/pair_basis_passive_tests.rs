@@ -3,6 +3,9 @@ use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use std::str::FromStr;
 
+#[path = "pair_basis_passive_receipt_tests.rs"]
+mod receipts;
+
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).expect("decimal")
 }
@@ -309,7 +312,7 @@ async fn passive_supervisor_observes_fast_terminal_while_rest_book_is_in_flight(
     let order = supervised_request();
     let terminal = VenueOrderResult {
         client_order_id: order.client_order_id,
-        exchange_order_id: None,
+        exchange_order_id: Some(format!("sim-rest-{}-1", primary.spec().venue)),
         status: VenueOrderStatus::Filled,
         filled_qty: order.qty,
         avg_fill_price: Some(order.limit_price),

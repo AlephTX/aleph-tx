@@ -89,6 +89,8 @@ fn live_arcus_port(address: &str, url: String) -> ArcusLivePort {
         .unwrap(),
         shm: None,
         max_shm_age_ms: 0,
+        conflicts: Default::default(),
+        passive_witness: None,
     }
 }
 
@@ -574,11 +576,9 @@ async fn s1_p0_1_receipt_poll_respects_wall_clock_budget_under_slow_responses() 
     };
     let t_start = Instant::now();
     let outcome = vwap::poll_arcus_order_receipt_with_budget(
-        &port.info,
-        &port.account,
+        &port,
         &req,
         "oid-slow",
-        port.market.market_id,
         req.qty,
         req.limit_price,
         &[0, 35, 75],
@@ -615,11 +615,9 @@ async fn poll_fixture(
 ) -> vwap::ArcusReceiptPollOutcome {
     let port = live_arcus_port(&format!("0x{}", "65".repeat(20)), url);
     vwap::poll_arcus_order_receipt_with_budget(
-        &port.info,
-        &port.account,
+        &port,
         req,
         "test-id",
-        port.market.market_id,
         req.qty,
         req.limit_price,
         backoff,
@@ -713,3 +711,6 @@ async fn reduction_needs_matching_terminal_and_stops_on_rate_limit_or_deadline()
         assert_eq!(calls.load(Ordering::SeqCst), count);
     }
 }
+
+#[path = "venue_port_live_arcus_receipt_tests.rs"]
+mod receipt;

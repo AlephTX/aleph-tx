@@ -5,11 +5,11 @@
 //! directional exposure on the unreachable venue.
 
 use super::{
-    PairBasisCoordinator, ShutdownBudget,
-    budget::Reads,
+    PairBasisCoordinator, ShutdownBudget, SweepFences,
     proof::{StopOrder, StopPass},
 };
-use crate::runtime::venue_port::{LegRole, VenueAccountState, VenuePort};
+use crate::order_budget::rest_load::StopOrderTrace;
+use crate::runtime::venue_port::{LegRole, VenueAccountState, VenueKind, VenuePort};
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_step_qty};
 use std::time::Instant;
 
@@ -18,6 +18,9 @@ use crate::strategy::pair_basis::protective_unwind_price;
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 
+#[path = "pair_basis_shutdown_matched.rs"]
+mod matched;
+
 pub(crate) const MIN_FLATTEN_SLIPPAGE_BPS: f64 = 30.0;
 
 #[derive(Clone, Copy)]
@@ -25,6 +28,7 @@ struct LegPlan {
     buy: bool,
     qty: Decimal,
     px: Decimal,
+    source_ms: u64,
     valid_until_ms: u64,
 }
 
@@ -33,7 +37,7 @@ async fn fetch_shutdown_book<V: VenuePort>(
     base_now_ms: u64,
 ) -> Result<NormalizedLegBook> {
     let started = ShutdownBudget::mono_now();
-    crate::runtime::venue_port::live::fetch_book_paced_with_clock(port, || {
+    let read = crate::runtime::venue_port::live::fetch_book_paced_with_clock(port, || {
         let elapsed_ms = u64::try_from(
             ShutdownBudget::mono_now()
                 .saturating_duration_since(started)
@@ -41,8 +45,30 @@ async fn fetch_shutdown_book<V: VenuePort>(
         )
         .unwrap_or(u64::MAX);
         base_now_ms.saturating_add(elapsed_ms)
+    });
+    // Book reads are not placements. Preserve a physical Arcus limit even
+    // if the response body stalls until the outer dispatch deadline.
+    let watch = StopOrderTrace::new(None, false, port.spec().venue == VenueKind::Arcus);
+    let mut read = std::pin::pin!(watch.scope(read));
+    std::future::poll_fn(|cx| {
+        let result = read.as_mut().poll(cx);
+        if watch.saw_arcus_limit() {
+            std::task::Poll::Ready(Err(anyhow::anyhow!("shutdown book rate limited")))
+        } else {
+            result
+        }
     })
     .await
+}
+
+async fn paired_book<V: VenuePort>(
+    port: &V,
+    now_ms: u64,
+    deadline: Instant,
+) -> Result<NormalizedLegBook> {
+    tokio::time::timeout_at(deadline.into(), fetch_shutdown_book(port, now_ms))
+        .await
+        .context("shutdown paired book deadline")?
 }
 
 /// Maximum `reduce_only` quantity to flatten on `healthy_pos` without breaking an active
@@ -58,31 +84,21 @@ pub(crate) fn safe_single_leg_flatten_qty(healthy_pos: Decimal, other_pos: Decim
     }
 }
 
-enum PreparedLeg {
-    Ready(Decimal),
-    Unavailable,
-    Unsafe,
-}
-impl PreparedLeg {
-    fn checked(st: &VenueAccountState) -> Self {
-        if st.is_authoritative && st.open_orders_count == 0 {
-            Self::Ready(st.position_qty)
-        } else {
-            Self::Unsafe
-        }
-    }
-    fn position(&self) -> Option<Decimal> {
-        if let Self::Ready(qty) = self {
-            Some(*qty)
-        } else {
-            None
-        }
-    }
+// Read failure, failed cancellation, stale observation and resting orders
+// have the same consequence: there is no usable position for this leg.
+fn checked_position(st: &VenueAccountState, round_ms: u64, now_ms: u64) -> Option<Decimal> {
+    (st.is_authoritative
+        && st.open_orders_count == 0
+        && st.observed_at_ms != 0
+        && (round_ms..=now_ms).contains(&st.observed_at_ms))
+    .then_some(st.position_qty)
 }
 
+#[derive(Clone, Copy, PartialEq)]
 enum InitialLegPrep {
-    Done(PreparedLeg),
-    NeedsCancel { unavailable: PreparedLeg },
+    Flat,
+    NeedsCancel(Option<Decimal>),
+    Unsafe,
 }
 
 async fn prep_leg_initial<V: VenuePort>(
@@ -90,25 +106,26 @@ async fn prep_leg_initial<V: VenuePort>(
     local_open: bool,
     now_ms: u64,
     init_fence: Instant,
+    fences: &SweepFences,
 ) -> InitialLegPrep {
     if local_open {
-        return InitialLegPrep::NeedsCancel {
-            unavailable: PreparedLeg::Unavailable,
-        };
+        return InitialLegPrep::NeedsCancel(None);
     }
-    let Ok(st) = port.fetch_account_since(now_ms, init_fence).await else {
-        return InitialLegPrep::Done(PreparedLeg::Unavailable);
+    let Ok(st) = fences
+        .run(
+            port.spec().venue,
+            port.fetch_account_since(now_ms, init_fence),
+        )
+        .await
+    else {
+        return InitialLegPrep::Unsafe;
     };
-    if !st.is_authoritative {
-        return InitialLegPrep::Done(PreparedLeg::Unsafe);
-    }
-    if st.position_qty.is_zero() && st.open_orders_count == 0 {
-        return InitialLegPrep::Done(PreparedLeg::Ready(Decimal::ZERO));
-    }
-    // Once an unexpected live position or resting order was observed, never
-    // replace it with a locally flat position after a failed refresh.
-    InitialLegPrep::NeedsCancel {
-        unavailable: PreparedLeg::Unsafe,
+    if !st.is_authoritative || st.observed_at_ms != now_ms || now_ms == 0 {
+        InitialLegPrep::Unsafe
+    } else if st.position_qty.is_zero() && st.open_orders_count == 0 {
+        InitialLegPrep::Flat
+    } else {
+        InitialLegPrep::NeedsCancel(Some(st.position_qty))
     }
 }
 
@@ -119,70 +136,77 @@ async fn prep_both_legs_for_shutdown<P: VenuePort, H: VenuePort>(
     h_local_open: bool,
     now_ms: u64,
     prev_fence: Option<Instant>,
-) -> (PreparedLeg, PreparedLeg, Instant) {
+    fences: &SweepFences,
+) -> (Option<Decimal>, Option<Decimal>, Instant) {
+    use InitialLegPrep::{Flat, NeedsCancel, Unsafe};
+    let start = ShutdownBudget::mono_now();
     let init_fence = super::fresh_monotonic_fence(prev_fence);
-    let (p_init, h_init) = tokio::join!(
-        prep_leg_initial(primary, p_local_open, now_ms, init_fence),
-        prep_leg_initial(hedge, h_local_open, now_ms, init_fence),
+    let (p, h) = tokio::join!(
+        prep_leg_initial(primary, p_local_open, now_ms, init_fence, fences),
+        prep_leg_initial(hedge, h_local_open, now_ms, init_fence, fences),
     );
-    let (p_cancel, h_cancel) = tokio::join!(
-        async {
-            match p_init {
-                InitialLegPrep::Done(leg) => Ok(leg),
-                InitialLegPrep::NeedsCancel { unavailable } => {
-                    if primary.cancel_all().await.is_ok() {
-                        Err(unavailable)
-                    } else {
-                        Ok(unavailable)
-                    }
-                }
-            }
-        },
-        async {
-            match h_init {
-                InitialLegPrep::Done(leg) => Ok(leg),
-                InitialLegPrep::NeedsCancel { unavailable } => {
-                    if hedge.cancel_all().await.is_ok() {
-                        Err(unavailable)
-                    } else {
-                        Ok(unavailable)
-                    }
-                }
-            }
-        },
-    );
-    if p_cancel.is_ok() && h_cancel.is_ok() {
-        return (
-            p_cancel.ok().unwrap_or(PreparedLeg::Unavailable),
-            h_cancel.ok().unwrap_or(PreparedLeg::Unavailable),
-            init_fence,
-        );
+    if (p, h) == (Flat, Flat) {
+        return (Some(Decimal::ZERO), Some(Decimal::ZERO), init_fence);
     }
-    let post_fence = super::fresh_monotonic_fence(Some(init_fence));
-    let (p_final, h_final) = tokio::join!(
+    let (pc, hc) = tokio::join!(
         async {
-            match p_cancel {
-                Ok(leg) => leg,
-                Err(unavailable) => match primary.fetch_account_since(now_ms, post_fence).await {
-                    Ok(st) => PreparedLeg::checked(&st),
-                    Err(_) => unavailable,
-                },
-            }
+            !matches!(p, NeedsCancel(_))
+                || fences
+                    .run(primary.spec().venue, primary.cancel_all())
+                    .await
+                    .is_ok()
         },
         async {
-            match h_cancel {
-                Ok(leg) => leg,
-                Err(unavailable) => match hedge.fetch_account_since(now_ms, post_fence).await {
-                    Ok(st) => PreparedLeg::checked(&st),
-                    Err(_) => unavailable,
-                },
-            }
+            !matches!(h, NeedsCancel(_))
+                || fences
+                    .run(hedge.spec().venue, hedge.cancel_all())
+                    .await
+                    .is_ok()
         },
     );
-    (p_final, h_final, post_fence)
+    let post = super::fresh_monotonic_fence(Some(init_fence));
+    // Even a leg previously observed flat must be read after its peer's
+    // cancel. A cancel acknowledgement alone does not establish finality.
+    let ts = now_ms.saturating_add(
+        ShutdownBudget::mono_now()
+            .saturating_duration_since(start)
+            .as_millis() as u64,
+    );
+    // A failed peer must not prevent verifying an independently
+    // attempted cancellation. Never retry an unavailable or fenced leg.
+    let (pa, ha) = tokio::join!(
+        async {
+            ensure!(pc && p != Unsafe, "primary preparation failed");
+            fences
+                .run(primary.spec().venue, primary.fetch_account_since(ts, post))
+                .await
+        },
+        async {
+            ensure!(hc && h != Unsafe, "hedge preparation failed");
+            fences
+                .run(hedge.spec().venue, hedge.fetch_account_since(ts, post))
+                .await
+        },
+    );
+    let checked = |initial, result: Result<VenueAccountState>| {
+        let qty = checked_position(&result.ok()?, ts, ts)?;
+        // On a cold start the initial discovery is real evidence too.
+        // An unexplained change across cancellation is not an excess.
+        match initial {
+            Flat if !qty.is_zero() => None,
+            NeedsCancel(Some(prior)) if qty != prior => None,
+            Unsafe => None,
+            _ => Some(qty),
+        }
+    };
+    (checked(p, pa), checked(h, ha), post)
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub(crate) fn shutdown_dispatched(&self) -> bool {
+        self.shutdown_state.dispatched
+    }
+
     /// Gracefully flatten open non-halted live legs using ONE journaled `reduce_only` IOC order
     /// per leg before [`Self::verify_clean_shutdown`].
     ///
@@ -208,6 +232,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let h_local_open = !self.core.inv_hedge().is_zero();
         let start = ShutdownBudget::mono_now();
         let prev_fence = budget.last_fence;
+        let fences = SweepFences::for_preparation(budget);
         let prep = prep_both_legs_for_shutdown(
             &self.primary,
             &self.hedge,
@@ -215,15 +240,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             h_local_open,
             now_ms,
             prev_fence,
+            &fences,
         );
         if start >= budget.write_until {
             self.shutdown_state.unverified = true;
             self.halted = true;
             bail!("single pair shutdown prepare deadline");
         }
-        let Ok((p_prep, h_prep, prep_fence)) =
-            tokio::time::timeout_at(budget.write_until.into(), prep).await
-        else {
+        let prepared = tokio::time::timeout_at(budget.write_until.into(), prep).await;
+        // A stalled sibling must not erase the other leg's limit.
+        fences.apply(budget);
+        let Ok((p_prep, h_prep, prep_fence)) = prepared else {
             self.shutdown_state.unverified = true;
             self.halted = true;
             bail!("single pair shutdown prepare timeout");
@@ -234,7 +261,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .saturating_duration_since(start)
                 .as_millis() as u64,
         );
-        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget)
+        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget, false)
             .await
             .1
     }
@@ -264,17 +291,47 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         accts: &(Result<VenueAccountState>, Result<VenueAccountState>),
         budget: &mut ShutdownBudget,
     ) -> (bool, Result<()>) {
+        self.flatten_prepared_round(None, now_ms, now_ms, cancels, accts, budget)
+            .await
+    }
+
+    pub(crate) async fn flatten_prepared_round(
+        &mut self,
+        round_fence: Option<Instant>,
+        round_ms: u64,
+        now_ms: u64,
+        cancels: &(Result<usize>, Result<usize>),
+        accts: &(Result<VenueAccountState>, Result<VenueAccountState>),
+        budget: &mut ShutdownBudget,
+    ) -> (bool, Result<()>) {
         if self.cfg.dry_run || self.halted {
             return (false, Ok(()));
         }
-        let prep = |cancel: &Result<usize>, acct: &Result<VenueAccountState>| match acct {
-            Ok(st) if cancel.is_ok() => PreparedLeg::checked(st),
-            Ok(_) => PreparedLeg::Unsafe,
-            Err(_) => PreparedLeg::Unavailable,
+        budget.observe_initial_leg(self.cfg.primary.venue, &cancels.0, &accts.0);
+        budget.observe_initial_leg(self.cfg.hedge.venue, &cancels.1, &accts.1);
+        let prep = |cancel: &Result<usize>, acct: &Result<VenueAccountState>| {
+            cancel.as_ref().ok()?;
+            checked_position(acct.as_ref().ok()?, round_ms, now_ms)
         };
         let p_prep = prep(&cancels.0, &accts.0);
         let h_prep = prep(&cancels.1, &accts.1);
-        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget)
+        // Only the real post-cancel sweep can finish an interrupted held
+        // second read. No extra request or extension of the write window.
+        if let (Some(fence), (Ok(0), Ok(0)), (Ok(p), Ok(h))) = (round_fence, cancels, accts)
+            && p_prep.is_some()
+            && h_prep.is_some()
+            && !budget.is_rate_limited(self.cfg.primary.venue)
+            && !budget.is_rate_limited(self.cfg.hedge.venue)
+            && !self.shutdown_state.dispatched
+            && !self.shutdown_state.unverified
+            && !self.shutdown_state.journal_error
+            && ShutdownBudget::mono_now() < budget.write_until
+            && let Err(error) = self.finish_deferred_held_read(fence, round_ms, now_ms, *p, *h)
+        {
+            self.halted = true;
+            return (false, Err(error));
+        }
+        self.flatten_with_prepared_positions(now_ms, p_prep, h_prep, budget, true)
             .await
     }
 
@@ -333,6 +390,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             buy,
             qty,
             px: protective_unwind_price(&book, buy, slip)?,
+            source_ms: book.source_ms,
             valid_until_ms,
         }))
     }
@@ -340,20 +398,44 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     async fn flatten_with_prepared_positions(
         &mut self,
         now_ms: u64,
-        p_prep: PreparedLeg,
-        h_prep: PreparedLeg,
+        p_prep: Option<Decimal>,
+        h_prep: Option<Decimal>,
         budget: &mut ShutdownBudget,
+        prepared: bool,
     ) -> (bool, Result<()>) {
-        if matches!(p_prep, PreparedLeg::Unsafe) || matches!(h_prep, PreparedLeg::Unsafe) {
+        let (Some(p), Some(h)) = (p_prep, h_prep) else {
             self.halted = true;
             return (
                 false,
                 Err(anyhow::anyhow!(
-                    "shutdown cancel or account precondition failed"
+                    "shutdown requires two current authoritative positions, completed cancels and no open orders"
                 )),
             );
+        };
+        // A single runner can stop during a failed periodic read while
+        // continuously flat. This new fenced read completes only that
+        // read-only check. It cannot clear an imbalance, in-flight flag
+        // or journal intent. Final clean verification still has its own round.
+        if !prepared
+            && self.pending_reconcile_verification
+            && !self.pending_position_confirmation
+            && !self.core.in_flight()
+            && self.core.inv_primary().is_zero()
+            && self.core.inv_hedge().is_zero()
+            && p.is_zero()
+            && h.is_zero()
+            && self
+                .journal
+                .as_ref()
+                .is_some_and(|j| j.unresolved_count() == 0)
+        {
+            self.pending_reconcile_verification = false;
         }
-        let mut positions = [p_prep.position(), h_prep.position()];
+        if let Err(err) = self.check_shutdown_intents() {
+            self.halted = true;
+            return (false, Err(err));
+        }
+        let mut positions = [Some(p), Some(h)];
         let mut pass = StopPass {
             allowance: budget.begin_slot(),
             budget,
@@ -361,34 +443,54 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             start: ShutdownBudget::mono_now(),
             sent: false,
             paired: false,
+            allow_residual: prepared
+                && self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.unresolved_count() == 0),
             standby: std::time::Duration::ZERO,
         };
         let deadline = pass.budget.write_until;
         let result = if ShutdownBudget::mono_now() >= deadline {
             Err(anyhow::anyhow!("shutdown dispatch deadline"))
         } else {
-            tokio::time::timeout_at(
-                deadline.into(),
-                self.reduce_prepared(&mut positions, &mut pass),
-            )
+            tokio::time::timeout_at(deadline.into(), async {
+                let local = (self.core.inv_primary(), self.core.inv_hedge());
+                // Do not infer a new excess from a transient one-sided zero.
+                // A single-pair cold start has already performed initial
+                // discovery and a common post-cancel read.
+                let held = !local.0.is_zero() || !local.1.is_zero();
+                if (held || prepared && !(p + h).is_zero()) && local != (p, h) {
+                    self.pending_position_confirmation = true;
+                    ensure!(
+                        self.fresh_stop_positions(&mut pass).await? == (p, h),
+                        "shutdown position confirmation disagrees"
+                    );
+                    self.pending_position_confirmation = false;
+                }
+                self.reduce_prepared(&mut positions, &mut pass).await
+            })
             .await
             .unwrap_or_else(|_| {
                 // The in-flight future may already have crossed before_send. Never reuse its pre-write snapshot.
-                pass.sent = true;
+                // An interrupted inventory confirmation precedes any submit.
+                pass.sent = !self.pending_position_confirmation;
                 self.shutdown_state.unverified = true;
                 Err(anyhow::anyhow!("shutdown dispatch deadline"))
             })
         };
+        self.shutdown_state.dispatched |= pass.sent;
         if pass.sent && self.shutdown_state.unverified {
             pass.budget.leave_unresolved(pass.allowance + pass.standby);
         }
-        self.core.reconcile_positions(
-            positions[0].unwrap_or_else(|| self.core.inv_primary()),
-            positions[1].unwrap_or_else(|| self.core.inv_hedge()),
-            0,
-            0,
-            pass.now(),
-        );
+        // Preserve the last confirmed quantities even if an IOC loses its
+        // receipt. Only proven deltas update positions. This is not a
+        // clean-shutdown proof and cannot clear a pending journal intent.
+        if !self.has_pending_position_confirmation()
+            && let [Some(p), Some(h)] = positions
+        {
+            self.core.reconcile_positions(p, h, 0, 0, pass.now());
+        }
         if result.is_err() {
             self.halted = true;
         }
@@ -401,6 +503,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             qty,
             px,
             valid_until_ms,
+            ..
         } = plan;
         let px = self
             .quantize_leg_limit_price(leg, px, buy)
@@ -431,6 +534,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         positions: &mut [Option<Decimal>; 2],
         pass: &mut StopPass<'_>,
     ) -> Result<(bool, bool)> {
+        // Covers excess-only, unmatched positions and a sibling book read
+        // that fenced the same family after both quotes were requested.
+        ensure!(
+            !pass.budget.write_fenced(self.leg_spec(leg).venue),
+            "shutdown reduction venue fenced"
+        );
         let idx = usize::from(leg == LegRole::Hedge);
         let order = self.checked_stop_plan(
             leg,
@@ -469,6 +578,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if target.is_zero() {
             return Ok(());
         }
+        ensure!(
+            !pass.budget.write_fenced(self.leg_spec(leg).venue),
+            "shutdown excess venue fenced"
+        );
         let book = match leg {
             LegRole::Primary => fetch_shutdown_book(&self.primary, pass.now()).await,
             LegRole::Hedge => fetch_shutdown_book(&self.hedge, pass.now()).await,
@@ -521,16 +634,35 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.reduce_excess_only(p, h, positions, pass, slip).await?;
                 return Err(err);
             }
-            let now = pass.now_ms;
-            let (pb, hb) = tokio::join!(
-                fetch_shutdown_book(&self.primary, now),
-                fetch_shutdown_book(&self.hedge, now)
-            );
+            if let super::pool::PoolAdmission::Full = self.check_stop_pool((p, h), pass).await? {
+                // With a confirmed full pool and no intervening wait, preserve
+                // only the existing healthy-leg excess reduction. Never use a
+                // failed post-wait inventory comparison to size this order.
+                let excess_venue = if p.abs() > h.abs() {
+                    self.cfg.primary.venue
+                } else {
+                    self.cfg.hedge.venue
+                };
+                if !pass.budget.is_rate_limited(excess_venue) {
+                    self.reduce_excess_only(p, h, positions, pass, slip).await?;
+                }
+                bail!("shutdown order pool unavailable")
+            }
+            let now = pass.now();
+            // A sibling stalled until the write deadline must not discard
+            // an already received 429 before the final sweep chooses its mode.
+            let (pb, hb) = SweepFences::read_pair(
+                self.cfg.primary.venue,
+                self.cfg.hedge.venue,
+                paired_book(&self.primary, now, pass.budget.write_until),
+                paired_book(&self.hedge, now, pass.budget.write_until),
+            )
+            .await;
             let pp = self.plan_shutdown_leg(LegRole::Primary, p, p.abs(), pb, slip, pass);
             let hp = self.plan_shutdown_leg(LegRole::Hedge, h, h.abs(), hb, slip, pass);
             let primary_ready = matches!(pp, Ok(Some(_)));
             match (pp, hp) {
-                (Ok(Some(mut primary)), Ok(Some(mut hedge))) => {
+                (Ok(Some(primary)), Ok(Some(hedge))) => {
                     if let Err(err) = pass
                         .budget
                         .admit_pair(self.cfg.primary.venue, self.cfg.hedge.venue)
@@ -544,57 +676,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                             .await?;
                         return Err(err);
                     }
-                    // Reject a known impossible hedge before taking down the primary.
-                    self.checked_stop_plan(LegRole::Hedge, h, hedge)?;
-                    primary.valid_until_ms = primary.valid_until_ms.min(hedge.valid_until_ms);
-                    pass.reserve_pair();
-                    let (full, recovered) = self
-                        .send_reduction(LegRole::Primary, primary, positions, pass)
-                        .await?;
-                    let rem = positions[0].context("missing primary position")?;
-                    // Keep the legacy full-fill dust rule only for synchronous, certain fills.
-                    // A recovered fill always uses the exact verified remaining quantity.
-                    let against = if !recovered && full && rem.abs() < self.cfg.primary.step_size {
-                        Decimal::ZERO
-                    } else {
-                        rem
-                    };
-                    let target = safe_single_leg_flatten_qty(h, against).min(hedge.qty);
-                    if !target.is_zero() {
-                        pass.start_hedge();
-                        if recovered || pass.now() > hedge.valid_until_ms {
-                            let now = pass.now();
-                            let book = pass
-                                .budget
-                                .probe(
-                                    &mut pass.allowance,
-                                    Reads::reprice(self.cfg.hedge.venue)?,
-                                    fetch_shutdown_book(&self.hedge, now),
-                                )
-                                .await?;
-                            hedge = self
-                                .plan_shutdown_leg(LegRole::Hedge, h, target, Ok(book), slip, pass)?
-                                .context("missing refreshed shutdown hedge plan")?;
-                        } else {
-                            hedge.qty = quantize_step_qty(target, self.cfg.hedge.step_size)?;
-                            ensure!(
-                                hedge.qty > Decimal::ZERO,
-                                "hedge excess below reduction step"
-                            );
-                        }
-                        let (h_full, _) = self
-                            .send_reduction(LegRole::Hedge, hedge, positions, pass)
-                            .await?;
-                        ensure!(h_full, "hedge shutdown flatten incomplete");
-                    }
-                    ensure!(full, "primary shutdown flatten incomplete");
-                    if recovered {
-                        ensure!(
-                            positions.iter().all(|x| x == &Some(Decimal::ZERO)),
-                            "verified shutdown residual"
-                        );
-                    }
-                    return Ok(());
+                    return self
+                        .reduce_matched(primary, hedge, positions, pass, slip)
+                        .await;
                 }
                 (Ok(Some(plan)), _) | (_, Ok(Some(plan))) => {
                     let (leg, pos, other) = if primary_ready {
@@ -609,35 +693,26 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 _ => bail!("both shutdown plans unavailable"),
             }
         }
-        let mut failed = positions.iter().any(Option::is_none);
-        for (i, leg) in [LegRole::Primary, LegRole::Hedge].into_iter().enumerate() {
-            let Some(pos) = positions[i] else { continue };
-            let qty = if positions[1 - i].is_some() {
-                pos.abs()
-            } else {
-                // An unexpected position on the readable side means the local
-                // inventory is not usable evidence for the unavailable side.
-                let (local, opposite) = if i == 0 {
-                    (self.core.inv_primary(), self.core.inv_hedge())
-                } else {
-                    (self.core.inv_hedge(), self.core.inv_primary())
-                };
-                ensure!(
-                    pos == local,
-                    "shutdown positions changed during venue outage"
-                );
-                safe_single_leg_flatten_qty(pos, opposite)
-            };
+        let [Some(p), Some(h)] = *positions else {
+            bail!("missing shutdown positions")
+        };
+        let mut failed = false;
+        for (leg, pos) in [(LegRole::Primary, p), (LegRole::Hedge, h)] {
+            let qty = pos.abs();
             if qty.is_zero() {
                 continue;
+            }
+            if pass.budget.write_fenced(self.leg_spec(leg).venue) {
+                failed = true;
+                continue;
+            }
+            if pos.abs() < self.leg_spec(leg).step_size {
+                bail!("nonzero residual below reduction step");
             }
             let book = match leg {
                 LegRole::Primary => fetch_shutdown_book(&self.primary, pass.now()).await,
                 LegRole::Hedge => fetch_shutdown_book(&self.hedge, pass.now()).await,
             };
-            if pos.abs() < self.leg_spec(leg).step_size {
-                bail!("nonzero residual below reduction step");
-            }
             let Ok(Some(plan)) = self.plan_shutdown_leg(leg, pos, qty, book, slip, pass) else {
                 failed = true;
                 continue;

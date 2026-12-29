@@ -21,8 +21,7 @@ use crate::order_budget::{ARCUS_IP_WEIGHT_ACCOUNT, ARCUS_IP_WEIGHT_POSITIONS, Or
 use crate::runtime::app_harness::clock_to_monotonic_instant;
 use crate::runtime::live_dispatch::{
     RelativeMonotonicClock, TypestateDraftParams, build_and_reserve_intent, decimal_to_price_ticks,
-    decimal_to_size_lots, dispatch_journaled_with_transport_outcome_async, price_ticks_to_decimal,
-    size_lots_to_decimal,
+    decimal_to_size_lots, price_ticks_to_decimal, size_lots_to_decimal,
 };
 use crate::strategy::arcus_rh_turnover::{
     ARCUS_JOURNAL_VENUE, ArcusRhTurnoverConfig, BookStepActions, HaltReason,
@@ -505,25 +504,16 @@ pub(crate) async fn dispatch_step_actions_with_ref_px<C: Clock + 'static>(
                 else {
                     continue;
                 };
-                let mut trace = LatencyTrace::new();
-                let t_dec = tctx.clock.now_monotonic_ns();
-                trace.set_strategy_decision(t_dec);
-                trace.set_risk_admitted(t_dec);
                 rt.arcus_budget.record_cancel_order();
-                let outcome = if let Some(oid) = ord.order_id.as_deref() {
-                    tctx.api.arcus_cancel_by_order_id(oid).await
-                } else {
-                    tctx.api.arcus_cancel_by_client_id(&ord.client_id).await
-                };
-                // Rate-limit and not-found classifications can also come from local error text.
-                if matches!(
-                    outcome,
-                    crate::strategy::arcus_rh_turnover::CancelRpcOutcome::Accepted202
-                        | crate::strategy::arcus_rh_turnover::CancelRpcOutcome::GatewayTerminal { .. }
-                ) {
-                    trace.set_venue_ack(tctx.clock.now_monotonic_ns());
-                }
-                rt.gateway.record_stage_trace(&trace);
+                let outcome = super::dispatch_arcus_cancel(
+                    tctx.cfg.ws_first_execution,
+                    &mut rt.gateway,
+                    tctx.api,
+                    &ord.client_id,
+                    ord.order_id.as_deref(),
+                    tctx.clock,
+                )
+                .await;
                 handle_cancel_rpc_outcome(
                     order_seq,
                     outcome,
@@ -705,17 +695,19 @@ pub(crate) async fn dispatch_step_actions_with_ref_px<C: Clock + 'static>(
                     qty: exec_qty_f64,
                     now_ms: journal_ms,
                 });
-                let mut trace = LatencyTrace::new();
-                trace.set_strategy_decision(t_dec);
-                trace.set_risk_admitted(t_dec);
                 rt.arcus_budget.record_order_write();
-                let (dispatched, dispatch_res) = dispatch_journaled_with_transport_outcome_async(
+                let (dispatched, dispatch_res) = super::dispatch_arcus_alo(
+                    tctx.cfg.ws_first_execution,
+                    &mut rt.gateway,
+                    tctx.api,
                     journaled,
-                    Some(&rt.gateway),
-                    &mut trace,
+                    side,
+                    exec_qty_dec,
+                    exec_px_dec,
+                    is_reducing,
+                    &cid,
+                    t_dec,
                     tctx.clock,
-                    tctx.api
-                        .arcus_place_alo(side, exec_qty_dec, exec_px_dec, is_reducing, &cid),
                 )
                 .await;
                 match dispatch_res {

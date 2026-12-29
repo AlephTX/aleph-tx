@@ -1,12 +1,8 @@
 //! Live [`VenuePort`] backed by Arcus REST/Ed25519 + optional SHM fast book.
-//!
-//! Mirrors [`super::hl::HyperliquidLivePort`] process-wide sharing invariants:
-//! - Shares ONE [`ArcusTrading`] instance (and its monotonic `last_timestamp: AtomicU64` + TLS
-//!   keep-alive pool) per `(account_address, account_index, signer_key_digest)`.
-//! - Caches `/v1/markets` for `60 s` so `N`-slot portfolio startup calls `/v1/markets` once.
-//! - Caches account summary, positions, and complete open orders for `1.5 s` per
-//!   `(account_address, account_index)` and invalidates before & after every order submission or
-//!   cancel, reducing `N`-slot periodic reconciliation from `3 * N` REST calls to `3`.
+//! Shares one [`ArcusTrading`] clock and connection pool per address, account index
+//! and signer digest. Caches markets for 60 s, and account, positions and complete
+//! open orders for 1.5 s per address and index. Orders and cancels invalidate that
+//! cache before and after transmission. Verification reads use separate fences.
 
 use super::super::adapters::ShmBookPort;
 use super::super::{
@@ -115,25 +111,9 @@ async fn cached_arcus_account_snap(
         .await
 }
 
-async fn read_open_counts(
-    info: &ArcusInfo,
-    account: &ArcusAccount,
-) -> Result<BTreeMap<u16, usize>> {
-    let window = HistoryWindow {
-        limit: Some(ARCUS_OPEN_ORDERS_PAGE_LIMIT),
-        ..HistoryWindow::default()
-    };
-    let orders = info.open_orders_scoped(account, &window, None).await?;
-    ensure!(
-        orders.len() < usize::from(ARCUS_OPEN_ORDERS_PAGE_LIMIT),
-        "Arcus open orders page reached its limit; order absence is unverified"
-    );
-    let mut counts = BTreeMap::new();
-    for order in orders {
-        *counts.entry(order.market_id).or_insert(0) += 1;
-    }
-    Ok(counts)
-}
+#[path = "venue_port_live_arcus_projection.rs"]
+mod projection;
+use projection::read_open_counts;
 
 async fn read_arcus_account_snap(
     info: &ArcusInfo,
@@ -188,6 +168,8 @@ pub struct ArcusLivePort {
     market: ArcusMarket,
     shm: Option<ShmBookPort>,
     max_shm_age_ms: u64,
+    conflicts: std::sync::Mutex<lineage::Conflicts>,
+    passive_witness: Option<Arc<passive_ws::ArcusPassiveWsWitness>>,
 }
 
 impl ArcusLivePort {
@@ -283,6 +265,7 @@ impl ArcusLivePort {
         {
             spec.min_order_notional_usd = spec.min_order_notional_usd.max(min_ntl);
         }
+        let passive_witness = terminal::maybe_spawn_passive_witness(env, addr, idx, require_signer);
         Ok(Self {
             spec,
             info,
@@ -292,6 +275,8 @@ impl ArcusLivePort {
             market,
             shm,
             max_shm_age_ms,
+            conflicts: Default::default(),
+            passive_witness,
         })
     }
 
@@ -323,6 +308,8 @@ impl ArcusLivePort {
             market_id == u32::from(self.market.market_id),
             "Arcus recovery market mismatch"
         );
+        let cid = req.client_order_id.as_str();
+        ensure!(self.lineage_clear(oid, Some(cid)), lineage::CONFLICT);
         let (order, can_prove_absence) = if let Some(id) = oid {
             (
                 self.info
@@ -347,21 +334,35 @@ impl ArcusLivePort {
                 return Ok(RecoveryLookup::Inconclusive);
             };
             let all_rows_have_client_id = rows.iter().all(|o| o.client_id.is_some());
-            let mut matches = rows
+            let matches = rows
                 .into_iter()
                 .filter(|o| o.client_id.as_deref() == Some(&req.client_order_id));
-            let first = matches.next();
-            ensure!(matches.next().is_none(), "ambiguous Arcus recovery id");
+            let mut first = None;
+            for row in matches {
+                ensure!(self.observe_order(&row, cid), lineage::CONFLICT);
+                ensure!(first.is_none(), "ambiguous Arcus recovery id");
+                first = Some(row);
+            }
             (first, all_rows_have_client_id)
         };
+        ensure!(self.lineage_clear(oid, Some(cid)), lineage::CONFLICT);
         let Some(order) = order else {
             // Only the operator attestation path may use a complete negative IOC lookup.
-            return Ok(if can_prove_absence && req.tif == OrderTimeInForce::Ioc {
-                RecoveryLookup::NotFound
-            } else {
-                RecoveryLookup::Inconclusive
-            });
+            return Ok(
+                if can_prove_absence
+                    && req.tif == OrderTimeInForce::Ioc
+                    && self
+                        .passive_witness
+                        .as_ref()
+                        .is_none_or(|w| w.permits_negative_lookup(self.market.market_id, cid))
+                {
+                    RecoveryLookup::NotFound
+                } else {
+                    RecoveryLookup::Inconclusive
+                },
+            );
         };
+        ensure!(self.observe_order(&order, cid), lineage::CONFLICT);
         let side = if req.is_buy {
             ArcusSide::Buy
         } else {
@@ -374,239 +375,45 @@ impl ArcusLivePort {
                 && order.price == req.limit_price,
             "Arcus recovery request mismatch"
         );
-        Ok(
-            classify_arcus_order_lookup(&order, &req.client_order_id, oid, self.market.market_id)?
-                .map_or(RecoveryLookup::Inconclusive, RecoveryLookup::Terminal),
-        )
+        Ok(self
+            .verified_terminal(classify_arcus_order_lookup(
+                &order,
+                &req.client_order_id,
+                oid,
+                self.market.market_id,
+            )?)?
+            .map_or(RecoveryLookup::Inconclusive, RecoveryLookup::Terminal))
     }
 
     pub fn market_id(&self) -> u16 {
         self.market.market_id
     }
 
-    #[cfg(test)]
-    pub(super) fn for_test(
-        spec: VenueMarketSpec,
-        info: ArcusInfo,
-        trading: Option<Arc<ArcusTrading>>,
-        account: ArcusAccount,
-    ) -> Self {
-        let cache_key = (account.address().to_ascii_lowercase(), account.index());
-        let market = serde_json::from_value(serde_json::json!({
-            "marketId": 53, "marketDisplayName": spec.market, "status": "ONLINE",
-            "type": "PERPETUAL", "baseAsset": "TEST", "quoteAsset": "USD",
-            "tickSize": "0.01", "stepSize": "0.01", "minOrderSize": "0.01",
-            "maxOrderSize": "10", "minOrderNotional": "1"
-        }))
-        .unwrap();
-        Self {
-            spec,
-            info,
-            trading,
-            account,
-            cache_key,
-            market,
-            shm: None,
-            max_shm_age_ms: 0,
-        }
-    }
-
     pub fn has_signer(&self) -> bool {
         self.trading.is_some()
-    }
-
-    async fn submit_with_journal_inner(
-        &self,
-        req: &VenueOrderReq,
-        before_send: &mut super::super::BeforeSend<'_>,
-        urgent: bool,
-    ) -> Result<VenueOrderResult> {
-        let trading = self
-            .trading
-            .as_ref()
-            .context("ArcusLivePort is read-only (no ARCUS_API_PRIVATE_KEY configured)")?;
-        let Ok(px) = quantize_price_for_ticks(
-            req.limit_price,
-            self.market.tick_size,
-            &self.market.tick_tiers,
-            req.is_buy,
-        ) else {
-            return Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some("arcus_local_price_quantize_failed".to_owned()),
-            });
-        };
-        let qty = quantize_qty_for_step(req.qty, self.market.step_size);
-        if qty <= Decimal::ZERO {
-            return Ok(VenueOrderResult {
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: None,
-                status: VenueOrderStatus::Rejected,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: None,
-                reason: Some("quantized_qty_zero".to_owned()),
-            });
-        }
-        let tif = match req.tif {
-            OrderTimeInForce::Ioc => ArcusTif::Ioc,
-            OrderTimeInForce::PostOnly => ArcusTif::Alo,
-            OrderTimeInForce::Gtc => ArcusTif::Gtt,
-        };
-        let order = ArcusLimitOrder {
-            side: if req.is_buy {
-                ArcusSide::Buy
-            } else {
-                ArcusSide::Sell
-            },
-            quantity: qty,
-            price: px,
-            time_in_force: tif,
-            reduce_only: req.reduce_only,
-            client_id: &req.client_order_id,
-        };
-        invalidate_arcus_account_cache(&self.cache_key).await;
-        // A local signing failure cannot have reached the engine. Never infer
-        // non-delivery from the text of an error after submit_limit begins.
-        let prepared = match trading.prepare_limit(&self.market, order) {
-            Ok(p) => p,
-            Err(_) => {
-                tracing::warn!("arcus local prepare_limit rejected");
-                return Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: None,
-                    status: VenueOrderStatus::Rejected,
-                    filled_qty: Decimal::ZERO,
-                    avg_fill_price: None,
-                    reason: Some("arcus_local_prepare_failed".to_owned()),
-                });
-            }
-        };
-        let wire = VenueOrderReq {
-            qty,
-            limit_price: px,
-            ..req.clone()
-        };
-        before_send(&wire, Some(u32::from(self.market.market_id)))?;
-        let place_res = trading.submit_limit(prepared).await;
-        invalidate_arcus_account_cache(&self.cache_key).await;
-        match place_res {
-            Ok(receipt) => {
-                if let Some(oid) = receipt.order_id.as_deref() {
-                    match vwap::poll_arcus_order_receipt_with_budget(
-                        &self.info,
-                        &self.account,
-                        req,
-                        oid,
-                        self.market.market_id,
-                        qty,
-                        px,
-                        &vwap::ARCUS_RECEIPT_POLL_BACKOFF_MS,
-                        vwap::ARCUS_RECEIPT_POLL_TOTAL_BUDGET,
-                    )
-                    .await
-                    {
-                        vwap::ArcusReceiptPollOutcome::Terminal(status, filled) => {
-                            // Only poll `/v1/fills` synchronously once the position is already
-                            // fully hedged (non-urgent complete fill); urgent or partial fills
-                            // return immediately so hedging / orphan unwind / ADL never stalls.
-                            let avg_fill_price = if !urgent && status == VenueOrderStatus::Filled {
-                                self.resolve_fill_vwap(oid, filled).await
-                            } else {
-                                None
-                            };
-                            return Ok(VenueOrderResult {
-                                client_order_id: req.client_order_id.clone(),
-                                exchange_order_id: Some(oid.to_owned()),
-                                status,
-                                filled_qty: filled,
-                                avg_fill_price,
-                                reason: receipt
-                                    .rejection_reason
-                                    .map(|_| "arcus_rejected".to_owned()),
-                            });
-                        }
-                        vwap::ArcusReceiptPollOutcome::Resting => {
-                            return Ok(VenueOrderResult {
-                                client_order_id: req.client_order_id.clone(),
-                                exchange_order_id: Some(oid.to_owned()),
-                                status: VenueOrderStatus::Resting,
-                                filled_qty: Decimal::ZERO,
-                                avg_fill_price: None,
-                                reason: None,
-                            });
-                        }
-                        vwap::ArcusReceiptPollOutcome::Uncertain(reason) => {
-                            return Ok(VenueOrderResult {
-                                client_order_id: req.client_order_id.clone(),
-                                exchange_order_id: Some(oid.to_owned()),
-                                status: VenueOrderStatus::UncertainTimeout,
-                                filled_qty: Decimal::ZERO,
-                                avg_fill_price: None,
-                                reason: Some(reason.to_owned()),
-                            });
-                        }
-                    }
-                }
-                Ok(VenueOrderResult {
-                    client_order_id: req.client_order_id.clone(),
-                    exchange_order_id: receipt.order_id,
-                    status: VenueOrderStatus::UncertainTimeout,
-                    filled_qty: Decimal::ZERO,
-                    avg_fill_price: None,
-                    reason: Some("arcus_receipt_requires_reconcile".to_owned()),
-                })
-            }
-            Err(err) => Ok(classify_arcus_submit_err(&req.client_order_id, err)),
-        }
-    }
-
-    async fn query_order_terminal_inner(
-        &self,
-        client_order_id: &str,
-        exchange_order_id: Option<&str>,
-        resolve_vwap: bool,
-    ) -> Result<Option<VenueOrderResult>> {
-        let oid = exchange_order_id
-            .filter(|s| !s.trim().is_empty())
-            .context("Arcus order terminal lookup requires exchange order ID")?;
-        let Some(ord) = self
-            .info
-            .order(&self.account, oid)
-            .await
-            .map_err(arcus_private_error)?
-        else {
-            return Ok(None);
-        };
-        let mut res =
-            classify_arcus_order_lookup(&ord, client_order_id, Some(oid), self.market.market_id)?;
-        if resolve_vwap
-            && let Some(ref mut term) = res
-            && term.filled_qty > Decimal::ZERO
-            && term.avg_fill_price.is_none()
-        {
-            term.avg_fill_price = self.resolve_fill_vwap(oid, term.filled_qty).await;
-        }
-        Ok(res)
-    }
-
-    async fn resolve_fill_vwap(&self, order_id: &str, filled_qty: Decimal) -> Option<Decimal> {
-        vwap::resolve_fill_vwap(
-            &self.info,
-            &self.account,
-            self.market.market_id,
-            order_id,
-            filled_qty,
-        )
-        .await
     }
 }
 
 #[async_trait]
 impl VenuePort for ArcusLivePort {
+    fn requires_shutdown_journal(&self) -> bool {
+        true
+    }
+
+    async fn shutdown_order_pool(&self) -> Result<Option<super::super::ShutdownOrderPool>> {
+        let pool = self
+            .info
+            .rate_limit_once(self.account.address(), u32::from(self.account.index()))
+            .await
+            .map_err(arcus_private_error)?
+            .order;
+        Ok(Some(super::super::ShutdownOrderPool {
+            used: pool.charged_usage(),
+            cap: pool.cap,
+            next_available_ms: pool.next_available_ms,
+        }))
+    }
+
     fn spec(&self) -> &VenueMarketSpec {
         &self.spec
     }
@@ -689,6 +496,33 @@ impl VenuePort for ArcusLivePort {
         self.cancel_market(Some((now_ms, min_fresh_at))).await
     }
 
+    async fn shutdown_open_orders_absent_since(
+        &self,
+        now_ms: u64,
+        min_fresh_at: Instant,
+    ) -> Result<usize> {
+        let (_, counts) = CANCEL_ORDERS
+            .read(
+                self.cache_key.clone(),
+                now_ms,
+                min_fresh_at,
+                read_open_counts(&self.info, &self.account),
+            )
+            .await?;
+        ensure!(
+            counts.get(&self.market.market_id).copied().unwrap_or(0) == 0,
+            "open Arcus orders on a fenced market"
+        );
+        Ok(0)
+    }
+
+    fn shutdown_observed_position(
+        &self,
+        window: super::super::ShutdownObservationWindow,
+    ) -> Option<Decimal> {
+        self.observed_position_only(window)
+    }
+
     fn price_tick_at(&self, price: Decimal) -> Option<Decimal> {
         effective_tick_size_at(price, self.market.tick_size, &self.market.tick_tiers).ok()
     }
@@ -715,6 +549,35 @@ impl VenuePort for ArcusLivePort {
         self.shm
             .as_ref()?
             .try_read_fresh(now_ms, Some(self.max_shm_age_ms))
+    }
+
+    fn has_fast_terminal_feed(&self) -> bool {
+        self.has_fast_terminal_feed_inner()
+    }
+
+    fn try_poll_order_terminal_fast(
+        &self,
+        client_order_id: &str,
+        exchange_order_id: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        self.poll_arcus_order_terminal_fast(client_order_id, exchange_order_id, false)
+    }
+
+    fn try_poll_passive_terminal_fast(
+        &self,
+        req: &VenueOrderReq,
+        exchange_order_id: Option<&str>,
+    ) -> Option<VenueOrderResult> {
+        self.poll_arcus_passive_terminal_fast(req, exchange_order_id)
+    }
+
+    async fn query_passive_terminal_urgent(
+        &self,
+        req: &VenueOrderReq,
+        exchange_order_id: Option<&str>,
+    ) -> Result<Option<VenueOrderResult>> {
+        self.query_arcus_passive_terminal_urgent(req, exchange_order_id)
+            .await
     }
 
     async fn cancel_order(
@@ -779,7 +642,43 @@ impl VenuePort for ArcusLivePort {
     ) -> Option<Decimal> {
         self.resolve_fill_vwap(order_id, filled_qty).await
     }
+
+    fn supports_passive_dms(&self) -> bool {
+        self.trading.is_some()
+    }
+
+    async fn ensure_passive_dms_armed(&self, _now_ms: u64) -> Result<()> {
+        let trading = self
+            .trading
+            .as_ref()
+            .context("ArcusLivePort is read-only")?;
+        super::dms::ensure_arcus_passive_dms_armed(&self.account, trading).await
+    }
+
+    async fn disarm_passive_dms_after_clean_shutdown(
+        &self,
+        clean_flat_verified: bool,
+    ) -> Result<()> {
+        let Some(trading) = self.trading.as_ref() else {
+            return Ok(());
+        };
+        super::dms::disarm_arcus_passive_dms_after_clean_shutdown(
+            &self.account,
+            trading,
+            clean_flat_verified,
+        )
+        .await
+    }
 }
+
+#[path = "venue_port_live_arcus_lineage.rs"]
+mod lineage;
+
+#[path = "venue_port_live_arcus_passive_ws.rs"]
+pub mod passive_ws;
+
+#[path = "venue_port_live_arcus_terminal.rs"]
+mod terminal;
 
 #[path = "venue_port_live_arcus_vwap.rs"]
 mod vwap;
@@ -791,3 +690,6 @@ mod verification_tests;
 #[cfg(test)]
 #[path = "venue_port_live_arcus_vwap_tests.rs"]
 mod vwap_tests;
+
+#[path = "venue_port_live_arcus_submit.rs"]
+mod submit;

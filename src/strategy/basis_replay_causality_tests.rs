@@ -3,6 +3,10 @@ use crate::strategy::basis_core::{BasisSessionBandParams, BasisSessionBandsConfi
 use crate::strategy::track02_allocator::EdgePerQuotaConfig;
 #[path = "basis_replay_decision_clock_tests.rs"]
 mod decision_clock_tests;
+#[path = "basis_replay_pair_differential_tests.rs"]
+mod pair_differential;
+#[path = "basis_replay_pair_path_tests.rs"]
+mod pair_path;
 
 fn dec(s: &str) -> Decimal {
     s.parse().unwrap()
@@ -165,10 +169,8 @@ fn same_kernel_leg1_terminal_feeds_delayed_hedge_book_into_leg2_repricing() {
     cfg.execution_latency.hedge_order_delay_ms = 0;
     cfg.core.slippage_bps = 5.0;
 
-    // t=1000: both visible and delayed hedge bid = 100.20 -> Leg1 buys at 100.00 (`exec=1020`).
-    // t=1020: raw hedge jumps to 101.00, while 50ms-delayed hedge is STILL 100.20 (from t=970/1000)!
-    // If leg1_terminal leaks raw hedge 101.00, leg2 limit = 101*(1-5bp) -> fills at 101.00!
-    // If leg1_terminal feeds delayed hedge 100.20, leg2 limit = 100.20*(1-5bp)=100.1499 and FAILS against raw 100.00/101.00 when raw bid drops to 99.50!
+    // At t=1020 the hedge bid falls to 99.80. The 50 ms feed delay leaves
+    // 100.20 as the last visible bid when the first order completes.
     let frames = vec![
         mk_frame(1_000, "99.99", "100.00", "100.20", "100.21"),
         mk_frame(1_020, "99.99", "100.00", "99.80", "99.81"),

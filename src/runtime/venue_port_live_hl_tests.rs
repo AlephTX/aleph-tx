@@ -296,6 +296,19 @@ async fn pair_basis_hl_vault_reads_cancel_and_entry_checks_use_one_account() {
     assert_eq!(*calls.lock().unwrap(), ["openOrders"]);
     calls.lock().unwrap().clear();
     let fence = Instant::now();
+    assert_eq!(
+        master_port
+            .shutdown_open_orders_absent_since(3, fence)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        port.shutdown_open_orders_absent_since(3, fence)
+            .await
+            .is_err()
+    );
+    assert_eq!(*calls.lock().unwrap(), ["openOrders", "openOrders"]);
     let empty_slots = (0..34).map(|_| master_port.cancel_all_since(3, fence));
     for result in futures::future::join_all(empty_slots).await {
         assert_eq!(result.unwrap(), 0);
@@ -504,6 +517,176 @@ mod recovery {
             "order":{"coin":"xyz:TEST","oid":42,"cloid":derive_hl_cloid(CID),
                 "side":"B","limitPx":"10","origSz":"2","sz":"0","timestamp":1}
         }})
+    }
+
+    async fn cached_order(reply: &Value) -> SharedHlPrivateWs {
+        use crate::exchanges::hyperliquid::HyperliquidPrivateWsEvent as Event;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let cache = SharedHlPrivateWs::from_rx_for_test(rx, "xyz:TEST");
+        tx.send(Event::Ready {
+            connection_epoch: 1,
+        })
+        .await
+        .unwrap();
+        tx.send(Event::OrderUpdate {
+            connection_epoch: 1,
+            is_snapshot: false,
+            orders: vec![serde_json::from_value(reply["order"].clone()).unwrap()],
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let cloid = derive_hl_cloid(CID);
+            while cache.lookup_order(&cloid, 42).is_none() {
+                cache.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cache.is_ready());
+        cache
+    }
+
+    #[tokio::test]
+    async fn pair_basis_hl_passive_cache_and_rest_bind_the_same_wire_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut req = request(OrderTimeInForce::PostOnly);
+        // Three size decimals give a 0.001 price grid at this price.
+        req.limit_price = Decimal::new(100009, 4);
+        let reply = Arc::new(StdMutex::new(filled()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut hl = port({
+            let reply = reply.clone();
+            let hits = hits.clone();
+            move |oid| {
+                assert_eq!(oid, derive_hl_cloid(CID));
+                hits.fetch_add(1, Ordering::Relaxed);
+                reply.lock().unwrap().clone()
+            }
+        })
+        .await;
+        let mut good = filled();
+        good["order"]["status"] = json!("canceled");
+        good["order"]["order"]["sz"] = json!("1");
+        for (field, value) in [
+            ("side", json!("A")),
+            ("limitPx", json!("10.0009")),
+            ("limitPx", json!("10.001")),
+            ("origSz", json!("1.5")),
+            ("origSz", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad["order"]["order"][field] = value;
+            *reply.lock().unwrap() = bad.clone();
+            hl.private_ws = Some(cached_order(&bad).await);
+            let adapter = LiveVenuePort::Hyperliquid(hl);
+            let before = hits.load(Ordering::Relaxed);
+            assert!(
+                adapter
+                    .try_poll_passive_terminal_fast(&req, Some("42"))
+                    .is_none()
+            );
+            assert_eq!(hits.load(Ordering::Relaxed), before);
+            assert!(
+                adapter
+                    .query_passive_terminal_urgent(&req, Some("42"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(hits.load(Ordering::Relaxed), before + 1);
+
+            // A later matching response is usable even while the inconsistent frame is cached.
+            *reply.lock().unwrap() = good.clone();
+            let terminal = adapter
+                .query_passive_terminal_urgent(&req, Some("42"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hits.load(Ordering::Relaxed), before + 2);
+            assert_eq!(terminal.status, VenueOrderStatus::PartialFill);
+            assert_eq!(terminal.filled_qty, Decimal::ONE);
+            assert_eq!(terminal.avg_fill_price, Some(Decimal::TEN));
+            let LiveVenuePort::Hyperliquid(inner) = adapter else {
+                unreachable!()
+            };
+            hl = inner;
+        }
+        // Verify the opposite rounding direction and no REST fallback for a valid cache.
+        req.is_buy = false;
+        good["order"]["order"]["side"] = json!("A");
+        good["order"]["order"]["limitPx"] = json!("10.001");
+        hl.private_ws = Some(cached_order(&good).await);
+        let adapter = LiveVenuePort::Hyperliquid(hl);
+        let before = hits.load(Ordering::Relaxed);
+        let fast = adapter
+            .try_poll_passive_terminal_fast(&req, Some("42"))
+            .unwrap();
+        assert_eq!(fast.avg_fill_price, Some(Decimal::new(10001, 3)));
+        assert_eq!(
+            adapter
+                .query_passive_terminal_urgent(&req, Some("42"))
+                .await
+                .unwrap(),
+            Some(fast)
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), before);
+    }
+
+    #[tokio::test]
+    async fn pair_basis_hl_passive_oid_fallback_still_checks_origin_and_remainder() {
+        let reply = Arc::new(StdMutex::new(filled()));
+        let hl = port({
+            let reply = reply.clone();
+            move |oid| {
+                if oid == 42 {
+                    reply.lock().unwrap().clone()
+                } else {
+                    assert_eq!(oid, derive_hl_cloid(CID));
+                    json!({"status":"unknownOid"})
+                }
+            }
+        })
+        .await;
+        let req = request(OrderTimeInForce::PostOnly);
+        let mut partial = filled();
+        partial["order"]["order"]["sz"] = json!("1");
+        *reply.lock().unwrap() = partial.clone();
+        assert!(
+            hl.query_passive_terminal_urgent(&req, Some("42"))
+                .await
+                .is_err()
+        );
+        assert!(
+            hl.lookup_recovery(&req, Some("42"), MARKET_ID)
+                .await
+                .is_err()
+        );
+        let ioc = request(OrderTimeInForce::Ioc);
+        let RecoveryLookup::Terminal(fill) = hl
+            .lookup_recovery(&ioc, Some("42"), MARKET_ID)
+            .await
+            .unwrap()
+        else {
+            panic!("IOC with unfilled remainder should resolve")
+        };
+        assert_eq!(fill.filled_qty, Decimal::ONE);
+        assert_eq!(fill.avg_fill_price, None);
+        partial["order"]["status"] = json!("canceled");
+        partial["order"]["order"]["origSz"] = json!("1.5");
+        *reply.lock().unwrap() = partial;
+        assert!(
+            hl.query_passive_terminal_urgent(&req, Some("42"))
+                .await
+                .is_err()
+        );
+        *reply.lock().unwrap() = filled();
+        let terminal = hl
+            .query_passive_terminal_urgent(&req, Some("42"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.status, VenueOrderStatus::Filled);
+        assert_eq!(terminal.filled_qty, req.qty);
     }
 
     #[tokio::test]

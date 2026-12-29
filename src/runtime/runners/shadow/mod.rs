@@ -356,6 +356,7 @@ pub struct ShmSlotData {
     pub bid_sz: f64,
     pub ask_sz: f64,
     pub recv_ms: u64,
+    pub feeder_receipt_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -399,6 +400,7 @@ pub fn decode_shm_message(
         bid_sz: slot.bid_size,
         ask_sz: slot.ask_size,
         recv_ms,
+        feeder_receipt_ms: slot.feeder_receipt_ms(),
     })
 }
 

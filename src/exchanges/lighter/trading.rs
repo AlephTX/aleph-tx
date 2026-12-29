@@ -278,6 +278,27 @@ impl LighterCredentials {
         self.taker_key.is_some()
     }
 
+    /// Return all distinct configured API key indices (maker, optional cancel, optional taker)
+    /// for cross-route POSIX `flock` nonce-domain mutual exclusion.
+    pub fn all_api_key_indices(&self) -> Vec<i32> {
+        let mut out = Vec::with_capacity(3);
+        for key in [
+            Some(&self.maker_key),
+            self.cancel_key.as_ref(),
+            self.taker_key.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(idx) = i32::try_from(key.api_key_index)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
     fn parse_api_key(
         private_key_raw: &str,
         api_key_index_raw: &str,

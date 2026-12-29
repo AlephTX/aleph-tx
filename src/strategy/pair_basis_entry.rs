@@ -31,6 +31,7 @@ pub(in super::super) struct Guard<'a> {
     pub(super) primary: &'a NormalizedLegBook,
     pub(super) hedge: &'a NormalizedLegBook,
     pub(super) admission: metrics::BookAdmission,
+    pub(super) second_leg: LegRole,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +113,18 @@ impl Guard<'_> {
                     return Err(deny(reason));
                 }
             }
+        }
+        let (second_eff_rx, second_source_ms) = match self.second_leg {
+            LegRole::Primary => (primary_eff_rx, self.primary.source_ms),
+            LegRole::Hedge => (hedge_eff_rx, self.hedge.source_ms),
+        };
+        if let Some(reason) = super::super::leg2_guard::leg2_entry_revalidation_block(
+            cfg,
+            now_ms,
+            second_eff_rx,
+            second_source_ms,
+        ) {
+            return Err(deny(reason));
         }
         if audit.requires_cross_stablecoin_peg {
             if current.fx != self.decision.fx {

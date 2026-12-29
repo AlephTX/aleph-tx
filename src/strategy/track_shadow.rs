@@ -40,7 +40,8 @@ use crate::strategy::track03_shield::{
     LagrangianControllerConfig, LagrangianTurnoverController, LeadVenueCancelShield,
     LeadVenueCancelShieldConfig, PendingCancelQueue, RefWindowAnchor, Track03AttributionReport,
     Track03CapacityConfig, Track03CapacityReport, Track03CapacityTracker, Track03EntryAdmission,
-    Track03PortfolioExposure, compute_track03_attribution, deterministic_jitter_ms,
+    Track03OpportunityArmSpec, Track03OpportunityScheduler, Track03PortfolioExposure,
+    compute_track03_attribution, deterministic_jitter_ms,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -3185,6 +3186,7 @@ pub struct Track03ShadowSession {
     peak_equity_usd: f64,
     max_drawdown_usd: f64,
     capacity: Track03CapacityTracker,
+    opportunity: Option<Track03OpportunityScheduler>,
 }
 
 impl Track03ShadowSession {
@@ -3281,6 +3283,16 @@ impl Track03ShadowSession {
             });
         }
         let capacity = Track03CapacityTracker::new(cfg.capacity.as_ref())?;
+        let opp_specs: Vec<_> = cfg
+            .arms
+            .iter()
+            .map(|a| Track03OpportunityArmSpec {
+                max_book_age_ms: a.strategy.max_book_age_ms,
+                maker_fee_bps: a.strategy.maker_fee_bps,
+            })
+            .collect();
+        let opportunity =
+            Track03OpportunityScheduler::from_capacity_config(cfg.capacity.as_ref(), &opp_specs);
         Ok(Self {
             peak_equity_usd: cfg.capital_usd,
             cfg,
@@ -3291,6 +3303,7 @@ impl Track03ShadowSession {
             halted: false,
             max_drawdown_usd: 0.0,
             capacity,
+            opportunity,
         })
     }
 
@@ -3405,6 +3418,9 @@ impl Track03ShadowSession {
         let sent = arm.cancel_resting_at(dispatch_ms, false);
         self.capacity
             .record_tick_dispatches(dispatch_ms, 0, sent, 0);
+        if let Some(sched) = self.opportunity.as_mut() {
+            sched.mark_arm_ineligible(idx, dispatch_ms);
+        }
     }
 
     /// Record a crossed or malformed SHM book drop detected before `on_target_bbo` / `on_reference_touch`.
@@ -3866,6 +3882,20 @@ impl Track03ShadowSession {
                 || arm.halted
                 || risk_scale <= 0.0
                 || in_terminal_drain;
+            let (opp_allows_opening, opp_retire_inactive) =
+                if let Some(sched) = self.opportunity.as_mut() {
+                    let elig = !suppress_openings
+                        && arm_defense_state.is_none_or(|st| {
+                            st.permits_intent(OrderIntentClass::RiskIncreasingEntry, None)
+                        });
+                    sched.observe_arm_tick(idx, now_ms, bb, ba, elig);
+                    (
+                        sched.is_active(idx),
+                        sched.retires_inactive_opening_quotes(),
+                    )
+                } else {
+                    (true, false)
+                };
             let delay_ms = arm.cfg.effective_maker_activation_delay_ms();
             let tol_25 = arm.cfg.strategy.tick_size * 0.25;
             arm.drain_pending_cancels_with_exp(now_ms, target_touch.mid(), &mut exp);
@@ -3962,11 +3992,14 @@ impl Track03ShadowSession {
                                 );
                             let net_breach = !is_pure_reduce
                                 && self.capacity.net_cap_exceeded(exp.side_net(side));
+                            let opp_retire =
+                                !is_pure_reduce && !opp_allows_opening && opp_retire_inactive;
                             if (suppress_openings && !is_pure_reduce)
                                 || defense_blocks_keep
                                 || lag_too_tight
                                 || oversized_for_scale
                                 || net_breach
+                                || opp_retire
                             {
                                 if self.capacity.admit_cancel_or_exit(now_ms) {
                                     if arm.apply_cancel_at(pos, now_ms) {
@@ -3999,6 +4032,12 @@ impl Track03ShadowSession {
                         reduce_only,
                     } => {
                         if !reduce_only && (suppress_openings || jitter_deferred) {
+                            continue;
+                        }
+                        if !reduce_only && !opp_allows_opening {
+                            if let Some(sched) = self.opportunity.as_mut() {
+                                sched.record_blocked_entry();
+                            }
                             continue;
                         }
                         if !reduce_only && lagrangian_adj_bps > 0.0 {
@@ -4804,9 +4843,16 @@ impl Track03ShadowSession {
             crossed_book_drops,
             venue_feed_health,
             arms,
-            capacity: self
-                .capacity
-                .snapshot(realized + unrealized, maker_volume_usd),
+            capacity: self.capacity.snapshot_with_scheduler(
+                realized + unrealized,
+                maker_volume_usd,
+                self.opportunity
+                    .as_ref()
+                    .map_or(0, Track03OpportunityScheduler::blocked_entries),
+                self.opportunity
+                    .as_ref()
+                    .map_or(0, Track03OpportunityScheduler::rotations),
+            ),
             attribution: compute_track03_attribution(
                 &arm_pnls,
                 realized,

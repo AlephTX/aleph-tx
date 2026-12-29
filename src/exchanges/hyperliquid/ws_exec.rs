@@ -264,34 +264,44 @@ impl HyperliquidWsExecSession {
             )));
         }
         let weight_items = expected.max(1);
-        let mut weight_recorded = false;
+        struct WeightDropGuard<'a> {
+            trading: &'a HyperliquidTrading,
+            items: usize,
+            response_type: &'static str,
+            disarmed: bool,
+        }
+        impl Drop for WeightDropGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    self.trading
+                        .record_live_action_weight(self.items, self.response_type);
+                }
+            }
+        }
+        let mut weight_guard = WeightDropGuard {
+            trading,
+            items: weight_items,
+            response_type,
+            disarmed: false,
+        };
 
         let deadline = tokio::time::Instant::now() + self.submit_timeout;
         let mut assigned: Option<(u64, u64)> = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                if !weight_recorded {
-                    trading.record_live_action_weight(weight_items);
-                }
                 return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
                     "Hyperliquid WS post reply timeout"
                 )));
             }
             match tokio::time::timeout(deadline - now, self.rx.recv()).await {
                 Err(_) => {
-                    if !weight_recorded {
-                        trading.record_live_action_weight(weight_items);
-                    }
                     return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
                         "Hyperliquid WS post reply timeout"
                     )));
                 }
                 Ok(None) => {
                     self.connected = false;
-                    if !weight_recorded {
-                        trading.record_live_action_weight(weight_items);
-                    }
                     return Err(HlWsSubmitError::Uncertain(anyhow::anyhow!(
                         "Hyperliquid WS event channel closed"
                     )));
@@ -310,9 +320,9 @@ impl HyperliquidWsExecSession {
                     } => {
                         if ev_trace[0] == token && assigned.is_none() {
                             assigned = Some((connection_epoch, id));
-                            if !weight_recorded {
-                                trading.record_live_action_weight(weight_items);
-                                weight_recorded = true;
+                            if !weight_guard.disarmed {
+                                trading.record_live_action_weight(weight_items, response_type);
+                                weight_guard.disarmed = true;
                             }
                             if let (Some(t), Some(c)) = (trace.as_deref_mut(), clock)
                                 && let Some(ns) = c.monotonic_at(written_at)
@@ -326,6 +336,7 @@ impl HyperliquidWsExecSession {
                         trace: ev_trace,
                     } => {
                         if ev_trace[0] == token && assigned.is_none() {
+                            weight_guard.disarmed = true;
                             return Err(HlWsSubmitError::NotSent(anyhow::anyhow!(
                                 "Hyperliquid order {client_id} evicted locally before write"
                             )));
@@ -365,11 +376,13 @@ impl HyperliquidWsExecSession {
                             trading,
                         );
                         // Pre-wire NotSent falls back to REST which charges its own weight.
-                        if !weight_recorded
-                            && (assigned.is_some()
-                                || !matches!(classified, Err(HlWsSubmitError::NotSent(_))))
+                        if assigned.is_none()
+                            && matches!(classified, Err(HlWsSubmitError::NotSent(_)))
                         {
-                            trading.record_live_action_weight(weight_items);
+                            weight_guard.disarmed = true;
+                        } else if !weight_guard.disarmed {
+                            trading.record_live_action_weight(weight_items, response_type);
+                            weight_guard.disarmed = true;
                         }
                         if has_ack
                             && !matches!(

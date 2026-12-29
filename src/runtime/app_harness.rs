@@ -155,10 +155,18 @@ impl ShutdownLatch {
     /// Spawn a background Tokio task waiting for `SIGINT`/`SIGTERM` (Unix) or Ctrl-C
     /// and tripping this latch.
     pub fn install_signal_handlers(&self) -> Result<tokio::task::JoinHandle<()>> {
+        self.install_signal_handlers_with(|| {})
+    }
+
+    pub(crate) fn install_signal_handlers_with(
+        &self,
+        observed: impl FnOnce() + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<()>> {
         let latch = self.clone();
         let fut = await_shutdown_signal()?;
         Ok(tokio::spawn(async move {
             let _ = fut.await;
+            observed();
             latch.trigger();
         }))
     }
@@ -209,16 +217,35 @@ pub fn await_shutdown_signal() -> Result<impl Future<Output = &'static str>> {
     }
 }
 
-/// Exclusive POSIX `flock` process lock guard held for the lifetime of a live/shadow runner.
+/// Exclusive or shared POSIX `flock` process lock guard held for the lifetime of a live/shadow runner.
 #[derive(Debug)]
 pub struct ProcessLockGuard {
     _file: File,
     path: PathBuf,
 }
 
+impl Drop for ProcessLockGuard {
+    fn drop(&mut self) {
+        // Explicitly unlock the underlying open file description before closing so lock
+        // release is immediate even if another thread transiently forked a subprocess.
+        let _ = self._file.unlock();
+    }
+}
+
 impl ProcessLockGuard {
     /// Acquire an exclusive non-blocking `flock` lock on `path` (`0600` on Unix).
     pub fn acquire(path: impl AsRef<Path>) -> Result<Self> {
+        Self::acquire_inner(path, true)
+    }
+
+    /// Acquire a shared non-blocking `flock` lock on `path` (`0600` on Unix), allowing
+    /// compatible co-resident multi-market runners while remaining mutually exclusive with
+    /// any full-account [`Self::acquire`] holder.
+    pub fn acquire_shared(path: impl AsRef<Path>) -> Result<Self> {
+        Self::acquire_inner(path, false)
+    }
+
+    fn acquire_inner(path: impl AsRef<Path>, exclusive: bool) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let parent = path
             .parent()
@@ -232,9 +259,15 @@ impl ProcessLockGuard {
         let file = opts
             .open(&path)
             .with_context(|| format!("open process lock {}", path.display()))?;
-        file.try_lock().with_context(|| {
+        let res = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        res.with_context(|| {
             format!(
-                "process lock {} is already held by another instance",
+                "process {} lock {} is already held by another instance",
+                if exclusive { "exclusive" } else { "shared" },
                 path.display()
             )
         })?;

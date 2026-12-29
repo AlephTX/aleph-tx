@@ -2,9 +2,11 @@
 
 use crate::order_budget::LighterStandardBudget;
 use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::basis_replay::LegBookDepletion;
 use crate::strategy::defense_fsm::DefenseState;
 use crate::strategy::passive_internalize::{HftTenDofConfig, Hip3GrowthModeGuard, MarketPairSpec};
 use anyhow::{Result, ensure};
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
@@ -215,8 +217,11 @@ pub(crate) struct SlotEvents {
     pub cancel_in_flight_toxic_fills: u64,
 }
 
-/// Advance one resting order slot with `E1` causal admission, stale-book expiry, queue depletion, and `reduce_only` safety cap.
-pub(crate) fn step_slot(
+/// Advance one resting order slot with `E1` causal admission, stale-book expiry, queue depletion,
+/// and optional persistent [`LegBookDepletion`] so repeated or tick-jittered crossing snapshots
+/// cannot resurrect previously consumed resting liquidity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_slot_with_depletion(
     now_ms: u64,
     slot_opt: &mut Option<SimRestingOrder>,
     book: &NormalizedLegBook,
@@ -224,6 +229,7 @@ pub(crate) fn step_slot(
     max_book_age_ms: u64,
     net_unhedged_qty: f64,
     events: &mut SlotEvents,
+    mut depletion: Option<&mut LegBookDepletion>,
 ) -> Option<FillEvent> {
     let mut ord = (*slot_opt)?;
 
@@ -265,7 +271,10 @@ pub(crate) fn step_slot(
         book.source_ms > prev_s || (book.source_ms == prev_s && book.receipt_ms > prev_r)
     });
     if ord.admitted && book.source_ms > ord.arrived_ms && fresh_snapshot {
-        let raw_cross = strict_cross_depth_f64(book, ord.is_buy, ord.limit_px);
+        let raw_cross = match depletion.as_deref_mut() {
+            Some(dep) => strict_cross_depth_depleted_f64(book, ord.is_buy, ord.limit_px, dep),
+            None => strict_cross_depth_f64(book, ord.is_buy, ord.limit_px),
+        };
         let consumed = raw_cross.min(ord.queue_ahead);
         ord.queue_ahead -= consumed;
         let max_reduce = if ord.reduce_only {
@@ -280,6 +289,13 @@ pub(crate) fn step_slot(
             ord.remaining()
         };
         let fill_qty = floor_qty((raw_cross - consumed).min(max_reduce), spec.lot_step_qty);
+        let total_used = consumed + fill_qty;
+        if total_used > SIM_QTY_EPS
+            && let Some(dep) = depletion
+            && let Some(used_dec) = Decimal::from_f64_retain(total_used)
+        {
+            dep.record_fill(book, ord.is_buy, used_dec);
+        }
         if consumed > 0.0 || fill_qty > SIM_QTY_EPS {
             ord.last_watermark = Some(watermark);
         }
@@ -384,6 +400,26 @@ fn strict_cross_depth_f64(book: &NormalizedLegBook, is_buy: bool, limit_px: f64)
     sum
 }
 
+fn strict_cross_depth_depleted_f64(
+    book: &NormalizedLegBook,
+    is_buy: bool,
+    limit_px: f64,
+    dep: &mut LegBookDepletion,
+) -> f64 {
+    let (rem_bids, rem_asks) = dep.sync_book(book);
+    let levels = if is_buy { &rem_asks } else { &rem_bids };
+    let mut sum = 0.0;
+    for &(px, sz) in levels {
+        let p = px
+            .to_f64()
+            .unwrap_or(if is_buy { f64::INFINITY } else { 0.0 });
+        if (is_buy && p < limit_px - 1e-12) || (!is_buy && p > limit_px + 1e-12) {
+            sum += sz.to_f64().unwrap_or(0.0);
+        }
+    }
+    sum
+}
+
 pub(crate) fn available_ioc_depth(book: &NormalizedLegBook, is_buy: bool, limit_px: f64) -> f64 {
     let mut sum = 0.0;
     if is_buy {
@@ -408,4 +444,100 @@ pub(crate) fn available_ioc_depth(book: &NormalizedLegBook, is_buy: bool, limit_
         }
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy::basis_replay::BookDepletionMode;
+
+    fn mk_book(source_ms: u64, bid: (&str, &str), ask: (&str, &str)) -> NormalizedLegBook {
+        let bid_px: Decimal = bid.0.parse().unwrap();
+        let bid_sz: Decimal = bid.1.parse().unwrap();
+        let ask_px: Decimal = ask.0.parse().unwrap();
+        let ask_sz: Decimal = ask.1.parse().unwrap();
+        NormalizedLegBook {
+            source_ms,
+            receipt_ms: source_ms,
+            bid_px,
+            bid_sz,
+            ask_px,
+            ask_sz,
+            bids: vec![(bid_px, bid_sz)],
+            asks: vec![(ask_px, ask_sz)],
+        }
+    }
+
+    #[test]
+    fn causal_depletion_prevents_repeated_or_jittered_crossing_resurrection() {
+        let spec = SimLegSpec {
+            order_delay_ms: 0,
+            cancel_delay_ms: 0,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 0.0,
+            lot_step_qty: 0.1,
+        };
+        let mut slot = Some(SimRestingOrder {
+            is_buy: true,
+            limit_px: 100.0,
+            qty: 2.0,
+            filled: 0.0,
+            reduce_only: false,
+            arrived_ms: 1_000,
+            admitted: true,
+            queue_ahead: 0.6,
+            pre_arrival_source_ms: Some(1_000),
+            pre_arrival_cross: false,
+            pre_arrival_queue_depth: 0.6,
+            last_watermark: None,
+            cancel_requested_ms: None,
+            cancel_effective_ms: None,
+        });
+        let mut dep = LegBookDepletion::with_mode(BookDepletionMode::CausalDeltaPessimistic);
+        let mut ev = SlotEvents::default();
+
+        // Snapshot 1: ask=99.90 sz=1.0 -> consumes 0.6 queue_ahead + fills 0.4.
+        let b1 = mk_book(1_010, ("99.80", "5.0"), ("99.90", "1.0"));
+        let f1 = step_slot_with_depletion(
+            1_010,
+            &mut slot,
+            &b1,
+            &spec,
+            500,
+            0.0,
+            &mut ev,
+            Some(&mut dep),
+        );
+        assert!((f1.expect("first fill").qty - 0.4).abs() < 1e-9);
+
+        // Snapshot 2: later timestamp, same ask=99.90 sz=1.0 -> 0 new depth, must NOT double-fill.
+        let b2 = mk_book(1_020, ("99.80", "5.0"), ("99.90", "1.0"));
+        assert!(
+            step_slot_with_depletion(
+                1_020,
+                &mut slot,
+                &b2,
+                &spec,
+                500,
+                0.0,
+                &mut ev,
+                Some(&mut dep)
+            )
+            .is_none()
+        );
+
+        // Snapshot 3: tick-jitter +0.1 at same price -> only the +0.1 incremental liquidity fills.
+        let b3 = mk_book(1_030, ("99.80", "5.0"), ("99.90", "1.1"));
+        let f3 = step_slot_with_depletion(
+            1_030,
+            &mut slot,
+            &b3,
+            &spec,
+            500,
+            0.0,
+            &mut ev,
+            Some(&mut dep),
+        );
+        assert!((f3.expect("incremental fill").qty - 0.1).abs() < 1e-9);
+    }
 }

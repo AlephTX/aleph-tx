@@ -224,7 +224,7 @@ impl HyperliquidTrading {
         err_label: &'static str,
     ) -> Result<()> {
         let prepared = self.prepare(action, "default", 0, None).await?;
-        self.record_live_action_weight(1);
+        self.record_live_action_weight(1, "default");
         let unc = |e: reqwest::Error| SubmissionError::Uncertain(e.to_string());
         let response = prepared
             .client
@@ -234,10 +234,10 @@ impl HyperliquidTrading {
             .await
             .map_err(unc)?;
         let status = response.status();
-        let body = response.text().await.map_err(unc)?;
         if !status.is_success() {
             return Err(SubmissionError::Uncertain(format!("HTTP {status}")).into());
         }
+        let body = response.text().await.map_err(unc)?;
         let value: serde_json::Value = serde_json::from_str(&body)
             .map_err(|_| SubmissionError::Uncertain("Invalid JSON response".to_owned()))?;
         if value["status"] == "err" {

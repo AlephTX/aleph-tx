@@ -172,6 +172,110 @@ pub(crate) fn read_shm_books_raw(
     )
 }
 
+/// Subtract confirmed own `Open` / `PendingCancel` Arcus quotes from L2 SHM depth before
+/// quoting and markout evaluation (never deducting unconfirmed `PendingCreate` / `GatewayAccepted202`).
+/// Fails closed (returns an invalid zeroed book) if own resting size exhausts all visible depth.
+pub(crate) fn strip_arcus_own_resting_book(
+    oms: &crate::strategy::arcus_rh_turnover::ArcusMakerOms,
+    book: VenueBook,
+    depth_reader: Option<&aleph_shm::ShmDepthReader>,
+    symbol_id: u16,
+    exchange_id: u8,
+    tick_size: f64,
+) -> VenueBook {
+    use crate::runtime::own_order_book::{
+        BookLevel, OwnOrderBookState, OwnOrderQuote, strip_own_resting_orders_with_tolerance,
+    };
+    use crate::strategy::arcus_rh_turnover::{MakerOrderState, OrderSide};
+    use aleph_exec::OmsSide;
+    use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+
+    let Some(dr) = depth_reader else {
+        return book;
+    };
+    if !book.is_valid() {
+        return book;
+    }
+    let Some(snap) = dr.read_depth(symbol_id, exchange_id) else {
+        return book;
+    };
+    let mut own = Vec::new();
+    for ord in oms.all_orders() {
+        let state = match ord.state {
+            MakerOrderState::Open => OwnOrderBookState::Resting,
+            MakerOrderState::PendingCancel => OwnOrderBookState::PendingCancel,
+            MakerOrderState::PendingCreate | MakerOrderState::GatewayAccepted202 => continue,
+        };
+        if let (Some(price), Some(remaining_qty)) = (
+            Decimal::from_f64(ord.price),
+            Decimal::from_f64(ord.remaining_qty),
+        ) && price > Decimal::ZERO
+            && remaining_qty > Decimal::ZERO
+        {
+            own.push(OwnOrderQuote {
+                side: match ord.side {
+                    OrderSide::Buy => OmsSide::Buy,
+                    OrderSide::Sell => OmsSide::Sell,
+                },
+                price,
+                remaining_qty,
+                state,
+            });
+        }
+    }
+    if own.is_empty() {
+        return book;
+    }
+    let to_levels = |levels: &[aleph_shm::PriceLevel]| -> Vec<BookLevel> {
+        levels
+            .iter()
+            .filter_map(|l| {
+                let p = Decimal::from_f64(l.price)?;
+                let q = Decimal::from_f64(l.size)?;
+                (p > Decimal::ZERO && q > Decimal::ZERO).then_some(BookLevel { price: p, qty: q })
+            })
+            .collect()
+    };
+    let raw_bids = to_levels(&snap.bids);
+    let raw_asks = to_levels(&snap.asks);
+    let tol = Decimal::from_f64((tick_size * 0.25).max(0.0)).unwrap_or(Decimal::ZERO);
+    let stripped = strip_own_resting_orders_with_tolerance(&raw_bids, &raw_asks, &own, tol);
+    if !stripped.is_valid() {
+        return VenueBook {
+            bid_px: 0.0,
+            bid_sz: 0.0,
+            ask_px: 0.0,
+            ask_sz: 0.0,
+            ..book
+        };
+    }
+    let Some(b0) = stripped.bids().first() else {
+        return VenueBook {
+            bid_px: 0.0,
+            bid_sz: 0.0,
+            ask_px: 0.0,
+            ask_sz: 0.0,
+            ..book
+        };
+    };
+    let Some(a0) = stripped.asks().first() else {
+        return VenueBook {
+            bid_px: 0.0,
+            bid_sz: 0.0,
+            ask_px: 0.0,
+            ask_sz: 0.0,
+            ..book
+        };
+    };
+    VenueBook {
+        bid_px: b0.price.to_f64().unwrap_or(0.0),
+        bid_sz: b0.qty.to_f64().unwrap_or(0.0),
+        ask_px: a0.price.to_f64().unwrap_or(0.0),
+        ask_sz: a0.qty.to_f64().unwrap_or(0.0),
+        ..book
+    }
+}
+
 pub(crate) fn read_env_map(path: &Path) -> Result<HashMap<String, String>> {
     crate::runtime::app_harness::load_credential_env_map(path, CRED_KEYS)
 }
@@ -410,4 +514,95 @@ pub(crate) fn bail_if_rate_limited(
         bail!("{ctx_label} rate-limited (429/405): {err}");
     }
     Ok(())
+}
+
+pub(crate) async fn dispatch_arcus_cancel<C: aleph_domain::Clock + 'static>(
+    ws_first: bool,
+    gateway: &mut crate::runtime::live_gateway::LiveVenueGateway<C>,
+    api: &dyn venues::CanaryVenueApi,
+    client_id: &str,
+    order_id: Option<&str>,
+    clock: &C,
+) -> crate::strategy::arcus_rh_turnover::CancelRpcOutcome {
+    if ws_first && api.arcus_gateway_components().is_some() {
+        return crate::runtime::arcus_gateway::dispatch_arcus_cancel_via_gateway(
+            gateway,
+            api.arcus_market_id(),
+            client_id,
+            order_id,
+        )
+        .await;
+    }
+    let mut trace = aleph_domain::LatencyTrace::new();
+    let t_dec = clock.now_monotonic_ns();
+    trace.set_strategy_decision(t_dec);
+    trace.set_risk_admitted(t_dec);
+    let res = if let Some(oid) = order_id {
+        api.arcus_cancel_by_order_id(oid).await
+    } else {
+        api.arcus_cancel_by_client_id(client_id).await
+    };
+    if matches!(
+        res,
+        crate::strategy::arcus_rh_turnover::CancelRpcOutcome::Accepted202
+            | crate::strategy::arcus_rh_turnover::CancelRpcOutcome::GatewayTerminal { .. }
+    ) {
+        trace.set_venue_ack(clock.now_monotonic_ns());
+    }
+    gateway.record_stage_trace(&trace);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_arcus_alo<C: aleph_domain::Clock + 'static>(
+    ws_first: bool,
+    gateway: &mut crate::runtime::live_gateway::LiveVenueGateway<C>,
+    api: &dyn venues::CanaryVenueApi,
+    journaled: aleph_exec::JournaledIntent,
+    side: crate::strategy::arcus_rh_turnover::OrderSide,
+    qty: Decimal,
+    price: Decimal,
+    is_reducing: bool,
+    client_id: &str,
+    t_dec: aleph_domain::MonotonicNs,
+    clock: &C,
+) -> (aleph_exec::DispatchedOrder, Result<venues::ArcusPlaceSnap>) {
+    if ws_first && api.arcus_gateway_components().is_some() {
+        let oms_side = match side {
+            crate::strategy::arcus_rh_turnover::OrderSide::Buy => aleph_exec::OmsSide::Buy,
+            crate::strategy::arcus_rh_turnover::OrderSide::Sell => aleph_exec::OmsSide::Sell,
+        };
+        let (d, r) = crate::runtime::arcus_gateway::dispatch_arcus_alo_via_gateway(
+            gateway,
+            journaled,
+            api.arcus_market_id(),
+            oms_side,
+            qty,
+            price,
+            is_reducing,
+            client_id,
+            clock,
+        )
+        .await;
+        return (
+            d,
+            r.map(|g| venues::ArcusPlaceSnap {
+                http_status: g.http_status,
+                status: g.status,
+                order_id: g.order_id,
+                rejection_reason: g.rejection_reason,
+            }),
+        );
+    }
+    let mut trace = aleph_domain::LatencyTrace::new();
+    trace.set_strategy_decision(t_dec);
+    trace.set_risk_admitted(t_dec);
+    crate::runtime::live_dispatch::dispatch_journaled_with_transport_outcome_async(
+        journaled,
+        Some(gateway),
+        &mut trace,
+        clock,
+        api.arcus_place_alo(side, qty, price, is_reducing, client_id),
+    )
+    .await
 }

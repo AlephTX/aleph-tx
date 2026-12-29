@@ -31,6 +31,9 @@ pub(crate) trait CanaryVenueApi: Send + Sync {
     fn arcus_ws_url(&self) -> Option<&'static str> {
         None
     }
+    fn arcus_gateway_components(&self) -> Option<(std::sync::Arc<ArcusTrading>, ArcusMarket)> {
+        None
+    }
     async fn arcus_open_orders(&self) -> Result<Vec<ArcusOrderSnap>>;
     async fn arcus_order(&self, order_id: &str) -> Result<Option<ArcusOrderSnap>>;
     /// `GET /v1/orders` for this market, newest-first by `updatedAt`, from `from_us` (inclusive,
@@ -114,11 +117,12 @@ impl Drop for CancelLeaseAttempt<'_> {
 }
 
 pub(crate) struct LiveVenueApi {
+    pub(crate) _account_locks: Vec<crate::runtime::app_harness::ProcessLockGuard>,
     pub(crate) arc_net: ArcusNetwork,
     pub(crate) arc_account: ArcusAccount,
     pub(crate) arc_market: ArcusMarket,
     pub(crate) arc_info: ArcusInfo,
-    pub(crate) arc_trading: ArcusTrading,
+    pub(crate) arc_trading: std::sync::Arc<ArcusTrading>,
     pub(crate) lighter_trading: LighterTrading,
     pub(crate) lighter_ws: super::lighter_ws::ArcusLighterWs,
     pub(crate) http: reqwest::Client,
@@ -239,6 +243,13 @@ impl CanaryVenueApi for LiveVenueApi {
 
     fn arcus_ws_url(&self) -> Option<&'static str> {
         Some(ArcusPrivateWsConfig::default_ws_url(self.arc_net))
+    }
+
+    fn arcus_gateway_components(&self) -> Option<(std::sync::Arc<ArcusTrading>, ArcusMarket)> {
+        Some((
+            std::sync::Arc::clone(&self.arc_trading),
+            self.arc_market.clone(),
+        ))
     }
 
     async fn arcus_open_orders(&self) -> Result<Vec<ArcusOrderSnap>> {

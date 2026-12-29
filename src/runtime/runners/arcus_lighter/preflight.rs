@@ -246,7 +246,10 @@ pub(crate) async fn run_preflight_checks<C: Clock>(
         cfg.lighter_static_precision.clone(),
         Some(&waf_breaker),
     )
-    .await?;
+    .await?
+    .with_nonce_high_water_dir(
+        crate::runtime::runners::entropy_lighter::preflight::resolved_nonce_high_water_dir(cfg),
+    )?;
     lighter_trading.validate_symbol(&cfg.lighter_symbol)?;
     lighter_trading.set_order_tracker(Arc::clone(&lighter_tracker));
 

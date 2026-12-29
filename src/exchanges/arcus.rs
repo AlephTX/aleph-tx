@@ -12,6 +12,7 @@ pub mod ws_codec;
 use anyhow::{Context, Result, ensure};
 pub use cancel_lease::{CancelLease, CancelLeasePolicy, CancelRenewal};
 use ed25519_dalek::{Signer, SigningKey};
+
 pub use rest::{
     AccountSummary, ArcusTrading, ExecutionError, Fill, HistoryWindow, Order, OrderReceipt,
     Position, PreparedLimit, PreparedModify, RateLimitPool, RateLimitSnapshot, RateLimitedError,
@@ -22,6 +23,18 @@ use serde::{Deserialize, Serialize};
 pub use ticks::{
     effective_tick_size_at, quantize_price_for_ticks, validate_price_tick, validate_tick_rules,
 };
+
+/// A modify first emits CANCELED, then reuses the very same OID. Neither the
+/// pre-modify quantity nor a future unknown qualifier proves a terminal outcome.
+pub(crate) fn order_reason_consistent(status: &str, reason: Option<&str>) -> bool {
+    match reason {
+        None => true,
+        Some("MARKET_HALTED") => {
+            status.eq_ignore_ascii_case("CANCELED") || status.eq_ignore_ascii_case("TPSL_CANCELED")
+        }
+        Some(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {

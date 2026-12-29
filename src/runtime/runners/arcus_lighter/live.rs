@@ -77,6 +77,15 @@ pub async fn run_canary_live(
 
     let (handles, _report) =
         run_preflight_checks(&cfg, env_path, PreflightMode::CanaryLive, clock).await?;
+    let _host_locks = crate::runtime::account_locks::lock_arcus_lighter_live(
+        &cfg.network,
+        handles.arc_account.address(),
+        handles.arc_account.index(),
+        handles.lighter_domain.lock_slug(),
+        handles.lighter_creds.account_index(),
+        &handles.lighter_creds.all_api_key_indices(),
+        i32::try_from(cfg.lighter_market_id).context("lighter_market_id out of i32 range")?,
+    )?;
     if let Some(ref warn) = handles.l1_isolation.warning {
         tracing::warn!(warning = %warn, "L1 address isolation notice");
     }

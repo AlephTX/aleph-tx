@@ -505,6 +505,10 @@ pub struct ArcusPrivateWsConfig {
     pub event_channel_capacity: usize,
     pub command_channel_capacity: usize,
     pub auto_reconnect: bool,
+    /// When `true`, strictly forbid outbound in-band `get orders` reconciliation RPCs: any
+    /// uncovered `orders` sequence gap immediately terminates the connection with `StreamLost`
+    /// before emitting gap-tainted deltas (zero active backfill traffic).
+    pub passive_only: bool,
 }
 
 impl ArcusPrivateWsConfig {
@@ -542,6 +546,7 @@ impl ArcusPrivateWsConfig {
             event_channel_capacity: 1024,
             command_channel_capacity: 64,
             auto_reconnect: true,
+            passive_only: false,
         })
     }
 
@@ -1188,6 +1193,7 @@ pub(super) enum PrivateWsCmd {
 pub struct ArcusPrivateWs {
     cmd_tx: mpsc::Sender<PrivateWsCmd>,
     metrics: Arc<PrivateWsMetrics>,
+    passive_only: bool,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -1210,11 +1216,13 @@ impl ArcusPrivateWs {
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity.max(1));
         let metrics = Arc::new(PrivateWsMetrics::default());
         let metrics_clone = Arc::clone(&metrics);
+        let passive_only = cfg.passive_only;
         let worker = tokio::spawn(run_private_ws_loop(cfg, cmd_rx, event_tx, metrics_clone));
         Ok((
             Self {
                 cmd_tx,
                 metrics,
+                passive_only,
                 worker: Some(worker),
             },
             event_rx,
@@ -1222,6 +1230,10 @@ impl ArcusPrivateWs {
     }
 
     pub async fn request_orders_reconciliation(&self, market: Option<String>) -> Result<()> {
+        ensure!(
+            !self.passive_only,
+            "ArcusPrivateWs is configured in passive_only mode; active get orders is forbidden"
+        );
         self.cmd_tx
             .send(PrivateWsCmd::GetOrders { market })
             .await
@@ -1735,6 +1747,12 @@ async fn run_private_ws_loop(
                             match action {
                                 Ok(FrameAction::None) => {}
                                 Ok(FrameAction::RequestOrdersReconcile { prev_seq, new_seq }) => {
+                                    if cfg.passive_only {
+                                        lost_reason = Some(format!(
+                                            "passive-only orders sequence gap: prev={prev_seq}, new={new_seq}"
+                                        ));
+                                        break;
+                                    }
                                     let origin = ReconcileOrigin {
                                         gap: Some((prev_seq, new_seq)),
                                         market: None,
@@ -1846,6 +1864,9 @@ async fn run_private_ws_loop(
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(PrivateWsCmd::GetOrders { market }) => {
+                            if cfg.passive_only {
+                                continue;
+                            }
                             let origin = ReconcileOrigin { gap: None, market };
                             if let Err(reason) = send_get_orders(
                                 &mut *ws,
@@ -2281,6 +2302,13 @@ async fn handle_private_frame(
                     "orders sequence regression: {new_seq} < {prev_seq}"
                 )));
             }
+            if cfg.passive_only
+                && let SequenceDisposition::TriggerOrdersReconcile { prev_seq, new_seq } = disp
+            {
+                return Ok(FrameAction::StreamLost(format!(
+                    "passive-only orders sequence gap: prev={prev_seq}, new={new_seq}"
+                )));
+            }
             // Post-snapshot catch-up: rows already reflected in the snapshot (or in the
             // order's own snapshot row) are discarded so they cannot overwrite newer state.
             let snap = seq_tracker.snapshot_seq(PrivateChannel::Orders);
@@ -2352,6 +2380,13 @@ async fn handle_private_frame(
             if let SequenceDisposition::Regression { prev_seq, new_seq } = disp {
                 return Ok(FrameAction::StreamLost(format!(
                     "userFills sequence regression: {new_seq} < {prev_seq}"
+                )));
+            }
+            if cfg.passive_only
+                && let SequenceDisposition::FillsGap { prev_seq, new_seq } = disp
+            {
+                return Ok(FrameAction::StreamLost(format!(
+                    "passive-only userFills sequence gap after {prev_seq} up to {new_seq}"
                 )));
             }
             // Fills are real even when a gap precedes them; deliver them before any loss.

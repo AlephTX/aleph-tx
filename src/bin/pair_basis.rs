@@ -446,8 +446,18 @@ async fn run_shadow(cfg: PairBasisConfig, opts: ShadowOptions) -> Result<()> {
     Ok(())
 }
 
+fn main() -> Result<()> {
+    // Config-only ExecStartPre runs under a different PID in the same unit.
+    // Retain the producer until the entire request runtime has shut down.
+    let _producer = std::env::args_os()
+        .nth(1)
+        .filter(|cmd| cmd != "--portfolio-check" && cmd != "--check")
+        .and_then(|_| aleph_tx::order_budget::start_e4_producer());
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run_cli() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

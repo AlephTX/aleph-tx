@@ -6,26 +6,88 @@ use super::SlidingWindowCounter;
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 use std::time::Instant;
+mod arcus_http;
 mod egress;
+mod shared_ring;
+mod stop_order;
+pub(crate) use arcus_http::ArcusHttp;
 use egress::Kind;
+pub use egress::start_e4_producer;
+use shared_ring::{RestVenueIdx, SharedRestLoadRing};
+pub(crate) use stop_order::{ReceiptGap, StopOrderTrace};
+
+/// AE44 marks an observation at the caller. It cannot reconstruct an earlier signal.
+pub(crate) fn e4_boundary(phase: u8) -> Option<u64> {
+    e4_boundary_after(phase, None)
+}
+
+pub(crate) fn e4_boundary_after(phase: u8, after_ns: Option<u64>) -> Option<u64> {
+    if !(1..=5).contains(&phase) || !egress::orders_enabled() {
+        return None;
+    }
+    let mut ns = egress::monotonic_ns()?;
+    if let Some(prev) = after_ns {
+        let mut spins = 0u32;
+        while ns <= prev && spins < 10_000 {
+            std::hint::spin_loop();
+            ns = egress::monotonic_ns()?;
+            spins += 1;
+        }
+    }
+    let mut frame = [0; 13];
+    frame[..4].copy_from_slice(b"AE44");
+    frame[4..12].copy_from_slice(&ns.to_be_bytes());
+    frame[12] = phase;
+    egress::send_order_event(&frame);
+    Some(ns)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub(crate) use arcus_http::{with_test_http, with_test_witness};
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub(crate) use egress::with_test_sender;
 
 static METER: LazyLock<Mutex<Meter>> = LazyLock::new(|| Mutex::new(Meter::default()));
+static SHARED_RING: LazyLock<Option<SharedRestLoadRing>> =
+    LazyLock::new(SharedRestLoadRing::open_configured);
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 #[derive(Default)]
 struct Meter {
     start: Option<Instant>,
     hl: SlidingWindowCounter,
     arcus: SlidingWindowCounter,
+    bulk: SlidingWindowCounter,
 }
 
 impl Meter {
+    #[cfg(test)]
     fn update(&mut self, now: u64, hl: u32, arcus: u32) -> (u32, u32) {
+        let (h, a, _) = self.update_all(now, hl, arcus, 0);
+        (h, a)
+    }
+    fn update_all(&mut self, now: u64, hl: u32, arcus: u32, bulk: u32) -> (u32, u32, u32) {
         // Keep the boundary millisecond to avoid rounding an attempt out early.
         self.hl.prune(now, 60_001);
         self.arcus.prune(now, 60_001);
+        self.bulk.prune(now, 60_001);
         self.hl.record(now, hl);
         self.arcus.record(now, arcus);
-        (self.hl.weight, self.arcus.weight)
+        self.bulk.record(now, bulk);
+        (self.hl.weight, self.arcus.weight, self.bulk.weight)
     }
     fn hl_wait_ms_for_budget(&mut self, now: u64, needed: u32, max_60s: u32) -> u64 {
         self.hl.prune(now, 60_001);
@@ -49,34 +111,90 @@ impl Meter {
     }
 }
 
-fn observe(hl: u32, arcus: u32) -> (u32, u32) {
-    let mut meter = METER.lock();
-    let now = meter
-        .start
-        .get_or_insert_with(Instant::now)
-        .elapsed()
-        .as_millis() as u64;
-    meter.update(now, hl, arcus)
+fn observe_all(hl: u32, arcus: u32, bulk: u32) -> (u32, u32, u32) {
+    let local = {
+        let mut meter = METER.lock();
+        let now = meter
+            .start
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        meter.update_all(now, hl, arcus, bulk)
+    };
+    if let Some(ring) = SHARED_RING.as_ref() {
+        let unix_now = unix_ms_now();
+        if hl > 0 {
+            ring.record(RestVenueIdx::Hl, unix_now, hl);
+        }
+        if arcus > 0 {
+            ring.record(RestVenueIdx::Arcus, unix_now, arcus);
+        }
+        if bulk > 0 {
+            ring.record(RestVenueIdx::Bulk, unix_now, bulk);
+        }
+        return (
+            local.0.max(ring.sum_recent(RestVenueIdx::Hl, unix_now)),
+            local.1.max(ring.sum_recent(RestVenueIdx::Arcus, unix_now)),
+            local.2.max(ring.sum_recent(RestVenueIdx::Bulk, unix_now)),
+        );
+    }
+    local
 }
 
-pub(crate) fn recent() -> (u32, u32) {
-    observe(0, 0)
+fn observe(hl: u32, arcus: u32) -> (u32, u32) {
+    let (h, a, _) = observe_all(hl, arcus, 0);
+    (h, a)
+}
+
+pub(crate) fn recent_all() -> (u32, u32, u32) {
+    observe_all(0, 0, 0)
+}
+
+pub(crate) fn bulk_req(weight: u32) {
+    let _ = observe_all(0, 0, weight.max(1));
+}
+
+fn venue_idx_by_name(venue: &str) -> Option<RestVenueIdx> {
+    match venue {
+        "hyperliquid" | "trade_xyz" | "entropy" => Some(RestVenueIdx::Hl),
+        "arcus" => Some(RestVenueIdx::Arcus),
+        "bulk" => Some(RestVenueIdx::Bulk),
+        _ => None,
+    }
+}
+
+pub(crate) fn record_venue_cooldown_by_name(venue: &str, until_ms: u64) {
+    if let (Some(ring), Some(idx)) = (SHARED_RING.as_ref(), venue_idx_by_name(venue)) {
+        ring.record_cooldown(idx, until_ms);
+    }
+}
+
+pub(crate) fn shared_venue_cooldown_until_ms(venue: &str) -> u64 {
+    match (SHARED_RING.as_ref(), venue_idx_by_name(venue)) {
+        (Some(ring), Some(idx)) => ring.cooldown_until_ms(idx),
+        _ => 0,
+    }
 }
 
 pub(crate) fn hl_wait_ms_for_budget(needed: u32, max_60s: u32) -> u64 {
-    let mut meter = METER.lock();
-    let now = meter
-        .start
-        .get_or_insert_with(Instant::now)
-        .elapsed()
-        .as_millis() as u64;
-    meter.hl_wait_ms_for_budget(now, needed, max_60s)
-}
-
-pub(crate) fn arcus(weight: u32, paged: bool) {
-    observe(0, weight);
-    let (kind, wire_weight) = classify_arcus_read(weight, paged);
-    egress::emit(kind, wire_weight);
+    let local_wait = {
+        let mut meter = METER.lock();
+        let now = meter
+            .start
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        meter.hl_wait_ms_for_budget(now, needed, max_60s)
+    };
+    if let Some(ring) = SHARED_RING.as_ref() {
+        return local_wait.max(ring.wait_ms_for_budget(
+            RestVenueIdx::Hl,
+            unix_ms_now(),
+            needed,
+            max_60s,
+        ));
+    }
+    local_wait
 }
 
 fn classify_arcus_read(weight: u32, paged: bool) -> (Kind, u32) {
@@ -113,7 +231,7 @@ fn arcus_action_local_weight(kind: Kind) -> u32 {
     }
 }
 
-pub(crate) fn arcus_action(path: &str) {
+pub(crate) fn arcus_action(path: &str) -> ArcusHttp {
     // These individual actions draw on subaccount pools. Do not extend
     // the IP exemption to unclassified or batched endpoints.
     let kind = arcus_kind(path);
@@ -121,14 +239,21 @@ pub(crate) fn arcus_action(path: &str) {
     if local_weight > 0 {
         observe(0, local_weight);
     }
-    egress::emit(kind, 0);
+    let attempt = egress::send(kind, 0);
+    if path == "/v1/placeOrder" {
+        stop_order::placement(attempt);
+    }
+    ArcusHttp::action(attempt, path)
 }
 
-pub(crate) fn hl_action(items: usize) {
+pub(crate) fn hl_action(items: usize, response_type: &str) {
     let weight = 1 + (items / 40) as u32;
     observe(weight, 0);
     let (kind, wire_weight) = classify_hl_action(weight);
-    egress::emit(kind, wire_weight);
+    let attempt = egress::send(kind, wire_weight);
+    if response_type == "order" && items == 1 {
+        stop_order::placement(attempt);
+    }
 }
 
 fn info_weight(method: &str) -> u32 {

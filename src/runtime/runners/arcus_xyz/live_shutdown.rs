@@ -312,7 +312,7 @@ pub(crate) async fn handle_canary_shutdown(
             ))
         }
     };
-    if let Some(sink) = ctx.telemetry {
+    if let Some(sink) = ctx.session_telemetry() {
         let _ = sink.stopped().await;
     }
     res
@@ -354,7 +354,7 @@ pub(crate) fn emit_basis_snapshot(
     lease_ok: bool,
     force_halt: bool,
 ) {
-    let Some(sink) = ctx.telemetry else {
+    let Some(sink) = ctx.session_telemetry() else {
         return;
     };
     let mid = ((arc_snap.bid_px + arc_snap.ask_px) * Decimal::new(5, 1))

@@ -16,17 +16,21 @@ use super::{
 use crate::exchanges::arcus::{ArcusInfo, Network as ArcusNetwork};
 use crate::exchanges::bulk::BulkInfo;
 use crate::exchanges::hyperliquid::{HyperliquidInfo, Network as HlNetwork};
-use crate::shm_book::{GenericShmBookFeed, NormalizedBookSnapshot, ShmPairFeedConfig};
+use crate::shm_book::{
+    DepthProvenance, GenericShmBookFeed, NormalizedBookSnapshot, ShmPairFeedConfig,
+};
 use crate::strategy::basis_core::NormalizedLegBook;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use crossbeam::channel;
 use rust_decimal::Decimal;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-type ShmReadRequest = (u8, channel::Sender<Option<NormalizedBookSnapshot>>);
+type ShmReadResponse = (Option<NormalizedBookSnapshot>, Option<DepthProvenance>);
+type ShmReadRequest = (u8, channel::Sender<ShmReadResponse>);
 
 /// `Send + Sync` handle to a dedicated OS thread owning `!Send` [`GenericShmBookFeed`].
 /// Zero `unsafe`; thread exits cleanly when all handles drop.
@@ -68,7 +72,8 @@ impl SharedShmFeedHandle {
                 let mut reported = std::time::Instant::now();
                 while let Ok((exchange_id, resp_tx)) = req_rx.recv() {
                     let snap = feed.read_exchange(exchange_id);
-                    let _ = resp_tx.send(snap);
+                    let prov = feed.last_depth_provenance(exchange_id);
+                    let _ = resp_tx.send((snap, prov));
                     if reported.elapsed() >= Duration::from_secs(60) {
                         feed.emit_read_totals(reader);
                         reported = std::time::Instant::now();
@@ -84,9 +89,15 @@ impl SharedShmFeedHandle {
     }
 
     pub fn read_exchange(&self, exchange_id: u8) -> Option<NormalizedBookSnapshot> {
+        self.read_exchange_with_provenance(exchange_id).0
+    }
+
+    pub fn read_exchange_with_provenance(&self, exchange_id: u8) -> ShmReadResponse {
         let (resp_tx, resp_rx) = channel::bounded(1);
-        self.req_tx.send((exchange_id, resp_tx)).ok()?;
-        resp_rx.recv().ok().flatten()
+        if self.req_tx.send((exchange_id, resp_tx)).is_err() {
+            return (None, None);
+        }
+        resp_rx.recv().unwrap_or((None, None))
     }
 }
 
@@ -123,6 +134,7 @@ pub struct ShmBookPort {
     feed: SharedShmFeedHandle,
     max_shm_age_ms: u64,
     max_clock_skew_ms: u64,
+    last_provenance: Mutex<Option<DepthProvenance>>,
 }
 
 impl ShmBookPort {
@@ -139,6 +151,7 @@ impl ShmBookPort {
             feed,
             max_shm_age_ms: DEFAULT_SHM_MAX_AGE_MS,
             max_clock_skew_ms: DEFAULT_SHM_MAX_CLOCK_SKEW_MS,
+            last_provenance: Mutex::new(None),
         })
     }
 
@@ -154,7 +167,19 @@ impl ShmBookPort {
             feed,
             max_shm_age_ms: DEFAULT_SHM_MAX_AGE_MS,
             max_clock_skew_ms: DEFAULT_SHM_MAX_CLOCK_SKEW_MS,
+            last_provenance: Mutex::new(None),
         })
+    }
+
+    /// Last per-read SHM depth provenance recorded for this venue's exchange slot.
+    pub fn last_depth_provenance(&self) -> Option<DepthProvenance> {
+        self.last_provenance.lock().ok().and_then(|g| *g)
+    }
+
+    pub(crate) fn clear_last_depth_provenance(&self) {
+        if let Ok(mut guard) = self.last_provenance.lock() {
+            *guard = None;
+        }
     }
 
     #[must_use]
@@ -170,13 +195,26 @@ impl ShmBookPort {
     }
 
     pub fn try_read_sync(&self) -> Result<NormalizedLegBook> {
-        let snap = self.feed.read_exchange(self.exchange_id).with_context(|| {
-            format!(
+        let (snap_opt, prov) = self.feed.read_exchange_with_provenance(self.exchange_id);
+        let Some(snap) = snap_opt else {
+            self.clear_last_depth_provenance();
+            bail!(
                 "SHM slot empty for {} (exchange_id={})",
-                self.spec.venue, self.exchange_id
-            )
-        })?;
-        NormalizedLegBook::try_from(&snap)
+                self.spec.venue,
+                self.exchange_id
+            );
+        };
+        let book = match NormalizedLegBook::try_from(&snap) {
+            Ok(book) => book,
+            Err(err) => {
+                self.clear_last_depth_provenance();
+                return Err(err);
+            }
+        };
+        if let Ok(mut guard) = self.last_provenance.lock() {
+            *guard = prov;
+        }
+        Ok(book)
     }
 
     fn is_fresh_book(
@@ -209,8 +247,12 @@ impl ShmBookPort {
         max_age_override_ms: Option<u64>,
     ) -> Option<NormalizedLegBook> {
         let book = self.try_read_sync().ok()?;
-        self.is_fresh_book(&book, now_ms, max_age_override_ms)
-            .then_some(book)
+        if self.is_fresh_book(&book, now_ms, max_age_override_ms) {
+            Some(book)
+        } else {
+            self.clear_last_depth_provenance();
+            None
+        }
     }
 }
 
@@ -223,6 +265,7 @@ impl VenuePort for ShmBookPort {
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
         let book = self.try_read_sync()?;
         if !self.is_fresh_book(&book, now_ms, None) {
+            self.clear_last_depth_provenance();
             bail!(
                 "SHM book stale or future for {} (exchange_id={})",
                 self.spec.venue,
@@ -553,6 +596,12 @@ impl HybridBookPort {
     pub fn rest_fallbacks(&self) -> u64 {
         self.rest_fallbacks.load(Ordering::Relaxed)
     }
+
+    pub fn last_depth_provenance(&self) -> Option<DepthProvenance> {
+        self.shm
+            .as_ref()
+            .and_then(ShmBookPort::last_depth_provenance)
+    }
 }
 
 #[async_trait]
@@ -562,11 +611,12 @@ impl VenuePort for HybridBookPort {
     }
 
     async fn fetch_book(&self, now_ms: u64) -> Result<NormalizedLegBook> {
-        if let Some(shm) = &self.shm
-            && let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms))
-        {
-            self.shm_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(book);
+        if let Some(shm) = &self.shm {
+            if let Some(book) = shm.try_read_fresh(now_ms, Some(self.max_shm_age_ms)) {
+                self.shm_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(book);
+            }
+            shm.clear_last_depth_provenance();
         }
         self.rest_fallbacks.fetch_add(1, Ordering::Relaxed);
         self.rest.fetch_book(now_ms).await

@@ -204,6 +204,9 @@ pub struct BulkFullAccount {
     pub open_orders_count: usize,
     #[serde(default)]
     pub open_orders_by_symbol: BTreeMap<String, usize>,
+    /// Open order IDs attributed to each symbol when returned by BULK `fullAccount.openOrders`.
+    #[serde(default)]
+    pub open_order_ids_by_symbol: BTreeMap<String, Vec<String>>,
     /// Fail-closed count of open orders whose symbol/coin field was missing or unrecognized.
     #[serde(default)]
     pub unattributed_open_orders: usize,
@@ -253,6 +256,24 @@ impl BulkFullAccount {
         exact
             .saturating_add(bare)
             .saturating_add(self.unattributed_open_orders)
+    }
+
+    /// Returns `true` if `oid` appears among `fullAccount.openOrders` attributed to `symbol`.
+    pub fn has_open_order_id(&self, symbol: &str, oid: &str) -> bool {
+        let needle = oid.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let norm = symbol.trim().to_ascii_uppercase();
+        let in_key = |key: &str| {
+            self.open_order_ids_by_symbol
+                .get(key)
+                .is_some_and(|ids| ids.iter().any(|id| id == needle))
+        };
+        if in_key(&norm) {
+            return true;
+        }
+        matches!(norm.split_once('-'), Some((base, "USD")) if in_key(base))
     }
 }
 
@@ -422,6 +443,7 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
         .context("missing or invalid openOrders in BULK fullAccount")?;
     let open_orders_count = orders.len();
     let mut open_orders_by_symbol: BTreeMap<String, usize> = BTreeMap::new();
+    let mut open_order_ids_by_symbol: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unattributed_open_orders = 0usize;
     for item in orders {
         let inner = item
@@ -434,10 +456,23 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let oid = inner
+            .get("orderId")
+            .or_else(|| inner.get("order_id"))
+            .or_else(|| inner.get("oid"))
+            .or_else(|| inner.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if let Some(s) = sym {
-            *open_orders_by_symbol
-                .entry(s.to_ascii_uppercase())
-                .or_insert(0) += 1;
+            let key = s.to_ascii_uppercase();
+            *open_orders_by_symbol.entry(key.clone()).or_insert(0) += 1;
+            if let Some(id) = oid {
+                open_order_ids_by_symbol
+                    .entry(key)
+                    .or_default()
+                    .push(id.to_owned());
+            }
         } else {
             unattributed_open_orders += 1;
         }
@@ -468,6 +503,7 @@ pub(crate) fn parse_full_account(raw: &Value) -> Result<BulkFullAccount> {
         positions,
         open_orders_count,
         open_orders_by_symbol,
+        open_order_ids_by_symbol,
         unattributed_open_orders,
         fee_tier,
         authorized_agent_wallets,
@@ -578,6 +614,10 @@ mod tests {
         let acct3 = parse_full_account(&wrapped).expect("parse wrapped");
         assert_eq!(acct3.open_orders_for("BTC-USD"), 2);
         assert_eq!(acct3.open_orders_for("ETH-USD"), 0);
+        assert!(acct3.has_open_order_id("BTC-USD", "1"));
+        assert!(acct3.has_open_order_id("BTC-USD", "2"));
+        assert!(!acct3.has_open_order_id("BTC-USD", "999"));
+        assert!(!acct3.has_open_order_id("ETH-USD", "1"));
 
         let norm_pos = json!({
             "fullAccount": {

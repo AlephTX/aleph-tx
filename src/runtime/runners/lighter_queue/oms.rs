@@ -56,6 +56,7 @@ pub struct LighterQueueOms {
     first_tick_ms: Option<u64>,
     last_tick_ms: u64,
     last_target_recv_ms: u64,
+    last_distinct_target_recv_ms: u64,
 
     bid_slot: SideSlot,
     ask_slot: SideSlot,
@@ -116,6 +117,7 @@ impl LighterQueueOms {
             first_tick_ms: None,
             last_tick_ms: 0,
             last_target_recv_ms: 0,
+            last_distinct_target_recv_ms: 0,
             bid_slot: SideSlot::Empty,
             ask_slot: SideSlot::Empty,
             inflight_ioc: None,

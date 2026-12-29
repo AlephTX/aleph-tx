@@ -663,13 +663,13 @@ fn compute_print_fill_qty_conserves_rem_print_across_queue_ahead() {
     assert!((qa3 - 3.0).abs() < 1e-12);
     assert_eq!(rem3, 0.0);
 
-    // Trade-through consumes fill from rem_print directly.
+    // Trade-through consumes fill from rem_print directly and clears stale queue_ahead.
     let mut rem4 = 6.0;
     let mut qa4 = 10.0;
     let fill4 =
         compute_print_fill_qty(QuoteSide::Bid, 100.0, 4.0, 1e-6, 99.95, &mut rem4, &mut qa4);
     assert!((fill4 - 4.0).abs() < 1e-12);
-    assert!((qa4 - 10.0).abs() < 1e-12);
+    assert_eq!(qa4, 0.0);
     assert!((rem4 - 2.0).abs() < 1e-12);
 }
 

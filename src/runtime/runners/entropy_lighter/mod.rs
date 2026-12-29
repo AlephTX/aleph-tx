@@ -31,7 +31,7 @@ mod passive_entry;
 #[cfg(test)]
 mod passive_shutdown_tests;
 pub(in crate::runtime::runners) mod portfolio_slot;
-mod preflight;
+pub(in crate::runtime::runners) mod preflight;
 mod reconcile;
 pub(in crate::runtime::runners) mod reconcile_watermark;
 mod shadow;

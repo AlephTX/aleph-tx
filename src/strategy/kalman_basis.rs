@@ -7,6 +7,9 @@
 //! Leung–Li bounded entry band `[min_dislocation_bps, max_dislocation_bps]`, and provides a
 //! fail-closed half-life time-stop guard.
 
+#[path = "kalman_basis_ou.rs"]
+mod ou;
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -167,6 +170,7 @@ pub struct KalmanBasisSnapshot {
     pub observation_r: f64,
     /// Signed residual `basis_bps - alpha_bps` (`< 0` favors maker buy; `> 0` favors maker sell).
     pub dislocation_bps: f64,
+    /// Fitted persistence at the mean valid sampling interval, or the raw slope for invalid decays.
     pub phi: Option<f64>,
     pub half_life_ms: Option<f64>,
     pub stationarity: StationarityStatus,
@@ -511,77 +515,6 @@ impl KalmanBasisFilter {
         if self.ring_len < w {
             self.ring_len += 1;
         }
-    }
-
-    /// Estimate causal AR(1) slope `phi` and OU half-life over consecutive residual pairs.
-    ///
-    /// When residual variance is degenerate (`sum(x_{k-1}^2) <= 1e-12`, e.g., an identically flat
-    /// series), the decay rate is unidentifiable; we fail safely to `WarmingUp` (`phi = None`,
-    /// `half_life_ms = None`), which blocks new entries without falsely classifying flat
-    /// converged equilibrium as a structural break.
-    fn estimate_ou(&self) -> (Option<f64>, Option<f64>, StationarityStatus) {
-        let n = self.ring_len;
-        if n < self.config.ou_min_samples || n < 2 {
-            return (None, None, StationarityStatus::WarmingUp);
-        }
-
-        let w = self.config.ou_window;
-        let oldest = (self.ring_head + w - n) % w;
-
-        let mut sum_xx = 0.0_f64;
-        let mut sum_xy = 0.0_f64;
-        let mut sum_dt = 0.0_f64;
-        let mut pair_count = 0usize;
-
-        for i in 1..n {
-            let prev_idx = (oldest + i - 1) % w;
-            let curr_idx = (oldest + i) % w;
-            let x_prev = self.residuals_bps[prev_idx];
-            let x_curr = self.residuals_bps[curr_idx];
-            let dt_sec = self.dt_secs[curr_idx];
-            if dt_sec > 0.0 && x_prev.is_finite() && x_curr.is_finite() && dt_sec.is_finite() {
-                sum_xx += x_prev * x_prev;
-                sum_xy += x_prev * x_curr;
-                sum_dt += dt_sec;
-                pair_count += 1;
-            }
-        }
-
-        if pair_count == 0
-            || !sum_xx.is_finite()
-            || !sum_xy.is_finite()
-            || !sum_dt.is_finite()
-            || sum_dt <= 0.0
-            || sum_xx <= MIN_OU_SUM_XX
-        {
-            return (None, None, StationarityStatus::WarmingUp);
-        }
-
-        let phi = sum_xy / sum_xx;
-        if !phi.is_finite() || phi <= 0.0 || phi >= self.config.phi_max_stationary {
-            return (
-                phi.is_finite().then_some(phi),
-                None,
-                StationarityStatus::NonStationary,
-            );
-        }
-
-        let mean_dt_sec = sum_dt / (pair_count as f64);
-        let theta_per_sec = -phi.ln() / mean_dt_sec;
-        let half_life_ms = (std::f64::consts::LN_2 / theta_per_sec) * 1000.0;
-        if !theta_per_sec.is_finite()
-            || theta_per_sec <= 0.0
-            || !half_life_ms.is_finite()
-            || half_life_ms <= 0.0
-        {
-            return (Some(phi), None, StationarityStatus::NonStationary);
-        }
-
-        (
-            Some(phi),
-            Some(half_life_ms),
-            StationarityStatus::Stationary,
-        )
     }
 }
 

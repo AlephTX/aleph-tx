@@ -9,15 +9,18 @@ use std::collections::BTreeMap;
 
 #[path = "pair_basis_eval.rs"]
 mod eval;
+#[cfg(test)]
+pub(super) use eval::should_use_passive_leg1_exit;
 use eval::{
     HEDGE_ADMISSION_REASONS, PRIMARY_ADMISSION_REASONS, check_leg_entry_admission,
     effective_receipt_ms, intersect_window, quote_valid_window,
 };
 pub(super) use eval::{
-    PassiveExitEval, combine_fill_vwap, compute_realized_pair_edge_bps, estimate_cycle_fees,
-    hedge_valuation_floor_px, is_book_future_skewed_at_receipt, is_exit_leg2_candidate_admissible,
-    is_passive_leg1_exit_eligible, l2_crossing_exit_edge_bps, record_trusted_book_observation,
-    should_use_passive_leg1_exit,
+    PassiveExitEval, combine_fill_vwap, compute_realized_pair_edge_bps, hedge_valuation_floor_px,
+    is_book_future_skewed_at_receipt, is_exit_leg2_candidate_admissible,
+    is_passive_exit_arrival_latency_gated, is_passive_leg1_exit_eligible,
+    l2_crossing_exit_edge_bps, record_trusted_book_observation,
+    should_use_passive_leg1_exit_at_latency,
 };
 
 /// Last validated hedge-leg mid price and original freshness timestamps used for open-position valuation.
@@ -31,12 +34,9 @@ pub(super) struct TrustedMidQuote {
     pub(super) valid_window_cap: Option<(u64, u64)>,
     /// Exact pinned `source_ms` that healed via `valid_window_cap` (0 unless cap-healed).
     pub(super) healed_source_ms: u64,
-    /// When non-zero, an un-accepted (`InvalidBook | TimeRegressed | SameSourceConflict`) hedge
-    /// fill was confirmed at this local time and valuation stays fail-closed until a post-fill
-    /// trusted hedge quote arrives (either a fresh/newer quote with
-    /// `effective_receipt_ms >= unverified_until_rx_ms`, or a fresh post-fill re-poll with
-    /// `receipt_ms >= unverified_until_rx_ms` of the exact non-conflicted pinned fill source
-    /// `(source_ms, valid_receipt_ms)`).
+    /// When non-zero, an un-accepted hedge fill was confirmed at this local time and valuation stays
+    /// fail-closed until a post-fill trusted hedge quote arrives (`effective_receipt_ms >= ...` or
+    /// fresh post-fill re-poll of the pinned fill source `(source_ms, valid_receipt_ms)`).
     pub(super) unverified_until_rx_ms: u64,
     pub(super) unverified_pinned_source: Option<(u64, u64)>,
 }

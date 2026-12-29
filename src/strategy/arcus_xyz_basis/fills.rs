@@ -104,6 +104,7 @@ mod tests {
             side: intent.side,
             status: "filled".into(),
             price: intent.limit_price,
+            cancel_reason: None,
             original_size: intent.qty,
             remaining_size: Decimal::ZERO,
             created_at: Some(intent.sent_at_us),

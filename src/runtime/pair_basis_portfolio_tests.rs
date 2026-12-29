@@ -105,6 +105,8 @@ fn portfolio_config_expands_and_rejects_duplicates() {
         portfolio_max_notional_usd: 40.0,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,
+        notional_cap_basis: Default::default(),
+        risk_cap_plan: None,
         base: base_cfg(),
         pairs: vec![
             PairPortfolioSlotOverride {
@@ -144,6 +146,8 @@ fn heterogeneous_multi_venue_portfolio_expands_cleanly_and_blocks_overlapping_le
         portfolio_max_notional_usd: 60.0,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,
+        notional_cap_basis: Default::default(),
+        risk_cap_plan: None,
         base,
         pairs: vec![
             // Slot 0: TradeXYZ <-> Entropy (same-currency USDC, no FX peg)

@@ -362,6 +362,7 @@ const LIGHTER_EXTRA_LANE_ENV: &[&str] = &[
 ];
 const HEDGE_ACCOUNT: &str = "HYPERLIQUID_ACCOUNT_ADDRESS";
 const HEDGE_KEY: &str = "HYPERLIQUID_AGENT_PRIVATE_KEY";
+const FEEDER_METRICS_ADDR: &str = "ALEPH_FEEDER_METRICS_ADDR";
 
 struct HedgeSetup {
     limits: HedgeLimits,
@@ -375,8 +376,7 @@ fn read_env(path: &Path) -> Result<HashMap<String, Zeroizing<String>>> {
     let known = |k: &str| {
         LIGHTER_FEEDER_ENV.contains(&k)
             || LIGHTER_EXTRA_LANE_ENV.contains(&k)
-            || k == HEDGE_ACCOUNT
-            || k == HEDGE_KEY
+            || matches!(k, HEDGE_ACCOUNT | HEDGE_KEY | FEEDER_METRICS_ADDR)
     };
     if path != Path::new("-") {
         for (key, value) in aleph_tx::env_file::read_env_entries(path)? {
@@ -393,7 +393,7 @@ fn read_env(path: &Path) -> Result<HashMap<String, Zeroizing<String>>> {
         .iter()
         .copied()
         .chain(LIGHTER_EXTRA_LANE_ENV.iter().copied())
-        .chain([HEDGE_ACCOUNT, HEDGE_KEY])
+        .chain([HEDGE_ACCOUNT, HEDGE_KEY, FEEDER_METRICS_ADDR])
     {
         if !values.contains_key(key)
             && let Ok(value) = std::env::var(key)
@@ -545,9 +545,15 @@ fn build_feeder_command(
     for key in LIGHTER_EXTRA_LANE_ENV {
         feeder.env_remove(key);
     }
+    let metrics_addr = env
+        .get(FEEDER_METRICS_ADDR)
+        .map(|v| v.as_str().trim())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("off");
     feeder
         .env("ALEPH_FEEDER_CONFIG", feeder_config)
         .env("ALEPH_SHM_DIR", ipc_dir)
+        .env(FEEDER_METRICS_ADDR, metrics_addr)
         .env_remove(HEDGE_KEY)
         .env_remove(HEDGE_ACCOUNT)
         .process_group(0)
@@ -623,6 +629,31 @@ pub(super) async fn launch(
             ))
         })
         .transpose()?;
+    let hl_net_label = match network {
+        Network::Mainnet => "mainnet",
+        Network::Testnet => "testnet",
+    };
+    let mut host_lock_specs = aleph_tx::runtime::account_locks::lighter_market_lock_specs(
+        domain.lock_slug(),
+        credentials.account_index(),
+        &credentials.all_api_key_indices(),
+        i32::try_from(profile.strategy.market_id).context("Lighter market_id out of i32 range")?,
+    );
+    if let Some(ref setup) = hedge {
+        host_lock_specs.push((
+            aleph_tx::runtime::account_locks::hl_account_scope(hl_net_label, &setup.account),
+            aleph_tx::runtime::account_locks::LockMode::Exclusive,
+        ));
+        host_lock_specs.push((
+            aleph_tx::runtime::account_locks::hl_signer_scope(
+                hl_net_label,
+                &setup.signer.address(),
+            ),
+            aleph_tx::runtime::account_locks::LockMode::Exclusive,
+        ));
+    }
+    let _host_account_locks =
+        aleph_tx::runtime::account_locks::lock_specs_for_live_host(host_lock_specs)?;
     let account = credentials.account_index();
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -1067,60 +1098,8 @@ taker_fee_bps = 4.5
 
         fs::remove_dir_all(dir).unwrap();
     }
-
-    #[test]
-    fn build_feeder_command_filters_secrets_and_extra_lanes() {
-        let mut env = HashMap::new();
-        env.insert(
-            "LIGHTER_PRIVATE_KEY".into(),
-            Zeroizing::new("synthetic-lighter-key".into()),
-        );
-        env.insert(
-            "LIGHTER_CANCEL_PRIVATE_KEY".into(),
-            Zeroizing::new("synthetic-cancel-key".into()),
-        );
-        env.insert(HEDGE_KEY.into(), Zeroizing::new("synthetic-hl-key".into()));
-        env.insert(
-            HEDGE_ACCOUNT.into(),
-            Zeroizing::new("0x0000000000000000000000000000000000000001".into()),
-        );
-
-        let cmd = build_feeder_command(
-            Path::new("true"),
-            Path::new("/tmp/config.toml"),
-            Path::new("/tmp/ipc"),
-            &env,
-        );
-        let envs: BTreeMap<_, _> = cmd
-            .as_std()
-            .get_envs()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
-            .collect();
-        assert_eq!(envs.get("LIGHTER_PRIVATE_KEY"), Some(&true));
-        assert_eq!(envs.get("ALEPH_FEEDER_CONFIG"), Some(&true));
-        assert_eq!(envs.get("ALEPH_SHM_DIR"), Some(&true));
-        assert_eq!(envs.get("LIGHTER_CANCEL_PRIVATE_KEY"), Some(&false));
-        assert_eq!(envs.get(HEDGE_KEY), Some(&false));
-        assert_eq!(envs.get(HEDGE_ACCOUNT), Some(&false));
-        assert_eq!(envs.get("ALEPH_SHM"), Some(&false));
-        assert_eq!(envs.get("ALEPH_FEEDER_PUBLIC_ONLY"), Some(&false));
-    }
-
-    #[tokio::test]
-    async fn spawn_feeder_process_drops_builder_and_spawns_cleanly() {
-        let mut env = HashMap::new();
-        env.insert(
-            "LIGHTER_PRIVATE_KEY".into(),
-            Zeroizing::new("synthetic-lighter-key".into()),
-        );
-        let mut child = spawn_feeder_process(
-            Path::new("true"),
-            Path::new("/tmp/config.toml"),
-            Path::new("/tmp/ipc"),
-            env,
-        )
-        .unwrap();
-        let status = child.wait().await.unwrap();
-        assert!(status.success());
-    }
 }
+
+#[cfg(test)]
+#[path = "session_feeder_tests.rs"]
+mod feeder_tests;

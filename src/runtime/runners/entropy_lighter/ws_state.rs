@@ -85,6 +85,11 @@ pub(crate) fn should_replace_hl_order(existing: &LocatedOrder, incoming: &Locate
     if !cur_open && new_open {
         return false;
     }
+    if cur_open && new_open && incoming.status_timestamp == existing.status_timestamp {
+        let cur = existing.order.sz.parse::<Decimal>();
+        let inc = incoming.order.sz.parse::<Decimal>();
+        return !matches!((cur, inc), (Ok(c), Ok(i)) if i > c);
+    }
     (cur_open && !new_open) || incoming.status_timestamp >= existing.status_timestamp
 }
 

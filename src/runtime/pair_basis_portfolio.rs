@@ -15,7 +15,7 @@ mod config;
 mod flatten;
 #[path = "pair_basis_portfolio_reconcile.rs"]
 mod reconcile;
-pub(super) use reconcile::completed_period_anchor;
+pub(super) use reconcile::{completed_period_anchor, verify_single_after_shutdown};
 #[path = "pair_basis_recovery.rs"]
 pub(crate) mod recovery;
 #[path = "pair_basis_portfolio_shadow.rs"]
@@ -24,15 +24,21 @@ pub(crate) mod shadow;
 mod startup;
 #[path = "pair_basis_portfolio_telemetry.rs"]
 mod telemetry;
+#[path = "pair_basis_portfolio_types.rs"]
+mod types;
 
-pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride};
+pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride, PortfolioNotionalCapBasis};
 pub use flatten::{
     FlattenLegReport, FlattenSlotReport, PairPortfolioFlattenOptions, PortfolioFlattenReport,
     run_portfolio_flatten_once, run_portfolio_flatten_with_ports, run_single_flatten_once,
 };
+use rust_decimal::prelude::ToPrimitive;
 pub use shadow::{
     PortfolioShadowReport, PortfolioShadowSlotReport, ShadowOptions, SingleShadowReport,
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
+};
+pub use types::{
+    PortfolioLiveSessionReport, PortfolioLiveSlotReport, PortfolioLoopPolicy, PortfolioRiskCaps,
 };
 
 pub(crate) use telemetry::SiblingBudgetSnapshot;
@@ -59,7 +65,6 @@ use anyhow::{Context, Result, bail, ensure};
 pub(crate) use config::sanitize_id;
 use config::shm_config;
 use rust_decimal::Decimal;
-use serde::Serialize;
 use std::time::{Duration, Instant};
 
 const MAX_CONSECUTIVE_RECONCILE_FAILURES: u32 = 3;
@@ -105,49 +110,6 @@ pub(crate) async fn connect_live_pair(
         connect_live_port(cfg.primary.clone(), env, p, age, require_signer),
         connect_live_port(cfg.hedge.clone(), env, h, age, require_signer),
     )
-}
-
-/// Deterministic summary for one slot inside a guarded portfolio session.
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioLiveSlotReport {
-    pub pair_id: String,
-    pub final_primary_position: String,
-    pub final_hedge_position: String,
-    pub clean_shutdown_verified: bool,
-    pub metrics: PairBasisMetrics,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioLiveSessionReport {
-    pub portfolio_id: String,
-    pub dry_run: bool,
-    pub expected_pair_count: usize,
-    pub pair_count: usize,
-    pub session_started: bool,
-    pub portfolio_max_notional_usd: f64,
-    pub stop_reason: String,
-    pub all_clean_shutdown_verified: bool,
-    pub full_portfolio_flat_verified: bool,
-    pub pairs: Vec<PortfolioLiveSlotReport>,
-}
-
-/// Portfolio-wide and per-venue entry risk ceilings for [`run_guarded_portfolio_loop_with_caps`].
-#[derive(Debug, Clone, Copy)]
-pub struct PortfolioRiskCaps {
-    pub portfolio_max_notional_usd: f64,
-    pub max_venue_margin_util: f64,
-    pub max_venue_leverage: f64,
-}
-
-impl PortfolioRiskCaps {
-    #[must_use]
-    pub fn from_max_notional(portfolio_max_notional_usd: f64) -> Self {
-        Self {
-            portfolio_max_notional_usd,
-            max_venue_margin_util: 1.0,
-            max_venue_leverage: 100.0,
-        }
-    }
 }
 
 /// Main and emergency journals share the pair name across portfolios, even
@@ -231,6 +193,37 @@ where
 pub async fn run_guarded_portfolio_loop_with_drain<P, H, F>(
     portfolio_id: &str,
     caps: PortfolioRiskCaps,
+    slots: Vec<(PairBasisConfig, P, H)>,
+    opts: &PairBasisRunOptions,
+    shutdown: ShutdownLatch,
+    drain: ShutdownLatch,
+    fx_provider: F,
+) -> Result<PortfolioLiveSessionReport>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+{
+    run_guarded_portfolio_loop_with_policy(
+        portfolio_id,
+        caps,
+        PortfolioLoopPolicy::default(),
+        slots,
+        opts,
+        shutdown,
+        drain,
+        fx_provider,
+    )
+    .await
+}
+
+/// Exchange-agnostic guarded portfolio loop honoring [`PortfolioLoopPolicy`] (`TwoLegGross` vs
+/// `LegacyOneSide` aggregate notional accounting).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_guarded_portfolio_loop_with_policy<P, H, F>(
+    portfolio_id: &str,
+    caps: PortfolioRiskCaps,
+    policy: PortfolioLoopPolicy,
     slots: Vec<(PairBasisConfig, P, H)>,
     opts: &PairBasisRunOptions,
     shutdown: ShutdownLatch,
@@ -502,7 +495,15 @@ where
                 {
                     return Some("portfolio_daily_loss_halt");
                 }
-                telemetry.entry_budget_block(siblings, slot_val, ts, clip, (p_venue, h_venue), caps)
+                telemetry.entry_budget_block(
+                    siblings,
+                    slot_val,
+                    ts,
+                    clip,
+                    (p_venue, h_venue),
+                    caps,
+                    policy.notional_cap_basis,
+                )
             };
             coords[idx].set_passive_reconcile_at(Some(due.into()));
             let step = coords[idx]
@@ -518,6 +519,38 @@ where
             match step {
                 Ok(outcome) => {
                     telemetry.record_step_outcome(&coords[idx], &outcome);
+                    if let PairStepOutcome::PairedExecuted {
+                        kind,
+                        first_leg,
+                        first_filled,
+                        second_filled,
+                        first_avg_px,
+                        second_avg_px,
+                        ..
+                    } = &outcome
+                    {
+                        let lev = caps.max_venue_leverage.max(1.0);
+                        let leg_margin = |qty: Decimal, px: Option<Decimal>| -> f64 {
+                            let ntl = px
+                                .and_then(|p| (qty.abs() * p).to_f64())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(clip);
+                            ntl / lev
+                        };
+                        let m1 = leg_margin(*first_filled, *first_avg_px);
+                        let m2 = leg_margin(*second_filled, *second_avg_px);
+                        let (v1, v2) = match first_leg {
+                            crate::runtime::venue_port::LegRole::Primary => (p_venue, h_venue),
+                            crate::runtime::venue_port::LegRole::Hedge => (h_venue, p_venue),
+                        };
+                        if *kind == "enter" {
+                            telemetry.record_intra_window_margin_entry(v1, m1);
+                            telemetry.record_intra_window_margin_entry(v2, m2);
+                        } else if *kind == "exit" {
+                            telemetry.release_intra_window_margin_exit(v1, m1);
+                            telemetry.release_intra_window_margin_exit(v2, m2);
+                        }
+                    }
                     if matches!(&outcome, PairStepOutcome::Hold { reason } if reason == "reconcile_due")
                     {
                         pass.defer_once(idx);
@@ -681,15 +714,34 @@ where
 
     // Gracefully flatten open non-halted live slots, then enforce fail-closed shutdown verification
     // with shared-fence coalesced cancels & account snapshots across all slots.
-    let (slot_reports, unverified_errs) = reconcile::shutdown_and_verify_portfolio_since(
+    let observe_e4_stop = any_live && shutdown.is_triggered() && stop_reason == "shutdown_signal";
+    let (slot_reports, unverified_errs) = reconcile::shutdown_and_verify_portfolio_observed(
         &mut coords,
         reconcile_sweep.last_verify_fence(),
         || SystemClock.now_unix_ms(),
         shutdown.shutdown_start(),
         Some(&telemetry),
+        observe_e4_stop,
     )
     .await;
     let all_clean = unverified_errs.is_empty() && slot_reports.len() == expected_pair_count;
+    if all_clean {
+        for c in &coords {
+            for port in [
+                c.primary_port() as &dyn VenuePort,
+                c.hedge_port() as &dyn VenuePort,
+            ] {
+                if port.supports_passive_dms()
+                    && let Err(err) = port.disarm_passive_dms_after_clean_shutdown(true).await
+                {
+                    tracing::warn!(venue = port.spec().venue.as_str(), error = %err, "passive DMS disarm failed after clean shutdown");
+                }
+            }
+        }
+    }
+    if observe_e4_stop {
+        crate::order_budget::rest_load::e4_boundary(if all_clean { 2 } else { 3 });
+    }
     telemetry.finish(&coords).await;
     let report = PortfolioLiveSessionReport {
         portfolio_id: portfolio_id.to_owned(),

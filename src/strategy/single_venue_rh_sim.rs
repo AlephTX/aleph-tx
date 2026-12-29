@@ -537,6 +537,9 @@ pub fn run_single_venue_rh_sim(
     let mut state = RhExecState::new(cfg)?;
     let mut bid_slot: Option<SimRestingOrder> = None;
     let mut ask_slot: Option<SimRestingOrder> = None;
+    let mut primary_dep = crate::strategy::basis_replay::LegBookDepletion::with_mode(
+        crate::strategy::basis_replay::BookDepletionMode::CausalDeltaPessimistic,
+    );
     let mut pending_ioc: Option<PendingZone2Ioc> = None;
     let mut prev_ms = 0_u64;
 
@@ -548,11 +551,12 @@ pub fn run_single_venue_rh_sim(
         prev_ms = frame.now_ms;
         let mid = mid_f64(&frame.primary);
         let eq_pre = state.sim.mark_to_market_equity(mid, mid);
+        let _ = primary_dep.sync_book(&frame.primary);
 
         for slot_opt in [&mut bid_slot, &mut ask_slot] {
             let mut events = SlotEvents::default();
             let live_net = state.sim.inv_primary;
-            let fill = crate::strategy::passive_internalize_sim::sim_book::step_slot(
+            let fill = crate::strategy::passive_internalize_sim::sim_book::step_slot_with_depletion(
                 frame.now_ms,
                 slot_opt,
                 &frame.primary,
@@ -560,6 +564,7 @@ pub fn run_single_venue_rh_sim(
                 cfg.max_book_age_ms,
                 live_net,
                 &mut events,
+                Some(&mut primary_dep),
             );
             state.sim.alo_rejected_crossing += events.alo_rejected_crossing;
             state.sim.alo_rejected_stale_book += events.alo_rejected_stale_book;

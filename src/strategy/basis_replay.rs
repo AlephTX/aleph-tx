@@ -277,6 +277,18 @@ impl SyntheticRateLimitBurst {
     }
 }
 
+/// Policy governing how cumulative book depletion reconciles across book updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookDepletionMode {
+    /// Reset consumed depth whenever raw displayed size changes (legacy golden-parity default).
+    #[default]
+    LegacyExactMatch,
+    /// Carry over residual consumed depth across displayed size changes:
+    /// `consumed' = (prev_consumed - (prev_raw - raw_sz).max(0)).max(0).min(raw_sz)`.
+    CausalDeltaPessimistic,
+}
+
 /// Venue execution latency, feed latency, cancel-in-flight, sequencing, book depletion,
 /// and per-leg order-rate configuration for [`run_continuous_basis_replay`].
 /// Defaults preserve legacy zero-delay/unlimited replay while enabling W38 book depletion.
@@ -321,6 +333,9 @@ pub struct ReplayExecutionLatencyConfig {
     /// Enable cumulative same-price-band book depletion tracking across ticks (W38, default `true`).
     #[serde(default = "default_true")]
     pub enable_book_depletion: bool,
+    /// Depletion reconciliation policy across book updates (default `LegacyExactMatch`).
+    #[serde(default)]
+    pub book_depletion_mode: BookDepletionMode,
     /// Bounded reduce-only unwind policy when only leg 1 fills.
     pub orphan_unwind: OrphanUnwindConfig,
     /// Optional worst-case in-flight + unclosed residual notional reserve cap in USD (e.g. `500.0`).
@@ -358,6 +373,7 @@ impl Default for ReplayExecutionLatencyConfig {
             enforce_roundtrip_fee_gate: false,
             roundtrip_fee_bps: None,
             enable_book_depletion: true,
+            book_depletion_mode: BookDepletionMode::LegacyExactMatch,
             orphan_unwind: OrphanUnwindConfig::default(),
             max_worst_case_residual_notional_usd: None,
             drain_flatten_positions: false,
@@ -608,9 +624,38 @@ fn effective_book_side_levels(book: &NormalizedLegBook, is_buy: bool) -> Vec<(De
 pub struct LegSideDepletion {
     /// price -> (last_observed_raw_size, cumulative_consumed_size)
     bands: BTreeMap<Decimal, (Decimal, Decimal)>,
+    mode: BookDepletionMode,
 }
 
 impl LegSideDepletion {
+    pub fn with_mode(mode: BookDepletionMode) -> Self {
+        Self {
+            bands: BTreeMap::new(),
+            mode,
+        }
+    }
+
+    fn reconciled_consumed(
+        &self,
+        prev_raw: Decimal,
+        prev_consumed: Decimal,
+        raw_sz: Decimal,
+    ) -> Decimal {
+        match self.mode {
+            BookDepletionMode::LegacyExactMatch => {
+                if prev_raw == raw_sz {
+                    prev_consumed.min(raw_sz)
+                } else {
+                    Decimal::ZERO
+                }
+            }
+            BookDepletionMode::CausalDeltaPessimistic => {
+                let drop = (prev_raw - raw_sz).max(Decimal::ZERO);
+                (prev_consumed - drop).max(Decimal::ZERO).min(raw_sz)
+            }
+        }
+    }
+
     /// Synchronize against the latest raw levels from the feed (resetting refreshed or
     /// vanished price bands) and return remaining `(px, remaining_sz)` levels in book order.
     pub fn sync_and_remaining(
@@ -624,8 +669,10 @@ impl LegSideDepletion {
                 continue;
             }
             let consumed = match self.bands.get(&px) {
-                Some(&(prev_raw, prev_consumed)) if prev_raw == raw_sz => prev_consumed.min(raw_sz),
-                _ => Decimal::ZERO,
+                Some(&(prev_raw, prev_consumed)) => {
+                    self.reconciled_consumed(prev_raw, prev_consumed, raw_sz)
+                }
+                None => Decimal::ZERO,
             };
             next_bands.insert(px, (raw_sz, consumed));
             let rem = (raw_sz - consumed).max(Decimal::ZERO);
@@ -643,6 +690,7 @@ impl LegSideDepletion {
             return;
         }
         let mut left = filled_qty;
+        let mode = self.mode;
         for &(px, raw_sz) in raw_levels {
             if left <= Decimal::ZERO {
                 break;
@@ -652,7 +700,14 @@ impl LegSideDepletion {
             }
             let entry = self.bands.entry(px).or_insert((raw_sz, Decimal::ZERO));
             if entry.0 != raw_sz {
-                *entry = (raw_sz, Decimal::ZERO);
+                let carried = match mode {
+                    BookDepletionMode::LegacyExactMatch => Decimal::ZERO,
+                    BookDepletionMode::CausalDeltaPessimistic => {
+                        let drop = (entry.0 - raw_sz).max(Decimal::ZERO);
+                        (entry.1 - drop).max(Decimal::ZERO).min(raw_sz)
+                    }
+                };
+                *entry = (raw_sz, carried);
             }
             let avail = (raw_sz - entry.1).max(Decimal::ZERO);
             if avail <= Decimal::ZERO {
@@ -676,6 +731,13 @@ pub struct LegBookDepletion {
 }
 
 impl LegBookDepletion {
+    pub fn with_mode(mode: BookDepletionMode) -> Self {
+        Self {
+            bids: LegSideDepletion::with_mode(mode),
+            asks: LegSideDepletion::with_mode(mode),
+        }
+    }
+
     /// Synchronize both sides against `book`, returning the remaining `(bids, asks)` slices.
     pub fn sync_book(&mut self, book: &NormalizedLegBook) -> (BookLevels, BookLevels) {
         let raw_bids = effective_book_side_levels(book, false);
@@ -740,6 +802,13 @@ pub struct BookDepletionState {
 }
 
 impl BookDepletionState {
+    pub fn with_mode(mode: BookDepletionMode) -> Self {
+        Self {
+            primary: LegBookDepletion::with_mode(mode),
+            hedge: LegBookDepletion::with_mode(mode),
+        }
+    }
+
     pub fn sync_frame(&mut self, primary: &NormalizedLegBook, hedge: &NormalizedLegBook) {
         let _ = self.primary.sync_book(primary);
         let _ = self.hedge.sync_book(hedge);
@@ -1510,7 +1579,7 @@ impl<'a> ReplayRunner<'a> {
             depletion: cfg
                 .execution_latency
                 .enable_book_depletion
-                .then(BookDepletionState::default),
+                .then(|| BookDepletionState::with_mode(cfg.execution_latency.book_depletion_mode)),
             primary_feed: FeedDelayBuffer::new(cfg.execution_latency.primary_feed_delay_ms),
             hedge_feed: FeedDelayBuffer::new(cfg.execution_latency.hedge_feed_delay_ms),
             pending_legs: Vec::new(),

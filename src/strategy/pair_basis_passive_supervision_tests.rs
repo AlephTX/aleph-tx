@@ -229,12 +229,19 @@ async fn passive_supervision_primary_first_updates_valuation_and_jump_across_30_
 }
 
 #[tokio::test]
-async fn passive_supervision_example_rklb_blocks_regressed_conflict_and_race_repoll_across_20_case_matrix()
+async fn passive_supervision_example_rklb_blocks_regressed_conflict_and_race_repoll_across_24_case_matrix()
  {
     let fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
     for fast in [false, true] {
         for race in [false, true] {
-            for mode in ["seen", "repoll", "conflict", "regressed", "fresh"] {
+            for mode in [
+                "seen",
+                "repoll",
+                "conflict",
+                "regressed",
+                "fresh",
+                "below_floor",
+            ] {
                 let cfg = example_rklb_cfg();
                 assert_eq!(cfg.first_leg_override, Some(LegRole::Hedge));
                 assert!(
@@ -314,11 +321,19 @@ async fn passive_supervision_example_rklb_blocks_regressed_conflict_and_race_rep
                         replay.bid_sz += Decimal::ONE;
                         replay.bids[0].1 = replay.bid_sz;
                     }
-                    if mode == "fresh" {
+                    if matches!(mode, "fresh" | "below_floor") {
                         replay.source_ms = T0 + dt;
                     }
                     p.set_book(replay);
-                    h.set_book(book(T0 + dt, "100.12", "100.14"));
+                    // Keep the original 14 bp book as a negative control. The other
+                    // cases need headroom after protecting the second leg and fees.
+                    let (bid, ask) = if mode == "below_floor" {
+                        ("100.12", "100.14")
+                    } else {
+                        // 16 bp cross, below the 15 bp mid-move limit.
+                        ("100.14", "100.16")
+                    };
+                    h.set_book(book(T0 + dt, bid, ask));
                     let out = c
                         .step_live(&VirtualClock::new(T0 + dt), fx, |_| None)
                         .await
@@ -351,6 +366,13 @@ async fn passive_supervision_example_rklb_blocks_regressed_conflict_and_race_rep
                         assert!(
                             steps.iter().all(|s| s == "awaiting_post_trade_refresh"),
                             "fast={fast} race=true {mode}: {steps:?}"
+                        );
+                    }
+                    "below_floor" => {
+                        assert_eq!(added, 0, "fast={fast} race={race} below_floor: {steps:?}");
+                        assert_eq!(
+                            steps.last().map(String::as_str),
+                            Some("entry_net_edge_floor")
                         );
                     }
                     "fresh" => {

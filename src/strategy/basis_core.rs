@@ -1171,6 +1171,9 @@ pub struct BasisCoreCounters {
     pub toxicity_blocked_entries: u64,
 }
 
+type KalmanLegObs = (u64, Decimal, Decimal);
+type KalmanBookObs = (KalmanLegObs, KalmanLegObs, SessionRegime);
+
 /// Venue-agnostic paired-venue basis engine.
 #[derive(Debug)]
 pub struct BasisCoreEngine {
@@ -1189,6 +1192,7 @@ pub struct BasisCoreEngine {
     dust_qty: Decimal,
     kalman: Option<KalmanBasisFilter>,
     last_kalman_snapshot: Option<KalmanBasisSnapshot>,
+    last_kalman_obs: Option<KalmanBookObs>,
     rtt_tracker: RollingRttTracker,
     hedge_mid_history: VecDeque<(u64, f64)>,
     exit_reprice_slippage_bps: Option<f64>,
@@ -1241,6 +1245,7 @@ impl BasisCoreEngine {
                 * Decimal::new(5, 1),
             kalman,
             last_kalman_snapshot: None,
+            last_kalman_obs: None,
             rtt_tracker: RollingRttTracker::new(rtt_cap),
             hedge_mid_history: VecDeque::with_capacity(64),
             exit_reprice_slippage_bps: None,
@@ -1477,10 +1482,11 @@ impl BasisCoreEngine {
             self.rtt_tracker.push(rtt_ms);
         }
 
+        let effective_regime = ctx.session_regime_override.unwrap_or(regime);
         let (eff_entry_bp, eff_band_exit_bp, eff_max_entry_bp, eff_slippage_bps, eff_persist_ms) =
             match self.config.session_bands {
                 Some(bands) if bands.enabled => {
-                    let b = bands.active_band(regime);
+                    let b = bands.active_band(effective_regime);
                     (
                         b.entry_bp,
                         b.exit_bp,
@@ -1532,22 +1538,12 @@ impl BasisCoreEngine {
             };
         }
 
-        let Some(pb) = primary.bid_px.to_f64() else {
+        let (Some(pb), Some(pa)) = (primary.bid_px.to_f64(), primary.ask_px.to_f64()) else {
             return BasisCoreAction::Hold {
                 reason: "primary_px_overflow",
             };
         };
-        let Some(pa) = primary.ask_px.to_f64() else {
-            return BasisCoreAction::Hold {
-                reason: "primary_px_overflow",
-            };
-        };
-        let Some(hb) = hedge.bid_px.to_f64() else {
-            return BasisCoreAction::Hold {
-                reason: "hedge_px_overflow",
-            };
-        };
-        let Some(ha) = hedge.ask_px.to_f64() else {
+        let (Some(hb), Some(ha)) = (hedge.bid_px.to_f64(), hedge.ask_px.to_f64()) else {
             return BasisCoreAction::Hold {
                 reason: "hedge_px_overflow",
             };
@@ -1563,12 +1559,29 @@ impl BasisCoreEngine {
         let combined_spread_bps = (((pa - pb) / pm + (ha - hb) / hm) * 1e4).max(0.0);
         let kalman_snap = if ctx.quote_block_reason.is_none()
             && ctx.entry_block_reason.is_none()
+            && !ctx.hedge_quote_blocked
             && let Some(kalman) = self.kalman.as_mut()
         {
-            let basis_bps = (pm / hm - 1.0) * 1e4;
-            let snap = kalman.observe(now_ms, basis_bps, combined_spread_bps, regime);
-            self.last_kalman_snapshot = Some(snap);
-            Some(snap)
+            let obs = (
+                (primary.source_ms, primary.bid_px, primary.ask_px),
+                (hedge.source_ms, hedge.bid_px, hedge.ask_px),
+                effective_regime,
+            );
+            let same_ms_conflict = self.last_kalman_obs.is_some_and(|(p, h, _)| {
+                (p.0 == primary.source_ms && (p.1 != primary.bid_px || p.2 != primary.ask_px))
+                    || (h.0 == hedge.source_ms && (h.1 != hedge.bid_px || h.2 != hedge.ask_px))
+            });
+            if self.last_kalman_obs == Some(obs) {
+                self.last_kalman_snapshot
+            } else if same_ms_conflict {
+                None
+            } else {
+                let basis_bps = (pm / hm - 1.0) * 1e4;
+                let snap = kalman.observe(now_ms, basis_bps, combined_spread_bps, effective_regime);
+                self.last_kalman_obs = Some(obs);
+                self.last_kalman_snapshot = Some(snap);
+                Some(snap)
+            }
         } else {
             None
         };
@@ -1591,7 +1604,7 @@ impl BasisCoreEngine {
             let kalman_time_stop = self
                 .kalman
                 .as_ref()
-                .zip(kalman_snap.as_ref())
+                .zip(kalman_snap.as_ref().or(self.last_kalman_snapshot.as_ref()))
                 .is_some_and(|(k, s)| k.should_time_stop(s, hold_ms));
             let kalman_cfg = self.config.kalman_basis;
             let cap_ms = kalman_cfg.map_or(u64::MAX, |c| c.max_hold_ms_cap);
@@ -3454,3 +3467,7 @@ mod tests {
         assert_eq!(engine.dust_qty, d("0.05"));
     }
 }
+
+#[cfg(test)]
+#[path = "basis_core_kalman_tests.rs"]
+mod kalman_fix_tests;

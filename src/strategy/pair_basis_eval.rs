@@ -84,80 +84,26 @@ pub(in super::super) fn compute_realized_pair_edge_bps(
     edge.is_finite().then_some(edge)
 }
 
-/// Estimate 2-leg execution fees (`est_cycle_fee_bps`, `est_fee_usd`) distinguishing passive
-/// `PostOnly` Leg-1 fills (`maker_fee_bps`) from IOC taker fills (`taker_fee_bps`), plus any
-/// taker orphan-unwind on `first_leg` (`qtys.2`, which is `0` when an exit recovery closes
-/// `second_leg` and is already included in `qtys.1`).
-pub(in super::super) fn estimate_cycle_fees(
-    cfg: &PairBasisConfig,
-    first_leg: LegRole,
-    first_leg_passive: bool,
-    qtys: (Decimal, Decimal, Decimal),
-    pxs: (Option<Decimal>, Option<Decimal>, f64),
-) -> (f64, f64) {
-    let (first_spec, second_spec) = match first_leg {
-        LegRole::Primary => (&cfg.primary, &cfg.hedge),
-        LegRole::Hedge => (&cfg.hedge, &cfg.primary),
-    };
-    let l1_bps = if first_leg_passive {
-        first_spec.maker_fee_bps
-    } else {
-        first_spec.taker_fee_bps
-    };
-    let l2_bps = second_spec.taker_fee_bps;
-    let cycle_bps = l1_bps + l2_bps;
-    let fallback = if pxs.2.is_finite() && pxs.2 > 0.0 {
-        pxs.2
-    } else {
-        0.0
-    };
-    let p1 = pxs
-        .0
-        .and_then(|d| d.to_f64())
-        .filter(|v| *v > 0.0)
-        .unwrap_or(fallback);
-    let p2 = pxs
-        .1
-        .and_then(|d| d.to_f64())
-        .filter(|v| *v > 0.0)
-        .unwrap_or(fallback);
-    let q1 = qtys.0.abs().to_f64().unwrap_or(0.0);
-    let q2 = qtys.1.abs().to_f64().unwrap_or(0.0);
-    let qu = qtys.2.abs().to_f64().unwrap_or(0.0);
-    let fee_usd =
-        (q1 * p1 * l1_bps + q2 * p2 * l2_bps + qu * p1 * first_spec.taker_fee_bps) / 10_000.0;
-    (
-        if cycle_bps.is_finite() {
-            cycle_bps
-        } else {
-            0.0
-        },
-        if fee_usd.is_finite() { fee_usd } else { 0.0 },
-    )
-}
-
 /// Combine two fill slices on the same leg into an authoritative VWAP, returning `None` if any
-/// positive-quantity slice lacks a fill price (never fabricating partial averages).
+/// positive-quantity slice lacks a valid fill price or arithmetic is unrepresentable.
 pub(in super::super) fn combine_fill_vwap(
     q1: Decimal,
     px1: Option<Decimal>,
     q2: Decimal,
     px2: Option<Decimal>,
 ) -> Option<Decimal> {
+    let px1 = px1.filter(|p| *p > Decimal::ZERO);
+    let px2 = px2.filter(|p| *p > Decimal::ZERO);
     if q2 <= Decimal::ZERO {
         return px1;
     }
     if q1 <= Decimal::ZERO {
         return px2;
     }
-    let (Some(p1), Some(p2)) = (px1, px2) else {
-        return None;
-    };
-    let total = q1 + q2;
-    if total <= Decimal::ZERO {
-        return None;
-    }
-    Some((q1 * p1 + q2 * p2) / total)
+    q1.checked_mul(px1?)?
+        .checked_add(q2.checked_mul(px2?)?)?
+        .checked_div(q1.checked_add(q2)?)
+        .filter(|p| *p > Decimal::ZERO)
 }
 
 /// Inputs for [`should_use_passive_leg1_exit`].
@@ -243,22 +189,87 @@ pub(in super::super) fn is_passive_leg1_exit_eligible(
 /// [`l2_crossing_exit_edge_bps`] so passive `PostOnly` is bypassed into immediate dual-IOC only
 /// when BOTH legs carry full L2 depth AND the true VWAP crossing exit edge is `>= threshold`
 /// (preventing thin L1 top-of-book mirages from triggering costly L2 sweep slippage).
+#[cfg(test)]
 #[must_use]
 pub(in super::super) fn should_use_passive_leg1_exit(
     cfg: &PairBasisConfig,
     eval: PassiveExitEval<'_>,
     regime: SessionRegime,
 ) -> bool {
+    should_use_passive_leg1_exit_at_latency(cfg, eval, regime, None)
+}
+
+#[must_use]
+pub(in super::super) fn should_use_passive_leg1_exit_at_latency(
+    cfg: &PairBasisConfig,
+    eval: PassiveExitEval<'_>,
+    regime: SessionRegime,
+    observed_arrival_ms: Option<f64>,
+) -> bool {
     if !is_passive_leg1_exit_eligible(cfg, eval.reduce_only, eval.timed_out, regime) {
         return false;
     }
-    let Some(bypass_bp) = cfg
+    let mut threshold = cfg
         .passive_exit_ioc_bypass_edge_bp
-        .filter(|v| v.is_finite())
-    else {
+        .filter(|v| v.is_finite());
+    if regime == SessionRegime::UsRth
+        && let Some(fee_cfg) = cfg.passive_exit_rth_fee_scaled_ioc
+        && fee_cfg.allows_arrival_latency(observed_arrival_ms)
+    {
+        let first_spec = match eval.first_leg {
+            LegRole::Primary => &cfg.primary,
+            LegRole::Hedge => &cfg.hedge,
+        };
+        let fee_gap_bp = (first_spec.taker_fee_bps - first_spec.maker_fee_bps).max(0.0);
+        let rth_hurdle = fee_cfg.effective_hurdle_bp(fee_gap_bp);
+        if rth_hurdle.is_finite() {
+            threshold = Some(threshold.map_or(rth_hurdle, |b| b.min(rth_hurdle)));
+        }
+    }
+    let Some(bypass_bp) = threshold else {
         return true;
     };
     !l2_crossing_exit_edge_bps(eval).is_some_and(|edge| edge >= bypass_bp)
+}
+
+/// Return `true` iff a US RTH `passive_exit_rth_fee_scaled_ioc` rule had sufficient L2 crossing
+/// exit edge to escalate to IOC, but the causal `max_observed_arrival_ms` gate failed closed
+/// back to passive `PostOnly` (and no static `passive_exit_ioc_bypass_edge_bp` bypassed it).
+#[must_use]
+pub(in super::super) fn is_passive_exit_arrival_latency_gated(
+    cfg: &PairBasisConfig,
+    eval: PassiveExitEval<'_>,
+    regime: SessionRegime,
+    observed_arrival_ms: Option<f64>,
+) -> bool {
+    if regime != SessionRegime::UsRth
+        || !is_passive_leg1_exit_eligible(cfg, eval.reduce_only, eval.timed_out, regime)
+    {
+        return false;
+    }
+    let Some(fee_cfg) = cfg.passive_exit_rth_fee_scaled_ioc else {
+        return false;
+    };
+    if fee_cfg.allows_arrival_latency(observed_arrival_ms) {
+        return false;
+    }
+    let first_spec = match eval.first_leg {
+        LegRole::Primary => &cfg.primary,
+        LegRole::Hedge => &cfg.hedge,
+    };
+    let fee_gap_bp = (first_spec.taker_fee_bps - first_spec.maker_fee_bps).max(0.0);
+    let rth_hurdle = fee_cfg.effective_hurdle_bp(fee_gap_bp);
+    if !rth_hurdle.is_finite() {
+        return false;
+    }
+    let Some(edge) = l2_crossing_exit_edge_bps(eval) else {
+        return false;
+    };
+    let static_bypassed = cfg
+        .passive_exit_ioc_bypass_edge_bp
+        .filter(|v| v.is_finite())
+        .is_some_and(|b| edge >= b);
+    !static_bypassed && edge >= rth_hurdle
 }
 
 /// Inclusive `[min_ts_ms, max_ts_ms]` freshness/skew window for a single hedge `(source_ms, receipt_ms)`.
@@ -554,6 +565,164 @@ mod passive_rth_gate_tests {
             true,
             true,
             SessionRegime::OffHours
+        ));
+    }
+
+    #[test]
+    fn fee_scaled_rth_ioc_adapts_between_base_and_double_fees_and_preserves_offhours() {
+        use crate::strategy::pair_basis::PassiveExitFeeScaledIocConfig;
+
+        let fee_cfg = PassiveExitFeeScaledIocConfig {
+            min_edge_bp: 1.0,
+            fee_gap_mult: 1.67,
+            max_observed_arrival_ms: None,
+        };
+        fee_cfg.validate().unwrap();
+        assert!(
+            (PassiveExitFeeScaledIocConfig {
+                min_edge_bp: -0.1,
+                fee_gap_mult: 1.67,
+                max_observed_arrival_ms: None,
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            (PassiveExitFeeScaledIocConfig {
+                min_edge_bp: 1.0,
+                fee_gap_mult: f64::NAN,
+                max_observed_arrival_ms: None,
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            (PassiveExitFeeScaledIocConfig {
+                min_edge_bp: 1.0,
+                fee_gap_mult: 1.67,
+                max_observed_arrival_ms: Some(5),
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            (PassiveExitFeeScaledIocConfig {
+                min_edge_bp: 1.0,
+                fee_gap_mult: 1.67,
+                max_observed_arrival_ms: Some(6_000),
+            })
+            .validate()
+            .is_err()
+        );
+
+        let mut cfg = test_cfg(false, Some(2.0));
+        cfg.passive_exit_rth_fee_scaled_ioc = Some(fee_cfg);
+        cfg.hedge.taker_fee_bps = 1.0;
+        cfg.hedge.maker_fee_bps = 0.4; // fee_gap = 0.6 -> RTH hurdle = 1.002 bp
+
+        // Mid-edge book (~1.5 bp crossing edge: sell primary 100.015, buy hedge 100.00).
+        let p_mid = l1_book("100.015", "100.025");
+        let h_mid = l1_book("99.99", "100.00");
+        let eval_mid = PassiveExitEval {
+            first_leg: LegRole::Hedge,
+            first_buy: true,
+            reduce_only: true,
+            timed_out: false,
+            qty: Decimal::new(2, 1),
+            primary_book: &p_mid,
+            hedge_book: &h_mid,
+            primary_limit_px: Decimal::new(9995, 2),
+            hedge_limit_px: Decimal::new(10005, 2),
+            primary_price_scale: Decimal::ONE,
+        };
+
+        // Base fees in US RTH: 1.5 bp >= 1.002 bp -> routes to IOC (returns false for passive).
+        assert!(!should_use_passive_leg1_exit(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth
+        ));
+        // Outside US RTH: uses 2.0 bp bypass only -> 1.5 bp < 2.0 bp stays passive!
+        assert!(should_use_passive_leg1_exit(
+            &cfg,
+            eval_mid,
+            SessionRegime::OffHours
+        ));
+        // Double fees in US RTH: fee_gap = 1.2 -> hurdle = 2.004 bp (min with bypass=2.0 -> 2.0 bp)
+        // so 1.5 bp < 2.0 bp stays passive (zero double-fee drawdown!).
+        cfg.hedge.taker_fee_bps = 2.0;
+        cfg.hedge.maker_fee_bps = 0.8;
+        assert!(should_use_passive_leg1_exit(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth
+        ));
+
+        // Latency-gated C6 (cap = 250 ms) in base fees:
+        cfg.hedge.taker_fee_bps = 1.0;
+        cfg.hedge.maker_fee_bps = 0.4;
+        cfg.passive_exit_rth_fee_scaled_ioc = Some(PassiveExitFeeScaledIocConfig {
+            min_edge_bp: 1.0,
+            fee_gap_mult: 1.67,
+            max_observed_arrival_ms: Some(250),
+        });
+        // Unmeasured latency fails closed -> stays passive (true).
+        assert!(should_use_passive_leg1_exit_at_latency(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            None,
+        ));
+        // Fast venue (120 ms <= 250 ms) -> escalates to IOC (false).
+        assert!(!should_use_passive_leg1_exit_at_latency(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            Some(120.0),
+        ));
+        // Spike above phase transition (400 ms > 250 ms) -> suppresses IOC back to passive (true).
+        assert!(should_use_passive_leg1_exit_at_latency(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            Some(400.0),
+        ));
+        // Verify causal EWMA immediately trips above 250 ms on a single 700 ms Unified spike.
+        let mut ewma = crate::strategy::pair_basis::leg2_guard::ArrivalLatencyEwma::default();
+        ewma.record(120.0);
+        assert_eq!(ewma.ewma_ms(), Some(120.0));
+        ewma.record(700.0);
+        assert_eq!(ewma.samples(), 2);
+        assert!(ewma.ewma_ms().unwrap() > 250.0);
+        assert!(should_use_passive_leg1_exit_at_latency(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            ewma.ewma_ms(),
+        ));
+        assert!(is_passive_exit_arrival_latency_gated(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            None,
+        ));
+        assert!(!is_passive_exit_arrival_latency_gated(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            Some(120.0),
+        ));
+        assert!(is_passive_exit_arrival_latency_gated(
+            &cfg,
+            eval_mid,
+            SessionRegime::UsRth,
+            ewma.ewma_ms(),
+        ));
+        assert!(!is_passive_exit_arrival_latency_gated(
+            &cfg,
+            eval_mid,
+            SessionRegime::PostMarket,
+            ewma.ewma_ms(),
         ));
     }
 }

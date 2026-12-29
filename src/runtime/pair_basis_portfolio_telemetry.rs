@@ -13,17 +13,18 @@ pub(super) use crate::runtime::venue_port::{
     looks_like_rate_limit, looks_like_transient_outage, outage_backoff_ms,
     transient_error_backoff_ms,
 };
-use crate::strategy::pair_basis::{
-    FxQuote, PairBasisConfig, PairBasisCoordinator, PairStepOutcome,
-};
+use crate::strategy::pair_basis::{FxQuote, PairBasisConfig, PairBasisCoordinator};
 use crate::telemetry_sink::{SessionInfo, StrategySnapshot, TelemetrySink};
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[path = "pair_basis_cash_telemetry.rs"]
+mod cash;
 #[path = "pair_basis_quote_consumption.rs"]
 mod consumption;
 
+const TELEMETRY_TARGET: &str = module_path!();
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Bound total sleep by a monotonic checkpoint even if individual timers wake late.
@@ -299,6 +300,7 @@ impl SiblingBudgetSnapshot {
 /// Evaluate portfolio-wide open-position valuation freshness and aggregate/venue notional caps
 /// for a candidate entry clip. Fails closed with `stale_open_position_valuation` whenever any
 /// open slot's valuation has expired or is missing at `ts_ms`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn portfolio_notional_entry_block_reason(
     open_valuation_window: Option<(u64, u64)>,
@@ -309,10 +311,40 @@ pub(crate) fn portfolio_notional_entry_block_reason(
     p_allowed: bool,
     h_allowed: bool,
 ) -> Option<&'static str> {
+    portfolio_notional_entry_block_reason_with_basis(
+        open_valuation_window,
+        ts_ms,
+        agg_notional,
+        clip,
+        portfolio_max_notional_usd,
+        p_allowed,
+        h_allowed,
+        super::config::PortfolioNotionalCapBasis::LegacyOneSide,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn portfolio_notional_entry_block_reason_with_basis(
+    open_valuation_window: Option<(u64, u64)>,
+    ts_ms: u64,
+    agg_notional: f64,
+    clip: f64,
+    portfolio_max_notional_usd: f64,
+    p_allowed: bool,
+    h_allowed: bool,
+    basis: super::config::PortfolioNotionalCapBasis,
+) -> Option<&'static str> {
     if ts_ms == 0 || !open_valuation_window.is_some_and(|(lo, hi)| ts_ms >= lo && ts_ms <= hi) {
         return Some("stale_open_position_valuation");
     }
-    if !(agg_notional + clip <= portfolio_max_notional_usd + 1e-6 && p_allowed && h_allowed) {
+    let scale = match basis {
+        super::config::PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
+        super::config::PortfolioNotionalCapBasis::TwoLegGross => 2.0,
+    };
+    if !((agg_notional + clip) * scale <= portfolio_max_notional_usd + 1e-6
+        && p_allowed
+        && h_allowed)
+    {
         return Some("portfolio_notional_cap");
     }
     None
@@ -322,6 +354,7 @@ pub(super) struct PortfolioTelemetry {
     sink: Option<TelemetrySink>,
     pending_session: Option<consumption::PortfolioSession>,
     venue_accounts: BTreeMap<&'static str, (f64, f64)>,
+    venue_intra_margin_consumed: BTreeMap<&'static str, f64>,
     venue_cooldowns: BTreeMap<&'static str, (u32, u64)>,
     session_start_equity: f64,
     daily_loss: Option<DailyLossSnapshot>,
@@ -375,6 +408,7 @@ impl PortfolioTelemetry {
             sink,
             pending_session: None,
             venue_accounts: BTreeMap::new(),
+            venue_intra_margin_consumed: BTreeMap::new(),
             venue_cooldowns: BTreeMap::new(),
             session_start_equity: 0.0,
             daily_loss: None,
@@ -430,6 +464,7 @@ impl PortfolioTelemetry {
             transient_error_backoff_ms(entry.0, false)
         };
         entry.1 = entry.1.max(now_ms.saturating_add(bo));
+        crate::order_budget::rest_load::record_venue_cooldown_by_name(venue, entry.1);
         bo
     }
 
@@ -442,9 +477,11 @@ impl PortfolioTelemetry {
     }
 
     pub(super) fn venue_in_cooldown(&self, venue: &'static str, now_ms: u64) -> bool {
-        self.venue_cooldowns
+        let local = self
+            .venue_cooldowns
             .get(venue)
-            .is_some_and(|&(_, until)| now_ms < until)
+            .is_some_and(|&(_, until)| now_ms < until);
+        local || now_ms < crate::order_budget::rest_load::shared_venue_cooldown_until_ms(venue)
     }
 
     /// A pending slot may retry only after both venues cool down. The earliest
@@ -470,6 +507,7 @@ impl PortfolioTelemetry {
         now.checked_add(wait).unwrap_or(now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn entry_budget_block(
         &self,
         siblings: SiblingBudgetSnapshot,
@@ -478,6 +516,7 @@ impl PortfolioTelemetry {
         clip: f64,
         venues: (&'static str, &'static str),
         caps: super::PortfolioRiskCaps,
+        notional_cap_basis: super::config::PortfolioNotionalCapBasis,
     ) -> Option<&'static str> {
         let (window, total, p, h) = siblings.with_slot(slot);
         let allowed = |venue, open| {
@@ -489,7 +528,7 @@ impl PortfolioTelemetry {
                 caps.max_venue_leverage,
             )
         };
-        portfolio_notional_entry_block_reason(
+        portfolio_notional_entry_block_reason_with_basis(
             window,
             ts,
             total,
@@ -497,6 +536,7 @@ impl PortfolioTelemetry {
             caps.portfolio_max_notional_usd,
             allowed(venues.0, p),
             allowed(venues.1, h),
+            notional_cap_basis,
         )
     }
 
@@ -515,6 +555,31 @@ impl PortfolioTelemetry {
         if acct.equity_usd.is_finite() && acct.available_margin_usd.is_finite() {
             self.venue_accounts
                 .insert(venue, (acct.equity_usd, acct.available_margin_usd));
+            self.venue_intra_margin_consumed.insert(venue, 0.0);
+        }
+    }
+
+    pub(super) fn record_intra_window_margin_entry(
+        &mut self,
+        venue: &'static str,
+        margin_usd: f64,
+    ) {
+        if margin_usd.is_finite() && margin_usd > 0.0 {
+            let entry = self.venue_intra_margin_consumed.entry(venue).or_insert(0.0);
+            *entry = (*entry + margin_usd).max(0.0);
+        }
+    }
+
+    pub(super) fn release_intra_window_margin_exit(
+        &mut self,
+        venue: &'static str,
+        margin_usd: f64,
+    ) {
+        if margin_usd.is_finite()
+            && margin_usd > 0.0
+            && let Some(entry) = self.venue_intra_margin_consumed.get_mut(venue)
+        {
+            *entry = (*entry - margin_usd).max(0.0);
         }
     }
 
@@ -546,100 +611,18 @@ impl PortfolioTelemetry {
         if !equity.is_finite() || equity <= 0.0 || !avail.is_finite() {
             return false;
         }
-        let util = ((equity - avail).max(0.0)) / equity;
+        let intra = self
+            .venue_intra_margin_consumed
+            .get(venue)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let eff_avail = (avail - intra).max(0.0);
+        let util = ((equity - eff_avail).max(0.0)) / equity;
         if util >= max_venue_margin_util {
             return false;
         }
         venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
-    }
-
-    pub(super) fn record_step_outcome<P: VenuePort, H: VenuePort>(
-        &self,
-        coord: &PairBasisCoordinator<P, H>,
-        outcome: &PairStepOutcome,
-    ) {
-        let pair_id = coord.config().pair_id.as_str();
-        if matches!(
-            outcome,
-            PairStepOutcome::Hold { .. } | PairStepOutcome::ShadowSignal { .. }
-        ) {
-            return;
-        }
-        let inv_primary = coord.core().inv_primary();
-        let inv_hedge = coord.core().inv_hedge();
-        let open_notional_usd = coord.open_notional_usd();
-        let cooldown_blocks = coord.metrics().cooldown_blocks;
-        let (decision_seq, session_epoch, seq_start, seq_end) = coord.decision_range();
-        match outcome {
-            PairStepOutcome::PairedExecuted {
-                kind,
-                first_leg,
-                first_leg_passive,
-                first_filled,
-                second_filled,
-                orphan_unwound,
-                residual,
-                first_avg_px,
-                second_avg_px,
-                realized_edge_bps,
-                est_cycle_fee_bps,
-                est_fee_usd,
-                exec_ms,
-            } => {
-                let net_edge_bps =
-                    realized_edge_bps.map(|g| ((g - est_cycle_fee_bps) * 100.0).round() / 100.0);
-                tracing::info!(
-                    pair_id, kind, decision_seq,session_epoch,seq_start,seq_end, first_leg = first_leg.as_str(), first_leg_passive,
-                    first_filled = %first_filled, second_filled = %second_filled,
-                    orphan_unwound = %orphan_unwound, residual = %residual,
-                    first_avg_px = ?first_avg_px.map(|p| p.to_string()),
-                    second_avg_px = ?second_avg_px.map(|p| p.to_string()),
-                    realized_edge_bps = ?realized_edge_bps.map(|v| (v * 100.0).round() / 100.0),
-                    est_cycle_fee_bps = (est_cycle_fee_bps * 100.0).round() / 100.0,
-                    net_edge_bps = ?net_edge_bps,
-                    est_fee_usd = (est_fee_usd * 10_000.0).round() / 10_000.0,
-                    exec_ms, inv_primary = %inv_primary, inv_hedge = %inv_hedge,
-                    open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
-                    cooldown_blocks, "pair_basis_cycle_exec"
-                );
-            }
-            PairStepOutcome::SingleLegReduced { leg, filled } => {
-                tracing::info!(
-                    pair_id,decision_seq,session_epoch,seq_start,seq_end,
-                    leg = leg.as_str(),
-                    filled = %filled,
-                    inv_primary = %inv_primary,
-                    inv_hedge = %inv_hedge,
-                    open_notional_usd = (open_notional_usd * 100.0).round() / 100.0,
-                    "pair_basis_single_leg_reduced"
-                );
-            }
-            PairStepOutcome::HaltedUncertain {
-                client_order_id,
-                leg,
-                reason,
-            } => {
-                tracing::error!(
-                    pair_id,
-                    client_order_id,
-                    leg = leg.as_str(),
-                    reason,
-                    inv_primary = %inv_primary,
-                    inv_hedge = %inv_hedge,
-                    "pair_basis_halted_uncertain"
-                );
-            }
-            PairStepOutcome::HaltedRisk { reason } => {
-                tracing::error!(
-                    pair_id,
-                    reason,
-                    inv_primary = %inv_primary,
-                    inv_hedge = %inv_hedge,
-                    "pair_basis_halted_risk"
-                );
-            }
-            PairStepOutcome::Hold { .. } | PairStepOutcome::ShadowSignal { .. } => {}
-        }
     }
 
     pub(super) fn build_snapshot<P: VenuePort, H: VenuePort>(
@@ -768,7 +751,9 @@ impl PortfolioTelemetry {
             passive_exit_ioc_bypasses = sum_u64(|m| m.passive_exit_ioc_bypasses),
             timeout_exit_deferrals = sum_u64(|m| m.timeout_exit_deferrals),
             total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
+            incomplete_cash_cycles = sum_u64(|m| m.incomplete_cash_cycles),
             orphan_unwinds = sum_u64(|m| m.orphan_unwinds),
+            leg2_liquidity_blocks = sum_u64(|m| m.leg2_liquidity_blocks),
             cooldown_blocks = sum_u64(|m| m.cooldown_blocks),
             "pair_basis_portfolio_heartbeat"
         );

@@ -64,16 +64,10 @@ pub struct StrategySnapshot {
     pub pending_exposure: f64,
     pub worst_case_long: f64,
     pub worst_case_short: f64,
-    /// Latest accepted strategy price sample used to mark positions; 0 when
-    /// no valid sample exists yet (never a placeholder). Repeated snapshots
-    /// re-export the same sample; the record `ts_ms` is write time only.
+    /// Latest accepted price sample (0 if none); repeated snapshots re-export it.
     pub mid: f64,
-    /// Origin of `mid`: `external_median`, `lighter_book` or `lighter_depth`.
     pub mark_source: Option<&'static str>,
-    /// Local wall clock (ms since epoch) when `mid` was sampled.
     pub mark_sampled_ms: Option<u64>,
-    /// Oldest SHM feed timestamp (ms since epoch) behind `mid`; feeder-defined
-    /// (venue time for most venues, receipt time for EdgeX). None if unknown.
     pub mark_feed_ms: Option<u64>,
     pub spread_bps: f64,
     pub adverse_selection: f64,
@@ -95,7 +89,6 @@ pub struct StrategySnapshot {
     /// Remaining venue volume quota reported by execution responses (`OPT-05`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_quota_remaining: Option<i64>,
-    /// Active deterministic defense state machine regime (`OPT-07`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defense_regime: Option<&'static str>,
 }

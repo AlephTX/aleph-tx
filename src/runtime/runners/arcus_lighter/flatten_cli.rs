@@ -279,6 +279,15 @@ pub async fn run_flatten_once<C: Clock>(
         .context("refusing --flatten-once while another live/flatten process holds the lock")?;
     let (handles, _) =
         run_preflight_checks(&cfg, env_path, PreflightMode::FlattenOnce, clock).await?;
+    let _host_locks = crate::runtime::account_locks::lock_arcus_lighter_live(
+        &cfg.network,
+        handles.arc_account.address(),
+        handles.arc_account.index(),
+        handles.lighter_domain.lock_slug(),
+        handles.lighter_creds.account_index(),
+        &handles.lighter_creds.all_api_key_indices(),
+        i32::try_from(cfg.lighter_market_id).context("lighter_market_id out of i32 range")?,
+    )?;
     let arc_trading = handles
         .arc_trading
         .as_ref()
