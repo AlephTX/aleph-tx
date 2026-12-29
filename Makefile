@@ -1,6 +1,6 @@
 # AlephTX build, verification, and operations entry points. Run `make help`.
 
-.PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go check fmt-check benchmark clean status
+.PHONY: help build build-rust build-feeder build-release-portable test test-rust test-go test-miri check fmt-check benchmark clean status
 .PHONY: trade check-example-profiles test-doc
 .PHONY: dashboard-install dashboard-build dashboard-check dashboard-dev test-python test-research check-repo-hygiene
 .PHONY: lighter-up lighter-down
@@ -71,6 +71,10 @@ test-rust:
 test-go:
 	cd feeder && go test -race ./...
 
+test-miri:
+	MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly-2026-12-02 miri test --locked -p aleph-shm -p aleph-abi -p aleph-domain
+	MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly-2026-12-02 miri test --locked -p aleph-exec --lib -- dms:: oms:: risk_pipeline::
+
 test-python:
 	cd deploy/oasis && python3 -m unittest discover -v -p 'test_*.py'
 
@@ -130,7 +134,17 @@ check-example-profiles:
 	"$(BIN_DIR)/entropy_lighter_basis" --check config.trade_xyz_lighter_basis.example.toml
 	"$(BIN_DIR)/arcus_rh_turnover" --check examples/arcus_rh_turnover_canary.toml
 	"$(BIN_DIR)/lighter_queue_mm" --check examples/lighter_queue_mm_meta_canary.toml
+	"$(BIN_DIR)/pair_basis" --check config.pair_basis.arcus_xyz_mu.example.toml
+	"$(BIN_DIR)/pair_basis" --check config.pair_basis.arcus_xyz_nvda.example.toml
+	"$(BIN_DIR)/pair_basis" --check config.pair_basis.bulk_hl_btc.example.toml
+	"$(BIN_DIR)/pair_basis" --check config.pair_basis.bulk_xyz_mu.example.toml
 	"$(BIN_DIR)/pair_basis" --portfolio-check config.pair_basis.multivenue_portfolio.example.toml
+	"$(BIN_DIR)/track01_track02_shadow" --track 1 --config examples/track01_lead_lag_shadow.toml --check
+	"$(BIN_DIR)/track01_track02_shadow" --track 2 --config examples/track02_shielded_maker_hedge_shadow.toml --check
+	"$(BIN_DIR)/track01_track02_shadow" --track 3 --config examples/track03_arcus_rwa_shadow.toml --check
+	"$(BIN_DIR)/track01_track02_shadow" --track 3 --config examples/track03_core4_patient_shadow.toml --check
+	"$(BIN_DIR)/track01_track02_shadow" --track 3 --config examples/track03_lighter_rh_standard_shadow.toml --check
+	"$(BIN_DIR)/track01_track02_shadow" --track 3 --config examples/track03_queue_priority_mm_shadow.toml --check
 
 # Core Build
 build: build-rust build-feeder

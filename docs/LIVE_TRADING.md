@@ -327,6 +327,68 @@ prove a missing order terminal on its own. Preserve the release, state root
 and evidence, inspect outstanding orders and actual exposure, and escalate
 for separately authorized recovery. Never retry an unknown order blindly.
 
+A portfolio stop may reduce an intact residual pair once. Require a
+synchronous positive partial fill on the primary, a full direct fill of
+the exact matching hedge and both exchange order IDs. Confirm a clean
+journal, no pending orders, unchanged opposite residual positions, zero
+open orders and fresh quotes on both venues. Recheck the Arcus pool
+where applicable, debit all reads and repeat the original risk checks.
+The additional checks may use at most 750 ms of the remaining shared
+3 s recovery budget and must preserve the 1.5 s proof allowance.
+The second pair uses fresh order IDs. Never repeat the attempt after
+another partial, an ambiguous response, a rate limit or a failed check.
+The final account sweep must still verify every slot.
+
+Before reducing an opposite-sign pair with an Arcus leg, the live adapter
+checks the address and account index returned by a single `GET /v1/rateLimit`.
+Each check costs two Arcus IP units, including on failure. The ordinary
+read runs inside the write deadline. A full 23-Arcus-slot pass adds 46
+units. The stop does not assume a refill or reserve that capacity on
+behalf of other clients.
+
+Use the [pool response](https://docs.arcus.xyz/api-reference/public/get-current-rate-limit-usage.md)
+as a relative delay in milliseconds. Headroom requires `used < cap` and
+an explicit zero delay. A missing or positive delay with reported headroom
+blocks admission. Only an exactly full pool reporting a positive delay
+can wait once **before sending either leg**. Measure from local receipt
+with the monotonic clock, then require a fresh response. The entire
+check must finish in less than 750 ms. The wait, second pool check and
+new two-venue account round spend the shared 3 s recovery budget.
+Require positive capacity, no remaining cooldown, authoritative positions
+matching both original quantities, zero open orders and fresh books.
+Admission must still leave the full 1.5 s receipt-proof allowance.
+An unavailable first reading or inconclusive refresh blocks subsequent
+paired attempts on that pool. A confirmed full pool without a usable
+wait can still permit reduction of existing excess on the healthy leg.
+Never use a failed post-wait comparison to size an order.
+
+An account-pool snapshot cannot predict IP throttling or prove delivery.
+A real HTTP 429 still fences the affected family. A timer or a
+`Retry-After` header cannot release it. The fence also blocks same-family
+excess reductions. A 429 response header fences a stop submission even if its body stalls. Keep protective
+reductions on a healthy venue subject to all original checks.
+The original denied-submit exercise at the first Arcus slot must leave
+23 matched pairs intact. If a gateway replies 429 after executing the
+order, keep its intent unresolved until the exact terminal is proved.
+A zero balance alone cannot justify a dependent hedge or a retry.
+
+During the initial sweep, honor pre-existing cooldowns. Once a lane
+observes a 429, stop pending work in that family before its next poll.
+A previously dispatched slot must still have both legs checked. Where
+the original verification reserve permits, read the open-order list
+without issuing a cancellation and then obtain a fresh account snapshot.
+A nonempty or truncated list, a second limit or insufficient headroom
+blocks verification. Never count a skipped leg as freshly checked after
+a write or an expired write window.
+
+The controlled loopback suite checks POST for orders and cancellations,
+GET for pool, terminal, open-order and account queries. Record the
+wire method separately from the path. Reproduce both the pre-execution
+refusal and the uncertain post-execution 429 response. Neither is a
+successful flat stop.
+The separate pre-send recovery exercise must show 38 verified slots
+without a second submission. Keep these two outcomes separate.
+
 The application accounts for its own recent REST attempts. Other clients
 sharing the IP consume the same venue quota. Check their traffic and
 recovery headroom separately. A reconciliation checkpoint can shorten a
@@ -382,6 +444,13 @@ The test measures simulated venue calls and local elapsed time. A refusal
 after a 429 can protect the remaining pairs while leaving inventory open.
 Keep the count of verified slots separate from the number of orders sent.
 
+For the isolated HTTP exercise, run
+`cargo test --frozen -p aleph-tx --lib controlled_http_stop_five_cases -- --ignored --nocapture`.
+It uses private loopback listeners, a 60 s pre-window and synthetic
+background attempts. Check the client/server multiset, pool probes,
+lookups, writes, residual legs and both deadlines. All rows are
+`exercise_only`, including successful receipt and pool recovery.
+
 For a controlled same-host capture, use the memory-only `AttemptRecorder`
 from `scripts/pair_basis_stop_capture.py` at the request boundary or
 provide equivalent redacted streams. The helper requires explicit
@@ -411,7 +480,378 @@ instrumentation. Running the audit command alone captures no traffic.
    `EXERCISE_ONLY`. Source completeness and the claimed origin still require
    independent review. Never substitute an exercise for observed load.
 
+An `observed` trial also needs `lifecycle_proofs` keyed by the exact source
+roster. Each source records a positive `producer_epoch`, `start_seq=1`,
+`end_seq` equal to the attempt count, `clean_exit_verified=true` and
+`idle_confirmed` true only for a verified idle stream. The recorder closing
+its own buffer cannot establish the producer's exit or the absence of other
+traffic. Verify both independently. Attach `terminal_proof_ms` to every
+observed primary order, including retries, as the offset from the stop when
+its terminal evidence was available. The dependent hedge must wait for
+all preceding primary proofs on that slot. Keep the evidence incomplete if
+the ordering cannot be established at the supplied resolution.
+
+For observed cases on one verified host monotonic clock, preserve absolute
+nanoseconds. Reusing a stop window, the same runner request (nanosecond
+and sequence), or a collector window invalidates both affected cases.
+Pre-stop background can overlap. Do not combine clock domains after a
+reboot. AE41 does not identify the host boot, order, slot or fault.
+
+#### Rechecking retained evidence offline
+
+When an independent supervisor has retained redacted wire frames,
+pipe a private `pair_basis_e4_reaudit_v1` object into
+`python3 -B -S scripts/pair_basis_e4_reaudit.py`. The top-level fields
+are `schema`, `capture` (the unchanged `pair_basis_stop_capture_v1`
+envelope), and `windows` keyed by case. The synthetic fixture in
+`scripts/test_pair_basis_e4_reaudit.py` exercises the reader.
+
+* Each window contains the independent numeric `sources` roster,
+  `start_ns`, `end_ns`, the collector error count `errors`, `frames`
+  and the supervisor's `faults`. Preserve original receive order.
+  Each frame has `source`, `received_ns` and `frame_hex` containing
+  exactly the 25 bytes of AE41 or AE42. Exclude socket credentials.
+* For each independently observed runner fault supply `seq`,
+  `attempt_ns`, `observed_ns` and `outcome`. Supported outcomes are
+  `lost_receipt`, `http_429`, `timeout` and `partial_fill`. The normal
+  case has an empty list. A pool wait cannot satisfy `http_429`.
+  Never derive supervisor records from the labels under review.
+* Use the time the fault became known to the runner for `observed_ns`.
+  For order faults, supply `terminals` in execution order. Each proof
+  carries `seq`, `terminal_ns`, `requested_parts` and `filled_parts`.
+  Use a common normalized integer scale within that chain, without raw
+  quantities. The first proof must match the disputed order. A partial
+  terminal requires evidence of the residual on the same leg. Check
+  subsequent writes against prior proof times. All disputed quantities
+  must reconcile before final verification. A 429 cannot justify another
+  order in the same pool. These checks review existing records only.
+  AE41 cannot distinguish endpoints sharing a read code and weight.
+* Inspect `status`, `consistent_cases`, `missing_cases`, `coverage_gaps`
+  and per-case `results`. Zero exit indicates a parsable report.
+  Validate the supervisor, clock domain, producer lifetimes, slot
+  mapping, outcomes and flat proofs independently. The reader always
+  returns `provenance_verified=false` and `live_authorized=false` on
+  valid input. Aggregate diagnostics cannot be converted into raw trials.
+
+#### Independent E4 receivers for a supervised stop
+
+Enable only in an authorized measurement release after the route is
+verified flat, with no orders or unresolved intents. Keep the five paths
+distinct and absolute under a private socket directory owned by the
+collector, group accessible to the service users (0750, sockets 0620).
+Set `ALEPH_E4_SOCKET` and `ALEPH_E4_BOUNDARY_SOCKET` for the runner,
+feeder, monitor and each rolling recorder, including its child (both keys are
+preserved from destination `/etc/aleph-tx/monitor.env` and redacted in
+`--dry-run` by `deploy/oasis/sync_monitor_env.py`). Set
+`ALEPH_E4_ORDER_SOCKET`, `ALEPH_E4_HTTP_SOCKET` and
+`ALEPH_E4_WITNESS_SOCKET` only for the portfolio
+runner. These are service environment variables. A receiver cannot enable
+hooks on an existing PID.
+A missing peer must never delay an order or relax a budget.
+
+Use five separate read-only observers on the same Linux boot. Use
+Python 3.11 or later. Reserve a fresh private directory (0700, files 0600)
+outside Git. Each observer creates its output exclusively. The example
+uses the independent supervisor's archive directory in `$archive`,
+approved socket directory in `$sockets`, and an opaque trial key in
+`$trial`. Run each command separately before the observation. A trial
+key does not establish a fault classification.
+
+Resolve the five socket names to distinct paths under a shared, protected
+directory such as one under `/run`. Service-private temporary directories
+can hide sockets from other units. Existing receiver sockets are never
+replaced. Use one trusted collector UID for all private files and verify
+access to the required process environments, file descriptors, journals
+and systemd metadata. A new service invocation must not be mistaken for
+an old one. Rehearse clean exit and failed exit on the matching Linux
+service manager with a nontrading stand-in. If the manager discards the
+original ExecMain identity or exit status, keep the trial incomplete.
+
+```bash
+python3 -B -S scripts/pair_basis_e4_collector.py \
+  --socket "$sockets/rest.sock" --boundary-socket "$sockets/boundary.sock" \
+  --seconds 900 --progress-seconds 30 --output "$archive/$trial.meter.json"
+
+python3 -B -S scripts/pair_basis_e4_orders.py \
+  --socket "$sockets/orders.sock" --seconds 900 --output "$archive/$trial.orders.json"
+
+python3 -B -S scripts/pair_basis_e4_http.py \
+  --socket "$sockets/http.sock" --seconds 900 --output "$archive/$trial.http.json"
+
+python3 -B -S scripts/pair_basis_e4_witness.py \
+  --socket "$sockets/witness.sock" --seconds 900 --output "$archive/$trial.witness.json"
+
+python3 -B -S scripts/pair_basis_e4_watch.py \
+  --portfolio /etc/aleph-tx/pair_basis_portfolio.toml \
+  --journal-dir /var/lib/aleph-tx-pair-basis --seconds 900 --output "$archive/$trial.journal.json"
+```
+
+* Retain the complete minute before the independent signal time, plus
+  leading and trailing producer snapshots. Allow time for journals to
+  open, the five observers to initialize and the process to exit. The
+  observers never send signals or query accounts. A timed-out capture,
+  failed exit, changed roster or missing stream remains incomplete.
+* AE45 reports an absolute attempt counter, cumulative send or history
+  failures, pending histories and monotonic time under the producer lock.
+  Version 2 checks both endpoints and intermediate snapshots. It verifies
+  a live source with no new attempts by equal counters and no pending
+  work. The runner also needs its exit frame and successful systemd
+  exit for the same invocation. Keep other producers alive. A prefix can
+  predate the proven window, but no sequence number may be rewritten.
+  The legacy v1 reader still requires its original lifecycle proofs.
+* For runner Arcus pool actions before the stop, and initial cancellations
+  before the first shutdown order, record `kind=arcus_pool`, `venue=arcus`,
+  `weight=0`, `pool_code` and `pool_units`. The legacy exercise encodes
+  codes 12, 13, 14, 15 as 1, 1, 1000, 1 respectively. Only 13 and 14
+  qualify for that initial cancel phase. Preserve the original sequence,
+  time, AE41 code and separate pool evidence. Ordinary shutdown orders
+  retain `kind=order`. An observed runner action 14 or 15 in the billing
+  window blocks acceptance pending [verified charges](PAIR_BASIS_E4_FENCE.md).
+* AE43 binds an actual submission to source zero, the exact AE41
+  attempt, slot and leg. A synchronous terminal or a later verified
+  terminal after an uncertain response is required. Ratios are reduced
+  for each order separately. The journal witness pins the active files
+  via the original process's open descriptors, checks unchanged prefixes,
+  configuration and sessions, then recovers the common quantity scale
+  for retries on each slot and leg. AE44 records signal handling, the
+  final cancellation and verification rounds, and the local result.
+  An error string, a pool wait and a timeout cannot establish HTTP 429.
+* AE46 records Arcus HTTP response headers on a separate socket. The
+  32-byte network-order frame `!4sQQQBBH` carries `AE46`, the original
+  AE41 sequence and attempt time, the header observation time, AE41
+  kind, endpoint class and HTTP status. Both producer times use
+  `CLOCK_MONOTONIC` nanoseconds. Endpoint classes 1 through 5 are POST
+  placement, GET order lookup, other GET, other POST and GET rate limit.
+  No URL, request body, order ID or response text is retained. Responses
+  can arrive out of order. Missing headers never prove a status.
+* AE47 independently classifies the request given to the transport.
+  The runner samples one monotonic header time and supplies that value
+  to both encoders. Independent Linux receivers check kernel PID and
+  UID credentials, the original process start and host boot. They
+  preserve their own receive times. The two receive times may differ.
+  Never reconstruct either input by copying the other channel.
+* The AE47 frame is 44 bytes in network order `!4sQQQQBBBBBBH`.
+  It carries the magic, AE41 sequence, attempt time, header time,
+  parent placement sequence, kind, method (1 GET, 2 POST), endpoint,
+  scope, slot, leg and HTTP status. Scope 1 is a stop placement with
+  its own sequence as parent. Scope 2 is a receipt GET with an earlier
+  placement sequence, matching slot and leg, and a prior 200 or 202
+  response to that submission. Scope 0 has no parent (0), slot (255)
+  or leg (255). It cannot establish an order association.
+* The strict reader requires matching AE41 attempts and both headers for
+  each runner Arcus request during the stop. It checks times, request
+  kinds, endpoints, statuses, account-free order bindings and AE43 phases.
+  An apparent direct positive fill requires a successful bound receipt
+  lookup. A transport error with no response leaves coverage incomplete.
+  A request pending at listener startup retains its original clock. A
+  response spanning the stop boundary raises `pending_http_at_stop`.
+  Pre-stop responses cannot supply a missing in-stop event.
+  Final sweep responses must succeed before the next phase is recorded.
+  A 429 in another case or a new 429 request after claimed verification
+  raises `unexpected_http_429`. Neither can be hidden by a clean journal.
+* The strict v3 audit requires the Arcus list from the cancellation phase
+  and, separately, two account-class reads and another list in the final
+  verification phase. A single-order or rate-limit lookup cannot stand in
+  for an account read. A read used to establish a complete response needs
+  HTTP 200. These are minimum counts. The classes do not distinguish two
+  summaries from a summary and positions or prove the account identity.
+  Check the independent account evidence even when the counts match.
+* A recovery following AE43 phase 2 or 3 can reuse an existing verified
+  placement binding for a direct receipt GET. The request must match the
+  original account and order, and its own response must precede phase 6.
+  A lookup completed before the gap, an unbound history scan, a later
+  position snapshot or a shared timestamp cannot prove that recovery.
+  The observer never creates a lookup to fill an evidence gap.
+* For `rate_limit` the chain requires a matching AE46 header for every
+  runner Arcus attempt during the stop. The `pair_basis_e4_http_v1`
+  format cannot establish an observed 429 case for this runner. A
+  placement 429 fences the reads needed for the recovery lookup.
+  Its order sequence stops at AE43 phases 1 and 4. A proposed phase 6
+  after that fence is unreachable (`unreachable_post_429`). Other POST
+  endpoints cannot substitute for placement. A GET 429 belongs only to
+  its own read. A bound receipt GET 429 also fences recovery
+  (`unreachable_receipt_429_terminal`). An unbound read cannot prove
+  it came from the stop task (`unverified_get_429_stage`). Background
+  requests may overlap the stop. These outcomes remain `INCOMPLETE_EVIDENCE`.
+  Keep the fence intact. Synthetic sequences are exercise controls only.
+* Preserve separate independent timing, account, capacity and fault
+  records. Bind each trial to its actual outcome only after reviewing
+  those sources. Never create live faults, open new positions or restart
+  a service to populate a case. A natural drain does not establish the
+  38 initially paired slots required by the capacity test.
+  Starting the live canary enables trading. Observation tooling gives
+  no permission to start it or to bypass release gates.
+
+For offline review, organize the retained private files by the five
+v1 case names. Keep `capture.json` from the independent supervisor, and
+`<case>.meter.json`, `<case>.orders.json`, `<case>.http.json`, `<case>.witness.json`,
+`<case>.journal.json`, `<case>.timing.json` and `<case>.faults.json` (the independently recorded
+fault array described below). The supervisor's `pair_basis_stop_capture_v2` keeps the v1
+event and summary fields, uses original absolute sequences and omits
+v1 lifecycle proofs. Each stream covers the verified interval from
+`pair_basis_e4_boundaries.window_bounds`, exclusive of the starting
+sequence and inclusive of the ending sequence. Use the complete source
+map, including all recorder children. Do not infer the independent
+stream from the archive being evaluated.
+
+For the independent start time, the authorized external sender can use
+`pair_basis_e4_timing.dispatch_interval` around a single already authorized
+synchronous stop notification. It accepts a private output path, the
+previously verified PID and invocation, and the signal name. The sender
+calls the yielded marker once immediately on successful return. The helper
+never sends signals or invokes service controls. A recording failure must
+never delay protective actions or justify another signal. Leave the case
+incomplete. Never wrap a manual wait, an asynchronous service job or a
+natural drain. SIGUSR1 does not qualify.
+
+The sender checks the pinned pidfd, process start ticks, service identity,
+restart count, boot and time namespace. Preserve the return interval and
+verify the sending process independently. Record the lower bound as
+`stop_ns`. Measure the full minute of prior activity from that bound.
+Neither an AE44 handler nor a systemd state change can recover a missing
+dispatch time. Preserve independent verification time in `verified_ns`.
+The strict reader requires each order's AE41 arrival before 30 seconds
+and an external upper bound on application completion before 40 seconds.
+It takes the earlier of AE44 success receipt and the end of the original
+process exit timestamp's microsecond. The same invocation must still
+exit cleanly. Those bounds cover timing only. They cannot establish
+account state or authenticate a sender. Keep the original exchange and
+supervisor records separately.
+
+Run `python3 -B -S scripts/pair_basis_e4_archive.py --archive "$archive" --require-timing`.
+This includes the AE47 requirements of `--require-witness`.
+The private in-memory equivalent is `pair_basis_e4_chain_v3` with
+`capture` and `records` keyed by case, each containing `meter`, `orders`,
+`http`, `witness`, `journal`, `timing` and `faults`. Pipe only that envelope into
+`python3 -B -S scripts/pair_basis_e4_chain.py`. Inspect every missing case,
+component and coverage gap. The archive command exits 0 for consistent
+traces, 1 for exercise or incomplete evidence, 2 for invalid input.
+Neither command authenticates the original supervisor or authorizes
+production. Preserve separate provenance review and all release gates.
+
+Inspect `witness_diagnostics` for each trial. It separates matching
+headers, stop placements, receipt lookups and unbound requests. Counts
+remain diagnostic when a terminal, journal or exit is missing.
+`same_runner=true` and `third_party_verified=false` identify the common
+source. Independent delivery can reveal disagreement and loss. It cannot
+authenticate a venue response or replace the external supervisor.
+Use the legacy reader only to investigate older captures. Check new
+trials with the strict option even if one receiver has not produced a
+file. A receiver cannot attest its own input or enable trading.
+
+Close each archive before review. The file readers check ownership,
+permissions, file identity and content again after the audit. A change
+during review, including replacement of the archive directory, invalidates
+the result. These checks cannot establish what happened before review.
+An incomplete trial may still identify a reused runner, invocation or
+journal session. Keep every surviving part of each declared trial.
+Overlapping stop intervals cannot be separate observations. On the same
+boot two generations of the portfolio service cannot both be active.
+The v2 meter comparison checks the first runner AE45 against the end of
+the previous runner's systemd exit microsecond. A receiver can continue
+after producer exit. External background windows can overlap.
+
+**Reviewing original trial names against a separate supervisor index**
+
+When the supervisor retained an independent index, use the following
+offline reader. It enforces the v3 checks without renaming files,
+inferring outcomes from filenames or merging records on disk.
+
+```bash
+python3 -B -S scripts/pair_basis_e4_intake.py \
+  --archive "$archive" --supervisor "$supervisor"
+```
+
+Use two disjoint, owner-only directories on the review host. The receiver
+directory holds `<trial>.meter.json`, `<trial>.orders.json`,
+`<trial>.journal.json`, `<trial>.http.json` and `<trial>.witness.json`.
+The independent supervisor directory holds `<trial>.timing.json`,
+`<trial>.faults.json`, the original v2 `capture.json` and `e4-index.json`.
+Preserve original file bytes, including line endings.
+
+The supervisor retains the following exact index fields. See the
+[synthetic tests](../scripts/test_pair_basis_e4_intake.py) for the format.
+
+| Field | Meaning |
+|---|---|
+| `schema` | `pair_basis_e4_index_v1` |
+| `origin` | `exercise` or `observed`, matching the original capture |
+| `capture_sha256` | Lowercase SHA-256 of the exact supervisor capture |
+| `cases` | Map of independently classified case names to `trial` and `sha256` |
+| `trial` | Unique opaque token using 1 to 96 ASCII letters, digits, underscores or hyphens, distinct even ignoring case |
+| `sha256` | Map from the seven part names to lowercase SHA-256 values independently retained for that trial |
+
+Record the digests at original handoff, and preserve the separately
+reviewed case mapping and index under independent custody. Do not rebuild
+the index from files under review. The tool cannot authenticate that
+custody, distinguish fabricated observations from genuine records or
+authorize trading. Missing inputs yield only a fixed category or the
+affected case and part names. A partial bundle receives no consistent
+case credit. With complete inputs the report gives per-case gap counts
+and the placement and receipt fence indicators. Exit 1 covers exercises
+and incomplete evidence, exit 2 covers invalid or changing inputs, and
+exit 0 indicates consistency only. Keep the original archive for further
+review. The older reader remains available for existing archives.
+
+For observed Tokyo records, check the exact nine producers. These are the
+runner, the feeder, the monitor, and three recording supervisors with one
+child each. Each supervisor emits zero counters and no AE41 or AE42 frames,
+including at the edges of the recording. Its declarations cannot stand in
+for the child's measured requests or independent network attribution.
+
+The strict v3 reader checks that the live runner could have sent each
+order. A new submission must follow the preceding terminal, including
+across slot boundaries. A zero fill cannot establish a completed pair.
+An intact residual can be reduced once after a synchronous partial primary
+and a synchronous, fully filled matching hedge. The follow-up pair must
+close the exact remaining quantities with two full fills. A single hedge
+retry cannot satisfy this test.
+
+Every Arcus primary, including a residual, needs a successful new order
+pool GET before submission and after the preceding terminal. The response
+must precede the residual inventory checks. Those checks require fresh
+account and open-order reads for both legs before the second pair.
+Arcus needs two complete account-class responses and one listing.
+A pool GET, a receipt GET, a partial response or a later final sweep
+cannot replace them. The classes cannot establish the account identity,
+exact position, pool headroom or freshness of a local book. Preserve the
+independent evidence for each of those facts.
+
 #### Measuring consumers on a shared Linux host
+
+For a stopped-runner maintenance window, verify the new release in each
+recording supervisor and its child after the previous window has sealed.
+Leave active recordings intact. Check both socket settings on every live
+producer, the two funding history schedules and a stable process roster.
+For an already retained private `pair_basis_maintenance_external_v1`
+capture, run the following offline on the evidence host.
+
+```bash
+python3 -B -S scripts/pair_basis_e4_maintenance.py < "$private_sample"
+```
+
+The audit expects the feeder, monitor, three recorder supervisors and
+their three children. It requires at least 300 seconds of common AE45
+coverage and replays AE41 attempts and AE42 receipts against each
+producer's absolute counters. The first counter can be nonzero. A
+source can be silent only when its counter history supports that result.
+Check every unmatched charge, socket owner and change of process identity.
+The per-source classes use the private source map's numeric IDs. The
+rolling estimate includes history debits through their receipt time and
+excludes unpriced calls. It covers only the selected interval. Inventory
+other consumers of the same IP separately, including other machines.
+
+The maintenance reader also checks pending history counts outside the
+first and last idle counters against the original AE41/AE42 order. These
+checks cannot extend the measured interval. Inspect `peak_coverage`
+and `modeled_peak_60s_covered` separately from the common interval totals.
+Only complete rolling windows get that estimate. Preloaded requests do
+not prove coverage before the first counter.
+
+Exit 1 reports a readable maintenance sample with incomplete stop
+evidence. Exit 2 rejects invalid, inconsistent or insufficient input.
+Neither result authorizes a start. A stopped runner cannot supply an
+order terminal, the independent stop clock or a 38-slot capacity trial.
 
 Run `python3 -B -S scripts/pair_basis_egress_sample.py` for a read-only
 120-second survey of the six Tokyo services. It needs access to cgroup v2,
@@ -473,6 +913,15 @@ restarting units requires the applicable maintenance authorization.
    `scripts/pair_basis_egress.py`. Supply the independent stop envelope,
    a verified service-label to numeric-source mapping and the per-case
    results. Preserve the original producer timestamps in both streams.
+   For each history attempt, preserve the AE41 source, sequence, time and
+   venue and the AE42 receipt time and original row count. In a capture
+   stream these are `seq`, `ns`, `venue`, `receipt_ns` and `history_rows`,
+   with `weight=0` on the raw request. The merged trace uses
+   `receipt_offset_ms` relative to the stop. A verified conservative billing
+   bound counts the upper charge once whenever the attempt-to-receipt
+   interval overlaps the inclusive 60-second window. Debits for different
+   requests can occur at opposite ends of those intervals. Applying the
+   same timing assumption to every request can understate the peak.
    The comparison includes simultaneous retries and missing tails.
    Independently verify idle sources, terminal counts, pending intents and
    the final sweep. The diagnostic CLI prints aggregates only. It cannot
@@ -484,10 +933,11 @@ The [Arcus rate table](https://docs.arcus.xyz/api-reference/rate-limits.md)
 charges `fundingRates` a base of 20 plus one unit per complete group of
 20 returned rows. Count rows before filtering or deduplication. The variable
 charge is applied after execution. For single order actions track the
-subaccount pools separately from their zero IP weight. One cancel-all
-draws 1,000 cancel units. Scheduled cancellation has additional quotas.
-Neither a zero IP charge nor a count of attempted units proves headroom.
-The receiver flags pool verification as outstanding.
+subaccount pools separately from their zero IP weight. Published cancel-all
+charges conflict. Arming or refreshing a scheduled cancellation draws from
+the cancel pool and has separate quotas. Neither zero IP weight nor an
+attempt count proves headroom. See the [429 stop analysis](PAIR_BASIS_E4_FENCE.md)
+for the conflicting sources and the offline failed-stop diagnostic.
 
 The [Hyperliquid rate table](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)
 assigns `fundingHistory` a base of 20 plus a charge per 20 returned rows.
@@ -559,6 +1009,48 @@ unrelated rolling peaks. The receiver reports missing initial sequences
 separately from later gaps. Both invalidate coverage. The peak count of
 unresolved attempts is separate from the peak known weight. These peaks
 can occur at different times. Neither diagnostic grants admission.
+
+#### Read-only monitoring during a trading hold
+
+Use `scripts/pair_basis_live_watch.py` only on the trusted monitor host
+with the expected release. It reads the existing loopback status and
+alert caches. A new connection requires all seven source timestamps to
+advance. An alert on either read remains visible if the other read fails.
+A working HTTP endpoint does not establish that the alert loop ran, or
+that there are no open orders.
+
+The local receiver in `scripts/pair_basis_watch_stream.py` accepts only
+redacted fields over an approved IAP connection. It checks the frozen
+observer digest, bounds a stalled upload or incomplete line and records
+reconnections. The independent file reader in
+`scripts/pair_basis_watch_health.py` marks a sample at least 55 seconds
+old as unknown. Check its own `checked_at` first. An old health file
+cannot attest to current coverage. A gap is never a clear signal.
+Local observation depends on the login session, network and IAP access.
+Neither helper changes any trading service or enables order placement.
+
+**Investigating a Lighter Core exposure during a hold.** Compare the monitor
+account with the registered public Core index inside the trusted environment.
+Keep Robinhood Chain and other accounts separate. To check one nonzero Core
+perpetual position, use the in-memory [ledger review](../scripts/lighter_exposure_review.py)
+with the [synthetic example](../scripts/test_lighter_exposure_review.py).
+The caller supplies a trusted cutoff in Unix milliseconds and parsed responses
+from one authenticated scope. Collect account snapshots around the active
+order list, market-specific inactive orders and descending trades. Supply
+the matching market metadata. Reject duplicate JSON fields before decoding.
+Do not log these inputs or use a trading runner to investigate.
+
+The review checks the stable account watermark, empty active response and
+owner-bound fills back to the last zero position. It validates older rows
+on the supplied trade page. An unmatched filled order timestamped in seconds
+requires matching earlier fills, with its entire second before the replayed
+segment. An older millisecond timestamp must precede the first fill.
+Market quantity, absolute quote amounts, exact average and sub-tick differences
+are separate diagnostics. An empty response does not establish continuous
+order coverage. Neither the source nor the complete history is authenticated
+by this parser. To attribute an order to a strategy, independently match its
+venue, account, market, order and trade identifiers to a retained session.
+An unresolved exposure still blocks recovery.
 
 #### Choosing the recovery command
 

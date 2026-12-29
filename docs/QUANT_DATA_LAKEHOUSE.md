@@ -110,7 +110,7 @@ TCP sysctls sized to stay comfortably within a 49-day promotional credit budget:
 
 | Component | `oasis-tokyo` Production Spec | Engineering Rationale |
 | --- | --- | --- |
-| Machine type | `t2d-standard-2` (2 vCPU = SMT siblings of one physical AMD EPYC Milan Zen 3 core, 8 GB RAM + 4 GB swap) | One physical core with two hardware threads, so the 4+ vCPU CPU-affinity layout in [the edge runbook](../deploy/oasis/README.md) does not fit; override `CPUAffinity` through a systemd drop-in when a second live unit shares the host. Can be resized offline to `t2d-standard-4` in 30s without changing IP or disk. |
+| Machine type | `t2d-standard-2` (2 vCPU = 2 dedicated non-SMT physical AMD EPYC Milan Zen 3 cores, 8 GB RAM + 4 GB swap) | Tau T2D provides one physical core per vCPU without hyperthreading (matching `src/transport/mod.rs`), while 2 total cores still do not fit the 4+ vCPU `CPUAffinity=2` layout in [the edge runbook](../deploy/oasis/README.md); override `CPUAffinity` through a systemd drop-in when a second live unit shares the host. Can be resized offline to `t2d-standard-4` in 30s without changing IP or disk. |
 | Boot disk | **`60 GB` `pd-balanced`** (Ubuntu 24.04 LTS) | Provides >`40 GiB` free buffer for 10-hour multi-venue capture windows prior to verified Google Drive eviction (`evict-local`) and permanent local SQLite order history (`telemetry.sqlite3`). |
 | NIC driver | **`GVNIC`** (`--network-interface=nic-type=GVNIC,network-tier=PREMIUM`) | Replaces legacy `virtio_net` (`ens4`) with Google Virtual NIC (`gve`) for cleaner packet pacing and lower tail latency. |
 | External IP | **Reserved Static Regional IP (`asia-northeast1`, `PREMIUM`)** | Verified for `country=JP` (`NRT`) and `200 OK` / `101 Switching Protocols` across Arcus, Entropy (`io:*`), TradeXYZ (`xyz:*`), Lighter Robinhood, Lighter Core, and Binance USD-M. |
@@ -286,17 +286,20 @@ against the original archive before scoring it.
 
 ```sql
 -- 1. Causal ASOF cross-venue NVDA quote dislocation: Arcus vs TradeXYZ (xyz:NVDA)
---    Always pre-filter each leg in a CTE before ASOF JOIN so each venue matches
---    the latest prior quote of the counterparty venue rather than itself.
+--    Always pre-filter each leg in a CTE and tie-break same-ms multi-updates by
+--    highest sequence (`QUALIFY ROW_NUMBER()`) before ASOF JOIN so each venue matches
+--    the deterministic latest prior quote of the counterparty venue rather than itself.
 WITH arcus_bbo AS (
-    SELECT collector_region, available_at_ms, bid_px, ask_px, bid_px_f64, ask_px_f64, mid_px_f64
+    SELECT collector_region, available_at_ms, sequence, bid_px, ask_px, bid_px_f64, ask_px_f64, mid_px_f64
     FROM v_bbo_quotes
     WHERE collector_region = 'tokyo' AND venue = 'arcus' AND market = 'NVDA-USD' AND tradable
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY collector_region, available_at_ms ORDER BY sequence DESC) = 1
 ),
 xyz_bbo AS (
-    SELECT collector_region, available_at_ms, bid_px, ask_px, bid_px_f64, ask_px_f64, mid_px_f64
+    SELECT collector_region, available_at_ms, sequence, bid_px, ask_px, bid_px_f64, ask_px_f64, mid_px_f64
     FROM v_bbo_quotes
     WHERE collector_region = 'tokyo' AND venue = 'trade_xyz' AND market = 'xyz:NVDA' AND tradable
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY collector_region, available_at_ms ORDER BY sequence DESC) = 1
 )
 SELECT
     x.available_at_ms,

@@ -62,10 +62,12 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 
 1. 组合字段为 `schema=pair_basis_capture_v1`、`portfolio_id`、`session_id`、`start_ms`、`cutoff_ms`、`code_sha`、`config_digest`、`slot_count` 和 `slots`。按原清单列齐所有槽，包括无订单的槽。不得混合不同启动会话。
 2. 每槽提供 `pair_id`、`epoch`、`primary`、`hedge`、单个 epoch 的 `journal` 记录数组及按发生顺序的 `cycles`。每腿给出实际场所、市场、市场数值 ID、既有的 scope 摘要、线性合约乘数、报价币、期初与截止库存。非零库存需同截面的 `opening_mark_usd` 或 `ending_mark_usd` 及对应毫秒时间。原记录见 [ExecutionJournalRecord](../crates/aleph-exec/src/journal/mod.rs) 和 [订单命名空间](../src/strategy/pair_basis_ids.rs)。上游须按原始账户绑定独立提取两个 scope，不得从待验证的同一条意图反推整份清单。
-3. `cycles` 取 [pair_basis_cycle_exec 和 pair_basis_single_leg_reduced](../src/runtime/pair_basis_portfolio_telemetry.rs) 的字段。新格式使用 `session_epoch`、`decision_seq`、`seq_start`、`seq_end`，后两项构成左闭右开的订单序列范围。单腿减仓将范围内同腿、同向的全部 `x` 分片按实成量合计，包括零成交。提供 `routes` 时应列齐 `pair_basis_route_decision` 的配对尝试，含零成交和未提交。漏报、与单腿减仓重叠或互相矛盾的决策无法核销。旧格式用角色、用途、数量、余仓和事件次序作双向唯一匹配。多解、未确认、仅有分片总均价均保留缺口。
+3. `cycles` 取 [组合遥测](../src/runtime/pair_basis_portfolio_telemetry.rs)的 `cash` 子模块中 `pair_basis_cycle_exec` 和 `pair_basis_single_leg_reduced` 的字段。新格式使用 `session_epoch`、`decision_seq`、`seq_start`、`seq_end`，后两项构成左闭右开的订单序列范围。单腿减仓将范围内同腿、同向的全部 `x` 分片按实成量合计，包括零成交。提供 `routes` 时应列齐 `pair_basis_route_decision` 的配对尝试，含零成交和未提交。漏报、与单腿减仓重叠或互相矛盾的决策无法核销。旧格式用角色、用途、数量、余仓和事件次序作双向唯一匹配。多解、未确认、仅有分片总均价均保留缺口。
 4. 无 pending 的零成交减仓必须只占一个序号，按 `seq_start` 前最后一条委托重建两腿库存。首笔使用两腿各自的 `opening_qty`。即使位于日志尾部也需要独立预检拒绝证据，核实所有缺号后才能将 `sequence_gaps_verified` 置真。此标记无法豁免库存差异。可另提供紧随主会话后的 `flatten_epoch` 与 `flatten_journal`。签收记录不充当成交。存在外部变仓、跨会话衔接或未决时，先处理证据缺口。
 5. 每个有成交的意图用 `settlements` 中唯一、已按交易所成交明细汇总的账单核对。含订单身份、方向、累计数量、均价、报告币手续费净支出，返还取负。非 USD 需成交时刻及可用的 `fx`、`fx_observed_ms`、`fx_valid_until_ms`。估费仅在账单缺失且有可用价格时采用该腿的 `maker_fee_bp` 或 `taker_fee_bp`。每槽需实际 `funding_usd` 和 `funding_covered_through_ms`。
 6. `account` 提供相同起止时点的权益、外部净流量和已核实的其他调整。只有上游原币账簿核验完成才置 `native_ledger_verified=true`。本版采用严格零残差，剩余舍入差额不自动豁免。未提供账单、资金费或估值不能核销。
+
+组合日志中 `paired_gross_edge_bps` 和兼容字段 `realized_edge_bps` 只描述配对部分的均价差。出现撤险、残仓或估值不全时，旧 `net_edge_bps` 留空。[配对执行](../src/strategy/pair_basis_exec.rs)的 `cash` 模块按实际数量和各笔 VWAP 分列 `est_trade_cash_usd`、`est_fee_usd`、`est_net_cash_usd`。入场孤腿反向核销的费前现金已包含在总额内，不能重复加上 `est_entry_unwind_round_trip_usd`。跨币种采用决策时的两条美元报价，同结算币按面值估算。成交价或必要汇率缺失时，相关字段未知，检查 `cash_fx_basis` 和 `cash_estimate_complete`。旧费用累计值仅含可估部分，同时检查 `incomplete_cash_cycles`。这些估算不含库存盯市和资金费，独立结算归因仍需成交时汇率、实际账单和权益桥接。
 
 [归因输出](../scripts/pair_basis_attribution.py) 中 `closed_prefunding_bp` 是已闭合段按入场对冲腿名义额加权的扣费、计资金费前收益。组合 `model_net_usd` 另含期末和期初库存差及资金费。两者不可相加。捕获间隔使用意图日志时钟，不能当成交延时。状态从 `counts_only` 到 `estimated` 再到 `reconciled`。最后一项只确认给定导出内容的账务一致性，不证明原始账单和输入清单真实完整。
 
@@ -88,8 +90,16 @@ python3 -B -S -m unittest discover -s scripts -p 'test_pair_basis*.py'
 1. 在首个入组窗口前，向 `python3 -B -S scripts/pair_basis_forward_job.py --register` 提供单独的研究清单。包括研究主体、构造者和复核者、已消费与允许窗口、时间、基线与代码摘要、唯一差异、风险约束、区块长度、有效天数与尾部要求、成本和延时、两种排队情景、检验家族与资源上限。填写 `calendar_version=nyse_2024_2028` 和 `slot_map`，以槽名为键，每项含 `primary_market`、`hedge_market`、`route` 和 `equity`，并填 `slot_map_digest=digest(slot_map)`。两个排队情景必须使用不同的策略摘要。样本量及经济门槛需事前校准。`min_active_days` 按实际从 PostOnly 切换到 IOC 的独立 UTC 日计算，主动越过或无提交均不增加该计数。损益与风险仍覆盖整段全部日历日。
 2. 在允许窗口验收后由授权上游完成原始数据的校验和回放。为每个场景准备 S2 双臂结果、独立演化的 `portfolio_A` 与 `portfolio_B`、[原有五项压力测试](../scripts/quant_breaker_suite.py)的完整严格报告。逐 UTC 日提供每槽和组合增量、期末权益、风险极值、费用与时间覆盖。逐日槽集合必须与登记一致。总体及每一臂分别填 `safety_incident`，任一为真则停止，缺失则不可晋级。周末和跨日持仓都参与。不可用单一组合的重复估值虚构两条路径。
 3. 复核者重算相同的 `evidence` 对象，独立输出 `replica_digest`。在冻结终点后，向 `python3 -B -S scripts/pair_basis_forward_job.py --run-once` 提供完整输入和 `receipt`。接收端需先核对源文件摘要并填写 `verified_windows`、`tape_digest`、`evidence_digest`、`complete` 及复核身份。组件核对摘要和声明的一致性，身份及签收可信性由外部权限隔离负责。
-4. [手动触发器](../scripts/pair_basis_forward_job.py)只使用固定的本地忽略目录 `.agent-state/research/pair_basis_forward/`，目录须为所有者私有。注册时写入清单与程序摘要及本地时刻。相同注册排他执行，完成 JSON 原子落盘，仅存判定及聚合证据。同键重跑读取已有结果，不同收据阻断二次查看。中断遗留的暂存文件不算完成。程序变更、半文件、收据错误、未到期均阻断提交。没有自动重试、外发或自动交易。
-5. 纯离线预演可直接运行 `python3 -B -S scripts/pair_basis_forward.py`，输入同上但无需 `receipt`。预演不产生已登记的最终结果。所有触发方式只输出旁路结果，不改原研究管道的候选和失败登记。
+4. [手动触发器](../scripts/pair_basis_forward_job.py)只使用固定的本地忽略目录 `.agent-state/research/pair_basis_forward/`，目录须为所有者私有。注册时在同一把锁下核对窗口占用，并原子写入清单、程序、窗口归属的摘要及本地时刻。相同注册幂等。程序变更、半文件、收据错误或未到期均阻断正式判定。没有自动重试、外发或自动交易。
+5. 纯离线预演可直接运行 `python3 -B -S scripts/pair_basis_forward.py`，输入同上但无需 `receipt`。预演不写登记，也不限制完整结果的查看次数。只用合成或已公开的开发样本预演。正式证据与执行权限须由独立复核者隔离，提议者不能读取原始结果、调用预演处理正式样本或改写本地登记。所有触发方式只输出旁路结果，不改原研究管道的候选和失败登记。
+
+#### 窗口占用与补件
+
+- 同一研究沿用稳定的 `parent_study`，按 Unicode NFKC、大小写折叠及空白归一化后，与标准化窗口编号逐项绑定。已登记窗口即保留，改名假设、改参数、改变家族或只复用部分编号都会被拦截。检查只覆盖同一目录内、有归属索引且使用相同研究标识的登记。跨主机、换研究标识、不同编号覆盖同一行情，均须由复核者核对原始时间范围和数据来源。注册回执的 `legacy_unindexed` 给出未带归属索引的历史登记数。有旧记录时需查原清单并补齐 `consumed_windows`，旧记录保留原样并用匹配程序复查。
+- 到期、身份声明和摘要绑定通过后，任务在同一注册锁下先写带序号的 `.attempt.json`，记录收据绑定键、证据摘要、逐窗来源的联合摘要和时间。收据 `complete=true` 表示复核者完成签收，证据本身仍可能缺项。出现 `INCOMPLETE_EVIDENCE` 时写同序号 `.incomplete.json`，只返回补件原因、空场景及必要标识。早先完整的场景也不显示收益、区间或方向性裁决。可以用原始行情补齐证据并重新签收，保留历史尝试。若逐窗来源摘要发生变化，任务在评分前以 `changed_window_receipt` 停止本次提交，交独立复核者核对原件。
+- 签收后先遍历整份证据中的显式风险标记，覆盖压力报告、摘要、各项攻击和明细。即使其它场景缺失，`safety_incident=true`、`status=STOP_RISK` 或 `verdict=STOP_RISK` 仍优先停止。普通压力测试失败沿用原裁决规则。
+- 证据缺少完成标记、双臂路径、逐日记录、槽位、费用或风险字段时，按已识别的缺项补件。补件只列结构与覆盖方面的原因。全部场景通过完整性检查后才核对 `model_delta_bp`，数值核对未通过时统一返回 `unresolved_evidence`，不回传实际数值或差异方向。格式矛盾或执行中断可能不会生成补件记录，不能把异常当成更换收据的依据。
+- `STOP_RISK` 单独写入 `.stop.json`，该注册永久停止。其它最终裁决先写 `.complete.json` 再返回，`recorded_ms` 记录首次可披露结果的本地时刻。两种终态都只允许原键重读，换收据不能重算。中断留下的临时文件不算已发布。若已有尝试而没有补件记录或终态，只能用相同收据恢复。无法原样重试时保留记录、停止并提交独立复核。各文件在同一目录原子发布，依赖本机文件锁和目录权限，不能抵御同一写入者删除历史。
 
 正式证据必须明确 `synthetic=false`。总表、场景与每个组合臂均需明确 `safety_incident=false`。风险事件或显式 `STOP_RISK` 优先停止，任一层未清缺口、未完成标记或模型限定均阻断。场景的 `queue` 及 `policy_digest` 须与登记相符。每臂提供 `trace_digest`。发生路径切换或收益分化时应提供 `first_route_divergence_ms`，须落在覆盖的美股常规时段内，之前各整日每槽增量一致。每臂必须满足期末权益等于期初权益加 `gross_cash_usd`、减 `fees_usd`、加 `funding_usd` 和 `inventory_change_usd`。四项均须显式给出，峰值总敞口须覆盖期末总敞口与峰值净敞口。`model_delta_bp` 如有也须与独立计算一致。摘要只是核验索引，真实路径仍需独立回放。
 

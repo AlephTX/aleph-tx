@@ -113,8 +113,6 @@ is not a continuous ten-hour session.
 [Ten-hour protocol](docs/TEN_HOUR_RESEARCH.md) · [Data-source registry](docs/RESEARCH_DATA_SOURCES.md) ·
 [Sealed evaluation gateway](scripts/aleph_sealed_eval_gateway.py)
 
-<a id="validate-locally"></a>
-
 ## Validate locally
 
 The repository pins Rust and Go in [rust-toolchain.toml](rust-toolchain.toml) and
@@ -131,7 +129,9 @@ target/release/cross_venue perp-replay examples/crypto_funding_paper.json
 target/release/cross_venue dst-sim --seed 42
 ```
 
-Run `make test` for the Rust, Go, and research suites. The test suite covers
+Run `make test` for the Rust, Go, and research suites. Use `make test-python`
+for the monitor and `make dashboard-build` to type-check, lint, test and build
+the [trading console](deploy/oasis/README.md#trading-console). The suites cover
 [deterministic execution faults](tests/dst_chaos_sim.rs),
 [shared-kernel replay parity](tests/same_kernel_golden_parity.rs), and
 [shared-memory layout and publication](feeder/shm/shm_test.go).

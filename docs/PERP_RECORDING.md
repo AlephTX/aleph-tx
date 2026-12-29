@@ -238,6 +238,13 @@ receipt order and checks that the context identifies the same market as the
 capture record. The request clock does not change when the publication becomes
 available to the strategy.
 
+For Arcus market contexts the recorder indexes market identities first,
+then validates the configured rows independently. A repeated identity,
+invalid price or malformed rate excludes that market from the batch and
+reports an error. Other valid rows retain their original receipt times.
+An invalid historical funding response produces no validated row-count
+receipt. Missing required market coverage still blocks finalization.
+
 The Tokyo RWA and crypto capture unit templates set
 `ALEPH_SPREAD_FUNDING_HISTORY=1`. This shares each five-minute interval
 across the configured markets. Arcus also schedules one markets request

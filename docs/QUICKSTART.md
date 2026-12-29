@@ -1,22 +1,23 @@
 # AlephTX 快速上手指南 (Quickstart)
 
-先在本地无凭据验证配置与共享内存槽位约束，再用确定性合成场景检验策略报价、双腿对冲与崩溃恢复，最后接入 24×7 公开盘口归档与三层量化数据湖。以下命令均在仓库根目录执行，默认使用离线夹具与本地测试服务，**不会发送任何真实订单**。
+以下命令均在仓库根目录执行。第 1、2 节用本地测试和合成场景验证配置与回放，无需交易凭据。安装依赖和第 3 节的公开行情录制需要联网。实盘操作另需明确授权。
 
 ---
 
 ## 1. 环境校验与全栈编译验证
 
-请使用 **Rust 1.100.0**（含 `rustfmt` 与 `Clippy`）以及 **Go 1.27.5** 工具链（参见 `rust-toolchain.toml` 与 `feeder/go.mod`）。
-[构建与 CI 说明](../README.md#validate-locally) · [Go 模块定义](../feeder/go.mod) · [配置参考手册](CONFIGURATION.md)
+Rust 与 Go 版本分别由 [rust-toolchain.toml](../rust-toolchain.toml) 和 [feeder/go.mod](../feeder/go.mod) 指定。监控与控制台可沿用 CI 的 Python 3.11 和 Node.js 22.x（至少 22.12）。
+[构建与 CI 说明](../README.md#validate-locally) · [配置参考手册](CONFIGURATION.md)
 
 ```sh
-# 1. 静态校验配置 Profile（解析网络、市场精度、12 槽位 SHM 绑定与风控护栏，不加载私钥）
+# 1. 仅校验 lighter_inventory_mm 配置。其他运行器使用各自的检查入口。
 make trade MODE=check CONFIG=config.example.toml
 
 # 2. 代码格式、静态检查、仓库卫生门禁、全套单元/集成测试与 Release 编译
 make fmt-check
 make check
 make check-repo-hygiene
+python3 -S scripts/check_md_links.py
 make test
 make test-python
 make dashboard-build

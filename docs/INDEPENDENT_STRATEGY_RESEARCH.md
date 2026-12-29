@@ -44,9 +44,13 @@ The runner records three further terminal states: `REJECTED_INCOMPLETE_COVERAGE`
 when `coverage_sufficient_10h` is not true or `summary.funding_evidence_complete`
 is false, `INCOMPLETE_EVIDENCE` when a terminal is unconfirmed, an attack was not
 evaluated or capacity feasibility is unknown, and `DEAD` when the breaker suite
-kills the run. `ALEPH_MCUM_TRIALS` supplies the cumulative trial count, and
-`summary.dsr_effective_trials` the effective count used by the deflation
-adjustment.
+kills the run. `ALEPH_MCUM_TRIALS` supplies an inclusive lower bound on the
+cumulative trial count. `summary.dsr_effective_trials` gives the count used
+for deflation. Before independent review, follow the
+[research review procedure](QUANT_RESEARCH_GOVERNANCE.md) to verify the
+selected arm, separate engineering and statistical judgments, and check
+the trial journal for stale results. The
+[paired selection experiments](QUANT_SELECTION_TESTS.md) are diagnostic only.
 
 The sealed gateway (`scripts/aleph_sealed_eval_gateway.py`) admits one window or
 a `windows[]` manifest. Each entry binds `window_id`, `config_path`, `tape_path`,
