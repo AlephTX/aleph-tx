@@ -154,9 +154,11 @@ impl SlotPass {
                 let c = &coords[idx];
                 if c.confirmed_unplanned_residual_since_ms().is_some() {
                     (0, false)
+                } else if c.has_active_passive_exit() {
+                    (1, self.deferred[idx])
                 } else {
                     (
-                        if c.has_open_position() { 1 } else { 2 },
+                        if c.has_open_position() { 2 } else { 3 },
                         self.deferred[idx],
                     )
                 }
@@ -164,6 +166,15 @@ impl SlotPass {
         }
         order
     }
+}
+
+pub(super) fn next_passive_wake_at<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+) -> Option<Instant> {
+    coords
+        .iter()
+        .filter_map(PairBasisCoordinator::next_passive_wake_at)
+        .min()
 }
 
 /// Rank portfolio slots for execution priority on each decision tick (zero extra network calls):
@@ -175,7 +186,7 @@ impl SlotPass {
 ///    4-leg roundtrip taker fees), channeling scarce portfolio/venue capital to the highest-alpha
 ///    pair across heterogeneous venues (e.g. `3.60 bp` `TradeXYZ<->Entropy` vs `6.30 bp` `Arcus<->TradeXYZ`).
 /// 4. Ties and slots without fresh fast books preserve deterministic config order.
-pub(super) fn prioritize_slot_indices<P, H, F>(
+pub(crate) fn prioritize_slot_indices<P, H, F>(
     coords: &[PairBasisCoordinator<P, H>],
     now_ms: u64,
     fx_provider: &mut F,
@@ -188,7 +199,9 @@ where
     let mut keys: Vec<(u8, u64, f64, usize)> = Vec::with_capacity(coords.len());
     for (idx, coord) in coords.iter().enumerate() {
         if let Some(since_ms) = coord.confirmed_unplanned_residual_since_ms() {
-            keys.push((2, since_ms, f64::INFINITY, idx));
+            keys.push((3, since_ms, f64::INFINITY, idx));
+        } else if coord.has_active_passive_exit() {
+            keys.push((2, u64::MAX, f64::INFINITY, idx));
         } else if coord.has_open_position() {
             keys.push((1, u64::MAX, f64::INFINITY, idx));
         } else {

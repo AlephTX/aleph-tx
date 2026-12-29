@@ -50,11 +50,21 @@ class LakehouseGridTests(unittest.TestCase):
     def test_discover_campaigns_excludes_sealed_by_default_and_includes_when_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._create_parquet_campaign(root, "bbo_quotes", "lighter", "2026-11-23", "tokyo-crypto-20261123T061504Z-w19")
-            self._create_parquet_campaign(root, "bbo_quotes", "lighter", "2026-11-28", "tokyo-crypto-20261128T000000Z-w35")
-            self._create_parquet_campaign(root, "bbo_quotes", "lighter", "2026-12-01", "tokyo-crypto-20261201T000000Z-w41")
-            self._create_parquet_campaign(root, "bbo_quotes", "lighter", "2026-12-01", "tokyo-crypto-20261201T101500Z-w42")
-            self._create_parquet_campaign(root, "bbo_quotes", "lighter", "2026-12-02", "tokyo-crypto-20261202T000000Z-w43")
+            self._create_parquet_campaign(
+                root, "bbo_quotes", "lighter", "2026-11-23", "tokyo-crypto-20261123T061504Z-w19"
+            )
+            self._create_parquet_campaign(
+                root, "bbo_quotes", "lighter", "2026-11-28", "tokyo-crypto-20261128T000000Z-w35"
+            )
+            self._create_parquet_campaign(
+                root, "bbo_quotes", "lighter", "2026-12-01", "tokyo-crypto-20261201T000000Z-w41"
+            )
+            self._create_parquet_campaign(
+                root, "bbo_quotes", "lighter", "2026-12-01", "tokyo-crypto-20261201T101500Z-w42"
+            )
+            self._create_parquet_campaign(
+                root, "bbo_quotes", "lighter", "2026-12-02", "tokyo-crypto-20261202T000000Z-w43"
+            )
             # Empty campaign directory without parquet files must be ignored.
             (
                 root
@@ -66,7 +76,9 @@ class LakehouseGridTests(unittest.TestCase):
                 / "campaign_id=tokyo-crypto-20261129T000000Z-w36"
             ).mkdir(parents=True, exist_ok=True)
             # Different venue must be ignored.
-            self._create_parquet_campaign(root, "bbo_quotes", "arcus", "2026-11-23", "tokyo-crypto-20261123T061504Z-w19")
+            self._create_parquet_campaign(
+                root, "bbo_quotes", "arcus", "2026-11-23", "tokyo-crypto-20261123T061504Z-w19"
+            )
 
             default_camps = lg.discover_campaigns(root, "bbo_quotes", "lighter")
             self.assertEqual([c["window"] for c in default_camps], ["w19", "w35"])
@@ -81,8 +93,12 @@ class LakehouseGridTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # w410 should NOT be matched by "w41"
-            self._create_parquet_campaign(root, "public_trades", "lighter_robinhood", "2026-12-01", "tokyo-rwa-20261201T000000Z-w410")
-            self._create_parquet_campaign(root, "public_trades", "lighter_robinhood", "2026-12-01", "tokyo-rwa-20261201T100000Z-w41")
+            self._create_parquet_campaign(
+                root, "public_trades", "lighter_robinhood", "2026-12-01", "tokyo-rwa-20261201T000000Z-w410"
+            )
+            self._create_parquet_campaign(
+                root, "public_trades", "lighter_robinhood", "2026-12-01", "tokyo-rwa-20261201T100000Z-w41"
+            )
 
             default_camps = lg.discover_campaigns(root, "public_trades", "lighter_robinhood")
             self.assertEqual([c["window"] for c in default_camps], ["w410"])
@@ -98,9 +114,10 @@ class LakehouseGridTests(unittest.TestCase):
 
     def test_load_bucket_rows_rejects_nonfinite_prices_and_mixed_null_duplicate_conflicts(self) -> None:
         try:
-            import duckdb
+            import duckdb  # type: ignore[import-not-found]
         except ImportError:
             self.skipTest("duckdb not installed")
+            return
         con = duckdb.connect(":memory:", config={"threads": 1})
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +138,7 @@ class LakehouseGridTests(unittest.TestCase):
                 )
                 cols, stats = lg.load_bucket_rows(con, [str(inf_pq)], "2", 100)
                 self.assertEqual(stats["raw_events"], 1)
+                assert cols is not None
                 self.assertEqual(len(cols["b"]), 1)
                 self.assertEqual(float(cols["ask"][0]), 100.1)
 
@@ -146,7 +164,8 @@ class LakehouseGridTests(unittest.TestCase):
                     con.execute(
                         f"""
                         COPY (
-                            SELECT '2' AS market, true AS tradable, 1000::BIGINT AS available_at_ms, 1::BIGINT AS sequence,
+                            SELECT '2' AS market, true AS tradable,
+                                   1000::BIGINT AS available_at_ms, 1::BIGINT AS sequence,
                                    100.0::DOUBLE AS bid_px_f64, 100.1::DOUBLE AS ask_px_f64,
                                    '100.0' AS bid_px, '100.1' AS ask_px,
                                    5.0::DOUBLE AS bid_sz, 5.0::DOUBLE AS ask_sz,
@@ -187,14 +206,15 @@ class LakehouseGridTests(unittest.TestCase):
                     """
                 )
                 ok_cols, _ = lg.load_bucket_rows(con, [str(ok_pq)], "2", 100, with_capacity_id=True)
+                assert ok_cols is not None
                 self.assertEqual(len(ok_cols["b"]), 2)
         finally:
             con.close()
 
     def test_load_bucket_rows_applies_feed_lifecycle_disconnect_barrier_conservatively(self) -> None:
         try:
-            import duckdb
-            import numpy as np
+            import duckdb  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
         except ImportError:
             self.skipTest("duckdb or numpy not installed")
             return

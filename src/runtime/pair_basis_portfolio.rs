@@ -43,7 +43,7 @@ pub use types::{
 
 pub(crate) use telemetry::SiblingBudgetSnapshot;
 #[cfg(test)]
-pub(crate) use telemetry::portfolio_notional_entry_block_reason;
+pub(crate) use telemetry::{portfolio_notional_entry_block_reason, prioritize_slot_indices};
 
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
@@ -703,11 +703,13 @@ where
         let until = if residual_retry_yield || any_residual_now {
             sleep
         } else {
-            sleep.min(
-                reconcile_sweep
-                    .checkpoint_at(deadline)
-                    .saturating_duration_since(Instant::now()),
-            )
+            let rec_wake = reconcile_sweep
+                .checkpoint_at(deadline)
+                .saturating_duration_since(Instant::now());
+            let base = sleep.min(rec_wake);
+            telemetry::next_passive_wake_at(&coords).map_or(base, |wake| {
+                base.min(wake.saturating_duration_since(Instant::now()))
+            })
         };
         telemetry::sleep_interruptible(&shutdown, until).await;
     };

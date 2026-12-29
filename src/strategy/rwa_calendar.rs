@@ -39,6 +39,35 @@ pub fn resolve_session_regime(now_ms: u64, mode: SessionCalendarMode) -> Session
     }
 }
 
+/// Resolve Track 03 [`crate::strategy::track_shadow::UtcSession`] with an optional explicit
+/// [`SessionCalendarMode`]. `None` preserves the legacy fixed-UTC classifier bit-for-bit;
+/// `Some(mode)` applies DST- and NYSE holiday/half-day-aware RTH detection.
+#[inline]
+pub fn classify_track03_utc_session(
+    now_ms: u64,
+    mode: Option<SessionCalendarMode>,
+) -> crate::strategy::track_shadow::UtcSession {
+    use crate::strategy::track_shadow::{UtcSession, classify_utc_session};
+    let legacy = classify_utc_session(now_ms);
+    let Some(mode) = mode else {
+        return legacy;
+    };
+    if legacy == UtcSession::Weekend {
+        return UtcSession::Weekend;
+    }
+    match resolve_session_regime(now_ms, mode) {
+        SessionRegime::UsRth => UtcSession::UsRth,
+        SessionRegime::PreMarket | SessionRegime::PostMarket | SessionRegime::OffHours => {
+            let minute_of_day = ((now_ms / 60_000) % 1_440) as u32;
+            if minute_of_day < 660 {
+                UtcSession::OvernightAsia
+            } else {
+                UtcSession::UsExtended
+            }
+        }
+    }
+}
+
 /// Default live RWA runner calendar resolver (`SessionCalendarMode::NyseActualHours`).
 #[inline]
 pub fn live_rwa_session_regime_at(now_ms: u64) -> SessionRegime {
@@ -594,5 +623,30 @@ mod tests {
         for sym in ["", "BTC", "ETH-USD", "SOL-PERP", "OTHER", "USD"] {
             assert!(!is_rwa_equity_symbol(sym), "expected non-RWA for {sym}");
         }
+
+        // Track 03 session_calendar_mode preserves legacy UTC when None and applies NYSE holidays/early-closes when Some.
+        use crate::strategy::track_shadow::UtcSession;
+        let juneteenth_11et = et_ms(2026, 6, 19, 11, 0);
+        assert_eq!(
+            classify_track03_utc_session(juneteenth_11et, None),
+            UtcSession::UsRth
+        );
+        assert_eq!(
+            classify_track03_utc_session(
+                juneteenth_11et,
+                Some(SessionCalendarMode::NyseActualHours)
+            ),
+            UtcSession::UsExtended
+        );
+        let xmas_eve_11et = et_ms(2026, 12, 24, 11, 0);
+        let xmas_eve_14et = et_ms(2026, 12, 24, 14, 0);
+        assert_eq!(
+            classify_track03_utc_session(xmas_eve_11et, Some(SessionCalendarMode::NyseActualHours)),
+            UtcSession::UsRth
+        );
+        assert_eq!(
+            classify_track03_utc_session(xmas_eve_14et, Some(SessionCalendarMode::NyseActualHours)),
+            UtcSession::UsExtended
+        );
     }
 }

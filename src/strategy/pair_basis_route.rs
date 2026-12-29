@@ -96,7 +96,7 @@ fn depth_mode_label(levels: usize) -> &'static str {
 /// RAII forensic telemetry guard guaranteeing `pair_basis_leg_clocks` is emitted on EVERY
 /// terminal path (including pre-dispatch blocks, dispatch errors, uncertain halts, zero fills,
 /// unwind errors/halts, and residual outcomes), bound to the exact same `decision_seq`.
-pub(super) struct LegClocksGuard {
+pub(in crate::strategy::pair_basis) struct LegClocksGuard {
     pair_id: String,
     kind: &'static str,
     decision_seq: u64,

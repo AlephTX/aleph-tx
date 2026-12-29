@@ -2445,6 +2445,8 @@ pub struct Track03ShadowConfig {
     pub terminal_drain_ms: Option<u64>,
     #[serde(default)]
     pub capacity: Option<Track03CapacityConfig>,
+    #[serde(default)]
+    pub session_calendar_mode: Option<crate::strategy::rwa_calendar::SessionCalendarMode>,
 }
 
 impl Default for Track03ShadowConfig {
@@ -2459,6 +2461,7 @@ impl Default for Track03ShadowConfig {
             declared_end_ms: None,
             terminal_drain_ms: None,
             capacity: None,
+            session_calendar_mode: None,
         }
     }
 }
@@ -3761,7 +3764,10 @@ impl Track03ShadowSession {
         } else {
             self.daily_loss.risk_scale()
         };
-        let session = classify_utc_session(now_ms);
+        let session = crate::strategy::rwa_calendar::classify_track03_utc_session(
+            now_ms,
+            self.cfg.session_calendar_mode,
+        );
         let session_halted = self.halted;
         let dl_util = self.daily_loss.drawdown_budget_ratio(self.equity_usd());
 

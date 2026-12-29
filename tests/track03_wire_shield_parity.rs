@@ -2,15 +2,8 @@ use aleph_tx::strategy::defense_fsm::{
     DefenseFsmConfig, DefenseState, DefenseTelemetrySnapshot, ResetBlockedReason,
 };
 use aleph_tx::strategy::queue_priority_mm::QueuePriorityMmConfig;
-use aleph_tx::strategy::track_shadow::{
-    Track03ArmShadowConfig, Track03RefPrintInput, Track03ShadowConfig, Track03ShadowSession,
-    Track03Touch, Track03TradePrintInput, UtcSession,
-};
-use aleph_tx::strategy::track03_shield::{
-    ArmWindowObservation, DirectionalSweepTracker, LagrangianControllerConfig,
-    LagrangianTurnoverController, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
-    RefWindowAnchor,
-};
+use aleph_tx::strategy::track_shadow::*;
+use aleph_tx::strategy::track03_shield::*;
 
 fn base_track03_cfg(lagrangian: Option<LagrangianControllerConfig>) -> Track03ShadowConfig {
     Track03ShadowConfig {
@@ -22,6 +15,7 @@ fn base_track03_cfg(lagrangian: Option<LagrangianControllerConfig>) -> Track03Sh
         declared_end_ms: None,
         terminal_drain_ms: None,
         capacity: None,
+        session_calendar_mode: None,
         arms: vec![Track03ArmShadowConfig {
             symbol: "AAPL".to_string(),
             symbol_id: 1006,

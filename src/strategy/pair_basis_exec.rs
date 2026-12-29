@@ -10,6 +10,8 @@ mod leg2;
 pub(super) mod metrics;
 #[path = "pair_basis_paired.rs"]
 mod paired;
+#[path = "pair_basis_paired_finish.rs"]
+pub(super) mod paired_finish;
 #[path = "pair_basis_reconcile.rs"]
 mod reconcile;
 #[path = "pair_basis_route.rs"]
@@ -60,11 +62,12 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     deferred_held_read: Option<reconcile::DeferredHeldRead>,
     pub(super) passive_reconcile_at: Option<tokio::time::Instant>,
     pub(super) truncated_passive_end: Option<tokio::time::Instant>,
+    pub(super) active_passive_exit: Option<Box<super::passive::nonblocking::PendingPassiveExit>>,
     entry_cooldown_until_ms: u64,
     pub(super) book_order: metrics::BookOrderState,
     pub(super) leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker,
     pub(super) arrival_latency: super::leg2_guard::ArrivalLatencyEwma,
-    metrics: PairBasisMetrics,
+    pub(super) metrics: PairBasisMetrics,
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
@@ -199,6 +202,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             deferred_held_read: None,
             passive_reconcile_at: None,
             truncated_passive_end: None,
+            active_passive_exit: None,
             entry_cooldown_until_ms: 0,
             book_order: metrics::BookOrderState::default(),
             leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker::default(),
@@ -462,16 +466,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 reason: "coordinator_halted".to_owned(),
             });
         }
-
+        if self.active_passive_exit.is_some()
+            && self.confirmed_unplanned_residual_since_ms().is_none()
+        {
+            return self.step_active_passive_exit(clock).await;
+        }
         let (raw_primary, hedge_book, fetch_ms, fetch_floor_ms) =
             match self.fetch_books_or_single_leg_rescue(clock, sample).await? {
                 entry::BookFetchOutcome::Both(p, h, fms, floor) => (p, h, fms, floor),
                 entry::BookFetchOutcome::Early(out) => return Ok(out),
             };
-
         let mut decision = sample(&self.audit);
         let now_ms = decision.now_ms.max(fetch_floor_ms);
-        // Preserve NTP step-back detection for new entries without false rejects on FixedUnixClock.
         decision.now_ms = decision.now_ms.max(fetch_ms);
         let entry::Inputs {
             regime,
@@ -494,47 +500,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &hedge_book,
             &mut self.book_order,
         );
-        if self.cfg.leg2_liquidity_guard.enabled
-            && self.cfg.leg2_liquidity_guard.max_leg2_abs_move_bps > 0.0
-            && self.cfg.leg2_liquidity_guard.jump_window_ms > 0
-        {
-            let second_leg = self.resolved_first_leg().other();
-            let leg2_sample = match second_leg {
-                LegRole::Primary => {
-                    let trusted = matches!(
-                        admission.primary_order,
-                        metrics::LegQuoteOrder::Fresh { .. }
-                            | metrics::LegQuoteOrder::SameSourceDuplicate { .. }
-                    ) && self
-                        .core
-                        .config()
-                        .primary_book_problem(now_ms, &raw_primary)
-                        .is_none();
-                    trusted.then_some(&raw_primary)
-                }
-                LegRole::Hedge => {
-                    let trusted = !admission.hedge_quote_blocked
-                        && self
-                            .core
-                            .config()
-                            .hedge_book_problem(now_ms, &hedge_book)
-                            .is_none();
-                    trusted.then_some(&hedge_book)
-                }
-            };
-            if let Some(b) = leg2_sample
-                && let (Some(bid), Some(ask)) = (b.bid_px.to_f64(), b.ask_px.to_f64())
-                && bid.is_finite()
-                && ask.is_finite()
-                && ask > 0.0
-            {
-                self.leg2_jump_tracker.record(
-                    now_ms,
-                    0.5 * (bid + ask),
-                    self.cfg.leg2_liquidity_guard.jump_window_ms,
-                );
-            }
-        }
+        self.record_leg2_jump_sample(now_ms, &raw_primary, &hedge_book, admission);
 
         metrics::record_trusted_book_observation(
             self.core.config(),

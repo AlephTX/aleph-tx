@@ -9,6 +9,9 @@ use crate::runtime::venue_port::{
     LegRole, VenueOrderReq, VenueOrderResult, VenueOrderStatus, VenuePort,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::pair_basis::exec::paired_finish::PairedFinishCtx;
+use crate::strategy::pair_basis::{PairBasisCoordinator, PairStepOutcome};
+use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -87,6 +90,114 @@ impl ActivePassiveExit {
             PassiveExitPhase::Resting => self.deadline.min(self.next_poll_at),
             PassiveExitPhase::Canceling { cancel_deadline } => {
                 cancel_deadline.min(self.next_poll_at)
+            }
+        }
+    }
+}
+
+/// Coordinator-owned in-flight non-blocking passive Leg-1 exit awaiting terminal settlement.
+pub(in crate::strategy::pair_basis) struct PendingPassiveExit {
+    pub(in crate::strategy::pair_basis) active: ActivePassiveExit,
+    pub(in crate::strategy::pair_basis) finish_ctx: PairedFinishCtx,
+    pub(in crate::strategy::pair_basis) start_mono_ns: u64,
+    pub(in crate::strategy::pair_basis) had_initial_order_id: bool,
+}
+
+impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub fn has_active_passive_exit(&self) -> bool {
+        self.active_passive_exit.is_some()
+    }
+
+    pub fn next_passive_wake_at(&self) -> Option<Instant> {
+        self.active_passive_exit
+            .as_ref()
+            .map(|p| p.active.next_wake_at())
+    }
+
+    pub(crate) fn clear_active_passive_exit_for_shutdown(&mut self) {
+        self.active_passive_exit = None;
+    }
+
+    pub(crate) async fn step_active_passive_exit(
+        &mut self,
+        clock: &impl Clock,
+    ) -> Result<PairStepOutcome> {
+        let Some(mut pending) = self.active_passive_exit.take() else {
+            return Ok(PairStepOutcome::Hold {
+                reason: "no_active_passive_exit".to_owned(),
+            });
+        };
+        let elapsed_ms = clock
+            .now_monotonic_ns()
+            .0
+            .saturating_sub(pending.start_mono_ns)
+            / 1_000_000;
+        let now_ms = clock
+            .now_unix_ms()
+            .max(pending.finish_ctx.now_ms.saturating_add(elapsed_ms));
+        let now_mono = Instant::now();
+        let step = match pending.active.first_leg {
+            LegRole::Primary => {
+                poll_passive_exit_once(
+                    &mut pending.active,
+                    &self.primary,
+                    &self.hedge,
+                    now_ms,
+                    now_mono,
+                )
+                .await
+            }
+            LegRole::Hedge => {
+                poll_passive_exit_once(
+                    &mut pending.active,
+                    &self.hedge,
+                    &self.primary,
+                    now_ms,
+                    now_mono,
+                )
+                .await
+            }
+        };
+        match step {
+            Ok(PassiveStepResult::StillActive { .. }) => {
+                self.active_passive_exit = Some(pending);
+                Ok(PairStepOutcome::Hold {
+                    reason: "passive_exit_resting".to_owned(),
+                })
+            }
+            Ok(PassiveStepResult::Settled(leg1)) => {
+                let waited_ms = u64::try_from(pending.active.started_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX);
+                let passive_end_ms =
+                    now_ms.max(pending.finish_ctx.now_ms.saturating_add(waited_ms));
+                let terminal = !matches!(
+                    leg1.status,
+                    VenueOrderStatus::UncertainTimeout | VenueOrderStatus::Resting
+                );
+                if terminal || (!pending.had_initial_order_id && leg1.exchange_order_id.is_some()) {
+                    self.journal_terminal(&leg1, passive_end_ms)?;
+                }
+                let start_mono = pending.start_mono_ns;
+                let base_ms = pending.finish_ctx.now_ms;
+                let sample_now = || {
+                    let e = clock.now_monotonic_ns().0.saturating_sub(start_mono) / 1_000_000;
+                    clock
+                        .now_unix_ms()
+                        .max(base_ms.saturating_add(e))
+                        .max(passive_end_ms)
+                };
+                self.finish_paired_after_leg1(pending.finish_ctx, Ok(leg1), None, &sample_now)
+                    .await
+            }
+            Err(err) => {
+                let start_mono = pending.start_mono_ns;
+                let base_ms = pending.finish_ctx.now_ms;
+                let sample_now = || {
+                    let e = clock.now_monotonic_ns().0.saturating_sub(start_mono) / 1_000_000;
+                    clock.now_unix_ms().max(base_ms.saturating_add(e))
+                };
+                self.finish_paired_after_leg1(pending.finish_ctx, Err(err), None, &sample_now)
+                    .await
             }
         }
     }
@@ -421,5 +532,125 @@ mod tests {
             sched.get_mut(0).unwrap().phase,
             PassiveExitPhase::Canceling { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn live_coordinator_nonblocking_passive_exit_yields_preempts_and_hedges_on_fill() {
+        use crate::runtime::pair_basis_portfolio::prioritize_slot_indices;
+        use crate::runtime::venue_port::adapters::SimOrderOutcome;
+        use crate::strategy::pair_basis::{FxQuote, PairBasisConfig, test_support};
+        use aleph_domain::VirtualClock;
+
+        const T0: u64 = 1_760_000_000_000;
+        let mk_slot = |pair_id: &str, sym: &str, nb: bool| {
+            let mut a = test_support::test_spec(VenueKind::Arcus, &format!("{sym}-USD"));
+            a.maker_fee_bps = 0.0;
+            a.taker_fee_bps = 2.25;
+            a.min_order_notional_usd = 10.0;
+            let mut b = test_support::test_spec(VenueKind::TradeXyz, &format!("xyz:{sym}"));
+            b.maker_fee_bps = 0.30;
+            b.taker_fee_bps = 0.90;
+            b.min_order_notional_usd = 10.0;
+            let mut cfg: PairBasisConfig = test_support::test_cfg(pair_id, a.clone(), b.clone());
+            cfg.first_leg_override = Some(LegRole::Primary);
+            cfg.max_order_usd = 50.0;
+            cfg.max_notional_usd = 60.0;
+            cfg.max_total_notional_usd = 60.0;
+            cfg.passive_exit_wait_ms = 2_500;
+            cfg.non_blocking_passive_supervision = nb;
+            let p = SimVenuePort::new(a, 500.0).unwrap();
+            let h = SimVenuePort::new(b, 500.0).unwrap();
+            let c = PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 1_000.0, 20_370, None)
+                .unwrap();
+            (c, p, h)
+        };
+
+        let (mut c_passive, p0, h0) = mk_slot("nb_nvda", "NVDA", true);
+        let (mut c_residual, p1, h1) = mk_slot("nb_aapl", "AAPL", true);
+        let (mut c_open, p2, h2) = mk_slot("nb_msft", "MSFT", true);
+        let (c_flat, _, _) = mk_slot("nb_amzn", "AMZN", true);
+
+        // Slot 0: balanced open position ready for passive exit (sell Primary, buy Hedge).
+        p0.set_position(Decimal::new(2, 1));
+        h0.set_position(Decimal::new(-2, 1));
+        c_passive.reconcile_from_venues(T0).await.unwrap();
+        p0.set_fast_terminal_push(true);
+        p0.push_outcome(SimOrderOutcome::RestThenFill { after_polls: 0 });
+        h0.push_outcome(SimOrderOutcome::FillFull);
+        p0.set_book(test_support::test_book_sz(
+            T0 + 100,
+            "100.10",
+            "50",
+            "100.14",
+            "50",
+        ));
+        h0.set_book(test_support::test_book_sz(
+            T0 + 100,
+            "100.00",
+            "50",
+            "100.02",
+            "50",
+        ));
+
+        // Slot 1: confirmed unplanned residual -> Tier 3.
+        p1.set_position(Decimal::new(2, 1));
+        h1.set_position(Decimal::ZERO);
+        c_residual.reconcile_from_venues(T0).await.unwrap();
+
+        // Slot 2: balanced open position without active passive exit -> Tier 1.
+        p2.set_position(Decimal::new(2, 1));
+        h2.set_position(Decimal::new(-2, 1));
+        c_open.reconcile_from_venues(T0).await.unwrap();
+
+        let fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
+
+        // Tick 1: Slot 0 dispatches PostOnly Leg 1 and yields immediately (< 50ms) without sleeping.
+        let t_wall = Instant::now();
+        let out1 = c_passive
+            .step_live(&VirtualClock::new(T0 + 150), fx, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            t_wall.elapsed() < Duration::from_millis(50),
+            "non-blocking passive exit must yield without blocking on wait_ms"
+        );
+        assert_eq!(
+            out1,
+            PairStepOutcome::Hold {
+                reason: "passive_exit_resting".to_owned()
+            }
+        );
+        assert!(c_passive.has_active_passive_exit());
+        assert!(c_passive.next_passive_wake_at().is_some());
+        assert_eq!(p0.submitted_orders()[0].tif, OrderTimeInForce::PostOnly);
+
+        // Portfolio 4-tier priority: Residual (1) > ActivePassiveExit (0) > Open (2) > Flat (3).
+        let coords = [c_passive, c_residual, c_open, c_flat];
+        let mut fx_mut = fx;
+        let order = prioritize_slot_indices(&coords, T0 + 160, &mut fx_mut);
+        assert_eq!(order, vec![1, 0, 2, 3]);
+
+        // Tick 2: Slot 0 observes fast terminal fill on resting PostOnly, hedges Leg 2, goes flat!
+        let [mut c_passive, _, _, _] = coords;
+        let out2 = c_passive
+            .step_live(&VirtualClock::new(T0 + 200), fx, |_| None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                out2,
+                PairStepOutcome::PairedExecuted {
+                    kind: "exit",
+                    first_leg_passive: true,
+                    ..
+                }
+            ),
+            "expected settled passive exit -> paired hedge, got {out2:?}"
+        );
+        assert!(!c_passive.has_active_passive_exit());
+        assert!(c_passive.next_passive_wake_at().is_none());
+        assert_eq!(c_passive.metrics().passive_exit_fills, 1);
+        assert_eq!(p0.position(), Decimal::ZERO);
+        assert_eq!(h0.position(), Decimal::ZERO);
     }
 }

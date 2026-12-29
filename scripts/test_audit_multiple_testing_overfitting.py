@@ -1,19 +1,19 @@
 import json
 import math
-from pathlib import Path
 import random
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from audit_multiple_testing_overfitting import (
-    cscv_pbo,
+from audit_multiple_testing_overfitting import (  # noqa: E402
     collect_local_multiple_testing_audit,
+    cscv_pbo,
     deflated_sharpe_report,
     discrete_half_life,
     effective_num_trials,
@@ -255,11 +255,16 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
 
         hl_exact = discrete_half_life([0.5 ** k for k in range(25)])
         self.assertTrue(hl_exact["mean_reverting"])
-        self.assertAlmostEqual(hl_exact["lambda"], -0.5, places=9)
-        self.assertAlmostEqual(hl_exact["half_life_bars"], 1.0, places=9)
+        lam_exact = hl_exact["lambda"]
+        hl_exact_bars = hl_exact["half_life_bars"]
+        assert isinstance(lam_exact, float) and isinstance(hl_exact_bars, float)
+        self.assertAlmostEqual(lam_exact, -0.5, places=9)
+        self.assertAlmostEqual(hl_exact_bars, 1.0, places=9)
 
         hl_09 = discrete_half_life([0.9 ** k for k in range(50)])
-        self.assertAlmostEqual(hl_09["half_life_bars"], math.log(2.0) / -math.log(0.9), places=9)
+        hl_09_bars = hl_09["half_life_bars"]
+        assert isinstance(hl_09_bars, float)
+        self.assertAlmostEqual(hl_09_bars, math.log(2.0) / -math.log(0.9), places=9)
 
         hl_drift = discrete_half_life([float(k) for k in range(20)])
         self.assertFalse(hl_drift["mean_reverting"])
@@ -289,7 +294,9 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
             a_coint.append(math.exp(0.2 + 1.5 * math.log(bv) + err))
         eg = engle_granger_coint_test(a_coint, b_walk, lags=0, use_log=True)
         self.assertTrue(eg["cointegrated_5pct"])
-        self.assertAlmostEqual(eg["beta"], 1.5, places=1)
+        eg_beta = eg["beta"]
+        assert isinstance(eg_beta, float)
+        self.assertAlmostEqual(eg_beta, 1.5, places=1)
         self.assertIsNotNone(eg["half_life_bars"])
 
         # Independent random walks should not reject unit root.
@@ -309,6 +316,7 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
         psr_ref = probabilistic_sharpe_ratio({"t": 100, "sr": 0.1, "skew": 0.0, "kurtosis": 3.0}, 0.0)
         self.assertAlmostEqual(psr_ref, 0.83953, places=4)
         mintrl_ref = min_track_record_length({"sr": 0.1, "skew": 0.0, "kurtosis": 3.0}, z_target=norm_ppf(0.95))
+        assert mintrl_ref is not None
         self.assertAlmostEqual(round(mintrl_ref), 273)
         self.assertAlmostEqual(expected_max_sharpe([0.0, 1.0], 50), 1.613, places=2)
 

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
 TEN_HOURS_MS = 36_000_000
 
@@ -665,7 +665,8 @@ def validate_track03_training_provenance(
             raise ValueError(f"{artifact_label} campaign {cid!r} belongs to non-dev window {cid_win!r}")
         if cid_win not in seen_tw:
             raise ValueError(
-                f"{artifact_label} campaign {cid!r} window {cid_win!r} is not listed in training_windows {train_windows}"
+                f"{artifact_label} campaign {cid!r} window {cid_win!r} "
+                f"is not listed in training_windows {train_windows}"
             )
         campaign_windows.add(cid_win)
         train_campaigns.append(cid)
@@ -729,7 +730,8 @@ def validate_track03_training_provenance(
             disc_windows.append(norm_w)
         if not seen_tw.issubset(seen_dw):
             raise ValueError(
-                f"{artifact_label} training_windows {train_windows} must be a subset of discovered_windows {disc_windows}"
+                f"{artifact_label} training_windows {train_windows} "
+                f"must be a subset of discovered_windows {disc_windows}"
             )
         disc_windows.sort(key=window_number)
         result["discovered_windows"] = disc_windows
@@ -931,7 +933,7 @@ def discover_campaigns(
 
 
 def connect():
-    import duckdb
+    import duckdb  # type: ignore[import-not-found]
 
     con = duckdb.connect(":memory:")
     con.execute("SET preserve_insertion_order=false; SET threads=2; SET memory_limit='2GB';")
@@ -1018,9 +1020,11 @@ def load_bucket_rows(
                       OR min(ask_sz) IS DISTINCT FROM max(ask_sz) OR count(ask_sz) NOT IN (0, count(*))
                       {exact_price_checks}
                       OR min(raw_source) IS DISTINCT FROM max(raw_source) OR count(raw_source) NOT IN (0, count(*))
-                      OR min(raw_source_time) IS DISTINCT FROM max(raw_source_time) OR count(raw_source_time) NOT IN (0, count(*))
+                      OR min(raw_source_time) IS DISTINCT FROM max(raw_source_time)
+                      OR count(raw_source_time) NOT IN (0, count(*))
                       OR min(venue_seq) IS DISTINCT FROM max(venue_seq) OR count(venue_seq) NOT IN (0, count(*))
-                      OR min(native_capacity_id) IS DISTINCT FROM max(native_capacity_id) OR count(native_capacity_id) NOT IN (0, count(*))
+                      OR min(native_capacity_id) IS DISTINCT FROM max(native_capacity_id)
+                      OR count(native_capacity_id) NOT IN (0, count(*))
                     THEN error('conflicting BBO on identical collector receipt')
                     ELSE true
                 END
@@ -1140,7 +1144,7 @@ def load_bucket_rows(
 
 def build_grid(cols, stats, t0_ms: int, t1_ms: int, step_ms: int) -> Grid | None:
     """Forward-fill bucketed last quotes onto [t0, t1) with causal age tracking."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     if cols is None or len(cols["b"]) == 0:
         return None
@@ -1201,7 +1205,7 @@ def build_grid(cols, stats, t0_ms: int, t1_ms: int, step_ms: int) -> Grid | None
 
 def warmup_tick(grid: Grid, warmup_ms: int) -> float:
     """Estimate the bid increment before the first quote, assuming 0.01 if no gap is observed."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     # Slice by elapsed time first. Missing warmup bids never extend the window.
     bids = grid.bid[:max(0, warmup_ms // grid.step_ms)]
@@ -1296,7 +1300,7 @@ def _payloads_match(p1: tuple[Any, ...], p2: tuple[Any, ...]) -> bool:
 
 def _trade_key(tape: dict[str, Any], i: int) -> tuple[int, int] | None:
     """A masked, fractional or negative value cannot establish source order."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     seq, idx = tape.get("sequence"), tape.get("trade_index")
     if seq is None or idx is None:
@@ -1351,7 +1355,7 @@ def resolve_trade_identities(
       4. Null IDs in overlapping shards and incomplete scopes colliding with canonical
          sources stay visible for audit. Exclusion starts when the ambiguity becomes known.
     """
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     public_keys = [k for k in raw if not k.startswith("_") and raw[k] is not None]
     ts = np.asarray(raw["ts"])
@@ -1520,7 +1524,7 @@ def resolve_trade_identities(
 
 def load_trades(con, files: Sequence[str], market: str, t0_ms: int, t1_ms: int) -> dict[str, np.ndarray] | None:
     """Return numpy columns for public prints ordered canonically; side_sign=+1 buy aggressor."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     if not files:
         return None
@@ -1595,7 +1599,7 @@ def load_trades(con, files: Sequence[str], market: str, t0_ms: int, t1_ms: int) 
 
 def normalize_sorted_prints(hp: dict[str, Any] | None) -> dict[str, Any] | None:
     """Use receipt time and exact integer source keys, never price as a tie-breaker."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     if hp is None or len(hp["ts"]) == 0:
         return None
@@ -1688,7 +1692,7 @@ def maker_buckets(
     tape: dict[str, Any], t0_ms: int, t_end_ms: int, delay_ms: int, step_ms: int,
 ) -> Iterator[tuple[int, int, int]]:
     """Index a receipt-sorted tape, cutting off actual arrivals before undoing maker delay."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     stop = int(np.searchsorted(tape["ts"], t_end_ms, side="left"))
     ks = (tape["ts"][:stop] - delay_ms - t0_ms) // step_ms - 1
@@ -1708,7 +1712,7 @@ def maker_quote_rows(
     tape: dict[str, Any], start: int, stop: int, side: int, quote: float, clip_usd: float,
 ) -> Iterator[tuple[int, float, bool, bool, float | None]]:
     """Yield row, notional, hedge eligibility, key validity and minimum first fill for aggregates."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     prices = tape["px"][start:stop]
     through = (tape["sgn"][start:stop] == -side) & (prices < quote if side == 1 else prices > quote)
@@ -1817,7 +1821,7 @@ def match_exclusive_hedge_prints(
     carry distinct canonical ``(sequence, trade_index)`` keys. A same-side identity
     conflict blocks every later print, unless the proven prefix already covers the order.
     """
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     if t_end_ms <= t_start_ms or not (math.isfinite(qty) and qty > 0.0):
         return None
@@ -1898,7 +1902,7 @@ def match_exclusive_hedge_prints(
 
 def ema_causal(x, alpha: float):
     """ema[i] uses x[0..i-1] only (strictly causal); ema[0] = x[0]."""
-    import numpy as np
+    import numpy as np  # type: ignore[import-not-found]
 
     out = np.empty_like(x)
     acc = x[0]

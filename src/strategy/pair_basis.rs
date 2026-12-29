@@ -246,17 +246,17 @@ pub struct PairBasisConfig {
     pub shm_bbo_path: Option<String>,
     #[serde(default)]
     pub shm_depth_path: Option<String>,
-    /// Optional entry floor in bps at both final limits, after reserving two taker fees
-    /// per leg at its entry notional. Also enables legacy convergence-exit pricing.
-    /// Does not gate hedging, forced exits or recovery, or guarantee round-trip P&L.
+    /// Optional entry floor in bps at both final limits, after reserving two taker fees per leg.
     #[serde(default)]
     pub leg1_edge_bounded_min_net_bps: Option<f64>,
-    /// Optional resting wait window (ms) for Exit-Only `PostOnly` Leg-1 orders on non-timed-out
-    /// convergence exits (`0` disables passive exits and keeps legacy IOC exits).
+    /// Optional resting wait window (ms) for Exit-Only `PostOnly` Leg-1 orders (`0` disables).
     #[serde(default)]
     pub passive_exit_wait_ms: u64,
-    /// When `true` and `passive_exit_wait_ms > 0`, step Post-Only exit quotes inside wide spreads
-    /// up to `1 tick` shy of the opposite Leg-1 touch (bounded by Leg-2 touch + `exit_bp`).
+    /// When `true` and `passive_exit_wait_ms > 0`, supervise resting `PostOnly` exits tick-by-tick
+    /// without blocking sibling portfolio slots inside `tokio::time::sleep`.
+    #[serde(default)]
+    pub non_blocking_passive_supervision: bool,
+    /// When `true` and `passive_exit_wait_ms > 0`, step Post-Only exit quotes inside wide spreads.
     #[serde(default)]
     pub passive_exit_improve_inside_spread: bool,
     /// Live edge floor cushion (bps below `exit_bp`) before fast-canceling a resting Post-Only exit.

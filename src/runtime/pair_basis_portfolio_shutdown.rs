@@ -303,6 +303,9 @@ pub(in super::super) async fn shutdown_and_verify_portfolio_observed<P: VenuePor
 ) -> (Vec<PortfolioLiveSlotReport>, Vec<String>) {
     let mut budget =
         crate::strategy::pair_basis::ShutdownBudget::for_portfolio(start, coords.len());
+    for c in coords.iter_mut() {
+        c.clear_active_passive_exit_for_shutdown();
+    }
     let now_mono = crate::strategy::pair_basis::ShutdownBudget::mono_now();
     let remaining = budget.write_until.saturating_duration_since(now_mono);
     let initial_sweep_until = if remaining > Duration::from_secs(6) {

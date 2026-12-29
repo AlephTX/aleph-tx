@@ -437,6 +437,7 @@ mod tests {
             declared_end_ms: None,
             terminal_drain_ms: None,
             capacity: None,
+            session_calendar_mode: None,
             arms: vec![Track03ArmShadowConfig {
                 symbol: "AAPL".to_string(),
                 symbol_id: 1006,
@@ -598,6 +599,7 @@ mod tests {
             declared_end_ms: None,
             terminal_drain_ms: None,
             capacity: None,
+            session_calendar_mode: None,
             arms: vec![Track03ArmShadowConfig {
                 symbol: "AAPL".to_string(),
                 symbol_id: 1006,

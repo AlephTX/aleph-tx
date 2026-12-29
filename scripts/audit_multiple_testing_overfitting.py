@@ -6,12 +6,12 @@ Follows Bailey & López de Prado (2014, 'The Deflated Sharpe Ratio') and Bailey 
 variants are introduced before full retrospective accounting passes (`Priority #4`).
 """
 import argparse
-from collections import defaultdict
 import itertools
 import json
 import math
-from pathlib import Path
 import random
+from collections import defaultdict
+from pathlib import Path
 
 EULER_MASCHERONI = 0.5772156649015329
 SQRT_2 = math.sqrt(2.0)
@@ -140,7 +140,7 @@ def _pearson_corr(x, y):
     n = len(x)
     mx = sum(x) / n
     my = sum(y) / n
-    num = sum((a - mx) * (b - my) for a, b in zip(x, y))
+    num = sum((a - mx) * (b - my) for a, b in zip(x, y, strict=True))
     denx = sum((a - mx) ** 2 for a in x)
     deny = sum((b - my) ** 2 for b in y)
     if denx <= 0.0 or deny <= 0.0:
@@ -197,7 +197,7 @@ def deflated_sharpe_report(trial_dict, *, m_cum=None, hypothesis_families=1):
         raise ValueError("all trial series must be aligned and non-empty")
 
     per_trial = {}
-    for name, series in zip(names, matrix):
+    for name, series in zip(names, matrix, strict=True):
         mom = series_moments(series)
         mom["psr_zero"] = probabilistic_sharpe_ratio(mom, 0.0)
         mom["min_trl_95"] = min_track_record_length(mom, z_target=norm_ppf(0.95), sr_benchmark=0.0)
@@ -292,7 +292,9 @@ def cscv_pbo(trial_dict, num_blocks=8):
     n_splits = math.comb(num_blocks, half)
     pbo = math.fsum(w for value, w in logits if value <= 0.0) / n_splits
     cumulative = 0.0
-    for median_logit, weight in sorted(logits):
+    median_logit = 0.0
+    for val, weight in sorted(logits):
+        median_logit = val
         cumulative += weight
         if cumulative >= n_splits / 2:
             break
@@ -389,7 +391,8 @@ def purged_embargoed_cscv_pbo(
     pbo = math.fsum(w for value, w in logits if value <= 0.0) / n_splits
     cumulative = 0.0
     median_logit = 0.0
-    for median_logit, weight in sorted(logits):
+    for val, weight in sorted(logits):
+        median_logit = val
         cumulative += weight
         if cumulative >= n_splits / 2:
             break
@@ -880,7 +883,10 @@ def collect_local_multiple_testing_audit(base_dir: Path, research_dir: Path | No
     if early_path.is_file():
         rows = json.loads(early_path.read_text())["rows"]
         arms = ("fixed", "reverse_fixed", "risk_scaled")
-        covered = sorted((r for r in rows if all(r.get("arms", {}).get(a, {}).get("net") is not None for a in arms)), key=lambda r: r["start"])
+        covered = sorted(
+            (r for r in rows if all(r.get("arms", {}).get(a, {}).get("net") is not None for a in arms)),
+            key=lambda r: r["start"],
+        )
         if len(covered) >= 24:
             series = {a: [float(r["arms"][a]["net"]) for r in covered] for a in arms}
             dsr = deflated_sharpe_report(series)

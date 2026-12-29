@@ -24,41 +24,42 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-from contextlib import ExitStack
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import gzip
-from hashlib import sha256
-import io
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
 import stat
 import subprocess
 import tarfile
+from collections import Counter
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
 
 from archive_public_capture import (
-    MAX_ROW,
     PUBLIC_EVENTS,
     SOURCES,
     _fsync_dir,
     capture_times_ms,
     open_capture,
-    records as archive_records,
-    rows as stream_rows,
     staged_output_dir,
     validate_clock_probe,
 )
+from archive_public_capture import (
+    records as archive_records,
+)
+from archive_public_capture import (
+    rows as stream_rows,
+)
 from capture_timing import ClockAudit
 from inventory_public_sources import PRIVATE_NAME
-
 
 TEN_HOUR_MS = 10 * 3_600_000
 EPOCH_MS_MIN = 1_000_000_000_000
@@ -115,7 +116,8 @@ def digest_unchanged(path: Path, *, progress: Callable[[int], None] | None = Non
                 progress(len(chunk))
         after = os.fstat(handle.fileno())
     current = path.lstat()
-    sig = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    def sig(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     if sig(before) != sig(after) or sig(after) != sig(current):
         raise ValueError(f"artifact mutated during hashing: {path}")
     return hasher.hexdigest(), after.st_size
@@ -332,15 +334,25 @@ def seal_bronze_capture(
 
             if event == "segment_start":
                 payload = row.get("payload")
-                if record_count != 0 or not isinstance(payload, dict) or type(payload.get("segment_index")) is not int or payload["segment_index"] < 0:
+                if (
+                    record_count != 0
+                    or not isinstance(payload, dict)
+                    or type(payload.get("segment_index")) is not int
+                    or payload["segment_index"] < 0
+                ):
                     raise ValueError("invalid collector/segment_start header")
-                segment_index = payload["segment_index"]
+                seg_idx = int(payload["segment_index"])
+                segment_index = seg_idx
                 prev_segment_name = payload.get("prev_segment")
-                if (segment_index > 0) != bool(prev_segment_name):
+                if (seg_idx > 0) != bool(prev_segment_name):
                     raise ValueError("segment_start prev_segment mismatch")
             elif event == "segment_end":
                 payload = row.get("payload")
-                if not isinstance(payload, dict) or payload.get("segment_index") != segment_index or type(payload.get("continued")) is not bool:
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get("segment_index") != segment_index
+                    or type(payload.get("continued")) is not bool
+                ):
                     raise ValueError("invalid collector/segment_end footer")
                 segment_continued = payload["continued"]
                 if segment_continued:
@@ -395,7 +407,8 @@ def seal_bronze_capture(
                     raise ValueError("rolling terminal segment lacked segment_end(continued=false) before end")
                 ended = True
             record_count += 1
-            stream_hash.update(raw_line)
+            raw_bytes = raw_line if isinstance(raw_line, (bytes, bytearray)) else str(raw_line).encode("utf-8")
+            stream_hash.update(raw_bytes)
             if progress is not None:
                 parsed_bytes += len(raw_line)
                 if parsed_bytes >= 1024 * 1024:
@@ -492,7 +505,9 @@ def seal_bronze_segment_chain(
             _chain_clock=chain_clock,
         )
         if seg_meta["artifact_kind"] != "bronze_public_segment" or seg_meta["segment_index"] != expected_idx:
-            raise ValueError(f"segment {seg_path} has segment_index={seg_meta.get('segment_index')}, expected {expected_idx}")
+            raise ValueError(
+                f"segment {seg_path} has segment_index={seg_meta.get('segment_index')}, expected {expected_idx}"
+            )
         run_id = seg_meta["capture_run_id"]
         first_seq = seg_meta["first_sequence"]
         last_seq = seg_meta["last_sequence"]
@@ -593,7 +608,9 @@ def evict_local_capture(
     receipt = json.loads(resolved_receipt.read_text(encoding="utf-8"))
 
     local_sha, local_bytes = (
-        digest_unchanged(resolved_capture) if progress is None else digest_unchanged(resolved_capture, progress=progress)
+        digest_unchanged(resolved_capture)
+        if progress is None
+        else digest_unchanged(resolved_capture, progress=progress)
     )
     if local_sha != manifest.get("capture_sha256") or local_bytes != manifest.get("capture_bytes"):
         raise ValueError("local capture does not match sealed Bronze manifest; refusing eviction")
@@ -615,16 +632,16 @@ def evict_local_capture(
     }
     try:
         write_immutable_json(tombstone_path, tombstone)
-    except FileExistsError:
+    except FileExistsError as exc:
         # A previous eviction may have recorded the tombstone before unlinking.
         existing = json.loads(reject_unsafe_path(tombstone_path).read_text(encoding="utf-8"))
         if not isinstance(existing, dict):
-            raise ValueError("invalid eviction tombstone; refusing eviction")
+            raise ValueError("invalid eviction tombstone; refusing eviction") from exc
         recorded_at = existing.get("evicted_at_utc")
         if not isinstance(recorded_at, str) or not recorded_at:
-            raise ValueError("invalid eviction tombstone timestamp; refusing eviction")
+            raise ValueError("invalid eviction tombstone timestamp; refusing eviction") from exc
         if existing != {**tombstone, "evicted_at_utc": recorded_at}:
-            raise ValueError("conflicting eviction tombstone; refusing eviction")
+            raise ValueError("conflicting eviction tombstone; refusing eviction") from exc
         tombstone = existing
     resolved_capture.unlink(missing_ok=True)
     return tombstone
@@ -853,7 +870,8 @@ def _normalize_capture_into_staging(
             writers[name] = gz
 
         def emit(table: str, record: dict) -> None:
-            encoded = (json.dumps(record, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            line = json.dumps(record, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
+            encoded = line.encode("utf-8")
             writers[table].write(encoded)
             table_counts[table] += 1
             table_hashes[table].update(encoded)
@@ -945,7 +963,11 @@ def _normalize_capture_into_staging(
                 if event in ("disconnect", "clock_refresh"):
                     for key in [k for k in books if k[0] == raw_source and (sub_market is None or k[1] == sub_market)]:
                         books[key].reset()
-                    for key in [k for k in trade_online_since if k[0] == raw_source and (sub_market is None or k[1] == sub_market)]:
+                    for key in [
+                        k
+                        for k in trade_online_since
+                        if k[0] == raw_source and (sub_market is None or k[1] == sub_market)
+                    ]:
                         trade_online_since[key] = None
                 if raw_source == "hyperliquid_trades" and event == "subscribed" and isinstance(payload, dict):
                     if payload.get("type") == "trades" and sub_market:
@@ -1068,11 +1090,19 @@ def _normalize_capture_into_staging(
                             raw_mark = contents.get("markPrice")
                             oracle_dec = parse_positive_dec(raw_oracle) if raw_oracle else None
                             mark_dec = parse_positive_dec(raw_mark) if raw_mark else None
-                            raw_rate = contents.get("fundingRate") if contents.get("fundingRate") not in (None, "") else contents.get("nextFundingRate")
+                            raw_rate = (
+                                contents.get("fundingRate")
+                                if contents.get("fundingRate") not in (None, "")
+                                else contents.get("nextFundingRate")
+                            )
                             rate_dec = Decimal(str(raw_rate)) if raw_rate not in (None, "") else None
                             rate_bps = rate_dec * Decimal("10000") if rate_dec is not None else None
                             next_at = contents.get("nextFundingAt")
-                            slot_ms = (int(next_at) // 1_000 if int(next_at) >= 10**14 else int(next_at)) if next_at is not None else None
+                            slot_ms = (
+                                (int(next_at) // 1_000 if int(next_at) >= 10**14 else int(next_at))
+                                if next_at is not None
+                                else None
+                            )
                             emit(
                                 "funding_and_ctx",
                                 {
@@ -1134,7 +1164,11 @@ def _normalize_capture_into_staging(
                                     },
                                 )
                         continue
-                    if arcus_chan not in ("l2Orderbook", "bbo") or payload.get("type") not in ("subscribed", "channel_data", "message"):
+                    if arcus_chan not in ("l2Orderbook", "bbo") or payload.get("type") not in (
+                        "subscribed",
+                        "channel_data",
+                        "message",
+                    ):
                         continue
                     book_body = payload.get("contents")
                     if not isinstance(book_body, dict) or not book_body:
@@ -1313,7 +1347,8 @@ def _normalize_capture_into_staging(
                     oracle_dec = parse_positive_dec(stats["index_price"])
                     mark_dec = parse_positive_dec(stats["mark_price"]) if stats.get("mark_price") else None
                     # Lighter current_funding_rate is reported in %/hour (e.g. "0.0012" = 0.0012%/h = 0.12 bps/h).
-                    rate_dec = Decimal(str(stats["current_funding_rate"])) if stats.get("current_funding_rate") is not None else None
+                    raw_cur_rate = stats.get("current_funding_rate")
+                    rate_dec = Decimal(str(raw_cur_rate)) if raw_cur_rate is not None else None
                     rate_bps = rate_dec * Decimal("100") if rate_dec is not None else None
                     pub_ms = int(payload["timestamp"]) if payload.get("timestamp") is not None else None
                     emit(
@@ -1820,8 +1855,12 @@ def _normalize_capture_into_staging(
                                 "fee_fields_version": int(fee_ver) if fee_ver is not None else None,
                                 "maker_fee_raw": int(trd["maker_fee"]) if trd.get("maker_fee") is not None else None,
                                 "taker_fee_raw": int(trd["taker_fee"]) if trd.get("taker_fee") is not None else None,
-                                "transaction_time_us": int(trd["transaction_time"]) if trd.get("transaction_time") is not None else None,
-                                "block_height": int(trd["block_height"]) if trd.get("block_height") is not None else None,
+                                "transaction_time_us": (
+                                    int(trd["transaction_time"]) if trd.get("transaction_time") is not None else None
+                                ),
+                                "block_height": (
+                                    int(trd["block_height"]) if trd.get("block_height") is not None else None
+                                ),
                             },
                         )
 
@@ -1878,7 +1917,8 @@ def generate_duckdb_sql(staging_dir: Path, parquet_root: Path) -> str:
     """Generate causal-sorted, Hive-partitioned Zstd Parquet compilation & view SQL."""
     s_dir = staging_dir.resolve()
     p_root = parquet_root.resolve()
-    esc = lambda p: str(p).replace("'", "''")
+    def esc(p: Path) -> str:
+        return str(p).replace("'", "''")
 
     bbo_src = esc(s_dir / "bbo_quotes.ndjson.gz")
     trd_src = esc(s_dir / "public_trades.ndjson.gz")
@@ -2222,7 +2262,9 @@ def build_duckdb_lakehouse(
         raise ValueError("unknown Silver staging artifact kind")
     partial = manifest.get("artifact_kind") == "silver_partial_market_projection"
     if partial and not allow_partial_projection:
-        raise ValueError("partial Silver requires --allow-partial-projection and separate Parquet and DuckDB destinations")
+        raise ValueError(
+            "partial Silver requires --allow-partial-projection and separate Parquet and DuckDB destinations"
+        )
     zero_scope = manifest.get("quarantined_zero_quantity")
     if "quarantined_zero_quantity" in manifest:
         if not partial or not isinstance(zero_scope, dict) or set(zero_scope) != {"source", "market", "observations"}:
@@ -2266,7 +2308,11 @@ def build_duckdb_lakehouse(
     for blk in blocks:
         skip = False
         for name, info in tables.items():
-            if info["rows"] == 0 and (f"{name}.ndjson.gz" in blk or f"v_{name}" in blk or (name == "feed_lifecycle" and "v_stream_health" in blk)):
+            if info["rows"] == 0 and (
+                f"{name}.ndjson.gz" in blk
+                or f"v_{name}" in blk
+                or (name == "feed_lifecycle" and "v_stream_health" in blk)
+            ):
                 skip = True
                 break
         if not skip:
@@ -2305,7 +2351,7 @@ def build_duckdb_lakehouse(
             os.replace(tmp_db, db_path)
             _fsync_dir(db_path.parent)
             engine_used = "python_duckdb"
-        except ImportError:
+        except ImportError as exc:
             duckdb_bin = shutil.which("duckdb")
             if duckdb_bin:
                 if db_path.exists():
@@ -2315,7 +2361,9 @@ def build_duckdb_lakehouse(
                 _fsync_dir(db_path.parent)
                 engine_used = "cli_duckdb"
             elif require_duckdb:
-                raise RuntimeError("DuckDB is not installed (install `pip install duckdb` or `duckdb` CLI on WSL)")
+                raise RuntimeError(
+                    "DuckDB is not installed (install `pip install duckdb` or `duckdb` CLI on WSL)"
+                ) from exc
     finally:
         for leftover in (tmp_db, Path(f"{tmp_db}.wal")):
             try:
@@ -2374,7 +2422,11 @@ def deterministic_bbo_bucket_sql(
     per_market: bool = True,
 ) -> str:
     """Build tear-free first-in-bucket BBO SQL ordered deterministically by (available_at_ms, sequence)."""
-    part = "market, (available_at_ms // {b})".format(b=int(bucket_ms)) if per_market else f"(available_at_ms // {int(bucket_ms)})"
+    part = (
+        f"market, (available_at_ms // {int(bucket_ms)})"
+        if per_market
+        else f"(available_at_ms // {int(bucket_ms)})"
+    )
     cols = "market, available_at_ms AS ts_ms" if per_market else "available_at_ms AS ts_ms"
     order = "market ASC, ts_ms ASC" if per_market else "ts_ms ASC"
     return f"""
@@ -2630,7 +2682,10 @@ def main() -> None:
     p_duck.add_argument("--allow-partial-projection", action="store_true",
                         help="Build a partial market projection using dedicated Parquet and DuckDB destinations")
 
-    p_snap = sub.add_parser("create-snapshot", help="Lock multi-window Parquet shards into an immutable 00_catalog snapshot")
+    p_snap = sub.add_parser(
+        "create-snapshot",
+        help="Lock multi-window Parquet shards into an immutable 00_catalog snapshot",
+    )
     p_snap.add_argument("--parquet-root", type=Path, required=True)
     p_snap.add_argument("--snapshot-id", required=True)
     p_snap.add_argument("--campaign-id", dest="campaign_ids", action="append", required=True)
@@ -2650,14 +2705,20 @@ def main() -> None:
     p_unpack.add_argument("--manifest", type=Path, required=True)
     p_unpack.add_argument("--target-dir", type=Path, required=True)
 
-    p_chain = sub.add_parser("seal-segment-chain", help="Verify contiguous rolling segments into one unbroken Bronze chain manifest")
+    p_chain = sub.add_parser(
+        "seal-segment-chain",
+        help="Verify contiguous rolling segments into one unbroken Bronze chain manifest",
+    )
     p_chain.add_argument("--segments", type=Path, nargs="+", required=True)
     p_chain.add_argument("--campaign-id", required=True)
     p_chain.add_argument("--collector-region", choices=VALID_REGIONS, required=True)
     p_chain.add_argument("--split-role", choices=VALID_ROLES, required=True)
     p_chain.add_argument("--manifest-out", type=Path, required=True)
 
-    p_rep = sub.add_parser("repair-window", help="Re-normalize a window (e.g. W29) with trade_index and tear-free ordering audit")
+    p_rep = sub.add_parser(
+        "repair-window",
+        help="Re-normalize a window (e.g. W29) with trade_index and tear-free ordering audit",
+    )
     p_rep.add_argument("input", type=Path)
     p_rep.add_argument("--staging-dir", type=Path, required=True)
     p_rep.add_argument("--campaign-id", required=True)

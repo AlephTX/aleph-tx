@@ -133,6 +133,10 @@ pub struct PairPortfolioConfig {
     /// `venue_equity_usd * max_venue_leverage` (default `1.5`). Exits remain exempt.
     #[serde(default = "default_max_venue_leverage")]
     pub max_venue_leverage: f64,
+    /// When `true`, enable non-blocking tick-driven passive `PostOnly` exit supervision across
+    /// all portfolio slots so resting passive exits never block sibling ADL residual service.
+    #[serde(default)]
+    pub non_blocking_passive_supervision: bool,
     pub base: PairBasisConfig,
     pub pairs: Vec<PairPortfolioSlotOverride>,
 }
@@ -179,6 +183,9 @@ impl PairPortfolioConfig {
             ensure!(seen_ids.insert(pid.clone()), "duplicate pair_id '{pid}'");
             let mut cfg = self.base.clone();
             cfg.pair_id = pid;
+            if self.non_blocking_passive_supervision {
+                cfg.non_blocking_passive_supervision = true;
+            }
             apply_leg_override(
                 &mut cfg.primary,
                 &slot.primary_market,
