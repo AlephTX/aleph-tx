@@ -217,6 +217,8 @@ pub struct OmsCounters {
     pub price_band_blocked_entries: u64,
     pub stale_book_cancels: u64,
     pub reconcile_drifts: u64,
+    pub public_trade_prints: u64,
+    pub public_trade_barriers: u64,
     pub total_maker_notional_usd: f64,
     pub total_fees_usd: f64,
 }

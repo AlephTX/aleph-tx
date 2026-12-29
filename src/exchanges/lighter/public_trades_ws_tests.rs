@@ -1,0 +1,363 @@
+use super::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_async;
+
+#[test]
+fn parser_normalizes_channels_seeds_snapshot_dedup_and_skips_zero_or_invalid_rows() {
+    let subscribed: BTreeSet<i64> = [11, 13].into_iter().collect();
+    let mut acked = BTreeSet::new();
+    let mut ready = false;
+    let mut dedup = TradeDedup::new(64);
+    let now_ms = 1_800_000_000_000_u64;
+
+    // Update before subscribed/trade ack fails closed.
+    let early = json!({
+        "type": "update/trade",
+        "channel": "trade:11",
+        "trades": [{"trade_id": 1, "market_id": 11, "timestamp": now_ms, "price": "100.0", "size": "1.0", "is_maker_ask": true}]
+    })
+    .to_string();
+    assert_eq!(
+        parse_public_trade_frame(
+            &early,
+            &subscribed,
+            &mut acked,
+            &mut ready,
+            &mut dedup,
+            now_ms
+        ),
+        Err(FrameProtocolError::UpdateBeforeSnapshot)
+    );
+
+    // Foreign channel fails closed.
+    let foreign = json!({
+        "type": "subscribed/trade",
+        "channel": "trade:99",
+        "trades": []
+    })
+    .to_string();
+    assert_eq!(
+        parse_public_trade_frame(
+            &foreign,
+            &subscribed,
+            &mut acked,
+            &mut ready,
+            &mut dedup,
+            now_ms
+        ),
+        Err(FrameProtocolError::UnexpectedChannel)
+    );
+
+    // Snapshot on colon channel "trade:11" seeds trade_id=100 without emitting any print.
+    let snap11 = json!({
+        "type": "subscribed/trade",
+        "channel": "trade:11",
+        "trades": [
+            {"trade_id": 100, "market_id": 11, "timestamp": now_ms - 5_000, "price": "100.0", "size": "2.0", "is_maker_ask": false}
+        ]
+    })
+    .to_string();
+    let res11 = parse_public_trade_frame(
+        &snap11,
+        &subscribed,
+        &mut acked,
+        &mut ready,
+        &mut dedup,
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        res11,
+        ParsedTradeFrame::Processed {
+            became_ready: false,
+            prints: Vec::new(),
+            skipped_invalid: 0,
+            duplicates: 0,
+        }
+    );
+
+    // Snapshot on slash channel "trade/13" with empty trades completes readiness!
+    let snap13 = json!({
+        "type": "subscribed/trade",
+        "channel": "trade/13",
+        "trades": []
+    })
+    .to_string();
+    let res13 = parse_public_trade_frame(
+        &snap13,
+        &subscribed,
+        &mut acked,
+        &mut ready,
+        &mut dedup,
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        res13,
+        ParsedTradeFrame::Processed {
+            became_ready: true,
+            prints: Vec::new(),
+            skipped_invalid: 0,
+            duplicates: 0,
+        }
+    );
+
+    // Live update/trade batch: duplicate(100), zero-size(101), zero-price(102), missing is_maker_ask(103),
+    // wrong market_id(104), valid ask-maker buy-aggressor(105), valid bid-maker sell-aggressor(106).
+    let live = json!({
+        "type": "update/trade",
+        "channel": "trade:11",
+        "trades": [
+            {"trade_id": 100, "market_id": 11, "timestamp": now_ms, "price": "100.0", "size": "2.0", "is_maker_ask": false},
+            {"trade_id": 101, "market_id": 11, "timestamp": now_ms, "price": "100.0", "size": "0", "is_maker_ask": true},
+            {"trade_id": 102, "market_id": 11, "timestamp": now_ms, "price": "0.00", "size": "1.0", "is_maker_ask": false},
+            {"trade_id": 103, "market_id": 11, "timestamp": now_ms, "price": "100.0", "size": "1.0"},
+            {"trade_id": 104, "market_id": 13, "timestamp": now_ms, "price": "100.0", "size": "1.0", "is_maker_ask": true},
+            {"trade_id": 105, "market_id": 11, "timestamp": now_ms / 1_000, "price": "100.25", "size": "1.5", "is_maker_ask": true},
+            {"trade_id": 106, "market_id": 11, "timestamp": now_ms + 5, "price": 100.10, "size": 0.75, "is_maker_ask": false}
+        ]
+    })
+    .to_string();
+    let res_live = parse_public_trade_frame(
+        &live,
+        &subscribed,
+        &mut acked,
+        &mut ready,
+        &mut dedup,
+        now_ms + 10,
+    )
+    .unwrap();
+    let ParsedTradeFrame::Processed {
+        became_ready,
+        prints,
+        skipped_invalid,
+        duplicates,
+    } = res_live
+    else {
+        panic!("expected Processed");
+    };
+    assert!(!became_ready);
+    assert_eq!(duplicates, 1);
+    assert_eq!(skipped_invalid, 4);
+    assert_eq!(prints.len(), 2);
+    assert_eq!(prints[0].trade_id, 105);
+    assert!(prints[0].is_buy_aggressor);
+    assert_eq!(prints[0].exchange_ts_ms, Some((now_ms / 1_000) * 1_000));
+    assert_eq!(prints[1].trade_id, 106);
+    assert!(!prints[1].is_buy_aggressor);
+    assert_eq!(prints[1].exchange_ts_ms, Some(now_ms + 5));
+}
+
+#[tokio::test]
+async fn stream_handles_snapshot_live_prints_disconnect_barrier_and_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/stream", listener.local_addr().unwrap());
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_srv = Arc::clone(&conn_count);
+
+    let srv = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            conn_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws = accept_async(tcp).await.unwrap();
+            // Expect subscribe frame "trade/11".
+            let sub = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let sub_json: serde_json::Value = serde_json::from_str(&sub).unwrap();
+            assert_eq!(sub_json["type"], "subscribe");
+            assert_eq!(sub_json["channel"], "trade/11");
+
+            // Send subscribed/trade snapshot with historical trade 500.
+            let snap = json!({
+                "type": "subscribed/trade",
+                "channel": "trade:11",
+                "trades": [
+                    {"trade_id": 500, "market_id": 11, "timestamp": 1_800_000_000_000_i64, "price": "99.90", "size": "5.0", "is_maker_ask": false}
+                ]
+            })
+            .to_string();
+            ws.send(Message::Text(snap.into())).await.unwrap();
+
+            if attempt == 0 {
+                // Send duplicate(500) + zero-size(501) + live(502), then drop connection abruptly.
+                let upd = json!({
+                    "type": "update/trade",
+                    "channel": "trade:11",
+                    "trades": [
+                        {"trade_id": 500, "market_id": 11, "timestamp": 1_800_000_000_100_i64, "price": "99.90", "size": "5.0", "is_maker_ask": false},
+                        {"trade_id": 501, "market_id": 11, "timestamp": 1_800_000_000_100_i64, "price": "99.90", "size": "0", "is_maker_ask": false},
+                        {"trade_id": 502, "market_id": 11, "timestamp": 1_800_000_000_200_i64, "price": "100.50", "size": "1.25", "is_maker_ask": true}
+                    ]
+                })
+                .to_string();
+                ws.send(Message::Text(upd.into())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = ws.close(None).await;
+            } else {
+                // Second connection: send trade 503 and stay open until client drops.
+                let upd = json!({
+                    "type": "update/trade",
+                    "channel": "trade:11",
+                    "trades": [
+                        {"trade_id": 503, "market_id": 11, "timestamp": 1_800_000_000_500_i64, "price": "100.10", "size": "0.5", "is_maker_ask": false}
+                    ]
+                })
+                .to_string();
+                ws.send(Message::Text(upd.into())).await.unwrap();
+                while let Some(Ok(_)) = ws.next().await {}
+            }
+        }
+    });
+
+    let mut cfg = LighterPublicTradeStreamConfig::for_domain(
+        LighterDomain::RobinhoodMainnet,
+        Some(&url),
+        vec![11, 11], // duplicates deduplicated cleanly
+    )
+    .unwrap();
+    cfg.reconnect_backoff = ReconnectBackoff::with_limits(
+        Duration::from_millis(20),
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+    );
+    let stream = LighterPublicTradeStream::spawn(cfg).unwrap();
+
+    let mut collected = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        stream.drain_into(&mut collected);
+        if collected
+            .iter()
+            .any(|e| matches!(e, LighterPublicTradeEvent::TradePrint(p) if p.trade_id == 503))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        !collected
+            .iter()
+            .any(|e| matches!(e, LighterPublicTradeEvent::TradePrint(p) if p.trade_id == 500 || p.trade_id == 501)),
+        "snapshot trade 500 and zero-size trade 501 must never emit live prints: {collected:?}"
+    );
+    let mut seq_tags = Vec::new();
+    for ev in &collected {
+        match ev {
+            LighterPublicTradeEvent::Ready { .. } => seq_tags.push("ready"),
+            LighterPublicTradeEvent::TradePrint(p) if p.trade_id == 502 => {
+                assert!(p.is_buy_aggressor);
+                seq_tags.push("t502");
+            }
+            LighterPublicTradeEvent::StreamBarrier {
+                reason: TradeStreamBarrierReason::Disconnected,
+                ..
+            } => seq_tags.push("barrier_disc"),
+            LighterPublicTradeEvent::TradePrint(p) if p.trade_id == 503 => {
+                assert!(!p.is_buy_aggressor);
+                seq_tags.push("t503");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seq_tags,
+        vec!["ready", "t502", "barrier_disc", "ready", "t503"]
+    );
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+    let m = stream.metrics();
+    assert_eq!(m.duplicate_prints, 1);
+    assert_eq!(m.skipped_invalid_prints, 1);
+    assert_eq!(m.ready_transitions, 2);
+    assert!(m.barriers_emitted >= 1);
+
+    drop(stream);
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_emits_channel_lagged_barrier_and_recovers_with_fresh_ready() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/stream", listener.local_addr().unwrap());
+
+    let srv = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let _ = ws.next().await;
+            let snap = json!({"type": "subscribed/trade", "channel": "trade:11", "trades": []})
+                .to_string();
+            ws.send(Message::Text(snap.into())).await.unwrap();
+            if attempt == 0 {
+                // Burst 32 prints into a capacity-16 queue without consumer draining -> forces ChannelLagged!
+                let trades: Vec<_> = (1..=32)
+                    .map(|id| json!({"trade_id": id, "market_id": 11, "timestamp": 1_800_000_000_000_i64 + id, "price": "100.0", "size": "0.1", "is_maker_ask": true}))
+                    .collect();
+                let upd = json!({"type": "update/trade", "channel": "trade:11", "trades": trades})
+                    .to_string();
+                ws.send(Message::Text(upd.into())).await.unwrap();
+                let _ = ws.next().await;
+            } else {
+                let upd = json!({
+                    "type": "update/trade",
+                    "channel": "trade:11",
+                    "trades": [{"trade_id": 999, "market_id": 11, "timestamp": 1_800_000_001_000_i64, "price": "100.0", "size": "0.2", "is_maker_ask": false}]
+                })
+                .to_string();
+                ws.send(Message::Text(upd.into())).await.unwrap();
+                while let Some(Ok(_)) = ws.next().await {}
+            }
+        }
+    });
+
+    let mut cfg = LighterPublicTradeStreamConfig::for_domain(
+        LighterDomain::RobinhoodMainnet,
+        Some(&url),
+        vec![11],
+    )
+    .unwrap();
+    cfg.queue_capacity = 16;
+    cfg.reconnect_backoff = ReconnectBackoff::with_limits(
+        Duration::from_millis(20),
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+    );
+    let stream = LighterPublicTradeStream::spawn(cfg).unwrap();
+
+    // Wait briefly so the 32-print burst overflows the 16-slot queue BEFORE our first drain!
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        stream.drain_into(&mut events);
+        if events
+            .iter()
+            .any(|e| matches!(e, LighterPublicTradeEvent::TradePrint(p) if p.trade_id == 999))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LighterPublicTradeEvent::StreamBarrier {
+                reason: TradeStreamBarrierReason::ChannelLagged,
+                ..
+            }
+        )),
+        "expected ChannelLagged barrier on overflow: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, LighterPublicTradeEvent::TradePrint(p) if p.trade_id == 999)),
+        "stream must reconnect cleanly after ChannelLagged and deliver post-recovery prints"
+    );
+    assert!(stream.metrics().dropped_events > 0);
+
+    drop(stream);
+    srv.await.unwrap();
+}

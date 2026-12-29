@@ -781,3 +781,5 @@ impl LighterQueueOms {
 
 #[path = "oms_eval.rs"]
 mod eval;
+#[path = "oms_public_trades.rs"]
+mod public_trades;

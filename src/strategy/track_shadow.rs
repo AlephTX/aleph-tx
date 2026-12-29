@@ -2367,6 +2367,9 @@ pub struct Track03ArmShadowConfig {
     pub symbol: String,
     pub symbol_id: u16,
     pub target_exchange_id: u8,
+    /// Optional Lighter `market_id` for live read-only public trade stream wiring in `shm_track03`.
+    #[serde(default)]
+    pub lighter_market_id: Option<i64>,
     pub ref_exchange_ids: Vec<u8>,
     pub maker_fee_bps: f64,
     pub taker_fee_bps: f64,
@@ -2408,6 +2411,7 @@ impl Default for Track03ArmShadowConfig {
             symbol: String::new(),
             symbol_id: 0,
             target_exchange_id: 2,
+            lighter_market_id: None,
             ref_exchange_ids: Vec::new(),
             maker_fee_bps: 0.0,
             taker_fee_bps: 0.0,
@@ -2455,6 +2459,13 @@ pub struct Track03ShadowConfig {
     /// (`0` disables; useful when `UsRth` is enabled).
     #[serde(default)]
     pub rth_open_blackout_ms: u64,
+    /// Enable live read-only Lighter public trade prints (`trade/{market_id}`) in `shm_track03`
+    /// instead of the BBO-cross diagnostic fallback.
+    #[serde(default)]
+    pub enable_lighter_public_trades: bool,
+    /// Optional explicit `ws://` or `wss://` endpoint override for Lighter public trade streams.
+    #[serde(default)]
+    pub lighter_public_trades_ws_url: Option<String>,
 }
 
 impl Default for Track03ShadowConfig {
@@ -2472,6 +2483,8 @@ impl Default for Track03ShadowConfig {
             session_calendar_mode: None,
             pre_rth_open_cancel_lead_ms: 0,
             rth_open_blackout_ms: 0,
+            enable_lighter_public_trades: false,
+            lighter_public_trades_ws_url: None,
         }
     }
 }

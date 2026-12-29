@@ -322,8 +322,13 @@ pub(crate) fn validate_track03_shadow_config(
         );
     }
     ensure!(!cfg.arms.is_empty(), "arms must be non-empty");
+    if let Some(ref ws_url) = cfg.lighter_public_trades_ws_url {
+        let _ = crate::exchanges::lighter::ws_codec::LighterWsEndpoint::explicit(ws_url)?;
+    }
 
     let mut seen_symbol_ids = HashSet::with_capacity(cfg.arms.len());
+    let mut seen_lighter_markets = HashSet::with_capacity(cfg.arms.len());
+    let mut lighter_exchanges = HashSet::new();
     for arm in &cfg.arms {
         ensure!(
             !arm.symbol.trim().is_empty(),
@@ -339,6 +344,39 @@ pub(crate) fn validate_track03_shadow_config(
             "duplicate arm symbol_id {}",
             arm.symbol_id
         );
+        let is_lighter = matches!(
+            arm.target_exchange_id,
+            crate::config::EXCH_LIGHTER | crate::config::EXCH_LIGHTER_ROBINHOOD
+        );
+        if let Some(mkt_id) = arm.lighter_market_id {
+            ensure!(
+                is_lighter,
+                "arm '{}' sets lighter_market_id={} but target_exchange_id={} is not Lighter",
+                arm.symbol,
+                mkt_id,
+                arm.target_exchange_id
+            );
+            ensure!(
+                crate::exchanges::lighter::valid_market_id(mkt_id),
+                "arm '{}' lighter_market_id {} out of valid Lighter range",
+                arm.symbol,
+                mkt_id
+            );
+            ensure!(
+                seen_lighter_markets.insert((arm.target_exchange_id, mkt_id)),
+                "duplicate lighter_market_id {} on target_exchange_id {}",
+                mkt_id,
+                arm.target_exchange_id
+            );
+        }
+        if cfg.enable_lighter_public_trades {
+            ensure!(
+                is_lighter && arm.lighter_market_id.is_some(),
+                "arm '{}' requires Lighter target_exchange_id and lighter_market_id when enable_lighter_public_trades = true",
+                arm.symbol
+            );
+            lighter_exchanges.insert(arm.target_exchange_id);
+        }
         let mut seen_refs = HashSet::with_capacity(arm.ref_exchange_ids.len());
         for &ref_id in &arm.ref_exchange_ids {
             ensure!(
@@ -480,6 +518,12 @@ pub(crate) fn validate_track03_shadow_config(
                 arm.symbol
             );
         }
+    }
+    if cfg.enable_lighter_public_trades && cfg.lighter_public_trades_ws_url.is_some() {
+        ensure!(
+            lighter_exchanges.len() == 1,
+            "lighter_public_trades_ws_url override requires all arms to share one Lighter target_exchange_id"
+        );
     }
     Ok(())
 }

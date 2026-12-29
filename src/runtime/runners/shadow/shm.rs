@@ -1,3 +1,6 @@
+#[path = "shm_public_trades.rs"]
+mod shm_public_trades;
+
 use super::{ShadowOutput, ShmSlotDecode, TrackKind, decode_shm_slot, load_toml, read_shm_slots};
 use crate::runtime::app_harness::{ShutdownLatch, lock_current_memory, pin_current_thread_core};
 use crate::shm_reader::{NUM_SYMBOLS, ShmReader};
@@ -382,6 +385,104 @@ fn shm_track02<C: Clock>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn step_track03_shm_symbol<C: Clock>(
+    reader: &mut ShmReader,
+    depth_reader: Option<&aleph_shm::ShmDepthReader>,
+    session: &mut Track03ShadowSession,
+    trade_feeds: &shm_public_trades::Track03ShmTradeFeeds,
+    last_depth_recv_ms: &mut HashMap<u16, u64>,
+    symbol_id: u16,
+    tgt_exch: u8,
+    ref_exchs: &[u8],
+    clock: &C,
+) -> Result<()> {
+    let slots = read_shm_slots(
+        reader,
+        symbol_id,
+        ref_exchs.iter().copied().chain(std::iter::once(tgt_exch)),
+    );
+    let now_ms = clock.now_unix_ms();
+    for &ref_exch in ref_exchs {
+        match decode_shm_slot(&slots, ref_exch, symbol_id) {
+            ShmSlotDecode::Valid(r_slot) => {
+                let _ = session.on_reference_touch(
+                    symbol_id,
+                    ref_exch,
+                    now_ms,
+                    Track03Touch {
+                        bid: r_slot.bid,
+                        ask: r_slot.ask,
+                        bid_sz: r_slot.bid_sz,
+                        ask_sz: r_slot.ask_sz,
+                        recv_ms: r_slot.recv_ms,
+                    },
+                );
+            }
+            ShmSlotDecode::InvalidOrCrossed => {
+                session.record_venue_crossed_drop(symbol_id, ref_exch);
+            }
+            ShmSlotDecode::Empty => {}
+        }
+    }
+    let tgt_decoded = decode_shm_slot(&slots, tgt_exch, symbol_id);
+    if matches!(tgt_decoded, ShmSlotDecode::InvalidOrCrossed) {
+        session.record_venue_crossed_drop(symbol_id, tgt_exch);
+    }
+    let ShmSlotDecode::Valid(tgt_slot) = tgt_decoded else {
+        session.clear_arm_quotes(symbol_id, now_ms);
+        return Ok(());
+    };
+    let trade_backed = trade_feeds.is_arm_trade_backed(symbol_id);
+    if trade_backed && !trade_feeds.is_arm_ready(symbol_id) {
+        session.clear_arm_quotes(symbol_id, now_ms);
+        return Ok(());
+    }
+    let target_touch = Track03Touch {
+        bid: tgt_slot.bid,
+        ask: tgt_slot.ask,
+        bid_sz: tgt_slot.bid_sz,
+        ask_sz: tgt_slot.ask_sz,
+        recv_ms: tgt_slot.recv_ms,
+    };
+    let utc_day = utc_day_from_ms(now_ms);
+    if !trade_backed {
+        let _ = session.on_bbo_cross_diagnostic(symbol_id, now_ms, target_touch, utc_day)?;
+    }
+    if let (Some(dr), Some(prev_ms)) = (depth_reader, last_depth_recv_ms.get_mut(&symbol_id))
+        && let Some(l2_snap) = super::depth::decode_aligned_l2_snapshot(
+            dr,
+            symbol_id,
+            tgt_exch,
+            &tgt_slot,
+            super::depth::DEFAULT_MAX_L2_L1_SKEW_MS,
+            prev_ms,
+        )
+    {
+        let mut bids = [(0.0_f64, 0.0_f64); DEPTH_LEVELS];
+        let mut asks = [(0.0_f64, 0.0_f64); DEPTH_LEVELS];
+        let nb = l2_snap.bids.as_slice().len().min(DEPTH_LEVELS);
+        let na = l2_snap.asks.as_slice().len().min(DEPTH_LEVELS);
+        for (dst, lvl) in bids.iter_mut().zip(l2_snap.bids.as_slice().iter()) {
+            *dst = (lvl.price, lvl.size);
+        }
+        for (dst, lvl) in asks.iter_mut().zip(l2_snap.asks.as_slice().iter()) {
+            *dst = (lvl.price, lvl.size);
+        }
+        let _ = session.on_target_l2_bbo(
+            symbol_id,
+            now_ms,
+            &bids[..nb],
+            &asks[..na],
+            tgt_slot.recv_ms,
+            utc_day,
+        )?;
+    } else {
+        let _ = session.on_target_bbo(symbol_id, now_ms, target_touch, utc_day)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn shm_track03<C: Clock>(
     reader: &mut ShmReader,
     depth_reader: Option<&aleph_shm::ShmDepthReader>,
@@ -393,8 +494,14 @@ fn shm_track03<C: Clock>(
     latch: &ShutdownLatch,
 ) -> Result<ShadowOutput> {
     let cfg: Track03ShadowConfig = load_toml(config_path)?;
+    cfg.validate()?;
+    let mut trade_feeds = shm_public_trades::Track03ShmTradeFeeds::open(&cfg)?;
     let mut session = Track03ShadowSession::new(cfg, init_day)?;
-    session.set_fill_evidence_mode("shm_bbo_cross_diagnostic_no_trades");
+    session.set_fill_evidence_mode(if trade_feeds.is_active() {
+        "shm_bbo_plus_lighter_public_trades"
+    } else {
+        "shm_bbo_cross_diagnostic_no_trades"
+    });
     let routes: HashMap<u16, (u8, Vec<u8>)> = session
         .arm_ids()
         .map(|(sym, tgt, refs)| (sym, (tgt, refs.to_vec())))
@@ -405,7 +512,23 @@ fn shm_track03<C: Clock>(
     while !latch.is_triggered()
         && clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) < deadline_ns
     {
-        let mut progressed = false;
+        let (mut progressed, newly_ready) =
+            trade_feeds.drain_into_session(&mut session, clock.now_unix_ms())?;
+        for sym_id in newly_ready {
+            if let Some((tgt_exch, ref_exchs)) = routes.get(&sym_id) {
+                step_track03_shm_symbol(
+                    reader,
+                    depth_reader,
+                    &mut session,
+                    &trade_feeds,
+                    &mut last_depth_recv_ms,
+                    sym_id,
+                    *tgt_exch,
+                    ref_exchs,
+                    clock,
+                )?;
+            }
+        }
         let mut polled = 0_usize;
         while polled < NUM_SYMBOLS
             && let Some(symbol_id) = reader.try_poll()
@@ -415,83 +538,17 @@ fn shm_track03<C: Clock>(
                 continue;
             };
             progressed = true;
-            let slots = read_shm_slots(
+            step_track03_shm_symbol(
                 reader,
+                depth_reader,
+                &mut session,
+                &trade_feeds,
+                &mut last_depth_recv_ms,
                 symbol_id,
-                ref_exchs.iter().copied().chain(std::iter::once(*tgt_exch)),
-            );
-            let now_ms = clock.now_unix_ms();
-            for &ref_exch in ref_exchs {
-                match decode_shm_slot(&slots, ref_exch, symbol_id) {
-                    ShmSlotDecode::Valid(r_slot) => {
-                        let _ = session.on_reference_touch(
-                            symbol_id,
-                            ref_exch,
-                            now_ms,
-                            Track03Touch {
-                                bid: r_slot.bid,
-                                ask: r_slot.ask,
-                                bid_sz: r_slot.bid_sz,
-                                ask_sz: r_slot.ask_sz,
-                                recv_ms: r_slot.recv_ms,
-                            },
-                        );
-                    }
-                    ShmSlotDecode::InvalidOrCrossed => {
-                        session.record_venue_crossed_drop(symbol_id, ref_exch);
-                    }
-                    ShmSlotDecode::Empty => {}
-                }
-            }
-            let tgt_decoded = decode_shm_slot(&slots, *tgt_exch, symbol_id);
-            if matches!(tgt_decoded, ShmSlotDecode::InvalidOrCrossed) {
-                session.record_venue_crossed_drop(symbol_id, *tgt_exch);
-            }
-            let ShmSlotDecode::Valid(tgt_slot) = tgt_decoded else {
-                session.clear_arm_quotes(symbol_id, now_ms);
-                continue;
-            };
-            let target_touch = Track03Touch {
-                bid: tgt_slot.bid,
-                ask: tgt_slot.ask,
-                bid_sz: tgt_slot.bid_sz,
-                ask_sz: tgt_slot.ask_sz,
-                recv_ms: tgt_slot.recv_ms,
-            };
-            let utc_day = utc_day_from_ms(now_ms);
-            let _ = session.on_bbo_cross_diagnostic(symbol_id, now_ms, target_touch, utc_day)?;
-            if let (Some(dr), Some(prev_ms)) =
-                (depth_reader, last_depth_recv_ms.get_mut(&symbol_id))
-                && let Some(l2_snap) = super::depth::decode_aligned_l2_snapshot(
-                    dr,
-                    symbol_id,
-                    *tgt_exch,
-                    &tgt_slot,
-                    super::depth::DEFAULT_MAX_L2_L1_SKEW_MS,
-                    prev_ms,
-                )
-            {
-                let mut bids = [(0.0_f64, 0.0_f64); DEPTH_LEVELS];
-                let mut asks = [(0.0_f64, 0.0_f64); DEPTH_LEVELS];
-                let nb = l2_snap.bids.as_slice().len().min(DEPTH_LEVELS);
-                let na = l2_snap.asks.as_slice().len().min(DEPTH_LEVELS);
-                for (dst, lvl) in bids.iter_mut().zip(l2_snap.bids.as_slice().iter()) {
-                    *dst = (lvl.price, lvl.size);
-                }
-                for (dst, lvl) in asks.iter_mut().zip(l2_snap.asks.as_slice().iter()) {
-                    *dst = (lvl.price, lvl.size);
-                }
-                let _ = session.on_target_l2_bbo(
-                    symbol_id,
-                    now_ms,
-                    &bids[..nb],
-                    &asks[..na],
-                    tgt_slot.recv_ms,
-                    utc_day,
-                )?;
-            } else {
-                let _ = session.on_target_bbo(symbol_id, now_ms, target_touch, utc_day)?;
-            }
+                *tgt_exch,
+                ref_exchs,
+                clock,
+            )?;
         }
         let hk_now_ms = clock.now_unix_ms();
         if hk_now_ms >= last_housekeep_ms.saturating_add(100) {

@@ -466,6 +466,8 @@ mod tests {
             session_calendar_mode: None,
             pre_rth_open_cancel_lead_ms: 0,
             rth_open_blackout_ms: 0,
+            enable_lighter_public_trades: false,
+            lighter_public_trades_ws_url: None,
             arms: vec![Track03ArmShadowConfig {
                 symbol: "AAPL".to_string(),
                 symbol_id: 1006,
@@ -630,6 +632,8 @@ mod tests {
             session_calendar_mode: None,
             pre_rth_open_cancel_lead_ms: 0,
             rth_open_blackout_ms: 0,
+            enable_lighter_public_trades: false,
+            lighter_public_trades_ws_url: None,
             arms: vec![Track03ArmShadowConfig {
                 symbol: "AAPL".to_string(),
                 symbol_id: 1006,

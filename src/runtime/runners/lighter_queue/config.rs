@@ -208,7 +208,7 @@ impl LighterQueueArmConfig {
         if let Some(ref shield) = self.lead_cancel_shield {
             ensure!(
                 !shield.require_sweep_surge,
-                "arm '{}' lead_cancel_shield.require_sweep_surge is unsupported by lighter_queue_mm (no public trade sweep feed wired)",
+                "arm '{}' lead_cancel_shield.require_sweep_surge is unsupported by lighter_queue_mm (Lighter public trades are target-venue only, never a lead-venue sweep feed)",
                 self.symbol
             );
         }
@@ -251,6 +251,13 @@ pub struct LighterQueueMmConfig {
     pub quote_expiry_secs: u64,
     #[serde(default = "default_true")]
     pub use_lighter_ws: bool,
+    /// Optional read-only public Lighter trade stream (`trade/{market_id}`) feeding target-only
+    /// TFI EWMA and sweep cooldowns in `QueuePriorityMmEngine` (never lead cancel shields).
+    #[serde(default)]
+    pub use_public_trade_stream: bool,
+    /// Optional explicit `ws://` or `wss://` endpoint override for the public trade stream.
+    #[serde(default)]
+    pub public_trades_ws_url: Option<String>,
     #[serde(default = "default_max_tx_per_min")]
     pub max_tx_per_min: u32,
     #[serde(default = "default_max_price_band_bps")]
@@ -377,6 +384,9 @@ impl LighterQueueMmConfig {
             "rth_open_blackout_ms ({}) must be <= 3_600_000",
             self.rth_open_blackout_ms
         );
+        if let Some(ref url) = self.public_trades_ws_url {
+            let _ = crate::exchanges::lighter::ws_codec::LighterWsEndpoint::explicit(url)?;
+        }
         self.arm.validate(&self.lighter_domain)?;
         Ok(())
     }

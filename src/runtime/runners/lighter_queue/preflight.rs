@@ -109,6 +109,13 @@ pub(crate) fn verify_contract_meta(
     cfg: &LighterQueueMmConfig,
     meta: &LighterContractMeta,
 ) -> Result<f64> {
+    if let Some(ref shield) = cfg.arm.lead_cancel_shield {
+        ensure!(
+            !shield.require_sweep_surge,
+            "arm '{}' lead_cancel_shield.require_sweep_surge is unsupported by lighter_queue_mm (Lighter public trades are target-venue only, never a lead-venue sweep feed)",
+            cfg.arm.symbol
+        );
+    }
     ensure!(
         canonical_symbol_matches(&cfg.arm.symbol, &meta.symbol),
         "Lighter market_id={} symbol mismatch: live='{}', config='{}'",
@@ -218,6 +225,7 @@ pub fn run_check(config_path: &Path) -> Result<serde_json::Value> {
         "max_tx_per_min": cfg.max_tx_per_min,
         "quote_expiry_secs": cfg.quote_expiry_secs,
         "use_lighter_ws": cfg.use_lighter_ws,
+        "use_public_trade_stream": cfg.use_public_trade_stream,
     }))
 }
 

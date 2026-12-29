@@ -103,6 +103,8 @@ pub(super) fn sample_config(dir: &std::path::Path) -> LighterQueueMmConfig {
         rest_reconcile_interval_ms: 5_000,
         quote_expiry_secs: 600,
         use_lighter_ws: true,
+        use_public_trade_stream: false,
+        public_trades_ws_url: None,
         max_tx_per_min: 36,
         max_price_band_bps: 100.0,
         shared_quota_dir: None,

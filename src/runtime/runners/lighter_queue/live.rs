@@ -3,6 +3,8 @@
 
 #[path = "live_ops.rs"]
 mod ops;
+#[path = "live_public_trades.rs"]
+mod public_trades;
 #[path = "live_reconcile.rs"]
 mod reconcile;
 #[path = "telemetry_writer.rs"]
@@ -254,13 +256,14 @@ pub fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<serde_json::
     )?;
     let start_ms = clock.now_unix_ms();
     let end_ms = start_ms.saturating_add(duration_secs.saturating_mul(1_000));
+    let mut public_trades = public_trades::LighterQueuePublicTradeFeed::open(&cfg)?;
     let mut last_depth_recv_ms = 0_u64;
     let mut shadow_places = 0_u64;
     let mut shadow_cancels = 0_u64;
 
     while clock.now_unix_ms() < end_ms && !oms.is_halted() {
         let now_ms = clock.now_unix_ms();
-        let (target, shield_cmds) = read_shm_tick_into_oms(
+        let (target, mut shield_cmds) = read_shm_tick_into_oms(
             &mut reader,
             depth_reader.as_ref(),
             &cfg,
@@ -268,11 +271,16 @@ pub fn run_shadow(config_path: &Path, duration_secs: u64) -> Result<serde_json::
             &mut last_depth_recv_ms,
             now_ms,
         );
+        let fresh_book = match &target {
+            TargetBookPoll::Valid(b) => Some(b),
+            _ => None,
+        };
+        shield_cmds.extend(public_trades.drain_into_oms(&mut oms, fresh_book, now_ms));
         shadow_cancels += shield_cmds.len() as u64;
         let cmds = oms.evaluate_tick(
             target,
             now_ms,
-            session_blocks_entries(&cfg, now_ms),
+            session_blocks_entries(&cfg, now_ms) || public_trades.blocks_new_entries(),
             0.0,
             false,
             false,
@@ -311,11 +319,16 @@ pub trait TickSource {
         oms: &mut LighterQueueOms,
         now_ms: u64,
     ) -> (TargetBookPoll, Vec<OmsCommand>);
+
+    fn entry_blocked_by_feed(&self) -> bool {
+        false
+    }
 }
 
 struct ShmTickSource {
     reader: ShmReader,
     depth_reader: Option<aleph_shm::ShmDepthReader>,
+    public_trades: public_trades::LighterQueuePublicTradeFeed,
     last_depth_recv_ms: u64,
 }
 
@@ -326,14 +339,24 @@ impl TickSource for ShmTickSource {
         oms: &mut LighterQueueOms,
         now_ms: u64,
     ) -> (TargetBookPoll, Vec<OmsCommand>) {
-        read_shm_tick_into_oms(
+        let (target, mut shield_cmds) = read_shm_tick_into_oms(
             &mut self.reader,
             self.depth_reader.as_ref(),
             cfg,
             oms,
             &mut self.last_depth_recv_ms,
             now_ms,
-        )
+        );
+        let fresh_book = match &target {
+            TargetBookPoll::Valid(b) => Some(b),
+            _ => None,
+        };
+        shield_cmds.extend(self.public_trades.drain_into_oms(oms, fresh_book, now_ms));
+        (target, shield_cmds)
+    }
+
+    fn entry_blocked_by_feed(&self) -> bool {
+        self.public_trades.blocks_new_entries()
     }
 }
 
@@ -563,6 +586,7 @@ pub async fn run_canary_live_with_api<C: Clock + 'static>(
                 priv_snap.entry_blocked
                     || consecutive_reconcile_failures != 0
                     || api.is_waf_tripped()
+                    || ticks.entry_blocked_by_feed()
                     || session_blocks_entries(cfg, eval_now_ms),
                 dl_util,
                 budget_cd,
@@ -708,9 +732,11 @@ pub async fn run_canary_live(
     } else {
         None
     };
+    let public_trades = public_trades::LighterQueuePublicTradeFeed::open(&cfg)?;
     let mut tick_source = ShmTickSource {
         reader,
         depth_reader,
+        public_trades,
         last_depth_recv_ms: 0,
     };
 
