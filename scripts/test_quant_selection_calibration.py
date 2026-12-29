@@ -4,6 +4,7 @@ import json
 import math
 import random
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 if __package__:
@@ -100,7 +101,13 @@ class SelectionCalibrationTests(unittest.TestCase):
                 calibration.compare_net_cash({"a": {t: self.x[t] for t in baseline}}, baseline, n_boot=9)
         with self.assertRaises(ValueError):
             calibration.compare_net_cash({}, self.zero)
-        for kwargs in ({"n_boot": 0}, {"seed": True}, {"avg_block_len": math.nan}, {"avg_block_len": 21}):
+        bad_kwargs: tuple[dict[str, Any], ...] = (
+            {"n_boot": 0},
+            {"seed": True},
+            {"avg_block_len": math.nan},
+            {"avg_block_len": 21},
+        )
+        for kwargs in bad_kwargs:
             with self.assertRaises(ValueError):
                 calibration.compare_net_cash({"a": self.x}, self.zero, **kwargs)
 

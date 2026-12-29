@@ -150,9 +150,16 @@ class SignTestTests(unittest.TestCase):
         self.assertLess(abs(second[:, :, 0] - base[:, :, 2] - 0.1).max(), 1e-12)
 
     def test_invalid_power_requests(self):
-        for args in ({"effects_usd": (0.1,)}, {"effects_usd": (0, -0.1)}, {"model": "cross_day"}, {"days": 1}):
+        cases: tuple[dict[str, Any], ...] = (
+            {"effects_usd": (0.1,)},
+            {"effects_usd": (0, -0.1)},
+            {"model": "cross_day"},
+            {"days": 1},
+        )
+        for args in cases:
+            call_args: dict[str, Any] = {"days": 5} | args
             with self.assertRaises(ValueError):
-                dc.power_study(PANEL, "a", **({"days": 5} | args))
+                dc.power_study(PANEL, "a", **call_args)
         with self.assertRaises(ValueError):
             dc.power_study(PANEL, "missing", days=5)
 

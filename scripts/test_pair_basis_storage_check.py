@@ -120,7 +120,9 @@ class Local(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional external signature library")
 class Signed(unittest.TestCase):
     def setUp(self):
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import-not-found]
+            Ed25519PrivateKey,
+        )
 
         self.fixture = Local("test_same_volume_capacity_is_not_added")
         self.fixture.setUp()
@@ -193,8 +195,10 @@ class Signed(unittest.TestCase):
             self.verify(pin="f" * 64)
 
     def test_wrong_authority_pubkey(self):
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.exceptions import InvalidSignature  # type: ignore[import-not-found]
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import-not-found]
+            Ed25519PrivateKey,
+        )
 
         self.issue()
         rogue = Ed25519PrivateKey.generate().public_key().public_bytes_raw()

@@ -179,7 +179,9 @@ def streams(arcus):
 
 class Synthetic:
     def __init__(self, path, arcus=False):
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import-not-found]
+            Ed25519PrivateKey,
+        )
 
         self.folder = path / "streams"
         self.folder.mkdir(mode=0o700)

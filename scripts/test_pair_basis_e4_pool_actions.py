@@ -4,6 +4,7 @@ import copy
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -158,7 +159,7 @@ class PoolActionTests(unittest.TestCase):
             dict(pool_units=None),
         ):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
-                kwargs = dict(pool_code=14, pool_units=1000) | extra
+                kwargs: dict[str, Any] = dict(pool_code=14, pool_units=1000) | extra
                 AttemptRecorder(0).record("arcus", 0, "arcus_pool", **kwargs)
 
     def test_paired_emitter_retains_exact_codes(self):

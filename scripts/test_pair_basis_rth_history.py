@@ -6,7 +6,9 @@ import importlib.util
 import struct
 import unittest
 from datetime import UTC, datetime
+from typing import Any
 
+rth: Any = None
 if importlib.util.find_spec("numpy"):
     if __package__:
         from . import pair_basis_rth_history as rth

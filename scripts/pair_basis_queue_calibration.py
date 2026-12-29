@@ -226,8 +226,10 @@ def _read_file(lines, bounds, counts, errors, slots):
             stats["resting_" + outcome] += 1
 
 
-def _rates(stats):
-    result = dict(stats, attempts=stats["attempts"], resting_ack=stats["resting_ack"])
+def _rates(stats) -> dict[str, int | list[int] | None]:
+    result: dict[str, int | list[int] | None] = dict(
+        stats, attempts=stats["attempts"], resting_ack=stats["resting_ack"]
+    )
     for prefix, total in (("", stats["attempts"]), ("resting_", stats["resting_ack"])):
         hits = stats[prefix + "full"] + stats[prefix + "partial"]
         unknown = total - hits - stats[prefix + "zero"]

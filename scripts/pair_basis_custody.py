@@ -47,7 +47,9 @@ def request(tool: str) -> dict:
 
 
 def verify_signature(key: str, signature: str, data: dict) -> None:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import-not-found]
+        Ed25519PublicKey,
+    )
 
     require(HEX64.fullmatch(key) and len(signature) == 128 and signature == signature.lower())
     Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(bytes.fromhex(signature), chain.encode(data))

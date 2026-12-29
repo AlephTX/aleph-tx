@@ -7,6 +7,7 @@ import unittest
 from functools import partial
 from itertools import product
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -112,7 +113,7 @@ class TerminalControlTests(unittest.TestCase):
         self.assertEqual(row(cancel_reason="MARKET_HALTED"), 1)
 
     def test_missing_contradictory_or_duplicate_trades_never_certify_fill(self):
-        for changes in (
+        cases: tuple[dict[str, Any], ...] = (
             dict(trades=()),
             dict(trades=((1, 2),)),
             dict(trades=((True, 1),)),
@@ -120,7 +121,8 @@ class TerminalControlTests(unittest.TestCase):
             dict(trades=((1, True),)),
             dict(remaining=-1),
             dict(remaining=0, status="FILLED", state="FILLED", trades=((1, 1), (1, 1))),
-        ):
+        )
+        for changes in cases:
             self.assertIsNone(self.partial(**changes))
 
     def test_cli_never_passes_the_gate_or_reads_a_path(self):

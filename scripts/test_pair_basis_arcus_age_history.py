@@ -8,10 +8,12 @@ import struct
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 
 if sys.flags.isolated and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+diag: Any = None
 if importlib.util.find_spec("numpy"):
     if __package__:
         from . import pair_basis_arcus_age_history as diag

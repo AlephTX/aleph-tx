@@ -202,7 +202,9 @@ class Volumes(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional receiver signature library")
 class SignedReceipts(unittest.TestCase):
     def setUp(self):
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import-not-found]
+            Ed25519PrivateKey,
+        )
 
         self.keys = {k: Ed25519PrivateKey.generate() for k in ("authority", "receiver", "reviewer")}
         pub = {k: v.public_key().public_bytes_raw().hex() for k, v in self.keys.items()}
@@ -221,7 +223,7 @@ class SignedReceipts(unittest.TestCase):
         )
 
     def test_wrong_authority(self):
-        from cryptography.exceptions import InvalidSignature
+        from cryptography.exceptions import InvalidSignature  # type: ignore[import-not-found]
 
         with self.assertRaises(InvalidSignature):
             custody.check_assignment(self.env, "a" * 64, OPEN, TOOL)

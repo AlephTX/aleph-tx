@@ -60,7 +60,7 @@ def tooling() -> str:
 
 def _verify(key, signature, statement):
     try:
-        from cryptography.exceptions import InvalidSignature
+        from cryptography.exceptions import InvalidSignature  # type: ignore[import-not-found]
 
         if __package__:
             from .pair_basis_custody import verify_signature

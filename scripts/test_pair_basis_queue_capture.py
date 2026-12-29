@@ -503,7 +503,7 @@ class QueueCapture(unittest.TestCase):
         kept = s.folder.parent / "original"
 
         class Replacement(io.BytesIO):
-            def readline(self, size=-1):
+            def readline(self, size: int | None = -1) -> bytes:
                 if not kept.exists():
                     s.folder.rename(kept)
                     s.folder.mkdir(mode=0o700)
@@ -519,7 +519,7 @@ class QueueCapture(unittest.TestCase):
         partial = s.folder / "fills.partial"
 
         class ChangingPipe(io.BytesIO):
-            def read(self, size=-1):
+            def read(self, size: int | None = -1) -> bytes:
                 partial.chmod(0o644)
                 return super().read(size)
 
@@ -533,7 +533,7 @@ class QueueCapture(unittest.TestCase):
         s = self.fixture()
 
         class ChangingPipe(io.BytesIO):
-            def read(self, size=-1):
+            def read(self, size: int | None = -1) -> bytes:
                 # Replace the registrar's file with identical bytes while the stream is open.
                 replacement = s.registration.with_suffix(".new")
                 write(replacement, s.registration.read_bytes())

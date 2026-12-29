@@ -11,7 +11,7 @@ import select
 import subprocess
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 VENUES = {"Hyperliquid", "TradeXYZ", "Entropy", "Arcus", "Lighter", "LighterRH", "BULK"}
 REASONS = set("""
@@ -40,8 +40,9 @@ def _require(ok: bool) -> None:
 def decode(data: bytes, now: float) -> dict:
     """Only export fixed reason codes, venue labels, bounded counts and coarse times."""
     _require(0 < len(data) <= MAX_LINE)
-    row = json.loads(data)
-    _require(type(row) is dict and set(row) in (BASE, NORMAL))
+    raw = json.loads(data)
+    _require(type(raw) is dict and set(raw) in (BASE, NORMAL))
+    row: dict[str, Any] = raw
     _require(row["orders_verified"] is False and row["live_authorized"] is False)
     _require(type(row["at"]) is int and abs(row["at"] - now) <= GAP)
     _require(type(row["reasons"]) is list and set(row["reasons"]) <= REASONS)

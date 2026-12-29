@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pair_basis_e4_reaudit import SCHEMA, reaudit
@@ -53,7 +54,8 @@ def bundle(*, paired_partial=False, pool_reads=False) -> dict:
         trial["history_billing"] = dict(
             verified=True, verification_source="synthetic", debit_timing_bound="conservative_attempt_and_receipt"
         )
-        frames, faults = [], []
+        frames: list[dict[str, Any]] = []
+        faults: list[dict[str, Any]] = []
         for stream in trial["streams"]:
             source = stream["source"]
             if case == "partial_fill" and source == 0:
