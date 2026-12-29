@@ -9,9 +9,11 @@ import (
 	"log"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
+	"github.com/AlephTX/aleph-tx/feeder/internal/metrics"
 	"github.com/AlephTX/aleph-tx/feeder/internal/wsutil"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
@@ -25,7 +27,24 @@ type Lighter struct {
 	matrix      *shm.Matrix
 	depthWriter *shm.DepthWriter
 	mktMap      map[int]uint16
+	framesCount atomic.Uint64
+	bboWrites   atomic.Uint64
+	depthWrites atomic.Uint64
+	reconnects  atomic.Uint64
+	lastFrameNs atomic.Int64
 }
+
+func (l *Lighter) MetricsSnapshot() metrics.VenueSnapshot {
+	return metrics.VenueSnapshot{
+		Venue:       l.loopName,
+		Frames:      l.framesCount.Load(),
+		Reconnects:  l.reconnects.Load(),
+		BboWrites:   l.bboWrites.Load(),
+		DepthWrites: l.depthWrites.Load(),
+	}
+}
+
+func (l *Lighter) LastActivityUnixNano() int64 { return l.lastFrameNs.Load() }
 
 func NewLighter(cfg config.ExchangeConfig, matrix *shm.Matrix, depthWriter *shm.DepthWriter) *Lighter {
 	return NewLighterWithID(ExchangeLighter, "lighter-public", cfg, matrix, depthWriter)
@@ -115,7 +134,14 @@ func (l *Lighter) Run(ctx context.Context) error {
 	l.invalidateAll()
 	// Only run public orderbook stream
 	// Private events are handled by LighterPrivate in lighter_private.go
-	return RunConnectionLoop(ctx, l.loopName, l.connectPublic)
+	first := true
+	return RunConnectionLoop(ctx, l.loopName, func(ctx context.Context) error {
+		if !first {
+			l.reconnects.Add(1)
+		}
+		first = false
+		return l.connectPublic(ctx)
+	})
 }
 
 func (l *Lighter) invalidateBook(symbolID uint16) {
@@ -172,18 +198,6 @@ func earliestBookRecoveryDeadline(books map[int]*lighterBook) (time.Time, bool) 
 	return earliest, !earliest.IsZero()
 }
 
-func (l *Lighter) resubscribeMarket(ctx context.Context, c *websocket.Conn, mktIdx int) error {
-	unsub := fmt.Sprintf(`{"type":"unsubscribe","channel":"order_book/%d"}`, mktIdx)
-	if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(unsub)); err != nil {
-		return fmt.Errorf("unsubscribe market %d: %w", mktIdx, err)
-	}
-	sub := fmt.Sprintf(`{"type":"subscribe","channel":"order_book/%d"}`, mktIdx)
-	if err := wsutil.Write(ctx, c, websocket.MessageText, []byte(sub)); err != nil {
-		return fmt.Errorf("resubscribe market %d: %w", mktIdx, err)
-	}
-	return nil
-}
-
 func (l *Lighter) connectPublic(ctx context.Context) error {
 	c, _, err := wsutil.Dial(ctx, l.cfg.WSURL, nil)
 	if err != nil {
@@ -194,21 +208,36 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 
 	log.Printf("%s: connected to %s", l.loopName, l.cfg.WSURL)
 
+	mktIndices := make([]int, 0, len(l.mktMap))
 	channels := make([]string, 0, len(l.mktMap))
 	for mktIdx := range l.mktMap {
+		mktIndices = append(mktIndices, mktIdx)
 		channels = append(channels, fmt.Sprintf("order_book/%d", mktIdx))
 	}
-	guard := newSubscriptionGuard(ctx, "order_book", channels, subscriptionTimeout)
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+
+	guard := newSubscriptionGuard(connCtx, "order_book", channels, subscriptionTimeout)
 	defer guard.cancel()
 
-	// Subscribe to configured markets
-	for mktIdx := range l.mktMap {
-		sub := fmt.Sprintf(`{"type":"subscribe","channel":"order_book/%d"}`, mktIdx)
-		if err := wsutil.Write(guard.ctx, c, websocket.MessageText, []byte(sub)); err != nil {
-			return fmt.Errorf("subscribe market %d: %w", mktIdx, err)
+	// Enqueue initial subscriptions in deterministic sorted order and pace them
+	// on a dedicated writer goroutine so inbound pings, errors, and early
+	// snapshots are processed concurrently without blocking reads.
+	subQueue := newLighterSubQueue(lighterSubMaxInterval)
+	subQueue.EnqueueInitial(mktIndices, time.Now().Add(subscriptionTimeout))
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		if writeErr := subQueue.Run(connCtx, func(wctx context.Context, payload []byte) error {
+			return wsutil.Write(wctx, c, websocket.MessageText, payload)
+		}); writeErr != nil && connCtx.Err() == nil {
+			cancelConn()
 		}
-		log.Printf("%s: subscribed to market %d", l.loopName, mktIdx)
-	}
+	}()
+	defer func() {
+		cancelConn()
+		<-writerDone
+	}()
 
 	// Reconnection always starts from a fresh snapshot. Never reuse a book
 	// across a disconnect, during which arbitrary deltas may have been lost.
@@ -217,7 +246,7 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 		books[mktIdx] = &lighterBook{}
 	}
 	defer l.invalidateActiveBooks(books)
-	stopKeepalive := wsutil.StartKeepalive(ctx, l.loopName, c, 15*time.Second, nil)
+	stopKeepalive := wsutil.StartKeepalive(connCtx, l.loopName, c, 15*time.Second, nil)
 	defer stopKeepalive()
 
 	var frameBuf bytes.Buffer
@@ -225,7 +254,7 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 	scratch := newLighterFrameScratch()
 
 	for {
-		readCtx := guard.readContext(ctx)
+		readCtx := guard.readContext(connCtx)
 		var cancelRead context.CancelFunc
 		if deadline, ok := earliestBookRecoveryDeadline(books); ok {
 			readCtx, cancelRead = context.WithDeadline(readCtx, deadline)
@@ -234,6 +263,9 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 		if err != nil {
 			if cancelRead != nil {
 				cancelRead()
+			}
+			if wErr := subQueue.Err(); wErr != nil {
+				return wErr
 			}
 			return err
 		}
@@ -263,18 +295,15 @@ func (l *Lighter) connectPublic(ctx context.Context) error {
 				log.Printf("%s: per-market recovery for market %d (sym=%d): %v",
 					l.loopName, recErr.mktIdx, recErr.symID, recErr.cause)
 				l.invalidateBook(recErr.symID)
-				books[recErr.mktIdx] = &lighterBook{recoveringUntil: receivedAt.Add(lighterRecoveryTimeout)}
-				if writeErr := l.resubscribeMarket(guard.readContext(ctx), c, recErr.mktIdx); writeErr != nil {
-					return writeErr
-				}
+				recoveryDeadline := receivedAt.Add(lighterRecoveryTimeout)
+				books[recErr.mktIdx] = &lighterBook{recoveringUntil: recoveryDeadline}
+				subQueue.EnqueueResubscribe(recErr.mktIdx, recoveryDeadline)
 				continue
 			}
 			return err
 		}
 		if sendPong {
-			if err := wsutil.Write(ctx, c, websocket.MessageText, lighterPongPayload); err != nil {
-				return fmt.Errorf("write app pong: %w", err)
-			}
+			subQueue.EnqueuePriority(lighterPongPayload)
 		}
 	}
 }
@@ -389,12 +418,20 @@ func (l *Lighter) processOrderBookFrameAt(
 		}
 	}
 	tsNs := uint64(tsMs) * 1_000_000
+	l.framesCount.Add(1)
+	if receiptNs > 0 {
+		l.lastFrameNs.Store(int64(receiptNs))
+	}
+	// Publish Depth BEFORE BBO so any SHM reader observing the updated BBO
+	// seqlock immediately sees the matching 5-level depth snapshot.
+	if l.depthWriter != nil {
+		l.depthWriter.WriteDepth(symID, l.exchangeID, tsNs, bids, asks)
+		l.depthWrites.Add(1)
+	}
 	if l.matrix != nil {
 		l.matrix.WriteBBOWithReceipt(l.exchangeID, symID, tsNs, receiptNs,
 			bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
-	}
-	if l.depthWriter != nil {
-		l.depthWriter.WriteDepth(symID, l.exchangeID, tsNs, bids, asks)
+		l.bboWrites.Add(1)
 	}
 	return false, nil
 }

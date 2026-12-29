@@ -48,6 +48,12 @@ type ExchangeSection struct {
 	// true. Default false preserves `l2Orderbook + bbo` subscriptions.
 	ArcusDisableL2Depth bool `toml:"arcus_disable_l2_depth"`
 
+	// ArcusDeltaDepth subscribes to `l2OrderbookUpdates` alongside `l2Orderbook`
+	// and `bbo` to maintain a sequence-verified, drift-checked in-memory L2 book
+	// that publishes aligned BBO + 5-level depth atomically across upstream
+	// `l2Orderbook` snapshot pauses. Default false preserves legacy behavior.
+	ArcusDeltaDepth bool `toml:"arcus_delta_depth"`
+
 	// Strategy settings (ignored by feeder)
 	ExchangeID uint16 `toml:"exchange_id"`
 	// ... other fields ignored by feeder
@@ -73,6 +79,10 @@ type ExchangeConfig struct {
 	// ArcusDisableL2Depth disables Arcus `l2Orderbook` depth subscription when
 	// true. Default false preserves `l2Orderbook + bbo` subscriptions.
 	ArcusDisableL2Depth bool `toml:"arcus_disable_l2_depth"`
+
+	// ArcusDeltaDepth subscribes to `l2OrderbookUpdates` alongside `l2Orderbook`
+	// and `bbo` for sequence-verified incremental L2 depth.
+	ArcusDeltaDepth bool `toml:"arcus_delta_depth"`
 }
 
 // AllPublicSymbols merges primary Symbols with optional PublicSymbols for
@@ -138,6 +148,7 @@ func (c *Config) ToExchangeMap() map[string]ExchangeConfig {
 			Symbols:             c.Arcus.FeederSymbols,
 			ArcusThrottleMs:     c.Arcus.ArcusThrottleMs,
 			ArcusDisableL2Depth: c.Arcus.ArcusDisableL2Depth,
+			ArcusDeltaDepth:     c.Arcus.ArcusDeltaDepth,
 		},
 		"binance": {
 			Enabled: c.Binance.FeederEnabled,
@@ -265,6 +276,9 @@ func feederMarketKey(venue, remote string) (marketKey, error) {
 func (c *Config) ValidateWithMode(publicOnly bool) error {
 	if err := ValidateArcusThrottleMs(c.Arcus.ArcusThrottleMs); err != nil {
 		return err
+	}
+	if c.Arcus.ArcusDeltaDepth && c.Arcus.ArcusDisableL2Depth {
+		return fmt.Errorf("arcus feeder cannot enable arcus_delta_depth when arcus_disable_l2_depth is true")
 	}
 	seen := make(map[uint16]string, len(c.Symbols))
 	for name, id := range c.Symbols {

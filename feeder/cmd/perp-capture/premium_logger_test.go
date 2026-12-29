@@ -84,3 +84,68 @@ func TestPremium1mLoggerWrites17ColumnsAndBidirectionalEdge(t *testing.T) {
 		t.Fatalf("max edge=%v want=%v", maxEdge, wantBuyEdge)
 	}
 }
+
+func TestPremium1mLoggerLighterDeltasAndExtendedDisconnectResync(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "lighter-delta-test.ndjson.gz.partial")
+	logger, err := openPremium1mLogger(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	min0 := int64(1_800_000_000_000) / 60_000 * 60_000
+	rowsIn := []record{
+		// Pre-seeded Lighter Core NVDA (market 110) receives subscribed/order_book BEFORE market_stats.
+		{Source: "lighter", Event: "message", AvailableAt: min0 + 1000, Payload: json.RawMessage(`{"type":"subscribed/order_book","channel":"order_book:110","order_book":{"bids":[{"price":"150.00","size":"10"},{"price":"149.90","size":"20"}],"asks":[{"price":"150.20","size":"8"}]}}`)},
+		// Extended NVDA snapshot + delta tightening ask from 150.40 to 150.30.
+		{Source: "extended", Event: "message", AvailableAt: min0 + 1500, Payload: json.RawMessage(`{"type":"SNAPSHOT","data":{"m":"NVDA-USD","b":[{"p":"150.25","q":"5"}],"a":[{"p":"150.40","q":"5"}]}}`)},
+		// Lighter delta removes top bid 150.00 (size=0) -> new best bid is 149.90; adds better ask 150.15.
+		{Source: "lighter", Event: "message", AvailableAt: min0 + 2000, Payload: json.RawMessage(`{"type":"update/order_book","channel":"order_book:110","order_book":{"bids":[{"price":"150.00","size":"0"}],"asks":[{"price":"150.15","size":"6"}]}}`)},
+		{Source: "extended", Event: "message", AvailableAt: min0 + 2500, Payload: json.RawMessage(`{"type":"DELTA","data":{"m":"NVDA-USD","b":[],"a":[{"p":"150.30","q":"4"}]}}`)},
+		// Disconnect clears Extended book so subsequent DELTA is ignored until SNAPSHOT.
+		{Source: "extended", Event: "disconnect", AvailableAt: min0 + 3000},
+		{Source: "extended", Event: "message", AvailableAt: min0 + 3500, Payload: json.RawMessage(`{"type":"DELTA","data":{"m":"NVDA-USD","b":[{"p":"160.00","q":"9"}],"a":[{"p":"160.10","q":"9"}]}}`)},
+		// Unseeded custom Lighter market 999 gets subscribed/order_book BEFORE market_stats, then resolves on market_stats.
+		{Source: "lighter", Event: "message", AvailableAt: min0 + 4000, Payload: json.RawMessage(`{"type":"subscribed/order_book","channel":"order_book:999","order_book":{"bids":[{"price":"200.00","size":"3"}],"asks":[{"price":"200.10","size":"3"}]}}`)},
+		{Source: "lighter", Event: "message", AvailableAt: min0 + 4200, Payload: json.RawMessage(`{"type":"subscribed/market_stats","channel":"market_stats:999","market_stats":{"symbol":"SNDK"}}`)},
+		{Source: "arcus", Event: "message", AvailableAt: min0 + 4500, Payload: json.RawMessage(`{"type":"channel_data","channel":"bbo","id":"SNDK-USD","contents":{"bestBid":{"price":"200.05","size":"4"},"bestAsk":{"price":"200.15","size":"4"}}}`)},
+	}
+	for _, row := range rowsIn {
+		if err := logger.observe(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.Open(premiumLogPath(outPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected header + 2 pairs (NVDA, SNDK), got %d rows: %+v", len(rows), rows)
+	}
+	// NVDA pair: extended vs lighter (sorted: extended < lighter).
+	nvda := rows[1]
+	if nvda[1] != "NVDA" || nvda[2] != "extended" || nvda[3] != "lighter" {
+		t.Fatalf("unexpected NVDA row: %+v", nvda)
+	}
+	// Extended post-DELTA before disconnect: bid=150.25 ask=150.30 (NOT 160.00 from post-disconnect delta).
+	if nvda[4] != "150.25" || nvda[6] != "150.3" {
+		t.Fatalf("unexpected extended BBO: bid=%s ask=%s", nvda[4], nvda[6])
+	}
+	// Lighter post-DELTA: bid=149.90 ask=150.15.
+	if nvda[8] != "149.9" || nvda[10] != "150.15" {
+		t.Fatalf("unexpected lighter BBO: bid=%s ask=%s", nvda[8], nvda[10])
+	}
+	// SNDK pair: arcus vs lighter (unseeded market 999 resolved via deferred market_stats).
+	sndk := rows[2]
+	if sndk[1] != "SNDK" || sndk[2] != "arcus" || sndk[3] != "lighter" || sndk[8] != "200" || sndk[10] != "200.1" {
+		t.Fatalf("unexpected SNDK row: %+v", sndk)
+	}
+}

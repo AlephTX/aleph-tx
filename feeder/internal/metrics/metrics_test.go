@@ -104,6 +104,44 @@ func TestHandlerPrometheusOutput(t *testing.T) {
 	}
 }
 
+func TestHandlerExportsVenueSnapshotsWhenConfigured(t *testing.T) {
+	handler := NewHandler(Config{
+		ConfiguredExchanges: 2,
+		EnabledExchanges:    2,
+		StartTime:           time.Now(),
+		VenueSnapshots: func() []VenueSnapshot {
+			return []VenueSnapshot{
+				{
+					Venue:            "arcus",
+					Frames:           100,
+					Dropped:          1,
+					RingOverflows:    0,
+					Reconnects:       2,
+					BboWrites:        90,
+					DepthWrites:      88,
+					DepthTouchSyncs:  12,
+					ArcusDeltaPub:    88,
+					ArcusDeltaGaps:   1,
+					ArcusDeltaResync: 0,
+				},
+			}
+		},
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`alephtx_feeder_venue_frames_total{venue="arcus"} 100`,
+		`alephtx_feeder_venue_depth_touch_syncs_total{venue="arcus"} 12`,
+		`alephtx_feeder_arcus_delta_published_total{venue="arcus"} 88`,
+		`alephtx_feeder_arcus_delta_seq_gaps_total{venue="arcus"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing venue metric %q in:\n%s", want, body)
+		}
+	}
+}
+
 func TestStartAndGracefulShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

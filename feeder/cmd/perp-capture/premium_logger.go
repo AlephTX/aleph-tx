@@ -61,6 +61,116 @@ type pairMinuteAgg struct {
 	sampleCount int64
 }
 
+const maxMiniL2Levels = 2048
+
+// defaultLighterSymbols pre-seeds canonical Lighter Core and Robinhood market IDs
+// so subscribed/order_book frames arriving before market_stats still emit quotes.
+// Live market_stats payloads always override entries in lighterSyms.
+var defaultLighterSymbols = map[string]string{
+	"lighter:0":            "ETH",
+	"lighter:1":            "BTC",
+	"lighter:110":          "NVDA",
+	"lighter:112":          "TSLA",
+	"lighter:113":          "AAPL",
+	"lighter:128":          "SPY",
+	"lighter:129":          "QQQ",
+	"lighter_robinhood:0":  "ETH",
+	"lighter_robinhood:1":  "BTC",
+	"lighter_robinhood:10": "AAPL",
+	"lighter_robinhood:13": "META",
+	"lighter_robinhood:15": "NVDA",
+	"lighter_robinhood:16": "TSLA",
+	"lighter_robinhood:25": "QQQ",
+	"lighter_robinhood:26": "SPY",
+}
+
+type miniL2Book struct {
+	bids    map[float64]float64
+	asks    map[float64]float64
+	synced  bool
+	emitted bool
+}
+
+func newMiniL2Book() *miniL2Book {
+	return &miniL2Book{
+		bids: make(map[float64]float64, 64),
+		asks: make(map[float64]float64, 64),
+	}
+}
+
+func applyMiniL2Side(dst map[float64]float64, arr gjson.Result, pxField, szField string, isBid bool) {
+	arr.ForEach(func(_, item gjson.Result) bool {
+		px, okPx := parsePosFloat(item.Get(pxField).String())
+		if !okPx {
+			return true
+		}
+		szStr := item.Get(szField).String()
+		sz, err := strconv.ParseFloat(szStr, 64)
+		if err != nil || math.IsNaN(sz) || math.IsInf(sz, 0) {
+			return true
+		}
+		if sz <= 0 {
+			delete(dst, px)
+			return true
+		}
+		if _, exists := dst[px]; !exists && len(dst) >= maxMiniL2Levels {
+			var worstPx float64
+			hasWorst := false
+			for p := range dst {
+				if !hasWorst || (isBid && p < worstPx) || (!isBid && p > worstPx) {
+					worstPx = p
+					hasWorst = true
+				}
+			}
+			if !hasWorst || (isBid && px <= worstPx) || (!isBid && px >= worstPx) {
+				return true
+			}
+			delete(dst, worstPx)
+		}
+		dst[px] = sz
+		return true
+	})
+}
+
+func (b *miniL2Book) applySnapshot(bids, asks gjson.Result, pxField, szField string) {
+	clear(b.bids)
+	clear(b.asks)
+	applyMiniL2Side(b.bids, bids, pxField, szField, true)
+	applyMiniL2Side(b.asks, asks, pxField, szField, false)
+	b.synced = true
+	b.emitted = false
+}
+
+func (b *miniL2Book) applyDelta(bids, asks gjson.Result, pxField, szField string) bool {
+	if !b.synced {
+		return false
+	}
+	applyMiniL2Side(b.bids, bids, pxField, szField, true)
+	applyMiniL2Side(b.asks, asks, pxField, szField, false)
+	return true
+}
+
+func (b *miniL2Book) bbo() (venueQuote, bool) {
+	if !b.synced || len(b.bids) == 0 || len(b.asks) == 0 {
+		return venueQuote{}, false
+	}
+	var bestBidPx, bestBidSz float64
+	for px, sz := range b.bids {
+		if px > bestBidPx {
+			bestBidPx, bestBidSz = px, sz
+		}
+	}
+	bestAskPx := math.Inf(1)
+	var bestAskSz float64
+	for px, sz := range b.asks {
+		if px < bestAskPx {
+			bestAskPx, bestAskSz = px, sz
+		}
+	}
+	q := venueQuote{bidPx: bestBidPx, bidSz: bestBidSz, askPx: bestAskPx, askSz: bestAskSz}
+	return q, q.valid()
+}
+
 type premium1mLogger struct {
 	finalPath     string
 	partialPath   string
@@ -72,6 +182,7 @@ type premium1mLogger struct {
 	currentMinute int64
 	quotes        map[string]map[string]venueQuote // symbol -> venue -> latest quote
 	lighterSyms   map[string]string                // "source:market_id" -> canonical symbol
+	deltaBooks    map[string]*miniL2Book           // "source:key" -> reconstructed delta L2 book
 	minutePairs   map[string]*pairMinuteAgg        // "symbol\x00venueA\x00venueB" -> agg
 }
 
@@ -109,6 +220,10 @@ func openPremium1mLogger(outputPath string) (*premium1mLogger, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	lighterSyms := make(map[string]string, len(defaultLighterSymbols))
+	for k, v := range defaultLighterSymbols {
+		lighterSyms[k] = v
+	}
 	return &premium1mLogger{
 		finalPath:     finalPath,
 		partialPath:   partialPath,
@@ -117,7 +232,8 @@ func openPremium1mLogger(outputPath string) (*premium1mLogger, error) {
 		cw:            cw,
 		currentMinute: -1,
 		quotes:        make(map[string]map[string]venueQuote),
-		lighterSyms:   make(map[string]string),
+		lighterSyms:   lighterSyms,
+		deltaBooks:    make(map[string]*miniL2Book),
 		minutePairs:   make(map[string]*pairMinuteAgg),
 	}, nil
 }
@@ -154,8 +270,33 @@ func classifyPremiumVenue(rawSource, rawMarket string) string {
 	}
 }
 
+func (l *premium1mLogger) deltaBook(mapKey string) *miniL2Book {
+	b := l.deltaBooks[mapKey]
+	if b == nil {
+		b = newMiniL2Book()
+		l.deltaBooks[mapKey] = b
+	}
+	return b
+}
+
+func (l *premium1mLogger) clearDeltaBooksForSource(source string) {
+	prefix := source + ":"
+	for k := range l.deltaBooks {
+		if strings.HasPrefix(k, prefix) {
+			delete(l.deltaBooks, k)
+		}
+	}
+}
+
 func (l *premium1mLogger) observe(row record) error {
-	if l == nil || l.closed || row.Event != "message" || len(row.Payload) == 0 || row.AvailableAt <= 0 {
+	if l == nil || l.closed {
+		return nil
+	}
+	if row.Event == "disconnect" || row.Event == "clock_refresh" {
+		l.clearDeltaBooksForSource(row.Source)
+		return nil
+	}
+	if row.Event != "message" || len(row.Payload) == 0 || row.AvailableAt <= 0 {
 		return nil
 	}
 	symbol, venue, quote, ok := l.extractQuote(row)
@@ -272,32 +413,80 @@ func (l *premium1mLogger) extractQuote(row record) (string, string, venueQuote, 
 		if msgType == "subscribed/market_stats" || msgType == "update/market_stats" {
 			if sym := canonicalPremiumSymbol(gjson.GetBytes(row.Payload, "market_stats.symbol").String()); sym != "" {
 				l.lighterSyms[mapKey] = sym
+				if b := l.deltaBooks[mapKey]; b != nil && b.synced && !b.emitted {
+					if q, ok := b.bbo(); ok {
+						b.emitted = true
+						return sym, row.Source, q, true
+					}
+				}
 			}
 			return "", "", venueQuote{}, false
 		}
-		if msgType == "subscribed/order_book" {
-			sym := l.lighterSyms[mapKey]
-			if sym == "" {
+		switch msgType {
+		case "subscribed/order_book":
+			b := l.deltaBook(mapKey)
+			b.applySnapshot(
+				gjson.GetBytes(row.Payload, "order_book.bids"),
+				gjson.GetBytes(row.Payload, "order_book.asks"),
+				"price", "size",
+			)
+			if sym := l.lighterSyms[mapKey]; sym != "" {
+				if q, ok := b.bbo(); ok {
+					b.emitted = true
+					return sym, row.Source, q, true
+				}
+			}
+			return "", "", venueQuote{}, false
+		case "update/order_book":
+			b := l.deltaBooks[mapKey]
+			if b == nil || !b.applyDelta(
+				gjson.GetBytes(row.Payload, "order_book.bids"),
+				gjson.GetBytes(row.Payload, "order_book.asks"),
+				"price", "size",
+			) {
 				return "", "", venueQuote{}, false
 			}
-			bp, ok1 := parsePosFloat(gjson.GetBytes(row.Payload, "order_book.bids.0.price").String())
-			bs, ok2 := parsePosFloat(gjson.GetBytes(row.Payload, "order_book.bids.0.size").String())
-			ap, ok3 := parsePosFloat(gjson.GetBytes(row.Payload, "order_book.asks.0.price").String())
-			as, ok4 := parsePosFloat(gjson.GetBytes(row.Payload, "order_book.asks.0.size").String())
-			q := venueQuote{bidPx: bp, bidSz: bs, askPx: ap, askSz: as}
-			return sym, row.Source, q, ok1 && ok2 && ok3 && ok4 && q.valid()
-		}
-	case "extended":
-		if gjson.GetBytes(row.Payload, "type").String() != "SNAPSHOT" {
+			if sym := l.lighterSyms[mapKey]; sym != "" {
+				if q, ok := b.bbo(); ok {
+					b.emitted = true
+					return sym, row.Source, q, true
+				}
+			}
 			return "", "", venueQuote{}, false
 		}
+	case "extended":
+		msgType := gjson.GetBytes(row.Payload, "type").String()
 		sym := canonicalPremiumSymbol(gjson.GetBytes(row.Payload, "data.m").String())
-		bp, ok1 := parsePosFloat(gjson.GetBytes(row.Payload, "data.b.0.p").String())
-		bs, ok2 := parsePosFloat(gjson.GetBytes(row.Payload, "data.b.0.q").String())
-		ap, ok3 := parsePosFloat(gjson.GetBytes(row.Payload, "data.a.0.p").String())
-		as, ok4 := parsePosFloat(gjson.GetBytes(row.Payload, "data.a.0.q").String())
-		q := venueQuote{bidPx: bp, bidSz: bs, askPx: ap, askSz: as}
-		return sym, "extended", q, sym != "" && ok1 && ok2 && ok3 && ok4 && q.valid()
+		if sym == "" {
+			return "", "", venueQuote{}, false
+		}
+		mapKey := "extended:" + sym
+		switch msgType {
+		case "SNAPSHOT":
+			b := l.deltaBook(mapKey)
+			b.applySnapshot(
+				gjson.GetBytes(row.Payload, "data.b"),
+				gjson.GetBytes(row.Payload, "data.a"),
+				"p", "q",
+			)
+			if q, ok := b.bbo(); ok {
+				b.emitted = true
+				return sym, "extended", q, true
+			}
+		case "DELTA":
+			b := l.deltaBooks[mapKey]
+			if b == nil || !b.applyDelta(
+				gjson.GetBytes(row.Payload, "data.b"),
+				gjson.GetBytes(row.Payload, "data.a"),
+				"p", "q",
+			) {
+				return "", "", venueQuote{}, false
+			}
+			if q, ok := b.bbo(); ok {
+				b.emitted = true
+				return sym, "extended", q, true
+			}
+		}
 	case "bulk":
 		sym := canonicalPremiumSymbol(gjson.GetBytes(row.Payload, "data.book.symbol").String())
 		bp, ok1 := parsePosFloat(gjson.GetBytes(row.Payload, "data.book.levels.0.0.px").String())

@@ -269,8 +269,14 @@ func TestHyperliquidWritesTop5DepthAndHandlesBBOInterleaving(t *testing.T) {
 		t.Fatalf("older l2Book regressed newer BBO: %+v", bSnapAfter)
 	}
 	dSnapAfter, ok := depth.ReadDepth(1003, ExchangeTradeXYZ)
-	if !ok || dSnapAfter.Bids[1].Price != 144.96 || dSnapAfter.Asks[1].Size != 8.0 {
-		t.Fatalf("newer l2Book did not update depth: ok=%v %+v", ok, dSnapAfter)
+	if !ok ||
+		dSnapAfter.Bids[0].Price != 145.02 ||
+		dSnapAfter.Bids[1].Price != 145.00 ||
+		dSnapAfter.Bids[2].Price != 144.96 ||
+		dSnapAfter.Asks[0].Price != 145.09 ||
+		dSnapAfter.Asks[1].Price != 145.10 ||
+		dSnapAfter.Asks[2].Size != 8.0 {
+		t.Fatalf("delayed l2Book did not merge tail behind newer bbo touch: ok=%v %+v", ok, dSnapAfter)
 	}
 
 	for _, tc := range []struct {
@@ -306,7 +312,8 @@ func TestHyperliquidWritesTop5DepthAndHandlesBBOInterleaving(t *testing.T) {
 		})
 	}
 
-	// 4. Null side or crossed BBO in bbo channel invalidates matrix BBO safely without wiping depth.
+	// 4. Null side or crossed BBO in bbo channel invalidates BOTH matrix BBO and depth fail-closed
+	// because bbo is now synced into depth L0.
 	nullBbo := []byte(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":1794712726300,"bbo":[null,{"px":"145.10","sz":"1.0","n":1}]}}`)
 	if err := hl.handleMessageWithDepth(nullBbo, now, lastBbo, lastDepth); err != nil {
 		t.Fatal(err)
@@ -314,8 +321,8 @@ func TestHyperliquidWritesTop5DepthAndHandlesBBOInterleaving(t *testing.T) {
 	if _, ok := matrix.ReadBBO(ExchangeTradeXYZ, 1003); ok {
 		t.Fatal("null bbo side failed to invalidate matrix BBO")
 	}
-	if _, ok := depth.ReadDepth(1003, ExchangeTradeXYZ); !ok {
-		t.Fatal("null bbo side unexpectedly wiped valid l2Book depth")
+	if _, ok := depth.ReadDepth(1003, ExchangeTradeXYZ); ok {
+		t.Fatal("null bbo side failed to invalidate synced depth")
 	}
 	crossedBbo := []byte(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":1794712726350,"bbo":[{"px":"145.20","sz":"1.0","n":1},{"px":"145.10","sz":"1.0","n":1}]}}`)
 	if err := hl.handleMessageWithDepth(crossedBbo, now, lastBbo, lastDepth); err != nil {
@@ -324,8 +331,8 @@ func TestHyperliquidWritesTop5DepthAndHandlesBBOInterleaving(t *testing.T) {
 	if _, ok := matrix.ReadBBO(ExchangeTradeXYZ, 1003); ok {
 		t.Fatal("crossed bbo failed to invalidate matrix BBO")
 	}
-	if _, ok := depth.ReadDepth(1003, ExchangeTradeXYZ); !ok {
-		t.Fatal("crossed bbo unexpectedly wiped valid l2Book depth")
+	if _, ok := depth.ReadDepth(1003, ExchangeTradeXYZ); ok {
+		t.Fatal("crossed bbo failed to invalidate synced depth")
 	}
 
 	// 5. Crossed l2Book invalidates both BBO and depth.
@@ -557,8 +564,8 @@ func TestHyperliquidSurfacesServerErrorFrameWithoutDroppingHealthyBooks(t *testi
 		t.Fatalf("healthy BBO was dropped or not updated after server error frame: ok=%v %+v", ok, bSnap)
 	}
 	dSnap, ok := depth.ReadDepth(1003, ExchangeTradeXYZ)
-	if !ok || dSnap.Bids[0].Price != 145.00 || dSnap.Asks[0].Price != 145.10 {
-		t.Fatalf("healthy depth was dropped after server error frame: ok=%v %+v", ok, dSnap)
+	if !ok || dSnap.Bids[0].Price != 145.02 || dSnap.Asks[0].Price != 145.09 {
+		t.Fatalf("healthy depth was dropped or not touch-synced after server error frame: ok=%v %+v", ok, dSnap)
 	}
 }
 
@@ -580,9 +587,9 @@ func TestHyperliquidSameTimestampInvalidationIsOrderIndependent(t *testing.T) {
 		frames    [][]byte
 		wantDepth bool
 	}{
-		{"valid L2 then null BBO", [][]byte{l2Valid, bboNull}, true},
-		{"null BBO then valid L2", [][]byte{bboNull, l2Valid}, true},
-		{"valid L2 then crossed BBO", [][]byte{l2Valid, bboCrossed}, true},
+		{"valid L2 then null BBO", [][]byte{l2Valid, bboNull}, false},
+		{"null BBO then valid L2", [][]byte{bboNull, l2Valid}, false},
+		{"valid L2 then crossed BBO", [][]byte{l2Valid, bboCrossed}, false},
 		{"valid BBO then crossed L2", [][]byte{bboValid, l2Crossed}, false},
 		{"crossed L2 then valid BBO", [][]byte{l2Crossed, bboValid}, false},
 	}

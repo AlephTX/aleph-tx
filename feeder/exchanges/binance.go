@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
+	"github.com/AlephTX/aleph-tx/feeder/internal/metrics"
 	"github.com/AlephTX/aleph-tx/feeder/internal/wsutil"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
@@ -21,12 +23,27 @@ import (
 
 // Binance connects to the Binance USD-M Futures public bookTicker WebSocket.
 type Binance struct {
-	cfg    config.ExchangeConfig
-	matrix *shm.Matrix
-	symMap map[string]uint16 // "ETHUSDT" → 1002, "BTCUSDT" → 1001
+	cfg         config.ExchangeConfig
+	matrix      *shm.Matrix
+	symMap      map[string]uint16 // "ETHUSDT" → 1002, "BTCUSDT" → 1001
+	framesCount atomic.Uint64
+	bboWrites   atomic.Uint64
+	reconnects  atomic.Uint64
+	lastFrameNs atomic.Int64
 	// Optional hook invoked after reading a socket frame and stamping receivedAt (tests only).
 	onFrameRead func(context.Context)
 }
+
+func (b *Binance) MetricsSnapshot() metrics.VenueSnapshot {
+	return metrics.VenueSnapshot{
+		Venue:      "binance",
+		Frames:     b.framesCount.Load(),
+		Reconnects: b.reconnects.Load(),
+		BboWrites:  b.bboWrites.Load(),
+	}
+}
+
+func (b *Binance) LastActivityUnixNano() int64 { return b.lastFrameNs.Load() }
 
 func NewBinance(cfg config.ExchangeConfig, matrix *shm.Matrix) *Binance {
 	symbols := make(map[string]string, len(cfg.Symbols))
@@ -530,7 +547,14 @@ func parseBinanceBookTicker(data []byte) (binanceBookTicker, bool, error) {
 }
 
 func (b *Binance) Run(ctx context.Context) error {
-	return RunConnectionLoop(ctx, "binance", b.connect)
+	first := true
+	return RunConnectionLoop(ctx, "binance", func(ctx context.Context) error {
+		if !first {
+			b.reconnects.Add(1)
+		}
+		first = false
+		return b.connect(ctx)
+	})
 }
 
 func (b *Binance) connect(ctx context.Context) error {
@@ -668,9 +692,14 @@ func (b *Binance) processMessageAt(data []byte, receivedAt time.Time, states map
 		return nil
 	}
 
+	b.framesCount.Add(1)
+	if receiptNs > 0 {
+		b.lastFrameNs.Store(int64(receiptNs))
+	}
 	tsNs := uint64(ticker.TradeTime) * 1_000_000
 	if b.matrix != nil {
 		b.matrix.WriteBBOWithReceipt(ExchangeBinance, symID, tsNs, receiptNs, bidPx, bidSz, askPx, askSz)
+		b.bboWrites.Add(1)
 	}
 	states[symID] = binanceSymbolState{updateID: ticker.UpdateID, tradeTime: ticker.TradeTime, eventTime: ticker.EventTime}
 	return nil

@@ -317,6 +317,75 @@ func TestArcusFundingAndWsHaveDisjointWorkerKeys(t *testing.T) {
 	}
 }
 
+func TestArcusMarketContextsIsolateRows(t *testing.T) {
+	const good = `{"marketDisplayName":"GOOD-USD","indexPrice":"10.50","fundingRate":"-0.001"}`
+	const bad = `{"marketDisplayName":"BAD-USD","markPrice":"1","nextFundingAt":"bad"}`
+	const dup = `{"marketDisplayName":"DUP-USD","markPrice":"42"}`
+	const dupInvalid = `{"marketDisplayName":"DUP-USD","markPrice":false}`
+	coins := []string{"BAD-USD", "GOOD-USD", "DUP-USD", "MISSING-USD"}
+	raw := []byte(`{"markets":[` + bad + `,` + dupInvalid + `,` + good + `,` + dup + `]}`)
+	var rows []record
+	err := emitArcusMarketContexts(coins, 100, 105, time.UnixMilli(105), raw, func(r record) error {
+		rows = append(rows, r)
+		return nil
+	})
+	if len(rows) != 1 || rows[0].Market != "GOOD-USD" || rows[0].arcusPublication != arcusMarketContext ||
+		!strings.Contains(string(rows[0].Payload), `"oraclePrice":"10.50"`) {
+		t.Fatalf("expected only the healthy context with index fallback, got %v", rows)
+	}
+	for _, coin := range []string{"BAD-USD", "DUP-USD", "MISSING-USD"} {
+		if err == nil || !strings.Contains(err.Error(), coin) {
+			t.Fatalf("missing failure for %s in %v", coin, err)
+		}
+	}
+}
+
+func TestArcusRejectsInvalidNumbersWithoutLosingOtherMarkets(t *testing.T) {
+	const good = `{"marketDisplayName":"GOOD","markPrice":"1.1","fundingRate":"-1e-8","nextFundingRate":"0"}`
+	for _, field := range []string{
+		`"markPrice":"NaN"`, `"markPrice":"0"`, `"oraclePrice":"-0.01"`, `"indexPrice":"1e900"`,
+		`"oraclePrice":"1","fundingRate":"NaN"`, `"oraclePrice":"1","nextFundingRate":"0x1p2"`,
+	} {
+		raw := []byte(`{"markets":[{"marketDisplayName":"BAD",` + field + `},` + good + `]}`)
+		var markets []string
+		err := emitArcusMarketContexts([]string{"BAD", "GOOD"}, 1, 2, time.UnixMilli(2), raw, func(r record) error {
+			markets = append(markets, r.Market)
+			return nil
+		})
+		if err == nil || len(markets) != 1 || markets[0] != "GOOD" {
+			t.Errorf("field %s did not fail in isolation, got %v and %v", field, markets, err)
+		}
+	}
+	raw := []byte(`{"fundingRates":[{"time":1,"fundingRate":"Infinity"}]}`)
+	err := emitArcusFundingRates("BAD", 1, 2, time.UnixMilli(2), raw,
+		func(int) { t.Error("reported unverified history rows") },
+		func(record) error { t.Error("published invalid history"); return nil },
+	)
+	if err == nil {
+		t.Fatal("missing invalid history error")
+	}
+}
+
+func TestArcusMarketContextsAbortOnEnvelopeOrSinkFailure(t *testing.T) {
+	const good = `{"marketDisplayName":"GOOD-USD","markPrice":"42"}`
+	coins := []string{"GOOD-USD", "OTHER-USD"}
+	sinkErr := errors.New("sink closed")
+	writes := 0
+	emit := func(record) error { writes++; return sinkErr }
+	for _, raw := range []string{`{"markets":[` + good + `,`, `{"markets":null}`, `{"markets":{}}`} {
+		if err := emitArcusMarketContexts(coins, 100, 105, time.UnixMilli(105), []byte(raw), emit); err == nil || writes != 0 {
+			t.Fatalf("invalid envelope accepted: writes=%d, err=%v", writes, err)
+		}
+	}
+	raw := []byte(`{"markets":[` + good + `,{"marketDisplayName":"OTHER-USD","markPrice":"11"}]}`)
+	if err := emitArcusMarketContexts(coins, 106, 105, time.UnixMilli(105), raw, emit); err == nil || writes != 0 {
+		t.Fatalf("reversed request clocks accepted: writes=%d, err=%v", writes, err)
+	}
+	if err := emitArcusMarketContexts(coins, 100, 105, time.UnixMilli(105), raw, emit); !errors.Is(err, sinkErr) || writes != 1 {
+		t.Fatalf("sink failure did not stop the batch: writes=%d, err=%v", writes, err)
+	}
+}
+
 func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 	const nvda = `{"marketDisplayName":"NVDA-USD","markPrice":"150.20"}`
 	const sndk = `{"marketDisplayName":"SNDK-USD","markPrice":"42.55"}`
@@ -326,6 +395,9 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 	}{
 		{name: "complete", markets: nvda + "," + sndk},
 		{name: "missing_market", markets: nvda, wantError: "no market context from arcus_funding SNDK-USD"},
+		{name: "malformed_market", markets: nvda + `,{"marketDisplayName":"SNDK-USD","markPrice":42}`, wantError: "no market context from arcus_funding SNDK-USD"},
+		{name: "duplicate_market", markets: nvda + "," + sndk + "," + sndk, wantError: "no market context from arcus_funding SNDK-USD"},
+		{name: "unrelated_market", markets: nvda + "," + sndk + `,{"marketDisplayName":"OTHER-USD","markPrice":42}`},
 		{name: "history_missing", markets: nvda + "," + sndk, failHistory: true, wantError: "no funding history from arcus_funding NVDA-USD"},
 		{name: "history_recovers", markets: nvda + "," + sndk, failHistory: true, recoverHistory: true},
 	}
@@ -381,6 +453,7 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 			rows := decodeCaptureRows(t, path)
 			hasEnd := len(rows) > 0 && rows[len(rows)-1].Source == "collector" && rows[len(rows)-1].Event == "end"
 			history := make(map[string]map[uint64]bool)
+			contexts := make(map[string]int)
 			disconnects := 0
 			for _, row := range rows {
 				if row.Source != "arcus_funding" {
@@ -398,6 +471,9 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 				if err := json.Unmarshal(row.Payload, &payload); err != nil {
 					t.Fatal(err)
 				}
+				if payload.Contents.Kind == "market_ctx" {
+					contexts[row.Market]++
+				}
 				if payload.Contents.Kind == "hourly_funding_history" {
 					if history[row.Market] == nil {
 						history[row.Market] = make(map[uint64]bool)
@@ -412,10 +488,16 @@ func TestArcusFundingCaptureFinalizesRequiredMarkets(t *testing.T) {
 				t.Fatalf("missing recovered funding history: %v", history)
 			}
 			if tc.wantError != "" {
+				if !tc.failHistory && (disconnects != 1 || contexts["NVDA-USD"] != 1 || contexts["SNDK-USD"] != 0) {
+					t.Fatalf("partial market evidence lost: disconnects=%d, contexts=%v", disconnects, contexts)
+				}
 				if captureErr == nil || captureErr.Error() != tc.wantError || hasEnd {
 					t.Fatalf("expected missing-market rejection without footer, got error %v, footer %t", captureErr, hasEnd)
 				}
 				return
+			}
+			if !tc.failHistory && disconnects != 0 {
+				t.Fatalf("complete context and history caused %d disconnects", disconnects)
 			}
 			if captureErr != nil || !hasEnd {
 				t.Fatalf("expected successful finalization, got error %v, footer %t", captureErr, hasEnd)

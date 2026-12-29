@@ -13,11 +13,16 @@ import (
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
 	"github.com/AlephTX/aleph-tx/feeder/exchanges"
+	"github.com/AlephTX/aleph-tx/feeder/internal/e4boundary"
 	"github.com/AlephTX/aleph-tx/feeder/internal/metrics"
+	"github.com/AlephTX/aleph-tx/feeder/internal/systemd"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 )
 
 func main() {
+	// This binary uses WebSockets for HL and Arcus. The optional private
+	// Lighter REST client is outside both shared E4 quota domains.
+	finishBoundary := e4boundary.Start(func(send func(uint64, uint64, uint64)) { send(0, 0, 0) })
 	log.Println("🐙 AlephTX Feeder starting (Configuration Driven)...")
 
 	// Load configuration
@@ -98,10 +103,134 @@ func main() {
 		}
 	}
 
+	type venueProbe struct {
+		snapshot func() metrics.VenueSnapshot
+		lastAct  func() int64
+	}
+	var probes []venueProbe
+	var starters []func()
+
+	hlByURL := make(map[string][]config.ExchangeConfig)
+	for _, key := range []string{"hyperliquid", "entropy", "tradexyz"} {
+		if sec, ok := exchangeConfigs[key]; ok && sec.Enabled {
+			hlByURL[sec.WSURL] = append(hlByURL[sec.WSURL], sec)
+		}
+	}
+	hlIdx := 0
+	for wsURL, group := range hlByURL {
+		hlIdx++
+		url := wsURL
+		secs := group
+		label := "hyperliquid"
+		if len(hlByURL) > 1 {
+			label = "hyperliquid_" + strconv.Itoa(hlIdx)
+		}
+		hl := exchanges.NewHyperliquidGroupWithDepth(url, secs, matrix, depthWriter)
+		probes = append(probes, venueProbe{
+			snapshot: func() metrics.VenueSnapshot { return hl.MetricsSnapshot(label) },
+			lastAct:  hl.LastActivityUnixNano,
+		})
+		starters = append(starters, func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.Printf("🔌 Hyperliquid/HIP-3 (%s): starting %d section(s)...", url, len(secs))
+				if err := hl.Run(ctx); err != nil && err != context.Canceled {
+					log.Printf("Hyperliquid (%s): %v", url, err)
+				}
+			}()
+		})
+	}
+
+	if arcusCfg, ok := exchangeConfigs["arcus"]; ok && arcusCfg.Enabled {
+		arc := exchanges.NewArcus(arcusCfg, matrix, depthWriter)
+		probes = append(probes, venueProbe{
+			snapshot: arc.MetricsSnapshot,
+			lastAct:  arc.LastActivityUnixNano,
+		})
+		starters = append(starters, func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.Println("🔌 Arcus: starting...")
+				if err := arc.Run(ctx); err != nil && err != context.Canceled {
+					log.Printf("Arcus: %v", err)
+				}
+			}()
+		})
+	}
+
+	if bnCfg, ok := exchangeConfigs["binance"]; ok && bnCfg.Enabled {
+		bn := exchanges.NewBinance(bnCfg, matrix)
+		probes = append(probes, venueProbe{
+			snapshot: bn.MetricsSnapshot,
+			lastAct:  bn.LastActivityUnixNano,
+		})
+		starters = append(starters, func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.Println("🔌 Binance: starting...")
+				if err := bn.Run(ctx); err != nil && err != context.Canceled {
+					log.Printf("Binance: %v", err)
+				}
+			}()
+		})
+	}
+
+	if rhCfg, ok := exchangeConfigs["lighter_robinhood"]; ok && rhCfg.Enabled {
+		rh := exchanges.NewLighterWithID(exchanges.ExchangeLighterRobinhood, "lighter-robinhood-public", rhCfg, matrix, depthWriter)
+		probes = append(probes, venueProbe{
+			snapshot: rh.MetricsSnapshot,
+			lastAct:  rh.LastActivityUnixNano,
+		})
+		starters = append(starters, func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.Println("🔌 Lighter Robinhood (public): starting...")
+				if err := rh.Run(ctx); err != nil && err != context.Canceled {
+					log.Printf("Lighter Robinhood (public): %v", err)
+				}
+			}()
+		})
+	}
+
+	if ltCfg, ok := exchangeConfigs["lighter"]; ok && ltCfg.Enabled {
+		lt := exchanges.NewLighter(ltCfg, matrix, depthWriter)
+		probes = append(probes, venueProbe{
+			snapshot: lt.MetricsSnapshot,
+			lastAct:  lt.LastActivityUnixNano,
+		})
+		starters = append(starters, func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.Println("🔌 Lighter (public): starting...")
+				if err := lt.Run(ctx); err != nil && err != context.Canceled {
+					log.Printf("Lighter (public): %v", err)
+				}
+			}()
+			if publicOnly {
+				log.Println("Lighter: public order book only")
+			} else {
+				startLighterPrivate(ctx, &wg, ltCfg, eventBufferV2, accountStats)
+			}
+		})
+	}
+
+	startTime := time.Now()
 	metricsSrv, err := metrics.Start(ctx, os.Getenv("ALEPH_FEEDER_METRICS_ADDR"), metrics.Config{
 		ConfiguredExchanges: len(exchangeConfigs),
 		EnabledExchanges:    enabledExchanges,
-		StartTime:           time.Now(),
+		StartTime:           startTime,
+		VenueSnapshots: func() []metrics.VenueSnapshot {
+			out := make([]metrics.VenueSnapshot, 0, len(probes))
+			for _, p := range probes {
+				out = append(out, p.snapshot())
+			}
+			return out
+		},
 	})
 	if err != nil {
 		log.Fatalf("metrics server: %v", err)
@@ -115,77 +244,8 @@ func main() {
 		log.Printf("  - %s: enabled=%v", name, exCfg.Enabled)
 	}
 
-	hlByURL := make(map[string][]config.ExchangeConfig)
-	for _, key := range []string{"hyperliquid", "entropy", "tradexyz"} {
-		if sec, ok := exchangeConfigs[key]; ok && sec.Enabled {
-			hlByURL[sec.WSURL] = append(hlByURL[sec.WSURL], sec)
-		}
-	}
-	for wsURL, group := range hlByURL {
-		wg.Add(1)
-		go func(url string, secs []config.ExchangeConfig) {
-			defer wg.Done()
-			hl := exchanges.NewHyperliquidGroupWithDepth(url, secs, matrix, depthWriter)
-			log.Printf("🔌 Hyperliquid/HIP-3 (%s): starting %d section(s)...", url, len(secs))
-			if err := hl.Run(ctx); err != nil && err != context.Canceled {
-				log.Printf("Hyperliquid (%s): %v", url, err)
-			}
-		}(wsURL, group)
-	}
-
-	if arcusCfg, ok := exchangeConfigs["arcus"]; ok && arcusCfg.Enabled {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			arc := exchanges.NewArcus(arcusCfg, matrix, depthWriter)
-			log.Println("🔌 Arcus: starting...")
-			if err := arc.Run(ctx); err != nil && err != context.Canceled {
-				log.Printf("Arcus: %v", err)
-			}
-		}()
-	}
-
-	if bnCfg, ok := exchangeConfigs["binance"]; ok && bnCfg.Enabled {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			bn := exchanges.NewBinance(bnCfg, matrix)
-			log.Println("🔌 Binance: starting...")
-			if err := bn.Run(ctx); err != nil && err != context.Canceled {
-				log.Printf("Binance: %v", err)
-			}
-		}()
-	}
-
-	if rhCfg, ok := exchangeConfigs["lighter_robinhood"]; ok && rhCfg.Enabled {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rh := exchanges.NewLighterWithID(exchanges.ExchangeLighterRobinhood, "lighter-robinhood-public", rhCfg, matrix, depthWriter)
-			log.Println("🔌 Lighter Robinhood (public): starting...")
-			if err := rh.Run(ctx); err != nil && err != context.Canceled {
-				log.Printf("Lighter Robinhood (public): %v", err)
-			}
-		}()
-	}
-
-	if ltCfg, ok := exchangeConfigs["lighter"]; ok && ltCfg.Enabled {
-		// Start public orderbook stream
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			lt := exchanges.NewLighter(ltCfg, matrix, depthWriter)
-			log.Println("🔌 Lighter (public): starting...")
-			if err := lt.Run(ctx); err != nil && err != context.Canceled {
-				log.Printf("Lighter (public): %v", err)
-			}
-		}()
-
-		if publicOnly {
-			log.Println("Lighter: public order book only")
-		} else {
-			startLighterPrivate(ctx, &wg, ltCfg, eventBufferV2, accountStats)
-		}
+	for _, start := range starters {
+		start()
 	}
 
 	if cfg.Backpack.FeederEnabled {
@@ -195,9 +255,42 @@ func main() {
 		log.Println("⚠️ [edgex] feeder_enabled=true ignored (removed in v5)")
 	}
 
+	_, _ = systemd.Ready()
+	if wdInterval := systemd.WatchdogInterval(); wdInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(wdInterval)
+			defer ticker.Stop()
+			maxSilence := max(30*time.Second, wdInterval*2)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-ticker.C:
+					alive := len(probes) == 0 || now.Sub(startTime) <= 60*time.Second
+					if !alive {
+						cutoff := now.Add(-maxSilence).UnixNano()
+						for _, p := range probes {
+							if p.lastAct() >= cutoff {
+								alive = true
+								break
+							}
+						}
+					}
+					if alive {
+						_, _ = systemd.Watchdog()
+					}
+				}
+			}
+		}()
+	}
+
 	wg.Wait()
+	_, _ = systemd.Stopping()
 	cancel()
 	metricsSrv.Wait()
+	finishBoundary(true)
 	log.Println("👋 Feeder stopped.")
 }
 

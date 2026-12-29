@@ -18,11 +18,28 @@ const DefaultAddr = "127.0.0.1:9102"
 
 const contentTypePrometheus = "text/plain; version=0.0.4; charset=utf-8"
 
-// Config captures static feeder inventory metadata exposed on /metrics.
+// VenueSnapshot captures per-adapter runtime health counters exported on /metrics.
+type VenueSnapshot struct {
+	Venue            string
+	Frames           uint64
+	Dropped          uint64
+	RingOverflows    uint64
+	Reconnects       uint64
+	BboWrites        uint64
+	DepthWrites      uint64
+	DepthTouchSyncs  uint64
+	ArcusDeltaPub    uint64
+	ArcusDeltaGaps   uint64
+	ArcusDeltaResync uint64
+}
+
+// Config captures static feeder inventory metadata and optional live adapter
+// counter callbacks exposed on /metrics.
 type Config struct {
 	ConfiguredExchanges int
 	EnabledExchanges    int
 	StartTime           time.Time
+	VenueSnapshots      func() []VenueSnapshot
 }
 
 // ResolveAddr validates ALEPH_FEEDER_METRICS_ADDR and enforces loopback-only binding.
@@ -83,6 +100,10 @@ func NewHandler(cfg Config) http.Handler {
 			uptime = 0
 		}
 
+		var venueSnaps []VenueSnapshot
+		if cfg.VenueSnapshots != nil {
+			venueSnaps = cfg.VenueSnapshots()
+		}
 		body := formatMetrics(
 			uptime,
 			runtime.NumGoroutine(),
@@ -90,6 +111,7 @@ func NewHandler(cfg Config) http.Handler {
 			ms.NumGC,
 			cfg.ConfiguredExchanges,
 			cfg.EnabledExchanges,
+			venueSnaps,
 		)
 
 		w.Header().Set("Content-Type", contentTypePrometheus)
@@ -102,6 +124,11 @@ func NewHandler(cfg Config) http.Handler {
 	return mux
 }
 
+func escapePromLabel(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+	return r.Replace(raw)
+}
+
 func formatMetrics(
 	uptimeSeconds float64,
 	goroutines int,
@@ -109,9 +136,10 @@ func formatMetrics(
 	gcRuns uint32,
 	configuredExchanges int,
 	enabledExchanges int,
+	venues []VenueSnapshot,
 ) string {
 	var b strings.Builder
-	b.Grow(768)
+	b.Grow(768 + len(venues)*320)
 	b.WriteString("# HELP alephtx_feeder_up Whether the AlephTX feeder metrics endpoint is up.\n")
 	b.WriteString("# TYPE alephtx_feeder_up gauge\n")
 	b.WriteString("alephtx_feeder_up 1\n")
@@ -139,6 +167,25 @@ func formatMetrics(
 	b.WriteString("# HELP alephtx_feeder_enabled_exchanges Number of enabled exchange adapters in feeder.\n")
 	b.WriteString("# TYPE alephtx_feeder_enabled_exchanges gauge\n")
 	fmt.Fprintf(&b, "alephtx_feeder_enabled_exchanges %d\n", enabledExchanges)
+
+	if len(venues) > 0 {
+		writeSeries := func(name, help string, pick func(VenueSnapshot) uint64) {
+			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+			for _, v := range venues {
+				fmt.Fprintf(&b, "%s{venue=\"%s\"} %d\n", name, escapePromLabel(v.Venue), pick(v))
+			}
+		}
+		writeSeries("alephtx_feeder_venue_frames_total", "Inbound WS frames processed per venue adapter.", func(v VenueSnapshot) uint64 { return v.Frames })
+		writeSeries("alephtx_feeder_venue_dropped_total", "Dropped frames or ticks per venue adapter.", func(v VenueSnapshot) uint64 { return v.Dropped })
+		writeSeries("alephtx_feeder_venue_ring_overflows_total", "Ring buffer overflow count per venue adapter.", func(v VenueSnapshot) uint64 { return v.RingOverflows })
+		writeSeries("alephtx_feeder_venue_reconnects_total", "WebSocket reconnect count per venue adapter.", func(v VenueSnapshot) uint64 { return v.Reconnects })
+		writeSeries("alephtx_feeder_venue_bbo_writes_total", "SHM BBO matrix writes per venue adapter.", func(v VenueSnapshot) uint64 { return v.BboWrites })
+		writeSeries("alephtx_feeder_venue_depth_writes_total", "SHM L2 depth writes per venue adapter.", func(v VenueSnapshot) uint64 { return v.DepthWrites })
+		writeSeries("alephtx_feeder_venue_depth_touch_syncs_total", "L1-to-L2 touch sync updates per venue adapter.", func(v VenueSnapshot) uint64 { return v.DepthTouchSyncs })
+		writeSeries("alephtx_feeder_arcus_delta_published_total", "Arcus incremental L2 depth snapshots published.", func(v VenueSnapshot) uint64 { return v.ArcusDeltaPub })
+		writeSeries("alephtx_feeder_arcus_delta_seq_gaps_total", "Arcus incremental L2 depth sequence gaps.", func(v VenueSnapshot) uint64 { return v.ArcusDeltaGaps })
+		writeSeries("alephtx_feeder_arcus_delta_drift_resyncs_total", "Arcus incremental L2 depth drift resyncs.", func(v VenueSnapshot) uint64 { return v.ArcusDeltaResync })
+	}
 	return b.String()
 }
 

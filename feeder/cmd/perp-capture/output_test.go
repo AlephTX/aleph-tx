@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 type failingCaptureFile struct {
@@ -219,6 +220,62 @@ func TestSegmentPublicationReportsDirectorySyncFailure(t *testing.T) {
 		_, err = os.Stat(partial)
 		if (failureAt == 1 && err != nil) || (failureAt == 2 && !errors.Is(err, os.ErrNotExist)) {
 			t.Fatalf("sync %d: unexpected partial state, error %v", failureAt, err)
+		}
+	}
+}
+
+type slowSyncFile struct {
+	*os.File
+	delay time.Duration
+}
+
+func (s *slowSyncFile) Sync() error {
+	time.Sleep(s.delay)
+	return s.File.Sync()
+}
+
+func TestRollingCaptureRotateIsNonBlockingUnderSlowSync(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "slow.ndjson")
+	r, err := openRollingCaptureOutput(base, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wrap seg0000's backing file with a 120ms Sync delay to prove Rotate returns immediately.
+	origFile, ok := r.active.file.(*os.File)
+	if !ok {
+		t.Fatal("expected *os.File backing")
+	}
+	r.active.file = &slowSyncFile{File: origFile, delay: 120 * time.Millisecond}
+	if _, err := r.Write([]byte("seg0\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	prevBase, nextIdx, err := r.Rotate()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if prevBase != "slow.seg0000.ndjson" || nextIdx != 1 {
+		t.Fatalf("unexpected Rotate result: (%q, %d)", prevBase, nextIdx)
+	}
+	if elapsed >= 90*time.Millisecond {
+		t.Fatalf("Rotate blocked on slow Sync (%v >= 90ms)", elapsed)
+	}
+
+	if _, err := r.Write([]byte("seg1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.sealCurrent(); err != nil {
+		t.Fatalf("sealCurrent failed: %v", err)
+	}
+	if len(r.sealedPaths) != 2 {
+		t.Fatalf("expected 2 sealed segments, got %v", r.sealedPaths)
+	}
+	for i, want := range []string{"seg0\n", "seg1\n"} {
+		got, err := os.ReadFile(r.sealedPaths[i])
+		if err != nil || string(got) != want {
+			t.Fatalf("segment %d: got %q, err=%v", i, got, err)
 		}
 	}
 }

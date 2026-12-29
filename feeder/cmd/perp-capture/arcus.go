@@ -108,39 +108,75 @@ const (
 	arcusFundingHistory
 )
 
+// Context and history fields are decimal strings. Keep the wire precision and
+// allow signed rates and scientific notation, but reject Go-only numeric syntax.
+func validArcusContextNumber(raw string, positive bool) bool {
+	v, err := strconv.ParseFloat(raw, 64)
+	return err == nil && json.Valid([]byte(raw)) && !math.IsNaN(v) && !math.IsInf(v, 0) && (!positive || v > 0)
+}
+
 func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime time.Time, raw []byte, emit func(record) error) error {
 	var doc struct {
-		Markets []struct {
-			MarketDisplayName string `json:"marketDisplayName"`
-			OraclePrice       string `json:"oraclePrice"`
-			IndexPrice        string `json:"indexPrice"`
-			MarkPrice         string `json:"markPrice"`
-			FundingRate       string `json:"fundingRate"`
-			NextFundingRate   string `json:"nextFundingRate"`
-			NextFundingAt     *int64 `json:"nextFundingAt,omitempty"`
-		} `json:"markets"`
+		Markets []json.RawMessage `json:"markets"`
 	}
 	if received < sent || json.Unmarshal(raw, &doc) != nil || doc.Markets == nil {
 		return errors.New("invalid Arcus /v1/markets response")
 	}
-	byMarket := make(map[string]int, len(doc.Markets))
-	for i, m := range doc.Markets {
-		byMarket[m.MarketDisplayName] = i
-	}
-	var missing error
-	for _, coin := range coins {
-		idx, ok := byMarket[coin]
-		if !ok {
-			missing = errors.Join(missing, fmt.Errorf("Arcus /v1/markets missing configured market %s", coin))
+	// Index identities before decoding prices. A malformed field must not
+	// discard other markets or hide a second row for the same market.
+	byMarket := make(map[string]json.RawMessage, len(coins))
+	var rowErr error
+	for i, rawRow := range doc.Markets {
+		var id struct {
+			MarketDisplayName string `json:"marketDisplayName"`
+		}
+		if json.Unmarshal(rawRow, &id) != nil || id.MarketDisplayName == "" {
+			if rowErr == nil {
+				rowErr = fmt.Errorf("Arcus /v1/markets invalid market identity at row %d", i)
+			}
 			continue
 		}
-		m := doc.Markets[idx]
+		if !slices.Contains(coins, id.MarketDisplayName) {
+			continue
+		}
+		if _, seen := byMarket[id.MarketDisplayName]; seen {
+			rawRow = nil // Ambiguous identity, regardless of order or field validity.
+		}
+		byMarket[id.MarketDisplayName] = rawRow
+	}
+	for _, coin := range coins {
+		row, ok := byMarket[coin]
+		if !ok {
+			rowErr = errors.Join(rowErr, fmt.Errorf("Arcus /v1/markets missing configured market %s", coin))
+			continue
+		}
+		if row == nil {
+			rowErr = errors.Join(rowErr, fmt.Errorf("Arcus /v1/markets duplicate market %s", coin))
+			continue
+		}
+		var m struct {
+			OraclePrice     string `json:"oraclePrice"`
+			IndexPrice      string `json:"indexPrice"`
+			MarkPrice       string `json:"markPrice"`
+			FundingRate     string `json:"fundingRate"`
+			NextFundingRate string `json:"nextFundingRate"`
+			NextFundingAt   *int64 `json:"nextFundingAt,omitempty"`
+		}
+		if json.Unmarshal(row, &m) != nil ||
+			(m.OraclePrice != "" && !validArcusContextNumber(m.OraclePrice, true)) ||
+			(m.IndexPrice != "" && !validArcusContextNumber(m.IndexPrice, true)) ||
+			(m.MarkPrice != "" && !validArcusContextNumber(m.MarkPrice, true)) ||
+			(m.FundingRate != "" && !validArcusContextNumber(m.FundingRate, false)) ||
+			(m.NextFundingRate != "" && !validArcusContextNumber(m.NextFundingRate, false)) {
+			rowErr = errors.Join(rowErr, fmt.Errorf("Arcus /v1/markets invalid context for %s", coin))
+			continue
+		}
 		oracle := m.OraclePrice
 		if oracle == "" {
 			oracle = m.IndexPrice
 		}
 		if oracle == "" && m.MarkPrice == "" {
-			missing = errors.Join(missing, fmt.Errorf("Arcus /v1/markets missing prices for %s", coin))
+			rowErr = errors.Join(rowErr, fmt.Errorf("Arcus /v1/markets missing prices for %s", coin))
 			continue
 		}
 		payload, err := json.Marshal(struct {
@@ -200,7 +236,7 @@ func emitArcusMarketContexts(coins []string, sent, received int64, receivedTime 
 			return err
 		}
 	}
-	return missing
+	return rowErr
 }
 
 func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.Time, raw []byte, reportRows func(int), emit func(record) error) error {
@@ -215,7 +251,7 @@ func emitArcusFundingRates(coin string, sent, received int64, receivedTime time.
 		return fmt.Errorf("invalid Arcus /v1/fundingRates response for %s", coin)
 	}
 	for _, r := range doc.FundingRates {
-		if r.Time <= 0 || r.FundingRate == "" || (r.Market != "" && r.Market != coin) {
+		if r.Time <= 0 || !validArcusContextNumber(r.FundingRate, false) || (r.Market != "" && r.Market != coin) {
 			return fmt.Errorf("invalid Arcus funding rate entry for %s", coin)
 		}
 	}
@@ -307,6 +343,9 @@ func pollArcusContext(ctx context.Context, source subscription, client *http.Cli
 func pollArcusHistory(ctx context.Context, source subscription, coin string, client *http.Client, emit func(record) error) (int, error) {
 	query := url.Values{"market": {coin}, "limit": {"24"}}
 	rates, status, err := fetchArcusPublic(ctx, client, source.snapshotURL+"?"+query.Encode(), 1<<20)
+	if rates.reportRows != nil {
+		defer rates.reportRows(-1)
+	}
 	if err == nil {
 		err = emitArcusFundingRates(coin, rates.sent, rates.received.UnixMilli(), rates.received, rates.body, rates.reportRows, emit)
 	}

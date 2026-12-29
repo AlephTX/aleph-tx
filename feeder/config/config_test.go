@@ -204,8 +204,25 @@ func TestArcusThrottleMsValidationAndDefaults(t *testing.T) {
 		t.Fatalf("default Arcus config rejected: %v", err)
 	}
 	arcMap := defCfg.ToExchangeMap()["arcus"]
-	if arcMap.ArcusThrottleMs != 0 || arcMap.ArcusDisableL2Depth {
+	if arcMap.ArcusThrottleMs != 0 || arcMap.ArcusDisableL2Depth || arcMap.ArcusDeltaDepth {
 		t.Fatalf("unexpected Arcus defaults: %+v", arcMap)
+	}
+
+	// Delta depth requires L2 snapshots for fail-closed re-anchoring and drift checks.
+	conflictCfg := base()
+	conflictCfg.Arcus.ArcusDeltaDepth = true
+	conflictCfg.Arcus.ArcusDisableL2Depth = true
+	if err := conflictCfg.Validate(); err == nil {
+		t.Fatal("accepted arcus_delta_depth=true with arcus_disable_l2_depth=true")
+	}
+
+	deltaCfg := base()
+	deltaCfg.Arcus.ArcusDeltaDepth = true
+	if err := deltaCfg.Validate(); err != nil {
+		t.Fatalf("valid arcus_delta_depth config rejected: %v", err)
+	}
+	if !deltaCfg.ToExchangeMap()["arcus"].ArcusDeltaDepth {
+		t.Fatal("ToExchangeMap dropped ArcusDeltaDepth=true")
 	}
 
 	for _, valid := range []int{0, 100, 250, 500, 1000, 2000} {

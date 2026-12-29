@@ -1,6 +1,7 @@
 package exchanges
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
@@ -19,6 +21,92 @@ import (
 
 const orderDetailCapacity = 4096
 
+type orderDetailEntry struct {
+	orderID  uint64
+	terminal bool
+	elem     *list.Element
+}
+
+// orderDetailTracker enforces orderDetailCapacity by evicting terminal
+// (filled/completed) orders first before ever touching live resting orders.
+type orderDetailTracker struct {
+	cap             int
+	activeQueue     *list.List
+	terminalQueue   *list.List
+	entries         map[uint64]*orderDetailEntry
+	activeEvictions atomic.Uint64
+}
+
+func newOrderDetailTracker(capacity int) *orderDetailTracker {
+	return &orderDetailTracker{
+		cap:           capacity,
+		activeQueue:   list.New(),
+		terminalQueue: list.New(),
+		entries:       make(map[uint64]*orderDetailEntry, capacity),
+	}
+}
+
+func (t *orderDetailTracker) Track(orderID uint64, terminal bool) (evicted uint64, ok bool, evictedActive bool) {
+	if entry, exists := t.entries[orderID]; exists {
+		if terminal && !entry.terminal {
+			t.activeQueue.Remove(entry.elem)
+			entry.elem = t.terminalQueue.PushBack(orderID)
+			entry.terminal = true
+		} else if !terminal && entry.terminal {
+			t.terminalQueue.Remove(entry.elem)
+			entry.elem = t.activeQueue.PushBack(orderID)
+			entry.terminal = false
+		}
+		return 0, false, false
+	}
+	if t.cap > 0 && len(t.entries) >= t.cap {
+		if front := t.terminalQueue.Front(); front != nil {
+			evicted = front.Value.(uint64)
+			t.terminalQueue.Remove(front)
+			delete(t.entries, evicted)
+			ok = true
+		} else if front := t.activeQueue.Front(); front != nil {
+			evicted = front.Value.(uint64)
+			t.activeQueue.Remove(front)
+			delete(t.entries, evicted)
+			t.activeEvictions.Add(1)
+			ok = true
+			evictedActive = true
+		}
+	}
+	var elem *list.Element
+	if terminal {
+		elem = t.terminalQueue.PushBack(orderID)
+	} else {
+		elem = t.activeQueue.PushBack(orderID)
+	}
+	t.entries[orderID] = &orderDetailEntry{orderID: orderID, terminal: terminal, elem: elem}
+	return evicted, ok, evictedActive
+}
+
+func (t *orderDetailTracker) MarkTerminal(orderID uint64) {
+	entry, exists := t.entries[orderID]
+	if !exists || entry.terminal {
+		return
+	}
+	t.activeQueue.Remove(entry.elem)
+	entry.elem = t.terminalQueue.PushBack(orderID)
+	entry.terminal = true
+}
+
+func (t *orderDetailTracker) Remove(orderID uint64) {
+	entry, exists := t.entries[orderID]
+	if !exists {
+		return
+	}
+	if entry.terminal {
+		t.terminalQueue.Remove(entry.elem)
+	} else {
+		t.activeQueue.Remove(entry.elem)
+	}
+	delete(t.entries, orderID)
+}
+
 // LighterPrivate connects to Lighter private WebSocket for order/trade events
 type LighterPrivate struct {
 	cfg               config.ExchangeConfig
@@ -29,7 +117,7 @@ type LighterPrivate struct {
 	statsWriter       *shm.AccountStatsWriter // Direct SHM write for instant position updates
 	orderSizes        map[uint64]float64      // order_id -> remaining_base_amount
 	orderDetails      map[uint64]orderDetail  // order_id -> full order details
-	trackedDetailIDs  *tradeIDSet             // bounded FIFO eviction for orderDetails
+	detailTracker     *orderDetailTracker     // terminal-first bounded eviction for orderDetails
 	completedOrderIDs *tradeIDSet             // prevents terminal filled updates resurrecting orderSizes
 	seenTradeIDs      *tradeIDSet             // bounded trade_id dedupe for duplicate WS payloads
 }
@@ -84,7 +172,7 @@ func NewLighterPrivate(
 		statsWriter:       statsWriter,
 		orderSizes:        make(map[uint64]float64),
 		orderDetails:      make(map[uint64]orderDetail),
-		trackedDetailIDs:  newTradeIDSet(orderDetailCapacity),
+		detailTracker:     newOrderDetailTracker(orderDetailCapacity),
 		completedOrderIDs: newTradeIDSet(tradeIDCapacity),
 		seenTradeIDs:      newTradeIDSet(tradeIDCapacity),
 	}, nil
@@ -333,13 +421,15 @@ func (lp *LighterPrivate) processPositionFast(positionData gjson.Result) {
 	}
 }
 
-func (lp *LighterPrivate) trackOrderDetail(orderID uint64, detail orderDetail) {
-	if lp.trackedDetailIDs != nil {
-		if _, exists := lp.orderDetails[orderID]; !exists {
-			if evicted, ok := lp.trackedDetailIDs.AddEvicting(orderID); ok && evicted != orderID {
-				delete(lp.orderDetails, evicted)
-				delete(lp.orderSizes, evicted)
-			}
+func (lp *LighterPrivate) trackOrderDetail(orderID uint64, detail orderDetail, terminal bool) {
+	if lp.detailTracker == nil {
+		lp.detailTracker = newOrderDetailTracker(orderDetailCapacity)
+	}
+	if evicted, ok, evictedActive := lp.detailTracker.Track(orderID, terminal); ok && evicted != orderID {
+		delete(lp.orderDetails, evicted)
+		delete(lp.orderSizes, evicted)
+		if evictedActive {
+			log.Printf("lighter-private: WARNING evicted active order %d at detail capacity %d", evicted, lp.detailTracker.cap)
 		}
 	}
 	lp.orderDetails[orderID] = detail
@@ -413,7 +503,7 @@ func (lp *LighterPrivate) processOrderWithMode(order gjson.Result, isSnapshot bo
 			price:            price,
 			initialSize:      initialSize,
 			isAsk:            isAsk,
-		})
+		}, false)
 		lp.eventBuffer.PushOrderCreatedV2(
 			uint8(ExchangeLighter),
 			symID,
@@ -444,6 +534,9 @@ func (lp *LighterPrivate) processOrderWithMode(order gjson.Result, isSnapshot bo
 		}
 		delete(lp.orderSizes, orderID)
 		delete(lp.orderDetails, orderID)
+		if lp.detailTracker != nil {
+			lp.detailTracker.Remove(orderID)
+		}
 		if lp.completedOrderIDs != nil {
 			lp.completedOrderIDs.Add(orderID)
 		}
@@ -462,11 +555,17 @@ func (lp *LighterPrivate) processOrderWithMode(order gjson.Result, isSnapshot bo
 			orderID, clientOrderIndex, status, marketIndex)
 		if lp.completedOrderIDs != nil && lp.completedOrderIDs.Contains(orderID) {
 			delete(lp.orderSizes, orderID)
+			if lp.detailTracker != nil {
+				lp.detailTracker.MarkTerminal(orderID)
+			}
 			return
 		}
 		if isSnapshot {
 			delete(lp.orderSizes, orderID)
 			delete(lp.orderDetails, orderID)
+			if lp.detailTracker != nil {
+				lp.detailTracker.Remove(orderID)
+			}
 			if lp.completedOrderIDs != nil {
 				lp.completedOrderIDs.Add(orderID)
 			}
@@ -482,7 +581,9 @@ func (lp *LighterPrivate) processOrderWithMode(order gjson.Result, isSnapshot bo
 				price:            price,
 				initialSize:      initialSize,
 				isAsk:            isAsk,
-			})
+			}, remainingSize == 0)
+		} else if remainingSize == 0 && lp.detailTracker != nil {
+			lp.detailTracker.MarkTerminal(orderID)
 		}
 		if _, ok := lp.orderSizes[orderID]; !ok && remainingSize > 0 {
 			lp.orderSizes[orderID] = remainingSize
@@ -579,6 +680,9 @@ func (lp *LighterPrivate) processTradeFast(trade gjson.Result) {
 		}
 		if remainingSize == 0 {
 			delete(lp.orderSizes, orderID)
+			if lp.detailTracker != nil {
+				lp.detailTracker.MarkTerminal(orderID)
+			}
 			if lp.completedOrderIDs != nil {
 				lp.completedOrderIDs.Add(orderID)
 			}

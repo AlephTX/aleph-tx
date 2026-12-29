@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
+	"github.com/AlephTX/aleph-tx/feeder/internal/metrics"
 	"github.com/AlephTX/aleph-tx/feeder/internal/wsutil"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
@@ -48,16 +49,153 @@ func newHLReconnectState(n int) *hlReconnectState {
 	}
 }
 
+const hlDepthTailMaxAgeMs = 500
+
+type hlCachedDepth struct {
+	valid bool
+	tsMs  int64
+	bids  [shm.DepthLevels]shm.PriceLevel
+	asks  [shm.DepthLevels]shm.PriceLevel
+}
+
+// mergeBBOTouchIntoDepth updates level 0 to the fast BBO touch and retains
+// strictly monotonic non-crossing tail levels from `prev` only while fresh
+// (0 <= bboMs - prev.tsMs <= hlDepthTailMaxAgeMs).
+func mergeBBOTouchIntoDepth(
+	prev hlCachedDepth,
+	bboMs int64,
+	bidPx, bidSz, askPx, askSz float64,
+) ([shm.DepthLevels]shm.PriceLevel, [shm.DepthLevels]shm.PriceLevel) {
+	var bids, asks [shm.DepthLevels]shm.PriceLevel
+	bids[0] = shm.PriceLevel{Price: bidPx, Size: bidSz}
+	asks[0] = shm.PriceLevel{Price: askPx, Size: askSz}
+	if !prev.valid || bboMs < prev.tsMs || bboMs-prev.tsMs > hlDepthTailMaxAgeMs {
+		return bids, asks
+	}
+	bOut := 1
+	prevBid := bidPx
+	for _, lvl := range prev.bids {
+		if bOut >= shm.DepthLevels {
+			break
+		}
+		if lvl.Price <= 0 || lvl.Size <= 0 || lvl.Price >= prevBid {
+			continue
+		}
+		bids[bOut] = lvl
+		prevBid = lvl.Price
+		bOut++
+	}
+	aOut := 1
+	prevAsk := askPx
+	for _, lvl := range prev.asks {
+		if aOut >= shm.DepthLevels {
+			break
+		}
+		if lvl.Price <= 0 || lvl.Size <= 0 || lvl.Price <= prevAsk {
+			continue
+		}
+		asks[aOut] = lvl
+		prevAsk = lvl.Price
+		aOut++
+	}
+	return bids, asks
+}
+
+type hlCachedBBO struct {
+	valid bool
+	tsMs  int64
+	bidPx float64
+	bidSz float64
+	askPx float64
+	askSz float64
+}
+
 type Hyperliquid struct {
-	wsURL       string
-	matrix      *shm.Matrix
-	depthWriter *shm.DepthWriter
-	symMap      map[string]hlTarget
-	subOpts     map[string]hlSubOptions
-	reconnect   *hlReconnectState
-	errorFrames atomic.Uint64
+	wsURL           string
+	matrix          *shm.Matrix
+	depthWriter     *shm.DepthWriter
+	symMap          map[string]hlTarget
+	subOpts         map[string]hlSubOptions
+	reconnect       *hlReconnectState
+	cacheMu         sync.Mutex
+	depthCache      map[hlTarget]hlCachedDepth
+	bboCache        map[hlTarget]hlCachedBBO
+	errorFrames     atomic.Uint64
+	framesCount     atomic.Uint64
+	bboWrites       atomic.Uint64
+	depthWrites     atomic.Uint64
+	depthTouchSyncs atomic.Uint64
+	reconnects      atomic.Uint64
+	lastFrameNs     atomic.Int64
 	// Optional hook invoked after reading a socket frame and stamping receivedAt (tests only).
 	onFrameRead func(context.Context)
+}
+
+func (h *Hyperliquid) setCachedBBO(target hlTarget, entry hlCachedBBO) {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.bboCache == nil {
+		h.bboCache = make(map[hlTarget]hlCachedBBO, len(h.symMap))
+	}
+	h.bboCache[target] = entry
+}
+
+func (h *Hyperliquid) clearCachedBBO(target hlTarget) {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.bboCache != nil {
+		delete(h.bboCache, target)
+	}
+}
+
+func (h *Hyperliquid) getCachedBBO(target hlTarget) hlCachedBBO {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.bboCache == nil {
+		return hlCachedBBO{}
+	}
+	return h.bboCache[target]
+}
+
+func (h *Hyperliquid) MetricsSnapshot(venue string) metrics.VenueSnapshot {
+	return metrics.VenueSnapshot{
+		Venue:           venue,
+		Frames:          h.framesCount.Load(),
+		Reconnects:      h.reconnects.Load(),
+		BboWrites:       h.bboWrites.Load(),
+		DepthWrites:     h.depthWrites.Load(),
+		DepthTouchSyncs: h.depthTouchSyncs.Load(),
+	}
+}
+
+func (h *Hyperliquid) LastActivityUnixNano() int64 {
+	return h.lastFrameNs.Load()
+}
+
+func (h *Hyperliquid) setCachedDepth(target hlTarget, entry hlCachedDepth) {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.depthCache == nil {
+		h.depthCache = make(map[hlTarget]hlCachedDepth, len(h.symMap))
+	}
+	h.depthCache[target] = entry
+}
+
+func (h *Hyperliquid) clearCachedDepth(target hlTarget) {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.depthCache != nil {
+		delete(h.depthCache, target)
+	}
+}
+
+func (h *Hyperliquid) getCachedDepth(target hlTarget) hlCachedDepth {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.depthCache == nil {
+		return hlCachedDepth{}
+	}
+	return h.depthCache[target]
 }
 
 func (h *Hyperliquid) allowEqualBBO(target hlTarget) bool {
@@ -552,6 +690,10 @@ func (h *Hyperliquid) invalidateTarget(target hlTarget) {
 }
 
 func (h *Hyperliquid) invalidateAll() {
+	h.cacheMu.Lock()
+	clear(h.depthCache)
+	clear(h.bboCache)
+	h.cacheMu.Unlock()
 	for _, target := range h.symMap {
 		h.invalidateTarget(target)
 	}
@@ -560,9 +702,18 @@ func (h *Hyperliquid) invalidateAll() {
 func (h *Hyperliquid) Run(ctx context.Context) error {
 	h.invalidateAll()
 	h.reconnect = newHLReconnectState(len(h.symMap))
+	h.cacheMu.Lock()
+	h.depthCache = make(map[hlTarget]hlCachedDepth, len(h.symMap))
+	h.bboCache = make(map[hlTarget]hlCachedBBO, len(h.symMap))
+	h.cacheMu.Unlock()
 	lastBboPub := make(map[hlTarget]int64, len(h.symMap))
 	lastDepthPub := make(map[hlTarget]int64, len(h.symMap))
+	first := true
 	return RunConnectionLoop(ctx, "hyperliquid", func(ctx context.Context) error {
+		if !first {
+			h.reconnects.Add(1)
+		}
+		first = false
 		return h.connect(ctx, lastBboPub, lastDepthPub)
 	})
 }
@@ -666,11 +817,15 @@ func (h *Hyperliquid) handleMessageWithDepth(
 	if json.Unmarshal(raw, env) != nil {
 		return nil
 	}
+	h.framesCount.Add(1)
+	if ns := receivedAt.UnixNano(); ns > 0 {
+		h.lastFrameNs.Store(ns)
+	}
 	switch {
 	case bytes.Equal(env.Channel, hlChannelL2Book):
 		return h.handleL2Book(env.Data, receivedAt, lastBboPub, lastDepthPub)
 	case bytes.Equal(env.Channel, hlChannelBBO):
-		return h.handleBBO(env.Data, receivedAt, lastBboPub)
+		return h.handleBBO(env.Data, receivedAt, lastBboPub, lastDepthPub)
 	case bytes.Equal(env.Channel, hlChannelError):
 		count := h.errorFrames.Add(1)
 		log.Printf("hyperliquid: server error frame (count=%d): %s", count, sanitizeHyperliquidErrorData(env.Data))
@@ -738,6 +893,7 @@ func (h *Hyperliquid) handleL2Book(
 			if h.depthWriter != nil {
 				h.depthWriter.InvalidateDepth(target.symbolID, target.exchangeID)
 			}
+			h.clearCachedDepth(target)
 			h.clearLiveDepth(target)
 			lastDepthPub[target] = book.Time
 		}
@@ -760,6 +916,7 @@ func (h *Hyperliquid) handleL2Book(
 			if h.depthWriter != nil {
 				h.depthWriter.InvalidateDepth(target.symbolID, target.exchangeID)
 			}
+			h.clearCachedDepth(target)
 			h.clearLiveDepth(target)
 			lastDepthPub[target] = book.Time
 		}
@@ -770,15 +927,27 @@ func (h *Hyperliquid) handleL2Book(
 	}
 
 	tsNs := uint64(book.Time) * 1_000_000 // ms -> ns
-	if bboFresh && h.matrix != nil {
-		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
-		lastBboPub[target] = book.Time
-		h.markLiveBBO(target)
-	}
+	// Publish Depth BEFORE BBO so any SHM reader observing the updated BBO
+	// seqlock immediately sees the matching 5-level depth snapshot.
 	if depthFresh && h.depthWriter != nil {
-		h.depthWriter.WriteDepth(target.symbolID, target.exchangeID, tsNs, bids, asks)
+		cached := hlCachedDepth{valid: true, tsMs: book.Time, bids: bids, asks: asks}
+		h.setCachedDepth(target, cached)
+		writeBids, writeAsks, writeTsNs := bids, asks, tsNs
+		if newerBBO := h.getCachedBBO(target); newerBBO.valid && newerBBO.tsMs > book.Time {
+			writeBids, writeAsks = mergeBBOTouchIntoDepth(cached, newerBBO.tsMs, newerBBO.bidPx, newerBBO.bidSz, newerBBO.askPx, newerBBO.askSz)
+			writeTsNs = uint64(newerBBO.tsMs) * 1_000_000
+		}
+		h.depthWriter.WriteDepth(target.symbolID, target.exchangeID, writeTsNs, writeBids, writeAsks)
 		lastDepthPub[target] = book.Time
 		h.markLiveDepth(target)
+		h.depthWrites.Add(1)
+	}
+	if bboFresh && h.matrix != nil {
+		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
+		h.setCachedBBO(target, hlCachedBBO{valid: true, tsMs: book.Time, bidPx: bids[0].Price, bidSz: bids[0].Size, askPx: asks[0].Price, askSz: asks[0].Size})
+		lastBboPub[target] = book.Time
+		h.markLiveBBO(target)
+		h.bboWrites.Add(1)
 	}
 	return nil
 }
@@ -786,7 +955,7 @@ func (h *Hyperliquid) handleL2Book(
 func (h *Hyperliquid) handleBBO(
 	data []byte,
 	receivedAt time.Time,
-	lastBboPub map[hlTarget]int64,
+	lastBboPub, lastDepthPub map[hlTarget]int64,
 ) error {
 	ev := hlBBOPool.Get().(*hlBBOPooled)
 	ev.reset()
@@ -805,18 +974,28 @@ func (h *Hyperliquid) handleBBO(
 	if ev.Time > receivedAt.Add(time.Second).UnixMilli() {
 		return fmt.Errorf("market %s: future bbo timestamp", string(ev.Coin))
 	}
-	if ev.BBO.len != 2 || !ev.BBO.present[0] || !ev.BBO.present[1] {
+	invalidateBoth := func() {
 		h.invalidateBBO(target)
+		h.clearCachedBBO(target)
 		h.clearLiveBBO(target)
 		lastBboPub[target] = ev.Time
+		if ev.Time >= lastDepthPub[target] {
+			if h.depthWriter != nil {
+				h.depthWriter.InvalidateDepth(target.symbolID, target.exchangeID)
+			}
+			h.clearCachedDepth(target)
+			h.clearLiveDepth(target)
+			lastDepthPub[target] = ev.Time
+		}
+	}
+	if ev.BBO.len != 2 || !ev.BBO.present[0] || !ev.BBO.present[1] {
+		invalidateBoth()
 		return nil
 	}
 	bidPx, bidSz, bidOK := parsePositiveLevelBytes(ev.BBO.px[0], ev.BBO.sz[0])
 	askPx, askSz, askOK := parsePositiveLevelBytes(ev.BBO.px[1], ev.BBO.sz[1])
 	if !bidOK || !askOK || bidPx >= askPx {
-		h.invalidateBBO(target)
-		h.clearLiveBBO(target)
-		lastBboPub[target] = ev.Time
+		invalidateBoth()
 		return nil
 	}
 	// Require strictly newer source ms for valid quotes unless this is the first
@@ -824,10 +1003,21 @@ func (h *Hyperliquid) handleBBO(
 	if ev.Time < lastBboPub[target] || (ev.Time == lastBboPub[target] && !h.allowEqualBBO(target)) {
 		return nil
 	}
-	if h.matrix != nil {
-		tsNs := uint64(ev.Time) * 1_000_000 // ms -> ns
-		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bidPx, bidSz, askPx, askSz)
+	tsNs := uint64(ev.Time) * 1_000_000 // ms -> ns
+	// Synchronize Depth level 0 BEFORE BBO so L2 readers never observe L1/L2 touch skew,
+	// without advancing lastDepthPub past the last authoritative l2Book timestamp.
+	if h.depthWriter != nil && ev.Time >= lastDepthPub[target] {
+		bids, asks := mergeBBOTouchIntoDepth(h.getCachedDepth(target), ev.Time, bidPx, bidSz, askPx, askSz)
+		h.depthWriter.WriteDepth(target.symbolID, target.exchangeID, tsNs, bids, asks)
+		h.markLiveDepth(target)
+		h.depthWrites.Add(1)
+		h.depthTouchSyncs.Add(1)
 	}
+	if h.matrix != nil {
+		h.matrix.WriteBBOWithReceipt(target.exchangeID, target.symbolID, tsNs, receiptNsFromTime(receivedAt), bidPx, bidSz, askPx, askSz)
+		h.bboWrites.Add(1)
+	}
+	h.setCachedBBO(target, hlCachedBBO{valid: true, tsMs: ev.Time, bidPx: bidPx, bidSz: bidSz, askPx: askPx, askSz: askSz})
 	lastBboPub[target] = ev.Time
 	h.markLiveBBO(target)
 	return nil

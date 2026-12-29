@@ -314,6 +314,9 @@ func fetchSnapshotCoin(ctx context.Context, source subscription, coin string, cl
 		return err
 	}
 	traced, reportRows := traceEgress(request, source.source)
+	if reportRows != nil {
+		defer reportRows(-1) // Close an unanswered history on every error path.
+	}
 	response, err := client.Do(traced)
 	if err != nil {
 		return fmt.Errorf("snapshot %s: %w", coin, err)
@@ -1133,7 +1136,10 @@ func run() error {
 }
 
 func main() {
-	if err := run(); err != nil {
+	finishBoundary := startEgressBoundary()
+	err := run()
+	finishBoundary(err == nil)
+	if err != nil {
 		log.Fatal(err)
 	}
 }

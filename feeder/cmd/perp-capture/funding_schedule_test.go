@@ -213,3 +213,33 @@ func TestFundingScheduleFiveMinuteWindow(t *testing.T) {
 		mu.Unlock()
 	}
 }
+
+// The monotonic deadline can pass before the runtime publishes cancellation.
+// Model that interval deterministically without relying on scheduler timing.
+type deferredFundingDeadline struct {
+	context.Context
+	deadline time.Time
+	cancel   context.CancelFunc
+}
+
+func (c deferredFundingDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c deferredFundingDeadline) Done() <-chan struct{} {
+	c.cancel()
+	return c.Context.Done()
+}
+
+func TestSpacedFundingExpiredBeforeCancelDoesNotChargeSlot(t *testing.T) {
+	for _, venue := range []string{"arcus_funding", "hyperliquid_funding"} {
+		t.Run(venue, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			now := time.Now().Add(-time.Second)
+			ctx := deferredFundingDeadline{parent, now, cancel}
+			state := &fundingSchedule{count: 2, gap: time.Minute, next: now}
+			s := subscription{source: venue, interval: time.Minute, coins: []string{"A", "B"}, url: "invalid:", fundingSchedule: state}
+			if err := pollSnapshots(ctx, s, nil); err == nil || state.cursor != 0 || !state.next.Equal(now) {
+				t.Fatalf("expired wake consumed a funding slot, cursor=%d", state.cursor)
+			}
+		})
+	}
+}

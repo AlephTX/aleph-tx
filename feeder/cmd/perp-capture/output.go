@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Both plain files and compressed outputs preserve the capture durability
@@ -100,8 +101,16 @@ func segmentPath(basePath string, index int) string {
 	}
 }
 
+type sealJob struct {
+	active  *captureOutput
+	partial string
+	final   string
+}
+
 // rollingCaptureOutput publishes the closed and synced contents of each
-// active .partial under a new final name.
+// active .partial under a new final name. Rotated segments are closed, fsynced,
+// and hard-linked by a dedicated background sealer goroutine so the capture
+// consumer loop never stalls on multi-fsync rotation latency.
 type rollingCaptureOutput struct {
 	basePath    string
 	compressed  bool
@@ -110,17 +119,68 @@ type rollingCaptureOutput struct {
 	partialPath string
 	finalPath   string
 	sealedPaths []string
+
+	sealCh    chan sealJob
+	doneCh    chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	sealErr   error
 }
 
 func openRollingCaptureOutput(basePath string, compressed bool) (*rollingCaptureOutput, error) {
 	r := &rollingCaptureOutput{
 		basePath:   basePath,
 		compressed: compressed,
+		sealCh:     make(chan sealJob, 2),
+		doneCh:     make(chan struct{}),
 	}
+	go r.runSealer()
 	if err := r.openSegment(0); err != nil {
+		r.stopSealer()
 		return nil, err
 	}
 	return r, nil
+}
+
+func (r *rollingCaptureOutput) runSealer() {
+	defer close(r.doneCh)
+	for job := range r.sealCh {
+		if err := sealSegmentJob(job); err != nil {
+			r.mu.Lock()
+			if r.sealErr == nil {
+				r.sealErr = err
+			}
+			r.mu.Unlock()
+			continue
+		}
+		r.mu.Lock()
+		r.sealedPaths = append(r.sealedPaths, job.final)
+		r.mu.Unlock()
+	}
+}
+
+func sealSegmentJob(job sealJob) error {
+	if err := job.active.Close(); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(job.final))
+	if err != nil {
+		return err
+	}
+	return errors.Join(publishSegment(job.partial, job.final, dir.Sync), dir.Close())
+}
+
+func (r *rollingCaptureOutput) backgroundErr() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sealErr
+}
+
+func (r *rollingCaptureOutput) stopSealer() {
+	r.closeOnce.Do(func() {
+		close(r.sealCh)
+	})
+	<-r.doneCh
 }
 
 func (r *rollingCaptureOutput) openSegment(index int) error {
@@ -158,24 +218,24 @@ func (r *rollingCaptureOutput) Sync() error {
 
 func (r *rollingCaptureOutput) sealCurrent() (string, error) {
 	if r.active == nil {
+		r.stopSealer()
+		if err := r.backgroundErr(); err != nil {
+			return "", err
+		}
 		return "", os.ErrClosed
 	}
-	active := r.active
-	partial := r.partialPath
-	final := r.finalPath
+	job := sealJob{
+		active:  r.active,
+		partial: r.partialPath,
+		final:   r.finalPath,
+	}
 	r.active = nil
-	if err := active.Close(); err != nil {
+	r.sealCh <- job
+	r.stopSealer()
+	if err := r.backgroundErr(); err != nil {
 		return "", err
 	}
-	dir, err := os.Open(filepath.Dir(final))
-	if err != nil {
-		return "", err
-	}
-	if err := errors.Join(publishSegment(partial, final, dir.Sync), dir.Close()); err != nil {
-		return "", err
-	}
-	r.sealedPaths = append(r.sealedPaths, final)
-	return final, nil
+	return job.final, nil
 }
 
 func publishSegment(partial, final string, syncDir func() error) error {
@@ -196,26 +256,40 @@ func publishSegment(partial, final string, syncDir func() error) error {
 	return nil
 }
 
-// Rotate seals the current `.partial` segment into its immutable `.segNNNN`
-// path and immediately opens segment `index+1` without dropping WS state.
+// Rotate opens segment `index+1` immediately and hands the previous `.partial`
+// segment to the background sealer so multi-fsync publication never blocks WS reads.
 func (r *rollingCaptureOutput) Rotate() (string, int, error) {
-	prevFinal, err := r.sealCurrent()
-	if err != nil {
+	if err := r.backgroundErr(); err != nil {
 		return "", r.index, err
 	}
+	if r.active == nil {
+		return "", r.index, os.ErrClosed
+	}
+	prevJob := sealJob{
+		active:  r.active,
+		partial: r.partialPath,
+		final:   r.finalPath,
+	}
+	r.active = nil
 	nextIdx := r.index + 1
 	if err := r.openSegment(nextIdx); err != nil {
-		return prevFinal, r.index, err
+		r.sealCh <- prevJob
+		r.stopSealer()
+		return prevJob.final, r.index, errors.Join(err, r.backgroundErr())
 	}
-	return filepath.Base(prevFinal), nextIdx, nil
+	r.sealCh <- prevJob
+	return filepath.Base(prevJob.final), nextIdx, nil
 }
 
-// Abort closes any unsealed `.partial` file on error without renaming it.
+// Abort closes any unsealed `.partial` file on error without renaming it and
+// waits for previously rotated segments to finish background sealing cleanly.
 func (r *rollingCaptureOutput) Abort() error {
-	if r.active == nil {
-		return nil
+	var closeErr error
+	if r.active != nil {
+		active := r.active
+		r.active = nil
+		closeErr = active.Close()
 	}
-	active := r.active
-	r.active = nil
-	return active.Close()
+	r.stopSealer()
+	return errors.Join(closeErr, r.backgroundErr())
 }

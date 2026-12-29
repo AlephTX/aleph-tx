@@ -87,9 +87,17 @@ func pollSpacedFunding(ctx context.Context, source subscription, client *http.Cl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// A slot timer may win the select after the capture deadline but
+		// before the context timer publishes cancellation. Keep the window
+		// half-open. Let the caller observe normal shutdown, not a reconnect.
+		now := time.Now()
+		if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		// Charge the slot before the request. A failed attempt also consumes
 		// its turn, and the next market is independent of this response.
-		i := s.advance(time.Now())
+		i := s.advance(now)
 		var err error
 		switch {
 		case source.source == "hyperliquid_funding":

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/AlephTX/aleph-tx/feeder/config"
+	"github.com/AlephTX/aleph-tx/feeder/internal/metrics"
 	"github.com/AlephTX/aleph-tx/feeder/internal/wsutil"
 	"github.com/AlephTX/aleph-tx/feeder/shm"
 	"github.com/coder/websocket"
@@ -31,9 +32,17 @@ type Arcus struct {
 	depthWriter *shm.DepthWriter
 	symMap      map[string]uint16
 
-	framesEnqueued atomic.Uint64
-	framesDropped  atomic.Uint64
-	ringOverflows  atomic.Uint64
+	framesEnqueued    atomic.Uint64
+	framesDropped     atomic.Uint64
+	ringOverflows     atomic.Uint64
+	deltaPublished    atomic.Uint64
+	deltaSeqGaps      atomic.Uint64
+	deltaReanchors    atomic.Uint64
+	deltaDriftResyncs atomic.Uint64
+	bboWrites         atomic.Uint64
+	depthWrites       atomic.Uint64
+	reconnects        atomic.Uint64
+	lastFrameNs       atomic.Int64
 
 	// Optional hook invoked by the frame consumer before handleMessage (tests only).
 	onFrameConsume func(context.Context)
@@ -76,6 +85,37 @@ func (a *Arcus) FramesDropped() uint64 { return a.framesDropped.Load() }
 
 // RingOverflows returns the number of bounded ring overflow events observed.
 func (a *Arcus) RingOverflows() uint64 { return a.ringOverflows.Load() }
+
+// DeltaPublished returns the number of SHM updates published from sequence-verified l2OrderbookUpdates.
+func (a *Arcus) DeltaPublished() uint64 { return a.deltaPublished.Load() }
+
+// DeltaSeqGaps returns the number of l2OrderbookUpdates sequence gaps that triggered fail-closed resync.
+func (a *Arcus) DeltaSeqGaps() uint64 { return a.deltaSeqGaps.Load() }
+
+// DeltaReanchors returns the number of times the delta book re-anchored from an authoritative l2Orderbook snapshot.
+func (a *Arcus) DeltaReanchors() uint64 { return a.deltaReanchors.Load() }
+
+// DeltaDriftResyncs returns the number of times cross-checks against l2Orderbook or bbo detected drift and resynced.
+func (a *Arcus) DeltaDriftResyncs() uint64 { return a.deltaDriftResyncs.Load() }
+
+// MetricsSnapshot exports current per-venue health and Arcus delta counters.
+func (a *Arcus) MetricsSnapshot() metrics.VenueSnapshot {
+	return metrics.VenueSnapshot{
+		Venue:            "arcus",
+		Frames:           a.framesEnqueued.Load(),
+		Dropped:          a.framesDropped.Load(),
+		RingOverflows:    a.ringOverflows.Load(),
+		Reconnects:       a.reconnects.Load(),
+		BboWrites:        a.bboWrites.Load(),
+		DepthWrites:      a.depthWrites.Load(),
+		ArcusDeltaPub:    a.deltaPublished.Load(),
+		ArcusDeltaGaps:   a.deltaSeqGaps.Load(),
+		ArcusDeltaResync: a.deltaDriftResyncs.Load(),
+	}
+}
+
+// LastActivityUnixNano returns the last inbound WS frame timestamp in Unix nanoseconds.
+func (a *Arcus) LastActivityUnixNano() int64 { return a.lastFrameNs.Load() }
 
 func NewArcus(cfg config.ExchangeConfig, matrix *shm.Matrix, depthWriter *shm.DepthWriter) *Arcus {
 	return &Arcus{
@@ -254,13 +294,15 @@ func skipJSONValue(b []byte, i int) (int, bool) {
 }
 
 type arcusDepthSide struct {
-	descending bool
-	rawLen     int
-	count      int
-	valid      bool
-	levels     [shm.DepthLevels]shm.PriceLevel
-	scratchPx  []byte
-	scratchSz  []byte
+	descending  bool
+	captureFull bool
+	rawLen      int
+	count       int
+	valid       bool
+	levels      [shm.DepthLevels]shm.PriceLevel
+	fullLevels  []shm.PriceLevel
+	scratchPx   []byte
+	scratchSz   []byte
 }
 
 func (s *arcusDepthSide) reset() {
@@ -268,6 +310,7 @@ func (s *arcusDepthSide) reset() {
 	s.count = 0
 	s.valid = true
 	s.levels = [shm.DepthLevels]shm.PriceLevel{}
+	s.fullLevels = s.fullLevels[:0]
 	s.scratchPx = s.scratchPx[:0]
 	s.scratchSz = s.scratchSz[:0]
 }
@@ -325,15 +368,27 @@ func (s *arcusDepthSide) UnmarshalJSON(b []byte) error {
 		}
 		i = j + 1
 
-		if s.valid && s.count < shm.DepthLevels {
+		if s.valid && (s.count < shm.DepthLevels || (s.captureFull && len(s.fullLevels) < arcusSnapshotAnchorLevels)) {
 			px, errPx := parseFloatBytes(pxBytes)
 			sz, errSz := parseFloatBytes(szBytes)
 			if errPx != nil || errSz != nil || math.IsNaN(px) || math.IsInf(px, 0) ||
 				math.IsNaN(sz) || math.IsInf(sz, 0) || px <= 0 || sz < 0 {
 				s.valid = false
 				s.count = 0
+				s.fullLevels = s.fullLevels[:0]
 			} else if sz > 0 {
-				if s.count > 0 {
+				if s.captureFull {
+					if len(s.fullLevels) > 0 {
+						prev := s.fullLevels[len(s.fullLevels)-1].Price
+						if (s.descending && px >= prev) || (!s.descending && px <= prev) {
+							s.valid = false
+							s.count = 0
+							s.fullLevels = s.fullLevels[:0]
+							goto nextElem
+						}
+					}
+					s.fullLevels = append(s.fullLevels, shm.PriceLevel{Price: px, Size: sz})
+				} else if s.count > 0 {
 					prev := s.levels[s.count-1].Price
 					if (s.descending && px >= prev) || (!s.descending && px <= prev) {
 						s.valid = false
@@ -341,8 +396,10 @@ func (s *arcusDepthSide) UnmarshalJSON(b []byte) error {
 						goto nextElem
 					}
 				}
-				s.levels[s.count] = shm.PriceLevel{Price: px, Size: sz}
-				s.count++
+				if s.count < shm.DepthLevels {
+					s.levels[s.count] = shm.PriceLevel{Price: px, Size: sz}
+					s.count++
+				}
 			}
 		}
 
@@ -470,6 +527,7 @@ type arcusEnvelope struct {
 // venue-wide globalSequenceId.
 type arcusBookBody struct {
 	Timestamp        int64          `json:"timestamp"`
+	LastSequenceID   uint64         `json:"lastSequenceId"`
 	GlobalSequenceID uint64         `json:"globalSequenceId"`
 	Bids             arcusDepthSide `json:"bids"`
 	Asks             arcusDepthSide `json:"asks"`
@@ -482,6 +540,7 @@ func (e *arcusEnvelope) reset() {
 	e.Channel.reset()
 	e.ID.reset()
 	e.Contents.Timestamp = 0
+	e.Contents.LastSequenceID = 0
 	e.Contents.GlobalSequenceID = 0
 	e.Contents.Bids.reset()
 	e.Contents.Asks.reset()
@@ -521,6 +580,12 @@ type arcusSymbolState struct {
 	depthTsUs       int64
 	depthLive       bool
 	depthAllowEqual bool
+	lastBBOGSeq     uint64
+	lastBBOBidPx    float64
+	lastBBOBidSz    float64
+	lastBBOAskPx    float64
+	lastBBOAskSz    float64
+	deltaBook       *arcusDeltaBook
 }
 
 const minArcusUnixMicro int64 = 1_000_000_000_000_000
@@ -560,9 +625,17 @@ func (a *Arcus) Run(ctx context.Context) error {
 	if err := config.ValidateArcusThrottleMs(a.cfg.ArcusThrottleMs); err != nil {
 		return err
 	}
+	if a.cfg.ArcusDeltaDepth && a.cfg.ArcusDisableL2Depth {
+		return fmt.Errorf("arcus feeder cannot enable arcus_delta_depth when arcus_disable_l2_depth is true")
+	}
 	a.invalidateAll()
 	states := make(map[uint16]arcusSymbolState, len(a.symMap))
+	first := true
 	return RunConnectionLoop(ctx, "arcus", func(ctx context.Context) error {
+		if !first {
+			a.reconnects.Add(1)
+		}
+		first = false
 		return a.connect(ctx, states)
 	})
 }
@@ -609,12 +682,23 @@ func arcusSubscribeRequests(coins []string) []arcusSubscribeRequest {
 // ThrottleMs is validated strictly and attached ONLY to `bbo` subscriptions
 // when > 0 (never to `l2Orderbook`). Setting disableL2Depth omits `l2Orderbook`.
 func arcusSubscribeRequestsWithOptions(coins []string, throttleMs int, disableL2Depth bool) ([]arcusSubscribeRequest, error) {
+	return arcusSubscribeRequestsWithDelta(coins, throttleMs, disableL2Depth, false)
+}
+
+// arcusSubscribeRequestsWithDelta builds Arcus channel subscriptions with
+// optional `l2OrderbookUpdates` incremental depth alongside `l2Orderbook` and `bbo`.
+func arcusSubscribeRequestsWithDelta(coins []string, throttleMs int, disableL2Depth, deltaDepth bool) ([]arcusSubscribeRequest, error) {
 	if err := config.ValidateArcusThrottleMs(throttleMs); err != nil {
 		return nil, err
+	}
+	if deltaDepth && disableL2Depth {
+		return nil, fmt.Errorf("arcus feeder cannot enable arcus_delta_depth when arcus_disable_l2_depth is true")
 	}
 	perCoin := 2
 	if disableL2Depth {
 		perCoin = 1
+	} else if deltaDepth {
+		perCoin = 3
 	}
 	requests := make([]arcusSubscribeRequest, 0, perCoin*len(coins))
 	for _, coin := range coins {
@@ -622,6 +706,11 @@ func arcusSubscribeRequestsWithOptions(coins []string, throttleMs int, disableL2
 			requests = append(requests,
 				arcusSubscribeRequest{Type: "subscribe", Channel: "l2Orderbook", ID: coin, NLevels: 20},
 			)
+			if deltaDepth {
+				requests = append(requests,
+					arcusSubscribeRequest{Type: "subscribe", Channel: "l2OrderbookUpdates", ID: coin},
+				)
+			}
 		}
 		requests = append(requests,
 			arcusSubscribeRequest{Type: "subscribe", Channel: "bbo", ID: coin, ThrottleMs: throttleMs},
@@ -679,7 +768,7 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 		coins = append(coins, coin)
 	}
 	slices.Sort(coins)
-	subs, err := arcusSubscribeRequestsWithOptions(coins, a.cfg.ArcusThrottleMs, a.cfg.ArcusDisableL2Depth)
+	subs, err := arcusSubscribeRequestsWithDelta(coins, a.cfg.ArcusThrottleMs, a.cfg.ArcusDisableL2Depth, a.cfg.ArcusDeltaDepth)
 	if err != nil {
 		return err
 	}
@@ -697,6 +786,10 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 			st.depthAllowEqual = true
 			st.depthLive = false
 		}
+		if st.deltaBook != nil {
+			st.deltaBook.reset()
+		}
+		st.lastBBOGSeq = 0
 		states[symID] = st
 	}
 
@@ -719,6 +812,8 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 	}
 	if a.cfg.ArcusDisableL2Depth {
 		log.Printf("arcus: subscribed to bbo (l2Orderbook disabled, throttleMs=%d) for %v", a.cfg.ArcusThrottleMs, coins)
+	} else if a.cfg.ArcusDeltaDepth {
+		log.Printf("arcus: subscribed to l2Orderbook+l2OrderbookUpdates+bbo (throttleMs=%d) for %v", a.cfg.ArcusThrottleMs, coins)
 	} else {
 		log.Printf("arcus: subscribed to l2Orderbook+bbo (throttleMs=%d) for %v", a.cfg.ArcusThrottleMs, coins)
 	}
@@ -795,6 +890,9 @@ func (a *Arcus) connect(ctx context.Context, states map[uint16]arcusSymbolState)
 			select {
 			case frameCh <- arcusQueuedFrame{buf: frame, bytes: frameBytes, receivedAt: receivedAt}:
 				a.framesEnqueued.Add(1)
+				if ns := receivedAt.UnixNano(); ns > 0 {
+					a.lastFrameNs.Store(ns)
+				}
 			default:
 				queuedBytes.Add(-frameBytes)
 				putArcusFrameBuf(frame)
@@ -872,9 +970,17 @@ var (
 )
 
 func (a *Arcus) handleMessage(raw []byte, now time.Time, states map[uint16]arcusSymbolState) error {
+	if a.cfg.ArcusDeltaDepth && bytes.Contains(raw, arcusDeltaChannelQuoted) {
+		return a.handleDeltaRaw(raw, now, states)
+	}
+
 	env := arcusEnvelopePool.Get().(*arcusEnvelope)
 	env.reset()
+	env.Contents.Bids.captureFull = a.cfg.ArcusDeltaDepth
+	env.Contents.Asks.captureFull = a.cfg.ArcusDeltaDepth
 	defer func() {
+		env.Contents.Bids.captureFull = false
+		env.Contents.Asks.captureFull = false
 		env.reset()
 		arcusEnvelopePool.Put(env)
 	}()
@@ -901,7 +1007,7 @@ func (a *Arcus) handleMessage(raw []byte, now time.Time, states map[uint16]arcus
 	seq := env.Contents.GlobalSequenceID
 	bboFresh := arcusFresh(st.bboSeq, st.bboTsUs, st.bboAllowEqual, seq, tsUs)
 	depthFresh := isL2 && arcusFresh(st.depthSeq, st.depthTsUs, st.depthAllowEqual, seq, tsUs)
-	if !bboFresh && !depthFresh {
+	if !bboFresh && !depthFresh && !a.cfg.ArcusDeltaDepth {
 		return nil
 	}
 	if tsUs > now.Add(time.Second).UnixMicro() {
@@ -914,13 +1020,19 @@ func (a *Arcus) handleMessage(raw []byte, now time.Time, states map[uint16]arcus
 	if isL2 {
 		return a.handleL2(env, symID, &st, states, seq, tsUs, receiptNs, bboFresh, depthFresh)
 	}
-	return a.handleBBO(env, symID, &st, states, seq, tsUs, receiptNs)
+	return a.handleBBO(env, symID, &st, states, seq, tsUs, receiptNs, bboFresh)
 }
 
-func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64, receiptNs uint64) error {
+func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState, states map[uint16]arcusSymbolState, seq uint64, tsUs int64, receiptNs uint64, bboFresh bool) error {
 	bid := &env.Contents.BestBid
 	ask := &env.Contents.BestAsk
 	if !bid.present || !ask.present {
+		if !bboFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.inSync = false
+		}
 		// An authoritative empty side; advance both BBO and depth watermarks
 		// alongside invalidateBook so later stale l2 snapshots cannot resurrect
 		// either the previous quote or pre-invalidation depth.
@@ -931,6 +1043,12 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		return nil
 	}
 	if !bid.valid {
+		if !bboFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.inSync = false
+		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
@@ -938,6 +1056,12 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		return fmt.Errorf("market %s: malformed bbo bid", string(env.ID))
 	}
 	if !ask.valid {
+		if !bboFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.inSync = false
+		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
@@ -945,14 +1069,33 @@ func (a *Arcus) handleBBO(env *arcusEnvelope, symID uint16, st *arcusSymbolState
 		return fmt.Errorf("market %s: malformed bbo ask", string(env.ID))
 	}
 	if bid.price >= ask.price {
+		if !bboFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.inSync = false
+		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
 		states[symID] = *st
 		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
 	}
+	a.verifyDeltaAgainstBBO(st, seq, bid.price, bid.size, ask.price, ask.size)
+	if seq > 0 && seq >= st.lastBBOGSeq {
+		st.lastBBOGSeq = seq
+		st.lastBBOBidPx = bid.price
+		st.lastBBOBidSz = bid.size
+		st.lastBBOAskPx = ask.price
+		st.lastBBOAskSz = ask.size
+	}
+	if !bboFresh {
+		states[symID] = *st
+		return nil
+	}
 	if a.matrix != nil {
 		a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, uint64(tsUs)*1_000, receiptNs, bid.price, bid.size, ask.price, ask.size)
+		a.bboWrites.Add(1)
 	}
 	st.markBBO(seq, tsUs, true)
 	states[symID] = *st
@@ -968,6 +1111,9 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 			st.markBBO(seq, tsUs, false)
 		}
 		if depthFresh {
+			if st.deltaBook != nil {
+				st.deltaBook.inSync = false
+			}
 			a.invalidateDepth(symID)
 			st.markDepth(seq, tsUs, false)
 		}
@@ -976,6 +1122,12 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 	}
 
 	if !env.Contents.Bids.valid {
+		if !bboFresh && !depthFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.reset()
+		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
@@ -983,6 +1135,12 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		return fmt.Errorf("market %s: malformed bid ladder", string(env.ID))
 	}
 	if !env.Contents.Asks.valid {
+		if !bboFresh && !depthFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.reset()
+		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
@@ -995,6 +1153,12 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 	bidCount := env.Contents.Bids.count
 	askCount := env.Contents.Asks.count
 	if bidCount == 0 || askCount == 0 || bids[0].Price >= asks[0].Price {
+		if !bboFresh && !depthFresh {
+			return nil
+		}
+		if st.deltaBook != nil {
+			st.deltaBook.reset()
+		}
 		a.invalidateBook(symID)
 		st.markBBO(seq, tsUs, false)
 		st.markDepth(seq, tsUs, false)
@@ -1002,18 +1166,30 @@ func (a *Arcus) handleL2(env *arcusEnvelope, symID uint16, st *arcusSymbolState,
 		return fmt.Errorf("market %s: crossed or empty top-of-book", string(env.ID))
 	}
 
-	tsNs := uint64(tsUs) * 1_000 // us -> ns
-	if bboFresh {
-		if a.matrix != nil {
-			a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, tsNs, receiptNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
-		}
-		st.markBBO(seq, tsUs, true)
+	drifted, replayed := a.syncDeltaFromL2Snapshot(st, env.Contents.Bids.fullLevels, env.Contents.Asks.fullLevels, bids, asks, env.Contents.LastSequenceID, seq, tsUs)
+	if replayed && st.deltaBook != nil && st.deltaBook.inSync {
+		// Pending buffered deltas were replayed on top of this snapshot: publish
+		// the newer replayed state directly instead of emitting the older snapshot.
+		return a.publishDeltaBook(symID, st, states, st.deltaBook.lastGSeq, st.deltaBook.lastTsUs, receiptNs)
 	}
-	if depthFresh {
+
+	tsNs := uint64(tsUs) * 1_000 // us -> ns
+	// Publish Depth before BBO so a reader observing the new BBO seqlock sees matching depth.
+	// If L2 cross-check detected drift at the same sequence, immediately overwrite SHM with
+	// the authoritative snapshot even though watermarks already matched.
+	if depthFresh || drifted {
 		if a.depthWriter != nil {
 			a.depthWriter.WriteDepth(symID, ExchangeArcus, tsNs, bids, asks)
+			a.depthWrites.Add(1)
 		}
 		st.markDepth(seq, tsUs, true)
+	}
+	if bboFresh || drifted {
+		if a.matrix != nil {
+			a.matrix.WriteBBOWithReceipt(ExchangeArcus, symID, tsNs, receiptNs, bids[0].Price, bids[0].Size, asks[0].Price, asks[0].Size)
+			a.bboWrites.Add(1)
+		}
+		st.markBBO(seq, tsUs, true)
 	}
 	states[symID] = *st
 	return nil

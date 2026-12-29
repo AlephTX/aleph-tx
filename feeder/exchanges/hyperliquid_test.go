@@ -407,49 +407,49 @@ func TestHyperliquidHardenedValidationTableDriven(t *testing.T) {
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"NaN","sz":"1.0"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_inf_size_invalidates_bbo",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.02","sz":"Inf"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_zero_size_invalidates_bbo",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.02","sz":"0"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_negative_price_invalidates_bbo",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"-145.02","sz":"1.0"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_underscore_float_invalidates_bbo",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145_02","sz":"1.0"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_crossed_invalidates_bbo",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.10","sz":"1.0"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_locked_invalidates_bbo",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.09","sz":"1.0"},{"px":"145.09","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_regressed_timestamp_ignored_preserves_valid",
@@ -477,14 +477,14 @@ func TestHyperliquidHardenedValidationTableDriven(t *testing.T) {
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "bbo_single_side_invalidates_fail_closed",
 			payload:        []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.02","sz":"1.0"}]}}`, baseMs+10)),
 			wantErr:        false,
 			wantBBOValid:   false,
-			wantDepthValid: true,
+			wantDepthValid: false,
 		},
 		{
 			name:           "l2_empty_levels_invalidates_fail_closed",
@@ -817,5 +817,84 @@ func TestHyperliquidReconnectRestoresEqualTimestampSnapshotWithoutResurrectingCl
 	}
 	if _, ok := depth.ReadDepth(target.symbolID, target.exchangeID); ok {
 		t.Fatal("reconnect at T2 must NOT resurrect depth cleared by same-ms crossed l2Book at T2")
+	}
+}
+
+func TestHyperliquidBBOTouchSyncsDepthAndDropsStaleTail(t *testing.T) {
+	t.Setenv("ALEPH_SHM_DIR", t.TempDir())
+	matrix, err := shm.NewMatrix("hl-bbo-sync-matrix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matrix.Close()
+	depth, err := shm.NewDepthWriter(shm.Path("hl-bbo-sync-depth"), 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depth.Close()
+
+	target := hlTarget{exchangeID: ExchangeTradeXYZ, symbolID: 1003}
+	hl := &Hyperliquid{
+		matrix:      matrix,
+		depthWriter: depth,
+		symMap:      map[string]hlTarget{"xyz:NVDA": target},
+		reconnect:   newHLReconnectState(1),
+	}
+	lastBbo := make(map[hlTarget]int64)
+	lastDepth := make(map[hlTarget]int64)
+	now := time.Now().UTC()
+	ts0 := now.UnixMilli() - 1000
+
+	// 1. Seed 5-level L2 at T0 (bids 145.00, 144.99, ...; asks 145.02, 145.03, ...).
+	l2 := []byte(fmt.Sprintf(`{"channel":"l2Book","data":{"coin":"xyz:NVDA","time":%d,"levels":[[{"px":"145.00","sz":"5","n":1},{"px":"144.95","sz":"7","n":1},{"px":"144.90","sz":"9","n":1}],[{"px":"145.05","sz":"4","n":1},{"px":"145.10","sz":"8","n":1},{"px":"145.15","sz":"10","n":1}]]}}`, ts0))
+	if err := hl.handleMessageWithDepth(l2, now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Fast BBO at T0+50ms moves bid up to 145.01 and ask down to 145.04 -> L0 updates and fresh tail survives monotonically.
+	ts1 := ts0 + 50
+	bbo1 := []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.01","sz":"2.5","n":1},{"px":"145.04","sz":"3.0","n":1}]}}`, ts1))
+	if err := hl.handleMessageWithDepth(bbo1, now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	snap1, ok := depth.ReadDepth(target.symbolID, target.exchangeID)
+	if !ok {
+		t.Fatal("expected synced depth after fast BBO")
+	}
+	if snap1.TimestampNs != uint64(ts1)*1_000_000 || snap1.Bids[0].Price != 145.01 || snap1.Bids[0].Size != 2.5 || snap1.Asks[0].Price != 145.04 {
+		t.Fatalf("L0 not synced to fast BBO: %+v", snap1)
+	}
+	if snap1.Bids[1].Price != 145.00 || snap1.Bids[2].Price != 144.95 || snap1.Asks[1].Price != 145.05 || snap1.Asks[2].Price != 145.10 {
+		t.Fatalf("expected fresh monotonic L1..L2 tail preserved, got bids=%+v asks=%+v", snap1.Bids, snap1.Asks)
+	}
+	if hl.MetricsSnapshot("hyperliquid").DepthTouchSyncs != 1 {
+		t.Fatalf("expected DepthTouchSyncs=1, got %d", hl.MetricsSnapshot("hyperliquid").DepthTouchSyncs)
+	}
+
+	// 3. Fast BBO > 500ms after last depth must drop stale tail levels and emit valid 1-level depth.
+	ts2 := ts1 + 600
+	bbo2 := []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.02","sz":"1.0","n":1},{"px":"145.03","sz":"1.5","n":1}]}}`, ts2))
+	if err := hl.handleMessageWithDepth(bbo2, now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	snap2, ok := depth.ReadDepth(target.symbolID, target.exchangeID)
+	if !ok {
+		t.Fatal("expected valid 1-level depth after stale-tail BBO")
+	}
+	if snap2.Bids[0].Price != 145.02 || snap2.Asks[0].Price != 145.03 || snap2.Bids[1].Price != 0 || snap2.Asks[1].Price != 0 {
+		t.Fatalf("expected 1-level depth without stale tail, got bids=%+v asks=%+v", snap2.Bids, snap2.Asks)
+	}
+
+	// 4. Crossed fast BBO invalidates BOTH Matrix BBO and Depth fail-closed.
+	ts3 := ts2 + 10
+	crossed := []byte(fmt.Sprintf(`{"channel":"bbo","data":{"coin":"xyz:NVDA","time":%d,"bbo":[{"px":"145.10","sz":"1.0","n":1},{"px":"145.05","sz":"1.0","n":1}]}}`, ts3))
+	if err := hl.handleMessageWithDepth(crossed, now, lastBbo, lastDepth); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := matrix.ReadBBO(target.exchangeID, target.symbolID); ok {
+		t.Fatal("crossed BBO must invalidate matrix BBO")
+	}
+	if _, ok := depth.ReadDepth(target.symbolID, target.exchangeID); ok {
+		t.Fatal("crossed BBO must also invalidate depth")
 	}
 }

@@ -9,18 +9,20 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 
+	"github.com/AlephTX/aleph-tx/feeder/internal/e4boundary"
 	"golang.org/x/sys/unix"
 )
 
 // See scripts/pair_basis_egress.py. Never pass query strings, bodies or
 // addresses through the wire. Unpriced attempts are distinct from a zero cost.
 type egressMeter struct {
-	fd   int
-	addr unix.SockaddrUnix
-	mu   sync.Mutex
-	seq  uint64
+	fd       int
+	addr     unix.SockaddrUnix
+	mu       sync.Mutex
+	seq      uint64
+	failures uint64
+	pending  uint64
 }
 
 func newEgressMeter(path string) *egressMeter {
@@ -41,6 +43,20 @@ func newEgressMeter(path string) *egressMeter {
 
 var publicEgress = newEgressMeter(os.Getenv("ALEPH_E4_SOCKET"))
 
+func startEgressBoundary() func(bool) {
+	if publicEgress == nil {
+		// Do not claim zero requests if the AE41 meter itself is disabled.
+		return func(bool) {}
+	}
+	return e4boundary.Start(publicEgress.checkpoint)
+}
+
+func (m *egressMeter) checkpoint(send func(uint64, uint64, uint64)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	send(m.seq, m.failures, m.pending)
+}
+
 func (m *egressMeter) sendLocked(magic string, seq uint64, kind byte, value uint32) bool {
 	var ts unix.Timespec
 	if unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts) != nil {
@@ -58,20 +74,19 @@ func (m *egressMeter) sendLocked(magic string, seq uint64, kind byte, value uint
 func (m *egressMeter) emitAttempt(kind byte, value uint32) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.attemptLocked(kind, value)
+}
+
+func (m *egressMeter) attemptLocked(kind byte, value uint32) uint64 {
 	next := m.seq + 1
 	// Always advance sequence so dropped/pre-bind AE41 frames surface as missing_prefix
 	// or sequence_gap_or_reordering, while returning 0 suppresses orphan AE42 receipts.
 	m.seq = next
 	if !m.sendLocked("AE41", next, kind, value) {
+		m.failures++
 		return 0
 	}
 	return next
-}
-
-func (m *egressMeter) emitReceipt(seq uint64, kind byte, value uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sendLocked("AE42", seq, kind, value)
 }
 
 func traceEgress(req *http.Request, source string) (*http.Request, func(int)) {
@@ -108,22 +123,47 @@ func (m *egressMeter) trace(req *http.Request, source string) (*http.Request, fu
 	}
 	// Never assign one response to multiple writes on a retry or redirect.
 	// Only an unambiguous, successful write can receive a row-count receipt.
-	var written atomic.Uint64
+	// HTTP trace callbacks may race with request cancellation. Keep each
+	// request's state, the sequence and the boundary counters under one lock.
+	var written uint64
+	var closed bool
 	var complete func(int)
-	const ambiguous = ^uint64(0)
 	if kind == 8 || kind == 10 {
 		complete = func(rows int) {
-			seq := written.Swap(ambiguous)
-			if seq != 0 && seq != ambiguous && rows >= 0 && rows <= 1000 {
-				m.emitReceipt(seq, kind, uint32(rows))
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if closed {
+				return
+			}
+			closed = true
+			if written != 0 {
+				m.pending--
+				if rows < 0 || rows > 1000 || !m.sendLocked("AE42", written, kind, uint32(rows)) {
+					m.failures++
+				}
 			}
 		}
 	}
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
-		seq := m.emitAttempt(kind, weight)
-		if info.Err != nil || seq == 0 || !written.CompareAndSwap(0, seq) {
-			written.Store(ambiguous)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		seq := m.attemptLocked(kind, weight)
+		if complete == nil {
+			return
 		}
+		if closed || written != 0 || info.Err != nil || seq == 0 {
+			if !closed && written != 0 {
+				m.pending--
+				m.failures++ // Prior write lost its unique response binding.
+			}
+			if seq != 0 {
+				m.failures++ // Failed AE41 sends are already counted.
+			}
+			closed = true
+			return
+		}
+		written = seq
+		m.pending++
 	}}
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), complete
 }

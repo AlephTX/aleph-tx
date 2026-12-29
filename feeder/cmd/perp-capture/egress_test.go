@@ -220,6 +220,135 @@ func TestEgressSuppressesOrphanAE42WhenPreBindAE41Failed(t *testing.T) {
 		t.Fatalf("expected matching AE42 seq=2, got n=%d magic=%q seq=%d err=%v",
 			n, string(buf[:4]), binary.BigEndian.Uint64(buf[4:12]), err)
 	}
+	checkEgressCounters(t, meter, 2, 1, 0)
+}
+
+func checkEgressCounters(t *testing.T, m *egressMeter, seq, failures, pending uint64) {
+	t.Helper()
+	m.checkpoint(func(s, f, p uint64) {
+		if s != seq || f != failures || p != pending {
+			t.Fatalf("got seq/failures/pending %d/%d/%d, want %d/%d/%d", s, f, p, seq, failures, pending)
+		}
+	})
+}
+
+func syntheticEgress(t *testing.T) (*egressMeter, *net.UnixConn, string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "e4-boundary-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s")
+	t.Setenv("ALEPH_E4_SOCKET", path)
+	t.Setenv("ALEPH_E4_BOUNDARY_SOCKET", filepath.Join(dir, "b"))
+	receiver, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { receiver.Close() })
+	m := newEgressMeter(path)
+	if m == nil {
+		t.Fatal("no meter")
+	}
+	prev := publicEgress
+	publicEgress = m
+	t.Cleanup(func() { publicEgress = prev; unix.Close(m.fd) })
+	return m, receiver, filepath.Join(dir, "b")
+}
+
+func TestEgressBoundaryPendingAndFailures(t *testing.T) {
+	m, receiver, path := syntheticEgress(t)
+	b, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	write := func() (func(httptrace.WroteRequestInfo), func(int)) {
+		req, _ := http.NewRequest("GET", "https://example.invalid/v1/fundingRates", nil)
+		traced, finish := m.trace(req, "arcus_public")
+		return httptrace.ContextClientTrace(traced.Context()).WroteRequest, finish
+	}
+	valid := httptrace.WroteRequestInfo{}
+	onWrite, finish := write()
+	onWrite(valid)
+	checkEgressCounters(t, m, 1, 0, 1)
+	stop := startEgressBoundary()
+	defer stop(false)
+	finish(0)
+	finish(-1)
+	checkEgressCounters(t, m, 1, 0, 0)
+	onWrite, finish = write()
+	onWrite(valid)
+	onWrite(valid)
+	finish(1)
+	checkEgressCounters(t, m, 3, 2, 0)
+	onWrite, finish = write()
+	onWrite(httptrace.WroteRequestInfo{Err: errors.New("synthetic")})
+	finish(1)
+	checkEgressCounters(t, m, 4, 3, 0)
+	onWrite, finish = write()
+	onWrite(valid)
+	finish(1001)
+	checkEgressCounters(t, m, 5, 4, 0)
+	onWrite, finish = write()
+	onWrite(valid)
+	checkEgressCounters(t, m, 6, 4, 1)
+	receiver.Close() // Drop AE42 only.
+	finish(24)
+	stop(true)
+	checkEgressCounters(t, m, 6, 5, 0)
+	if err := b.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][4]uint64{{1, 1, 0, 1}, {2, 6, 5, 0}} {
+		var frame [38]byte
+		n, err := b.Read(frame[:])
+		got := [4]uint64{uint64(frame[4]), binary.BigEndian.Uint64(frame[13:21]), binary.BigEndian.Uint64(frame[21:29]), binary.BigEndian.Uint64(frame[29:37])}
+		if err != nil || n != 37 || string(frame[:4]) != "AE45" || got != want {
+			t.Fatalf("boundary %v, want %v: size=%d err=%v", got, want, n, err)
+		}
+	}
+}
+
+func TestEgressHistoryFailureClosesPending(t *testing.T) {
+	m, _, _ := syntheticEgress(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusTooManyRequests)
+		} else {
+			_, _ = w.Write([]byte("null"))
+		}
+	}))
+	defer srv.Close()
+	emit := func(record) error { t.Fatal("published invalid response"); return nil }
+	if err := fetchSnapshotCoin(t.Context(), subscription{source: "hyperliquid_funding", url: srv.URL}, "X", srv.Client(), emit); err == nil {
+		t.Fatal("expected HTTP error")
+	}
+	checkEgressCounters(t, m, 1, 1, 0)
+	if _, err := pollArcusHistory(t.Context(), subscription{snapshotURL: srv.URL + "/v1/fundingRates"}, "X", srv.Client(), emit); err == nil {
+		t.Fatal("expected parse error")
+	}
+	checkEgressCounters(t, m, 2, 2, 0)
+}
+
+func TestEgressBoundaryConcurrentCancellation(t *testing.T) {
+	m, _, _ := syntheticEgress(t)
+	var wg sync.WaitGroup
+	for range 64 {
+		req, _ := http.NewRequest("POST", "https://example.invalid/info", nil)
+		traced, complete := m.trace(req, "hyperliquid_funding")
+		// The transport may still report a write after cancellation.
+		wg.Go(func() { httptrace.ContextClientTrace(traced.Context()).WroteRequest(httptrace.WroteRequestInfo{}) })
+		wg.Go(func() { complete(-1) })
+		m.checkpoint(func(seq, failed, pending uint64) {
+			if seq != failed+pending {
+				t.Fatal("a history attempt was neither failed nor pending at the boundary")
+			}
+		})
+	}
+	wg.Wait()
+	checkEgressCounters(t, m, 64, 64, 0)
 }
 
 func TestPremium1mLoggerAbortDoesNotPromotePartialCSV(t *testing.T) {

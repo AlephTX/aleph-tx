@@ -41,7 +41,7 @@ func privateForTest() (*LighterPrivate, *eventRecorder) {
 		mktMap:            map[int]uint16{0: 1002},
 		orderSizes:        map[uint64]float64{},
 		orderDetails:      map[uint64]orderDetail{},
-		trackedDetailIDs:  newTradeIDSet(orderDetailCapacity),
+		detailTracker:     newOrderDetailTracker(orderDetailCapacity),
 		completedOrderIDs: newTradeIDSet(tradeIDCapacity),
 		seenTradeIDs:      newTradeIDSet(tradeIDCapacity),
 	}, r
@@ -255,5 +255,30 @@ func TestPrivateReconnectSnapshotReconcilesAndEvictsOrderSizes(t *testing.T) {
 	}
 	if got := len(lp.orderSizes); got > orderDetailCapacity {
 		t.Fatalf("orderSizes exceeded capacity %d: got %d", orderDetailCapacity, got)
+	}
+}
+
+func TestPrivateTerminalFirstEvictionPreservesLiveRestingOrder(t *testing.T) {
+	lp, r := privateForTest()
+	lp.processOrderFast(gjson.Parse(`{"market_index":0,"order_index":77,"client_order_index":770,"status":"open","price":"100","initial_base_amount":"10","remaining_base_amount":"10"}`))
+	for i := 0; i < orderDetailCapacity+500; i++ {
+		id := 50000 + i
+		lp.processOrderFast(gjson.Parse(fmt.Sprintf(`{"market_index":0,"order_index":%d,"client_order_index":%d,"status":"filled","price":"100","initial_base_amount":"1","remaining_base_amount":"0"}`, id, id)))
+	}
+	if _, ok := lp.orderDetails[77]; !ok {
+		t.Fatal("terminal fill churn evicted live resting order detail")
+	}
+	if got := lp.orderSizes[77]; got != 10 {
+		t.Fatalf("live resting order remaining=%v, want 10", got)
+	}
+	if got := len(lp.orderDetails); got > orderDetailCapacity {
+		t.Fatalf("orderDetails exceeded capacity %d: got %d", orderDetailCapacity, got)
+	}
+	if got := lp.detailTracker.activeEvictions.Load(); got != 0 {
+		t.Fatalf("unexpected active eviction count: %d", got)
+	}
+	lp.processTradeFast(gjson.Parse(`{"trade_id":999,"market_id":0,"price":"100","size":"3","bid_id":77,"ask_id":88}`))
+	if len(r.fills) != 1 || r.fills[0].ClientOrderID != 770 || r.fills[0].RemainingSize != 7 {
+		t.Fatalf("fill on preserved resting order misbound: %+v", r.fills)
 	}
 }
