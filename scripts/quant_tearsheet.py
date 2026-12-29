@@ -73,6 +73,14 @@ TRACK_BADGE_MAP: dict[str, dict[str, str]] = {
 }
 
 
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """JSON object_pairs_hook for gates where overwritten fields would hide evidence."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key in research evidence")
+    return result
+
+
 def _finite_float(val: Any, default: float | None = None) -> float | None:
     if val is None or isinstance(val, bool):
         return default
@@ -147,6 +155,161 @@ def resolve_track_badge(payload: Any, track_override: str | None = None) -> dict
     return dict(TRACK_BADGE_MAP["unspecified"])
 
 
+def _suite_choices(payload: Any, arm: str | None, suite: str | None) -> dict[str, Mapping[str, Any]]:
+    """Resolve labels only. Ambiguous arm names must not silently choose one suite."""
+    if not isinstance(payload, Mapping):
+        return {}
+    if isinstance(payload.get("suites"), Mapping) and payload["suites"]:
+        suites = {k: v for k, v in sorted(payload["suites"].items()) if isinstance(v, Mapping)}
+    else:
+        results = payload.get("results")
+        if isinstance(results, Mapping) and any(isinstance(v, Mapping) and "by_window" in v for v in results.values()):
+            return {}
+        suites = {k: payload[k] for k in ("wp_r2_redesign", "wp_r1_as_is")
+                  if isinstance(payload.get(k), Mapping) and payload[k]}
+    if suite is not None:
+        return {suite: suites[suite]} if suite in suites else {}
+    return {k: v for k, v in suites.items() if arm in v} or suites
+
+
+def resolve_trial_suite(payload: Any, *, arm: str | None = None, suite: str | None = None) -> str | None:
+    """Return the unique suite for the pre-score batch identity, without inspecting trial values."""
+    choices = _suite_choices(payload, arm, suite)
+    return next(iter(choices)) if len(choices) == 1 else suite
+
+
+def estimate_trial_count(payload: Any, *, arm: str | None = None, suite: str | None = None) -> int:
+    """Count candidate labels before validation, including malformed columns. Never inspect scores."""
+    if not isinstance(payload, Mapping):
+        return 1
+    names: set[str] = set()
+
+    def include_columns(block: Mapping[str, Any]) -> None:
+        for key in ("trials", "candidate_matrix"):
+            if isinstance(block.get(key), Mapping):
+                names.update(block[key])
+        if isinstance(block.get("rows"), list):
+            names.update(str(r.get("arm") or "default") for r in block["rows"] if isinstance(r, Mapping))
+
+    include_columns(payload)
+    suites = _suite_choices(payload, arm, suite)
+    results = payload.get("results")
+    if not suites and isinstance(results, Mapping) and any(
+        isinstance(v, Mapping) and "by_window" in v for v in results.values()
+    ):
+        suites = {"results": results}
+    if len(suites) > 1:
+        # Each suite compares a separate family, even if they reuse the same arm labels.
+        return max(len(names), sum(len(siblings) for siblings in suites.values()), 1)
+    for siblings in suites.values():
+        names.update(siblings)
+        for name, block in siblings.items():
+            if isinstance(block, Mapping) and (arm not in siblings or name == arm):
+                include_columns(block)
+    return max(1, len(names))
+
+
+def _trial_columns(raw: Any, size: int) -> dict[str, list[float]]:
+    """Validate the complete comparison set. Dropping bad columns changes the selection penalty."""
+    if not isinstance(raw, Mapping) or not raw:
+        raise ValueError("trials must be a nonempty mapping of arm names to window values")
+    columns: dict[str, list[float]] = {}
+    for name, series in raw.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(series, list) or len(series) != size:
+            raise ValueError("invalid trial arm or window count")
+        column = []
+        for item in series:
+            value = _finite_float(item)
+            if value is None:
+                raise ValueError("non-finite trial observation")
+            column.append(value)
+        columns[name] = column
+    return columns
+
+
+def _selection_binding(
+    payload: Any, extracted: Mapping[str, Any], *, arm: str | None, suite: str | None,
+) -> dict[str, Any]:
+    """Bind a named trial to the reported window series, separately from the highest scoring trial."""
+    selected = extracted["selected_arm"]
+    windows = extracted["windows"]
+    ids = [w["window_id"] for w in windows]
+    values = [w["net_cash_usd"] for w in windows]
+    trials = extracted["trials"]
+    count = estimate_trial_count(payload, arm=arm, suite=suite)
+    if len(set(ids)) != len(ids) or any(not w.strip() for w in ids):
+        raise ValueError("window IDs must be unique and nonempty")
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("window values must be finite")
+    unwrapped = extracted["unwrapped"]
+    blocks = [payload] if payload is unwrapped else [payload, unwrapped]
+    has_candidates = False
+    declarations = [selected]
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            continue
+        for key in ("window_ids", "trial_window_ids"):
+            if key in block and block[key] != ids:
+                raise ValueError(f"{key} does not match the reported window order")
+        declarations.extend([block.get("selected_arm"), block.get("arm")])
+        if block.get("candidate_matrix") is not None:
+            has_candidates = True
+            matrix = block["candidate_matrix"]
+            if not isinstance(matrix, Mapping) or not matrix or (arm is not None and arm not in matrix):
+                raise ValueError("invalid candidate matrix or unknown candidate arm")
+            # Purged CV may have a different sampling grid. Never substitute those samples for trial windows.
+            if trials and not block.get("cv_samples") and not block.get("intervals"):
+                if _trial_columns(matrix, len(windows)) != trials:
+                    raise ValueError("candidate matrix conflicts with window trials")
+    raw_windows = unwrapped.get("windows") if isinstance(unwrapped, Mapping) else unwrapped
+    if isinstance(raw_windows, list):
+        if len(raw_windows) != len(windows):
+            raise ValueError("missing net cash for input windows")
+        declarations.extend(w.get("arm") for w in raw_windows if isinstance(w, Mapping))
+    for name in declarations:
+        if name is not None:
+            if not isinstance(name, str) or not name.strip() or (selected is not None and selected != name):
+                raise ValueError("invalid or conflicting selected arm")
+            selected = name
+    if trials:
+        if selected is None and len(trials) == 1:
+            selected = next(iter(trials))
+        if selected is not None:
+            if selected not in trials:
+                raise ValueError("unknown selected arm in trial matrix")
+            if trials[selected] != values:
+                raise ValueError("selected arm does not match the ordered window PnL")
+
+    if extracted["precomputed_multiple_testing"] is not None and len(trials) < 2:
+        status, reason = "UNBOUND", "unverified_precomputed_statistics"
+    elif (count > 1 or has_candidates) and len(trials) < count:
+        status, reason = "UNBOUND", "missing_window_trials"
+    elif count > 1 and arm is None:
+        status, reason = "UNBOUND", "no_explicit_arm"
+    elif count > 1:
+        status, reason = "BOUND", "ordered_window_match"
+    else:
+        status, reason = "SINGLE", "single_series"
+    return {
+        "status": status, "reason": reason, "selected_arm": selected,
+        "trial_count": count, "exploratory": status == "UNBOUND",
+    }
+
+
+def _window_observation(item: Any, index: int) -> tuple[str, float]:
+    fallback_id = f"W{index + 1:02d}"
+    if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
+        return fallback_id, float(item)
+    if isinstance(item, Mapping):
+        net = extract_funding_aware_net(
+            item, ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd",
+                   "net_liquidation_pnl", "net", "pnl_usd", "pnl"),
+        )
+        if net is not None:
+            return str(item.get("window_id") or item.get("win") or item.get("id") or fallback_id), net
+    raise ValueError("missing net cash for trial window")
+
+
 def _extract_tearsheet_inputs(
     payload: Any,
     *,
@@ -155,6 +318,9 @@ def _extract_tearsheet_inputs(
     split_role: str | None = None,
 ) -> dict[str, Any]:
     """Normalize generic, v5b-style, and Track 03 JSON into windows, trials, regimes, and notional."""
+    root = payload
+    if arm is not None and len(_suite_choices(payload, arm, suite)) > 1:
+        raise ValueError("ambiguous or unknown arm across suites, specify a suite")
     unwrapped, suite_siblings, resolved_arm = unwrap_v5b_suite(payload, suite=suite, arm=arm)
     payload = unwrapped
     windows: list[dict[str, Any]] = []
@@ -164,42 +330,8 @@ def _extract_tearsheet_inputs(
     selected_arm = arm or resolved_arm
 
     if isinstance(payload, list):
-        for idx, item in enumerate(payload):
-            if isinstance(item, (int, float)) and not isinstance(item, bool):
-                windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": float(item)})
-            elif isinstance(item, Mapping):
-                net = extract_funding_aware_net(
-                    item,
-                    ("net_cash_usd", "portfolio_net_cash_usd", "net_usd", "mtm_net_usd", "net", "pnl_usd", "pnl"),
-                )
-                if net is not None:
-                    windows.append({
-                        "window_id": str(
-                            item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1:02d}"
-                        ),
-                        "net_cash_usd": net,
-                        "traded_notional_usd": _first_finite(
-                            item,
-                            ("traded_notional_usd", "portfolio_traded_notional_usd", "gross_turnover", "notional_usd"),
-                        ),
-                        "fees_usd": _first_finite(item, ("fees_usd", "portfolio_fees_usd", "net_cash_cost_usd")),
-                        "regime": item.get("regime"),
-                        "per_regime": item.get("per_regime") if isinstance(item.get("per_regime"), Mapping) else None,
-                    })
-        return {
-            "unwrapped": unwrapped,
-            "windows": windows,
-            "trials": trials,
-            "symbol_nets": dict(symbol_nets),
-            "selected_arm": selected_arm,
-            "explicit_notional": None,
-            "explicit_cost_sweep": None,
-            "explicit_breakeven_bps": None,
-            "per_regime": None,
-            "embedded_markouts": None,
-            "embedded_is": None,
-            "precomputed_multiple_testing": None,
-        }
+        # Keep the original list for coverage checks and normalize its rows only once.
+        payload = root = {"windows": payload}
 
     if not isinstance(payload, Mapping):
         raise ValueError("input payload must be a JSON object or list")
@@ -209,17 +341,17 @@ def _extract_tearsheet_inputs(
         rows = payload["rows"]
         arm_win_nets: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
         arm_win_ntl: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-        win_order: list[str] = []
         seen_wins: set[str] = set()
         for row in rows:
+            if not isinstance(row, Mapping):
+                raise ValueError("invalid Track 03 row")
             w_id = str(row.get("win") or row.get("window_id") or row.get("start") or "W01")
-            if w_id not in seen_wins:
-                seen_wins.add(w_id)
-                win_order.append(w_id)
+            seen_wins.add(w_id)
             r_arm = str(row.get("arm") or "default")
             r_net = _first_finite(row, ("mtm_net_usd", "net_cash_usd", "net_usd", "net"))
-            if r_net is not None:
-                arm_win_nets[r_arm][w_id] += r_net
+            if r_net is None:
+                raise ValueError("missing Track 03 row net cash")
+            arm_win_nets[r_arm][w_id] += r_net
             r_ntl = (
                 _first_finite(
                     row, ("target_executed_fill_notional_usd", "traded_notional_usd", "gross_turnover", "ntl"), 0.0
@@ -229,18 +361,19 @@ def _extract_tearsheet_inputs(
             arm_win_ntl[r_arm][w_id] += r_ntl
 
         if arm_win_nets:
-            if selected_arm is None or selected_arm not in arm_win_nets:
+            if selected_arm is None:
                 selected_arm = max(sorted(arm_win_nets.keys()), key=lambda a: math.fsum(arm_win_nets[a].values()))
-            common_wins = [w for w in win_order if all(w in arm_win_nets[a] for a in arm_win_nets)]
-            if len(arm_win_nets) >= 2 and len(common_wins) >= 3:
-                trials = {a: [arm_win_nets[a][w] for w in common_wins] for a in sorted(arm_win_nets.keys())}
-            for w in win_order:
-                if w in arm_win_nets[selected_arm]:
-                    windows.append({
-                        "window_id": w,
-                        "net_cash_usd": arm_win_nets[selected_arm][w],
-                        "traded_notional_usd": arm_win_ntl[selected_arm].get(w, 0.0),
-                    })
+            if selected_arm not in arm_win_nets:
+                raise ValueError("unknown Track 03 arm")
+            if any(set(v) != seen_wins for v in arm_win_nets.values()):
+                raise ValueError("Track 03 trial arms must have identical windows")
+            for w in arm_win_nets[selected_arm]:
+                windows.append({
+                    "window_id": w,
+                    "net_cash_usd": arm_win_nets[selected_arm][w],
+                    "traded_notional_usd": arm_win_ntl[selected_arm].get(w, 0.0),
+                })
+            trials = {a: [v[w] for w in arm_win_nets[selected_arm]] for a, v in arm_win_nets.items()}
             # Extract per-symbol net and Track 03 markouts for selected arm
             mk_sums: dict[str, float] = defaultdict(float)
             mk_dens: dict[str, float] = defaultdict(float)
@@ -274,27 +407,10 @@ def _extract_tearsheet_inputs(
     # 2. Windows list (generic or v5b)
     if not windows and isinstance(payload.get("windows"), list):
         for idx, item in enumerate(payload["windows"]):
-            if isinstance(item, (int, float)) and not isinstance(item, bool):
-                windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": float(item)})
-                continue
+            win_id, net = _window_observation(item, idx)
             if not isinstance(item, Mapping):
+                windows.append({"window_id": win_id, "net_cash_usd": net})
                 continue
-            net = extract_funding_aware_net(
-                item,
-                (
-                    "net_cash_usd",
-                    "portfolio_net_cash_usd",
-                    "net_usd",
-                    "mtm_net_usd",
-                    "net_liquidation_pnl",
-                    "net",
-                    "pnl_usd",
-                    "pnl",
-                ),
-            )
-            if net is None:
-                continue
-            win_id = str(item.get("window_id") or item.get("win") or item.get("id") or f"W{idx + 1:02d}")
             ntl = _first_finite(
                 item,
                 ("traded_notional_usd", "portfolio_traded_notional_usd", "gross_turnover", "notional_usd"),
@@ -327,72 +443,49 @@ def _extract_tearsheet_inputs(
                     if s_name and s_net is not None:
                         symbol_nets[str(s_name)] += s_net
 
-    # 2b. v5b per-arm `by_window_eq_usd` map + sibling trials
-    if not windows and isinstance(payload.get("by_window_eq_usd"), Mapping):
-        for win_id in sorted(payload["by_window_eq_usd"].keys()):
-            net = _finite_float(payload["by_window_eq_usd"][win_id])
-            if net is not None:
-                windows.append({"window_id": str(win_id), "net_cash_usd": net})
-        if not trials and isinstance(suite_siblings, Mapping):
-            sibling_arms = {
-                str(a_name): a_obj["by_window_eq_usd"]
-                for a_name, a_obj in sorted(suite_siblings.items())
-                if isinstance(a_obj, Mapping) and isinstance(a_obj.get("by_window_eq_usd"), Mapping)
-            }
-            if len(sibling_arms) >= 2:
-                first_wins = sorted(next(iter(sibling_arms.values())).keys())
-                common_wins = [w for w in first_wins if all(w in s for s in sibling_arms.values())]
-                if len(common_wins) >= 3:
-                    cand_trials: dict[str, list[float]] = {}
-                    for a_name, w_map in sibling_arms.items():
-                        vals = [_finite_float(w_map[w]) for w in common_wins]
-                        if all(v is not None for v in vals):
-                            cand_trials[a_name] = [float(v) for v in vals if v is not None]
-                    if len(cand_trials) >= 2:
-                        trials = cand_trials
+        if suite_siblings is not None:
+            ids = [w["window_id"] for w in windows]
+            for name, sibling in suite_siblings.items():
+                if not isinstance(sibling, Mapping) or not isinstance(sibling.get("windows"), list):
+                    raise ValueError("missing window list for sibling trial")
+                observations = [_window_observation(item, i) for i, item in enumerate(sibling["windows"])]
+                if [wid for wid, _ in observations] != ids:
+                    raise ValueError("sibling trial window order mismatch")
+                trials[name] = [value for _, value in observations]
 
-    # 2c. Track 01 `by_window` map + sibling arms in `results` as trials
-    if not windows and isinstance(payload.get("by_window"), Mapping):
-        for win_id in sorted(payload["by_window"].keys()):
-            w_obj = payload["by_window"][win_id]
-            if not isinstance(w_obj, Mapping):
+    # 2b/c. Use the same fields and complete keyed window grid for both selected and sibling arms.
+    if not windows:
+        for key in ("by_window_eq_usd", "by_window"):
+            if not isinstance(payload.get(key), Mapping):
                 continue
-            net = _first_finite(
-                w_obj,
-                (
-                    "mtm_incl_residual_net_0_0_usd",
-                    "realized_only_net_0_0_usd",
-                    "net_prem_mtm_usd",
-                    "net_cash_usd",
-                    "net_usd",
-                ),
-            )
-            if net is not None:
-                windows.append({"window_id": str(win_id), "net_cash_usd": net})
-        if not trials and isinstance(suite_siblings, Mapping):
-            sibling_arms = {
-                str(a_name): a_obj["by_window"]
-                for a_name, a_obj in sorted(suite_siblings.items())
-                if isinstance(a_obj, Mapping) and isinstance(a_obj.get("by_window"), Mapping)
-            }
-            if len(sibling_arms) >= 2:
-                first_wins = sorted(next(iter(sibling_arms.values())).keys())
-                common_wins = [w for w in first_wins if all(w in s for s in sibling_arms.values())]
-                if len(common_wins) >= 3:
-                    cand_trials_t1: dict[str, list[float]] = {}
-                    for a_name, w_map in sibling_arms.items():
-                        vals = [
-                            _first_finite(
-                                w_map[w],
-                                ("mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd", "net_prem_mtm_usd"),
-                            )
-                            if isinstance(w_map[w], Mapping) else None
-                            for w in common_wins
-                        ]
-                        if all(v is not None for v in vals):
-                            cand_trials_t1[a_name] = [float(v) for v in vals if v is not None]
-                    if len(cand_trials_t1) >= 2:
-                        trials = cand_trials_t1
+            ids = sorted(payload[key])
+            arms = suite_siblings if suite_siblings is not None else {"single": payload}
+            for name, sibling in arms.items():
+                if not isinstance(sibling, Mapping):
+                    continue
+                by_window = sibling.get(key)
+                if not isinstance(by_window, Mapping) or sorted(by_window) != ids:
+                    raise ValueError("sibling trial arms must have identical windows")
+                column = []
+                for wid in ids:
+                    item = by_window[wid]
+                    if key == "by_window":
+                        if not isinstance(item, Mapping):
+                            raise ValueError("invalid Track 01 trial window")
+                        net = _first_finite(item, (
+                            "mtm_incl_residual_net_0_0_usd", "realized_only_net_0_0_usd",
+                            "net_prem_mtm_usd", "net_cash_usd", "net_usd",
+                        ))
+                    else:
+                        net = _finite_float(item)
+                    if net is None:
+                        raise ValueError("missing net cash for trial window")
+                    column.append(net)
+                    if suite_siblings is None or name == selected_arm:
+                        windows.append({"window_id": str(wid), "net_cash_usd": net})
+                if suite_siblings is not None:
+                    trials[name] = column
+            break
 
     # 2d. Track 03 `holdout` / `selection_dev` aggregate block (`wp_r_g4_audit_redesign_v1`)
     block_name, t3_selected = select_track03_split_block(payload, split_role=split_role)
@@ -440,16 +533,13 @@ def _extract_tearsheet_inputs(
             if f is not None:
                 windows.append({"window_id": f"W{idx + 1:02d}", "net_cash_usd": f})
 
-    # Explicit trials dict for DSR / CSCV-PBO
-    if not trials and isinstance(payload.get("trials"), Mapping):
-        cand_trials: dict[str, list[float]] = {}
-        for k, v in payload["trials"].items():
-            if isinstance(v, list):
-                seq = [_finite_float(x) for x in v]
-                if seq and all(x is not None for x in seq):
-                    cand_trials[str(k)] = [x for x in seq if x is not None]
-        if cand_trials and len({len(s) for s in cand_trials.values()}) == 1:
-            trials = cand_trials
+    # Explicit arrays follow the report's window order. Never drop an invalid competitor.
+    for block in ([root, payload] if root is not payload else [payload]):
+        if "trials" in block:
+            supplied = _trial_columns(block["trials"], len(windows))
+            if trials and trials != supplied:
+                raise ValueError("conflicting trial matrices")
+            trials = supplied
 
     # Top-level symbol nets fallback
     raw_top_syms = payload.get("symbols") if "symbols" in payload else payload.get("by_symbol")
@@ -502,7 +592,7 @@ def _extract_tearsheet_inputs(
         "per_regime": payload.get("per_regime") or payload.get("regime_split"),
         "embedded_markouts": embedded_markouts or payload.get("markout") or payload.get("markouts"),
         "embedded_is": payload.get("implementation_shortfall") or payload.get("is_attribution"),
-        "precomputed_multiple_testing": payload.get("multiple_testing"),
+        "precomputed_multiple_testing": payload.get("multiple_testing", root.get("multiple_testing")),
     }
 
 
@@ -766,6 +856,7 @@ def generate_tearsheet(
     if not windows:
         raise ValueError("no valid window PnL observations found in input payload")
 
+    binding = _selection_binding(payload, extracted, arm=arm, suite=suite)
     window_pnls = [float(w["net_cash_usd"]) for w in windows]
     t_len = len(window_pnls)
     risk = risk_adjusted_metrics(window_pnls, initial_capital=initial_capital)
@@ -809,31 +900,21 @@ def generate_tearsheet(
         effective_trials = (
             max(base_trials, env_mcum, 1) if env_mcum is not None else max(base_trials, 1)
         )
-        sel_arm = str(extracted.get("selected_arm") or "")
-        if sel_arm in trials and sel_arm in dsr_rep["trials"]:
-            target_moments = series_moments(trials[sel_arm])
-            dsr_raw_val = dsr_rep["trials"][sel_arm]["psr_zero"]
-            dsr_raw_val = probabilistic_sharpe_ratio(target_moments, dsr_rep["sr_threshold_raw"])
-        else:
-            target_moments = dsr_rep["best_trial_moments"]
-            dsr_raw_val = dsr_rep["dsr_raw"]
-        if float(effective_trials) > float(dsr_rep["effective_independent_trials"]):
-            sharpes = [dsr_rep["trials"][n]["sr"] for n in sorted(dsr_rep["trials"].keys())]
-            sr_thresh_eff = expected_max_sharpe(sharpes, float(effective_trials))
-            dsr_eff = probabilistic_sharpe_ratio(target_moments, sr_thresh_eff)
-        else:
-            sr_thresh_eff = dsr_rep["sr_threshold_effective"]
-            dsr_eff = (
-                probabilistic_sharpe_ratio(target_moments, sr_thresh_eff)
-                if sel_arm in trials and sel_arm != dsr_rep["best_trial"]
-                else dsr_rep["dsr_effective"]
-            )
+        # Even an exploratory report scores its displayed series, never an unrelated winner.
+        assert moments is not None
+        dsr_raw_val = probabilistic_sharpe_ratio(moments, dsr_rep["sr_threshold_raw"])
+        sr_thresh_eff = dsr_rep["sr_threshold_effective"]
+        if float(effective_trials) > float(base_trials):
+            sharpes = [dsr_rep["trials"][n]["sr"] for n in sorted(dsr_rep["trials"])]
+            t_trials_obs = len(next(iter(trials.values())))
+            sr_thresh_eff = expected_max_sharpe(sharpes, float(effective_trials), n_obs=t_trials_obs)
+        dsr_eff = probabilistic_sharpe_ratio(moments, sr_thresh_eff)
         dsr_section = {
             "source": "computed_from_trials",
             "best_trial": dsr_rep["best_trial"],
-            "selected_arm": sel_arm or dsr_rep["best_trial"],
+            "selected_arm": binding["selected_arm"],
             "num_trials_raw": dsr_rep["num_trials_raw"],
-            "effective_independent_trials": float(effective_trials),
+            "effective_independent_trials": float(base_trials),
             "dsr_effective_trials": effective_trials,
             "m_cum_env_applied": env_mcum,
             "sr_threshold_raw": dsr_rep["sr_threshold_raw"],
@@ -872,7 +953,7 @@ def generate_tearsheet(
         dsr_section = {
             "source": "single_trial_fallback",
             "num_trials_raw": 1,
-            "effective_independent_trials": eff_f,
+            "effective_independent_trials": 1.0,
             "dsr_effective_trials": effective_trials,
             "m_cum_env_applied": env_mcum,
             "sr_threshold_effective": sr_thresh_eff,
@@ -901,7 +982,8 @@ def generate_tearsheet(
     tearsheet = {
         "schema": "alephtx_quant_tearsheet_v1",
         "track_badge": resolve_track_badge(payload, track_override=track),
-        "selected_arm": extracted["selected_arm"],
+        "selected_arm": binding["selected_arm"],
+        "selection_binding": binding,
         "split_role": split_role,
         "decision_unit": decision_unit,
         "coverage_sufficient_10h": coverage["coverage_sufficient_10h"],
@@ -1024,6 +1106,23 @@ def _render_line_svg(
     )
 
 
+def _review_lines(tearsheet: Mapping[str, Any]) -> list[str]:
+    """Keep the runner's review decision distinct from both statistical and breaker verdicts."""
+    lines = []
+    if tearsheet.get("research_review"):
+        lines.append(f"Research review: {tearsheet['research_review']}")
+    if tearsheet.get("live_authorized") is False:
+        lines.append("Live authorization: NO")
+    accounting = tearsheet.get("trial_accounting")
+    if isinstance(accounting, Mapping):
+        parts = [str(accounting["source"])] if "source" in accounting else []
+        for key, label in (("new_trials", "new"), ("cumulative_trials", "cumulative")):
+            if key in accounting:
+                parts.append(f"{label}={accounting[key]}")
+        lines.append(f"Trial accounting: {', '.join(parts)}")
+    return lines
+
+
 def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
     """Render a zero-CDN self-contained single-file HTML institutional tearsheet."""
     badge = tearsheet["track_badge"]
@@ -1054,13 +1153,14 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
 
     dsr_raw_val = dsr.get("dsr_raw")
     dsr_eff_val = dsr.get("dsr_effective")
-    if dsr_raw_val is None and isinstance(dsr.get("payload"), Mapping):
+    if dsr_raw_val is None and dsr.get("source") != "precomputed_input" and isinstance(dsr.get("payload"), Mapping):
         first_cohort = next(iter(dsr["payload"].values()), None)
         if isinstance(first_cohort, Mapping):
             dsr_raw_val = first_cohort.get("dsr_raw")
             dsr_eff_val = first_cohort.get("dsr_effective")
 
     stat_rows = [
+        ("Selection binding", (tearsheet.get("selection_binding") or {}).get("status", "UNBOUND")),
         ("Windows", str(tearsheet["window_count"])),
         ("Total Net Cash (USD)", _fmt_num(risk.get("total_pnl_usd"), 2, "$")),
         ("Mean Net / Window", _fmt_num(risk.get("mean_pnl_usd"), 2, "$")),
@@ -1190,6 +1290,8 @@ def render_tearsheet_html(tearsheet: Mapping[str, Any]) -> str:
         admission += f" · Statistical verdict: {html.escape(verdict)}"
     else:
         admission += " (statistical screen only, no candidate decision)"
+    for line in _review_lines(tearsheet):
+        admission += f" · {html.escape(line)}"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1332,10 +1434,6 @@ def _evaluate_tearsheet_verdict(tearsheet: Mapping[str, Any]) -> tuple[str, list
     breaker = tearsheet.get("breaker") or {}
 
     dsr_eff_val = _finite_float(dsr.get("dsr_effective"))
-    if dsr_eff_val is None and isinstance(dsr.get("payload"), Mapping):
-        first_cohort = next(iter(dsr["payload"].values()), None)
-        if isinstance(first_cohort, Mapping):
-            dsr_eff_val = _finite_float(first_cohort.get("dsr_effective"))
 
     n_windows = int(tearsheet.get("window_count") or 0)
     total_pnl = _finite_float(risk.get("total_pnl_usd"), 0.0) or 0.0
@@ -1349,6 +1447,10 @@ def _evaluate_tearsheet_verdict(tearsheet: Mapping[str, Any]) -> tuple[str, list
         verdict = "BREAKER_KILLED"
         reasons.append(f"Adversarial breaker failed with verdict={brk_verdict}.")
         return verdict, reasons
+
+    binding = tearsheet.get("selection_binding") or {}
+    if binding.get("status") not in ("BOUND", "SINGLE") or dsr.get("source") == "precomputed_input":
+        return "DIAGNOSTIC_ONLY", [f"Unbound trial selection ({binding.get('reason', 'missing_binding')})."]
 
     checks_ok = True
     if not cov_ok:
@@ -1402,7 +1504,8 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
     cb = tearsheet.get("cost_breakeven") or {}
     breaker = tearsheet.get("breaker") or {}
 
-    first_cohort = next(iter(dsr["payload"].values()), None) if isinstance(dsr.get("payload"), Mapping) else None
+    legacy = dsr.get("payload") if dsr.get("source") != "precomputed_input" else None
+    first_cohort = next(iter(legacy.values()), None) if isinstance(legacy, Mapping) else None
     cohort_dsr = first_cohort if isinstance(first_cohort, Mapping) else {}
     dsr_eff_val = _finite_float(dsr.get("dsr_effective"))
     if dsr_eff_val is None:
@@ -1442,7 +1545,9 @@ def format_tearsheet_summary(tearsheet: Mapping[str, Any]) -> str:
 
     lines = [
         *decision,
+        *_review_lines(tearsheet),
         f"Statistical Verdict: {verdict}",
+        f"Selection binding: {(tearsheet.get('selection_binding') or {}).get('status', 'UNBOUND')}",
         f"Track / Arm:      {badge.get('label', 'UNSPECIFIED')} | {tearsheet.get('selected_arm') or 'default'}",
         f"Decision unit:    {tearsheet.get('decision_unit')} ({n_windows} windows)",
         f"Net PnL / Mean:   {_fmt_num(total_pnl, 2, '$')} / {mean_s} per win (win rate {win_s})",
@@ -1491,9 +1596,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    payload = json.loads(args.input.read_text(encoding="utf-8"))
-    markout_payload = json.loads(args.markout.read_text(encoding="utf-8")) if args.markout else None
-    breaker_payload = json.loads(args.breaker.read_text(encoding="utf-8")) if args.breaker else None
+    def load(path: Path) -> Any:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+
+    payload = load(args.input)
+    markout_payload = load(args.markout) if args.markout else None
+    breaker_payload = load(args.breaker) if args.breaker else None
 
     ts = generate_tearsheet(
         payload,

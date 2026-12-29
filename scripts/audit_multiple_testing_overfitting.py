@@ -162,13 +162,24 @@ def effective_num_trials(trials_matrix):
     return max(1.0, (m * m) / max(frob_sq, 1.0))
 
 
-def expected_max_sharpe(trial_sharpes, n_trials):
-    """Expected maximum SR across N trials with cross-trial variance V[SR_k]."""
+def expected_max_sharpe(trial_sharpes, n_trials, *, n_obs=None, min_var_sr=None):
+    """Expected maximum SR across N trials with cross-trial variance V[SR_k].
+
+    When `n_obs` (>= 2) is provided, applies the null sampling variance floor
+    `1 / (n_obs - 1)` so clustered noisy trials cannot collapse `V[SR_k] -> 0`
+    and zero out the Deflated Sharpe hurdle.
+    """
     m = len(trial_sharpes)
     if n_trials <= 1.0 or m < 2:
         return 0.0
     mean_sr = sum(trial_sharpes) / m
     var_sr = sum((s - mean_sr) ** 2 for s in trial_sharpes) / max(m - 1, 1)
+    floor = 0.0
+    if n_obs is not None and int(n_obs) >= 2:
+        floor = max(floor, 1.0 / (int(n_obs) - 1))
+    if min_var_sr is not None and float(min_var_sr) > 0.0:
+        floor = max(floor, float(min_var_sr))
+    var_sr = max(var_sr, floor)
     if var_sr <= 0.0:
         return 0.0
     z1 = norm_ppf(1.0 - 1.0 / n_trials)
@@ -199,12 +210,13 @@ def deflated_sharpe_report(trial_dict, *, m_cum=None, hypothesis_families=1):
     m_raw = len(names)
     n_eff = effective_num_trials(matrix)
 
-    sr_thresh_raw = expected_max_sharpe(sharpes, float(m_raw))
-    sr_thresh_eff = expected_max_sharpe(sharpes, n_eff)
+    t_obs = len(matrix[0])
+    sr_thresh_raw = expected_max_sharpe(sharpes, float(m_raw), n_obs=t_obs)
+    sr_thresh_eff = expected_max_sharpe(sharpes, n_eff, n_obs=t_obs)
 
     report = {
         "best_trial": best_name,
-        "windows": len(matrix[0]),
+        "windows": t_obs,
         "num_trials_raw": m_raw,
         "effective_independent_trials": n_eff,
         "best_trial_moments": best_mom,
@@ -218,7 +230,7 @@ def deflated_sharpe_report(trial_dict, *, m_cum=None, hypothesis_families=1):
         m_cum_val = int(m_cum)
         fam_val = max(1, int(hypothesis_families))
         m_eff_floored = max(float(n_eff), 0.25 * float(m_cum_val), float(fam_val))
-        sr_thresh_floored = expected_max_sharpe(sharpes, m_eff_floored)
+        sr_thresh_floored = expected_max_sharpe(sharpes, m_eff_floored, n_obs=t_obs)
         report.update({
             "m_cum": m_cum_val,
             "hypothesis_families": fam_val,

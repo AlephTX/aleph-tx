@@ -22,22 +22,25 @@ from typing import Any
 ENV_ALLOW_VAR = "ALEPH_ALLOW_SEALED_EVAL"
 BLOCK_EXIT_CODE = 2
 
-_SEALED_WINDOW_RE = re.compile(r"(?<![a-z0-9])w4[123](?![a-z0-9])", re.IGNORECASE)
-_EXPLICIT_NON_SEALED_WINDOW_RE = re.compile(
-    r"(?<![a-z0-9])w(?:0[1-9]|[123][0-9]|40)(?![a-z0-9])",
+_SEALED_WINDOW_RE = re.compile(
+    r"(?:^|(?<![a-z0-9])|(?<=[a-z])(?=[A-Z]))(?:w|window[_-]?|win[_-]?)0*4[123](?![0-9])",
     re.IGNORECASE,
 )
-_SEALED_WILDCARD_RE = re.compile(r"(?:w4[*?\[].*|tokyo-(?:crypto|rwa|bulk)-w4[*?\[])", re.IGNORECASE)
+_EXPLICIT_NON_SEALED_WINDOW_RE = re.compile(
+    r"(?<![a-z0-9])w0*(?:[1-9]|[123][0-9]|40|4[4-9]|[5-9][0-9])(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_SEALED_WILDCARD_RE = re.compile(r"(?:w0*4[*?\[].*|tokyo-(?:crypto|rwa|bulk)-w0*4[*?\[])", re.IGNORECASE)
 _MARKET_EXT_RE = re.compile(
     r"\.(?:parquet|ndjson(?:\.(?:gz|zst|bz2|xz))?|parquet\.tar|tar(?:\.(?:gz|zst))?|duckdb|sqlite3?|db|zst|gz)$",
     re.IGNORECASE,
 )
 _MARKET_DIR_RE = re.compile(
-    r"(?:^|[/\\])(?:10_bronze_raw|20_silver_normalized|tokyo_holdout_vault|"
+    r"(?:^|[/\\])(?:10_bronze_raw|20_silver_normalized|tokyo_holdout_vault|sealed_holdout|"
     r"bbo_quotes|public_trades|funding_and_ctx|feed_lifecycle|parquet|bronze|silver)(?:[/\\]|$)|campaign_id=",
     re.IGNORECASE,
 )
-_VAULT_DIR_RE = re.compile(r"tokyo_holdout_vault", re.IGNORECASE)
+_VAULT_DIR_RE = re.compile(r"(?:tokyo_holdout_vault|deploy[/\\]sealed_holdout)", re.IGNORECASE)
 _CAMPAIGN_DATA_PREFIX_RE = re.compile(r"tokyo-(?:crypto|rwa|bulk)-", re.IGNORECASE)
 _SAFE_CODE_OR_DOC_EXT_RE = re.compile(
     r"\.(?:md|rst|txt|py|rs|go|ts|tsx|js|toml|ya?ml|sh)$",
@@ -61,7 +64,7 @@ _DIR_ENUM_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 _LAKEHOUSE_SCAN_GLOB_RE = re.compile(
-    r"(?:10_bronze_raw|20_silver_normalized|tokyo_holdout_vault)[^'\"\s]*[*?\[]",
+    r"(?:10_bronze_raw|20_silver_normalized|tokyo_holdout_vault|deploy[/\\]sealed_holdout)[^'\"\s]*[*?\[]",
     re.IGNORECASE,
 )
 

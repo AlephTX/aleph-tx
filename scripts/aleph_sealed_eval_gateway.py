@@ -358,6 +358,68 @@ def _verify_manifest_evaluator_sha256(
         )
 
 
+def _verify_cross_venue_manifest(
+    manifest_obj: dict[str, Any],
+    resolved_manifest: Path,
+    *,
+    prereg_root: Path,
+    config_roots: Sequence[Path],
+    tape_roots: Sequence[Path],
+    reject_writable_roots: Sequence[Path],
+    require_hashes: bool,
+) -> None:
+    """Enforce root containment and SHA-256 verification for cross_venue manifest file refs."""
+    combined_roots = tuple(dict.fromkeys([*config_roots, *tape_roots]))
+
+    def _walk(node: Any, prefix: str) -> None:
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{prefix}[{idx}]")
+            return
+        if not isinstance(node, dict):
+            return
+        for key, val in node.items():
+            label = f"{prefix}.{key}"
+            if isinstance(val, (dict, list)):
+                _walk(val, label)
+                continue
+            if not isinstance(val, str):
+                continue
+            key_lower = key.lower()
+            is_path_field = key_lower == "path" or key_lower.endswith("_path")
+            if not is_path_field:
+                continue
+            if "tape" in key_lower or "input" in key_lower or "data" in key_lower or "capture" in key_lower:
+                roots = tape_roots
+                no_write: Sequence[Path] = ()
+                sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
+            elif "config" in key_lower:
+                roots = config_roots
+                no_write = reject_writable_roots
+                sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
+            else:
+                roots = combined_roots
+                no_write = reject_writable_roots
+                sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
+            resolved = _resolve_allowed_file(
+                val,
+                roots,
+                base_dir=prereg_root,
+                label=label,
+                reject_writable_roots=no_write,
+            )
+            if sha_key in node or require_hashes:
+                expected_sha = _require_hex64_field(node, sha_key, label=prefix)
+                actual_sha = _sha256_file(resolved)
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"{prefix} {sha_key} mismatch for {resolved_manifest}: "
+                        f"expected={expected_sha} actual={actual_sha}"
+                    )
+
+    _walk(manifest_obj, "manifest")
+
+
 def _parse_shadow_manifest(
     manifest_obj: dict[str, Any],
     resolved_manifest: Path,
@@ -1580,6 +1642,16 @@ def run_blind_eval_gateway(
                         eval_bin,
                         require_evaluator_sha256=production_mode,
                     )
+                    if evaluator == "cross_venue":
+                        _verify_cross_venue_manifest(
+                            manifest_obj,
+                            resolved_manifest,
+                            prereg_root=prereg_root,
+                            config_roots=cfg_roots,
+                            tape_roots=tape_roots,
+                            reject_writable_roots=reject_writable,
+                            require_hashes=production_mode,
+                        )
             cmd = [*base_cmd, str(resolved_manifest)]
     else:
         cmd = list(eval_command)

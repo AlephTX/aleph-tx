@@ -114,6 +114,19 @@ def _quotient_check(spec: dict, price: Decimal, qty: Decimal, total: Decimal, co
         counts[spec["venue"] + "_receipt_matches_integer_quotient"] += 1
 
 
+def _display_price_quantum(price: Decimal, spec: dict, arcus: bool) -> Decimal:
+    """Tightest display/grid price unit that could explain non-representable VWAP rounding."""
+    exp = price.as_tuple().exponent
+    q_disp = Decimal(1).scaleb(min(0, exp)) if isinstance(exp, int) else Decimal(1)
+    if "tick_size" in spec:
+        q_disp = max(q_disp, amount(spec["tick_size"], positive=True))
+    if not arcus and "sz_decimals" in spec:
+        d = natural(spec["sz_decimals"], zero=True)
+        require(d <= 6, "invalid_sz_decimals")
+        q_disp = max(q_disp, Decimal(1).scaleb(-(6 - d)))
+    return q_disp
+
+
 def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Decimal, Decimal, dict, dict | None]:
     arcus = a["venue"] == "arcus"
     compare = any("matches" in r for r in _rows(a, "fills"))
@@ -211,13 +224,21 @@ def _fills(a: dict, markets: dict, counts: Counter, gaps: set[str]) -> tuple[Dec
         difference = price * order.filled - notionals[oid]
         if difference:
             # Multiple distinct prices can produce a non-representable average.
-            # Never treat a plausible display price as proof or round cash to it.
+            # Never treat a plausible display price as proof or round cash to it,
+            # and reject discrepancies exceeding one display/grid price quantum.
             lo, hi = ranges[oid]
-            require(order.source == "direct" and lo < hi and lo <= price <= hi, "unverified_vwap")
+            spec = markets[market][0]
+            q_disp = _display_price_quantum(price, spec, arcus)
+            require(
+                order.source == "direct"
+                and lo < hi
+                and lo <= price <= hi
+                and abs(difference) <= q_disp * order.filled,
+                "unverified_vwap",
+            )
             gaps.add("unverified_vwap")
             _difference(counts, a["venue"], "vwap_notional", difference)
             counts["multi_price_vwap_conflicts"] += 1
-            spec = markets[market][0]
             if not arcus and "sz_decimals" in spec:
                 _quotient_check(spec, price, order.filled, notionals[oid], counts)
             continue

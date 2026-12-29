@@ -114,7 +114,8 @@ class LakehouseCoverageTests(unittest.TestCase):
             )
             self.assertEqual(by_key[("w35", "arcus", "public_trades")]["status"], "degraded")
             self.assertEqual(by_key[("w35", "entropy", "funding_and_ctx")]["status"], "missing")
-            self.assertEqual(by_key[("w36", "lighter", "bbo_quotes")]["status"], "healthy")
+            self.assertEqual(by_key[("w36", "lighter", "bbo_quotes")]["status"], "missing")
+            self.assertEqual(by_key[("w36", "lighter", "bbo_quotes")]["coverage_pct"], 0.0)
             self.assertEqual(by_key[("w36", "lighter", "bbo_quotes")]["gap_count"], 1)
             self.assertEqual(by_key[("w36", "lighter", "public_trades")]["row_count"], 1200)
             self.assertEqual(by_key[("w36", "arcus", "funding_and_ctx")]["row_count"], 240)
@@ -143,6 +144,104 @@ class LakehouseCoverageTests(unittest.TestCase):
             written = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(written["scope"], "selection_dev_only")
             self.assertEqual(len(written["rows"]), 6)
+
+    def test_disconnect_only_bronze_cannot_claim_quote_coverage(self) -> None:
+        from quant_lakehouse import seal_bronze_capture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            capture = root / "synthetic.ndjson"
+            with capture.open("w", encoding="utf-8") as f:
+                for source, event, offset in (
+                    ("hyperliquid", "connected", 0),
+                    ("hyperliquid", "disconnect", 50),
+                    ("collector", "end", 36_300_001),
+                ):
+                    ms = 1_800_000_000_000 + offset
+                    row = dict(source=source, event=event, received_at_ms=ms, available_at_ms=ms)
+                    f.write(json.dumps(row) + "\n")
+            dev = root / "selection_dev"
+            dev.mkdir()
+            manifest = seal_bronze_capture(
+                capture,
+                campaign_id="synthetic-stale",
+                collector_region="local",
+                split_role="selection_dev",
+                manifest_out=dev / "stale.json",
+            )
+            self.assertGreater(manifest["span_ms"], TEN_HOUR_MS)
+            (result,) = build_dev_coverage_summary(root)["rows"]
+            self.assertEqual(result["stream"], "bbo_quotes")
+            self.assertEqual(result["row_count"], 2)  # Raw records include connect and disconnect.
+            self.assertEqual(result["gap_count"], 1)
+            self.assertEqual(result["coverage_pct"], 0.0)
+            self.assertEqual(result["status"], "missing")
+
+    def test_only_measured_per_stream_evidence_can_be_healthy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = root / "selection_dev"
+            dev.mkdir()
+            # Good global metrics must not substitute for missing stream observations.
+            common = dict(
+                split_role="selection_dev",
+                window="w35",
+                span_ms=TEN_HOUR_MS,
+                last_available_ms=TEN_HOUR_MS,
+                coverage_pct=100,
+                gap_count=2,
+                max_gap_ms=50,
+                venue="lighter",
+            )
+            measured = dict(rows=90, coverage_pct=99.5, gap_count=1, max_gap_ms=500, status="healthy")
+            for fmt in ("streams", "tables"):
+                for patch, expected in (
+                    ({}, "healthy"),
+                    (dict(rows=0), "missing"),
+                    (dict(messages=0), "missing"),
+                    (dict(coverage_pct=None), "missing"),
+                    (dict(coverage_pct=101), "missing"),
+                    (dict(coverage_pct=98.999), "degraded"),
+                    (dict(coverage_pct=0), "missing"),
+                    (dict(gap_count=None), "missing"),
+                    (dict(gap_count=0, max_gap_ms=0), "healthy"),
+                    (dict(max_gap_ms=None), "missing"),
+                    (dict(max_gap_ms=-1), "missing"),
+                    (dict(max_gap_ms=0), "missing"),
+                    (dict(max_gap_ms=60_000), "healthy"),
+                    (dict(max_gap_ms=60_001), "degraded"),
+                    (dict(unrecovered_disconnects=1), "missing"),
+                    (dict(last_available_ms=TEN_HOUR_MS - 90_000), "degraded"),
+                    (dict(status="degraded"), "degraded"),
+                    (dict(status="missing"), "missing"),
+                ):
+                    with self.subTest(fmt=fmt, patch=patch):
+                        item = {k: v for k, v in (measured | patch).items() if v is not None}
+                        content = (
+                            [dict(venue="lighter", stream="bbo_quotes", **item)]
+                            if fmt == "streams"
+                            else {"bbo_quotes": item}
+                        )
+                        (dev / "stream.json").write_text(json.dumps({**common, fmt: content}), encoding="utf-8")
+                        (record,) = build_dev_coverage_summary(root)["rows"]
+                        self.assertEqual(record["status"], expected)
+                        if "last_available_ms" in item:
+                            self.assertEqual(record["max_gap_ms"], 90_000)
+                        for key in ("gap_count", "max_gap_ms"):
+                            if key not in item:
+                                self.assertEqual(record[key], common[key])
+                        if "coverage_pct" not in item or not item["rows"] or item.get("messages") == 0:
+                            self.assertEqual(record["coverage_pct"], 0.0)
+
+            # A count-only source cannot be upgraded by another manifest for that key.
+            (dev / "raw.json").write_text(
+                json.dumps(dict(common, stream_record_counts={"lighter:core:lighter": 200})), encoding="utf-8"
+            )
+            (dev / "stream.json").write_text(
+                json.dumps(dict(common, tables={"bbo_quotes": measured})), encoding="utf-8"
+            )
+            (merged,) = build_dev_coverage_summary(root)["rows"]
+            self.assertEqual((merged["status"], merged["coverage_pct"], merged["row_count"]), ("missing", 0.0, 290))
 
     def test_security_planted_holdout_sealed_and_w41_manifests_are_never_read_or_emitted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -116,6 +116,27 @@ class GuardSealedHoldoutBypassTests(unittest.TestCase):
         )
         self.assertTrue(ok_w39_ls)
 
+        ok_w44_ls, _ = HOLDOUT_HOOK.evaluate_hook_payload(
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls -la /lakehouse/20_silver_normalized/w44"},
+            },
+            env={},
+        )
+        self.assertTrue(ok_w44_ls)
+
+    def test_blocks_zero_padded_camel_window_aliases_and_deploy_sealed_holdout(self) -> None:
+        blocked_payloads = [
+            {"tool_name": "Read", "tool_input": {"file_path": "/lakehouse/10_bronze_raw/tokyo-rwa-w041.ndjson.gz"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/lakehouse/20_silver_normalized/window_42/bbo.parquet"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/lakehouse/20_silver_normalized/myWindow43.parquet"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "deploy/sealed_holdout/tape.jsonl"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cat deploy/sealed_holdout/w41.json"}},
+        ]
+        for payload in blocked_payloads:
+            allowed, _ = HOLDOUT_HOOK.evaluate_hook_payload(payload, env={})
+            self.assertFalse(allowed, f"expected sealed alias blocked: {payload}")
+
 
 class GuardSecretsAndLiveTests(unittest.TestCase):
     def test_blocks_env_reads_live_commands_and_unsafe_git_add(self) -> None:
@@ -127,6 +148,17 @@ class GuardSecretsAndLiveTests(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "git add AGENT_HANDOFF.md"}},
             {"tool_name": "Bash", "tool_input": {"command": "git add -A"}},
             {"tool_name": "Bash", "tool_input": {"command": "rm -rf target/"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/home/user/.config/rclone/rclone.conf"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/cert.p12"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/vault.kdbx"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/wallet_main.json"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/rclone/rclone.conf"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cargo run --bin entropy_lighter_basis -- --canary"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cargo run --bin pair_basis -- --portfolio-canary"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cargo run --bin entropy_lighter_basis -- --flatten-once"}},
+            {"tool_name": "Bash", "tool_input": {"command": "sudo systemctl restart aleph-tx-trader.service"}},
+            {"tool_name": "Bash", "tool_input": {"command": "git commit -am 'wip'"}},
+            {"tool_name": "Bash", "tool_input": {"command": "git commit --all -m 'wip'"}},
         ]
         for payload in bad_payloads:
             allowed, _ = SECRETS_HOOK.evaluate_hook_payload(payload)
@@ -137,6 +169,12 @@ class GuardSecretsAndLiveTests(unittest.TestCase):
             {"tool_name": "Read", "tool_input": {"file_path": ".env.example"}},
             {"tool_name": "Bash", "tool_input": {"command": "make fmt-check && make check && make test"}},
             {"tool_name": "Bash", "tool_input": {"command": "make trade MODE=check CONFIG=config.example.toml"}},
+            {
+                "tool_name": "Bash",
+                "tool_input": {
+                    "command": "cargo run --bin entropy_lighter_basis -- --canary-preflight"
+                },
+            },
         ]
         for payload in good_payloads:
             allowed, reason = SECRETS_HOOK.evaluate_hook_payload(payload)
@@ -2105,6 +2143,114 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(list(v_sid["by_symbol"].keys()), ["sid:42"])
             self.assertEqual(v_sid["breaker"]["attacks"]["attack_1_loso"]["metrics"]["symbol_count"], 1)
             self.assertEqual(v_sid["breaker"]["attacks"]["attack_1_loso"]["status"], "NOT_EVALUATED")
+
+    def test_cross_venue_manifest_enforces_root_containment_and_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prereg_dir = root / "prereg"
+            vault_dir = root / "vault"
+            outside_dir = root / "outside"
+            runs_root = root / "runs"
+            for d in (prereg_dir, vault_dir, outside_dir):
+                d.mkdir()
+            ledger = root / "ledger.jsonl"
+            release_json = root / "release.json"
+            fake_eval = root / "fake_cross_venue"
+            fake_eval.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_eval.chmod(0o755)
+            fake_eval_sha = hashlib.sha256(fake_eval.read_bytes()).hexdigest()
+            release_json.write_text(
+                json.dumps({
+                    "id": "rel-cv-1",
+                    "source_sha256": "a" * 64,
+                    "base_commit": "1234567",
+                }),
+                encoding="utf-8",
+            )
+            tape = vault_dir / "w41.jsonl"
+            tape.write_text('{"now_ms":1000}\n', encoding="utf-8")
+            tape_sha = hashlib.sha256(tape.read_bytes()).hexdigest()
+            outside_file = outside_dir / "secret.jsonl"
+            outside_file.write_text("leaked\n", encoding="utf-8")
+            outside_sha = hashlib.sha256(outside_file.read_bytes()).hexdigest()
+            cfg = prereg_dir / "cfg.toml"
+            cfg.write_text("capital_usd = 500.0\n", encoding="utf-8")
+            cfg.chmod(0o644)
+            cfg_sha = hashlib.sha256(cfg.read_bytes()).hexdigest()
+
+            def _h(p: Path) -> str:
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+
+            # 1. Escaping tape_path must be rejected before spawning evaluator.
+            m_escape = prereg_dir / "cv_escape.json"
+            m_escape.write_text(json.dumps({
+                "evaluator_sha256": fake_eval_sha,
+                "min_m_cum_trials": 100,
+                "legs": [{"tape_path": str(outside_file), "tape_sha256": outside_sha}],
+            }), encoding="utf-8")
+            m_escape.chmod(0o644)
+            with mock.patch.dict("aleph_sealed_eval_gateway.ALLOWED_EVALUATORS", {"cross_venue": (str(fake_eval),)}):
+                with self.assertRaisesRegex(ValueError, "escapes allowed roots"):
+                    run_blind_eval_gateway(
+                        prereg_manifest=Path(m_escape.name),
+                        expected_manifest_sha256=_h(m_escape),
+                        evaluator="cross_venue",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
+
+            # 2. Mismatched tape_sha256 must be rejected.
+            m_bad_sha = prereg_dir / "cv_bad_sha.json"
+            m_bad_sha.write_text(json.dumps({
+                "evaluator_sha256": fake_eval_sha,
+                "min_m_cum_trials": 100,
+                "legs": [{"tape_path": str(tape), "tape_sha256": "0" * 64}],
+            }), encoding="utf-8")
+            m_bad_sha.chmod(0o644)
+            with mock.patch.dict("aleph_sealed_eval_gateway.ALLOWED_EVALUATORS", {"cross_venue": (str(fake_eval),)}):
+                with self.assertRaisesRegex(ValueError, "tape_sha256 mismatch"):
+                    run_blind_eval_gateway(
+                        prereg_manifest=Path(m_bad_sha.name),
+                        expected_manifest_sha256=_h(m_bad_sha),
+                        evaluator="cross_venue",
+                        ledger_path=ledger,
+                        runs_root=runs_root,
+                        release_json_path=release_json,
+                        prereg_dir=prereg_dir,
+                        allowed_data_roots=[vault_dir],
+                    )
+
+            # 3. Valid contained tape_path + config_path + exact SHA-256 succeeds.
+            m_ok = prereg_dir / "cv_ok.json"
+            m_ok.write_text(json.dumps({
+                "evaluator_sha256": fake_eval_sha,
+                "min_m_cum_trials": 100,
+                "config_path": cfg.name,
+                "config_sha256": cfg_sha,
+                "legs": [{"tape_path": str(tape), "tape_sha256": tape_sha}],
+            }), encoding="utf-8")
+            m_ok.chmod(0o644)
+            with (
+                mock.patch.dict("aleph_sealed_eval_gateway.ALLOWED_EVALUATORS", {"cross_venue": (str(fake_eval),)}),
+                mock.patch(
+                    "aleph_sealed_eval_gateway.subprocess.run",
+                    return_value=subprocess.CompletedProcess([str(fake_eval)], 0, stdout='{"ok": true}', stderr=""),
+                ),
+            ):
+                res = run_blind_eval_gateway(
+                    prereg_manifest=Path(m_ok.name),
+                    expected_manifest_sha256=_h(m_ok),
+                    evaluator="cross_venue",
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    release_json_path=release_json,
+                    prereg_dir=prereg_dir,
+                    allowed_data_roots=[vault_dir],
+                )
+            self.assertEqual(res["returncode"], 0)
 
 
 if __name__ == "__main__":

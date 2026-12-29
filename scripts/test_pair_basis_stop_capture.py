@@ -13,26 +13,91 @@ from test_pair_basis_stop_capacity import synthetic
 STOP = 2 * WINDOW_NS
 
 
-def capture() -> dict:
+def capture(*, separate_stops: bool = False) -> dict:
     data = synthetic()
-    for trial in data["trials"].values():
+    for index, trial in enumerate(data["trials"].values()):
         # Use the real capture API with a controlled clock and independent streams.
-        clock = [STOP - WINDOW_NS]
+        stop = STOP + index * 2 * WINDOW_NS if separate_stops else STOP
+        clock = [stop - WINDOW_NS]
         streams = [AttemptRecorder(i, clock=lambda c=clock: c[0]) for i in range(2)]
         for raw in trial.pop("attempts"):
-            clock[0] = STOP + raw.pop("offset_ms") * NS_PER_MS
+            clock[0] = stop + raw.pop("offset_ms") * NS_PER_MS
             source = int(raw["kind"] == "external")
             streams[source].record(**raw)
-        clock[0] = STOP + trial.pop("verification_finished_ms") * NS_PER_MS
+        clock[0] = stop + trial.pop("verification_finished_ms") * NS_PER_MS
         del trial["attempts_complete"], trial["shared_ip_complete"]
         summary = dict(trial)
         trial.clear()
-        trial.update(stop_ns=STOP, verified_ns=clock[0], streams=[s.finish() for s in streams],
+        trial.update(stop_ns=stop, verified_ns=clock[0], streams=[s.finish() for s in streams],
                      summary=summary, same_clock_verified=True, roster_verified=True)
     return dict(schema="pair_basis_stop_capture_v1", sources=[0, 1], origin="exercise", trials=data["trials"])
 
 
 class CaptureTests(unittest.TestCase):
+    def test_observed_requires_exact_producer_lifecycles_including_idle_sources(self):
+        data = capture(separate_stops=True)
+        data["origin"] = "observed"
+        missing = audit_capture(data)
+        self.assertEqual(missing["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("lifecycle_unverified", missing["coverage_gaps"]["normal"])
+
+        # Include a declared idle source. JSON keys are strings, while the
+        # in-memory emitter can also supply integer source IDs.
+        data["sources"].append(2)
+        for trial in data["trials"].values():
+            stop = trial["stop_ns"]
+            trial["streams"].append(dict(source=2, start_ns=stop - WINDOW_NS, end_ns=trial["verified_ns"],
+                                         count=0, events=[]))
+            for row in trial["streams"][0]["events"]:
+                if row.get("leg") == "primary":
+                    row["terminal_proof_ms"] = (row["ns"] - stop) // NS_PER_MS
+            trial["lifecycle_proofs"] = {
+                str(stream["source"]): dict(producer_epoch=1, start_seq=1, end_seq=stream["count"],
+                                            clean_exit_verified=True, idle_confirmed=stream["count"] == 0)
+                for stream in trial["streams"]
+            }
+        result = audit_capture(data)
+        self.assertEqual(result["status"], "TRACES_CONSISTENT")
+        self.assertFalse(result["live_authorized"])
+        # Relative timelines and sequence numbers may repeat across stops.
+        # Changing an endpoint and the claimed epoch cannot separate reused writes.
+        reused = copy.deepcopy(data)
+        clone = copy.deepcopy(data["trials"]["normal"])
+        clone["verified_ns"] -= 1
+        clone["lifecycle_proofs"]["0"]["producer_epoch"] += 1
+        next(r for r in clone["streams"][0]["events"] if r.get("leg") == "primary")["fault"] = "timeout"
+        reused["trials"]["timeout"] = clone
+        result = audit_capture(reused)
+        self.assertEqual(result["status"], "INCOMPLETE_EVIDENCE")
+        self.assertEqual({k for k, v in result["coverage_gaps"].items() if "reused_observation" in v},
+                         {"normal", "timeout"})
+        # A zero summary counter cannot replace actual evidence on the leg.
+        no_proof = copy.deepcopy(data)
+        primary = next(row for row in no_proof["trials"]["normal"]["streams"][0]["events"]
+                       if row.get("leg") == "primary")
+        del primary["terminal_proof_ms"]
+        report = audit_capture(no_proof)
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+        self.assertIn("missing_primary_proof", report["coverage_gaps"]["normal"])
+        for name, change in (
+            ("missing_source", lambda p: p.pop("1")),
+            ("duplicate_alias", lambda p: p.update({0: p["0"]})),
+            ("boolean_alias", lambda p: p.update({False: p.pop("0")})),
+            ("extra_idle", lambda p: p.update({"3": p["2"]})),
+            ("active_claims_idle", lambda p: p["0"].update(idle_confirmed=True)),
+            ("idle_not_confirmed", lambda p: p["2"].pop("idle_confirmed")),
+            ("idle_forged_start", lambda p: p["2"].update(start_seq=7)),
+            ("bad_epoch", lambda p: p["1"].update(producer_epoch=0)),
+            ("lost_tail", lambda p: p["1"].update(end_seq=2)),
+            ("unclean_exit", lambda p: p["0"].update(clean_exit_verified=False)),
+        ):
+            with self.subTest(name=name):
+                altered = copy.deepcopy(data)
+                change(altered["trials"]["normal"]["lifecycle_proofs"])
+                report = audit_capture(altered)
+                self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                self.assertIn("lifecycle_unverified", report["coverage_gaps"]["normal"])
+
     def test_complete_exercise_is_not_measured_load(self):
         result = audit_capture(capture())
         self.assertEqual(result["status"], "EXERCISE_ONLY")

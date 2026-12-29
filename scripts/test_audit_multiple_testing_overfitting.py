@@ -312,6 +312,29 @@ class MultipleTestingOverfittingTest(unittest.TestCase):
         self.assertAlmostEqual(round(mintrl_ref), 273)
         self.assertAlmostEqual(expected_max_sharpe([0.0, 1.0], 50), 1.613, places=2)
 
+    def test_expected_max_sharpe_null_variance_floor_prevents_zero_hurdle_collapse(self):
+        # 20 trials with identical positive Sharpe (~0.10) have empirical Var(SR)=0.
+        # Legacy call without n_obs preserves backward compatibility (0.0), while
+        # providing n_obs=100 enforces the 1/(n_obs-1) sampling variance floor.
+        clustered = [0.10] * 20
+        self.assertEqual(expected_max_sharpe(clustered, 20.0), 0.0)
+        floored = expected_max_sharpe(clustered, 20.0, n_obs=100)
+        self.assertGreater(floored, 0.15)
+
+        rng = random.Random(123)
+        t = 100
+        base = [rng.gauss(0.0, 1.0) for _ in range(t)]
+        mu = sum(base) / t
+        sd = math.sqrt(sum((x - mu) ** 2 for x in base) / (t - 1))
+        # Build 12 distinct series with identical sample SR = 0.08.
+        trials = {}
+        for k in range(12):
+            shifted = base[k:] + base[:k]
+            trials[f"t_{k:02d}"] = [(x - mu) / sd + 0.08 for x in shifted]
+        rep = deflated_sharpe_report(trials)
+        self.assertGreater(rep["sr_threshold_raw"], 0.12)
+        self.assertLess(rep["dsr_raw"], 0.50)
+
 
 if __name__ == "__main__":
     unittest.main()

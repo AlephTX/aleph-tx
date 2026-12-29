@@ -36,6 +36,117 @@ ATTACKS = {
 QUEUES = {"zero_ahead", "visible_ahead"}
 ZERO = Decimal(0)
 BPS = Decimal(10_000)
+CASH_FIELDS = ("gross_cash_usd", "fees_usd", "funding_usd", "inventory_change_usd")
+RISK_FIELDS = (
+    "max_drawdown_usd",
+    "peak_net_exposure_usd",
+    "ending_open_notional_usd",
+    "longest_exposure_ms",
+    "longest_unpaired_ms",
+    "peak_gross_usd",
+)
+# Only structural and coverage diagnostics may accompany a request for corrections.
+# In particular, revealing whether a supplied estimate matched the measured delta
+# would let successive incomplete submissions probe the endpoint.
+REPAIR_REASONS = {
+    "breaker_binding_mismatch", "breaker_coverage", "breaker_missing_evidence", "contradictory_calendar",
+    "daily_coverage", "different_roots", "incomplete_cash", "incomplete_paired", "inconsistent_breaker",
+    "inconsistent_risk", "independent_recheck_missing_or_different", "insufficient_independent_blocks",
+    "insufficient_tail", "missing_attack", "missing_calendar", "missing_cash_components", "missing_continuous_replay",
+    "missing_safety_status", "missing_scenario", "missing_trace", "no_candidates", "no_observed_switch",
+    "not_final", "policy_mismatch", "portfolio_evidence", "right_censored", "unbound_replay", "unevaluated_attack",
+    "unregistered_slot", "unresolved_evidence", "unresolved_terminal", "unverified_market_data", "unverified_replay",
+    "window_mismatch",
+}
+
+
+def _incomplete(report: dict, gaps: set[str]) -> dict:
+    reasons = sorted(gaps & REPAIR_REASONS) or ["unresolved_evidence"]
+    return dict(report, status="INCOMPLETE_EVIDENCE", scenarios=[], reasons=reasons)
+
+
+def _risk_stopped(value: Any) -> bool:
+    """Scan explicit stop markers before trusting completeness or the shape of any sibling."""
+    if isinstance(value, dict):
+        if value.get("safety_incident") is True or "STOP_RISK" in (value.get("status"), value.get("verdict")):
+            return True
+        return any(_risk_stopped(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_risk_stopped(item) for item in value)
+    return False
+
+
+def _present(row: Any, fields: tuple[str, ...]) -> bool:
+    return isinstance(row, dict) and all(row.get(k) is not None for k in fields)
+
+
+def _portfolio_coverage(arm: dict, gaps: set[str]) -> None:
+    if arm.get("safety_incident") is not False:
+        gaps.add("missing_safety_status")
+    if any(
+        arm.get(k) is not True
+        for k in (
+            "causal_verified",
+            "coverage_complete",
+            "stateful_portfolio",
+            "fx_complete",
+            "funding_complete",
+            "all_costs_verified",
+            "risk_checks_complete",
+            "branch_trace_verified",
+        )
+    ):
+        gaps.add("portfolio_evidence")
+
+
+def _check_coverage(case: dict, m: dict, gaps: set[str]) -> None:
+    """Recognize repairable omissions explicitly. Execution faults must still propagate."""
+    pair = case.get("paired")
+    pair_fields = ("schema", "start_ms", "cutoff_ms", "tape_digest", "roots", "A", "B")
+    if not isinstance(pair, dict) or not _present(pair, pair_fields):
+        gaps.add("incomplete_paired")
+    else:
+        if pair["roots"] and (
+            pair.get("coverage_complete") is not True or pair.get("causal_replay_verified") is not True
+        ):
+            gaps.add("unverified_replay")
+        root_fields = (
+            "slot", "holding_segment", "regime", "route", "opened_ms", "decision_ms", "available_ms",
+            "calendar_covered", "state_digest", "equity", "eligible", "bypass", "timed_out", "qty",
+        )
+        outcome_fields = (
+            "root_digest", "planned_route", "actual_route", "leg1_attempts", "first_attempt_filled", "open_qty",
+            "open_notional_usd", "position_observed_ms", "valuation_ms", "terminal_complete", "wait_intervals_ms",
+        )
+        for name, fields in (("roots", root_fields), ("A", outcome_fields), ("B", outcome_fields)):
+            rows = pair[name]
+            if not isinstance(rows, list) or any(not _present(row, fields) for row in rows):
+                gaps.add("incomplete_paired")
+        if "incomplete_paired" not in gaps and not (len(pair["roots"]) == len(pair["A"]) == len(pair["B"])):
+            gaps.add("incomplete_paired")
+    for key in ("portfolio_A", "portfolio_B"):
+        arm = case.get(key)
+        if not isinstance(arm, dict) or not arm:
+            gaps.add("missing_continuous_replay")
+            continue
+        _portfolio_coverage(arm, gaps)
+        if not _present(arm, ("start_ms", "cutoff_ms", "tape_digest", "opening_equity_usd", "ending_equity_usd")):
+            gaps.add("portfolio_evidence")
+        if not _present(arm, CASH_FIELDS):
+            gaps.add("missing_cash_components")
+        if not _present(arm, RISK_FIELDS):
+            gaps.add("inconsistent_risk")
+        days = arm.get("days")
+        if not isinstance(days, list) or len(days) * DAY_MS != m["cutoff_ms"] - m["start_ms"]:
+            gaps.add("daily_coverage")
+            continue
+        for row in days:
+            if not _present(row, ("day_ms", "net_usd", "by_slot")) or not isinstance(row["by_slot"], dict):
+                gaps.add("daily_coverage")
+            elif row["by_slot"].keys() != m["slot_map"].keys():
+                gaps.add("unregistered_slot")
+            elif None in row["by_slot"].values():
+                gaps.add("daily_coverage")
 
 
 def _windows(rows: list) -> set[str]:
@@ -137,6 +248,15 @@ def _breaker(report: Any, m: dict, tape: str, case: dict, gaps: set[str], reject
     if not isinstance(summary, dict):
         gaps.add("inconsistent_breaker")
         return
+    for level in (report, summary):
+        if (
+            level.get("complete", True) is not True
+            or level.get("status", "COMPLETE") not in ("COMPLETE", "SURVIVED", "BREAKER_KILLED")
+            or level.get("safety_incident", False) is not False
+            or level.get("synthetic", False) is not False
+            or level.get("gaps", []) != []
+        ):
+            gaps.add("inconsistent_breaker")
     try:
         breaker_windows = _windows(report.get("windows"))  # type: ignore[arg-type]
         tapes = report.get("window_tapes", {})
@@ -210,22 +330,7 @@ def _daily(arm: dict, m: dict, tape: str, gaps: set[str]) -> tuple[list[Decimal]
     capital = amount(m["equity_usd"], positive=True)
     require(arm["start_ms"] == start and arm["cutoff_ms"] == end and arm["tape_digest"] == tape)
     require(amount(arm["opening_equity_usd"]) == capital)
-    if arm.get("safety_incident") is not False:
-        gaps.add("missing_safety_status")
-    if any(
-        arm.get(k) is not True
-        for k in (
-            "causal_verified",
-            "coverage_complete",
-            "stateful_portfolio",
-            "fx_complete",
-            "funding_complete",
-            "all_costs_verified",
-            "risk_checks_complete",
-            "branch_trace_verified",
-        )
-    ):
-        gaps.add("portfolio_evidence")
+    _portfolio_coverage(arm, gaps)
     days = []
     equity = peak = capital
     drawdown = ZERO
@@ -234,8 +339,6 @@ def _daily(arm: dict, m: dict, tape: str, gaps: set[str]) -> tuple[list[Decimal]
         require(natural(row["day_ms"]) == start + i * DAY_MS < end, "noncontiguous_days")
         net = amount(row["net_usd"])
         by_slot = row["by_slot"]
-        if by_slot.keys() != m["slot_map"].keys():
-            gaps.add("unregistered_slot")
         require(sum((amount(v) for v in by_slot.values()), ZERO) == net, "slot_conservation")
         for slot, value in by_slot.items():
             label(slot)
@@ -244,34 +347,13 @@ def _daily(arm: dict, m: dict, tape: str, gaps: set[str]) -> tuple[list[Decimal]
         equity += net
         peak = max(peak, equity)
         drawdown = max(drawdown, peak - equity)
-    if len(days) * DAY_MS != end - start:
-        gaps.add("daily_coverage")
     require(amount(arm["ending_equity_usd"]) == equity, "equity_bridge")
-    fields = ("gross_cash_usd", "fees_usd", "funding_usd", "inventory_change_usd")
-    if not all(key in arm and arm[key] is not None for key in fields):
-        gaps.add("missing_cash_components")
-    else:
-        cash, fees, funding, inventory = (amount(arm[key]) for key in fields)
-        if capital + cash - fees + funding + inventory != equity:
-            gaps.add("inconsistent_cash_components")
-    risk = {
-        name: amount(arm[name])
-        for name in (
-            "max_drawdown_usd",
-            "peak_net_exposure_usd",
-            "ending_open_notional_usd",
-            "longest_exposure_ms",
-        )
-    }
-    for extra in ("longest_unpaired_ms", "peak_gross_usd"):
-        if arm.get(extra) is None:
-            gaps.add("inconsistent_risk")
-        else:
-            risk[extra] = amount(arm[extra])
+    cash, fees, funding, inventory = (amount(arm[key]) for key in CASH_FIELDS)
+    if capital + cash - fees + funding + inventory != equity:
+        gaps.add("inconsistent_cash_components")
+    risk = {name: amount(arm[name]) for name in RISK_FIELDS}
     require(all(v >= 0 for v in risk.values()) and risk["max_drawdown_usd"] >= drawdown, "inconsistent_risk")
-    if "peak_gross_usd" in risk and risk["peak_gross_usd"] < max(
-        risk["ending_open_notional_usd"], risk["peak_net_exposure_usd"]
-    ):
+    if risk["peak_gross_usd"] < max(risk["ending_open_notional_usd"], risk["peak_net_exposure_usd"]):
         gaps.add("inconsistent_risk")
     if days:
         n = math.ceil(len(days) / 20)
@@ -294,15 +376,9 @@ def _case(case: dict, m: dict, tape: str, gaps: set[str], rejects: set[str], uns
     pair = compare_exit_paths(paired)
     gaps.update(pair["reasons"])
     result: dict[str, Any] = {"paired": pair}
-    if not case.get("portfolio_A") or not case.get("portfolio_B"):
-        gaps.add("missing_continuous_replay")
-        return result
     a, a_slots, ra = _daily(case["portfolio_A"], m, tape, gaps)
     b, b_slots, rb = _daily(case["portfolio_B"], m, tape, gaps)
     require(a_slots.keys() == b_slots.keys(), "different_slots")
-    if len(a) != len(b) or not a:
-        gaps.add("daily_coverage")
-        return result
     if not all(r["slot"] in a_slots for r in paired["roots"]):
         gaps.add("unregistered_slot")
     active = pair["actual_switch_days"]
@@ -336,8 +412,6 @@ def _case(case: dict, m: dict, tape: str, gaps: set[str], rejects: set[str], uns
         gaps.add("missing_trace")
     elif traces[0] == traces[1] and (divergence is not None or any(usd_delta) or any(slot_delta)):
         gaps.add("inconsistent_trace")
-    if "model_delta_bp" in case and (case["model_delta_bp"] is None or amount(case["model_delta_bp"]) != delta * scale):
-        gaps.add("inconsistent_model_delta")
     residual = min(delta - max(usd_delta), delta - max(slot_delta))
     if delta > 0 and residual <= 0:
         unstable.add("day_or_slot_concentration")
@@ -373,13 +447,17 @@ def _evaluate(bundle: dict) -> dict:
     gaps: set[str] = set()
     rejects: set[str] = set()
     unstable: set[str] = set()
+    if _risk_stopped(evidence):
+        return dict(report, status="STOP_RISK", reasons=["safety_incident"])
+    if evidence.get("complete") is not True or natural(bundle["as_of_ms"]) < m["decision_due_ms"]:
+        return _incomplete(report, {"not_final"})
     cases = evidence.get("scenarios", {})
+    if not isinstance(cases, dict) or any(not isinstance(case, dict) for case in cases.values()):
+        return _incomplete(report, {"missing_scenario"})
     levels = [evidence]
     for case in cases.values():
         levels.append(case)
-        levels.extend(case.get(k) or {} for k in ("paired", "portfolio_A", "portfolio_B"))
-    if any(level.get("safety_incident") is True or level.get("status") == "STOP_RISK" for level in levels):
-        return dict(report, status="STOP_RISK", reasons=["safety_incident"])
+        levels.extend(case[k] for k in ("paired", "portfolio_A", "portfolio_B") if isinstance(case.get(k), dict))
     if any(
         level.get("status", "COMPLETE") != "COMPLETE" or level.get("complete", True) is not True for level in levels
     ):
@@ -394,8 +472,6 @@ def _evaluate(bundle: dict) -> dict:
         gaps.add("unbound_replay")
     if bundle.get("replica_digest") != fingerprint:
         gaps.add("independent_recheck_missing_or_different")
-    if evidence.get("complete") is not True or natural(bundle["as_of_ms"]) < m["decision_due_ms"]:
-        return dict(report, status="INCOMPLETE_EVIDENCE", reasons=["not_final"])
     if _windows(evidence["windows"]) != _windows(m["allowed_windows"]):
         gaps.add("window_mismatch")
     tape = evidence["tape_digest"]
@@ -412,23 +488,37 @@ def _evaluate(bundle: dict) -> dict:
         ):
             gaps.add("policy_mismatch")
             continue
+        _check_coverage(case, m, gaps)
+        _breaker(case.get("breaker", {}), m, tape, case, gaps, rejects)
+        if "incomplete_paired" in gaps:
+            continue
         roots = digest({"roots": case["paired"]["roots"]})
         if root_hash is not None and root_hash != roots:
             gaps.add("different_roots")
         root_hash = roots
-        _breaker(case.get("breaker", {}), m, tape, case, gaps, rejects)
+    if gaps:
+        return _incomplete(report, gaps)
+    for name in sorted(cases):
+        case = cases[name]
         comparison = _case(case, m, tape, gaps, rejects, unstable)
         report["scenarios"].append(dict(comparison, queue=m["scenarios"][name]["queue"]))
-    if not gaps:
-        threshold = amount(m["minimum_gain_bp"])
-        results = report["scenarios"]
-        if all(c["upper_bp"] <= threshold for c in results):
-            rejects.add("below_economic_hurdle")
-        elif any(c["lower_bp"] <= threshold for c in results):
-            unstable.add("queue_or_interval_dependence")
     if gaps:
-        status = "INCOMPLETE_EVIDENCE"
-    elif rejects:
+        # A later scenario can invalidate the entire comparison. Do not give
+        # the submitter a partial look at earlier scenarios or their verdict.
+        return _incomplete(report, gaps)
+    for name, result in zip(sorted(cases), report["scenarios"], strict=True):
+        case = cases[name]
+        if "model_delta_bp" in case and (
+            case["model_delta_bp"] is None or amount(case["model_delta_bp"]) != result["delta_bp"]
+        ):
+            return _incomplete(report, {"unresolved_evidence"})
+    threshold = amount(m["minimum_gain_bp"])
+    results = report["scenarios"]
+    if all(c["upper_bp"] <= threshold for c in results):
+        rejects.add("below_economic_hurdle")
+    elif any(c["lower_bp"] <= threshold for c in results):
+        unstable.add("queue_or_interval_dependence")
+    if rejects:
         status = "REJECT"
     elif unstable:
         status = "INCONCLUSIVE"

@@ -16,12 +16,14 @@ from typing import Any
 BLOCK_EXIT_CODE = 2
 
 _SECRET_BASENAME_RE = re.compile(
-    r"^(?:\.env(?:\..+)?|id_(?:rsa|ed25519|ecdsa)|.*\.pem|.*\.key|secrets?\.(?:json|toml|ya?ml))$",
+    r"^(?:\.env(?:\..+)?|id_(?:rsa|ed25519|ecdsa)|rclone\.conf|wallet[^/\\]*\.json|"
+    r".*\.(?:pem|key|p12|kdbx)|secrets?\.(?:json|toml|ya?ml))$",
     re.IGNORECASE,
 )
 _SAFE_ENV_TEMPLATE_RE = re.compile(r"\.env(?:\.[^.]+)?\.example$", re.IGNORECASE)
 _SECRET_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s'\"=/])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|[^\s'\"]+\.(?:pem|key)|id_rsa|id_ed25519)\b",
+    r"(?:^|[\s'\"=/])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|[^\s'\"]+\.(?:pem|key|p12|kdbx)|"
+    r"[^\s'\"]*rclone\.conf|[^\s'\"]*wallet[^\s'\"/\\]*\.json|id_rsa|id_ed25519)\b",
     re.IGNORECASE,
 )
 
@@ -29,8 +31,16 @@ _LIVE_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("make lighter-up (live default)", re.compile(r"\bmake\b[^;&|\n]*\blighter-up\b", re.IGNORECASE)),
     ("MODE=live execution", re.compile(r"\bMODE\s*=\s*(?:live|testnet)\b", re.IGNORECASE)),
     (
-        "live CLI flag (--live/--canary-live/--confirm-live-canary)",
-        re.compile(r"--(?:canary-live|confirm-live-canary|live)\b", re.IGNORECASE),
+        "live CLI flag (--live/--canary/--portfolio-canary/--flatten-once/--confirm-live-canary)",
+        re.compile(
+            r"--(?:canary-live|confirm-live-canary|live|portfolio-canary|flatten-once)\b"
+            r"|--canary(?!-preflight\b)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "systemctl mutation of aleph-tx live unit",
+        re.compile(r"\bsystemctl\b[^;&|\n]*\b(?:start|restart|reload)\b[^;&|\n]*\baleph-tx-", re.IGNORECASE),
     ),
     (
         "destructive rm -rf command",
@@ -41,6 +51,10 @@ _LIVE_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bgit\s+add\b[^;&|\n]*(?:AGENT_HANDOFF|\.agent-state|\.env)"),
     ),
     ("wildcard git add (-A/--all/.)", re.compile(r"\bgit\s+add\b(?:\s+(?:-A|--all|\.(?:\s|$)|--force|-f\b))")),
+    (
+        "implicit-staging git commit (-a/--all)",
+        re.compile(r"\bgit\s+commit\b[^;&|\n]*(?:\s-[a-zA-Z]*a[a-zA-Z]*\b|\s--all\b)"),
+    ),
 )
 
 

@@ -18,16 +18,20 @@ if __package__:
     from .lakehouse_grid import assert_no_sealed_reference, parse_strict_window_id
     from .pair_basis_comparison import DAY_MS, ZERO, _calendar, _duration, _regime, compare_exit_paths
     from .pair_basis_evidence import amount, digest, natural, require, run_stdin
+    from .pair_basis_markouts import FillMarkouts
     from .pair_basis_replay_market import BP, HEDGE, PRIMARY, Order, Slot, grid, price
 else:
     from lakehouse_grid import assert_no_sealed_reference, parse_strict_window_id
     from pair_basis_comparison import DAY_MS, ZERO, _calendar, _duration, _regime, compare_exit_paths
     from pair_basis_evidence import amount, digest, natural, require, run_stdin
+    from pair_basis_markouts import FillMarkouts
     from pair_basis_replay_market import BP, HEDGE, PRIMARY, Order, Slot, grid, price
 
 HOUR = 3_600_000
 WAIT = 3500
 QUEUES = ("visible_ahead", "zero_ahead")
+RISK_AVERSE = "risk_averse_v1"
+QUEUE_SENSITIVITY = "pair_basis_queue_sensitivity_v1"
 
 
 @dataclass
@@ -159,6 +163,7 @@ class Arm:
     def __init__(
         self, tape: Tape, variant: bool, queue: str, *, roots: list[Root] | None = None, anchor: Root | None = None
     ):
+        require(queue in (*QUEUES, RISK_AVERSE), "invalid_queue")
         self.t = tape
         self.variant = variant
         self.queue = queue
@@ -190,6 +195,8 @@ class Arm:
         self.trace: list[tuple[int, str, str]] = []
         self.transitions = ""
         self.halted = False
+        # Matched exits replay the same fills again. Only continuous portfolios own diagnostics.
+        self.markouts = None if anchor else FillMarkouts(tape.entry_age, tape.fx_age, tape.max_depeg)
         if anchor:
             s = self.slots[anchor.slot.name]
             s.cash = s.fees = s.funding = ZERO
@@ -273,6 +280,15 @@ class Arm:
         edge = s.crossed_edge(d, qty, limits)
         if not timeout and (edge is None or edge < (s.exit if closing else s.entry)):
             return False
+        if not closing and s.entry_net_floor is not None:
+            bounded = s.entry_limits(d, limits)
+            if bounded is None:
+                self._event(ms, s, "entry_net_edge_floor")
+                return False
+            limits = bounded
+            if s.crossed_edge(d, qty, limits) is None:
+                self._event(ms, s, "entry_bounded_depth")
+                return False
         eligible = closing and not timeout
         bypass = eligible and edge is not None and edge >= 2
         regime = _regime(ms, *self.t.calendar)
@@ -433,6 +449,13 @@ class Arm:
         o.phase = "second"
         o.due = ms + self._delay(s, PRIMARY, "ioc").arrival_ms
 
+    def _credit(
+        self, slot: Slot, leg: int, ms: int, direction: int, qty: Decimal, value: Decimal, *, maker: bool
+    ) -> None:
+        cash, fee = slot.credit(leg, ms, direction, qty, value, maker=maker)
+        if self.markouts:
+            self.markouts.record(ms, slot, leg, direction * qty, cash, fee, maker=maker)
+
     def _timer(self, o: Order, ms: int) -> None:
         s = o.slot
         if o.phase == "first_ack":
@@ -467,12 +490,14 @@ class Arm:
                 if d * (o.limit - b.touch(d)) >= 0:
                     self._event(ms, s, "post_only_reject")
                 else:
-                    queue = b.queue(d, o.limit)
-                    if queue is None and self.queue == "visible_ahead":
+                    # The sensitivity joins behind the entire displayed level:
+                    # simulated earlier IOC consumption is not proof of priority.
+                    queue = b.queue(d, o.limit, displayed=self.queue == RISK_AVERSE)
+                    if queue is None and self.queue != "zero_ahead":
                         self.halted = True
                         self.gaps.add("unknown_queue")
                         return
-                    o.queue = queue if self.queue == "visible_ahead" and queue is not None else ZERO
+                    o.queue = queue if self.queue != "zero_ahead" and queue is not None else ZERO
                     o.phase = "resting"
                     o.posted = ms
                     self._supervise(o, ms)
@@ -480,7 +505,7 @@ class Arm:
             else:
                 filled, value = b.walk(d, o.qty, o.limit, consume=True)
                 if filled:
-                    s.credit(i, ms, d, filled, value, maker=False)
+                    self._credit(s, i, ms, d, filled, value, maker=False)
                     self._event(ms, s, "ioc_fill", leg=i, filled=filled, native=value)
                 if first:
                     o.filled = filled
@@ -514,6 +539,22 @@ class Arm:
             self._timer(self.active, due)
             self._sample(due)
 
+    def _observe_queue(self, s: Slot, ms: int) -> None:
+        o = self.active
+        if not o or o.slot is not s or o.phase not in ("resting", "cancel"):
+            return
+        if o.phase == "cancel" and ms >= o.due:
+            return
+        book = s.books[HEDGE]
+        visible = book.queue(o.direction, o.limit, displayed=True)
+        if book.source <= o.posted or visible is None:
+            # Priority at arrival is no longer supported, or the limit left
+            # captured depth. Do not reseed from an assumed empty level.
+            self.gaps.add("late_queue_book" if book.source <= o.posted else "unknown_queue")
+            self.halted = True
+            return
+        o.observe_depth(book.source, visible)
+
     def _trade(self, s: Slot, ms: int, trade: dict) -> None:
         require(set(trade) == {"slot", "source_ms", "seq", "aggressor", "px", "qty"})
         source = natural(trade["source_ms"])
@@ -529,10 +570,20 @@ class Arm:
         index = bisect_right(s.cancelled, source, key=lambda x: x[0]) - 1
         if index >= 0:
             _, end, d, limit = s.cancelled[index]
-            if source < end and d == -aggressor and d * (px - limit) <= 0:
-                self.gaps.add("late_cancel_print")
+            if source <= end and d == -aggressor and d * (px - limit) <= 0:
+                self.gaps.add("ambiguous_print_at_cancel" if source == end else "late_cancel_print")
                 self.halted = True
                 return
+        if self.queue == RISK_AVERSE:
+            # A full fill may already have scheduled its hedge. Never rewrite
+            # that timeline when an earlier execution is reported afterwards.
+            index = bisect_right(s.filled_queues, source, key=lambda x: x[0]) - 1
+            if index >= 0:
+                _, end, d, limit = s.filled_queues[index]
+                if source < end and d == -aggressor and d * (px - limit) <= 0:
+                    self.gaps.add("queue_trade_regression")
+                    self.halted = True
+                    return
         o = self.active
         if not o or o.slot != s:
             return
@@ -545,8 +596,9 @@ class Arm:
         if o.phase not in ("resting", "cancel") or source < o.posted:
             return
         if o.phase == "cancel" and ms >= o.due:
-            if source < o.due and o.direction == -aggressor and o.direction * (px - o.limit) <= 0:
-                self.gaps.add("late_cancel_print")
+            # A millisecond tie cannot prove the cancel beat a marketable print.
+            if source <= o.due and o.direction == -aggressor and o.direction * (px - o.limit) <= 0:
+                self.gaps.add("ambiguous_print_at_cancel" if source == o.due else "late_cancel_print")
                 self.halted = True
             return
         if source == o.posted:
@@ -555,7 +607,12 @@ class Arm:
         if o.direction == -aggressor and o.direction * (px - o.limit) < 0:
             self.gaps.add("unmodeled_through_trade")
             return
-        filled = o.print_qty(aggressor, px, qty)
+        risk_averse = self.queue == RISK_AVERSE
+        if risk_averse and o.direction == -aggressor and px == o.limit and source < o.last_print:
+            self.gaps.add("queue_trade_regression")
+            self.halted = True
+            return
+        filled = o.print_qty(aggressor, px, qty, source=source if risk_averse else None)
         if not filled:
             return
         # A late fill cannot be charged against inventory already used for
@@ -574,7 +631,7 @@ class Arm:
             self.gaps.add("stale_maker_print")
             self.halted = True
             return
-        s.credit(HEDGE, ms, o.direction, filled, o.limit * filled, maker=True)
+        self._credit(s, HEDGE, ms, o.direction, filled, o.limit * filled, maker=True)
         # Execution exposure begins at source, while the hedge and its
         # acknowledgement can only be scheduled once we learn of the fill.
         if self.unpaired_start is None or source < self.unpaired_start:
@@ -584,6 +641,8 @@ class Arm:
         if o.cancel:
             self.counts["cancel_transit_fill"] += 1
         if o.filled == o.qty:
+            if risk_averse:
+                s.filled_queues.append((o.posted, source, o.direction, o.limit))
             o.phase = "first_ack"
             o.due = ms + self._delay(s, HEDGE, "post_only").ack_ms
 
@@ -618,9 +677,13 @@ class Arm:
             frame = self.t.frames[idx]
             ms = frame["ms"]
             self._advance(ms - 1)
+            # Fills at earlier timers still see the previous books. A horizon
+            # exactly at this receipt uses the refreshed book, even at cutoff.
+            if self.markouts and frame["books"]:
+                self.markouts.settle_through(ms - 1)
             if anchor and not self.active and not any(self.slots[anchor.slot.name].positions):
                 s = self.slots[anchor.slot.name]
-                if s.cancelled and not self.halted:
+                if (s.cancelled or s.filled_queues) and not self.halted:
                     for receipt, print_row in self.t.prints_from(s.name, ms):
                         self._trade(s, receipt, print_row)
                         if self.halted:
@@ -629,6 +692,8 @@ class Arm:
             for k, pair in frame["books"].items():
                 if k in self.slots:
                     self.slots[k].refresh(ms, pair)
+                    if self.queue == RISK_AVERSE and not self.halted:
+                        self._observe_queue(self.slots[k], ms)
             if ms == self.t.start:
                 for slot in self.slots.values():
                     if any(slot.positions):
@@ -651,6 +716,8 @@ class Arm:
             for k in frame["poll"]:
                 if k in self.slots:
                     self._poll(self.slots[k], ms, idx)
+        if self.markouts:
+            self.markouts.settle_through(self.t.end)
         if self.active:
             self.gaps.add("unresolved_terminal")
             if self.active.route == "post_only" and self.active.phase in ("first", "resting", "cancel", "first_ack"):
@@ -706,6 +773,7 @@ class Arm:
             risk_checks_complete=False,
             branch_trace_verified=False,
             max_drawdown_usd=self.dd,
+            fill_markouts=self.markouts.report() if self.markouts and not self.gaps and not self.incident else None,
             peak_net_exposure_usd=self.imbalance,
             longest_unpaired_ms=None if self.halted else self.max_unpaired_ms,
             ending_open_notional_usd=self._gross(),
@@ -795,17 +863,20 @@ def replay(data: dict) -> dict:
     return _run_replay(data)[0]
 
 
-def _run_replay(data: dict, fixed_roots: list[Root] | None = None) -> tuple[dict, list[Root]]:
+def _run_replay(
+    data: dict, fixed_roots: list[Root] | None = None, *, queue_sensitivity: bool = False
+) -> tuple[dict, list[Root]]:
     """Freeze the baseline state only for matched exits on the same frames."""
     with localcontext() as ctx:
         ctx.prec = 160
         t = Tape(data)
         roots: list[Root] = [] if fixed_roots is None else fixed_roots
         baseline = Arm(t, False, QUEUES[0], roots=roots if fixed_roots is None else None).run()
-        scenarios = {q: _scenario(t, q, baseline if q == QUEUES[0] else Arm(t, False, q).run(), roots) for q in QUEUES}
+        queues = (*QUEUES, RISK_AVERSE) if queue_sensitivity else QUEUES
+        scenarios = {q: _scenario(t, q, baseline if q == QUEUES[0] else Arm(t, False, q).run(), roots) for q in queues}
         incident = any(case["safety_incident"] for case in scenarios.values())
         report = dict(
-            schema="pair_basis_dual_replay_v1",
+            schema=QUEUE_SENSITIVITY if queue_sensitivity else "pair_basis_dual_replay_v1",
             tape_digest=t.id,
             synthetic=t.synthetic,
             scenarios=scenarios,
@@ -838,5 +909,17 @@ def _summarize(report: dict) -> dict:
     return report
 
 
+def queue_sensitivity(data: dict) -> dict:
+    """Explicit offline wrapper. The forward replay keeps its two original queues."""
+    require(data.keys() == {"schema", "tape"} and data["schema"] == QUEUE_SENSITIVITY)
+    report, roots = _run_replay(data["tape"], queue_sensitivity=True)
+    report["baseline_roots_digest"] = digest({"roots": [r.row for r in roots]})
+    return _summarize(report)
+
+
+def _cli(data: dict) -> dict:
+    return queue_sensitivity(data) if data.get("schema") == QUEUE_SENSITIVITY else summary(data)
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_stdin(summary))
+    raise SystemExit(run_stdin(_cli))

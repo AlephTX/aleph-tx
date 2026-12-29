@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
@@ -153,12 +154,13 @@ class Book:
         """Fill volume and native quote value. Probe mode never consumes depth."""
         return walk_levels(self.side(direction), direction, qty, limit, self.consumed, consume=consume)
 
-    def queue(self, direction: int, limit: Decimal) -> Decimal | None:
+    def queue(self, direction: int, limit: Decimal, *, displayed: bool = False) -> Decimal | None:
         # A non-displayed deeper level beyond the last level is unknown.
         side = self.side(-direction)
         if direction * (limit - next(reversed(side))) < 0:
             return None
-        return side.get(limit, ZERO) - self.consumed.get((-direction, limit), ZERO)
+        visible = side.get(limit, ZERO)
+        return visible if displayed else visible - self.consumed.get((-direction, limit), ZERO)
 
 
 @dataclass
@@ -174,6 +176,7 @@ class Slot:
     exit: Decimal
     floor: Decimal
     slip: Decimal
+    entry_net_floor: Decimal | None = None
     books: list[Book] = field(default_factory=list)
     initial_mark: Decimal = ZERO
     cash: Decimal = ZERO
@@ -186,11 +189,15 @@ class Slot:
     longest: int = 0
     last_seq: int | None = None
     cancelled: list[tuple[int, int, int, Decimal]] = field(default_factory=list)
+    filled_queues: list[tuple[int, int, int, Decimal]] = field(default_factory=list)
 
     @classmethod
     def parse(cls, name: str, raw: dict, start: int) -> Slot:
+        key = "leg1_edge_bounded_min_net_bps"
+        net_floor = amount(raw[key]) if key in raw else None
+        require(net_floor is None or -50 <= net_floor <= 200)
         require(
-            set(raw)
+            set(raw) - {key}
             == set(
                 (
                     "route equity primary hedge opening_primary_qty opened_ms clip_qty entry_bp "
@@ -209,7 +216,20 @@ class Slot:
         floor = amount(raw["cancel_floor_bp"])
         entry, exit_bp = price(raw["entry_bp"]), amount(raw["exit_bp"])
         require(0 <= slip < BP and 0 <= floor < BP and -BP < exit_bp < entry < BP)
-        return cls(label(name), raw["route"], raw["equity"], pair, [q, -q], clip, opened, entry, exit_bp, floor, slip)
+        return cls(
+            label(name),
+            raw["route"],
+            raw["equity"],
+            pair,
+            [q, -q],
+            clip,
+            opened,
+            entry,
+            exit_bp,
+            floor,
+            slip,
+            entry_net_floor=net_floor,
+        )
 
     def refresh(self, ms: int, rows: list) -> None:
         require(isinstance(rows, list) and len(rows) == 2)
@@ -229,7 +249,9 @@ class Slot:
     def pnl(self) -> Decimal:
         return self.cash + self.mark() - self.initial_mark - self.fees + self.funding
 
-    def credit(self, i: int, ms: int, direction: int, qty: Decimal, value: Decimal, *, maker: bool) -> None:
+    def credit(
+        self, i: int, ms: int, direction: int, qty: Decimal, value: Decimal, *, maker: bool
+    ) -> tuple[Decimal, Decimal]:
         book = self.books[i]
         require(qty > 0 and value > 0 and qty % book.contract.step == 0)
         if not any(self.positions):
@@ -244,6 +266,33 @@ class Slot:
             self.closed_at = ms
             self.longest = max(self.longest, ms - self.opened)
             self.opened = 0
+        return cash, fee
+
+    def entry_limits(self, direction: int, limits: tuple[Decimal, Decimal]) -> tuple[Decimal, Decimal] | None:
+        """Hedge-first IOC. Reserve two taker fees per leg at the final rounded entry prices."""
+        if self.entry_net_floor is None:
+            return limits
+        p, h = self.books
+        primary, hedge = limits
+        hedge_buy = direction > 0
+        buy, sell = (h, p) if hedge_buy else (p, h)
+        credit = BP - 2 * sell.contract.taker
+        debit = max(credit, BP + 2 * buy.contract.taker + self.entry_net_floor)
+        if credit <= 0:
+            return None
+        # Include FX on both sides. Only tighten the static protection, with a 35 bp absolute cap.
+        cap = h.limit(direction, Decimal(35))
+        if hedge_buy:
+            ceiling = primary * p.fx * credit / (h.fx * debit)
+            hedge = min(hedge, cap, grid(ceiling, h.contract.tick, False))
+            cost, proceeds = hedge * h.fx, primary * p.fx
+        else:
+            minimum = primary * p.fx * debit / (h.fx * credit)
+            hedge = max(hedge, cap, grid(minimum, h.contract.tick, True))
+            cost, proceeds = primary * p.fx, hedge * h.fx
+        if cost <= 0 or proceeds * credit < cost * debit or direction * (hedge - h.touch(direction)) < 0:
+            return None
+        return primary, hedge
 
     def crossed_edge(self, direction: int, qty: Decimal, limits: tuple[Decimal, Decimal]) -> Decimal | None:
         """Require executable L2 on both legs, first leg is the hedge."""
@@ -290,11 +339,30 @@ class Order:
     queue: Decimal = ZERO
     posted: int = 0
     cancel: int = 0
+    pending_depth: deque[tuple[int, Decimal]] = field(default_factory=deque)
+    last_print: int = 0
 
-    def print_qty(self, aggressor: int, px: Decimal, qty: Decimal) -> Decimal:
+    def observe_depth(self, source: int, visible: Decimal) -> None:
+        # Book.parse guarantees increasing book clocks. A snapshot received
+        # after a later trade cannot improve a queue estimate retroactively.
+        if source >= self.last_print:
+            self.pending_depth.append((source, visible))
+
+    def print_qty(self, aggressor: int, px: Decimal, qty: Decimal, *, source: int | None = None) -> Decimal:
         """Only actual at-price prints consume queue. Never infer a fill from a touch."""
         if self.direction != -aggressor or px != self.limit:
             return ZERO
+        if source is not None:
+            # Only use earlier snapshots already received. Book-first delivery
+            # of a delayed trade (including a clock tie) must not charge the
+            # same reduction as both a cancellation and a print. New volume
+            # joins behind us; cancellations hit that volume first, so ahead
+            # shrinks only when the entire remaining level is smaller.
+            require(source >= self.last_print)
+            self.last_print = source
+            while self.pending_depth and self.pending_depth[0][0] < source:
+                _, visible = self.pending_depth.popleft()
+                self.queue = min(self.queue, visible)
         spent = min(qty, self.queue)
         self.queue -= spent
         return min(qty - spent, self.qty - self.filled)

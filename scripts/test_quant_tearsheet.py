@@ -19,13 +19,142 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from quant_breaker_suite import run_breaker_suite  # noqa: E402
 from quant_tearsheet import (  # noqa: E402
+    estimate_trial_count,
     format_tearsheet_summary,
     generate_tearsheet,
     render_tearsheet_html,
+    resolve_trial_suite,
 )
 
 
 class QuantTearsheetTest(unittest.TestCase):
+    @staticmethod
+    def _selection_payload():
+        values = [12.0 + i % 3 for i in range(16)]
+        return {
+            "duration_hours": 10.0,
+            "windows": [
+                {"window_id": f"w{i}", "net_cash_usd": v, "eval_duration_ms": 36_000_000}
+                for i, v in enumerate(values)
+            ],
+            "trials": {"target": values, "other": [-4.0 - i % 2 for i in range(16)]},
+        }
+
+    def test_unknown_arm_and_mismatched_order_cannot_borrow_winning_dsr(self):
+        p = self._selection_payload()
+        ids = [w["window_id"] for w in p["windows"]]
+        for case, arm in (
+            (p, "typo"),
+            (p, "other"),
+            (dict(p, selected_arm="other"), "target"),
+            (dict(p, arm="other"), "target"),
+            (dict(p, windows=[dict(w, arm="other") for w in p["windows"]]), "target"),
+            (dict(p, candidate_matrix={"target": [0.] * len(ids), "other": [1.] * len(ids)}), "target"),
+            (dict(p, trial_window_ids=ids[::-1]), "target"),
+            (dict(p, windows=p["windows"][1:] + p["windows"][:1]), "target"),
+            (dict(p, windows=[dict(w, window_id="dup") for w in p["windows"]]), "target"),
+            (dict(p, trials=dict(p["trials"], bad=[1.0])), "target"),
+            (dict(p, trials=dict(p["trials"], bad=[float("nan")] * len(ids))), "target"),
+            (dict(p, windows=p["windows"] + [{"net_cash_usd": None}]), "target"),
+            (dict(p, trials={"other": p["trials"]["other"]}), "target"),
+            (dict(p, trials={}), "target"),
+        ):
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                generate_tearsheet(case, arm=arm, bootstrap_n=16)
+        bound = generate_tearsheet(dict(p, trial_window_ids=ids), arm="target", bootstrap_n=16)
+        self.assertEqual(bound["selection_binding"]["status"], "BOUND")
+        self.assertEqual(bound["selection_binding"]["trial_count"], 2)
+        self.assertEqual(bound["recommended_status"], "ADMISSION_READY")
+        other = dict(p, windows=[dict(w, net_cash_usd=v)
+                                 for w, v in zip(p["windows"], p["trials"]["other"], strict=True)])
+        result = generate_tearsheet(other, arm="other", bootstrap_n=16)
+        self.assertEqual(result["statistics"]["dsr"]["selected_arm"], "other")
+        self.assertLess(result["statistics"]["dsr"]["dsr_effective"], .01)
+        unbound = generate_tearsheet(other, bootstrap_n=16)
+        self.assertIsNone(unbound["statistics"]["dsr"]["selected_arm"])
+        self.assertEqual(unbound["statistics"]["dsr"]["dsr_effective"], result["statistics"]["dsr"]["dsr_effective"])
+
+    def test_trial_estimate_counts_invalid_candidates_before_scoring(self):
+        payload = self._selection_payload()
+        payload["candidate_matrix"] = {"target": [], "extra": None}
+        payload["param_neighborhood"] = [{"net_cash_usd": 1.0}] * 15
+        self.assertEqual(estimate_trial_count(payload, arm="typo"), 3)
+        self.assertEqual(estimate_trial_count({"rows": [{"arm": a} for a in "aabbcc"]}), 3)
+        self.assertEqual(estimate_trial_count({"results": {"a": {"by_window": {}}, "b": None}}), 2)
+        suites = {"suites": {"a": {"solo": {}}, "b": {"control": {}, "test": {}}}}
+        self.assertEqual(estimate_trial_count(suites, arm="test"), 2)
+        self.assertEqual(estimate_trial_count(suites, arm="typo", suite="b"), 2)
+        self.assertEqual(estimate_trial_count(suites, suite="a"), 1)
+        self.assertEqual(estimate_trial_count([1., 2., 3.]), 1)
+
+    def test_reused_arm_names_require_suite_disambiguation(self):
+        arm = {"by_window_eq_usd": {"w1": 1., "w2": 2., "w3": 3.}}
+        other = {"by_window_eq_usd": {"w1": 1., "w2": -2., "w3": -3.}}
+        p = {"suites": {"a": {"same": arm, "a1": other}, "b": {"same": other, "b1": arm}}}
+        self.assertIsNone(resolve_trial_suite(p, arm="same"))
+        self.assertEqual(estimate_trial_count(p, arm="same"), 4)
+        self.assertEqual(estimate_trial_count(p, arm="same", suite="b"), 2)
+        self.assertEqual(resolve_trial_suite(p, arm="a1"), "a")
+        self.assertEqual(resolve_trial_suite(p, arm="b1"), "b")
+        with self.assertRaisesRegex(ValueError, "specify a suite"):
+            generate_tearsheet(p, arm="same", bootstrap_n=16)
+        ts = generate_tearsheet(p, arm="same", suite="b", bootstrap_n=16)
+        self.assertEqual(ts["selection_binding"]["status"], "BOUND")
+        self.assertEqual(ts["window_pnls_usd"], [1., -2., -3.])
+        self.assertEqual(generate_tearsheet(p, bootstrap_n=16)["selection_binding"]["status"], "UNBOUND")
+
+    def test_list_siblings_bind_to_same_order_and_funding_adjusted_cash(self):
+        windows = [{"window_id": name, "net_cash_usd": net, "realized_funding_net_usd": -1.0}
+                   for name, net in (("w1", 1), ("w2", 2), ("w3", 3))]
+        sibling = {"windows": [dict(w, net_cash_usd=-w["net_cash_usd"]) for w in windows]}
+        payload = {"suites": {"pair": {"base": {"windows": windows}, "alternative": sibling}}}
+        ts = generate_tearsheet(payload, arm="base", bootstrap_n=16)
+        self.assertEqual(ts["selection_binding"]["status"], "BOUND")
+        self.assertEqual(ts["window_pnls_usd"], [0., 1., 2.])
+        sibling["windows"].reverse()
+        with self.assertRaises(ValueError):
+            generate_tearsheet(payload, arm="base", bootstrap_n=16)
+
+    def test_runner_review_and_unverified_precomputed_display(self):
+        p = self._selection_payload()
+        del p["trials"]
+        p["multiple_testing"] = {"other": {"dsr_effective": .9998}}
+        ts = generate_tearsheet(p, bootstrap_n=16)
+        ts.update(research_review="DIAGNOSTIC_ONLY", live_authorized=False,
+                  trial_accounting={"source": "recorded_batch", "new_trials": 2, "cumulative_trials": 12})
+        for display in (render_tearsheet_html(ts), format_tearsheet_summary(ts)):
+            self.assertIn("Research review: DIAGNOSTIC_ONLY", display)
+            self.assertIn("Live authorization: NO", display)
+            self.assertIn("recorded_batch, new=2, cumulative=12", display)
+            self.assertNotIn("99.98%", display)
+
+    def test_unbound_and_precomputed_statistics_are_diagnostic_only(self):
+        p = self._selection_payload()
+        base = {"windows": p["windows"], "duration_hours": 10.0}
+        for case in (p, dict(base, multiple_testing={"x": {"dsr_effective": 1.0}}),
+                     dict(base, candidate_matrix=p["trials"])):
+            ts = generate_tearsheet(case, bootstrap_n=16)
+            self.assertEqual(ts["recommended_status"], "DIAGNOSTIC_ONLY")
+            self.assertEqual(ts["selection_binding"]["status"], "UNBOUND")
+            self.assertTrue(ts["selection_binding"]["exploratory"])
+            self.assertIn("UNBOUND", render_tearsheet_html(ts))
+            self.assertIn("UNBOUND", format_tearsheet_summary(ts))
+        self.assertEqual(generate_tearsheet(base, bootstrap_n=16)["selection_binding"]["status"], "SINGLE")
+        self.assertEqual(generate_tearsheet([1, 2, 3], bootstrap_n=16)["selection_binding"]["trial_count"], 1)
+
+    def test_native_matrices_do_not_intersect_away_missing_windows(self):
+        maps = {"a": {"w1": 4, "w2": 3, "w3": 2, "w4": 1}, "b": {"w1": -1, "w2": 0, "w3": -1}}
+        for payload in (
+            {"rows": [{"win": w, "arm": arm, "mtm_net_usd": x}
+                      for arm, values in maps.items() for w, x in values.items()]},
+            {"results": {a: {"by_window": {w: {"net_cash_usd": x} for w, x in v.items()}} for a, v in maps.items()}},
+            {"suites": {"q": {a: {"by_window_eq_usd": v} for a, v in maps.items()}}},
+        ):
+            with self.assertRaises(ValueError):
+                generate_tearsheet(payload, arm="typo", bootstrap_n=16)
+            with self.assertRaises(ValueError):
+                generate_tearsheet(payload, arm="a", bootstrap_n=16)
+
     def test_v5b_suite_with_markout_breaker_and_rth_split_generates_zero_cdn_html(self) -> None:
         rng = random.Random(17)
         windows = [
@@ -164,6 +293,9 @@ class QuantTearsheetTest(unittest.TestCase):
         ts = generate_tearsheet(t3_payload)
         self.assertEqual(ts["track_badge"]["track_id"], "track03")
         self.assertEqual(ts["selected_arm"], "S4_hold600s_only")
+        self.assertEqual(ts["selection_binding"]["status"], "UNBOUND")
+        bound = generate_tearsheet(t3_payload, arm="S1_baseline", bootstrap_n=16)
+        self.assertEqual(bound["selection_binding"]["status"], "BOUND")
         self.assertEqual(ts["statistics"]["dsr"]["source"], "computed_from_trials")
         self.assertEqual(ts["statistics"]["dsr"]["num_trials_raw"], 2)
         self.assertIsNotNone(ts["statistics"]["cscv_pbo"])
@@ -204,6 +336,20 @@ class QuantTearsheetTest(unittest.TestCase):
             self.assertEqual(ts_json["window_count"], 8)
             self.assertIn("TRACK 01 · QUANT PROFIT", ts_html)
             self.assertNotIn("https://", ts_html)
+
+    def test_cli_rejects_duplicate_trial_names_before_writing_report(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "bad.json"
+            source.write_text('{"windows":[1,2,3],"trials":{"a":[3,2,1],"a":[1,2,3]}}', encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "quant_tearsheet.py"),
+                 "--input", str(source), "--out-dir", str(root / "out")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("duplicate JSON key in research evidence", proc.stderr)
+            self.assertFalse((root / "out").exists())
 
     def test_single_window_cost_per_million_and_html_escaping(self) -> None:
         single_t3 = {
@@ -294,6 +440,7 @@ class QuantTearsheetTest(unittest.TestCase):
         ts1 = generate_tearsheet(t1_payload, arm="arm_a")
         self.assertEqual(ts1["track_badge"]["track_id"], "track01")
         self.assertEqual(ts1["window_count"], 3)
+        self.assertEqual(ts1["selection_binding"]["status"], "BOUND")
         self.assertAlmostEqual(ts1["risk"]["total_pnl_usd"], 4.0)
         self.assertIsNotNone(ts1["statistics"]["dsr"])
 
@@ -339,6 +486,8 @@ class QuantTearsheetTest(unittest.TestCase):
             self.assertEqual(ts_mcum["summary"]["dsr_effective_trials"], 25)
             self.assertEqual(ts_mcum["statistics"]["dsr"]["dsr_effective_trials"], 25)
             self.assertEqual(ts_mcum["statistics"]["dsr"]["m_cum_env_applied"], 25)
+            self.assertEqual(ts_mcum["statistics"]["dsr"]["effective_independent_trials"],
+                             ts_base["statistics"]["dsr"]["effective_independent_trials"])
             self.assertLess(
                 ts_mcum["statistics"]["dsr"]["dsr_effective"],
                 ts_base["statistics"]["dsr"]["dsr_effective"],
@@ -475,7 +624,8 @@ class QuantTearsheetTest(unittest.TestCase):
             in_path = Path(tmp) / "input.json"
             in_path.write_text(json.dumps(strong_payload), encoding="utf-8")
             proc = subprocess.run(
-                [sys.executable, str(SCRIPT_DIR / "quant_tearsheet.py"), "--input", str(in_path), "--summary"],
+                [sys.executable, str(SCRIPT_DIR / "quant_tearsheet.py"), "--input", str(in_path),
+                 "--arm", "winner", "--summary"],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -499,6 +649,29 @@ class QuantTearsheetTest(unittest.TestCase):
             },
         })
         self.assertIn("DSR_eff:          97.5% (N_eff=3.25, M_cum=42)", cohort_summary)
+
+    def test_clustered_trials_mcum_override_preserves_positive_dsr_null_floor(self):
+        # All trials have nearly identical Sharpe (near-zero empirical trial variance):
+        # passing n_obs into expected_max_sharpe must enforce the 1/(n_obs-1) null variance floor
+        # so ALEPH_MCUM_TRIALS escalation strictly raises sr_threshold_effective above 0.
+        series = [2.0, -1.0, 2.5, -0.5, 1.8, -0.8, 2.2, -0.4, 1.9, -0.6]
+        payload = {
+            "duration_hours": 10.0,
+            "windows": [
+                {"window_id": f"w{i}", "net_cash_usd": v, "eval_duration_ms": 36_000_000}
+                for i, v in enumerate(series)
+            ],
+            "trials": {"arm_a": list(series), "arm_b": list(series)},
+        }
+        ts_hi = generate_tearsheet(
+            payload,
+            arm="arm_a",
+            env={"ALEPH_MCUM_TRIALS": "100"},
+            bootstrap_n=16,
+        )
+        dsr_info = ts_hi["statistics"]["dsr"]
+        self.assertGreater(dsr_info["sr_threshold_effective"], 0.4)
+        self.assertLess(dsr_info["dsr_effective"], 0.99)
 
 
 if __name__ == "__main__":

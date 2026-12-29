@@ -37,7 +37,7 @@ except ModuleNotFoundError:
 NS_PER_MS = 1_000_000
 DEFAULT_HORIZONS_MS = (100, 500, 1_000, 5_000, 30_000)
 PER_LEG_BASIS_EXCHANGES = {"arcus_lighter_basis", "entropy_lighter_basis", "trade_xyz_lighter_basis"}
-RATED_FEE_SOURCES = ("rate_derived", "explicit_zero")
+RATED_FEE_SOURCES = ("rate_derived", "explicit_zero", "reported")
 BARRIER_EVENTS = (
     "disconnect",
     "clock_refresh",

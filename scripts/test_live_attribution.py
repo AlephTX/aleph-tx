@@ -685,6 +685,68 @@ class LiveAttributionTests(unittest.TestCase):
                     else:
                         self.assertAlmostEqual(d_v, p_v, places=9)
 
+    def test_reported_fee_source_counts_as_rated_while_missing_stays_unrated(self) -> None:
+        telemetry = {
+            "session": {"session_id": "synthetic-fees"},
+            "orders": {},
+            "hedge_fills": [],
+            "fills": [
+                {
+                    "trade_id": 1,
+                    "side": "buy",
+                    "size": 1.0,
+                    "price": 100.0,
+                    "notional": 100.0,
+                    "fee": 0.02,
+                    "fee_source": "reported",
+                    "exchange_ts_ns": (self.t0 + 1_000) * 1_000_000,
+                    "ts_ms": self.t0 + 1_000,
+                },
+                {
+                    "trade_id": 2,
+                    "side": "sell",
+                    "size": 1.0,
+                    "price": 100.0,
+                    "notional": 100.0,
+                    "fee": 0.0,
+                    "fee_source": "missing",
+                    "exchange_ts_ns": (self.t0 + 2_000) * 1_000_000,
+                    "ts_ms": self.t0 + 2_000,
+                },
+            ],
+        }
+        bbo_path = self.root / "fee_bbo.ndjson"
+        bbo_path.write_text(
+            json.dumps(
+                self._bbo_row(
+                    seq=1,
+                    venue="arcus",
+                    domain="mainnet",
+                    market="NVDA-USD",
+                    avail_ms=self.t0 + 990,
+                    bid=99.9,
+                    ask=100.1,
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rep = attribute_session(
+            telemetry,
+            bbo_ndjson_path=bbo_path,
+            collector_region="tokyo",
+            campaign_id="tokyo-w01",
+            local_market_key="arcus:mainnet:NVDA-USD",
+            reference_market_keys=[],
+            horizons_ms=(100,),
+            prefer_duckdb=False,
+        )
+        self.assertAlmostEqual(rep["fills"][0]["rated_fee_bps"], 2.0, places=9)
+        self.assertIsNone(rep["fills"][1]["rated_fee_bps"])
+        self.assertFalse(rep["all_fees_rated"])
+        self.assertEqual(rep["rated_fee_statistics"]["valid_label_count"], 1)
+        self.assertAlmostEqual(rep["rated_fee_statistics"]["notional_weighted_bps"], 2.0, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

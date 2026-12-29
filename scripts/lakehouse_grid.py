@@ -943,11 +943,36 @@ def _sql_list(files: Sequence[str]) -> str:
 
 
 DIRECT_BBO_MIN_EXCESS_PCT = 35
+BARRIER_EVENTS: tuple[str, ...] = (
+    "disconnect",
+    "clock_refresh",
+    "sequence_gap",
+    "end",
+    "segment_start",
+    "segment_end",
+)
 
 
-def load_bucket_rows(con, files: Sequence[str], market: str, step_ms: int, *,
-                     with_capacity_id: bool = False, preserve_book_retirements: bool = False):
-    """Return (bucket, bid, ask, bid_sz, ask_sz) numpy columns plus raw stats."""
+def load_bucket_rows(
+    con,
+    files: Sequence[str],
+    market: str,
+    step_ms: int,
+    *,
+    with_capacity_id: bool = False,
+    preserve_book_retirements: bool = False,
+    lifecycle_files: Sequence[str] | None = None,
+    lifecycle_venue: str | None = None,
+):
+    """Return (bucket, bid, ask, bid_sz, ask_sz) numpy columns plus raw stats.
+
+    When ``lifecycle_files`` is provided, matching ``BARRIER_EVENTS`` rows
+    (``disconnect``, ``clock_refresh``, ``sequence_gap``, ``end``,
+    ``segment_start``, ``segment_end``) are injected as ``book_is_tradable = FALSE``
+    so ``build_grid`` masks quotes across outages instead of forward-filling stale
+    prices. Same-millisecond/same-sequence ties resolve conservatively to the
+    barrier (``book_is_tradable ASC``).
+    """
     if not files:
         return None, {"raw_events": 0, "max_gap_ms": 0}
     src = _sql_list(files)
@@ -1046,18 +1071,46 @@ def load_bucket_rows(con, files: Sequence[str], market: str, step_ms: int, *,
     ).fetchone()
     if direct_rows is not None and stats[0] and stats[5] * 100 >= stats[0] * DIRECT_BBO_MIN_EXCESS_PCT:
         selected_rows = direct_rows
-    source_args = [market]
+    source_args: list[Any] = [market]
     validity_column = validity_order = ""
-    if preserve_book_retirements:
-        # Preserve observed empty/crossed books as NaN updates at their own arrival.
+    track_validity = preserve_book_retirements or bool(lifecycle_files)
+    if track_validity:
+        # Preserve observed empty/crossed books and feed_lifecycle barriers as NaN updates.
         quote_columns = f"available_at_ms, sequence, bid_px_f64, ask_px_f64, bid_sz, ask_sz{capacity_sql}"
-        selected_rows = f"""
-            SELECT {quote_columns}, TRUE AS book_is_tradable FROM ({selected_rows}) valid_quotes
-            UNION ALL BY NAME
-            SELECT available_at_ms, sequence, FALSE AS book_is_tradable
-            FROM {relation} WHERE market = ? AND tradable IS FALSE
-        """
-        source_args.append(market)
+        unions = [f"SELECT {quote_columns}, TRUE AS book_is_tradable FROM ({selected_rows}) valid_quotes"]
+        if preserve_book_retirements:
+            unions.append(
+                f"SELECT available_at_ms, sequence, FALSE AS book_is_tradable "
+                f"FROM {relation} WHERE market = ? AND tradable IS FALSE"
+            )
+            source_args.append(market)
+        if lifecycle_files:
+            lfc_src = _sql_list(lifecycle_files)
+            lfc_rel = f"read_parquet({lfc_src}, union_by_name=true)"
+            lfc_cols = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {lfc_rel}").fetchall()}
+            seq_expr = "COALESCE(sequence, 0)" if "sequence" in lfc_cols else "0::BIGINT"
+            where_parts = [
+                f"event IN ({_sql_list(BARRIER_EVENTS)})",
+                "available_at_ms IS NOT NULL",
+            ]
+            if "market" in lfc_cols:
+                where_parts.append("(market IS NULL OR market = '' OR market = ?)")
+                source_args.append(market)
+            if lifecycle_venue is not None:
+                venue_preds = []
+                if "venue" in lfc_cols:
+                    venue_preds.append("venue = ?")
+                    source_args.append(lifecycle_venue)
+                if "raw_source" in lfc_cols:
+                    venue_preds.append("raw_source = ?")
+                    source_args.append(lifecycle_venue)
+                if venue_preds:
+                    where_parts.append("(" + " OR ".join(venue_preds) + ")")
+            unions.append(
+                f"SELECT available_at_ms, {seq_expr} AS sequence, FALSE AS book_is_tradable "
+                f"FROM {lfc_rel} WHERE {' AND '.join(where_parts)}"
+            )
+        selected_rows = "\nUNION ALL BY NAME\n".join(unions)
         validity_column = ", book_is_tradable"
         validity_order = ", book_is_tradable ASC"
     cols = con.execute(

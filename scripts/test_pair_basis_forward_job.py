@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,6 +66,25 @@ class ForwardJobTests(unittest.TestCase):
             job.run_once(self.bundle)
         self.assertFalse(list(self.folder.glob("*.complete.json")))
 
+    def test_correction_cannot_swap_the_original_verified_window_bytes(self):
+        self.register()
+        partial = deepcopy(self.bundle)
+        partial["evidence"]["complete"] = False
+        bind(partial)
+        self.assertEqual(job.run_once(partial)["status"], "INCOMPLETE_EVIDENCE")
+        replacement = deepcopy(self.bundle)
+        windows = dict(WINDOWS)
+        windows["w01"], windows["w02"] = windows["w02"], windows["w01"]
+        replacement["evidence"]["tape_digest"] = job.tape_digest(windows)
+        bind(replacement)
+        replacement["receipt"]["verified_windows"] = windows
+        with patch.object(job, "evaluate_forward", wraps=job.evaluate_forward) as evaluate:
+            with self.assertRaisesRegex(ValueError, "changed_window_receipt"):
+                job.run_once(replacement)
+            evaluate.assert_not_called()
+        self.assertEqual(len(list(self.folder.glob("*.attempt.json"))), 1)
+        self.assertEqual(job.run_once(self.bundle)["status"], "REVIEW_READY")
+
     def test_no_late_registration_no_substituted_evidence(self):
         with self.assertRaisesRegex(ValueError, "late_registration"):
             job.register(self.bundle["registration"])
@@ -94,10 +114,12 @@ class ForwardJobTests(unittest.TestCase):
         read = Path.read_bytes
         for dependency in (
             "pair_basis_replay_market.py",
+            "pair_basis_markouts.py",
             "pair_basis_native.py",
             "pair_basis_journal.py",
             "pair_basis_breaker.py",
             "quant_breaker_suite.py",
+            "quant_trial_ledger.py",
         ):
 
             def altered(path, name=dependency):
@@ -124,6 +146,157 @@ class ForwardJobTests(unittest.TestCase):
         bind(self.bundle)
         self.assertEqual(job.run_once(self.bundle)["status"], "INCOMPLETE_EVIDENCE")
         self.assertFalse(list(self.folder.glob("*.complete.json")))
+
+    def test_corrections_and_disclosure_have_separate_records(self):
+        self.register()
+        partial = deepcopy(self.bundle)
+        del partial["evidence"]["scenarios"]["b"]["portfolio_A"]["fees_usd"]
+        bind(partial)
+        first = job.run_once(partial)
+        self.assertEqual(first["status"], "INCOMPLETE_EVIDENCE")
+        self.assertEqual(first["scenarios"], [])
+        (gap,) = self.folder.glob("*.incomplete.json")
+        self.assertEqual((job._read(gap) or {})["reasons"], ["missing_cash_components"])
+        self.assertNotIn("portfolio_A", gap.read_text())
+        self.assertFalse(list(self.folder.glob("*.complete.json")))
+        final = job.run_once(self.bundle)
+        self.assertEqual(final["status"], "REVIEW_READY")
+        self.assertEqual(job.run_once(self.bundle), final)
+        self.assertEqual(len(list(self.folder.glob("*.attempt.json"))), 2)
+        (done,) = self.folder.glob("*.complete.json")
+        self.assertIn("recorded_ms", job._read(done) or {})
+        with self.assertRaises(ValueError):
+            job.run_once(partial)
+
+    def test_missing_records_are_repairable_before_any_disclosure(self):
+        self.register()
+        for fault in ("paired", "outcome", "risk", "days", "daily_net", "slot", "missing_complete"):
+            with self.subTest(fault=fault):
+                partial = deepcopy(self.bundle)
+                case = partial["evidence"]["scenarios"]["b"]
+                arm = case["portfolio_A"]
+                if fault == "paired":
+                    del case["paired"]
+                elif fault == "outcome":
+                    case["paired"]["A"].pop()
+                elif fault == "risk":
+                    del arm["max_drawdown_usd"]
+                elif fault == "days":
+                    arm["complete"] = False
+                    del arm["days"]
+                elif fault == "daily_net":
+                    arm["days"][1]["net_usd"] = None
+                elif fault == "slot":
+                    del arm["days"][0]["by_slot"]["s0"]
+                else:
+                    del partial["evidence"]["complete"]
+                bind(partial)
+                report = job.run_once(partial)
+                self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                self.assertEqual(report["scenarios"], [])
+                self.assertFalse(list(self.folder.glob("*.complete.json")))
+        self.assertEqual(len(list(self.folder.glob("*.incomplete.json"))), 7)
+        self.assertEqual(job.run_once(self.bundle)["status"], "REVIEW_READY")
+
+    def test_stopped_breaker_cannot_be_replaced_after_a_repairable_gap(self):
+        self.register()
+        partial = deepcopy(self.bundle)
+        del partial["evidence"]["complete"]
+        bind(partial)
+        self.assertEqual(job.run_once(partial)["status"], "INCOMPLETE_EVIDENCE")
+        partial["evidence"]["scenarios"]["a"]["breaker"]["status"] = "STOP_RISK"
+        bind(partial)
+        report = job.run_once(partial)
+        self.assertEqual(report["status"], "STOP_RISK")
+        self.assertEqual(report["scenarios"], [])
+        self.assertEqual(report, job.run_once(partial))
+        with self.assertRaisesRegex(ValueError, "risk_stopped"):
+            job.run_once(self.bundle)
+        self.assertEqual(len(list(self.folder.glob("*.stop.json"))), 1)
+        self.assertFalse(list(self.folder.glob("*.complete.json")))
+
+    def test_unexpected_lookup_failure_does_not_issue_a_correction_receipt(self):
+        self.register()
+        with patch.object(job, "evaluate_forward", side_effect=KeyError), self.assertRaises(KeyError):
+            job.run_once(self.bundle)
+        self.assertFalse(list(self.folder.glob("*.incomplete.json")))
+        alternate = deepcopy(self.bundle)
+        del alternate["evidence"]["scenarios"]["a"]["paired"]
+        bind(alternate)
+        with self.assertRaisesRegex(ValueError, "unfinished_attempt"):
+            job.run_once(alternate)
+        self.assertEqual(job.run_once(self.bundle)["status"], "REVIEW_READY")
+
+    def test_risk_stop_survives_correction_and_incomplete_evidence(self):
+        self.register()
+        incident = deepcopy(self.bundle)
+        incident["evidence"]["complete"] = False
+        incident["evidence"]["scenarios"]["b"]["portfolio_A"]["safety_incident"] = True
+        bind(incident)
+        first = job.run_once(incident)
+        self.assertEqual(first["status"], "STOP_RISK")
+        self.assertEqual(first["scenarios"], [])
+        self.assertEqual(first, job.run_once(incident))
+        with self.assertRaisesRegex(ValueError, "risk_stopped"):
+            job.run_once(self.bundle)
+        self.assertFalse(list(self.folder.glob("*.complete.json")))
+        self.assertEqual(len(list(self.folder.glob("*.stop.json"))), 1)
+        self.assertEqual(len(list(self.folder.glob("*.attempt.json"))), 1)
+
+    def test_interrupted_evaluation_only_retries_the_same_receipt(self):
+        self.register()
+        with patch.object(job, "evaluate_forward", side_effect=OSError), self.assertRaises(OSError):
+            job.run_once(self.bundle)
+        alternate = deepcopy(self.bundle)
+        alternate["evidence"]["scenarios"]["a"]["portfolio_A"]["fees_usd"] = None
+        bind(alternate)
+        with self.assertRaisesRegex(ValueError, "unfinished_attempt"):
+            job.run_once(alternate)
+        self.assertEqual(job.run_once(self.bundle)["status"], "REVIEW_READY")
+        self.assertEqual(len(list(self.folder.glob("*.attempt.json"))), 1)
+
+    def test_interrupted_risk_publication_cannot_be_replaced_by_clean_report(self):
+        self.register()
+        incident = deepcopy(self.bundle)
+        incident["evidence"]["safety_incident"] = True
+        bind(incident)
+        write = job._publish
+
+        def interrupt(path, payload):
+            if path.name.endswith(".stop.json"):
+                raise OSError("simulated interruption")
+            return write(path, payload)
+
+        with patch.object(job, "_publish", side_effect=interrupt), self.assertRaises(OSError):
+            job.run_once(incident)
+        with self.assertRaisesRegex(ValueError, "unfinished_attempt"):
+            job.run_once(self.bundle)
+        self.assertEqual(job.run_once(incident)["status"], "STOP_RISK")
+        self.assertFalse(list(self.folder.glob("*.complete.json")))
+
+    def test_old_unindexed_registrations_are_reported_and_untouched(self):
+        self.folder.mkdir(mode=0o700, parents=True)
+        prior = {"manifest": "1" * 64, "program": "0" * 64, "registered_ms": FIRST - 1}
+        path = self.folder / f"{prior['manifest']}.registration.json"
+        job._publish(path, prior)
+        self.assertEqual(self.register()["legacy_unindexed"], 1)
+        self.assertEqual(job._read(path), prior)
+
+    def test_concurrent_registrations_cannot_reserve_a_shared_study_window(self):
+        original = self.bundle["registration"]
+        revised = dict(original, parent_study="PRIOR   Study", seed=42, allowed_windows=["W01", "w77"])
+
+        def try_register(plan):
+            try:
+                return job.register(plan)["status"]
+            except ValueError as exc:
+                return str(exc)
+
+        with patch.object(job, "_now_ms", return_value=FIRST - 1), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(try_register, [original, revised]))
+            self.assertCountEqual(results, ["REGISTERED", "study_window_reserved"])
+            self.assertEqual(job.register(dict(original, allowed_windows=["w78"]))["status"], "REGISTERED")
+            self.assertEqual(job.register(dict(original, parent_study="other"))["status"], "REGISTERED")
 
     def test_symlink_root_rejected(self):
         target = self.root / "outside"

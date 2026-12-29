@@ -15,6 +15,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from quant_breaker_suite import BreakerThresholds  # noqa: E402
 from quant_research_runner import (  # noqa: E402
+    DEFAULT_INVENTORY_PATH,
     PORTFOLIO_REPLAY_SUBCOMMAND,
     RunnerGateBlockedError,
     check_sealed_holdout_paths,
@@ -35,6 +36,8 @@ class ResearchRunConfig:
     reopen_reason: str | None = None
     inventory_path: Path | None = None
     record_inventory_path: Path | None = None
+    allow_unrecorded: bool = False
+    split_role: str = "selection_dev"
     markout_path: Path | None = None
     param_grid_path: Path | None = None
     degraded_path: Path | None = None
@@ -48,6 +51,20 @@ class ResearchRunConfig:
     bootstrap_block_len: float = 4.0
     bootstrap_n: int = 2000
     bootstrap_seed: int = 42
+    cv_mode: str = "none"
+    cv_splits: int = 5
+    cv_groups: int = 6
+    cv_test_groups: int = 2
+    cv_embargo_ms: int = 0
+    max_cpcv_pbo: float | None = 0.50
+
+    def resolved_record_inventory_path(self) -> Path | None:
+        """Default to recording every trial run unless ``allow_unrecorded=True``."""
+        if self.record_inventory_path is not None:
+            return self.record_inventory_path
+        if self.allow_unrecorded:
+            return None
+        return self.inventory_path if self.inventory_path is not None else DEFAULT_INVENTORY_PATH
 
     def to_thresholds(self) -> BreakerThresholds:
         """Build typed BreakerThresholds from this run configuration."""
@@ -106,6 +123,32 @@ def evaluate_sealed_guard(
     return True, "allowed"
 
 
+def _enforce_cpcv_pbo_gate(manifest: dict[str, Any], max_cpcv_pbo: float | None) -> dict[str, Any]:
+    """Fail-closed veto if CPCV PBO exceeds ``max_cpcv_pbo``."""
+    if max_cpcv_pbo is None:
+        return manifest
+    purged_cv = manifest.get("purged_cv")
+    if not isinstance(purged_cv, Mapping):
+        return manifest
+    cpcv_pbo = purged_cv.get("cpcv_pbo")
+    if not isinstance(cpcv_pbo, Mapping):
+        return manifest
+    pbo_val = cpcv_pbo.get("pbo")
+    if isinstance(pbo_val, bool) or not isinstance(pbo_val, (int, float)):
+        return manifest
+    if float(pbo_val) > float(max_cpcv_pbo) and manifest.get("recommended_status") in {
+        "CANDIDATE",
+        "ADMISSION_READY",
+    }:
+        updated = dict(manifest)
+        updated["recommended_status"] = "HOLD"
+        reason = f"cpcv_pbo={float(pbo_val):.4f} exceeds max_cpcv_pbo={float(max_cpcv_pbo):.4f}"
+        prior = str(updated.get("kill_reason") or "").strip()
+        updated["kill_reason"] = f"{prior}; {reason}" if prior else reason
+        return updated
+    return manifest
+
+
 def run_metrics_pipeline(
     config: ResearchRunConfig,
     *,
@@ -119,21 +162,27 @@ def run_metrics_pipeline(
         out_dir=config.out_dir,
         reopen_reason=config.reopen_reason,
         inventory_path=config.inventory_path,
-        record_inventory_path=config.record_inventory_path,
+        record_inventory_path=config.resolved_record_inventory_path(),
         markout_path=config.markout_path,
         param_grid_path=config.param_grid_path,
         degraded_path=config.degraded_path,
         suite=config.suite,
         arm=config.arm,
         track=config.track,
+        split_role=config.split_role,
         thresholds=config.to_thresholds(),
         hac_max_lag=config.hac_max_lag,
         bootstrap_block_len=config.bootstrap_block_len,
         bootstrap_n=config.bootstrap_n,
         bootstrap_seed=config.bootstrap_seed,
+        cv_mode=config.cv_mode,
+        cv_splits=config.cv_splits,
+        cv_groups=config.cv_groups,
+        cv_test_groups=config.cv_test_groups,
+        cv_embargo_ms=config.cv_embargo_ms,
         env=env,
     )
-    return ResearchRunResult.from_manifest(manifest)
+    return ResearchRunResult.from_manifest(_enforce_cpcv_pbo_gate(manifest, config.max_cpcv_pbo))
 
 
 def run_closed_loop(
@@ -153,18 +202,24 @@ def run_closed_loop(
         replay_subcommand=replay_subcommand,
         reopen_reason=config.reopen_reason,
         inventory_path=config.inventory_path,
-        record_inventory_path=config.record_inventory_path,
+        record_inventory_path=config.resolved_record_inventory_path(),
         markout_path=config.markout_path,
         param_grid_path=config.param_grid_path,
         degraded_path=config.degraded_path,
         suite=config.suite,
         arm=config.arm,
         track=config.track,
+        split_role=config.split_role,
         thresholds=config.to_thresholds(),
         hac_max_lag=config.hac_max_lag,
         bootstrap_block_len=config.bootstrap_block_len,
         bootstrap_n=config.bootstrap_n,
         bootstrap_seed=config.bootstrap_seed,
+        cv_mode=config.cv_mode,
+        cv_splits=config.cv_splits,
+        cv_groups=config.cv_groups,
+        cv_test_groups=config.cv_test_groups,
+        cv_embargo_ms=config.cv_embargo_ms,
         env=env,
     )
-    return ResearchRunResult.from_manifest(manifest)
+    return ResearchRunResult.from_manifest(_enforce_cpcv_pbo_gate(manifest, config.max_cpcv_pbo))

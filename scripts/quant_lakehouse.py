@@ -212,13 +212,13 @@ class StatefulOrderBook:
 
     def __init__(self) -> None:
         self.nonce: int | None = None
-        self.time_ms: int = 0
+        self.time_us: int = 0
         self.bids: dict[Decimal, Decimal] = {}
         self.asks: dict[Decimal, Decimal] = {}
 
     def reset(self) -> None:
         self.nonce = None
-        self.time_ms = 0
+        self.time_us = 0
         self.bids.clear()
         self.asks.clear()
 
@@ -227,7 +227,7 @@ class StatefulOrderBook:
         *,
         nonce: int,
         begin_nonce: int,
-        time_ms: int,
+        time_us: int,
         bids: list[tuple[str, str]],
         asks: list[tuple[str, str]],
         snapshot: bool,
@@ -239,7 +239,7 @@ class StatefulOrderBook:
                 return "ignored_pre_snapshot"
             if nonce <= self.nonce:
                 return "ignored_stale_nonce"
-            if begin_nonce != self.nonce or time_ms < self.time_ms:
+            if begin_nonce != self.nonce or time_us < self.time_us:
                 self.reset()
                 return "gap"
         else:
@@ -257,7 +257,7 @@ class StatefulOrderBook:
                 raise ValueError("reconstructed L2 depth exceeds safety bound")
 
         self.nonce = nonce
-        self.time_ms = time_ms
+        self.time_us = time_us
         return "book"
 
     def top_of_book(self) -> tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None, int, int]:
@@ -268,6 +268,15 @@ class StatefulOrderBook:
         return bid_px, bid_sz, ask_px, ask_sz, len(self.bids), len(self.asks)
 
 
+def _uses_precise_timing(row: dict, *, seen: int, timed: bool) -> bool:
+    precise = "capture_timing" in row
+    if seen and precise != timed:
+        raise ValueError("mixed precise and legacy capture_timing rows")
+    if precise and not isinstance(row["capture_timing"], dict):
+        raise ValueError("invalid capture_timing record")
+    return precise
+
+
 def seal_bronze_capture(
     capture_path: Path,
     *,
@@ -276,6 +285,7 @@ def seal_bronze_capture(
     split_role: str,
     manifest_out: Path | None = None,
     progress: Callable[[int], None] | None = None,
+    _chain_clock: ClockAudit | None = None,
 ) -> dict:
     """Verify a completed raw capture and emit an immutable Bronze manifest."""
     if collector_region not in VALID_REGIONS:
@@ -298,6 +308,7 @@ def seal_bronze_capture(
     segment_continued: bool | None = None
     prev_segment_name: str | None = None
     precise_clock: ClockAudit | None = None
+    first_sequence: int | None = None
     precise_records = 0
     parsed_bytes = 0
     source_counts: Counter[str] = Counter()
@@ -335,10 +346,20 @@ def seal_bronze_capture(
                 if segment_continued:
                     ended = True
 
-            if "capture_timing" in row:
+            if _uses_precise_timing(row, seen=record_count, timed=bool(precise_records)):
                 if precise_clock is None:
-                    precise_clock = ClockAudit(allow_segment_offset=(segment_index is not None and segment_index > 0))
+                    precise_clock = _chain_clock or ClockAudit(
+                        allow_segment_offset=(segment_index is not None and segment_index > 0)
+                    )
+                    stamp = row["capture_timing"]
+                    if precise_clock.run_id is not None:
+                        if stamp.get("run_id") != precise_clock.run_id:
+                            raise ValueError("run_id changed across segments")
+                        if stamp.get("sequence") != precise_clock.sequence + 1:
+                            raise ValueError(f"sequence gap before segment {segment_index}")
                 precise_clock.observe(row)
+                if first_sequence is None:
+                    first_sequence = precise_clock.sequence
                 precise_records += 1
 
             market = row.get("market")
@@ -414,7 +435,7 @@ def seal_bronze_capture(
         "records": record_count,
         "precise_timing_records": precise_records,
         "capture_run_id": precise_clock.run_id if precise_clock is not None else None,
-        "first_sequence": precise_clock.first_sequence if precise_clock is not None else None,
+        "first_sequence": first_sequence,
         "last_sequence": precise_clock.sequence if precise_clock is not None else None,
         "segment_index": segment_index,
         "segment_continued": segment_continued,
@@ -452,8 +473,8 @@ def seal_bronze_segment_chain(
         raise ValueError(f"invalid or private-indicating campaign_id: {campaign_id!r}")
 
     seg_manifests = []
-    expected_run_id: str | None = None
-    prev_last_seq: int | None = None
+    # Rotation does not reset the process clock or its per-worker reconnect epochs.
+    chain_clock = ClockAudit()
     prev_last_at: int | None = None
     prev_filename: str | None = None
     total_records = 0
@@ -468,6 +489,7 @@ def seal_bronze_segment_chain(
             campaign_id=campaign_id,
             collector_region=collector_region,
             split_role=split_role,
+            _chain_clock=chain_clock,
         )
         if seg_meta["artifact_kind"] != "bronze_public_segment" or seg_meta["segment_index"] != expected_idx:
             raise ValueError(f"segment {seg_path} has segment_index={seg_meta.get('segment_index')}, expected {expected_idx}")
@@ -476,15 +498,7 @@ def seal_bronze_segment_chain(
         last_seq = seg_meta["last_sequence"]
         if not run_id or first_seq is None or last_seq is None:
             raise ValueError(f"segment {seg_path} lacks precise capture_timing run_id/sequence")
-        if expected_idx == 0:
-            if first_seq != 1:
-                raise ValueError(f"segment 0 must start at sequence 1, got {first_seq}")
-            expected_run_id = run_id
-        else:
-            if run_id != expected_run_id:
-                raise ValueError(f"run_id changed across segments ({expected_run_id} -> {run_id}); state reset forbidden")
-            if first_seq != (prev_last_seq or 0) + 1:
-                raise ValueError(f"sequence gap between segments {expected_idx - 1} and {expected_idx}: {prev_last_seq} -> {first_seq}")
+        if expected_idx:
             if seg_meta["prev_segment"] != prev_filename:
                 raise ValueError(f"prev_segment pointer mismatch on segment {expected_idx}")
             if seg_meta["first_available_ms"] < (prev_last_at or 0):
@@ -495,7 +509,6 @@ def seal_bronze_segment_chain(
         if is_last and seg_meta["segment_continued"] is not False:
             raise ValueError(f"final segment {expected_idx} lacks terminal collector/end")
 
-        prev_last_seq = last_seq
         prev_last_at = seg_meta["last_available_ms"]
         prev_filename = seg_meta["capture_filename"]
         total_records += seg_meta["records"]
@@ -524,7 +537,7 @@ def seal_bronze_segment_chain(
         "campaign_id": campaign_id,
         "collector_region": collector_region,
         "split_role": split_role,
-        "capture_run_id": expected_run_id,
+        "capture_run_id": chain_clock.run_id,
         "segment_count": len(seg_manifests),
         "segments": seg_manifests,
         "total_records": total_records,
@@ -769,6 +782,8 @@ def normalize_capture(
     campaign_id: str,
     collector_region: str,
     precise_times: bool = False,
+    split_role: str | None = None,
+    bronze_capture_sha256: str | None = None,
     withheld_arcus_trade_markets: frozenset[str] = frozenset(),
     zero_size_trade_scope: ZeroSizeTradeScope | None = None,
     withheld_book: WithheldBookScope | None = None,
@@ -776,6 +791,10 @@ def normalize_capture(
     """Normalize a sealed capture or partitioned archive into 4 receipt-causal Silver tables."""
     if collector_region not in VALID_REGIONS:
         raise ValueError(f"invalid collector_region: {collector_region!r}")
+    if split_role is not None and split_role not in VALID_ROLES:
+        raise ValueError(f"invalid split_role: {split_role!r}; expected {VALID_ROLES}")
+    if bronze_capture_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", bronze_capture_sha256):
+        raise ValueError(f"invalid bronze_capture_sha256: {bronze_capture_sha256!r}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,120}", campaign_id) or PRIVATE_NAME.search(campaign_id):
         raise ValueError(f"invalid or private-indicating campaign_id: {campaign_id!r}")
     if os.path.lexists(output_dir):
@@ -787,6 +806,8 @@ def normalize_capture(
             campaign_id=campaign_id,
             collector_region=collector_region,
             precise_times=precise_times,
+            split_role=split_role,
+            bronze_capture_sha256=bronze_capture_sha256,
             withheld_arcus_trade_markets=withheld_arcus_trade_markets,
             zero_size_trade_scope=zero_size_trade_scope,
             withheld_book=withheld_book,
@@ -800,6 +821,8 @@ def _normalize_capture_into_staging(
     campaign_id: str,
     collector_region: str,
     precise_times: bool = False,
+    split_role: str | None = None,
+    bronze_capture_sha256: str | None = None,
     withheld_arcus_trade_markets: frozenset[str] = frozenset(),
     zero_size_trade_scope: ZeroSizeTradeScope | None = None,
     withheld_book: WithheldBookScope | None = None,
@@ -840,7 +863,9 @@ def _normalize_capture_into_staging(
             raw_source = row["source"]
             event = row["event"]
             received_ms, raw_at = capture_times_ms(row)
-            avail_ms = clock_audit.observe(row) if clock_audit is not None and "capture_timing" in row else raw_at
+            avail_ms = raw_at
+            if clock_audit is not None and _uses_precise_timing(row, seen=seq, timed=clock_audit.run_id is not None):
+                avail_ms = clock_audit.observe(row)
             if raw_at < previous_raw_at or avail_ms < previous_at or ended:
                 raise ValueError("capture receipt/availability invariant violated during normalization")
             previous_raw_at = raw_at
@@ -1232,7 +1257,7 @@ def _normalize_capture_into_staging(
                     outcome = state.apply(
                         nonce=int(ob["nonce"]),
                         begin_nonce=int(ob.get("begin_nonce", 0)),
-                        time_ms=src_ms,
+                        time_us=raw_us,
                         bids=[(lvl["price"], lvl["size"]) for lvl in ob.get("bids", [])],
                         asks=[(lvl["price"], lvl["size"]) for lvl in ob.get("asks", [])],
                         snapshot=(msg_type == "subscribed/order_book"),
@@ -1467,7 +1492,7 @@ def _normalize_capture_into_staging(
                 outcome = state.apply(
                     nonce=ext_seq,
                     begin_nonce=ext_seq - 1,
-                    time_ms=src_ms,
+                    time_us=src_ms * 1_000,
                     bids=[(lvl["p"], lvl[qty_field]) for lvl in data.get("b", [])],
                     asks=[(lvl["p"], lvl[qty_field]) for lvl in data.get("a", [])],
                     snapshot=is_snap,
@@ -1832,6 +1857,10 @@ def _normalize_capture_into_staging(
         "causal_ordering_key": ["venue", "domain", "market", "available_at_ms", "sequence"],
         "tables": tables_meta,
     }
+    if split_role is not None:
+        summary["split_role"] = split_role
+    if bronze_capture_sha256 is not None:
+        summary["bronze_capture_sha256"] = bronze_capture_sha256
     if zero_size_trade_scope is not None:
         summary["artifact_kind"] = "silver_partial_market_projection"
         summary["quarantined_zero_quantity"] = asdict(zero_size_trade_scope)
@@ -2061,6 +2090,114 @@ GROUP BY campaign_id, collector_region, venue, domain, market;
 """
 
 
+_DUCKDB_MEM_LIMIT_RE = re.compile(r"^[1-9][0-9]*(?:[KMGT]i?B)$")
+_SEALED_CAMPAIGN_RE = re.compile(r"(?i)(?:^|[-_])w0*4[1-3](?:$|[-_])")
+
+
+def _collect_campaign_parquet_entries(parquet_root: Path, campaign_ids: list[str]) -> list[dict]:
+    wanted = {f"campaign_id={cid}" for cid in campaign_ids}
+    entries: list[dict] = []
+    for table in TABLES:
+        table_dir = parquet_root / table
+        if not table_dir.is_dir():
+            continue
+        for pq_path in sorted(table_dir.rglob("*.parquet")):
+            rel = pq_path.relative_to(parquet_root)
+            if not any(part in wanted for part in rel.parts):
+                continue
+            sha, size = digest_unchanged(pq_path)
+            entries.append({
+                "path": rel.as_posix(),
+                "table": table,
+                "bytes": size,
+                "sha256": sha,
+            })
+    entries.sort(key=lambda item: item["path"])
+    return entries
+
+
+def _dataset_digest(entries: list[dict]) -> str:
+    h = sha256()
+    for item in entries:
+        h.update(f"{item['path']}\0{item['bytes']}\0{item['sha256']}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def create_catalog_snapshot(
+    parquet_root: Path,
+    snapshot_id: str,
+    *,
+    campaign_ids: list[str],
+    split_role: str,
+    out_dir: Path | None = None,
+) -> dict:
+    """Write an immutable `00_catalog/snapshots/<snapshot_id>.json` cryptographic dataset lock."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,120}", snapshot_id) or PRIVATE_NAME.search(snapshot_id):
+        raise ValueError(f"invalid snapshot_id: {snapshot_id!r}")
+    if split_role not in VALID_ROLES:
+        raise ValueError(f"invalid split_role: {split_role!r}; expected {VALID_ROLES}")
+    cids = sorted(set(campaign_ids))
+    if not cids:
+        raise ValueError("catalog snapshot requires at least one campaign_id")
+    if split_role != "sealed_holdout":
+        for cid in cids:
+            if _SEALED_CAMPAIGN_RE.search(cid):
+                raise ValueError(f"refusing sealed holdout campaign {cid!r} in {split_role!r} snapshot")
+    resolved_root = reject_unsafe_path(parquet_root, must_be_directory=True)
+    entries = _collect_campaign_parquet_entries(resolved_root, cids)
+    if not entries:
+        raise ValueError(f"no Parquet shards found for campaigns {cids} under {resolved_root}")
+    snap_dir = (out_dir or (resolved_root / "00_catalog" / "snapshots"))
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = snap_dir / f"{snapshot_id}.json"
+    payload = {
+        "schema_version": 1,
+        "artifact_kind": "lakehouse_catalog_snapshot",
+        "snapshot_id": snapshot_id,
+        "split_role": split_role,
+        "campaign_ids": cids,
+        "file_count": len(entries),
+        "total_bytes": sum(item["bytes"] for item in entries),
+        "dataset_sha256": _dataset_digest(entries),
+        "files": entries,
+    }
+    write_immutable_json(snap_path, payload)
+    return {**payload, "snapshot_path": str(snap_path)}
+
+
+def verify_catalog_snapshot(snapshot_path: Path, parquet_root: Path) -> dict:
+    """Verify every Parquet shard against an immutable catalog snapshot manifest (fail-closed)."""
+    resolved_snap = reject_unsafe_path(snapshot_path)
+    resolved_root = reject_unsafe_path(parquet_root, must_be_directory=True)
+    snap = json.loads(resolved_snap.read_text(encoding="utf-8"))
+    if not isinstance(snap, dict) or snap.get("artifact_kind") != "lakehouse_catalog_snapshot":
+        raise ValueError("unknown catalog snapshot artifact kind")
+    files = snap.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("catalog snapshot contains no files")
+    recomputed: list[dict] = []
+    for entry in files:
+        rel = entry.get("path")
+        if not isinstance(rel, str) or ".." in Path(rel).parts or Path(rel).is_absolute():
+            raise ValueError(f"unsafe relative path in snapshot: {rel!r}")
+        target = resolved_root / rel
+        if not target.is_file():
+            raise FileNotFoundError(f"snapshot Parquet shard missing: {rel}")
+        sha, size = digest_unchanged(target)
+        if sha != entry.get("sha256") or size != entry.get("bytes"):
+            raise ValueError(f"snapshot shard integrity mismatch for {rel}")
+        recomputed.append({"path": rel, "table": entry.get("table"), "bytes": size, "sha256": sha})
+    if _dataset_digest(recomputed) != snap.get("dataset_sha256"):
+        raise ValueError("catalog snapshot dataset_sha256 mismatch")
+    return {
+        "verified": True,
+        "snapshot_id": snap["snapshot_id"],
+        "split_role": snap["split_role"],
+        "file_count": len(recomputed),
+        "dataset_sha256": snap["dataset_sha256"],
+    }
+
+
 def build_duckdb_lakehouse(
     staging_dir: Path,
     parquet_root: Path,
@@ -2069,8 +2206,14 @@ def build_duckdb_lakehouse(
     sql_out: Path | None = None,
     require_duckdb: bool = False,
     allow_partial_projection: bool = False,
+    memory_limit: str = "4GB",
+    threads: int = 2,
 ) -> dict:
-    """Compile normalized Silver staging tables into Zstd Parquet + DuckDB catalog."""
+    """Compile normalized Silver staging tables into Zstd Parquet + DuckDB catalog atomically."""
+    if not _DUCKDB_MEM_LIMIT_RE.fullmatch(memory_limit):
+        raise ValueError(f"invalid DuckDB memory_limit: {memory_limit!r}")
+    if type(threads) is not int or threads < 1 or threads > 64:
+        raise ValueError(f"invalid DuckDB threads: {threads!r}")
     resolved_staging = reject_unsafe_path(staging_dir, must_be_directory=True)
     manifest = json.loads((resolved_staging / "silver_manifest.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("artifact_kind") not in (
@@ -2116,7 +2259,10 @@ def build_duckdb_lakehouse(
     # Filter COPY blocks to non-empty tables so DuckDB never fails on 0-row files.
     full_sql = generate_duckdb_sql(resolved_staging, parquet_root)
     blocks = [blk.strip() for blk in full_sql.split(";\n") if blk.strip()]
-    executable_blocks = []
+    executable_blocks = [
+        f"SET memory_limit = '{memory_limit}';",
+        f"SET threads = {threads};",
+    ]
     for blk in blocks:
         skip = False
         for name, info in tables.items():
@@ -2132,30 +2278,85 @@ def build_duckdb_lakehouse(
         target_sql.write_text(full_sql, encoding="utf-8")
 
     engine_used = None
+    tmp_db = db_path.with_name(f".{db_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    cid = manifest["campaign_id"]
+    cid_sql = cid.replace("'", "''")
     try:
-        import duckdb  # type: ignore
-
-        conn = duckdb.connect(str(db_path))
         try:
-            conn.execute(exec_sql)
-        finally:
-            conn.close()
-        engine_used = "python_duckdb"
-    except ImportError:
-        duckdb_bin = shutil.which("duckdb")
-        if duckdb_bin:
-            subprocess.run([duckdb_bin, str(db_path)], input=exec_sql.encode("utf-8"), check=True)
-            engine_used = "cli_duckdb"
-        elif require_duckdb:
-            raise RuntimeError("DuckDB is not installed (install `pip install duckdb` or `duckdb` CLI on WSL)")
+            import duckdb  # type: ignore
+
+            if db_path.exists():
+                shutil.copy2(db_path, tmp_db)
+            conn = duckdb.connect(str(tmp_db))
+            try:
+                conn.execute(exec_sql)
+                for name, info in tables.items():
+                    if info["rows"] > 0:
+                        row = conn.execute(
+                            f"SELECT count(*) FROM v_{name} WHERE campaign_id = '{cid_sql}'"
+                        ).fetchone()
+                        got_rows = int(row[0]) if row else -1
+                        if got_rows != info["rows"]:
+                            raise ValueError(
+                                f"post-write row count mismatch for v_{name}: expected {info['rows']}, got {got_rows}"
+                            )
+            finally:
+                conn.close()
+            os.replace(tmp_db, db_path)
+            _fsync_dir(db_path.parent)
+            engine_used = "python_duckdb"
+        except ImportError:
+            duckdb_bin = shutil.which("duckdb")
+            if duckdb_bin:
+                if db_path.exists():
+                    shutil.copy2(db_path, tmp_db)
+                subprocess.run([duckdb_bin, str(tmp_db)], input=exec_sql.encode("utf-8"), check=True)
+                os.replace(tmp_db, db_path)
+                _fsync_dir(db_path.parent)
+                engine_used = "cli_duckdb"
+            elif require_duckdb:
+                raise RuntimeError("DuckDB is not installed (install `pip install duckdb` or `duckdb` CLI on WSL)")
+    finally:
+        for leftover in (tmp_db, Path(f"{tmp_db}.wal")):
+            try:
+                if os.path.lexists(leftover):
+                    leftover.unlink()
+            except OSError:
+                pass
+
+    parquet_manifest_path: str | None = None
+    if engine_used is not None:
+        entries = _collect_campaign_parquet_entries(parquet_root, [cid])
+        if entries:
+            pm_path = parquet_root / f"parquet_manifest_{cid}.json"
+            pm_payload = {
+                "schema_version": 1,
+                "artifact_kind": "silver_parquet_manifest",
+                "campaign_id": cid,
+                "file_count": len(entries),
+                "total_bytes": sum(item["bytes"] for item in entries),
+                "dataset_sha256": _dataset_digest(entries),
+                "files": entries,
+            }
+            if "split_role" in manifest:
+                pm_payload["split_role"] = manifest["split_role"]
+            if "bronze_capture_sha256" in manifest:
+                pm_payload["bronze_capture_sha256"] = manifest["bronze_capture_sha256"]
+            tmp_pm = pm_path.with_name(f".{pm_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+            tmp_pm.write_text(json.dumps(pm_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_pm, pm_path)
+            parquet_manifest_path = str(pm_path)
 
     result = {
-        "campaign_id": manifest["campaign_id"],
+        "campaign_id": cid,
         "sql_path": str(target_sql),
         "parquet_root": str(parquet_root),
         "db_path": str(db_path),
         "executed": engine_used is not None,
         "engine": engine_used,
+        "memory_limit": memory_limit,
+        "threads": threads,
+        "parquet_manifest_path": parquet_manifest_path,
     }
     if partial:
         result["artifact_kind"] = manifest["artifact_kind"]
@@ -2403,6 +2604,8 @@ def main() -> None:
     p_norm.add_argument("--campaign-id", required=True)
     p_norm.add_argument("--collector-region", choices=VALID_REGIONS, required=True)
     p_norm.add_argument("--precise-times", action="store_true")
+    p_norm.add_argument("--split-role", choices=VALID_ROLES)
+    p_norm.add_argument("--bronze-capture-sha256")
     p_norm.add_argument(
         "--withhold-arcus-trade-market", action="append", default=[],
         help="Produce a partial Silver projection without trade subscriptions or prints for this market",
@@ -2422,8 +2625,20 @@ def main() -> None:
     p_duck.add_argument("--db-path", type=Path, required=True)
     p_duck.add_argument("--sql-out", type=Path)
     p_duck.add_argument("--require-duckdb", action="store_true")
+    p_duck.add_argument("--memory-limit", default="4GB")
+    p_duck.add_argument("--threads", type=int, default=2)
     p_duck.add_argument("--allow-partial-projection", action="store_true",
                         help="Build a partial market projection using dedicated Parquet and DuckDB destinations")
+
+    p_snap = sub.add_parser("create-snapshot", help="Lock multi-window Parquet shards into an immutable 00_catalog snapshot")
+    p_snap.add_argument("--parquet-root", type=Path, required=True)
+    p_snap.add_argument("--snapshot-id", required=True)
+    p_snap.add_argument("--campaign-id", dest="campaign_ids", action="append", required=True)
+    p_snap.add_argument("--split-role", choices=VALID_ROLES, required=True)
+
+    p_vsnap = sub.add_parser("verify-snapshot", help="Verify Parquet shards against a 00_catalog snapshot")
+    p_vsnap.add_argument("--snapshot", type=Path, required=True)
+    p_vsnap.add_argument("--parquet-root", type=Path, required=True)
 
     p_bundle = sub.add_parser("bundle-parquet", help="Bundle Parquet shards into one deterministic .tar for Drive")
     p_bundle.add_argument("--source-dir", type=Path, required=True)
@@ -2497,6 +2712,8 @@ def main() -> None:
             campaign_id=args.campaign_id,
             collector_region=args.collector_region,
             precise_times=args.precise_times,
+            split_role=args.split_role,
+            bronze_capture_sha256=args.bronze_capture_sha256,
             withheld_arcus_trade_markets=frozenset(args.withhold_arcus_trade_market),
             zero_size_trade_scope=zero_scope,
             withheld_book=book_scope,
@@ -2509,7 +2726,18 @@ def main() -> None:
             sql_out=args.sql_out,
             require_duckdb=args.require_duckdb,
             allow_partial_projection=args.allow_partial_projection,
+            memory_limit=args.memory_limit,
+            threads=args.threads,
         )
+    elif args.command == "create-snapshot":
+        result = create_catalog_snapshot(
+            args.parquet_root,
+            args.snapshot_id,
+            campaign_ids=args.campaign_ids,
+            split_role=args.split_role,
+        )
+    elif args.command == "verify-snapshot":
+        result = verify_catalog_snapshot(args.snapshot, args.parquet_root)
     elif args.command == "bundle-parquet":
         result = bundle_directory_tar(args.source_dir, args.bundle_out, campaign_id=args.campaign_id)
     elif args.command == "repair-window":

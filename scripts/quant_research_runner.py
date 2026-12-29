@@ -21,6 +21,7 @@ import math
 import os
 import subprocess
 import sys
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,8 +35,10 @@ if str(SCRIPT_DIR) not in sys.path:
 from dead_hypothesis_gate import (  # noqa: E402
     DEFAULT_INVENTORY_REL,
     DeadHypothesisError,
+    _resolve_inventory_path,
     assert_hypothesis_allowed,
 )
+from lakehouse_grid import assert_no_sealed_reference  # noqa: E402
 from purged_cv import (  # noqa: E402
     CombinatorialPurgedCV,
     PurgedKFold,
@@ -43,7 +46,16 @@ from purged_cv import (  # noqa: E402
     verify_split_isolation,
 )
 from quant_breaker_suite import BreakerThresholds, run_breaker_suite  # noqa: E402
-from quant_tearsheet import generate_tearsheet, resolve_track_badge, unwrap_v5b_suite, write_tearsheet  # noqa: E402
+from quant_tearsheet import (  # noqa: E402
+    estimate_trial_count,
+    generate_tearsheet,
+    resolve_track_badge,
+    resolve_trial_suite,
+    unique_fields,
+    unwrap_v5b_suite,
+    write_tearsheet,
+)
+from quant_trial_ledger import TrialAttempt, TrialLedgerError, fingerprint, trial_attempt  # noqa: E402
 
 GATE_BLOCKED_EXIT = 2
 PORTFOLIO_REPLAY_SUBCOMMAND = "basis-portfolio-replay"
@@ -63,13 +75,22 @@ def _parse_positive_int_env(
         return None
     try:
         val = int(raw)
-    except ValueError:
-        return None
-    return val if val > 0 else None
+    except ValueError as exc:
+        raise RunnerGateBlockedError("invalid cumulative trial floor") from exc
+    if val <= 0:
+        raise RunnerGateBlockedError("invalid cumulative trial floor")
+    return val
 
 
 class RunnerGateBlockedError(RuntimeError):
     """Raised when sealed holdout isolation or dead-hypothesis gate blocks a run."""
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    try:
+        return unique_fields(pairs)
+    except ValueError as exc:
+        raise RunnerGateBlockedError(str(exc)) from exc
 
 
 def _sha256_file(path: Path) -> str:
@@ -529,15 +550,80 @@ def _check_family(
     family: str, reopen_reason: str | None, inventory: Path | str | None, record_inventory: Path | str | None,
 ) -> dict[str, Any]:
     try:
+        for ref in (inventory or DEFAULT_INVENTORY_PATH, record_inventory):
+            if ref is not None:
+                path = Path(ref)
+                assert_no_sealed_reference([path, path.resolve()])
         decision = assert_hypothesis_allowed(family, reopen_reason=reopen_reason, inventory_path=inventory)
         if record_inventory is not None and inventory != record_inventory:
             assert_hypothesis_allowed(family, reopen_reason=reopen_reason, inventory_path=record_inventory)
         return decision
     except DeadHypothesisError as exc:
         raise RunnerGateBlockedError(str(exc)) from exc
+    except ValueError as exc:
+        raise RunnerGateBlockedError("invalid research inventory reference") from exc
+
+
+def _check_declared_splits(block: Any, role: str) -> None:
+    """A diagnostic series cannot be relabelled through a wrapper or the CLI default."""
+    if isinstance(block, list):
+        for row in block:
+            _check_declared_splits(row, role)
+        return
+    if not isinstance(block, Mapping):
+        return
+    for key in ("split_role", "split"):
+        if key not in block:
+            continue
+        declared = str(block[key]).strip().lower()
+        holdout = declared in ("holdout", "sealed_holdout", "holdout_vault")
+        if holdout != (role == "sealed_holdout") or (role == "selection_dev" and declared != role):
+            raise RunnerGateBlockedError(f"payload declares split incompatible with split_role={role!r}")
+    for key in ("rows", "windows", "by_window"):
+        rows = block.get(key)
+        if isinstance(rows, Mapping):
+            for row in rows.values():
+                _check_declared_splits(row, role)
+        elif isinstance(rows, list):
+            _check_declared_splits(rows, role)
+    section = "holdout" if role == "sealed_holdout" else "selection_dev"
+    if isinstance(block.get(section), Mapping):
+        _check_declared_splits(block[section], role)
+
+
+def _check_output_paths(
+    source: Path, out: Path, inventory: Path | str | None, record: Path | None,
+    *optional: Path | None, replay: tuple[str, dict[str, str]] | None,
+) -> None:
+    # Never overwrite a source or ledger while replacing reports, even via an alias.
+    output_names = {"run_manifest.json", "breaker_report.json", "tearsheet.json", "tearsheet.html", "purged_cv.json"}
+    inputs = {p.resolve() for p in optional if p is not None}
+    if replay is None:
+        inputs.add(source.resolve())
+    else:
+        output_names.add(source.name)
+        inputs.add(Path(replay[1]["replay_suite_config"]).resolve())
+    outputs = {(out / name).resolve() for name in output_names}
+    books = {Path(inventory or DEFAULT_INVENTORY_PATH).resolve()}
+    if record is not None:
+        books.add(record.resolve())
+    journals = {p.with_name(p.name + ".trials.ndjson").resolve() for p in books}
+    if (books & journals) or ((inputs | outputs) & (books | journals)) or inputs & outputs:
+        raise RunnerGateBlockedError("research evidence, outputs and inventory must use distinct paths")
 
 
 def _publish_reports(files: Mapping[Path, Path]) -> None:
+    # A diagnostic run and a recorded run can share the same output folder.
+    directory = os.open(next(iter(files)).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        _replace_reports(files)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _replace_reports(files: Mapping[Path, Path]) -> None:
     """Replace the manifest last. Restore prior files on a failed rename; never rewind the inventory."""
     published: list[tuple[Path, Path | None]] = []
     try:
@@ -595,85 +681,146 @@ def run_research_pipeline(
     # Stage 1: Sealed holdout guard
     check_sealed_holdout_paths([in_path, mk_path, pg_path, dg_path], env=env)
 
+    rec = Path(record_inventory_path) if record_inventory_path is not None else None
+    inventory_path = _resolve_inventory_path(inventory_path)
+    _check_output_paths(in_path, out_path, inventory_path, rec, mk_path, pg_path, dg_path, replay=_replay)
     # Stage 2: Dead-hypothesis firewall
     gate_decision = _check_family(family, reopen_reason, inventory_path, record_inventory_path)
     raw = in_path.read_bytes() if _replay is None else _replay[0].encode("utf-8")
     input_sha256 = hashlib.sha256(raw).hexdigest()
     text = raw.decode("utf-8")
     del raw
-    payload = json.loads(text)
+    payload = json.loads(text, object_pairs_hook=_unique_fields)
     del text
-    if isinstance(payload, Mapping):
-        declared_split = str(payload.get("split_role") or payload.get("split") or "").strip().lower()
-        if declared_split:
-            is_holdout_payload = declared_split in ("holdout", "sealed_holdout", "holdout_vault")
-            if is_holdout_payload and split_role != "sealed_holdout":
-                raise RunnerGateBlockedError(
-                    f"payload declares split {declared_split!r}, refusing evaluation under split_role={split_role!r}"
-                )
-            if not is_holdout_payload and split_role == "sealed_holdout":
-                raise RunnerGateBlockedError(
-                    f"payload declares split {declared_split!r}, refusing evaluation under split_role='sealed_holdout'"
-                )
-    markout_payload = json.loads(mk_path.read_text(encoding="utf-8")) if mk_path is not None else None
-    param_payload = json.loads(pg_path.read_text(encoding="utf-8")) if pg_path is not None else None
-    degraded_payload = json.loads(dg_path.read_text(encoding="utf-8")) if dg_path is not None else None
+    if split_role not in SPLIT_ROLES:
+        raise RunnerGateBlockedError("invalid split role")
+    _check_declared_splits(payload, split_role)
+
+    def optional(path: Path | None) -> Any:
+        return None if path is None else json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
+
+    markout_payload, param_payload, degraded_payload = map(optional, (mk_path, pg_path, dg_path))
 
     if cv_mode not in CV_MODES:
         raise RunnerGateBlockedError(f"invalid cv_mode {cv_mode!r}; expected one of {CV_MODES}")
 
     cfg = thresholds or BreakerThresholds()
 
-    purged_cv_report: dict[str, Any] | None = None
-    if cv_mode != "none":
-        try:
-            purged_cv_report = evaluate_purged_cv(
-                payload,
-                cv_mode=cv_mode,
-                cv_splits=cv_splits,
-                cv_groups=cv_groups,
-                cv_test_groups=cv_test_groups,
-                cv_embargo_ms=cv_embargo_ms,
-                arm=arm,
-                suite=suite,
+    # Reserve the entire submitted comparison before CV or scoring. A different choice
+    # within a frozen matrix is another observation of that batch, not a fresh budget.
+    floor = _parse_positive_int_env(env=env)
+    count = estimate_trial_count(payload, arm=arm, suite=suite)
+    suite = resolve_trial_suite(payload, arm=arm, suite=suite)
+    try:
+        batch = fingerprint({
+            "input_sha256": input_sha256, "family": family.strip().casefold(),
+            "trial_count": count, "suite": suite, "track": track, "split_role": split_role,
+            "arm": arm if count == 1 else None,
+            "thresholds": asdict(cfg), "markout": markout_payload,
+            "parameters": param_payload, "degraded": degraded_payload,
+            "cv": [cv_mode, cv_splits, cv_groups, cv_test_groups, cv_embargo_ms],
+            "statistics": [hac_max_lag, bootstrap_block_len, bootstrap_n, bootstrap_seed],
+            "replay": _replay[1] if _replay is not None else None,
+        })
+    except (ValueError, OverflowError) as exc:
+        raise RunnerGateBlockedError("non-finite research inputs") from exc
+    selection = fingerprint([batch, arm])
+    try:
+        with trial_attempt(rec, batch=batch, count=count, floor=floor, selection=selection) as attempt:
+            try:
+                selected, siblings, _ = unwrap_v5b_suite(payload, suite=suite, arm=arm)
+            except ValueError as exc:
+                raise RunnerGateBlockedError(str(exc)) from exc
+            if siblings is not None:
+                for series in siblings.values():
+                    _check_declared_splits(series, split_role)
+            elif selected is not payload:
+                _check_declared_splits(selected, split_role)
+            scoring_env = dict(os.environ if env is None else env)
+            if rec is not None or count > 1:
+                scoring_env["ALEPH_MCUM_TRIALS"] = str(attempt.accounting["cumulative_trials"])
+            purged_cv_report: dict[str, Any] | None = None
+            if cv_mode != "none":
+                try:
+                    purged_cv_report = evaluate_purged_cv(
+                        payload,
+                        cv_mode=cv_mode,
+                        cv_splits=cv_splits,
+                        cv_groups=cv_groups,
+                        cv_test_groups=cv_test_groups,
+                        cv_embargo_ms=cv_embargo_ms,
+                        arm=arm,
+                        suite=suite,
+                    )
+                except (ValueError, AssertionError) as exc:
+                    raise RunnerGateBlockedError(f"purged_cv failed: {exc}") from exc
+
+            # Stage 3: Adversarial 5-attack Breaker
+            try:
+                breaker_report = run_breaker_suite(
+                    payload,
+                    param_neighborhood=param_payload,
+                    latency_cohorts=degraded_payload,
+                    arm=arm,
+                    suite=suite,
+                    split_role=split_role,
+                    thresholds=cfg,
+                    track=resolve_track_badge(payload, track)["track_id"],
+                )
+            except ValueError as exc:
+                raise RunnerGateBlockedError(str(exc)) from exc
+
+            # Stage 4: Institutional TearSheet (JSON + zero-CDN HTML)
+            try:
+                tearsheet = generate_tearsheet(
+                    payload,
+                    markout_payload=markout_payload,
+                    breaker_payload=breaker_report,
+                    track=track,
+                    arm=arm,
+                    suite=suite,
+                    split_role=split_role,
+                    initial_capital=cfg.initial_capital_usd,
+                    hac_max_lag=hac_max_lag,
+                    bootstrap_block_len=bootstrap_block_len,
+                    bootstrap_n=bootstrap_n,
+                    bootstrap_seed=bootstrap_seed,
+                    env=scoring_env,
+                )
+            except ValueError as exc:
+                raise RunnerGateBlockedError(str(exc)) from exc
+            return _adjudicate_research(
+                tearsheet, breaker_report, purged_cv_report, attempt, gate_decision,
+                in_path=in_path, out_path=out_path, input_sha256=input_sha256,
+                family=family, suite=suite, split_role=split_role, strict=cfg.strict,
+                m_cum_env=_parse_positive_int_env(env=scoring_env),
+                inventory_path=inventory_path, record_inventory_path=record_inventory_path,
+                reopen_reason=reopen_reason, _replay=_replay,
             )
-        except (ValueError, AssertionError) as exc:
-            raise RunnerGateBlockedError(f"purged_cv failed: {exc}") from exc
-
-    # Stage 3: Adversarial 5-attack Breaker
-    try:
-        breaker_report = run_breaker_suite(
-            payload,
-            param_neighborhood=param_payload,
-            latency_cohorts=degraded_payload,
-            arm=arm,
-            suite=suite,
-            split_role=split_role,
-            thresholds=cfg,
-            track=resolve_track_badge(payload, track)["track_id"],
-        )
-    except ValueError as exc:
+    except TrialLedgerError as exc:
         raise RunnerGateBlockedError(str(exc)) from exc
 
-    # Stage 4: Institutional TearSheet (JSON + zero-CDN HTML)
-    try:
-        tearsheet = generate_tearsheet(
-            payload,
-            markout_payload=markout_payload,
-            breaker_payload=breaker_report,
-            track=track,
-            arm=arm,
-            suite=suite,
-            split_role=split_role,
-            initial_capital=cfg.initial_capital_usd,
-            hac_max_lag=hac_max_lag,
-            bootstrap_block_len=bootstrap_block_len,
-            bootstrap_n=bootstrap_n,
-            bootstrap_seed=bootstrap_seed,
-            env=env,
-        )
-    except ValueError as exc:
-        raise RunnerGateBlockedError(str(exc)) from exc
+
+def _adjudicate_research(
+    tearsheet: dict[str, Any],
+    breaker_report: dict[str, Any],
+    purged_cv_report: dict[str, Any] | None,
+    attempt: TrialAttempt,
+    gate_decision: dict[str, Any],
+    *,
+    in_path: Path,
+    out_path: Path,
+    input_sha256: str,
+    family: str,
+    suite: str | None,
+    split_role: str,
+    strict: bool,
+    m_cum_env: int | None,
+    inventory_path: Path | str | None,
+    record_inventory_path: Path | str | None,
+    reopen_reason: str | None,
+    _replay: tuple[str, dict[str, str]] | None,
+) -> dict[str, Any]:
     tearsheet["input_sha256"] = input_sha256
 
     # Stage 5: Provenance manifest + optional append-only inventory record
@@ -722,12 +869,41 @@ def run_research_pipeline(
     tearsheet["verdict_reasons"] = [kill_reason] if kill_reason else []
     tearsheet["kill_reason"] = kill_reason
     tearsheet["capacity_evidence"] = capacity
-    m_cum_env = _parse_positive_int_env("ALEPH_MCUM_TRIALS", env=env)
+    binding = tearsheet["selection_binding"]
+    if binding["trial_count"] != attempt.accounting["trial_count"]:
+        raise RunnerGateBlockedError("candidate count changed during evaluation")
+    statistical = tearsheet["statistical_verdict"]
+    review = "DIAGNOSTIC_ONLY"
+    limits = []
+    if split_role != "selection_dev":
+        limits.append("non_selection_split")
+    if record_inventory_path is None:
+        limits.append("unrecorded")
+    elif Path(inventory_path or DEFAULT_INVENTORY_PATH).resolve() != Path(record_inventory_path).resolve():
+        limits.append("different_inventories")
+    if not strict:
+        limits.append("non_strict")
+    if binding["status"] not in {"BOUND", "SINGLE"}:
+        limits.append("unbound")
+    if not limits:
+        review = "REVIEW_REQUIRED" if (
+            recommended_status == "CANDIDATE" and statistical["status"] == "ADMISSION_READY"
+        ) else "NOT_READY"
+    review_fields = {
+        "trial_accounting": attempt.accounting,
+        "selection_binding": binding,
+        "research_review": review,
+        "review_limits": limits,
+        "live_authorized": False,
+    }
+    tearsheet.update(review_fields)
     ts_summary = tearsheet.get("summary") or {}
     m_cum_effective = ts_summary.get("dsr_effective_trials", max(1, m_cum_env) if m_cum_env else 1)
 
     manifest: dict[str, Any] = {
         "schema": "alephtx_quant_research_run_v1",
+        **review_fields,
+        "statistical_verdict": statistical,
         "observed_utc": observed_utc,
         "strategy_family": gate_decision["family"],
         "track": tearsheet["track_badge"]["track_id"],
@@ -772,6 +948,28 @@ def run_research_pipeline(
             if isinstance(purged_cv_report.get("cpcv_pbo"), Mapping)
             else None
         )
+    return _publish_research_result(
+        manifest, tearsheet, breaker_report, purged_cv_report, attempt,
+        in_path=in_path, out_path=out_path, replay=_replay, family=family, reopen_reason=reopen_reason,
+        inventory_path=inventory_path, record_inventory_path=record_inventory_path,
+    )
+
+
+def _publish_research_result(
+    manifest: dict[str, Any],
+    tearsheet: dict[str, Any],
+    breaker_report: dict[str, Any],
+    purged_cv_report: dict[str, Any] | None,
+    attempt: TrialAttempt,
+    *,
+    in_path: Path,
+    out_path: Path,
+    replay: tuple[str, dict[str, str]] | None,
+    family: str,
+    reopen_reason: str | None,
+    inventory_path: Path | str | None,
+    record_inventory_path: Path | str | None,
+) -> dict[str, Any]:
     # Render privately first. A rejected run must never appear as a candidate, even
     # to a consumer which imports only the JSON or HTML, or when reusing out_dir.
     out_path.mkdir(parents=True, exist_ok=True)
@@ -784,9 +982,9 @@ def run_research_pipeline(
             "tearsheet_json": "tearsheet.json",
             "tearsheet_html": "tearsheet.html",
         }
-        if _replay is not None:
-            manifest["closed_loop"] = _replay[1]
-            staged(in_path.name).write_bytes(_replay[0].encode("utf-8"))
+        if replay is not None:
+            manifest["closed_loop"] = replay[1]
+            staged(in_path.name).write_bytes(replay[0].encode("utf-8"))
         staged("breaker_report.json").write_text(
             json.dumps(breaker_report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
         )
@@ -803,31 +1001,39 @@ def run_research_pipeline(
             json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8",
         )
 
-        names = ([in_path.name] if _replay else []) + [*outputs.values(), "run_manifest.json"]
+        names = ([in_path.name] if replay else []) + [*outputs.values(), "run_manifest.json"]
         files = {out_path / name: staged(name) for name in names}
         if record_inventory_path is None:
             _publish_reports(files)
             return manifest
         rec_path = Path(record_inventory_path)
         rec_path.parent.mkdir(parents=True, exist_ok=True)
+        review_keys = ("trial_accounting", "selection_binding", "research_review", "review_limits", "live_authorized")
         record = {
+            **{key: manifest[key] for key in review_keys},
+            "statistical_verdict": manifest["statistical_verdict"]["status"],
             "strategy_family": manifest["strategy_family"],
-            "status": recommended_status,
-            "kill_reason": kill_reason,
+            "status": manifest["recommended_status"],
+            "kill_reason": manifest["kill_reason"],
             "evidence_sha256": manifest["evidence_sha256"],
-            "observed_utc": observed_utc,
+            "observed_utc": manifest["observed_utc"],
             "track": manifest["track"],
             "arm": manifest["arm"],
-            "split_role": split_role,
-            "m_cum_effective": m_cum_effective,
+            "split_role": manifest["split_role"],
+            "m_cum_effective": manifest["m_cum_effective"],
             "reopen_reason": (reopen_reason or "").strip(),
         }
         with rec_path.open("a+", encoding="utf-8") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
                 _check_family(family, reopen_reason, inventory_path, rec_path)
+                attempt.append("DISCLOSURE", evidence_sha256=manifest["evidence_sha256"],
+                               manifest_sha256=_sha256_file(staged("run_manifest.json")),
+                               record_sha256=fingerprint(record), status=record["status"],
+                               statistical_verdict=record["statistical_verdict"])
                 handle.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
                 handle.flush()
+                os.fsync(handle.fileno())
                 _publish_reports(files)
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -902,13 +1108,14 @@ def run_closed_loop_research_pipeline(
     """Invoke compiled Rust replay binary from config/tape inputs and run full 5-stage evaluation."""
     cfg_path = Path(replay_suite_config)
     out_path = Path(out_dir)
+    inventory_path = _resolve_inventory_path(inventory_path)
 
     # Check outer paths BEFORE reading cfg_path, then validate nested references against cwd & cfg parent.
     outer_paths: list[Path | str | None] = [cfg_path, markout_path, param_grid_path, degraded_path]
     check_sealed_holdout_paths(outer_paths, env=env)
     source = cfg_path.read_bytes()
     try:
-        cfg_obj = json.loads(source.decode("utf-8"))
+        cfg_obj = json.loads(source.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RunnerGateBlockedError("Unable to validate nested replay paths") from exc
     fields = _path_fields(cfg_obj)

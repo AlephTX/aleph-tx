@@ -3,6 +3,10 @@
 
 Pure Python stdlib (zero DuckDB/Parquet/third-party dependencies; `python3 -S` safe).
 
+The monitor accepts healthy, degraded and missing. Missing includes insufficient
+per-stream evidence. Numeric zeros in that case are lower bounds, never a claim
+that no gap occurred. Bronze row counts include connection lifecycle events.
+
 Security invariant:
   - Strictly allowlists ONLY `selection_dev` directories and manifests.
   - NEVER wildcard-scans `10_bronze_raw/*` or `20_silver_normalized/*` blindly.
@@ -65,7 +69,7 @@ def _finite_float(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 
@@ -74,9 +78,9 @@ def _nonneg_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool) or value is None:
         return default
     if isinstance(value, int):
-        return max(0, value)
+        return value if value >= 0 else default
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
-        return max(0, int(value))
+        return int(value) if value >= 0 else default
     return default
 
 
@@ -87,15 +91,62 @@ def _classify_status(
     row_count: int,
     explicit_status: Any = None,
 ) -> str:
-    if isinstance(explicit_status, str):
-        norm = explicit_status.strip().lower()
-        if norm in ("healthy", "degraded", "missing"):
-            return norm
     if row_count <= 0 or coverage_pct < DEGRADED_MIN_COVERAGE_PCT:
         return "missing"
-    if coverage_pct >= HEALTHY_MIN_COVERAGE_PCT and max_gap_ms <= HEALTHY_MAX_GAP_MS:
-        return "healthy"
-    return "degraded"
+    healthy = coverage_pct >= HEALTHY_MIN_COVERAGE_PCT and max_gap_ms <= HEALTHY_MAX_GAP_MS
+    measured = "healthy" if healthy else "degraded"
+    if explicit_status is None:
+        return measured
+    # A reported status can only make the measured result more conservative.
+    norm = str(explicit_status).strip().lower()
+    if norm not in _STATUS_SEVERITY:
+        return "missing"
+    return max((measured, norm), key=_STATUS_SEVERITY.__getitem__)
+
+
+def _measured_row(
+    manifest: Mapping[str, Any], item: Mapping[str, Any], window: str, venue: str, stream: str
+) -> dict[str, Any]:
+    """Only stream-local metrics can establish health. Keep the monitor's numeric schema."""
+    rows = _nonneg_int(item.get("row_count", item.get("rows")))
+    pct = _finite_float(item.get("coverage_pct"))
+    gaps = _nonneg_int(item.get("gap_count"), -1)
+    longest = _nonneg_int(item.get("max_gap_ms"), -1)
+    # The readiness audit tracks messages separately from lifecycle records and
+    # reports an outage still pending at the end as an unrecovered disconnect.
+    if not rows or not _nonneg_int(item.get("messages", rows)) or pct is None or not 0 <= pct <= 100:
+        pct = 0.0
+    incomplete = (
+        gaps < 0
+        or longest < 0
+        or (gaps > 0 and longest == 0)
+        or _nonneg_int(item.get("unrecovered_disconnects", 0), -1) != 0
+        or _nonneg_int(manifest.get("unrecovered_disconnects", 0), -1) != 0
+    )
+    # Global gaps remain diagnostic only. They cannot satisfy missing local measurements.
+    if gaps < 0:
+        gaps = _nonneg_int(manifest.get("gap_count"))
+    if longest < 0:
+        longest = _nonneg_int(manifest.get("max_gap_ms"))
+    if "last_available_ms" in manifest and "last_available_ms" in item:
+        end = _nonneg_int(manifest["last_available_ms"], -1)
+        last = _nonneg_int(item["last_available_ms"], -1)
+        if not 0 <= last <= end:
+            incomplete = True
+        else:
+            longest = max(longest, end - last)
+    # Classify before rounding so 98.999% cannot be promoted to healthy.
+    status = _classify_status(coverage_pct=pct, max_gap_ms=longest, row_count=rows, explicit_status=item.get("status"))
+    return {
+        "window": window,
+        "venue": venue,
+        "stream": stream,
+        "coverage_pct": round(pct, 2),
+        "gap_count": gaps,
+        "max_gap_ms": longest,
+        "row_count": rows,
+        "status": "missing" if incomplete else status,
+    }
 
 
 def _extract_window_id(manifest: Mapping[str, Any], fallback_stem: str) -> str:
@@ -293,13 +344,6 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
     if is_forbidden_scope_text(window):
         return []
 
-    span_ms = _nonneg_int(manifest.get("span_ms"), default=0)
-    default_cov = _finite_float(manifest.get("coverage_pct"))
-    if default_cov is None:
-        default_cov = min(100.0, (span_ms / float(TEN_HOUR_MS)) * 100.0) if span_ms > 0 else 0.0
-    default_cov = round(max(0.0, min(100.0, default_cov)), 2)
-    default_max_gap = _nonneg_int(manifest.get("max_gap_ms"), default=0)
-
     out: list[dict[str, Any]] = []
 
     # Format A: explicit per-stream coverage records (`streams` or `coverage` or `rows`).
@@ -319,28 +363,7 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
             stream = str(item.get("stream") or "").strip().lower()
             if not venue or not stream or is_forbidden_scope_text(venue) or is_forbidden_scope_text(stream):
                 continue
-            cov_raw = _finite_float(item.get("coverage_pct"))
-            cov = round(max(0.0, min(100.0, cov_raw if cov_raw is not None else default_cov)), 2)
-            gap_count = _nonneg_int(item.get("gap_count"), default=0)
-            max_gap_ms = _nonneg_int(item.get("max_gap_ms"), default=default_max_gap)
-            row_count = _nonneg_int(item.get("row_count"), default=_nonneg_int(item.get("rows"), default=0))
-            out.append(
-                {
-                    "window": item_win,
-                    "venue": venue,
-                    "stream": stream,
-                    "coverage_pct": cov,
-                    "gap_count": gap_count,
-                    "max_gap_ms": max_gap_ms,
-                    "row_count": row_count,
-                    "status": _classify_status(
-                        coverage_pct=cov,
-                        max_gap_ms=max_gap_ms,
-                        row_count=row_count,
-                        explicit_status=item.get("status"),
-                    ),
-                }
-            )
+            out.append(_measured_row(manifest, item, item_win, venue, stream))
         return out
 
     # Format B: `quant_lakehouse.py` Bronze capture / segment-chain manifests.
@@ -376,21 +399,18 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
                 if metrics["has_explicit"]
                 else _nonneg_int(disc_map.get(venue, 0), default=0)
             )
-            cov = default_cov if row_count > 0 else 0.0
+            # A collector's duration and raw counts do not prove a stream ever
+            # produced a quote. Require an explicit per-stream report for that.
             out.append(
                 {
                     "window": window,
                     "venue": venue,
                     "stream": stream,
-                    "coverage_pct": cov,
+                    "coverage_pct": 0.0,
                     "gap_count": gap_count,
-                    "max_gap_ms": default_max_gap,
+                    "max_gap_ms": _nonneg_int(manifest.get("max_gap_ms")),
                     "row_count": row_count,
-                    "status": _classify_status(
-                        coverage_pct=cov,
-                        max_gap_ms=default_max_gap,
-                        row_count=row_count,
-                    ),
+                    "status": "missing",
                 }
             )
         return out
@@ -401,37 +421,13 @@ def _rows_from_manifest(manifest: Mapping[str, Any], fallback_stem: str) -> list
         venue = str(manifest.get("venue") or "all").strip().lower()
         if is_forbidden_scope_text(venue):
             return []
-        gap_count = _nonneg_int(manifest.get("gap_count"), default=0)
         for stream_name, t_meta in sorted(tables.items()):
             if not isinstance(t_meta, Mapping):
                 continue
             norm_stream = str(stream_name).strip().lower()
             if not norm_stream or is_forbidden_scope_text(norm_stream):
                 continue
-            row_count = _nonneg_int(t_meta.get("rows"), default=0)
-            cov_raw = _finite_float(t_meta.get("coverage_pct"))
-            cov = round(
-                max(0.0, min(100.0, cov_raw if cov_raw is not None else (default_cov if row_count > 0 else 0.0))),
-                2,
-            )
-            max_gap = _nonneg_int(t_meta.get("max_gap_ms"), default=default_max_gap)
-            out.append(
-                {
-                    "window": window,
-                    "venue": venue,
-                    "stream": norm_stream,
-                    "coverage_pct": cov,
-                    "gap_count": _nonneg_int(t_meta.get("gap_count"), default=gap_count),
-                    "max_gap_ms": max_gap,
-                    "row_count": row_count,
-                    "status": _classify_status(
-                        coverage_pct=cov,
-                        max_gap_ms=max_gap,
-                        row_count=row_count,
-                        explicit_status=t_meta.get("status"),
-                    ),
-                }
-            )
+            out.append(_measured_row(manifest, t_meta, window, venue, norm_stream))
     return out
 
 

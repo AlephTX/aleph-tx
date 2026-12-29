@@ -116,6 +116,14 @@ class CapacityTests(unittest.TestCase):
         result = check_capacity(data)["results"]["partial_fill"]
         self.assertIn("write_deadline_or_phase", result["gaps"])
 
+    def test_partial_fill_cannot_be_a_read(self):
+        data = synthetic()
+        rows = data["trials"]["partial_fill"]["attempts"]
+        del rows[-5]["fault"]
+        rows.insert(2, dict(kind="runner", offset_ms=0, venue="arcus", weight=2, fault="partial_fill"))
+        result = check_capacity(data)
+        self.assertIn("partial_fill_without_order", result["results"]["partial_fill"]["gaps"])
+
     def test_zero_weight_arcus_pools_and_unpriced_attempts_fail_closed(self):
         data = synthetic()
         for row in data["trials"]["normal"]["attempts"]:
@@ -193,6 +201,28 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(rep4["status"], "INCOMPLETE_EVIDENCE")
         self.assertIn("subaccount_pool_limit", rep4["results"]["normal"]["gaps"])
 
+    def test_history_charges_can_land_at_opposite_ends_of_their_intervals(self):
+        data = synthetic()
+        trial = data["trials"]["normal"]
+        trial["history_billing"] = dict(
+            verified=True, verification_source="synthetic", debit_timing_bound="conservative_attempt_and_receipt"
+        )
+        rows = trial["attempts"]
+        first = dict(kind="external", venue="hl", weight=0, history_rows=3,
+                     offset_ms=-60_000, receipt_offset_ms=-59_999)
+        rows[0:1] = [first, dict(rows[0], offset_ms=-59_999, weight=1040)]
+        rows.insert(5, dict(first, offset_ms=1, receipt_offset_ms=2))
+        # At +1ms both history charges, the background load and the first two
+        # orders fit the inclusive window. Neither uniform endpoint scan sees this.
+        result = check_capacity(data)["results"]["normal"]
+        self.assertEqual(result["peak_weight"]["hl"], 1040 + 2 + 21 + 21)
+        self.assertEqual(result["gaps"], ["sweep_reserve"])
+
+        first["receipt_offset_ms"] = -60_000
+        result = check_capacity(data)["results"]["normal"]
+        self.assertEqual(result["peak_weight"]["hl"], 1063)
+        self.assertEqual(result["gaps"], [])
+
     def test_verified_arcus_pool_and_history_billing_enforce_limits(self):
         data = synthetic()
         for t in data["trials"].values():
@@ -227,9 +257,17 @@ class CapacityTests(unittest.TestCase):
             "debit_timing_bound": "conservative_attempt_and_receipt",
         }
         data_h["trials"]["normal"]["attempts"].insert(
-            1, dict(offset_ms=-30_000, kind="external", venue="hl", weight=0, history_rows=25)
+            1, dict(offset_ms=-30_000, kind="external", venue="hl", weight=0, history_rows=25,
+                    receipt_offset_ms=-29_999)
         )
         rep_h = check_capacity(data_h)
         self.assertEqual(rep_h["status"], "TRACES_CONSISTENT")
         # HL charge(25)[1] == 20 + ceil(25/20) = 22 added to peak 700 -> 722.
         self.assertEqual(rep_h["results"]["normal"]["peak_weight"]["hl"], 722)
+        history = data_h["trials"]["normal"]["attempts"][1]
+        history["weight"] = 1
+        with self.assertRaisesRegex(ValueError, "history_rows_requires_zero_weight_history"):
+            check_capacity(data_h)
+        history["weight"] = 0
+        del history["receipt_offset_ms"]
+        self.assertIn("unpriced_attempt", check_capacity(data_h)["results"]["normal"]["gaps"])

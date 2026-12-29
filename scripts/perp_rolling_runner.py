@@ -25,6 +25,7 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -931,6 +932,37 @@ def run_rolling_loop(
     }
 
 
+def _supervisor_boundary(sender: socket.socket, path: str) -> None:
+    # This parent only manages processes and local files. The child owns
+    # all exchange requests and must supply its own independently attributed frames.
+    sender.sendto(struct.pack("!4sBQQQQ", b"AE45", 1, time.monotonic_ns(), 0, 0, 0), path)
+
+
+def _start_boundary_clock() -> None:
+    path = os.environ.get("ALEPH_E4_BOUNDARY_SOCKET", "")
+    rest = os.environ.get("ALEPH_E4_SOCKET", "")
+    if not (os.path.isabs(path) and os.path.isabs(rest) and os.path.normpath(path) != os.path.normpath(rest)):
+        return
+
+    def emit() -> None:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                sender.setblocking(False)
+                while True:
+                    try:
+                        _supervisor_boundary(sender, path)
+                    except (OSError, ValueError):
+                        pass
+                    time.sleep(1)
+        except OSError:
+            pass
+
+    try:
+        threading.Thread(target=emit, daemon=True, name="e4-supervisor").start()
+    except (OSError, RuntimeError):
+        pass
+
+
 def main() -> None:
     argv = sys.argv[1:]
     if "--" in argv:
@@ -985,6 +1017,7 @@ def main() -> None:
         raise SystemExit("pass perp-capture arguments after `--`")
 
     notify_socket = os.environ.pop("NOTIFY_SOCKET", None)
+    _start_boundary_clock()
     wd_period = watchdog_interval_seconds()
     os.environ.pop("WATCHDOG_PID", None)
     os.environ.pop("WATCHDOG_USEC", None)

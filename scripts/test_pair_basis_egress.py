@@ -114,6 +114,23 @@ class WireTests(unittest.TestCase):
                                                               rounding_unconfirmed=1))
         self.assertFalse(result["live_authorized"])
 
+    def test_history_peak_includes_mixed_debit_times_before_final_sweep(self):
+        obs = wire.Observation(NAMES, START)
+        end = START + wire.WINDOW + 2_000_000
+        proof = dict(verified=True, verification_source="synthetic",
+                     debit_timing_bound="conservative_attempt_and_receipt")
+        obs.accept(71, data(1, 0, 8, 0), end)
+        obs.accept(71, wire.FRAME.pack(b"AE42", 1, START + 1_000_000, 8, 3), end)
+        for seq, cost in enumerate([60] * 17 + [20], 2):
+            obs.accept(71, data(seq, 1_000_000, 1, cost), end)
+        obs.accept(71, data(20, wire.WINDOW + 1_000_000, 8, 0), end)
+        obs.accept(71, wire.FRAME.pack(b"AE42", 20, end, 8, 3), end)
+        # The final phase starts one nanosecond after the second attempt.
+        report = obs.summary(end, history_evidence=proof, final_start_ns=START + wire.WINDOW + 1_000_001)
+        self.assertEqual(report["errors"], {})
+        self.assertEqual(report["fixed_weight_peak_60s"], {"hl": 1040 + 21 + 21})
+        self.assertEqual(report["reserve_exceeded_pre_final"], ["hl"])
+
     def test_reject_unmatched_duplicate_malformed_and_late_history_receipts(self):
         obs = wire.Observation(NAMES, START)
         now = START + 12
@@ -869,12 +886,13 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
 
         from pair_basis_stop_capture import NS_PER_MS, WINDOW_NS, PairedAttemptEmitter
 
-        stop = 2 * WINDOW_NS
-
-        def build_full_exercise():
-            base = capture()
+        def build_full_exercise(*, observed=False, crossed_fault=False, verify_reads=None):
+            base = capture(separate_stops=observed)
+            if observed:
+                base["origin"] = "observed"
             windows = {}
             for case, trial in base["trials"].items():
+                stop = trial["stop_ns"]
                 start = stop - WINDOW_NS
                 end = trial["verified_ns"]
                 obs = wire.Observation(NAMES, start)
@@ -917,6 +935,18 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
                         code, weight = (1, 20) if hl else (5, 40)
                     else:
                         code, weight = (1, 2) if hl else (4, 2)
+                    if crossed_fault and row.get("fault") == "timeout":
+                        # The order code belongs to a different request at
+                        # the same time, venue and weight as the claimed fault.
+                        e0.emit("hl", 2, 2, "runner")
+                        code, weight = 1, 2
+                    if kind == "final_verify" and verify_reads:
+                        # A real account-class read for a different sequence
+                        # at the same time must not rescue a mislabeled write.
+                        e0.emit(row["venue"], 1 if hl else 4, 2, "runner")
+                        for read_code, read_weight in verify_reads[row["venue"]]:
+                            e0.emit(row["venue"], read_code, read_weight, kind)
+                        continue
                     emitters[src_id].emit(
                         row["venue"],
                         code,
@@ -925,6 +955,9 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
                         slot=row.get("slot"),
                         leg=row.get("leg"),
                         fault=row.get("fault"),
+                        terminal_proof_ms=(
+                            (ns - stop) // NS_PER_MS if observed and row.get("leg") == "primary" else None
+                        ),
                     )
                 clk[0] = end
                 s0, l0 = e0.finish()
@@ -961,6 +994,57 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
         self.assertFalse(res["live_authorized"])
         self.assertTrue(all(not g for g in res["coverage_gaps"].values()), res["coverage_gaps"])
         self.assertTrue(all(not r["gaps"] for r in res["results"].values()), res["results"])
+
+        roles = {"one": 0, "two": 1}
+        observed, windows = build_full_exercise(observed=True)
+        valid = wire.audit_observations(observed, roles, windows)
+        self.assertEqual(valid["status"], "TRACES_CONSISTENT")
+        self.assertFalse(valid["live_authorized"])
+        reads = {"hl": [(1, 2), (1, 20)], "arcus": [(4, 2), (5, 40)]}
+        full, measured = build_full_exercise(observed=True, verify_reads=reads)
+        self.assertEqual(wire.audit_observations(full, roles, measured)["status"], "TRACES_CONSISTENT")
+        for venue, bad_reads in (
+            ("hl", [(2, 2)]),  # Same IP weight as clearinghouseState, but a write.
+            ("hl", [(1, 2), (2, 2)]),  # A valid read cannot mask a second mismatched attempt.
+            ("hl", [(1, 60)]),  # userRole
+            ("hl", [(1, 20)]),  # Open orders alone say nothing about positions.
+            ("arcus", [(5, 40)]),
+            ("arcus", [(4, 3)]),
+            ("arcus", [(4, 20)]),  # /v1/markets
+            ("arcus", [(4, 2), (5, 70)]),  # /v1/orders or /v1/fills history
+        ):
+            with self.subTest(venue=venue, verify_reads=bad_reads):
+                bad, meter = build_full_exercise(observed=True, verify_reads=reads | {venue: bad_reads})
+                report = wire.audit_observations(bad, roles, meter)
+                self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                self.assertIn("missing_verification_read", report["coverage_gaps"]["normal"])
+                self.assertFalse(report["live_authorized"])
+        with self.subTest(case="relabel_one_normal_stop"):
+            copies, repeated = {}, {}
+            for name in observed["trials"]:
+                trial = copy.deepcopy(observed["trials"]["normal"])
+                if name != "normal":
+                    next(r for r in trial["streams"][0]["events"] if r.get("leg") == "primary")["fault"] = name
+                copies[name] = trial
+                repeated[name] = copy.deepcopy(windows["normal"])
+            report = wire.audit_observations(dict(observed, trials=copies), roles, repeated)
+            self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+            self.assertTrue(all("reused_observation" in gaps for gaps in report["coverage_gaps"].values()))
+        with self.subTest(case="identical_collector_window"):
+            duplicate = copy.deepcopy(windows)
+            normal, _ = duplicate["normal"]
+            timeout, end = duplicate["timeout"]
+            timeout.start = normal.start
+            duplicate["normal"] = normal, end
+            report = wire.audit_observations(observed, roles, duplicate)
+            self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+            self.assertEqual({k for k, v in report["coverage_gaps"].items() if "reused_observation" in v},
+                             {"normal", "timeout"})
+        with self.subTest(case="fault_on_the_wrong_sequence"):
+            wrong, disputed = build_full_exercise(observed=True, crossed_fault=True)
+            report = wire.audit_observations(wrong, roles, disputed)
+            self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+            self.assertIn("missing_action", report["coverage_gaps"]["timeout"])
 
         # 2. Removing Arcus pool proof reverts to INCOMPLETE_EVIDENCE (unverified_subaccount_pool).
         d1, w1 = build_full_exercise()
@@ -1006,6 +1090,23 @@ class SpreadFundingEnvAuditTests(unittest.TestCase):
         r6 = wire.audit_observations(d6, {"one": 0, "two": 1}, w6)
         self.assertEqual(r6["status"], "INCOMPLETE_EVIDENCE")
         self.assertIn("attempt_mismatch", r6["coverage_gaps"]["normal"])
+
+        # A matching histogram cannot prove which simultaneous retry was billed.
+        for tamper in ("missing_time", "shifted_time", "swapped_rows"):
+            with self.subTest(tamper=tamper):
+                case_data, case_windows = build_full_exercise()
+                first, second = case_data["trials"]["normal"]["streams"][1]["events"][:2]
+                if tamper == "missing_time":
+                    del first["receipt_ns"]
+                elif tamper == "shifted_time":
+                    first["receipt_ns"] += 1
+                else:
+                    first["history_rows"] = 25
+                    obs = case_windows["normal"][0]
+                    obs.receipts[("two", second["seq"])] = (second["receipt_ns"], 25)
+                report = wire.audit_observations(case_data, {"one": 0, "two": 1}, case_windows)
+                self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+                self.assertIn("attempt_mismatch", report["coverage_gaps"]["normal"])
 
         # 8. Pre-final history weight pushing HL past LIMIT - RESERVE (1072) triggers sweep_reserve.
         d7, w7 = build_full_exercise()

@@ -336,6 +336,69 @@ class PairBasisComparisonTests(unittest.TestCase):
 
 
 class PairBasisForwardTests(unittest.TestCase):
+    def test_breaker_stops_take_priority_over_missing_or_malformed_siblings(self):
+        for level, marker in (
+            ("breaker", {"status": "STOP_RISK"}),
+            ("summary", {"safety_incident": True}),
+            ("attack", {"status": "STOP_RISK"}),
+            ("breaker", {"verdict": "STOP_RISK"}),
+        ):
+            with self.subTest(level=level, marker=marker):
+                data = experiment()
+                cases = data["evidence"]["scenarios"]
+                cases["a"] = None
+                brk = cases["b"]["breaker"]
+                target = {"breaker": brk, "summary": brk["summary"], "attack": brk["attacks"]["attack_1_loso"]}
+                target[level].update(marker)
+                report = checked(data)
+                self.assertEqual(report["status"], "STOP_RISK")
+                self.assertEqual(report["scenarios"], [])
+                self.assertEqual(report["reasons"], ["safety_incident"])
+
+    def test_model_delta_is_checked_only_after_all_scenarios_are_complete(self):
+        for guess in ("399", "400", "not a number"):
+            with self.subTest(guess=guess):
+                data = experiment()
+                first, last = data["evidence"]["scenarios"].values()
+                first["model_delta_bp"] = guess
+                del last["portfolio_A"]["fees_usd"]
+                report = checked(data)
+                self.assertEqual(report["reasons"], ["missing_cash_components"])
+                self.assertEqual(report["scenarios"], [])
+        data = experiment()
+        data["evidence"]["scenarios"]["a"]["model_delta_bp"] = "399"
+        report = checked(data)
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+        self.assertEqual(report["reasons"], ["unresolved_evidence"])
+        self.assertEqual(report["scenarios"], [])
+        data["evidence"]["scenarios"]["a"]["model_delta_bp"] = "400"
+        self.assertEqual(checked(data)["status"], "REVIEW_READY")
+
+    def test_incomplete_breaker_and_cash_bridge_withhold_economic_reasons(self):
+        data = experiment()
+        case = data["evidence"]["scenarios"]["b"]
+        case["breaker"]["summary"]["complete"] = False
+        self.assertEqual(checked(data)["status"], "INCOMPLETE_EVIDENCE")
+        case["breaker"]["summary"]["complete"] = True
+        case["portfolio_A"]["gross_cash_usd"] = "0"
+        report = checked(data)
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+        self.assertEqual(report["scenarios"], [])
+        self.assertEqual(report["reasons"], ["unresolved_evidence"])
+
+    def test_late_gap_withholds_every_scenario_and_directional_verdict(self):
+        data = experiment()
+        first, last = data["evidence"]["scenarios"].values()
+        first["portfolio_B"]["max_drawdown_usd"] = "1"
+        for day in first["portfolio_B"]["days"]:
+            day["by_slot"] = {"s0": "1.5", "s1": "0.5"}
+        del last["portfolio_A"]["fees_usd"]
+        report = checked(data)
+        self.assertEqual(report["status"], "INCOMPLETE_EVIDENCE")
+        self.assertEqual(report["reasons"], ["missing_cash_components"])
+        self.assertEqual(report["scenarios"], [])
+        self.assertFalse(report["live_authorized"])
+
     def test_both_arms_require_all_cash_components_and_consistent_gross_peak(self):
         fields = ("gross_cash_usd", "fees_usd", "funding_usd", "inventory_change_usd")
         for arm in ("portfolio_A", "portfolio_B"):

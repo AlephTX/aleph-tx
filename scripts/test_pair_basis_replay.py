@@ -219,7 +219,11 @@ class DualReplayTests(unittest.TestCase):
     def test_no_touch_fill_and_no_future_frame(self):
         data = tape()
         event(data, 500)["books"]["s0"] = pair(NOW + 500, h_bid="99.96", h_ask="99.98")
-        trade(data, 3700, "4")
+        tied = deepcopy(data)
+        trade(tied, 3700, "4")
+        trade(tied, 3900, "5")
+        self.assertIn("ambiguous_print_at_cancel", visible(tied)["portfolio_A"]["gaps"])
+        trade(data, 3701, "4")  # Strictly after cancel.
         trade(data, 3900, "5")
         result = visible(data)
         self.assertEqual(result["portfolio_A"]["counts"]["zero_fill"], 1)

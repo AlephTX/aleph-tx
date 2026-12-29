@@ -20,6 +20,7 @@ from quant_lakehouse import (
     audit_same_ms_bbo_collisions,
     build_duckdb_lakehouse,
     bundle_directory_tar,
+    create_catalog_snapshot,
     deterministic_bbo_bucket_sql,
     evict_local_capture,
     generate_duckdb_sql,
@@ -28,6 +29,7 @@ from quant_lakehouse import (
     seal_bronze_capture,
     seal_bronze_segment_chain,
     unpack_bundle_tar,
+    verify_catalog_snapshot,
 )
 
 
@@ -164,6 +166,42 @@ class QuantLakehouseTests(unittest.TestCase):
                     seal_bronze_capture(bad, split_role="selection_dev", **metadata)
                 with self.assertRaisesRegex(ValueError, "epoch or clock continuity failed"):
                     normalize_capture(bad, self.root / f"silver-{label}", precise_times=True, **metadata)
+
+    def test_lighter_source_time_regression_retires_depth_until_next_snapshot(self) -> None:
+        def book(source, seq, nonce, begin, elapsed_us):
+            return self._timed_row(seq, source, "message", seq * 10, payload={
+                "type": "update/order_book" if begin else "subscribed/order_book",
+                "channel": "order_book:0",
+                "timestamp": self.t0 + seq * 10,
+                "order_book": {
+                    "nonce": nonce, "begin_nonce": begin,
+                    "last_updated_at": self.t0 * 1_000 + elapsed_us,
+                    "bids": [{"price": "100", "size": str(nonce)}],
+                    "asks": [] if begin else [{"price": "101", "size": "1"}],
+                },
+            })
+
+        for source in ("lighter", "lighter_robinhood"):
+            for second_us in (900, 1_100, 1_899, 1_900, 1_910):
+                with self.subTest(source=source, second_us=second_us):
+                    capture = self._write_gz_capture("depth.ndjson.gz", [
+                        book(source, 1, 100, 0, 1_900),
+                        book(source, 2, 101, 100, second_us),
+                        book(source, 3, 102, 101, 2_000),
+                        book(source, 4, 200, 0, 3_000),
+                        self._timed_row(5, "collector", "end", 50),
+                    ])
+                    stage = self.root / f"{source}-{second_us}"
+                    normalize_capture(capture, stage, campaign_id="depth-us", collector_region="local",
+                                      precise_times=True)
+                    quotes = _read_gz_ndjson(stage / "bbo_quotes.ndjson.gz")
+                    events = _read_gz_ndjson(stage / "feed_lifecycle.ndjson.gz")
+                    regressed = second_us < 1_900
+                    expected = [100, 200] if regressed else [100, 101, 102, 200]
+                    self.assertEqual([q["venue_seq"] for q in quotes], expected)
+                    self.assertEqual(sum(e["event"] == "sequence_gap" for e in events), int(regressed))
+                    self.assertEqual(quotes[0]["raw_source_time"], self.t0 * 1_000 + 1_900)
+                    self.assertEqual(quotes[0]["source_time_ms"], self.t0 + 1)
 
     def test_arcus_funding_epoch_isolated_from_arcus_ws_and_normalizes_identically(self) -> None:
         ctx_payload = {
@@ -1055,6 +1093,67 @@ class QuantLakehouseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "traversal"):
             unpack_bundle_tar(evil_tar, evil_man, self.root / "safe_target")
 
+    def test_rolling_chain_keeps_clock_and_disconnect_state_across_files(self) -> None:
+        row = self._timed_row
+        meta = dict(campaign_id="clock-rotation", collector_region="local", split_role="selection_dev")
+        first = self._write_gz_capture("clock.seg0000.ndjson.gz", [
+            row(1, "collector", "segment_start", 0, payload={"segment_index": 0}),
+            row(2, "hyperliquid", "disconnect", 100),
+            row(3, "collector", "segment_end", 18_000_000, payload={"segment_index": 0, "continued": True}),
+        ])
+        for case in ("healthy", "reused_epoch", "shifted_origin", "sub_ms_regression", "untimed_insert", "new_run"):
+            with self.subTest(case=case):
+                rows = [
+                    row(4, "collector", "segment_start", 18_000_000,
+                        avail_sub_ns=10_000 if case == "sub_ms_regression" else 250_000,
+                        payload={"segment_index": 1, "prev_segment": first.name}),
+                    row(5, "hyperliquid", "connected", 18_000_010, epoch=1 if case == "reused_epoch" else 2),
+                    row(6, "collector", "segment_end", 36_300_000, payload={"segment_index": 1, "continued": False}),
+                    row(7, "collector", "end", 36_300_001),
+                ]
+                if case == "untimed_insert":
+                    extra = row(6, "binance", "connected", 18_000_100)
+                    del extra["capture_timing"]
+                    rows.insert(2, extra)
+                elif case == "shifted_origin":
+                    for entry in rows:
+                        for field in ("receipt_monotonic_ns", "available_monotonic_ns"):
+                            entry["capture_timing"][field] += 10_000_000
+                elif case == "new_run":
+                    for entry in rows:
+                        entry["capture_timing"]["run_id"] = "b" * 32
+                second = self._write_gz_capture("clock.seg0001.ndjson.gz", rows)
+                out = self.root / f"{case}.json"
+                if case == "healthy":
+                    chain = seal_bronze_segment_chain([first, second], manifest_out=out, **meta)
+                    self.assertEqual(chain["coverage_class"], "ten_hour_candidate")
+                    self.assertEqual([(s["first_sequence"], s["last_sequence"]) for s in chain["segments"]],
+                                     [(1, 3), (4, 7)])
+                    self.assertEqual(seal_bronze_capture(second, **meta)["first_sequence"], 4)
+                else:
+                    with self.assertRaises(ValueError):
+                        seal_bronze_segment_chain([first, second], manifest_out=out, **meta)
+                    self.assertFalse(out.exists())
+
+    def test_mixing_precise_and_legacy_rows_cannot_publish_precise_output(self) -> None:
+        meta = dict(campaign_id="clock-mixed", collector_region="local")
+        row = self._timed_row
+        for position in (0, 1, 2):
+            rows = [row(1, "binance", "connected", 0), row(2, "binance", "disconnect", 20),
+                    row(3, "collector", "end", 36_300_001)]
+            del rows[position]["capture_timing"]
+            for entry in rows[position + 1:]:
+                entry["capture_timing"]["sequence"] -= 1
+            source = self._write_gz_capture("mixed.ndjson.gz", rows)
+            with self.subTest(position=position, stage="bronze"):
+                with self.assertRaisesRegex(ValueError, "mixed precise and legacy"):
+                    seal_bronze_capture(source, split_role="selection_dev", **meta)
+            with self.subTest(position=position, stage="silver"):
+                stage = self.root / f"stage-{position}"
+                with self.assertRaisesRegex(ValueError, "mixed precise and legacy"):
+                    normalize_capture(source, stage, precise_times=True, **meta)
+                self.assertFalse((stage / "silver_manifest.json").exists())
+
     def test_rolling_segments_seal_chain_and_stateful_book_continuity(self) -> None:
         # Segment 0: opens Lighter Robinhood L2 snapshot (nonce=100) and rotates at +5h.
         seg0_rows = [
@@ -1867,6 +1966,99 @@ class QuantLakehouseTests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), ["exists", "ok"])
         self.assertTrue((race_silver / "silver_manifest.json").is_file())
         self.assertEqual([p.name for p in self.root.glob(".silver-concurrent.staging.*")], [])
+
+    def test_normalize_provenance_atomic_duckdb_replace_and_catalog_snapshot(self) -> None:
+        rows = [
+            self._timed_row(1, "hyperliquid", "connected", 0),
+            self._timed_row(2, "collector", "end", 20),
+        ]
+        src = self._write_gz_capture("prov.ndjson.gz", rows)
+        bronze_sha = sha256(src.read_bytes()).hexdigest()
+        silver = self.root / "silver-prov"
+        summary = normalize_capture(
+            src,
+            silver,
+            campaign_id="tokyo-rwa-20261229-w35",
+            collector_region="tokyo",
+            precise_times=True,
+            split_role="selection_dev",
+            bronze_capture_sha256=bronze_sha,
+        )
+        self.assertEqual(summary["split_role"], "selection_dev")
+        self.assertEqual(summary["bronze_capture_sha256"], bronze_sha)
+
+        parquet_root = self.root / "parquet"
+        db_path = self.root / "lakehouse.duckdb"
+        db_path.write_bytes(b"ORIGINAL_DB")
+
+        # Simulated CLI DuckDB failure must leave existing live db_path untouched and clean tmp files.
+        with mock.patch("quant_lakehouse.shutil.which", return_value="/usr/bin/duckdb"), mock.patch(
+            "quant_lakehouse.subprocess.run", side_effect=subprocess.CalledProcessError(1, "duckdb")
+        ), mock.patch.dict(sys.modules, {"duckdb": None}):
+            with self.assertRaises(subprocess.CalledProcessError):
+                build_duckdb_lakehouse(silver, parquet_root, db_path, memory_limit="2GB", threads=2)
+        self.assertEqual(db_path.read_bytes(), b"ORIGINAL_DB")
+        self.assertEqual(list(self.root.glob(".lakehouse.duckdb.tmp.*")), [])
+
+        # Simulated CLI DuckDB success writes into tmp_db, swaps atomically, and emits parquet_manifest.
+        shard = (
+            parquet_root
+            / "feed_lifecycle"
+            / "collector_region=tokyo"
+            / "venue=hyperliquid"
+            / "utc_date=2027-01-15"
+            / "campaign_id=tokyo-rwa-20261229-w35"
+            / "data_0.parquet"
+        )
+        seen_sql: list[str] = []
+
+        def fake_cli(cmd: list[str], *, input: bytes, check: bool) -> subprocess.CompletedProcess:
+            seen_sql.append(input.decode("utf-8"))
+            Path(cmd[1]).write_bytes(b"UPDATED_DB")
+            shard.parent.mkdir(parents=True, exist_ok=True)
+            shard.write_bytes(b"PAR1fake")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("quant_lakehouse.shutil.which", return_value="/usr/bin/duckdb"), mock.patch(
+            "quant_lakehouse.subprocess.run", side_effect=fake_cli
+        ), mock.patch.dict(sys.modules, {"duckdb": None}):
+            res = build_duckdb_lakehouse(silver, parquet_root, db_path, memory_limit="2GB", threads=2)
+        self.assertEqual(db_path.read_bytes(), b"UPDATED_DB")
+        self.assertIn("SET memory_limit = '2GB';", seen_sql[0])
+        self.assertIsNotNone(res["parquet_manifest_path"])
+        pm = json.loads(Path(res["parquet_manifest_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(pm["split_role"], "selection_dev")
+        self.assertEqual(pm["bronze_capture_sha256"], bronze_sha)
+        self.assertEqual(pm["file_count"], 1)
+
+        # Immutable 00_catalog snapshot locks shards, rejects sealed holdout mix, and detects tampering.
+        with self.assertRaisesRegex(ValueError, "refusing sealed holdout"):
+            create_catalog_snapshot(
+                parquet_root,
+                "bad-snap",
+                campaign_ids=["tokyo-rwa-20261229-w41"],
+                split_role="selection_dev",
+            )
+        snap = create_catalog_snapshot(
+            parquet_root,
+            "dev-snap-v1",
+            campaign_ids=["tokyo-rwa-20261229-w35"],
+            split_role="selection_dev",
+        )
+        snap_path = Path(snap["snapshot_path"])
+        self.assertTrue(snap_path.is_file())
+        verified = verify_catalog_snapshot(snap_path, parquet_root)
+        self.assertTrue(verified["verified"])
+        with self.assertRaises(FileExistsError):
+            create_catalog_snapshot(
+                parquet_root,
+                "dev-snap-v1",
+                campaign_ids=["tokyo-rwa-20261229-w35"],
+                split_role="selection_dev",
+            )
+        shard.write_bytes(b"PAR1tampered")
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            verify_catalog_snapshot(snap_path, parquet_root)
 
 
 if __name__ == "__main__":

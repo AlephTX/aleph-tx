@@ -495,3 +495,22 @@ class NativeLedgerTests(unittest.TestCase):
         slot2["hedge"]["sz_decimals"] = 9
         with self.assertRaisesRegex(ValueError, "invalid_sz_decimals"):
             reconcile_native(s2)
+
+    def test_wide_fill_spread_rejects_bogus_vwap_beyond_display_quantum(self):
+        s = sample()
+        a = s["accounts"][1]
+        f = a["fills"][0]
+        f["size"] = "0.5"
+        f["price"] = "101.00"
+        a["fills"].append(dict(f, size="0.5", price="102.00", fee="0", trade_id="split_wide"))
+        # Exact VWAP is 101.50; mark is 100 (ending_qty=-1, signed_value=-100 -> cash/equity balanced).
+        a["ending_equity"] = "201.45"
+        a["positions"][0]["unrealized_pnl"] = "1.50"
+        slot = s["slots"][0]
+        # 101.10 lies strictly within [101.00, 102.00] yet deviates 0.40 > 0.01 display quantum -> reject.
+        slot["cycles"][0]["second_avg_px"] = slot["journal"][4]["avg_price"] = "101.10"
+        with self.assertRaisesRegex(ValueError, "unverified_vwap"):
+            reconcile_native(s)
+        # Exact VWAP 101.50 reconciles cleanly.
+        slot["cycles"][0]["second_avg_px"] = slot["journal"][4]["avg_price"] = "101.50"
+        self.assertEqual(reconcile_native(s)["status"], "NATIVE_BALANCED")

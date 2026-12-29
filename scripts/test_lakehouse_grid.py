@@ -191,6 +191,68 @@ class LakehouseGridTests(unittest.TestCase):
         finally:
             con.close()
 
+    def test_load_bucket_rows_applies_feed_lifecycle_disconnect_barrier_conservatively(self) -> None:
+        try:
+            import duckdb
+            import numpy as np
+        except ImportError:
+            self.skipTest("duckdb or numpy not installed")
+            return
+        con = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bbo_pq = root / "bbo.parquet"
+                lfc_pq = root / "lifecycle.parquet"
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'NVDA-USD' AS market, true AS tradable, 1000::BIGINT AS available_at_ms,
+                               1::BIGINT AS sequence, 100.0::DOUBLE AS bid_px_f64, 100.1::DOUBLE AS ask_px_f64,
+                               5.0::DOUBLE AS bid_sz, 5.0::DOUBLE AS ask_sz, 'ws' AS transport
+                        UNION ALL
+                        SELECT 'NVDA-USD', true, 2000::BIGINT, 2::BIGINT, 100.2::DOUBLE, 100.3::DOUBLE,
+                               5.0::DOUBLE, 5.0::DOUBLE, 'ws'
+                        UNION ALL
+                        SELECT 'NVDA-USD', true, 5000::BIGINT, 3::BIGINT, 100.5::DOUBLE, 100.6::DOUBLE,
+                               5.0::DOUBLE, 5.0::DOUBLE, 'ws'
+                    ) TO '{bbo_pq}' (FORMAT PARQUET)
+                    """
+                )
+                # Disconnect shares exact (2000, seq=2) with quote -> barrier must win conservatively,
+                # masking [2000, 5000) until fresh quote at 5000. Unrelated venue disconnect is ignored.
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT 'arcus' AS venue, 'arcus' AS raw_source, '' AS market,
+                               'disconnect' AS event, 2000::BIGINT AS available_at_ms, 2::BIGINT AS sequence
+                        UNION ALL
+                        SELECT 'lighter', 'lighter', '', 'disconnect', 1000::BIGINT, 10::BIGINT
+                    ) TO '{lfc_pq}' (FORMAT PARQUET)
+                    """
+                )
+                cols, stats = lg.load_bucket_rows(
+                    con,
+                    [str(bbo_pq)],
+                    "NVDA-USD",
+                    1000,
+                    lifecycle_files=[str(lfc_pq)],
+                    lifecycle_venue="arcus",
+                )
+                grid = lg.build_grid(cols, stats, 1000, 6000, 1000)
+                assert grid is not None
+                # Bucket 0 (1000ms): valid 100.0 (lighter disconnect ignored).
+                self.assertAlmostEqual(float(grid.bid[0]), 100.0)
+                # Buckets 1..3 (2000, 3000, 4000ms): masked to NaN and i64::MAX age.
+                for idx in (1, 2, 3):
+                    self.assertTrue(np.isnan(grid.bid[idx]), f"bucket {idx} not masked")
+                    self.assertEqual(int(grid.age_steps[idx]), np.iinfo(np.int64).max)
+                # Bucket 4 (5000ms): fresh post-reconnect quote restores tradable state.
+                self.assertAlmostEqual(float(grid.bid[4]), 100.5)
+                self.assertEqual(int(grid.age_steps[4]), 0)
+        finally:
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
