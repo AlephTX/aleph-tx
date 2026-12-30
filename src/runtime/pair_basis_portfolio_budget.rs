@@ -14,7 +14,52 @@ use crate::strategy::pair_basis::{
     EntryGateDecision, PairBasisConfig, PairBasisCoordinator, effective_equity_after_reserve,
 };
 use anyhow::{Result, ensure};
+use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
+
+/// O(1) sibling-visible state of one slot captured before stepping so intra-sweep tail
+/// re-ranking also triggers when an open slot's `Hold` heals stale valuation or updates
+/// `open_notional_usd` / pending / residual flags (`P2-1`), keeping unchanged flat `Hold`s O(1).
+#[derive(Clone, Copy)]
+pub(in crate::runtime::pair_basis_portfolio) struct SlotSiblingState {
+    val_window: Option<(u64, u64)>,
+    open_notional_usd: f64,
+    pending_confirm: bool,
+    confirmed_residual: bool,
+}
+
+impl SlotSiblingState {
+    pub(in crate::runtime::pair_basis_portfolio) fn capture<P: VenuePort, H: VenuePort>(
+        c: &PairBasisCoordinator<P, H>,
+    ) -> Self {
+        Self {
+            val_window: c.open_valuation_valid_window(),
+            open_notional_usd: c.open_notional_usd(),
+            pending_confirm: c.has_pending_position_confirmation(),
+            confirmed_residual: c.confirmed_unplanned_residual_since_ms().is_some(),
+        }
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn changed_since(
+        self,
+        before: Self,
+        now_ms: u64,
+    ) -> bool {
+        let fresh = |w: Option<(u64, u64)>| {
+            w.is_some_and(|(lo, hi)| now_ms > 0 && now_ms >= lo && now_ms <= hi)
+        };
+        fresh(self.val_window) != fresh(before.val_window)
+            || (self.open_notional_usd - before.open_notional_usd).abs() > 1e-6
+            || self.pending_confirm != before.pending_confirm
+            || self.confirmed_residual != before.confirmed_residual
+    }
+}
+
+pub(in crate::runtime::pair_basis_portfolio) fn uses_per_leg_venue_open(
+    mode: PortfolioFlatRankingMode,
+) -> bool {
+    matches!(mode, PortfolioFlatRankingMode::MarginEfficiency { .. })
+}
 
 /// Intra-sweep virtual exposure & margin overlay used by shadow sweeps after earlier flat slots
 /// emit `ShadowSignal` entries so remaining unvisited flat slots re-rank against live headroom.
@@ -177,7 +222,9 @@ impl PortfolioTelemetry {
         policy: PortfolioLoopPolicy,
         slot_eff_imr: Option<f64>,
     ) -> EntryGateDecision {
-        let (window, total_open, p_open, h_open) = siblings.with_slot(slot);
+        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let (window, total_open, p_open, h_open) =
+            siblings.with_slot_mode(slot, per_leg && venues.0 == venues.1);
         if ts == 0 || !window.is_some_and(|(lo, hi)| ts >= lo && ts <= hi) {
             return EntryGateDecision::Block("stale_open_position_valuation");
         }
@@ -408,6 +455,74 @@ impl PortfolioTelemetry {
         }
     }
 
+    /// Record per-slot intra-window margin reservations on `"enter"` and clamp `"exit"`
+    /// releases strictly to what `(pair_id, venue)` actually booked in the current reconcile
+    /// window, preventing `UsRth -> OffHours` IMR hikes or pre-reconcile exits from erasing
+    /// concurrent siblings' intra-window margin reservations (`P1-2`).
+    pub(in crate::runtime::pair_basis_portfolio) fn record_paired_outcome_margin(
+        &mut self,
+        outcome: &crate::strategy::pair_basis::PairStepOutcome,
+        fallback_clip_usd: f64,
+        max_venue_leverage: f64,
+        ranking_mode: PortfolioFlatRankingMode,
+        cfg: &PairBasisConfig,
+        now_ms: u64,
+    ) {
+        if let crate::strategy::pair_basis::PairStepOutcome::PairedExecuted {
+            kind,
+            first_leg,
+            first_filled,
+            second_filled,
+            first_avg_px,
+            second_avg_px,
+            ..
+        } = outcome
+        {
+            let eff_imr = slot_effective_imr(cfg, max_venue_leverage, ranking_mode, now_ms);
+            let leg_margin =
+                |qty: rust_decimal::Decimal, px: Option<rust_decimal::Decimal>| -> f64 {
+                    let ntl = px
+                        .and_then(|p| (qty.abs() * p).to_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(fallback_clip_usd);
+                    ntl * eff_imr
+                };
+            let m1 = leg_margin(*first_filled, *first_avg_px);
+            let m2 = leg_margin(*second_filled, *second_avg_px);
+            let venues = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+            let (v1, v2) = match first_leg {
+                crate::runtime::venue_port::LegRole::Primary => venues,
+                crate::runtime::venue_port::LegRole::Hedge => (venues.1, venues.0),
+            };
+            if *kind == "enter" {
+                for (v, m) in [(v1, m1), (v2, m2)] {
+                    if m.is_finite() && m > 0.0 {
+                        *self
+                            .slot_intra_margin_consumed
+                            .entry((cfg.pair_id.clone(), v))
+                            .or_insert(0.0) += m;
+                        self.record_intra_window_margin_entry(v, m);
+                    }
+                }
+            } else if *kind == "exit" {
+                for (v, m) in [(v1, m1), (v2, m2)] {
+                    if m.is_finite()
+                        && m > 0.0
+                        && let Some(booked) = self
+                            .slot_intra_margin_consumed
+                            .get_mut(&(cfg.pair_id.clone(), v))
+                    {
+                        let rel = m.min(*booked).max(0.0);
+                        *booked = (*booked - rel).max(0.0);
+                        if rel > 0.0 {
+                            self.release_intra_window_margin_exit(v, rel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(in crate::runtime::pair_basis_portfolio) fn clear_reconciled_unpriced_reserves<
         P: VenuePort,
         H: VenuePort,
@@ -417,6 +532,44 @@ impl PortfolioTelemetry {
     ) {
         for coord in coords {
             self.maybe_clear_slot_unpriced_reserve(coord);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn maybe_rerank_live_tail<
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote>,
+    >(
+        &self,
+        pass: &super::SlotPass,
+        tail: &mut [usize],
+        coords: &[PairBasisCoordinator<P, H>],
+        idx: usize,
+        before_sib: SlotSiblingState,
+        should_rerank: bool,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) {
+        if tail.is_empty() {
+            return;
+        }
+        if should_rerank
+            || SlotSiblingState::capture(&coords[idx]).changed_since(before_sib, now_ms)
+        {
+            let nb = self.ranking_budget_with_policy(
+                coords,
+                daily_loss,
+                caps,
+                policy,
+                slot_retry_after_ms,
+                None,
+            );
+            pass.rerank_tail_with_budget(tail, coords, now_ms, fx_provider, Some(nb));
         }
     }
 }

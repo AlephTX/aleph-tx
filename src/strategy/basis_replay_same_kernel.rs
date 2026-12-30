@@ -546,10 +546,14 @@ impl<'a> SameKernelSession<'a> {
         let pm = p_mid_dec.to_f64().context("primary mid overflow")?;
         let hm = h_mid_dec.to_f64().context("hedge mid overflow")?;
         // Settle funding strictly on pre-action inventory at each settlement timestamp before fills.
+        let scaled_settle = FundingTimelineTracker::scale_primary_leg_settlements(
+            &frame.leg_settlements,
+            self.primary_mtm_scale(),
+        );
         self.funding_tracker.on_frame_pre_action(
             now_ms,
             frame.funding_clock,
-            &frame.leg_settlements,
+            scaled_settle.as_ref().unwrap_or(&frame.leg_settlements),
             self.inv_primary,
             self.inv_hedge,
             pm,

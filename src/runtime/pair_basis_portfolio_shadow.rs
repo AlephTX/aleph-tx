@@ -3,8 +3,8 @@
 #[cfg(test)]
 use super::config::{PortfolioFlatRankingMode, PortfolioNotionalCapBasis};
 use super::telemetry::{
-    PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, VirtualSweepOverlay, slot_effective_imr,
-    slot_effective_imr_raw,
+    PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, SlotSiblingState, VirtualSweepOverlay,
+    slot_effective_imr, slot_effective_imr_raw, uses_per_leg_venue_open,
 };
 use super::{
     PEG_MAX_FUTURE_SKEW_MS, PairPortfolioConfig, PortfolioLoopPolicy, PortfolioRiskCaps,
@@ -453,7 +453,10 @@ where
             .min_order_notional_usd
             .max(cfg.hedge.min_order_notional_usd);
         let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
-        let mut siblings = SiblingBudgetSnapshot::capture(coords, idx, p_venue, h_venue);
+        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let mut siblings =
+            SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
+        let before_sib = SlotSiblingState::capture(&coords[idx]);
         siblings.agg_notional += virtual_agg_one_side_usd;
         siblings.primary_venue_open += virtual_venue_open.get(p_venue).copied().unwrap_or(0.0);
         siblings.hedge_venue_open += virtual_venue_open.get(h_venue).copied().unwrap_or(0.0);
@@ -526,7 +529,7 @@ where
             if reserved_ntl.is_finite() && reserved_ntl > 0.0 {
                 virtual_agg_one_side_usd += reserved_ntl;
                 *virtual_venue_open.entry(p_venue).or_insert(0.0) += reserved_ntl;
-                if h_venue != p_venue {
+                if per_leg || h_venue != p_venue {
                     *virtual_venue_open.entry(h_venue).or_insert(0.0) += reserved_ntl;
                 }
                 let eff_imr = slot_effective_imr(
@@ -576,28 +579,32 @@ where
             slot_last_fx_block[idx] = None;
         }
         outcomes.push((idx, outcome));
-        if mutated_virtual && pos + 1 < order.len() {
-            let overlay = VirtualSweepOverlay {
-                agg_one_side_usd: virtual_agg_one_side_usd,
-                venue_open: Some(&virtual_venue_open),
-                venue_margin: Some(&virtual_venue_margin),
-            };
+        if pos + 1 < order.len() {
             let rr_ms = clock.now_unix_ms();
-            let nb = telemetry.ranking_budget_with_policy(
-                coords,
-                daily_loss,
-                caps,
-                policy,
-                slot_retry_after_ms,
-                Some(overlay),
-            );
-            pass.rerank_tail_with_budget(
-                &mut order[pos + 1..],
-                coords,
-                rr_ms,
-                fx_provider,
-                Some(nb),
-            );
+            if mutated_virtual
+                || SlotSiblingState::capture(&coords[idx]).changed_since(before_sib, rr_ms)
+            {
+                let overlay = VirtualSweepOverlay {
+                    agg_one_side_usd: virtual_agg_one_side_usd,
+                    venue_open: Some(&virtual_venue_open),
+                    venue_margin: Some(&virtual_venue_margin),
+                };
+                let nb = telemetry.ranking_budget_with_policy(
+                    coords,
+                    daily_loss,
+                    caps,
+                    policy,
+                    slot_retry_after_ms,
+                    Some(overlay),
+                );
+                pass.rerank_tail_with_budget(
+                    &mut order[pos + 1..],
+                    coords,
+                    rr_ms,
+                    fx_provider,
+                    Some(nb),
+                );
+            }
         }
     }
     Ok(outcomes)
@@ -735,3 +742,7 @@ mod m16_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m18_tests.rs"]
 mod m18_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m18_r2_tests.rs"]
+mod m18_r2_tests;

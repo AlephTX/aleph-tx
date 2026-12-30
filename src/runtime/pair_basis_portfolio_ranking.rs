@@ -6,7 +6,7 @@
 //! coverage ratio, and sided `FxScaleTriple` (`buy_primary` / `sell_primary`) before ranking.
 
 use super::SiblingBudgetSnapshot;
-use super::budget::{PortfolioRankingBudget, slot_effective_imr};
+use super::budget::{PortfolioRankingBudget, slot_effective_imr, uses_per_leg_venue_open};
 use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::pair_basis_portfolio::PortfolioLoopPolicy;
 use crate::runtime::pair_basis_portfolio::config::PortfolioFlatRankingMode;
@@ -466,7 +466,9 @@ where
         {
             return None;
         }
-        let mut siblings = SiblingBudgetSnapshot::capture(coords, idx, p_venue, h_venue);
+        let per_leg = uses_per_leg_venue_open(b.flat_ranking_mode);
+        let mut siblings =
+            SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
         let extra_margin = if let Some(ov) = b.virtual_overlay {
             siblings.agg_notional += ov.agg_one_side_usd;
             siblings.primary_venue_open += ov

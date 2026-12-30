@@ -514,3 +514,158 @@ fn m17_r2_p2_1_binary_venue_cap_mid_bound_and_passive_alo_sibling_floor_symmetry
         "passive ALO sibling below 0.20-lot resting min_notional floor must be skipped"
     );
 }
+
+#[test]
+fn m18_r2_p2_2_cross_stablecoin_primary_funding_scales_by_fx_in_same_kernel() {
+    // Carbon R7 [P2-2]: USDH primary / USDC hedge at USDH/USDC = 0.80 -> +25 USDH funding
+    // scales to +$20 Hedge-USD (NOT +$25), so small_dex equity is ~$120 and S2 ($123) blocks!
+    use crate::strategy::pair_basis::FxQuote;
+    let mut venues = BTreeMap::new();
+    venues.insert(
+        "small_dex".to_owned(),
+        ReplayVenueRiskCap {
+            equity_usd: 100.0,
+            max_leverage: 1.0,
+            max_margin_util: 0.90,
+            default_imr_fraction: Some(0.20),
+            off_hours_imr_multiplier: None,
+        },
+    );
+    venues.insert(
+        "lighter".to_owned(),
+        ReplayVenueRiskCap {
+            equity_usd: 10_000.0,
+            max_leverage: 5.0,
+            max_margin_util: 0.90,
+            default_imr_fraction: Some(0.20),
+            off_hours_imr_multiplier: None,
+        },
+    );
+    let mk_fx_cfg = |clip: f64| {
+        let mut c = r2_cfg("small_dex", "lighter", clip, 250.0, "0.01", 10.0);
+        c.core.max_order_usd = 250.0;
+        c.core.primary_entry_fee_bps = 0.0;
+        c.core.primary_exit_fee_bps = 0.0;
+        c.primary_taker_fee_bps = 0.0;
+        c.cross_stablecoin_fx = Some(ReplayCrossStablecoinFxConfig {
+            enabled: true,
+            max_fx_age_ms: 5_000,
+            max_depeg_bps: 3_000.0,
+        });
+        c
+    };
+    let with_fx = |mut f: BasisReplayFrame, r: f64| {
+        f.fx_quote = Some(FxQuote::new(r, 1.0, f.now_ms).with_sided_bbo(r, r, 1.0, 1.0));
+        f
+    };
+    // Primary native $123.75 * 0.80 = $99.00 Hedge-USD vs hedge $99.20 -> qty=1.00 ($99.22 <= $100 cap)!
+    let f1 = with_fx(
+        deep_frame(1_100, "123.73", "123.75", "99.20", "99.22"),
+        0.80,
+    );
+    let mut f2_oracle = with_fx(
+        deep_frame(1_200, "123.74", "123.76", "99.00", "99.02"),
+        0.80,
+    );
+    f2_oracle.leg_settlements[0].push(LegSettledFunding {
+        at_ms: 1_200,
+        rate: dec("-0.25"),
+        oracle_price: dec("100.0"),
+        settlement_currency: "USDH".to_owned(),
+        pricing_basis: "settled_oracle".to_owned(),
+        witness: None,
+    });
+    let mut f2_witness = f2_oracle.clone();
+    f2_witness.leg_settlements[0][0].witness =
+        Some(crate::strategy::relative_value::WitnessedSettlement {
+            at_ms: 1_200,
+            exchange_time_ms: 1_200,
+            available_at_ms: None,
+            rate: dec("-0.25"),
+            long_cash_low_per_base: dec("25.0"),
+            long_cash_high_per_base: dec("25.0"),
+        });
+    let f3 = with_fx(
+        deep_frame(1_300, "124.00", "124.02", "98.98", "99.00"),
+        0.80,
+    );
+    let f_s2 = with_fx(
+        deep_frame(1_400, "123.73", "123.75", "99.20", "99.22"),
+        0.80,
+    );
+
+    let manifest = PortfolioReplayManifest {
+        allow_remaining_headroom_downsizing: false,
+        venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
+            venues,
+            fail_closed_unknown_venue: true,
+            dynamic_venue_equity: true,
+        }),
+        entries: vec![
+            sym_spec("S1", "small_dex-lighter", Some(0.20)),
+            sym_spec("S2", "small_dex-lighter", Some(0.20)),
+        ],
+        ..Default::default()
+    };
+    for (tag, f2) in [("oracle", f2_oracle), ("witness", f2_witness)] {
+        let rep = run_same_kernel_portfolio_basis_replay(
+            &manifest,
+            &[mk_fx_cfg(99.5), mk_fx_cfg(123.0)],
+            vec![vec![f1.clone(), f2, f3.clone()], vec![f_s2.clone()]],
+        )
+        .expect("sk fx funding");
+        let small_eq = rep.terminal_venue_equity_usd["small_dex"];
+        assert!(
+            small_eq > 119.5 && small_eq < 121.0,
+            "{tag}: got {small_eq}"
+        );
+        assert_eq!(
+            (
+                rep.symbols[0].report.exits_filled,
+                rep.symbols[1].report.entries_filled,
+                rep.venue_cap_blocked_entries
+            ),
+            (1, 0, 1),
+            "{tag}"
+        );
+        let sum_delta = (small_eq - 100.0) + (rep.terminal_venue_equity_usd["lighter"] - 10_000.0);
+        assert!(
+            (rep.portfolio_realized_funding_net_usd - 20.0).abs() < 1e-6,
+            "{tag}: expected scaled funding +$20, got {}",
+            rep.portfolio_realized_funding_net_usd
+        );
+        assert!(
+            (sum_delta - rep.portfolio_net_cash_with_realized_funding_usd).abs() < 1e-6,
+            "{tag}: sum_delta={sum_delta} vs net_cash_with_funding={}",
+            rep.portfolio_net_cash_with_realized_funding_usd
+        );
+    }
+
+    // Premium FX = 1.05: -25 USDH funding paid books -$26.25 Hedge-USD (not -$25.00)!
+    let p1 = with_fx(deep_frame(1_100, "94.26", "94.28", "99.20", "99.22"), 1.05);
+    let mut p2 = with_fx(deep_frame(1_200, "94.27", "94.29", "99.00", "99.02"), 1.05);
+    p2.leg_settlements[0].push(LegSettledFunding {
+        at_ms: 1_200,
+        rate: dec("0.25"),
+        oracle_price: dec("100.0"),
+        settlement_currency: "USDH".to_owned(),
+        pricing_basis: "settled_oracle".to_owned(),
+        witness: None,
+    });
+    let p3 = with_fx(deep_frame(1_300, "94.48", "94.50", "98.98", "99.00"), 1.05);
+    let rep_prem = run_same_kernel_portfolio_basis_replay(
+        &PortfolioReplayManifest {
+            entries: vec![sym_spec("P1", "small_dex-lighter", Some(0.20))],
+            ..manifest
+        },
+        &[mk_fx_cfg(99.5)],
+        vec![vec![p1, p2, p3]],
+    )
+    .expect("sk fx prem");
+    assert_eq!(rep_prem.total_exits_filled, 1);
+    assert!(
+        rep_prem.terminal_venue_equity_usd["small_dex"] < 74.5,
+        "got {}",
+        rep_prem.terminal_venue_equity_usd["small_dex"]
+    );
+}

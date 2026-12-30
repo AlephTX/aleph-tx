@@ -28,8 +28,8 @@ mod consumption;
 #[path = "pair_basis_portfolio_ranking.rs"]
 mod ranking;
 pub(super) use budget::{
-    PortfolioRankingBudget, VirtualSweepOverlay, slot_effective_imr, slot_effective_imr_raw,
-    validate_caps_and_policy,
+    PortfolioRankingBudget, SlotSiblingState, VirtualSweepOverlay, slot_effective_imr,
+    slot_effective_imr_raw, uses_per_leg_venue_open, validate_caps_and_policy,
 };
 
 const TELEMETRY_TARGET: &str = module_path!();
@@ -175,11 +175,22 @@ pub(crate) struct SiblingBudgetSnapshot {
 }
 
 impl SiblingBudgetSnapshot {
+    #[cfg(test)]
     pub(crate) fn capture<P: VenuePort, H: VenuePort>(
         coords: &[PairBasisCoordinator<P, H>],
         slot_idx: usize,
         primary_venue: &'static str,
         hedge_venue: &'static str,
+    ) -> Self {
+        Self::capture_with_mode(coords, slot_idx, primary_venue, hedge_venue, false)
+    }
+
+    pub(crate) fn capture_with_mode<P: VenuePort, H: VenuePort>(
+        coords: &[PairBasisCoordinator<P, H>],
+        slot_idx: usize,
+        primary_venue: &'static str,
+        hedge_venue: &'static str,
+        per_leg_venue_open: bool,
     ) -> Self {
         let mut pending_position_confirmation = false;
         let mut confirmed_unplanned_residual = false;
@@ -215,11 +226,26 @@ impl SiblingBudgetSnapshot {
             agg += n;
             let cp = c.config().primary.venue.as_str();
             let ch = c.config().hedge.venue.as_str();
-            if cp == primary_venue || ch == primary_venue {
-                p_open += n;
-            }
-            if cp == hedge_venue || ch == hedge_venue {
-                h_open += n;
+            if per_leg_venue_open {
+                if cp == primary_venue {
+                    p_open += n;
+                }
+                if ch == primary_venue {
+                    p_open += n;
+                }
+                if cp == hedge_venue {
+                    h_open += n;
+                }
+                if ch == hedge_venue {
+                    h_open += n;
+                }
+            } else {
+                if cp == primary_venue || ch == primary_venue {
+                    p_open += n;
+                }
+                if cp == hedge_venue || ch == hedge_venue {
+                    h_open += n;
+                }
             }
         }
         Self {
@@ -232,9 +258,18 @@ impl SiblingBudgetSnapshot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_slot(
         self,
         slot_val: crate::strategy::pair_basis::SlotValuation,
+    ) -> (Option<(u64, u64)>, f64, f64, f64) {
+        self.with_slot_mode(slot_val, false)
+    }
+
+    pub(crate) fn with_slot_mode(
+        self,
+        slot_val: crate::strategy::pair_basis::SlotValuation,
+        active_same_venue_per_leg: bool,
     ) -> (Option<(u64, u64)>, f64, f64, f64) {
         let combined_win = match (self.valuation_window, slot_val.valid_window) {
             (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => {
@@ -244,11 +279,12 @@ impl SiblingBudgetSnapshot {
             }
             _ => None,
         };
+        let leg_mult = if active_same_venue_per_leg { 2.0 } else { 1.0 };
         (
             combined_win,
             self.agg_notional + slot_val.open_notional_usd,
-            self.primary_venue_open + slot_val.open_notional_usd,
-            self.hedge_venue_open + slot_val.open_notional_usd,
+            self.primary_venue_open + leg_mult * slot_val.open_notional_usd,
+            self.hedge_venue_open + leg_mult * slot_val.open_notional_usd,
         )
     }
 }
@@ -313,6 +349,7 @@ pub(super) struct PortfolioTelemetry {
     venue_accounts: BTreeMap<&'static str, (f64, f64)>,
     venue_account_observed_ms: BTreeMap<&'static str, u64>,
     venue_intra_margin_consumed: BTreeMap<&'static str, f64>,
+    slot_intra_margin_consumed: BTreeMap<(String, &'static str), f64>,
     venue_cooldowns: BTreeMap<&'static str, (u32, u64)>,
     session_start_equity: f64,
     daily_loss: Option<DailyLossSnapshot>,
@@ -407,6 +444,7 @@ impl PortfolioTelemetry {
             venue_accounts: BTreeMap::new(),
             venue_account_observed_ms: BTreeMap::new(),
             venue_intra_margin_consumed: BTreeMap::new(),
+            slot_intra_margin_consumed: BTreeMap::new(),
             venue_cooldowns: BTreeMap::new(),
             session_start_equity: 0.0,
             daily_loss: None,
@@ -521,6 +559,8 @@ impl PortfolioTelemetry {
             self.venue_accounts
                 .insert(venue, (acct.equity_usd, acct.available_margin_usd));
             self.venue_intra_margin_consumed.insert(venue, 0.0);
+            self.slot_intra_margin_consumed
+                .retain(|(_, v), _| *v != venue);
             if acct.is_authoritative && acct.equity_usd > 0.0 && acct.observed_at_ms > 0 {
                 self.venue_account_observed_ms
                     .entry(venue)
@@ -724,51 +764,6 @@ impl PortfolioTelemetry {
             cooldown_blocks = sum_u64(|m| m.cooldown_blocks),
             "pair_basis_portfolio_heartbeat"
         );
-    }
-
-    pub(super) fn record_paired_outcome_margin(
-        &mut self,
-        outcome: &crate::strategy::pair_basis::PairStepOutcome,
-        fallback_clip_usd: f64,
-        max_venue_leverage: f64,
-        ranking_mode: super::config::PortfolioFlatRankingMode,
-        cfg: &PairBasisConfig,
-        now_ms: u64,
-    ) {
-        if let crate::strategy::pair_basis::PairStepOutcome::PairedExecuted {
-            kind,
-            first_leg,
-            first_filled,
-            second_filled,
-            first_avg_px,
-            second_avg_px,
-            ..
-        } = outcome
-        {
-            let eff_imr = slot_effective_imr(cfg, max_venue_leverage, ranking_mode, now_ms);
-            let leg_margin =
-                |qty: rust_decimal::Decimal, px: Option<rust_decimal::Decimal>| -> f64 {
-                    let ntl = px
-                        .and_then(|p| (qty.abs() * p).to_f64())
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .unwrap_or(fallback_clip_usd);
-                    ntl * eff_imr
-                };
-            let m1 = leg_margin(*first_filled, *first_avg_px);
-            let m2 = leg_margin(*second_filled, *second_avg_px);
-            let venues = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
-            let (v1, v2) = match first_leg {
-                crate::runtime::venue_port::LegRole::Primary => venues,
-                crate::runtime::venue_port::LegRole::Hedge => (venues.1, venues.0),
-            };
-            if *kind == "enter" {
-                self.record_intra_window_margin_entry(v1, m1);
-                self.record_intra_window_margin_entry(v2, m2);
-            } else if *kind == "exit" {
-                self.release_intra_window_margin_exit(v1, m1);
-                self.release_intra_window_margin_exit(v2, m2);
-            }
-        }
     }
 
     pub(super) async fn finish<P: VenuePort, H: VenuePort>(

@@ -28,6 +28,7 @@ fn blank_tel() -> PortfolioTelemetry {
         venue_accounts: BTreeMap::new(),
         venue_account_observed_ms: BTreeMap::new(),
         venue_intra_margin_consumed: BTreeMap::new(),
+        slot_intra_margin_consumed: BTreeMap::new(),
         venue_cooldowns: BTreeMap::new(),
         session_start_equity: 0.0,
         daily_loss: None,

@@ -459,7 +459,10 @@ where
                 .min_order_notional_usd
                 .max(cfg.hedge.min_order_notional_usd);
             let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
-            let siblings = SiblingBudgetSnapshot::capture(&coords, idx, p_venue, h_venue);
+            let per_leg = telemetry::uses_per_leg_venue_open(policy.flat_ranking_mode);
+            let siblings =
+                SiblingBudgetSnapshot::capture_with_mode(&coords, idx, p_venue, h_venue, per_leg);
+            let before_sib = telemetry::SlotSiblingState::capture(&coords[idx]);
             let eff_portfolio_equity = telemetry.effective_equity_usd(&coords);
             let mut last_eff_clip = clip;
             let cooled = |ts| {
@@ -607,24 +610,20 @@ where
                     true
                 }
             };
-            if should_rerank && pos + 1 < order.len() {
-                let rr_ms = SystemClock.now_unix_ms();
-                let nb = telemetry.ranking_budget_with_policy(
-                    &coords,
-                    &portfolio_daily_loss,
-                    caps,
-                    policy,
-                    &slot_retry_after_ms,
-                    None,
-                );
-                pass.rerank_tail_with_budget(
-                    &mut order[pos + 1..],
-                    &coords,
-                    rr_ms,
-                    &mut fx_provider,
-                    Some(nb),
-                );
-            }
+            telemetry.maybe_rerank_live_tail(
+                &pass,
+                &mut order[pos + 1..],
+                &coords,
+                idx,
+                before_sib,
+                should_rerank,
+                &portfolio_daily_loss,
+                caps,
+                policy,
+                &slot_retry_after_ms,
+                SystemClock.now_unix_ms(),
+                &mut fx_provider,
+            );
         }
         if let Some(reason) = halted_reason {
             telemetry.emit_snapshot_now(&coords);

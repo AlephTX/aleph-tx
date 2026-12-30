@@ -1,6 +1,18 @@
 use super::*;
 
 impl LegSettledFunding {
+    pub(in crate::strategy::basis_replay) fn scaled_by(&self, fx_scale: Decimal) -> Self {
+        let mut out = self.clone();
+        if fx_scale > Decimal::ZERO && fx_scale != Decimal::ONE {
+            out.oracle_price *= fx_scale;
+            if let Some(ref mut w) = out.witness {
+                w.long_cash_low_per_base *= fx_scale;
+                w.long_cash_high_per_base *= fx_scale;
+            }
+        }
+        out
+    }
+
     fn lower_and_width(&self, inventory: Decimal) -> (f64, f64) {
         let (low, high) = if let Some(witness) = self.witness {
             witness.cash_bounds(inventory)
@@ -14,6 +26,21 @@ impl LegSettledFunding {
 }
 
 impl FundingTimelineTracker {
+    pub(in crate::strategy::basis_replay) fn scale_primary_leg_settlements(
+        raw: &[Vec<LegSettledFunding>; 2],
+        primary_fx_scale: Decimal,
+    ) -> Option<[Vec<LegSettledFunding>; 2]> {
+        (primary_fx_scale > Decimal::ZERO && primary_fx_scale != Decimal::ONE && !raw[0].is_empty())
+            .then(|| {
+                [
+                    raw[0]
+                        .iter()
+                        .map(|s| s.scaled_by(primary_fx_scale))
+                        .collect(),
+                    raw[1].clone(),
+                ]
+            })
+    }
     pub(super) fn settle_leg_for_side(
         &mut self,
         is_primary: bool,
