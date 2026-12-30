@@ -663,6 +663,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     slot_valuation,
                     sample,
                     check_blocked,
+                    raw_primary: &raw_primary,
                     primary: &eval_primary,
                     hedge: &hedge_book,
                     admission,
@@ -673,6 +674,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         had_funding_at_decision: funding_clock.is_some(),
                         had_oracle_at_decision,
                     },
+                    dispatch_plan: None,
                 });
                 let out = self
                     .execute_paired_order(

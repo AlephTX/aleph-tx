@@ -20,20 +20,39 @@ pub(in super::super::super) struct Inputs {
     pub fx: Option<FxQuote>,
 }
 
+/// Planned wire execution bounds for a new pair's opening leg, used exclusively by
+/// [`Guard::check`] to re-verify executable edge, Leg-1 IOC marketability, and Leg-2 depth
+/// whenever a live local/SHM fast book publishes a strictly newer snapshot before wire send.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super::super) struct EntryDispatchPlan {
+    pub(in super::super::super) first_leg: LegRole,
+    pub(in super::super::super) first_buy: bool,
+    pub(in super::super::super) first_wire_px: Decimal,
+    pub(in super::super::super) second_buy: bool,
+    pub(in super::super::super) second_wire_px: Decimal,
+    pub(in super::super::super) qty: Decimal,
+    pub(in super::super::super) req_edge_bp: f64,
+    pub(in super::super::super) decision_combined_spread_bps: f64,
+    pub(in super::super::super) hedge_jump_extrema: Option<((u64, f64), (u64, f64))>,
+    pub(in super::super::super) leg2_jump_extrema: Option<((u64, f64), (u64, f64))>,
+}
+
 pub(in super::super::super) type Sample<'a> = dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
 pub(in super::super::super) type BlockCheck<'a> =
     dyn FnMut(u64, SlotValuation) -> Option<&'static str> + Send + 'a;
 
 pub(in super::super::super) struct Guard<'a> {
-    pub(in super::super::super) decision: Inputs,
-    pub(in super::super::super) slot_valuation: SlotValuation,
-    pub(in super::super::super) sample: &'a mut Sample<'a>,
-    pub(in super::super::super) check_blocked: &'a mut BlockCheck<'a>,
-    pub(in super::super::super) primary: &'a NormalizedLegBook,
-    pub(in super::super::super) hedge: &'a NormalizedLegBook,
+    pub(in super::super) decision: Inputs,
+    pub(in super::super) slot_valuation: SlotValuation,
+    pub(in super::super) sample: &'a mut Sample<'a>,
+    pub(in super::super) check_blocked: &'a mut BlockCheck<'a>,
+    pub(in super::super) raw_primary: &'a NormalizedLegBook,
+    pub(in super::super) primary: &'a NormalizedLegBook,
+    pub(in super::super) hedge: &'a NormalizedLegBook,
     pub(in super::super) admission: metrics::BookAdmission,
-    pub(in super::super::super) second_leg: LegRole,
-    pub(in super::super::super) market_meta: EntryMarketMetaDecision,
+    pub(in super::super) second_leg: LegRole,
+    pub(in super::super) market_meta: EntryMarketMetaDecision,
+    pub(in super::super) dispatch_plan: Option<EntryDispatchPlan>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,7 +62,342 @@ pub(in super::super::super) struct Blocked {
     pub(super) now_ms: u64,
 }
 
+/// Compute combined primary+hedge top-of-book spread in bps using the exact
+/// [`BasisCoreEngine`](crate::strategy::basis_core::BasisCoreEngine) formula.
+pub(in super::super::super) fn combined_spread_bps(
+    eval_primary: &NormalizedLegBook,
+    hedge: &NormalizedLegBook,
+) -> Option<f64> {
+    let (pb, pa) = (eval_primary.bid_px.to_f64()?, eval_primary.ask_px.to_f64()?);
+    let (hb, ha) = (hedge.bid_px.to_f64()?, hedge.ask_px.to_f64()?);
+    let pm = 0.5 * (pb + pa);
+    let hm = 0.5 * (hb + ha);
+    if !(pb.is_finite()
+        && pa.is_finite()
+        && hb.is_finite()
+        && ha.is_finite()
+        && pm > 0.0
+        && pa > 0.0
+        && ha > 0.0
+        && hm > 0.0
+        && pa > pb
+        && ha > hb)
+    {
+        return None;
+    }
+    Some((((pa - pb) / pm + (ha - hb) / hm) * 1e4).max(0.0))
+}
+
+fn mid_price_f64(book: &NormalizedLegBook) -> Option<f64> {
+    let b = book.bid_px.to_f64()?;
+    let a = book.ask_px.to_f64()?;
+    let m = 0.5 * (b + a);
+    (b.is_finite() && a.is_finite() && m.is_finite() && m > 0.0 && a > b).then_some(m)
+}
+
+enum FastBookObservation {
+    Unchanged,
+    SameSourceConflict,
+    Newer(NormalizedLegBook),
+}
+
+/// Opportunistically read a zero-I/O local/SHM fast book when `port.has_fast_book_feed()` is true.
+///
+/// - Older `receipt_ms` or `source_ms` snapshots return [`FastBookObservation::Unchanged`] so
+///   lagging SHM feeds never override fresher REST/WS decision books or deterministic replay.
+/// - Same `source_ms` with identical content returns [`FastBookObservation::Unchanged`] so feeder
+///   heartbeat duplicates never spoof receipt freshness.
+/// - Same `source_ms` with conflicting prices/depth returns
+///   [`FastBookObservation::SameSourceConflict`] so `Guard::check` fails closed identically to
+///   quote-order admission.
+fn observe_fast_book(
+    port: &dyn VenuePort,
+    decision_book: &NormalizedLegBook,
+    now_ms: u64,
+) -> FastBookObservation {
+    if !port.has_fast_book_feed() {
+        return FastBookObservation::Unchanged;
+    }
+    let Some(cand) = port.try_read_fast_book(now_ms) else {
+        return FastBookObservation::Unchanged;
+    };
+    if cand.receipt_ms < decision_book.receipt_ms {
+        return FastBookObservation::Unchanged;
+    }
+    if decision_book.source_ms > 0 && cand.source_ms > 0 && cand.source_ms < decision_book.source_ms
+    {
+        return FastBookObservation::Unchanged;
+    }
+    if decision_book.source_ms > 0
+        && cand.source_ms == 0
+        && cand.receipt_ms == decision_book.receipt_ms
+    {
+        return FastBookObservation::Unchanged;
+    }
+    let same_content = cand.bid_px == decision_book.bid_px
+        && cand.ask_px == decision_book.ask_px
+        && cand.bid_sz == decision_book.bid_sz
+        && cand.ask_sz == decision_book.ask_sz
+        && cand.bids == decision_book.bids
+        && cand.asks == decision_book.asks;
+    if decision_book.source_ms > 0 && cand.source_ms == decision_book.source_ms {
+        return if same_content {
+            FastBookObservation::Unchanged
+        } else {
+            FastBookObservation::SameSourceConflict
+        };
+    }
+    if cand.source_ms > decision_book.source_ms
+        || cand.receipt_ms > decision_book.receipt_ms
+        || !same_content
+    {
+        FastBookObservation::Newer(cand)
+    } else {
+        FastBookObservation::Unchanged
+    }
+}
+
+fn jump_exceeds_bps(
+    now_ms: u64,
+    decision_now_ms: u64,
+    window_ms: u64,
+    max_move_bps: f64,
+    prior_extrema: Option<((u64, f64), (u64, f64))>,
+    decision_mid: Option<f64>,
+    fresh_mid: Option<f64>,
+) -> bool {
+    if window_ms == 0 || !max_move_bps.is_finite() || max_move_bps <= 0.0 {
+        return false;
+    }
+    let Some(new_m) = fresh_mid.filter(|v| v.is_finite() && *v > 0.0) else {
+        return false;
+    };
+    let mut lo = new_m;
+    let mut hi = new_m;
+    let mut include = |ts: u64, val: f64| {
+        if val.is_finite() && val > 0.0 && ts <= now_ms && now_ms.saturating_sub(ts) <= window_ms {
+            lo = lo.min(val);
+            hi = hi.max(val);
+        }
+    };
+    if let Some(((min_ts, min_v), (max_ts, max_v))) = prior_extrema {
+        include(min_ts, min_v);
+        include(max_ts, max_v);
+    }
+    if let Some(old_m) = decision_mid {
+        include(decision_now_ms, old_m);
+    }
+    hi > lo && (hi / lo).ln().abs() * 1e4 > max_move_bps
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revalidate_newer_fast_books(
+    cfg: &PairBasisConfig,
+    core: &BasisCoreConfig,
+    regime: SessionRegime,
+    decision_now_ms: u64,
+    now_ms: u64,
+    market_meta: EntryMarketMetaDecision,
+    plan: Option<EntryDispatchPlan>,
+    decision_raw_primary: &NormalizedLegBook,
+    decision_hedge: &NormalizedLegBook,
+    eff_raw_primary: &NormalizedLegBook,
+    eff_eval_primary: &NormalizedLegBook,
+    eff_hedge: &NormalizedLegBook,
+    primary_newer: bool,
+    hedge_newer: bool,
+) -> Option<&'static str> {
+    let Some(fresh_spread_bps) = combined_spread_bps(eff_eval_primary, eff_hedge) else {
+        return Some("invalid_prices");
+    };
+    let limits = &cfg.toxicity_guard;
+    if limits.enabled {
+        if primary_newer
+            && limits.max_entry_primary_age_ms > 0
+            && now_ms.saturating_sub(eff_raw_primary.receipt_ms) > limits.max_entry_primary_age_ms
+        {
+            return Some("toxicity_stale_entry_primary");
+        }
+        if hedge_newer
+            && limits.max_entry_hedge_age_ms > 0
+            && now_ms.saturating_sub(eff_hedge.receipt_ms) > limits.max_entry_hedge_age_ms
+        {
+            return Some("toxicity_stale_entry_hedge");
+        }
+        if limits.max_entry_combined_spread_bps > 0.0
+            && fresh_spread_bps > limits.max_entry_combined_spread_bps
+        {
+            return Some("toxicity_wide_spread");
+        }
+        if hedge_newer
+            && jump_exceeds_bps(
+                now_ms,
+                decision_now_ms,
+                limits.jump_window_ms,
+                limits.max_hedge_abs_move_bps,
+                plan.and_then(|p| p.hedge_jump_extrema),
+                mid_price_f64(decision_hedge),
+                mid_price_f64(eff_hedge),
+            )
+        {
+            return Some("toxicity_hedge_jump_velocity");
+        }
+    }
+
+    let plan = plan?;
+
+    let (eff_first_raw, eff_second_raw, decision_second_raw, second_newer) = match plan.first_leg {
+        LegRole::Primary => (eff_raw_primary, eff_hedge, decision_hedge, hedge_newer),
+        LegRole::Hedge => (
+            eff_hedge,
+            eff_raw_primary,
+            decision_raw_primary,
+            primary_newer,
+        ),
+    };
+
+    if second_newer && cfg.leg2_liquidity_guard.enabled {
+        if let Some(stale) = super::super::super::leg2_guard::leg2_entry_staleness_block(
+            &cfg.leg2_liquidity_guard,
+            now_ms,
+            eff_second_raw.receipt_ms,
+            eff_second_raw.source_ms,
+            cfg.max_venue_clock_skew_ms,
+        ) {
+            return Some(stale);
+        }
+        if jump_exceeds_bps(
+            now_ms,
+            decision_now_ms,
+            cfg.leg2_liquidity_guard.jump_window_ms,
+            cfg.leg2_liquidity_guard.max_leg2_abs_move_bps,
+            plan.leg2_jump_extrema,
+            mid_price_f64(decision_second_raw),
+            mid_price_f64(eff_second_raw),
+        ) {
+            return Some("leg2_jump_velocity");
+        }
+    }
+
+    // 1. Leg-1 IOC limit must remain marketable with positive visible size on the fresh book.
+    let leg1_marketable = if plan.first_buy {
+        plan.first_wire_px >= eff_first_raw.ask_px
+    } else {
+        plan.first_wire_px <= eff_first_raw.bid_px
+    };
+    if !leg1_marketable
+        || eff_first_raw.visible_size_within_limit(plan.first_buy, plan.first_wire_px)
+            <= Decimal::ZERO
+    {
+        return Some("pre_dispatch_leg1_unmarketable");
+    }
+
+    // 2. Leg-2 protective limit must remain marketable with sufficient depth coverage.
+    let leg2_marketable = if plan.second_buy {
+        plan.second_wire_px >= eff_second_raw.ask_px
+    } else {
+        plan.second_wire_px <= eff_second_raw.bid_px
+    };
+    if !leg2_marketable {
+        return Some("pre_dispatch_leg2_unmarketable");
+    }
+    let second_visible =
+        eff_second_raw.visible_size_within_limit(plan.second_buy, plan.second_wire_px);
+    if cfg.leg2_liquidity_guard.enabled {
+        let second_levels = if plan.second_buy {
+            eff_second_raw.asks.len()
+        } else {
+            eff_second_raw.bids.len()
+        };
+        let Some(req_ratio) = cfg
+            .leg2_liquidity_guard
+            .effective_coverage_ratio(second_levels)
+        else {
+            return Some("leg2_l1_only_blocked");
+        };
+        let Some(ratio_dec) = Decimal::from_f64_retain(req_ratio).filter(|r| *r >= Decimal::ONE)
+        else {
+            return Some("thin_leg2_entry_book");
+        };
+        if plan
+            .qty
+            .checked_mul(ratio_dec)
+            .is_none_or(|need| need > second_visible)
+        {
+            return Some("thin_leg2_entry_book");
+        }
+    } else if second_visible < plan.qty {
+        return Some("pre_dispatch_leg2_thin_book");
+    }
+
+    // 3. Executable pair crossing edge must still clear the decision-time hurdle (plus any
+    //    additional spread surcharge if combined spread widened).
+    let (Some(pb), Some(pa), Some(hb), Some(ha)) = (
+        eff_eval_primary.bid_px.to_f64(),
+        eff_eval_primary.ask_px.to_f64(),
+        eff_hedge.bid_px.to_f64(),
+        eff_hedge.ask_px.to_f64(),
+    ) else {
+        return Some("invalid_prices");
+    };
+    let fresh_edge_bp = if market_meta.direction_primary_buy {
+        (hb / pa - 1.0) * 1e4
+    } else {
+        (pb / ha - 1.0) * 1e4
+    };
+    let spread_delta = (fresh_spread_bps - plan.decision_combined_spread_bps).max(0.0);
+    let extra_spread_bp = if core.spread_cost_entry_coeff > 0.0 {
+        core.spread_cost_entry_coeff * spread_delta
+    } else {
+        0.0
+    };
+    let fresh_req_edge_bp = plan.req_edge_bp + extra_spread_bp;
+    if !fresh_edge_bp.is_finite()
+        || !fresh_req_edge_bp.is_finite()
+        || fresh_edge_bp < fresh_req_edge_bp
+    {
+        return Some("pre_dispatch_entry_edge_evaporated");
+    }
+    let eff_max_entry_bp = match core.session_bands {
+        Some(bands) if bands.enabled => bands.active_band(regime).max_entry_bp,
+        _ => core.max_entry_bp,
+    };
+    if eff_max_entry_bp.is_finite() && eff_max_entry_bp > 0.0 && fresh_edge_bp > eff_max_entry_bp {
+        return Some("leung_li_structural_cap");
+    }
+
+    // 4. Re-verify multi-level profitable L2 depth within the exact planned wire limits so a tiny
+    //    L1 stub backed by negative-EV L2 levels cannot bypass decision-time `plan_arb` sizing.
+    let (primary_wire_px, hedge_wire_px) = match plan.first_leg {
+        LegRole::Primary => (plan.first_wire_px, plan.second_wire_px),
+        LegRole::Hedge => (plan.second_wire_px, plan.first_wire_px),
+    };
+    let Some(eval_primary_wire_px) = primary_wire_px.checked_mul(market_meta.primary_price_scale)
+    else {
+        return Some("invalid_cross_stablecoin_fx");
+    };
+    let Some(fresh_arb) = crate::strategy::basis_core::plan_arb(
+        eff_eval_primary,
+        eff_hedge,
+        market_meta.direction_primary_buy,
+        fresh_req_edge_bp,
+        eval_primary_wire_px,
+        hedge_wire_px,
+        core.take_fraction,
+    ) else {
+        return Some("pre_dispatch_entry_edge_evaporated");
+    };
+    if fresh_arb.scaled_qty < plan.qty {
+        return Some("pre_dispatch_thin_entry_book");
+    }
+    None
+}
+
 impl Guard<'_> {
+    pub(in super::super::super) fn set_dispatch_plan(&mut self, plan: EntryDispatchPlan) {
+        self.dispatch_plan = Some(plan);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check(
         &mut self,
@@ -143,6 +497,72 @@ impl Guard<'_> {
                 return Err(deny(&reason));
             }
         }
+
+        // Zero-blocking opportunistic fast-book (SHM) pre-dispatch revalidation.
+        let newer_raw_primary = match observe_fast_book(primary_port, self.raw_primary, now_ms) {
+            FastBookObservation::Unchanged => None,
+            FastBookObservation::SameSourceConflict => {
+                return Err(deny("primary_book_same_ms_conflict"));
+            }
+            FastBookObservation::Newer(book) => Some(book),
+        };
+        let newer_hedge = match observe_fast_book(hedge_port, self.hedge, now_ms) {
+            FastBookObservation::Unchanged => None,
+            FastBookObservation::SameSourceConflict => {
+                return Err(deny("hedge_book_same_ms_conflict"));
+            }
+            FastBookObservation::Newer(book) => Some(book),
+        };
+        let primary_newer = newer_raw_primary.is_some();
+        let hedge_newer = newer_hedge.is_some();
+
+        let newer_eval_primary = if let Some(ref fresh_raw_p) = newer_raw_primary {
+            if let Some(reason) = core.primary_book_problem(now_ms, fresh_raw_p) {
+                return Err(deny(reason));
+            }
+            let scaled = if self.market_meta.primary_price_scale == Decimal::ONE {
+                fresh_raw_p.clone()
+            } else {
+                scale_book_prices(fresh_raw_p, self.market_meta.primary_price_scale)
+                    .map_err(|_| deny("invalid_cross_stablecoin_fx"))?
+            };
+            if let Some(reason) = core.primary_book_problem(now_ms, &scaled) {
+                return Err(deny(reason));
+            }
+            Some(scaled)
+        } else {
+            None
+        };
+        if let Some(ref fresh_h) = newer_hedge
+            && let Some(reason) = core.hedge_book_problem(now_ms, fresh_h)
+        {
+            return Err(deny(reason));
+        }
+
+        let eff_raw_primary = newer_raw_primary.as_ref().unwrap_or(self.raw_primary);
+        let eff_eval_primary = newer_eval_primary.as_ref().unwrap_or(self.primary);
+        let eff_hedge = newer_hedge.as_ref().unwrap_or(self.hedge);
+        if (primary_newer || hedge_newer)
+            && let Some(reason) = revalidate_newer_fast_books(
+                cfg,
+                core,
+                self.decision.regime,
+                self.decision.now_ms,
+                now_ms,
+                self.market_meta,
+                self.dispatch_plan,
+                self.raw_primary,
+                self.hedge,
+                eff_raw_primary,
+                eff_eval_primary,
+                eff_hedge,
+                primary_newer,
+                hedge_newer,
+            )
+        {
+            return Err(deny(reason));
+        }
+
         let (primary_funding, hedge_funding) = if cfg.market_meta.funding_settlement.enabled {
             (
                 primary_port.try_read_funding_sample(now_ms),
@@ -155,8 +575,8 @@ impl Guard<'_> {
             &cfg.market_meta,
             cfg.max_venue_clock_skew_ms,
             now_ms,
-            self.primary,
-            self.hedge,
+            eff_eval_primary,
+            eff_hedge,
             self.market_meta,
             primary_funding,
             hedge_funding,
@@ -168,3 +588,7 @@ impl Guard<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "pair_basis_entry_guard_tests.rs"]
+mod tests;

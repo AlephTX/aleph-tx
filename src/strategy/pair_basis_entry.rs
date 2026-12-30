@@ -10,7 +10,7 @@ use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
 pub(crate) use guard::SlotValuation;
-pub(in super::super) use guard::{Blocked, Guard, Inputs};
+pub(in super::super) use guard::{Blocked, EntryDispatchPlan, Guard, Inputs, combined_spread_bps};
 
 pub(super) enum BookFetchOutcome {
     Both(NormalizedLegBook, NormalizedLegBook, u64, u64),

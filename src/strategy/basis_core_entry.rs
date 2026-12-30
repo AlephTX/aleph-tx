@@ -211,6 +211,32 @@ impl BasisCoreEngine {
         }
         Ok(())
     }
+
+    /// Return `((min_ts, min_mid), (max_ts, max_mid))` across `hedge_mid_history` inside the
+    /// active toxicity `jump_window_ms` ending at `now_ms`, retaining the most recent timestamp
+    /// achieving each extremum for exact causal window checks during pre-dispatch revalidation.
+    #[must_use]
+    pub(crate) fn hedge_mid_window_extrema(&self, now_ms: u64) -> Option<((u64, f64), (u64, f64))> {
+        let tg = &self.config.toxicity_guard;
+        if !tg.enabled || tg.jump_window_ms == 0 || tg.max_hedge_abs_move_bps <= 0.0 {
+            return None;
+        }
+        let cutoff = now_ms.saturating_sub(tg.jump_window_ms);
+        let mut min_pt: Option<(u64, f64)> = None;
+        let mut max_pt: Option<(u64, f64)> = None;
+        for &(ts, v) in &self.hedge_mid_history {
+            if ts < cutoff || ts > now_ms || !v.is_finite() || v <= 0.0 {
+                continue;
+            }
+            if min_pt.is_none_or(|(prev_ts, prev_v)| v < prev_v || (v == prev_v && ts >= prev_ts)) {
+                min_pt = Some((ts, v));
+            }
+            if max_pt.is_none_or(|(prev_ts, prev_v)| v > prev_v || (v == prev_v && ts >= prev_ts)) {
+                max_pt = Some((ts, v));
+            }
+        }
+        min_pt.zip(max_pt)
+    }
 }
 
 #[cfg(test)]
