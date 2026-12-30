@@ -25,6 +25,7 @@ mod cash;
 mod consumption;
 #[path = "pair_basis_portfolio_ranking.rs"]
 mod ranking;
+pub(super) use ranking::PortfolioRankingBudget;
 
 const TELEMETRY_TARGET: &str = module_path!();
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
@@ -72,13 +73,24 @@ impl SlotPass {
         self.visited.fill(false);
         self.deferred.fill(false);
     }
+    #[cfg(test)]
     pub(super) fn order<P: VenuePort, H: VenuePort>(
         &self,
         coords: &[PairBasisCoordinator<P, H>],
         now_ms: u64,
         fx: &mut impl FnMut(&str, &str, u64) -> Option<FxQuote>,
     ) -> Vec<usize> {
-        let mut order = prioritize_slot_indices(coords, now_ms, fx);
+        self.order_with_budget(coords, now_ms, fx, None)
+    }
+
+    pub(super) fn order_with_budget<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        now_ms: u64,
+        fx: &mut impl FnMut(&str, &str, u64) -> Option<FxQuote>,
+        budget: Option<PortfolioRankingBudget<'_>>,
+    ) -> Vec<usize> {
+        let mut order = ranking::prioritize_slot_indices_with_budget(coords, now_ms, fx, budget);
         if self.deferred.contains(&true) {
             order.sort_by_key(|&idx| {
                 let c = &coords[idx];
@@ -116,6 +128,7 @@ pub(super) fn next_passive_wake_at<P: VenuePort, H: VenuePort>(
 ///    4-leg roundtrip taker fees), channeling scarce portfolio/venue capital to the highest-alpha
 ///    pair across heterogeneous venues (e.g. `3.60 bp` `TradeXYZ<->Entropy` vs `6.30 bp` `Arcus<->TradeXYZ`).
 /// 4. Ties and slots without fresh fast books preserve deterministic config order.
+#[cfg(test)]
 pub(crate) fn prioritize_slot_indices<P, H, F>(
     coords: &[PairBasisCoordinator<P, H>],
     now_ms: u64,
@@ -126,30 +139,7 @@ where
     H: VenuePort,
     F: FnMut(&str, &str, u64) -> Option<FxQuote>,
 {
-    let mut keys: Vec<(u8, u64, bool, f64, usize)> = Vec::with_capacity(coords.len());
-    for (idx, coord) in coords.iter().enumerate() {
-        if let Some(since_ms) = coord.confirmed_unplanned_residual_since_ms() {
-            keys.push((3, since_ms, true, f64::INFINITY, idx));
-        } else if coord.has_active_passive_exit() {
-            keys.push((2, u64::MAX, true, f64::INFINITY, idx));
-        } else if coord.has_open_position() {
-            keys.push((1, u64::MAX, true, f64::INFINITY, idx));
-        } else {
-            let score = ranking::estimate_fast_net_entry_edge_bp(coord, now_ms, fx_provider);
-            let (actionable, net_edge_bp) = score.map_or((false, f64::NEG_INFINITY), |s| {
-                (s.actionable, s.net_edge_bp)
-            });
-            keys.push((0, u64::MAX, actionable, net_edge_bp, idx));
-        }
-    }
-    keys.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| b.3.total_cmp(&a.3))
-            .then_with(|| a.4.cmp(&b.4))
-    });
-    keys.into_iter().map(|(_, _, _, _, idx)| idx).collect()
+    ranking::prioritize_slot_indices_with_budget(coords, now_ms, fx_provider, None)
 }
 
 /// Sibling-only (excluding `slot_idx`) notional and valuation-window snapshot so the active slot
@@ -541,6 +531,61 @@ impl PortfolioTelemetry {
         self.venue_accounts.values().map(|(_, avail)| *avail).sum()
     }
 
+    pub(super) fn venue_leverage_headroom_usd(
+        &self,
+        venue: &'static str,
+        venue_open_notional_usd: f64,
+        max_venue_leverage: f64,
+    ) -> f64 {
+        let Some(&(equity, _)) = self.venue_accounts.get(venue) else {
+            return 0.0;
+        };
+        if !equity.is_finite()
+            || equity <= 0.0
+            || !venue_open_notional_usd.is_finite()
+            || !max_venue_leverage.is_finite()
+        {
+            return 0.0;
+        }
+        (equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+    }
+
+    pub(super) fn effective_equity_usd<P: VenuePort, H: VenuePort>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+    ) -> f64 {
+        let reserve: f64 = coords
+            .iter()
+            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
+            .sum();
+        crate::strategy::pair_basis::effective_equity_after_reserve(
+            self.total_equity_usd(),
+            reserve,
+        )
+    }
+
+    pub(super) fn ranking_budget<'a, P: VenuePort, H: VenuePort>(
+        &'a self,
+        coords: &[PairBasisCoordinator<P, H>],
+        daily_loss: &'a crate::daily_loss::DailyLossGuard,
+        caps: super::PortfolioRiskCaps,
+        notional_cap_basis: super::config::PortfolioNotionalCapBasis,
+        slot_retry_after_ms: &'a [u64],
+    ) -> PortfolioRankingBudget<'a> {
+        let portfolio_unpriced_reserve_usd = coords
+            .iter()
+            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
+            .sum();
+        PortfolioRankingBudget {
+            telemetry: self,
+            daily_loss,
+            caps,
+            notional_cap_basis,
+            slot_retry_after_ms,
+            portfolio_unpriced_reserve_usd,
+        }
+    }
+
     /// Exchange-agnostic per-venue entry admission gate enforcing both margin utilization and
     /// venue-level gross leverage caps dynamically against the latest reconciled venue equity.
     pub(super) fn venue_allows_entry(
@@ -679,6 +724,10 @@ impl PortfolioTelemetry {
             coords.iter().map(|c| f(c.metrics())).sum()
         };
         let est_fees: f64 = coords.iter().map(|c| c.metrics().total_est_fees_usd).sum();
+        let unpriced_reserve: f64 = coords
+            .iter()
+            .map(|c| c.metrics().unpriced_loss_reserve_usd)
+            .sum();
         tracing::info!(
             portfolio_id,
             pair_count = coords.len(),
@@ -698,6 +747,7 @@ impl PortfolioTelemetry {
             timeout_exit_deferrals = sum_u64(|m| m.timeout_exit_deferrals),
             total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
             incomplete_cash_cycles = sum_u64(|m| m.incomplete_cash_cycles),
+            unpriced_loss_reserve_usd = (unpriced_reserve * 10_000.0).round() / 10_000.0,
             orphan_unwinds = sum_u64(|m| m.orphan_unwinds),
             leg2_liquidity_blocks = sum_u64(|m| m.leg2_liquidity_blocks),
             cooldown_blocks = sum_u64(|m| m.cooldown_blocks),

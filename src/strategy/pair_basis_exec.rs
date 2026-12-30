@@ -18,6 +18,7 @@ mod reconcile;
 pub(super) mod route;
 #[path = "pair_basis_shutdown.rs"]
 mod shutdown;
+pub(crate) use cash::effective_equity_after_reserve;
 pub(crate) use reconcile::{ReconcileReadError, fresh_monotonic_fence};
 pub(crate) use shutdown::{MIN_FLATTEN_SLIPPAGE_BPS, ShutdownBudget, SweepFences};
 
@@ -63,7 +64,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) passive_reconcile_at: Option<tokio::time::Instant>,
     pub(super) truncated_passive_end: Option<tokio::time::Instant>,
     pub(super) active_passive_exit: Option<Box<super::passive::nonblocking::PendingPassiveExit>>,
-    entry_cooldown_until_ms: u64,
+    pub(super) entry_cooldown_until_ms: u64,
     pub(super) book_order: metrics::BookOrderState,
     pub(super) leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker,
     pub(super) arrival_latency: super::leg2_guard::ArrivalLatencyEwma,
@@ -207,7 +208,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             book_order: metrics::BookOrderState::default(),
             leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker::default(),
             arrival_latency: super::leg2_guard::ArrivalLatencyEwma::default(),
-            metrics: PairBasisMetrics::default(),
+            metrics: PairBasisMetrics::with_initial_equity(initial_equity_usd),
         })
     }
 
@@ -523,15 +524,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &eval_primary,
             &hedge_book,
         );
-        let missing_funding_block = (self.cfg.market_meta.require_fresh_funding_for_entry
-            && self.cfg.market_meta.funding_settlement.enabled
-            && funding_clock.is_none())
-        .then_some("funding_sample_missing_or_stale");
-        let entry_block_reason = if self.has_pending_position_confirmation() {
-            Some("pending_position_confirmation")
-        } else {
-            fx_block_reason.or(missing_funding_block)
-        };
+        let entry_block_reason = self.resolve_entry_block_reason(
+            now_ms,
+            fx_block_reason,
+            funding_clock.is_some(),
+            external_daily_loss,
+        );
 
         let effective_exit_bp = self.effective_exit_bp(now_ms);
         self.core.set_exit_bp(effective_exit_bp);

@@ -327,6 +327,7 @@ async fn staggered_hl_family_venues_do_not_double_count_single_outage_window() {
             entry_take_fraction: 1.0,
             leg2_liquidity_guard: Default::default(),
             market_meta: Default::default(),
+            max_incomplete_cash_cycles: 3,
         },
         p_io,
         h_io.clone(),

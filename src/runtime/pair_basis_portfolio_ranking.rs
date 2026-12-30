@@ -5,6 +5,10 @@
 //! against its true executable clip size, venue minimums, optional `leg2_liquidity_guard`
 //! coverage ratio, and sided `FxScaleTriple` (`buy_primary` / `sell_primary`) before ranking.
 
+use super::{PortfolioTelemetry, SiblingBudgetSnapshot};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
+use crate::runtime::pair_basis_portfolio::PortfolioRiskCaps;
+use crate::runtime::pair_basis_portfolio::config::PortfolioNotionalCapBasis;
 use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_core::exit_sizing::entry_meets_venue_mins;
 use crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps;
@@ -12,10 +16,24 @@ use crate::strategy::basis_core::{
     NormalizedLegBook, plan_arb, quantize_shared_step_qty, shared_step_lcm,
 };
 use crate::strategy::pair_basis::{
-    FxQuote, PairBasisCoordinator, protective_unwind_price, scale_book_prices_sided,
+    FxQuote, PairBasisCoordinator, effective_equity_after_reserve, protective_unwind_price,
+    scale_book_prices_sided,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+
+/// Read-only live portfolio headroom and admission view passed into slot ranking so slots
+/// blocked by remaining portfolio notional cap, per-venue margin/leverage caps, cooldowns,
+/// retry backoffs, or unpriced-reserve daily-loss breaches never preempt executable peers.
+#[derive(Clone, Copy)]
+pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRankingBudget<'a> {
+    pub(in crate::runtime::pair_basis_portfolio) telemetry: &'a PortfolioTelemetry,
+    pub(in crate::runtime::pair_basis_portfolio) daily_loss: &'a DailyLossGuard,
+    pub(in crate::runtime::pair_basis_portfolio) caps: PortfolioRiskCaps,
+    pub(in crate::runtime::pair_basis_portfolio) notional_cap_basis: PortfolioNotionalCapBasis,
+    pub(in crate::runtime::pair_basis_portfolio) slot_retry_after_ms: &'a [u64],
+    pub(in crate::runtime::pair_basis_portfolio) portfolio_unpriced_reserve_usd: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FastEntryScore {
@@ -79,10 +97,25 @@ fn clip_cap_qty(
 /// Returns `None` when either leg lacks a fresh fast book, cross-stablecoin FX is unavailable or
 /// depegged, L2 depth cannot clear venue minimums (dust-L1 stub), L2 levels are corrupt/unsorted,
 /// or the spread exceeds `max_entry_bp` / toxicity limits.
+#[cfg(test)]
 pub(super) fn estimate_fast_net_entry_edge_bp<P, H, F>(
     coord: &PairBasisCoordinator<P, H>,
     now_ms: u64,
     fx_provider: &mut F,
+) -> Option<FastEntryScore>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+{
+    estimate_fast_net_entry_edge_bp_with_headroom(coord, now_ms, fx_provider, None)
+}
+
+pub(super) fn estimate_fast_net_entry_edge_bp_with_headroom<P, H, F>(
+    coord: &PairBasisCoordinator<P, H>,
+    now_ms: u64,
+    fx_provider: &mut F,
+    headroom_cap_usd: Option<f64>,
 ) -> Option<FastEntryScore>
 where
     P: VenuePort,
@@ -150,12 +183,18 @@ where
     let spread_surcharge = cfg.spread_cost_entry_coeff.max(0.0) * spread_bps;
     let req_edge_bp = cfg.entry_bp + rt_fee_bps + spread_surcharge;
     let constraints = cfg.to_leg_constraints().ok()?;
-    let cap_usd = decimal_from_pos_f64(
-        cfg.clip_usd
-            .min(cfg.max_order_usd)
-            .min(cfg.max_notional_usd)
-            .min(cfg.max_total_notional_usd),
-    )?;
+    let mut cap_limit_usd = cfg
+        .clip_usd
+        .min(cfg.max_order_usd)
+        .min(cfg.max_notional_usd)
+        .min(cfg.max_total_notional_usd);
+    if let Some(rem) = headroom_cap_usd {
+        if !rem.is_finite() || rem <= 0.0 {
+            return None;
+        }
+        cap_limit_usd = cap_limit_usd.min(rem);
+    }
+    let cap_usd = decimal_from_pos_f64(cap_limit_usd)?;
     let take_frac_dec = decimal_from_pos_f64(cfg.entry_take_fraction)?;
     let second_leg = coord.resolved_first_leg().other();
     let shared_step =
@@ -330,6 +369,134 @@ where
         }
     }
     best
+}
+
+pub(super) fn prioritize_slot_indices_with_budget<P, H, F>(
+    coords: &[PairBasisCoordinator<P, H>],
+    now_ms: u64,
+    fx_provider: &mut F,
+    budget: Option<PortfolioRankingBudget<'_>>,
+) -> Vec<usize>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+{
+    let portfolio_loss_blocked = budget.is_some_and(|b| {
+        let eff_eq = effective_equity_after_reserve(
+            b.telemetry.total_equity_usd(),
+            b.portfolio_unpriced_reserve_usd,
+        );
+        b.daily_loss.would_breach(eff_eq, utc_day_from_ms(now_ms))
+    });
+    let mut keys: Vec<(u8, u64, bool, f64, usize)> = Vec::with_capacity(coords.len());
+    for (idx, coord) in coords.iter().enumerate() {
+        if let Some(since_ms) = coord.confirmed_unplanned_residual_since_ms() {
+            keys.push((3, since_ms, true, f64::INFINITY, idx));
+        } else if coord.has_active_passive_exit() {
+            keys.push((2, u64::MAX, true, f64::INFINITY, idx));
+        } else if coord.has_open_position() {
+            keys.push((1, u64::MAX, true, f64::INFINITY, idx));
+        } else {
+            let score = score_flat_slot_candidate(
+                coords,
+                idx,
+                coord,
+                now_ms,
+                fx_provider,
+                budget,
+                portfolio_loss_blocked,
+            );
+            let (actionable, net_edge_bp) = score.map_or((false, f64::NEG_INFINITY), |s| {
+                (s.actionable, s.net_edge_bp)
+            });
+            keys.push((0, u64::MAX, actionable, net_edge_bp, idx));
+        }
+    }
+    keys.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.total_cmp(&a.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    keys.into_iter().map(|(_, _, _, _, idx)| idx).collect()
+}
+
+fn score_flat_slot_candidate<P, H, F>(
+    coords: &[PairBasisCoordinator<P, H>],
+    idx: usize,
+    coord: &PairBasisCoordinator<P, H>,
+    now_ms: u64,
+    fx_provider: &mut F,
+    budget: Option<PortfolioRankingBudget<'_>>,
+    portfolio_loss_blocked: bool,
+) -> Option<FastEntryScore>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+{
+    if coord.is_halted()
+        || coord.entry_cooldown_active(now_ms)
+        || coord
+            .incomplete_cash_or_reserve_entry_block(now_ms, budget.map(|b| b.daily_loss))
+            .is_some()
+    {
+        return None;
+    }
+    let headroom_cap_usd = if let Some(b) = budget {
+        if portfolio_loss_blocked || b.slot_retry_after_ms.get(idx).copied().unwrap_or(0) > now_ms {
+            return None;
+        }
+        let cfg = coord.config();
+        let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+        if b.telemetry.venue_in_cooldown(p_venue, now_ms)
+            || b.telemetry.venue_in_cooldown(h_venue, now_ms)
+        {
+            return None;
+        }
+        let siblings = SiblingBudgetSnapshot::capture(coords, idx, p_venue, h_venue);
+        if siblings.pending_position_confirmation || siblings.confirmed_unplanned_residual {
+            return None;
+        }
+        let slot_val = coord.slot_valuation();
+        if b.telemetry
+            .entry_budget_block(
+                siblings,
+                slot_val,
+                now_ms,
+                cfg.clip_usd,
+                (p_venue, h_venue),
+                b.caps,
+                b.notional_cap_basis,
+            )
+            .is_some()
+        {
+            return None;
+        }
+        let (_, total_open, p_open, h_open) = siblings.with_slot(slot_val);
+        let scale = match b.notional_cap_basis {
+            PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
+            PortfolioNotionalCapBasis::TwoLegGross => 2.0,
+        };
+        let port_rem = (b.caps.portfolio_max_notional_usd / scale - total_open).max(0.0);
+        let p_rem =
+            b.telemetry
+                .venue_leverage_headroom_usd(p_venue, p_open, b.caps.max_venue_leverage);
+        let h_rem =
+            b.telemetry
+                .venue_leverage_headroom_usd(h_venue, h_open, b.caps.max_venue_leverage);
+        let min_rem = port_rem.min(p_rem).min(h_rem);
+        Some(if min_rem > 0.0 {
+            min_rem + 1e-6
+        } else {
+            min_rem
+        })
+    } else {
+        None
+    };
+    estimate_fast_net_entry_edge_bp_with_headroom(coord, now_ms, fx_provider, headroom_cap_usd)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Cash estimates for reported paired executions only. A positive fill needs
 //! its own VWAP. Neither the order limit nor a quote stands in for a fill.
 use super::{PairBasisCoordinator, metrics};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::{
@@ -11,6 +12,22 @@ use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+
+/// Effective equity after deducting intra-window conservative unpriced loss reserves.
+/// Returns `f64::NAN` on non-finite inputs so [`DailyLossGuard::would_breach`] fails closed.
+pub(crate) fn effective_equity_after_reserve(equity_usd: f64, reserve_usd: f64) -> f64 {
+    if !equity_usd.is_finite() || !reserve_usd.is_finite() {
+        return f64::NAN;
+    }
+    (equity_usd - reserve_usd.max(0.0)).max(0.0)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct CycleFallbackPrices {
+    pub first: Option<Decimal>,
+    pub second: Option<Decimal>,
+    pub unwind: Option<Decimal>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct CycleFills {
@@ -166,6 +183,125 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Some((fallback, Decimal::ONE))
     }
 
+    /// Conservative worst-case fee + slippage (+ cross-stablecoin peg uncertainty) USD reserve
+    /// for a single positive fill whose true cash/fee could not be priced (`avg_px` or FX missing).
+    fn conservative_unpriced_leg_reserve_usd(
+        &self,
+        qty: Decimal,
+        avg_px: Option<Decimal>,
+        fallback_px: Option<Decimal>,
+        taker_fee_bps: f64,
+    ) -> f64 {
+        if qty <= Decimal::ZERO {
+            return 0.0;
+        }
+        let ref_px = avg_px
+            .filter(|p| *p > Decimal::ZERO)
+            .or_else(|| fallback_px.filter(|p| *p > Decimal::ZERO));
+        let base_notional = match (qty.to_f64(), ref_px.and_then(|p| p.to_f64())) {
+            (Some(q), Some(p)) if q.is_finite() && p.is_finite() && q > 0.0 && p > 0.0 => {
+                let n = q * p;
+                if n.is_finite() && n > 0.0 {
+                    n
+                } else {
+                    f64::INFINITY
+                }
+            }
+            _ => self.cfg.max_order_usd.max(self.cfg.clip_usd),
+        };
+        let requires_peg = self.audit.requires_cross_stablecoin_peg;
+        let fx_upper = if requires_peg {
+            1.0 + super::super::fx::MAX_TRUSTED_STABLECOIN_DEPEG_BPS / 10_000.0
+        } else {
+            1.0
+        };
+        let slip_bps = self
+            .cfg
+            .orphan_unwind_slippage_bps
+            .max(self.cfg.slippage_bps)
+            .max(0.0);
+        let depeg_bps = if requires_peg {
+            self.cfg.cross_stablecoin_max_depeg_bps.max(0.0)
+        } else {
+            0.0
+        };
+        let worst_bps = taker_fee_bps.max(0.0) + slip_bps + depeg_bps;
+        let res = base_notional * fx_upper * (worst_bps / 10_000.0);
+        if res.is_finite() && res >= 0.0 {
+            res
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn book_unpriced_loss_reserve(&mut self, reserve_usd: f64) {
+        if reserve_usd == 0.0 {
+            return;
+        }
+        if reserve_usd.is_finite() && reserve_usd > 0.0 {
+            self.metrics.unpriced_loss_reserve_usd += reserve_usd;
+            self.metrics.intra_window_unpriced_reserve_usd += reserve_usd;
+        } else {
+            self.metrics.unpriced_loss_reserve_usd = f64::INFINITY;
+            self.metrics.intra_window_unpriced_reserve_usd = f64::INFINITY;
+        }
+    }
+
+    pub(crate) fn incomplete_cash_entry_blocked(&self) -> bool {
+        self.cfg.max_incomplete_cash_cycles > 0
+            && self.metrics.incomplete_cash_cycles >= self.cfg.max_incomplete_cash_cycles
+    }
+
+    pub(crate) fn entry_cooldown_active(&self, now_ms: u64) -> bool {
+        now_ms < self.entry_cooldown_until_ms
+    }
+
+    pub(crate) fn intra_window_unpriced_reserve_usd(&self) -> f64 {
+        self.metrics.intra_window_unpriced_reserve_usd
+    }
+
+    pub(super) fn resolve_entry_block_reason(
+        &self,
+        now_ms: u64,
+        fx_block_reason: Option<&'static str>,
+        has_funding_clock: bool,
+        external_daily_loss: Option<&DailyLossGuard>,
+    ) -> Option<&'static str> {
+        if self.has_pending_position_confirmation() {
+            return Some("pending_position_confirmation");
+        }
+        let missing_funding = (self.cfg.market_meta.require_fresh_funding_for_entry
+            && self.cfg.market_meta.funding_settlement.enabled
+            && !has_funding_clock)
+            .then_some("funding_sample_missing_or_stale");
+        fx_block_reason
+            .or(missing_funding)
+            .or_else(|| self.incomplete_cash_or_reserve_entry_block(now_ms, external_daily_loss))
+    }
+
+    /// Entry-only fail-closed latch checking BOTH the persistent `max_incomplete_cash_cycles`
+    /// threshold and the intra-window conservative unpriced loss reserve against `DailyLossGuard`.
+    /// Exits and Priority-0 single-leg reductions never consult this gate and stay 100% exempt.
+    pub(crate) fn incomplete_cash_or_reserve_entry_block(
+        &self,
+        now_ms: u64,
+        external_daily_loss: Option<&DailyLossGuard>,
+    ) -> Option<&'static str> {
+        if self.incomplete_cash_entry_blocked() {
+            return Some("incomplete_cash_cycles_limit");
+        }
+        let reserve = self.metrics.intra_window_unpriced_reserve_usd;
+        if !self.portfolio_managed_daily_loss && (reserve > 0.0 || !reserve.is_finite()) {
+            let guard = external_daily_loss.unwrap_or(&self.daily_loss);
+            let eff_eq =
+                effective_equity_after_reserve(self.metrics.last_reconciled_equity_usd, reserve);
+            if guard.would_breach(eff_eq, utc_day_from_ms(now_ms)) {
+                return Some("daily_loss_unpriced_reserve_breach");
+            }
+        }
+        None
+    }
+
     /// Revalidate live cross-stablecoin FX at final `done_ms` after a Priority 0
     /// [`PairStepOutcome::SingleLegReduced`] fill/backfill, maintaining accounting parity with
     /// [`Self::report_paired_cash`] (`total_est_fees_usd` / `incomplete_cash_cycles`).
@@ -176,6 +312,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         is_buy: bool,
         filled: Decimal,
         avg_px: Option<Decimal>,
+        fallback_px: Decimal,
         decision_fx: Option<FxQuote>,
         done_ms: u64,
         live_fx_sample: Option<&mut super::entry::Sample<'_>>,
@@ -218,6 +355,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.metrics.total_est_fees_usd += fee_usd;
         } else {
             self.metrics.incomplete_cash_cycles += 1;
+            let reserve = self.conservative_unpriced_leg_reserve_usd(
+                filled,
+                avg_px,
+                Some(fallback_px),
+                taker_bp,
+            );
+            self.book_unpriced_loss_reserve(reserve);
         }
         tracing::debug!(
             pair_id = %self.cfg.pair_id,
@@ -430,6 +574,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub(super) fn report_paired_cash(
         &mut self,
         fills: CycleFills,
+        fallback_px: CycleFallbackPrices,
         report: CycleReport,
         primary_price_scale: Decimal,
         decision_fx: Option<FxQuote>,
@@ -466,6 +611,40 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.metrics.total_est_fees_usd += estimate.priced_fees_usd;
         if estimate.cash.est_net_cash_usd.is_none() {
             self.metrics.incomplete_cash_cycles += 1;
+            let (first_taker, second_taker) = match fills.first_leg {
+                LegRole::Primary => (self.cfg.primary.taker_fee_bps, self.cfg.hedge.taker_fee_bps),
+                LegRole::Hedge => (self.cfg.hedge.taker_fee_bps, self.cfg.primary.taker_fee_bps),
+            };
+            let fx_missing = requires_peg && effective_fx.is_none();
+            let mut reserve = 0.0_f64;
+            let legs = [
+                (fills.first.0, fills.first.1, fallback_px.first, first_taker),
+                (
+                    fills.second.0,
+                    fills.second.1,
+                    fallback_px.second,
+                    second_taker,
+                ),
+                (
+                    fills.entry_unwound,
+                    fills.unwind_avg_px,
+                    fallback_px.unwind,
+                    first_taker,
+                ),
+            ];
+            for (q, px, fb, bp) in legs {
+                if q > Decimal::ZERO && (fx_missing || px.is_none()) {
+                    reserve += self.conservative_unpriced_leg_reserve_usd(q, px, fb, bp);
+                }
+            }
+            if reserve == 0.0 {
+                for (q, px, fb, bp) in legs {
+                    if q > Decimal::ZERO {
+                        reserve += self.conservative_unpriced_leg_reserve_usd(q, px, fb, bp);
+                    }
+                }
+            }
+            self.book_unpriced_loss_reserve(reserve);
         }
         PairStepOutcome::PairedExecuted {
             kind: report.kind,
@@ -493,3 +672,7 @@ mod cash_tests;
 #[cfg(test)]
 #[path = "pair_basis_leg2_m12_tests.rs"]
 mod m12_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_m13_tests.rs"]
+mod m13_tests;

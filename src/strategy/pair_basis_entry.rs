@@ -643,6 +643,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             tif,
             reduce_only,
         };
+        let pre_entry_cash_block = self.incomplete_cash_or_reserve_entry_block(now_ms, None);
         let port: &dyn VenuePort = match leg {
             LegRole::Primary => &self.primary,
             LegRole::Hedge => &self.hedge,
@@ -661,6 +662,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 match &mut gate {
                     DispatchGate::None => {}
                     DispatchGate::Entry(entry_gate) => {
+                        if let Some(reason) = pre_entry_cash_block {
+                            return Err(Blocked {
+                                reason: reason.into(),
+                                now_ms,
+                            });
+                        }
                         entry_gate.check(
                             &self.cfg,
                             &self.core,

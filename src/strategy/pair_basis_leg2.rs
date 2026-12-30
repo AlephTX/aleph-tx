@@ -696,7 +696,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if filled > Decimal::ZERO {
                 let (d_fx, s_fx) = (fx.decision_fx, fx.sample.as_deref_mut());
                 this.record_single_reduce_settlement_fx(
-                    leg, is_buy, filled, avg_px, d_fx, post_ms, s_fx,
+                    leg,
+                    is_buy,
+                    filled,
+                    avg_px,
+                    limit_price,
+                    d_fx,
+                    post_ms,
+                    s_fx,
                 );
             }
         };

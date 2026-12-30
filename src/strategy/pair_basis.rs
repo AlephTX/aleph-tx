@@ -17,7 +17,7 @@ mod fx;
 pub(crate) use exec::entry::SlotValuation;
 pub(crate) use exec::{
     MIN_FLATTEN_SLIPPAGE_BPS, ReconcileReadError, ShutdownBudget, SweepFences,
-    fresh_monotonic_fence,
+    effective_equity_after_reserve, fresh_monotonic_fence,
 };
 pub(super) use fx::scale_book_prices;
 pub(crate) use fx::scale_book_prices_sided;
@@ -245,6 +245,14 @@ pub struct PairBasisConfig {
     /// Optional live funding-settlement and multi-oracle verification policy.
     #[serde(default)]
     pub market_meta: PairMarketMetaConfig,
+    /// Persistent session entry-block latch once `incomplete_cash_cycles` reaches this bound
+    /// (`0` disables the count latch; exits and Priority-0 single-leg reductions remain exempt).
+    #[serde(default = "default_max_incomplete_cash_cycles")]
+    pub max_incomplete_cash_cycles: u64,
+}
+
+fn default_max_incomplete_cash_cycles() -> u64 {
+    3
 }
 
 impl PairBasisConfig {
@@ -521,6 +529,14 @@ pub struct PairBasisMetrics {
     /// Subtotal of priceable fills on completed paired steps, excluding unknowns.
     pub total_est_fees_usd: f64,
     pub incomplete_cash_cycles: u64,
+    /// Cumulative conservative worst-case fee/slippage/FX reserve booked on incomplete cash cycles.
+    pub unpriced_loss_reserve_usd: f64,
+    /// Active conservative loss reserve accumulated since the last authoritative equity reconcile.
+    #[serde(skip)]
+    pub(crate) intra_window_unpriced_reserve_usd: f64,
+    /// Last authoritative combined equity observed on startup or venue reconcile.
+    #[serde(skip)]
+    pub(crate) last_reconciled_equity_usd: f64,
     pub orphan_unwinds: u64,
     pub leg2_liquidity_blocks: u64,
     pub cooldown_blocks: u64,
@@ -530,6 +546,15 @@ pub struct PairBasisMetrics {
     pub observed_arrival_ewma_ms: Option<f64>,
     pub observed_arrival_samples: u64,
     pub arrival_latency_gated_fallbacks: u64,
+}
+
+impl PairBasisMetrics {
+    pub(super) fn with_initial_equity(initial_equity_usd: f64) -> Self {
+        Self {
+            last_reconciled_equity_usd: initial_equity_usd,
+            ..Self::default()
+        }
+    }
 }
 
 /// Signed execution cash for one paired step. These estimates exclude inventory

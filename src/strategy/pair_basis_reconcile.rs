@@ -755,12 +755,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 confirmed_since_ms=self.confirmed_unplanned_residual_since_ms(),
                 "pair_basis_imbalance_verification");
         }
-        if !self.portfolio_managed_daily_loss {
-            let total_eq = p_acct.equity_usd + h_acct.equity_usd;
-            if let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now)) {
-                self.halted = true;
-                return Err(err);
-            }
+        let total_eq = p_acct.equity_usd + h_acct.equity_usd;
+        if p_acct.equity_usd.is_finite()
+            && h_acct.equity_usd.is_finite()
+            && total_eq.is_finite()
+            && total_eq > 0.0
+        {
+            self.metrics.last_reconciled_equity_usd = total_eq;
+            self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+        }
+        if !self.portfolio_managed_daily_loss
+            && let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now))
+        {
+            self.halted = true;
+            return Err(err);
         }
         Ok(())
     }

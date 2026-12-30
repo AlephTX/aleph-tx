@@ -419,8 +419,15 @@ where
             now_ms,
         ));
 
-        // Prioritize open positions (exits/reduces) first, then flat slots by descending net edge.
-        let order = pass.order(&coords, now_ms, &mut fx_provider);
+        // Prioritize open positions (exits/reduces) first, then budget-eligible flat slots by net edge.
+        let budget = telemetry.ranking_budget(
+            &coords,
+            &portfolio_daily_loss,
+            caps,
+            policy.notional_cap_basis,
+            &slot_retry_after_ms,
+        );
+        let order = pass.order_with_budget(&coords, now_ms, &mut fx_provider, Some(budget));
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let mut tick_ran_any_slot = false;
@@ -464,6 +471,7 @@ where
             let cfg = coords[idx].config();
             let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
             let siblings = SiblingBudgetSnapshot::capture(&coords, idx, p_venue, h_venue);
+            let eff_portfolio_equity = telemetry.effective_equity_usd(&coords);
             // Sibling positions and account snapshots cannot change while this slot
             // has the loop. Fold the active slot's post-book valuation into each gate check.
             let cooled = |ts| {
@@ -494,9 +502,7 @@ where
                 if siblings.confirmed_unplanned_residual {
                     return Some("sibling_unplanned_residual");
                 }
-                if portfolio_daily_loss
-                    .would_breach(telemetry.total_equity_usd(), utc_day_from_ms(ts))
-                {
+                if portfolio_daily_loss.would_breach(eff_portfolio_equity, utc_day_from_ms(ts)) {
                     return Some("portfolio_daily_loss_halt");
                 }
                 telemetry.entry_budget_block(

@@ -1,8 +1,12 @@
 use super::*;
-use crate::daily_loss::utc_day_from_ms;
-use crate::runtime::pair_basis_portfolio::telemetry::prioritize_slot_indices;
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
+use crate::runtime::pair_basis_portfolio::PortfolioRiskCaps;
+use crate::runtime::pair_basis_portfolio::config::PortfolioNotionalCapBasis;
+use crate::runtime::pair_basis_portfolio::telemetry::{
+    PortfolioTelemetry, prioritize_slot_indices,
+};
 use crate::runtime::venue_port::adapters::SimVenuePort;
-use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+use crate::runtime::venue_port::{VenueAccountState, VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::test_support::{dec, fx_one, test_cfg, test_spec};
 use crate::strategy::pair_basis::{PairBasisConfig, PairStepOutcome};
@@ -400,5 +404,152 @@ async fn leg2_liquidity_guard_downsized_slot_executes_safe_qty_and_blocks_stale_
     assert_eq!(
         estimate_fast_net_entry_edge_bp(&stale_leg2, T0 + 1_000, &mut no_fx),
         None
+    );
+}
+
+#[tokio::test]
+async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breached_slots() {
+    let mk_venue_slot =
+        |pair_id: &str, pv: VenueKind, hv: VenueKind, clip_usd: f64, p_ask: &str| {
+            let mut p_spec = mk_spec(pv, &format!("{pair_id}-P"), "USDC");
+            let mut h_spec = mk_spec(hv, &format!("{pair_id}-H"), "USDC");
+            p_spec.min_order_size = dec("0.01");
+            h_spec.min_order_size = dec("0.01");
+            p_spec.min_order_notional_usd = 5.0;
+            h_spec.min_order_notional_usd = 5.0;
+            let mut cfg = test_cfg(pair_id, p_spec.clone(), h_spec.clone());
+            cfg.entry_bp = 5.0;
+            cfg.exit_bp = 0.0;
+            cfg.max_entry_bp = 100.0;
+            cfg.clip_usd = clip_usd;
+            cfg.max_order_usd = clip_usd;
+            cfg.max_notional_usd = 200.0;
+            cfg.max_total_notional_usd = 200.0;
+            cfg.slippage_bps = 15.0;
+            cfg.primary.taker_fee_bps = 1.0;
+            cfg.hedge.taker_fee_bps = 1.0;
+            cfg.toxicity_guard.enabled = false;
+            cfg.leg2_liquidity_guard.enabled = false;
+            let p_port = SimVenuePort::new(p_spec, 100.0).unwrap();
+            let h_port = SimVenuePort::new(h_spec, 100.0).unwrap();
+            p_port.set_book(l2_book(T0, &[("99.70", "50")], &[(p_ask, "50")]));
+            h_port.set_book(l2_book(T0, &[("100.00", "50")], &[("100.05", "50")]));
+            p_port.set_fast_book_max_age_ms(Some(5_000));
+            h_port.set_fast_book_max_age_ms(Some(5_000));
+            let coord = PairBasisCoordinator::new(
+                cfg,
+                p_port.clone(),
+                h_port.clone(),
+                200.0,
+                utc_day_from_ms(T0),
+                None,
+            )
+            .unwrap();
+            (coord, p_port, h_port)
+        };
+
+    // Slot 0: open sibling holding $30 notional (0.30 @ $100) with fresh valuation at T0.
+    let (mut s0, p0, h0) = mk_venue_slot(
+        "open-sib",
+        VenueKind::TradeXyz,
+        VenueKind::Hyperliquid,
+        20.0,
+        "99.90",
+    );
+    p0.set_position(dec("0.30"));
+    h0.set_position(dec("-0.30"));
+    s0.reconcile_from_venues(T0).await.unwrap();
+    let clk = VirtualClock::new(T0);
+    // Refresh last_mid valuation via a Hold tick (spread too wide to exit).
+    let _ = s0
+        .step_live(&clk, fx_one, |_| Some("block_entry"))
+        .await
+        .unwrap();
+
+    // Slot 1: flat, high edge (+20 bp) but clip_usd = $20 exceeds $10 remaining headroom under
+    // portfolio_max_notional_usd = $80 TwoLegGross (($30 + $20)*2 = $100 > $80).
+    let (s1, _, _) = mk_venue_slot(
+        "big-clip-blocked",
+        VenueKind::TradeXyz,
+        VenueKind::Entropy,
+        20.0,
+        "99.80",
+    );
+    // Slot 2: flat, lower edge (+12 bp) with clip_usd = $10 fitting exact remaining headroom (($30 + $10)*2 = $80).
+    let (s2, _, _) = mk_venue_slot(
+        "small-clip-fits",
+        VenueKind::TradeXyz,
+        VenueKind::Entropy,
+        10.0,
+        "99.88",
+    );
+
+    let coords = [s0, s1, s2];
+    let mut tel = PortfolioTelemetry::from_env("m13-rank", T0);
+    let acct = VenueAccountState {
+        equity_usd: 100.0,
+        available_margin_usd: 100.0,
+        position_qty: Decimal::ZERO,
+        open_orders_count: 0,
+        observed_at_ms: T0,
+        is_authoritative: true,
+    };
+    tel.record_venue_account("trade_xyz", &acct);
+    tel.record_venue_account("hyperliquid", &acct);
+    tel.record_venue_account("entropy", &acct);
+    let dl = DailyLossGuard::open(None, 0.05, 300.0, utc_day_from_ms(T0)).unwrap();
+    let caps = PortfolioRiskCaps {
+        portfolio_max_notional_usd: 82.0,
+        max_venue_margin_util: 0.70,
+        max_venue_leverage: 1.5,
+    };
+    let retry = [0_u64; 3];
+    let mut no_fx = |_: &str, _: &str, _: u64| None;
+
+    // 1. Remaining portfolio headroom demotes over-budget Slot 1 ($20) behind executable Slot 2 ($10).
+    let budget = tel.ranking_budget(
+        &coords,
+        &dl,
+        caps,
+        PortfolioNotionalCapBasis::TwoLegGross,
+        &retry,
+    );
+    assert_eq!(
+        prioritize_slot_indices_with_budget(&coords, T0, &mut no_fx, Some(budget)),
+        vec![0, 2, 1]
+    );
+
+    // 2. Per-slot retry backoff demotes Slot 2 behind Slot 1 when headroom allows both.
+    let generous_caps = PortfolioRiskCaps {
+        portfolio_max_notional_usd: 200.0,
+        max_venue_margin_util: 0.70,
+        max_venue_leverage: 1.5,
+    };
+    let retry_s1 = [0_u64, T0 + 5_000, 0_u64];
+    let b_retry = tel.ranking_budget(
+        &coords,
+        &dl,
+        generous_caps,
+        PortfolioNotionalCapBasis::TwoLegGross,
+        &retry_s1,
+    );
+    assert_eq!(
+        prioritize_slot_indices_with_budget(&coords, T0, &mut no_fx, Some(b_retry)),
+        vec![0, 2, 1]
+    );
+
+    // 3. Portfolio unpriced reserve breaching DailyLossGuard ($20 > 5% of $300 = $15) demotes ALL
+    //    flat slots (restoring deterministic config order [1, 2]) while keeping open exit Slot 0 first.
+    let mut b_breach = tel.ranking_budget(
+        &coords,
+        &dl,
+        generous_caps,
+        PortfolioNotionalCapBasis::TwoLegGross,
+        &retry,
+    );
+    b_breach.portfolio_unpriced_reserve_usd = 20.0;
+    assert_eq!(
+        prioritize_slot_indices_with_budget(&coords, T0, &mut no_fx, Some(b_breach)),
+        vec![0, 1, 2]
     );
 }

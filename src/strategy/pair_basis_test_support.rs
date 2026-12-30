@@ -118,6 +118,7 @@ pub(crate) fn test_cfg(
         entry_take_fraction: 1.0,
         leg2_liquidity_guard: Default::default(),
         market_meta: Default::default(),
+        max_incomplete_cash_cycles: 3,
     }
 }
 

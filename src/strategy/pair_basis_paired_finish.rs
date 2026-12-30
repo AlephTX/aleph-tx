@@ -2,7 +2,7 @@
 //! invoked identically by both blocking [`super::paired::execute_paired_order`] and
 //! non-blocking resumed [`super::super::passive::nonblocking::PendingPassiveExit`] flows.
 
-use super::cash::{CycleFills, CycleReport};
+use super::cash::{CycleFallbackPrices, CycleFills, CycleReport};
 use super::route::LegClocksGuard;
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, VenueOrderResult, VenueOrderStatus, VenuePort};
@@ -640,6 +640,23 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             live_fx_sample,
         );
 
+        let first_fb_px = if first_buy {
+            first_book.ask_px
+        } else {
+            first_book.bid_px
+        };
+        let unwind_fb_px = if first_buy {
+            first_book.bid_px
+        } else {
+            first_book.ask_px
+        };
+        let second_fb_px = if second_px > Decimal::ZERO {
+            second_px
+        } else if second_buy {
+            second_book.ask_px
+        } else {
+            second_book.bid_px
+        };
         Ok(self.report_paired_cash(
             CycleFills {
                 first_leg,
@@ -649,6 +666,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 second: (second_filled, second_avg_px),
                 entry_unwound: first_leg_unwound,
                 unwind_avg_px,
+            },
+            CycleFallbackPrices {
+                first: Some(first_fb_px),
+                second: Some(second_fb_px),
+                unwind: Some(unwind_fb_px),
             },
             CycleReport {
                 kind,
