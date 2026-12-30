@@ -110,14 +110,17 @@ impl PortfolioTelemetry {
         }
         let need_ms = coord.last_unpriced_reserve_ms();
         let cfg = coord.config();
-        let fresh = |venue: &'static str| {
+        let fresh_obs = |venue: &'static str| {
             self.venue_account_observed_ms
                 .get(venue)
                 .copied()
-                .is_some_and(|obs| obs > 0 && obs >= need_ms)
+                .filter(|&obs| obs > 0 && obs >= need_ms)
         };
-        if fresh(cfg.primary.venue.as_str()) && fresh(cfg.hedge.venue.as_str()) {
-            coord.clear_intra_window_unpriced_reserve();
+        if let (Some(p_obs), Some(h_obs)) = (
+            fresh_obs(cfg.primary.venue.as_str()),
+            fresh_obs(cfg.hedge.venue.as_str()),
+        ) {
+            coord.clear_intra_window_unpriced_reserve(p_obs.max(h_obs));
         }
     }
 

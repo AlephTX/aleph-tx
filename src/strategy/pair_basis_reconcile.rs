@@ -764,8 +764,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             && total_eq > 0.0
         {
             self.metrics.last_reconciled_equity_usd = total_eq;
-            if !self.portfolio_managed_daily_loss {
-                self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+            let need_ms = self.metrics.last_unpriced_reserve_ms;
+            if !self.portfolio_managed_daily_loss
+                && p_acct.observed_at_ms > 0
+                && p_acct.observed_at_ms >= need_ms
+                && h_acct.observed_at_ms > 0
+                && h_acct.observed_at_ms >= need_ms
+            {
+                self.clear_intra_window_unpriced_reserve(
+                    post_now
+                        .max(p_acct.observed_at_ms)
+                        .max(h_acct.observed_at_ms),
+                );
             }
         }
         if !self.portfolio_managed_daily_loss

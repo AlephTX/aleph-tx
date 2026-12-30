@@ -533,6 +533,7 @@ async fn shadow_same_stablecoin_skips_peg_feed_and_assume_parity_excludes_readin
         best_edge_bp: 0.0,
         fx_block_reasons: BTreeMap::from([("missing_cross_stablecoin_fx_quote".into(), 1)]),
         last_fx_block_reason: Some("missing_cross_stablecoin_fx_quote".into()),
+        budget_block_reasons: BTreeMap::new(),
         metrics: PairBasisMetrics {
             ticks: 1,
             valid_observations: 0,
@@ -552,6 +553,7 @@ async fn shadow_same_stablecoin_skips_peg_feed_and_assume_parity_excludes_readin
         best_edge_bp: -2.0,
         fx_block_reasons: BTreeMap::new(),
         last_fx_block_reason: None,
+        budget_block_reasons: BTreeMap::new(),
         metrics: PairBasisMetrics {
             ticks: 1,
             valid_observations: 1,

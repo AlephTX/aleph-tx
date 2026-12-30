@@ -55,6 +55,55 @@ pub(super) async fn flat_accounts<P: VenuePort, H: VenuePort>(
     Ok((p, h))
 }
 
+/// Build all portfolio slot coordinators, attach crash-durable cash-guard state, verify
+/// journal account/market bindings, and clear persisted intra-window reserves only once every
+/// slot passes startup checks.
+pub(super) fn build_portfolio_coordinators<P: VenuePort, H: VenuePort>(
+    ready: Vec<(
+        PairBasisConfig,
+        P,
+        H,
+        VenueAccountState,
+        VenueAccountState,
+        std::path::PathBuf,
+    )>,
+    state_dir: &Path,
+    history: &StartupHistory,
+    telemetry: &telemetry::PortfolioTelemetry,
+    today: i32,
+    scope: OrderIdentityScope<'_>,
+) -> Result<Vec<PairBasisCoordinator<P, H>>> {
+    let mut cash_paths = Vec::with_capacity(ready.len());
+    for (cfg, _, _, _, _, _) in &ready {
+        let safe_pair = sanitize_id(&cfg.pair_id)?;
+        let cash_guard_path = state_dir.join(format!("{safe_pair}.cash_guard.json"));
+        PairBasisCoordinator::<P, H>::check_cash_guard_startup(&cash_guard_path, today)?;
+        cash_paths.push(cash_guard_path);
+    }
+    let mut coords = Vec::with_capacity(ready.len());
+    for ((cfg, primary, hedge, p, h, journal_path), cash_guard_path) in
+        ready.into_iter().zip(cash_paths)
+    {
+        let journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
+        let mut coord = PairBasisCoordinator::new_for_portfolio(
+            cfg,
+            primary,
+            hedge,
+            p.equity_usd + h.equity_usd,
+            today,
+            Some(journal),
+            scope,
+        )?;
+        coord.attach_cash_guard_path(cash_guard_path, today)?;
+        coords.push(coord);
+    }
+    for coord in &coords {
+        history.check_venue(coord.config(), &coord.session_venue())?;
+    }
+    telemetry.clear_reconciled_unpriced_reserves(&mut coords);
+    Ok(coords)
+}
+
 pub(super) async fn start_sessions<P: VenuePort, H: VenuePort>(
     coords: &mut [PairBasisCoordinator<P, H>],
     shutdown: &ShutdownLatch,

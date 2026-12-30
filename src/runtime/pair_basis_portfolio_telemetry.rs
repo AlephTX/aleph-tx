@@ -325,6 +325,45 @@ impl PortfolioTelemetry {
         tel
     }
 
+    /// Seed a read-only shadow [`PortfolioTelemetry`] with synthetic venue accounts sufficient
+    /// to cover `caps.portfolio_max_notional_usd` under `caps.max_venue_leverage` (minimum
+    /// `$1,000` per venue), so shadow sweeps enforce aggregate `portfolio_max_notional_usd`,
+    /// `notional_cap_basis`, cooldowns, and daily-loss/reserve gates without live credentials.
+    pub(super) fn new_shadow<P: VenuePort, H: VenuePort>(
+        coords: &[PairBasisCoordinator<P, H>],
+        caps: super::PortfolioRiskCaps,
+        start_ms: u64,
+    ) -> Self {
+        let mut tel = Self::with_sink(None);
+        let lev = if caps.max_venue_leverage.is_finite() && caps.max_venue_leverage > 0.0 {
+            caps.max_venue_leverage
+        } else {
+            1.0
+        };
+        let per_venue_eq = if caps.portfolio_max_notional_usd.is_finite()
+            && caps.portfolio_max_notional_usd > 0.0
+        {
+            (caps.portfolio_max_notional_usd / lev).max(1_000.0)
+        } else {
+            1_000.0
+        };
+        let synth = VenueAccountState {
+            equity_usd: per_venue_eq,
+            available_margin_usd: per_venue_eq,
+            position_qty: rust_decimal::Decimal::ZERO,
+            open_orders_count: 0,
+            is_authoritative: true,
+            observed_at_ms: start_ms.max(1),
+        };
+        for c in coords {
+            let cfg = c.config();
+            tel.record_venue_account(cfg.primary.venue.as_str(), &synth);
+            tel.record_venue_account(cfg.hedge.venue.as_str(), &synth);
+        }
+        tel.finalize_session_start();
+        tel
+    }
+
     /// Open the telemetry JSONL sink only after all startup checks, journal locks,
     /// and early shutdown/drain guards succeed so aborted starts never leak unclosed sessions.
     pub(super) fn open_session(&mut self) {

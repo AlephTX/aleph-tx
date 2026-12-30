@@ -1,5 +1,8 @@
 //! Cash estimates for reported paired executions only. A positive fill needs
 //! its own VWAP. Neither the order limit nor a quote stands in for a fill.
+#[path = "pair_basis_cash_state.rs"]
+pub(super) mod cash_state;
+
 use super::{PairBasisCoordinator, metrics};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::venue_port::{LegRole, VenuePort};
@@ -270,13 +273,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.metrics.last_unpriced_reserve_ms
     }
 
-    pub(crate) fn clear_intra_window_unpriced_reserve(&mut self) {
-        self.metrics.intra_window_unpriced_reserve_usd = 0.0;
-    }
-
     #[cfg(test)]
     pub(crate) fn seed_unpriced_reserve_for_test(&mut self, reserve_usd: f64, done_ms: u64) {
         self.book_unpriced_loss_reserve(reserve_usd, done_ms);
+        self.persist_cash_guard(utc_day_from_ms(done_ms));
     }
 
     #[cfg(test)]
@@ -324,6 +324,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         now_ms: u64,
         external_daily_loss: Option<&DailyLossGuard>,
     ) -> Option<&'static str> {
+        if self
+            .cash_guard
+            .as_ref()
+            .is_some_and(|g| g.is_blocked_at(utc_day_from_ms(now_ms)))
+        {
+            return Some("cash_guard_persist_failed");
+        }
         if self.incomplete_cash_entry_blocked() {
             return Some("incomplete_cash_cycles_limit");
         }
@@ -399,6 +406,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 taker_bp,
             );
             self.book_unpriced_loss_reserve(reserve, done_ms);
+            self.persist_cash_guard(utc_day_from_ms(done_ms));
         }
         tracing::debug!(
             pair_id = %self.cfg.pair_id,
@@ -682,6 +690,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
             }
             self.book_unpriced_loss_reserve(reserve, done_ms);
+            self.persist_cash_guard(utc_day_from_ms(done_ms));
         }
         PairStepOutcome::PairedExecuted {
             kind: report.kind,
@@ -713,3 +722,7 @@ mod m12_tests;
 #[cfg(test)]
 #[path = "pair_basis_m13_tests.rs"]
 mod m13_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_m14_tests.rs"]
+mod m14_tests;

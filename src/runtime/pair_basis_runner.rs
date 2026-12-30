@@ -146,6 +146,11 @@ where
         &cfg,
         &scope.namespace(&cfg).session_venue([&primary, &hedge]),
     )?;
+    let cash_guard_path = opts.state_dir.join(format!("{safe_id}.cash_guard.json"));
+    PairBasisCoordinator::<P, H>::check_cash_guard_startup(
+        &cash_guard_path,
+        utc_day_from_ms(clock.now_unix_ms()),
+    )?;
     let journal_path = opts.state_dir.join(format!("{safe_id}.journal.jsonl"));
     let journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
 
@@ -190,8 +195,10 @@ where
         Some(journal),
         Some(daily_loss_path),
     )?;
+    coord.attach_cash_guard_path(cash_guard_path, utc_day_from_ms(start_ms))?;
     let venue = coord.session_venue();
     history.check_venue(&cfg, &venue)?;
+    coord.maybe_clear_startup_unpriced_reserve(&p_acct, &h_acct, start_ms);
     let (_, journal) = coord.undispatched_journal()?;
     let session_epoch = journal.session_epoch();
     journal.write_session_start(

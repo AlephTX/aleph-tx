@@ -456,6 +456,7 @@ async fn rejected_books_never_prove_readiness_corrupt_valuation_or_bypass_portfo
                 best_edge_bp: 0.0,
                 fx_block_reasons: BTreeMap::new(),
                 last_fx_block_reason: None,
+                budget_block_reasons: BTreeMap::new(),
                 metrics: coord.metrics().clone(),
                 primary_shm_hits: 0,
                 primary_rest_fallbacks: 0,

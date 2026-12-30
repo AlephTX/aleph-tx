@@ -346,23 +346,15 @@ where
         telemetry.total_equity_usd(),
         today,
     )?;
-    // A later lock or coordinator construction error must leave no open session.
-    let mut coords = Vec::with_capacity(ready.len());
-    for (cfg, primary, hedge, p, h, journal_path) in ready {
-        let journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
-        coords.push(PairBasisCoordinator::new_for_portfolio(
-            cfg,
-            primary,
-            hedge,
-            p.equity_usd + h.equity_usd,
-            today,
-            Some(journal),
-            scope,
-        )?);
-    }
-    for coord in &coords {
-        history.check_venue(coord.config(), &coord.session_venue())?;
-    }
+    // A later lock, cash-guard, or coordinator construction error must leave no open session.
+    let mut coords = startup::build_portfolio_coordinators(
+        ready,
+        &opts.state_dir,
+        &history,
+        &telemetry,
+        today,
+        scope,
+    )?;
     startup::start_sessions(&mut coords, &shutdown, &drain).await?;
     telemetry.open_session();
     telemetry.set_daily_loss_snapshot(portfolio_daily_loss.snapshot());
