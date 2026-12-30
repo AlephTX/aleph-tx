@@ -101,34 +101,41 @@ pub(crate) fn pair_crossing_vwap_edge_bps(
 }
 
 fn min_notional_qty_ceil(min_notional_usd: f64, cons_px: Decimal, step: Decimal) -> Decimal {
-    if !min_notional_usd.is_finite()
-        || min_notional_usd <= 0.0
-        || cons_px <= Decimal::ZERO
-        || step <= Decimal::ZERO
-    {
+    if !min_notional_usd.is_finite() {
+        return Decimal::MAX;
+    }
+    if min_notional_usd <= 0.0 || step <= Decimal::ZERO {
         return Decimal::ZERO;
+    }
+    if cons_px <= Decimal::ZERO {
+        return Decimal::MAX;
     }
     let Some(min_usd) = Decimal::from_f64_retain(min_notional_usd) else {
-        return Decimal::ZERO;
+        return Decimal::MAX;
     };
     let Some(denom) = cons_px.checked_mul(step) else {
-        return Decimal::ZERO;
+        return Decimal::MAX;
     };
     if denom <= Decimal::ZERO {
-        return Decimal::ZERO;
+        return Decimal::MAX;
     }
-    let units = (min_usd / denom).round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity);
-    let mut q = units
-        .checked_mul(step)
-        .map(|v| v.normalize())
-        .unwrap_or(Decimal::ZERO);
-    if q > Decimal::ZERO
-        && q.checked_mul(cons_px)
-            .and_then(|v| v.to_f64())
-            .unwrap_or(0.0)
-            < min_notional_usd
+    let Some(raw_units) = min_usd.checked_div(denom) else {
+        return Decimal::MAX;
+    };
+    let units = raw_units
+        .round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity)
+        .max(Decimal::ONE);
+    let Some(mut q) = units.checked_mul(step).map(|v| v.normalize()) else {
+        return Decimal::MAX;
+    };
+    if q <= Decimal::ZERO {
+        return Decimal::MAX;
+    }
+    if q.checked_mul(cons_px)
+        .and_then(|v| v.to_f64())
+        .is_some_and(|ntl| ntl < min_notional_usd)
     {
-        q = q.saturating_add(step);
+        q = q.checked_add(step).unwrap_or(Decimal::MAX);
     }
     q
 }
@@ -431,9 +438,17 @@ impl super::BasisCoreEngine {
                 for (rem_min, leg_abs) in
                     [(p_rem_min, inv_primary.abs()), (h_rem_min, inv_hedge.abs())]
                 {
-                    let rem = (leg_abs - target).max(Decimal::ZERO);
+                    let rem = leg_abs
+                        .checked_sub(target)
+                        .unwrap_or(Decimal::ZERO)
+                        .max(Decimal::ZERO);
                     if rem > dust_qty && rem < rem_min {
-                        target = target.min((leg_abs - rem_min).max(Decimal::ZERO));
+                        target = target.min(
+                            leg_abs
+                                .checked_sub(rem_min)
+                                .unwrap_or(Decimal::ZERO)
+                                .max(Decimal::ZERO),
+                        );
                     }
                 }
             }

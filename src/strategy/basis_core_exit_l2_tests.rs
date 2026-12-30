@@ -244,3 +244,95 @@ fn voluntary_exit_l2_clip_rejects_corrupt_unsorted_l2_while_mandatory_timeout_by
         other => panic!("mandatory timed_out exit must bypass voluntary L2 clip: {other:?}"),
     }
 }
+
+#[test]
+fn carbon_r9_p1_1_tiny_price_min_notional_overflow_and_underflow_fail_closed_without_panic() {
+    // Direct boundary proofs on `min_notional_qty_ceil`:
+    // - non-positive `min_notional_usd` or `step` returns ZERO
+    // - NaN / Inf / non-positive `cons_px` / scale-28 underflow / division overflow returns MAX
+    assert_eq!(
+        min_notional_qty_ceil(0.0, d("100"), d("0.01")),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        min_notional_qty_ceil(-1.0, d("100"), d("0.01")),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        min_notional_qty_ceil(10.0, d("100"), Decimal::ZERO),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        min_notional_qty_ceil(f64::NAN, d("100"), d("0.01")),
+        Decimal::MAX
+    );
+    assert_eq!(
+        min_notional_qty_ceil(f64::INFINITY, d("100"), d("0.01")),
+        Decimal::MAX
+    );
+    assert_eq!(
+        min_notional_qty_ceil(10.0, Decimal::ZERO, d("0.01")),
+        Decimal::MAX
+    );
+    // 1e-25 * 1e-3 = 1e-28 -> 10 / 1e-28 = 1e29 > Decimal::MAX (previously panicked).
+    assert_eq!(
+        min_notional_qty_ceil(10.0, Decimal::new(1, 25), d("0.001")),
+        Decimal::MAX
+    );
+    // 1e-25 * 1e-4 = 1e-29 -> underflows to 0 at scale 28 (previously failed open to ZERO).
+    assert_eq!(
+        min_notional_qty_ceil(10.0, Decimal::new(1, 25), d("0.0001")),
+        Decimal::MAX
+    );
+
+    // End-to-end BasisCoreEngine reproduction of both Carbon R9 P1-1 counterexamples:
+    // tiny positive uncrossed glitched L2 book whose L2 level sits inside `primary_limit_px`
+    // triggers slow-path L2 clipping -> `min_notional_qty_ceil` overflow (`step=0.001`) and
+    // scale-28 underflow (`step=0.0001`), both failing closed to Hold without panic or bypass.
+    for step_str in ["0.001", "0.0001"] {
+        let mut cfg = mk_cfg();
+        cfg.slippage_bps = 80.0;
+        let mut constraints = mk_constraints();
+        constraints.primary_step_size = d(step_str);
+        constraints.primary_min_order_size = d(step_str);
+        constraints.hedge_step_size = d(step_str);
+        constraints.hedge_min_order_size = d(step_str);
+        let mut engine = BasisCoreEngine::new(cfg, constraints).unwrap();
+        let guard = DailyLossGuard::open(None, 0.05, 1_000.0, 20_800).unwrap();
+        engine.reconcile_positions(d("10.0"), d("-10.0"), 1_000, 1_000, 1_000);
+
+        let p = NormalizedLegBook {
+            source_ms: 2_000,
+            receipt_ms: 2_000,
+            bid_px: Decimal::new(1000, 28),
+            bid_sz: d("5.0"),
+            ask_px: Decimal::new(1005, 28),
+            ask_sz: d("10.0"),
+            bids: vec![
+                (Decimal::new(1000, 28), d("5.0")),
+                (Decimal::new(995, 28), d("10.0")),
+            ],
+            asks: vec![(Decimal::new(1005, 28), d("10.0"))],
+        };
+        let h = NormalizedLegBook {
+            source_ms: 2_000,
+            receipt_ms: 2_000,
+            bid_px: Decimal::new(994, 28),
+            bid_sz: d("10.0"),
+            ask_px: Decimal::new(998, 28),
+            ask_sz: d("10.0"),
+            bids: vec![(Decimal::new(994, 28), d("10.0"))],
+            asks: vec![(Decimal::new(998, 28), d("10.0"))],
+        };
+        let act = step(&mut engine, 2_000, &p, &h, &guard);
+        assert!(
+            matches!(
+                act,
+                BasisCoreAction::Hold {
+                    reason: "thin_exit_book" | "exit_below_venue_min"
+                }
+            ),
+            "step={step_str}: tiny-price overflow/underflow must fail closed to Hold, got {act:?}"
+        );
+    }
+}
