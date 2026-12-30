@@ -364,12 +364,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             return Some("incomplete_cash_cycles_limit");
         }
         let reserve = self.metrics.intra_window_unpriced_reserve_usd;
-        if !self.portfolio_managed_daily_loss && (reserve > 0.0 || !reserve.is_finite()) {
+        if !self.portfolio_managed_daily_loss {
             let guard = external_daily_loss.unwrap_or(&self.daily_loss);
-            let eff_eq =
-                effective_equity_after_reserve(self.metrics.last_reconciled_equity_usd, reserve);
-            if guard.would_breach(eff_eq, today) {
-                return Some("daily_loss_unpriced_reserve_breach");
+            if reserve > 0.0 || !reserve.is_finite() {
+                let eff_eq = effective_equity_after_reserve(
+                    self.metrics.last_reconciled_equity_usd,
+                    reserve,
+                );
+                if guard.would_breach(eff_eq, today) {
+                    return Some("daily_loss_unpriced_reserve_breach");
+                }
+            }
+            let realized_loss = self.unreconciled_slot_realized_loss_usd(
+                self.metrics.last_reconciled_obs_ms[0],
+                self.metrics.last_reconciled_obs_ms[1],
+            );
+            if realized_loss > 0.0 || !realized_loss.is_finite() {
+                let eff_eq = effective_equity_after_reserve(
+                    self.metrics.last_reconciled_equity_usd,
+                    reserve + realized_loss,
+                );
+                if guard.would_breach(eff_eq, today) {
+                    return Some("daily_loss_intra_window_breach");
+                }
             }
         }
         None

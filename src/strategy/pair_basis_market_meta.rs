@@ -112,7 +112,7 @@ impl PairMarketMetaConfig {
     }
 }
 
-fn validate_leg_funding(
+pub(crate) fn validate_leg_funding(
     sample: VenueLegFundingSample,
     now_ms: u64,
     max_age_ms: u64,

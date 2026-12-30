@@ -627,6 +627,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         allow_remaining_headroom_downsizing: false,
         venue_risk_caps: None,
         funding_carry_ranking: Default::default(),
+        flat_ranking_mode: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "HIGH_EFF".into(),
@@ -636,6 +637,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
                 max_notional_usd_override: None,
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.10),
+                off_hours_imr_multiplier: None,
             },
             PortfolioSymbolSpec {
                 symbol: "LOW_EFF".into(),
@@ -645,6 +647,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
                 max_notional_usd_override: None,
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.80),
+                off_hours_imr_multiplier: None,
             },
         ],
     };

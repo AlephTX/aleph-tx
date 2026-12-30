@@ -150,6 +150,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
         allow_remaining_headroom_downsizing: false,
         venue_risk_caps: None,
         funding_carry_ranking: Default::default(),
+        flat_ranking_mode: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "DEEP_A".into(),
@@ -159,6 +160,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
                 max_notional_usd_override: None,
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.20),
+                off_hours_imr_multiplier: None,
             },
             PortfolioSymbolSpec {
                 symbol: "GHOST_B".into(),
@@ -168,6 +170,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
                 max_notional_usd_override: None,
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.20),
+                off_hours_imr_multiplier: None,
             },
         ],
     }

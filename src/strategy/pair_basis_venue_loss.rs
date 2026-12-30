@@ -11,6 +11,9 @@
 //! - Compact timestamped `Vec<(u64, f64)>` per leg (`P2-1`) prunes `ts <= obs_ms` so interleaved
 //!   async REST polls never double-deduct already-reconciled fills.
 
+#[path = "pair_basis_funding_loss.rs"]
+mod funding_loss;
+
 use super::{CycleFills, PairBasisCoordinator};
 use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
@@ -22,7 +25,7 @@ fn leg_index(leg: LegRole) -> usize {
     usize::from(leg == LegRole::Hedge)
 }
 
-fn push_nonneg_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
+pub(super) fn push_nonneg_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
     if delta == 0.0 {
         return;
     }
@@ -44,7 +47,7 @@ fn push_nonneg_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
     }
 }
 
-fn push_signed_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
+pub(super) fn push_signed_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
     if !delta.is_finite() || delta == 0.0 {
         return;
     }
@@ -425,10 +428,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             return;
         }
         let idx = leg_index(leg);
+        self.metrics.last_reconciled_obs_ms[idx] =
+            self.metrics.last_reconciled_obs_ms[idx].max(obs_ms);
         self.metrics.intra_window_realized_loss_events_by_leg[idx].retain(|&(ts, _)| ts > obs_ms);
         self.metrics.intra_window_signed_net_cash_events_by_leg[idx].retain(|&(ts, _)| ts > obs_ms);
         self.metrics.intra_window_unpriced_reserve_events_by_leg[idx]
             .retain(|&(ts, _)| ts > obs_ms);
+        if self.metrics.unpaired_funding_settlement_by_leg[idx]
+            .is_some_and(|(ts, _, _)| ts <= obs_ms)
+        {
+            self.metrics.unpaired_funding_settlement_by_leg[idx] = None;
+        }
     }
 
     /// Sync per-leg cost basis and (in single-pair mode) prune reconciled per-leg intra-window

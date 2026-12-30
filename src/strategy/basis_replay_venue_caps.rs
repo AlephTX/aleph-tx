@@ -128,6 +128,7 @@ pub(super) struct VenueCapsRuntime {
     dynamic_venue_equity: bool,
     sym_venues: Vec<(String, String)>,
     sym_explicit_imrs: Vec<Option<f64>>,
+    sym_explicit_off_mults: Vec<Option<f64>>,
     alloc_off_mult: Option<f64>,
 }
 
@@ -137,6 +138,15 @@ impl VenueCapsRuntime {
         configs: &[BasisReplayConfig],
     ) -> Option<Self> {
         let vc = manifest.venue_risk_caps.as_ref()?;
+        let alloc_off_mult = manifest
+            .track02_allocator
+            .map(|a| a.off_hours_imr_multiplier)
+            .or(match manifest.flat_ranking_mode {
+                Some(flat_ranking::ReplayFlatRankingMode::MarginEfficiency {
+                    default_off_hours_imr_multiplier,
+                }) => Some(default_off_hours_imr_multiplier),
+                _ => None,
+            });
         Some(Self {
             normalized_caps: vc.normalized_map(),
             fail_closed_unknown_venue: vc.fail_closed_unknown_venue,
@@ -155,9 +165,12 @@ impl VenueCapsRuntime {
                 .iter()
                 .map(|e| e.base_imr_fraction)
                 .collect(),
-            alloc_off_mult: manifest
-                .track02_allocator
-                .map(|a| a.off_hours_imr_multiplier),
+            sym_explicit_off_mults: manifest
+                .entries
+                .iter()
+                .map(|e| e.off_hours_imr_multiplier)
+                .collect(),
+            alloc_off_mult,
         })
     }
 
@@ -179,6 +192,7 @@ impl VenueCapsRuntime {
             sym_eq_delta_primary,
             sym_eq_delta_hedge,
             sym_explicit_imrs: &self.sym_explicit_imrs,
+            sym_explicit_off_mults: &self.sym_explicit_off_mults,
             sym_off_hours,
             alloc_off_mult: self.alloc_off_mult,
         }
@@ -255,6 +269,7 @@ pub(super) struct VenueCapsView<'a> {
     pub(super) sym_eq_delta_primary: &'a [f64],
     pub(super) sym_eq_delta_hedge: &'a [f64],
     pub(super) sym_explicit_imrs: &'a [Option<f64>],
+    pub(super) sym_explicit_off_mults: &'a [Option<f64>],
     pub(super) sym_off_hours: &'a [bool],
     pub(super) alloc_off_mult: Option<f64>,
 }
@@ -262,12 +277,14 @@ pub(super) struct VenueCapsView<'a> {
 fn effective_venue_imr(
     cap: &ReplayVenueRiskCap,
     entry_base_imr: Option<f64>,
+    entry_off_mult: Option<f64>,
     is_off_hours: bool,
     alloc_off_mult: Option<f64>,
 ) -> f64 {
     let base = entry_base_imr.or(cap.default_imr_fraction).unwrap_or(0.20);
     let mult = if is_off_hours {
-        cap.off_hours_imr_multiplier
+        entry_off_mult
+            .or(cap.off_hours_imr_multiplier)
             .or(alloc_off_mult)
             .unwrap_or(1.0)
             .max(1.0)
@@ -278,6 +295,23 @@ fn effective_venue_imr(
 }
 
 impl VenueCapsView<'_> {
+    pub(super) fn effective_imr_for_symbol(&self, sym_idx: usize) -> Option<f64> {
+        let (ref pv, ref hv) = self.sym_venues[sym_idx];
+        let mut max_imr: Option<f64> = None;
+        for venue in [pv.as_str(), hv.as_str()] {
+            if let Some(vc) = self.normalized_caps.get(venue) {
+                let imr = effective_venue_imr(
+                    vc,
+                    self.sym_explicit_imrs[sym_idx],
+                    self.sym_explicit_off_mults[sym_idx],
+                    self.sym_off_hours[sym_idx],
+                    self.alloc_off_mult,
+                );
+                max_imr = Some(max_imr.map_or(imr, |m| m.max(imr)));
+            }
+        }
+        max_imr
+    }
     fn single_venue_headroom_with_extra(
         &self,
         venue: &str,
@@ -314,6 +348,7 @@ impl VenueCapsView<'_> {
                 let imr_j = effective_venue_imr(
                     vc,
                     self.sym_explicit_imrs[j],
+                    self.sym_explicit_off_mults[j],
                     self.sym_off_hours[j],
                     self.alloc_off_mult,
                 );
@@ -355,6 +390,7 @@ impl VenueCapsView<'_> {
         let eff_imr = effective_venue_imr(
             vc,
             self.sym_explicit_imrs[sym_idx],
+            self.sym_explicit_off_mults[sym_idx],
             self.sym_off_hours[sym_idx],
             self.alloc_off_mult,
         );
@@ -435,6 +471,7 @@ impl VenueCapsView<'_> {
             let imr = effective_venue_imr(
                 vc,
                 self.sym_explicit_imrs[sym_idx],
+                self.sym_explicit_off_mults[sym_idx],
                 self.sym_off_hours[sym_idx],
                 self.alloc_off_mult,
             );
@@ -595,161 +632,42 @@ pub(super) fn evaluate_portfolio_entry_gate(
         }
     }
 
-    if !venue_alloc::no_allocator_entry_passes_carry_floor(ctx, &cand, capped_qty) {
+    if !flat_ranking::no_allocator_entry_passes_carry_floor(ctx, &cand, capped_qty) {
         return PortfolioEntryGateDecision::Block;
     }
 
-    if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state {
-        let (active_net_edge, active_req_usd, active_min_usd) = if let Some(cq) = capped_qty {
-            let vwap_raw =
-                crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                    cand.primary_book,
-                    cand.hedge_book,
-                    cand.direction_primary_buy,
-                    cand.primary_limit_px,
-                    cand.hedge_limit_px,
-                    cq,
-                );
-            let net = same_kernel_portfolio::vwap_net_edge_for_regime(
-                sym_cfg,
-                cand.regime,
-                cand.req_edge_bp,
-                vwap_raw,
-            );
-            let cap_px = BasisLegConstraints::paired_entry_cap_px(
-                cand.primary_book,
-                cand.hedge_book,
-                cand.direction_primary_buy,
-                cand.primary_limit_px,
-                cand.hedge_limit_px,
-                cand.extra_px_floor,
-            );
-            let req = cq
-                .checked_mul(cap_px)
-                .and_then(|v| v.to_f64())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map_or(eff_cap, |v| v.min(eff_cap));
-            let min_u = cand.min_executable_usd.unwrap_or(req).min(req);
-            (net, req, min_u)
-        } else if downsizing {
-            let Some(min_exec) = cand.min_executable_usd else {
-                ctx.allocator_blocked_entries
-                    .set(ctx.allocator_blocked_entries.get() + 1);
-                return PortfolioEntryGateDecision::Block;
-            };
-            (
-                cand.vwap_net_edge_bp,
-                active_full_usd,
-                min_exec.min(active_full_usd),
-            )
-        } else {
-            (cand.vwap_net_edge_bp, active_full_usd, active_full_usd)
-        };
-
-        let Some(active_net_edge) = active_net_edge else {
-            ctx.allocator_blocked_entries
-                .set(ctx.allocator_blocked_entries.get() + 1);
-            return PortfolioEntryGateDecision::Block;
-        };
-        let active_ppd = sym_cfg
-            .track02_extensions
-            .map_or(24.0, |e| e.effective_funding_periods_per_day());
-        let (adj_active_edge, active_carry_ok) =
-            crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
-                &ctx.manifest.funding_carry_ranking,
-                active_net_edge,
-                ctx.frame.funding_clock,
-                ctx.frame.now_ms,
-                cand.direction_primary_buy,
-                active_ppd,
-            );
-        if !active_carry_ok || !adj_active_edge.is_finite() {
-            ctx.allocator_blocked_entries
-                .set(ctx.allocator_blocked_entries.get() + 1);
-            return PortfolioEntryGateDecision::Block;
-        }
-
-        let Some(allocated_notional_usd) = venue_alloc::resolve_allocator_notional(
+    if ctx.allocator_state.is_none()
+        && let Some(mode) = ctx.manifest.flat_ranking_mode
+        && let Some(decision) = flat_ranking::apply_no_allocator_flat_ranking_gate(
             ctx,
-            *alloc_cfg,
-            observed_frames,
-            venue_alloc::ActiveAllocInput {
-                net_edge_bp: adj_active_edge,
-                requested_usd: active_req_usd,
-                min_usd: active_min_usd,
-            },
+            &cand,
+            mode,
+            capped_qty,
+            active_full_usd,
             active_override,
             port_rem_one_side,
-            downsizing,
-        ) else {
-            ctx.allocator_blocked_entries
-                .set(ctx.allocator_blocked_entries.get() + 1);
-            return PortfolioEntryGateDecision::Block;
-        };
-        if !downsizing {
-            if allocated_notional_usd + 1e-6 < active_req_usd {
-                ctx.allocator_blocked_entries
-                    .set(ctx.allocator_blocked_entries.get() + 1);
-                return PortfolioEntryGateDecision::Block;
-            }
-        } else {
-            if allocated_notional_usd + 1e-6 < active_min_usd {
-                ctx.allocator_blocked_entries
-                    .set(ctx.allocator_blocked_entries.get() + 1);
-                return PortfolioEntryGateDecision::Block;
-            }
-            if allocated_notional_usd + 1e-6 < eff_cap {
-                eff_cap = allocated_notional_usd;
-                downsized = true;
-                let Some(aq) = sym_cfg.constraints.downsize_paired_entry_qty(
-                    cand.qty,
-                    cand.primary_book,
-                    cand.hedge_book,
-                    cand.direction_primary_buy,
-                    cand.primary_limit_px,
-                    cand.hedge_limit_px,
-                    cand.extra_px_floor,
-                    cand.passive_primary_limit_px,
-                    eff_cap,
-                ) else {
-                    ctx.allocator_blocked_entries
-                        .set(ctx.allocator_blocked_entries.get() + 1);
-                    return PortfolioEntryGateDecision::Block;
-                };
-                let vwap_raw =
-                    crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                        cand.primary_book,
-                        cand.hedge_book,
-                        cand.direction_primary_buy,
-                        cand.primary_limit_px,
-                        cand.hedge_limit_px,
-                        aq,
-                    );
-                let ok_edge = same_kernel_portfolio::vwap_net_edge_for_regime(
-                    sym_cfg,
-                    cand.regime,
-                    cand.req_edge_bp,
-                    vwap_raw,
-                )
-                .is_some_and(|net| {
-                    let (adj, carry_ok) =
-                        crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
-                            &ctx.manifest.funding_carry_ranking,
-                            net,
-                            ctx.frame.funding_clock,
-                            ctx.frame.now_ms,
-                            cand.direction_primary_buy,
-                            active_ppd,
-                        );
-                    carry_ok && adj >= alloc_cfg.min_net_edge_bps
-                });
-                if !ok_edge {
-                    ctx.allocator_blocked_entries
-                        .set(ctx.allocator_blocked_entries.get() + 1);
-                    return PortfolioEntryGateDecision::Block;
-                }
-            }
-        }
+            &mut eff_cap,
+            &mut downsized,
+        )
+    {
+        return decision;
+    }
+
+    if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state
+        && let Some(decision) = venue_alloc::apply_allocator_entry_gate(
+            ctx,
+            &cand,
+            *alloc_cfg,
+            observed_frames,
+            capped_qty,
+            active_full_usd,
+            active_override,
+            port_rem_one_side,
+            &mut eff_cap,
+            &mut downsized,
+        )
+    {
+        return decision;
     }
 
     if downsized && eff_cap + 1e-6 < active_full_usd {
@@ -774,3 +692,7 @@ mod equity_tests;
 #[cfg(test)]
 #[path = "basis_replay_funding_ranking_tests.rs"]
 mod funding_ranking_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_flat_ranking_tests.rs"]
+mod flat_ranking_tests;

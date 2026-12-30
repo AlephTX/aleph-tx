@@ -17,59 +17,6 @@ pub(super) struct ActiveAllocInput {
     pub(super) min_usd: f64,
 }
 
-/// Enforce `funding_carry_ranking.min_carry_adjusted_edge_bps` when `track02_allocator` is `None`,
-/// keeping carry-floor gating uniform across live, shadow, and replay (`P1-2`).
-pub(super) fn no_allocator_entry_passes_carry_floor(
-    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
-    cand: &PortfolioEntryCandidate<'_>,
-    capped_qty: Option<Decimal>,
-) -> bool {
-    if ctx.allocator_state.is_some()
-        || !ctx.manifest.funding_carry_ranking.enabled
-        || ctx
-            .manifest
-            .funding_carry_ranking
-            .min_carry_adjusted_edge_bps
-            .is_none()
-    {
-        return true;
-    }
-    let sym_cfg = &ctx.configs[ctx.sym_idx];
-    let active_net = if let Some(cq) = capped_qty {
-        let vwap_raw =
-            crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                cand.primary_book,
-                cand.hedge_book,
-                cand.direction_primary_buy,
-                cand.primary_limit_px,
-                cand.hedge_limit_px,
-                cq,
-            );
-        same_kernel_portfolio::vwap_net_edge_for_regime(
-            sym_cfg,
-            cand.regime,
-            cand.req_edge_bp,
-            vwap_raw,
-        )
-    } else {
-        cand.vwap_net_edge_bp
-    };
-    let active_ppd = sym_cfg
-        .track02_extensions
-        .map_or(24.0, |e| e.effective_funding_periods_per_day());
-    active_net.is_some_and(|net| {
-        crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
-            &ctx.manifest.funding_carry_ranking,
-            net,
-            ctx.frame.funding_clock,
-            ctx.frame.now_ms,
-            cand.direction_primary_buy,
-            active_ppd,
-        )
-        .1
-    })
-}
-
 #[derive(Clone)]
 struct VenueAllocCandidate {
     sym_idx: usize,
@@ -80,6 +27,176 @@ struct VenueAllocCandidate {
     requested_usd: f64,
     min_usd: f64,
     existing_symbol_margin_usd: f64,
+}
+
+/// Enforce `EdgePerQuotaAllocator` (with optional post-downsize crossing-VWAP + carry floor
+/// re-verification) inside `evaluate_portfolio_entry_gate`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_allocator_entry_gate(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+    cand: &PortfolioEntryCandidate<'_>,
+    alloc_cfg: EdgePerQuotaConfig,
+    observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
+    capped_qty: Option<Decimal>,
+    active_full_usd: f64,
+    active_override: ActiveSymbolOverride,
+    port_rem_one_side: Option<f64>,
+    eff_cap: &mut f64,
+    downsized: &mut bool,
+) -> Option<PortfolioEntryGateDecision> {
+    let sym_cfg = &ctx.configs[ctx.sym_idx];
+    let downsizing = ctx.manifest.allow_remaining_headroom_downsizing;
+    let (active_net_edge, active_req_usd, active_min_usd) = if let Some(cq) = capped_qty {
+        let vwap_raw =
+            crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
+                cand.primary_book,
+                cand.hedge_book,
+                cand.direction_primary_buy,
+                cand.primary_limit_px,
+                cand.hedge_limit_px,
+                cq,
+            );
+        let net = same_kernel_portfolio::vwap_net_edge_for_regime(
+            sym_cfg,
+            cand.regime,
+            cand.req_edge_bp,
+            vwap_raw,
+        );
+        let cap_px = BasisLegConstraints::paired_entry_cap_px(
+            cand.primary_book,
+            cand.hedge_book,
+            cand.direction_primary_buy,
+            cand.primary_limit_px,
+            cand.hedge_limit_px,
+            cand.extra_px_floor,
+        );
+        let req = cq
+            .checked_mul(cap_px)
+            .and_then(|v| v.to_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(*eff_cap, |v| v.min(*eff_cap));
+        let min_u = cand.min_executable_usd.unwrap_or(req).min(req);
+        (net, req, min_u)
+    } else if downsizing {
+        let Some(min_exec) = cand.min_executable_usd else {
+            ctx.allocator_blocked_entries
+                .set(ctx.allocator_blocked_entries.get() + 1);
+            return Some(PortfolioEntryGateDecision::Block);
+        };
+        (
+            cand.vwap_net_edge_bp,
+            active_full_usd,
+            min_exec.min(active_full_usd),
+        )
+    } else {
+        (cand.vwap_net_edge_bp, active_full_usd, active_full_usd)
+    };
+
+    let Some(active_net_edge) = active_net_edge else {
+        ctx.allocator_blocked_entries
+            .set(ctx.allocator_blocked_entries.get() + 1);
+        return Some(PortfolioEntryGateDecision::Block);
+    };
+    let active_ppd = sym_cfg
+        .track02_extensions
+        .map_or(24.0, |e| e.effective_funding_periods_per_day());
+    let (adj_active_edge, active_carry_ok) =
+        crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
+            &ctx.manifest.funding_carry_ranking,
+            active_net_edge,
+            ctx.frame.funding_clock,
+            ctx.frame.now_ms,
+            cand.direction_primary_buy,
+            active_ppd,
+        );
+    if !active_carry_ok || !adj_active_edge.is_finite() {
+        ctx.allocator_blocked_entries
+            .set(ctx.allocator_blocked_entries.get() + 1);
+        return Some(PortfolioEntryGateDecision::Block);
+    }
+
+    let Some(allocated_notional_usd) = resolve_allocator_notional(
+        ctx,
+        alloc_cfg,
+        observed_frames,
+        ActiveAllocInput {
+            net_edge_bp: adj_active_edge,
+            requested_usd: active_req_usd,
+            min_usd: active_min_usd,
+        },
+        active_override,
+        port_rem_one_side,
+        downsizing,
+    ) else {
+        ctx.allocator_blocked_entries
+            .set(ctx.allocator_blocked_entries.get() + 1);
+        return Some(PortfolioEntryGateDecision::Block);
+    };
+    if !downsizing {
+        if allocated_notional_usd + 1e-6 < active_req_usd {
+            ctx.allocator_blocked_entries
+                .set(ctx.allocator_blocked_entries.get() + 1);
+            return Some(PortfolioEntryGateDecision::Block);
+        }
+    } else {
+        if allocated_notional_usd + 1e-6 < active_min_usd {
+            ctx.allocator_blocked_entries
+                .set(ctx.allocator_blocked_entries.get() + 1);
+            return Some(PortfolioEntryGateDecision::Block);
+        }
+        if allocated_notional_usd + 1e-6 < *eff_cap {
+            *eff_cap = allocated_notional_usd;
+            *downsized = true;
+            let Some(aq) = sym_cfg.constraints.downsize_paired_entry_qty(
+                cand.qty,
+                cand.primary_book,
+                cand.hedge_book,
+                cand.direction_primary_buy,
+                cand.primary_limit_px,
+                cand.hedge_limit_px,
+                cand.extra_px_floor,
+                cand.passive_primary_limit_px,
+                *eff_cap,
+            ) else {
+                ctx.allocator_blocked_entries
+                    .set(ctx.allocator_blocked_entries.get() + 1);
+                return Some(PortfolioEntryGateDecision::Block);
+            };
+            let vwap_raw =
+                crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
+                    cand.primary_book,
+                    cand.hedge_book,
+                    cand.direction_primary_buy,
+                    cand.primary_limit_px,
+                    cand.hedge_limit_px,
+                    aq,
+                );
+            let ok_edge = same_kernel_portfolio::vwap_net_edge_for_regime(
+                sym_cfg,
+                cand.regime,
+                cand.req_edge_bp,
+                vwap_raw,
+            )
+            .is_some_and(|net| {
+                let (adj, carry_ok) =
+                    crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
+                        &ctx.manifest.funding_carry_ranking,
+                        net,
+                        ctx.frame.funding_clock,
+                        ctx.frame.now_ms,
+                        cand.direction_primary_buy,
+                        active_ppd,
+                    );
+                carry_ok && adj >= alloc_cfg.min_net_edge_bps
+            });
+            if !ok_edge {
+                ctx.allocator_blocked_entries
+                    .set(ctx.allocator_blocked_entries.get() + 1);
+                return Some(PortfolioEntryGateDecision::Block);
+            }
+        }
+    }
+    None
 }
 
 /// Resolve the active symbol's allocated one-side notional (USD) under `EdgePerQuotaAllocator`.

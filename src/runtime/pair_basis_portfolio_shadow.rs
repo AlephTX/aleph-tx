@@ -4,7 +4,8 @@
 use super::config::PortfolioNotionalCapBasis;
 use super::telemetry::{
     PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, SlotSiblingState, VirtualSweepOverlay,
-    slot_effective_imr, slot_effective_imr_raw, uses_per_leg_venue_open,
+    observe_portfolio_funding_settlements, slot_effective_imr, slot_effective_imr_raw,
+    uses_per_leg_venue_open,
 };
 use super::{
     PEG_MAX_FUTURE_SKEW_MS, PairPortfolioConfig, PortfolioLoopPolicy, PortfolioRiskCaps,
@@ -416,6 +417,7 @@ where
 {
     policy.flat_ranking_mode.validate()?;
     let now_ms = clock.now_unix_ms();
+    observe_portfolio_funding_settlements(coords, now_ms, fx_provider);
     let budget = telemetry.ranking_budget_with_policy(
         coords,
         daily_loss,
@@ -454,10 +456,11 @@ where
             .max(cfg.hedge.min_order_notional_usd);
         let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
         let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let before_sib = SlotSiblingState::capture(&coords[idx]);
+        coords[idx].observe_pre_step_funding_settlements(slot_now, fx_provider);
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
         let venue_ded = telemetry.venue_equity_deductions_for_pair(coords, p_venue, h_venue);
-        let before_sib = SlotSiblingState::capture(&coords[idx]);
         siblings.agg_notional += virtual_agg_one_side_usd;
         siblings.primary_venue_open += virtual_venue_open.get(p_venue).copied().unwrap_or(0.0);
         siblings.hedge_venue_open += virtual_venue_open.get(h_venue).copied().unwrap_or(0.0);
@@ -564,6 +567,7 @@ where
                 reason.as_str(),
                 "incomplete_cash_cycles_limit"
                     | "daily_loss_unpriced_reserve_breach"
+                    | "daily_loss_intra_window_breach"
                     | "cash_guard_persist_failed"
                     | "funding_carry_edge_below_min"
             )
@@ -759,3 +763,7 @@ mod m19_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m19_r2_tests.rs"]
 mod m19_r2_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m20_tests.rs"]
+mod m20_tests;

@@ -573,6 +573,23 @@ pub struct PairBasisMetrics {
     /// Lightweight per-leg `(signed_qty, avg_entry_usd)` cost basis for intra-window close losses.
     #[serde(skip)]
     pub(crate) leg_open_pos_cost_usd: [(Decimal, f64); 2],
+    /// Per-leg (`[Primary, Hedge]`) latched upcoming funding settlement awaiting boundary crossing.
+    #[serde(skip)]
+    pub(crate) pending_leg_funding: [Option<(u64, f64, u64)>; 2],
+    /// Last processed funding settlement timestamp per leg (`[Primary, Hedge]`) for deduplication.
+    #[serde(skip)]
+    pub(crate) last_booked_funding_settlement_ms: [u64; 2],
+    /// Highest authoritative account reconciliation watermark observed per leg (`[Primary, Hedge]`).
+    #[serde(skip)]
+    pub(crate) last_reconciled_obs_ms: [u64; 2],
+    /// Unpaired recent funding settlement `(settle_ms, signed_inv, cash_usd)` per leg for
+    /// within-`funding_settlement_sync_tol_ms` hedged pairing across adjacent ticks.
+    #[serde(skip)]
+    pub(crate) unpaired_funding_settlement_by_leg: [Option<(u64, Decimal, f64)>; 2],
+    /// Count of open-leg intra-window funding settlement boundary crossings observed.
+    pub intra_window_funding_settlements: u64,
+    /// Cumulative estimated intra-window adverse funding outflows booked before account reconcile.
+    pub est_intra_window_funding_loss_usd: f64,
     /// Last authoritative combined equity observed on startup or venue reconcile.
     #[serde(skip)]
     pub(crate) last_reconciled_equity_usd: f64,

@@ -221,6 +221,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .confirmed_unplanned_residual_since_ms()
             .map(|_| "alo_residual_preempt");
         let now_ms_fn = || clock.now_unix_ms();
+        self.observe_leg_funding_settlements_with_cached_mark(now_ms_fn());
         let mono_ns_fn = || clock.now_monotonic_ns().0;
         let audit = self.audit().clone();
         if audit.requires_cross_stablecoin_peg

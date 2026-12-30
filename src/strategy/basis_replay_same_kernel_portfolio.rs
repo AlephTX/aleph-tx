@@ -77,6 +77,8 @@ pub struct PortfolioBasisReplayReport {
     #[serde(default)]
     pub track02_allocator_blocked_entries: u64,
     #[serde(default)]
+    pub flat_ranking_blocked_entries: u64,
+    #[serde(default)]
     pub venue_cap_blocked_entries: u64,
     #[serde(default)]
     pub total_portfolio_downsized_entries: u64,
@@ -122,11 +124,15 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) sym_imrs: &'a [f64],
     pub(super) total_capital_usd: f64,
     pub(super) allocator_state: &'a Option<PortfolioAllocatorState>,
+    pub(super) observed_books: &'a [Option<(NormalizedLegBook, NormalizedLegBook)>],
+    pub(super) batch_stepped: &'a [bool],
+    pub(super) sym_last_declined_books: &'a [Option<(u64, u64)>],
     pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
     pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
     pub(super) observed_funding_clock:
         &'a [Option<crate::strategy::basis_core::FundingClockSample>],
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
+    pub(super) flat_ranking_blocked_entries: &'a Cell<u64>,
     pub(super) venue_caps: Option<venue_caps::VenueCapsView<'a>>,
     pub(super) venue_cap_blocked_entries: &'a Cell<u64>,
 }
@@ -150,6 +156,7 @@ pub(super) fn finalize_portfolio_report(
     mtm_drift_above_cap_events: u64,
     max_portfolio_drawdown_usd: f64,
     track02_allocator_blocked_entries: u64,
+    flat_ranking_blocked_entries: u64,
     venue_cap_blocked_entries: u64,
     min_venue_equity_usd: BTreeMap<String, f64>,
     terminal_venue_equity_usd: BTreeMap<String, f64>,
@@ -256,6 +263,7 @@ pub(super) fn finalize_portfolio_report(
         mtm_drift_above_cap_events,
         max_portfolio_drawdown_usd,
         track02_allocator_blocked_entries,
+        flat_ranking_blocked_entries,
         venue_cap_blocked_entries,
         total_portfolio_downsized_entries,
         min_venue_equity_usd,

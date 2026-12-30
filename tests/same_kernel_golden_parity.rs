@@ -1347,6 +1347,7 @@ fn cli_basis_and_shadow_mcum_trials_and_legacy_flag_roundtrip() {
         max_notional_usd_override: None,
         clip_usd_override: Some(10.0),
         base_imr_fraction: None,
+        ..Default::default()
     };
     spec.apply_overrides(&mut cfg).unwrap();
     assert!((cfg.core.max_order_usd - 5.0).abs() < 1e-9);

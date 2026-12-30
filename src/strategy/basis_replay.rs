@@ -4227,6 +4227,8 @@ pub struct PortfolioSymbolSpec {
     pub clip_usd_override: Option<f64>,
     #[serde(default)]
     pub base_imr_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_hours_imr_multiplier: Option<f64>,
 }
 
 impl PortfolioSymbolSpec {
@@ -4256,6 +4258,7 @@ impl PortfolioSymbolSpec {
                 self.symbol
             );
         }
+        flat_ranking::validate_symbol_off_hours_mult(&self.symbol, self.off_hours_imr_multiplier)?;
         Ok(())
     }
 
@@ -4351,6 +4354,8 @@ pub struct PortfolioReplayManifest {
     /// (default disabled for bit-identical legacy replay).
     #[serde(default)]
     pub funding_carry_ranking: crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_ranking_mode: Option<ReplayFlatRankingMode>,
     pub entries: Vec<PortfolioSymbolSpec>,
 }
 
@@ -4388,6 +4393,10 @@ impl PortfolioReplayManifest {
             vc.validate()?;
         }
         self.funding_carry_ranking.validate()?;
+        flat_ranking::validate_manifest_flat_ranking(
+            self.flat_ranking_mode,
+            self.track02_allocator.is_some(),
+        )?;
         if let Some(m) = self.min_m_cum_trials {
             ensure!(m > 0, "min_m_cum_trials must be > 0");
         }
@@ -5186,6 +5195,9 @@ mod venue_alloc;
 #[path = "basis_replay_venue_caps.rs"]
 mod venue_caps;
 pub use venue_caps::{ReplayPortfolioVenueCapsConfig, ReplayVenueRiskCap};
+#[path = "basis_replay_flat_ranking.rs"]
+mod flat_ranking;
+pub use flat_ranking::ReplayFlatRankingMode;
 #[path = "basis_replay_same_kernel_helpers.rs"]
 mod same_kernel_helpers;
 #[path = "basis_replay_same_kernel_passive.rs"]
@@ -7538,6 +7550,7 @@ mod tests {
                 max_notional_usd_override: Some(150.0),
                 clip_usd_override: Some(150.0),
                 base_imr_fraction: None,
+                ..Default::default()
             }],
             ..Default::default()
         };

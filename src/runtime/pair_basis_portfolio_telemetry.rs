@@ -28,8 +28,9 @@ mod consumption;
 #[path = "pair_basis_portfolio_ranking.rs"]
 mod ranking;
 pub(super) use budget::{
-    PortfolioRankingBudget, SlotSiblingState, VirtualSweepOverlay, slot_effective_imr,
-    slot_effective_imr_raw, uses_per_leg_venue_open, validate_caps_and_policy,
+    PortfolioRankingBudget, SlotSiblingState, VirtualSweepOverlay,
+    observe_portfolio_funding_settlements, slot_effective_imr, slot_effective_imr_raw,
+    uses_per_leg_venue_open, validate_caps_and_policy,
 };
 
 const TELEMETRY_TARGET: &str = module_path!();

@@ -399,8 +399,7 @@ where
             interval,
             now_ms,
         ));
-
-        // Prioritize open positions (exits/reduces) first, then budget-eligible flat slots.
+        telemetry::observe_portfolio_funding_settlements(&mut coords, now_ms, &mut fx_provider);
         let budget = telemetry.ranking_budget_with_policy(
             &coords,
             &portfolio_daily_loss,
@@ -460,10 +459,11 @@ where
                 .max(cfg.hedge.min_order_notional_usd);
             let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
             let per_leg = telemetry::uses_per_leg_venue_open(policy.flat_ranking_mode);
+            let before_sib = telemetry::SlotSiblingState::capture(&coords[idx]);
+            coords[idx].observe_pre_step_funding_settlements(now_ms, &mut fx_provider);
             let siblings =
                 SiblingBudgetSnapshot::capture_with_mode(&coords, idx, p_venue, h_venue, per_leg);
             let venue_ded = telemetry.venue_equity_deductions_for_pair(&coords, p_venue, h_venue);
-            let before_sib = telemetry::SlotSiblingState::capture(&coords[idx]);
             let eff_portfolio_equity = telemetry.effective_equity_usd(&coords);
             let mut last_eff_clip = clip;
             let cooled = |ts| {

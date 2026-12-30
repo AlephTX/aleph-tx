@@ -497,6 +497,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .as_ref()
             .map(|_| FX_ENTRY_HOLD_REASON);
         let primary_fx_untrusted = corrupt_fx_fallback || fx_entry_blocked_reason.is_some();
+        self.observe_leg_funding_settlements_with_books(
+            now_ms,
+            &raw_primary,
+            &hedge_book,
+            fx_quote.filter(|_| !fx_parity_fallback && !primary_fx_untrusted),
+        );
         let funding_clock = self.venue_funding_sample(now_ms);
         let oracle_inputs = self.venue_oracle_inputs(
             now_ms,

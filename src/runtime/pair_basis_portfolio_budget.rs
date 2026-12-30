@@ -64,6 +64,20 @@ impl SlotSiblingState {
     }
 }
 
+pub(in crate::runtime::pair_basis_portfolio) fn observe_portfolio_funding_settlements<
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote>,
+>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    now_ms: u64,
+    fx_provider: &mut F,
+) {
+    for c in coords {
+        c.observe_pre_step_funding_settlements(now_ms, fx_provider);
+    }
+}
+
 pub(in crate::runtime::pair_basis_portfolio) fn uses_per_leg_venue_open(
     mode: PortfolioFlatRankingMode,
 ) -> bool {
