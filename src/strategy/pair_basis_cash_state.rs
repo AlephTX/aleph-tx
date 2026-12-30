@@ -40,6 +40,8 @@ struct CashGuardDiskState {
     cumulative_reserve_overflowed: bool,
     #[serde(default)]
     intra_window_reserve_overflowed: bool,
+    #[serde(default)]
+    carried_over_reserve_only: bool,
 }
 
 impl CashGuardDiskState {
@@ -52,15 +54,54 @@ impl CashGuardDiskState {
             last_unpriced_reserve_ms: 0,
             cumulative_reserve_overflowed: false,
             intra_window_reserve_overflowed: false,
+            carried_over_reserve_only: false,
         }
     }
 
-    fn from_snapshot(utc_day: i32, snap: CashGuardSnapshot) -> Self {
+    fn has_pending_intra(&self) -> bool {
+        self.intra_window_reserve_overflowed || self.intra_window_unpriced_reserve_usd > 0.0
+    }
+
+    /// Deterministic UTC-day rollover shared identically by startup (`CashGuardStore::open`)
+    /// and live 24/7 execution (`roll_cash_guard_if_new_day`):
+    /// - Resets daily `incomplete_cash_cycles` to `0`.
+    /// - Carries over any still-unreconciled `intra_window_unpriced_reserve_usd` (and its
+    ///   `last_unpriced_reserve_ms`) until an authoritative `observed_at_ms >= last_unpriced_reserve_ms`
+    ///   account snapshot reconciles it, preserving `intra <= cum` and marking
+    ///   `carried_over_reserve_only = true` so clearing it before any new Day `D+1` fill leaves a
+    ///   clean Day `D+1` checkpoint.
+    fn roll_to_day(self, today: i32) -> Self {
+        if !self.has_pending_intra() {
+            return Self::empty(today);
+        }
+        Self {
+            utc_day: today,
+            incomplete_cash_cycles: 0,
+            unpriced_loss_reserve_usd: self.intra_window_unpriced_reserve_usd,
+            intra_window_unpriced_reserve_usd: self.intra_window_unpriced_reserve_usd,
+            last_unpriced_reserve_ms: self.last_unpriced_reserve_ms,
+            cumulative_reserve_overflowed: self.intra_window_reserve_overflowed,
+            intra_window_reserve_overflowed: self.intra_window_reserve_overflowed,
+            carried_over_reserve_only: true,
+        }
+    }
+
+    fn from_snapshot(
+        utc_day: i32,
+        snap: CashGuardSnapshot,
+        carried_over_reserve_only: bool,
+    ) -> Self {
         let intra_ovf = !snap.intra_window_unpriced_reserve_usd.is_finite()
             || snap.intra_window_unpriced_reserve_usd < 0.0;
         let cum_ovf = intra_ovf
             || !snap.unpriced_loss_reserve_usd.is_finite()
             || snap.unpriced_loss_reserve_usd < 0.0;
+        let intra_usd = if intra_ovf {
+            0.0
+        } else {
+            snap.intra_window_unpriced_reserve_usd
+        };
+        let has_intra = intra_ovf || intra_usd > 0.0;
         Self {
             utc_day,
             incomplete_cash_cycles: snap.incomplete_cash_cycles,
@@ -69,14 +110,13 @@ impl CashGuardDiskState {
             } else {
                 snap.unpriced_loss_reserve_usd
             },
-            intra_window_unpriced_reserve_usd: if intra_ovf {
-                0.0
-            } else {
-                snap.intra_window_unpriced_reserve_usd
-            },
+            intra_window_unpriced_reserve_usd: intra_usd,
             last_unpriced_reserve_ms: snap.last_unpriced_reserve_ms,
             cumulative_reserve_overflowed: cum_ovf,
             intra_window_reserve_overflowed: intra_ovf,
+            carried_over_reserve_only: carried_over_reserve_only
+                && has_intra
+                && snap.incomplete_cash_cycles == 0,
         }
     }
 
@@ -134,6 +174,13 @@ impl CashGuardDiskState {
                 path.display()
             );
         }
+        if self.carried_over_reserve_only {
+            ensure!(
+                self.incomplete_cash_cycles == 0 && self.has_pending_intra(),
+                "inconsistent carried_over_reserve_only in {}",
+                path.display()
+            );
+        }
         Ok(())
     }
 }
@@ -142,16 +189,18 @@ impl CashGuardDiskState {
 pub(in crate::strategy::pair_basis) struct CashGuardStore {
     path: PathBuf,
     state: CashGuardDiskState,
+    file_exists: bool,
     persist_failed: bool,
 }
 
 impl CashGuardStore {
-    /// Load today's cash-guard risk state from `path`, rolling cleanly on a new UTC day and
-    /// failing closed on symlinks, non-regular files, corrupt JSON, invalid bounds, or backward
-    /// UTC day transitions.
+    /// Load today's cash-guard risk state from `path`, rolling cleanly on a new UTC day (while
+    /// carrying over any unreconciled intra-window reserve until fresh startup/reconcile accounts
+    /// prove `observed_at_ms >= last_unpriced_reserve_ms`) and failing closed on symlinks,
+    /// non-regular files, corrupt JSON, invalid bounds, or backward UTC day transitions.
     pub(super) fn open(path: PathBuf, today: i32) -> Result<(Self, CashGuardSnapshot)> {
         let stored = load(&path)?;
-        let state = match stored {
+        let (state, file_exists) = match stored {
             Some(prev) => {
                 ensure!(
                     today >= prev.utc_day,
@@ -160,29 +209,72 @@ impl CashGuardStore {
                     path.display()
                 );
                 if today > prev.utc_day {
-                    let rolled = CashGuardDiskState::empty(today);
+                    let rolled = prev.roll_to_day(today);
                     write_disk(&path, &rolled)?;
-                    rolled
+                    (rolled, true)
                 } else {
-                    prev
+                    (prev, true)
                 }
             }
-            None => CashGuardDiskState::empty(today),
+            None => (CashGuardDiskState::empty(today), false),
         };
         let snap = state.to_snapshot();
         Ok((
             Self {
                 path,
                 state,
+                file_exists,
                 persist_failed: false,
             },
             snap,
         ))
     }
 
+    pub(super) fn utc_day(&self) -> i32 {
+        self.state.utc_day
+    }
+
+    pub(super) fn carried_over_reserve_only(&self) -> bool {
+        self.state.carried_over_reserve_only
+    }
+
+    pub(super) fn clear_carried_over_flag(&mut self) {
+        self.state.carried_over_reserve_only = false;
+    }
+
     /// True if a mid-session write error occurred or the clock moved backward past `state.utc_day`.
     pub(super) fn is_blocked_at(&self, today: i32) -> bool {
         self.persist_failed || today < self.state.utc_day
+    }
+
+    /// Roll an active 24/7 store forward when `today > state.utc_day`, returning `Some(snapshot)`
+    /// with the rolled in-memory metrics (resetting `incomplete_cash_cycles` to `0` while carrying
+    /// over any still-unreconciled `intra_window_unpriced_reserve_usd`). Persists atomically if a
+    /// checkpoint file already exists or the rolled state carries a pending reserve.
+    pub(super) fn roll_live_if_new_day(
+        &mut self,
+        today: i32,
+        live_snap: CashGuardSnapshot,
+    ) -> Result<Option<CashGuardSnapshot>> {
+        if today <= self.state.utc_day {
+            return Ok(None);
+        }
+        let current = CashGuardDiskState::from_snapshot(
+            self.state.utc_day,
+            live_snap,
+            self.state.carried_over_reserve_only,
+        );
+        let rolled = current.roll_to_day(today);
+        if self.file_exists || rolled.has_pending_intra() {
+            if let Err(err) = write_disk(&self.path, &rolled) {
+                self.persist_failed = true;
+                self.state.utc_day = today;
+                return Err(err);
+            }
+            self.file_exists = true;
+        }
+        self.state = rolled;
+        Ok(Some(rolled.to_snapshot()))
     }
 
     /// Atomically persist the current cash-guard snapshot. On any backward UTC day or storage
@@ -196,7 +288,8 @@ impl CashGuardStore {
                 self.path.display()
             );
         }
-        let next = CashGuardDiskState::from_snapshot(today, snap);
+        let next =
+            CashGuardDiskState::from_snapshot(today, snap, self.state.carried_over_reserve_only);
         if next == self.state && !self.persist_failed {
             return Ok(());
         }
@@ -205,6 +298,7 @@ impl CashGuardStore {
             self.state.utc_day = self.state.utc_day.max(today);
             return Err(err);
         }
+        self.file_exists = true;
         self.state = next;
         Ok(())
     }
@@ -319,6 +413,43 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
         }
     }
 
+    pub(super) fn roll_cash_guard_if_new_day(&mut self, now_ms: u64) {
+        let Some(store) = self.cash_guard.as_mut() else {
+            return;
+        };
+        let today = crate::daily_loss::utc_day_from_ms(now_ms);
+        let live_snap = CashGuardSnapshot {
+            incomplete_cash_cycles: self.metrics.incomplete_cash_cycles,
+            unpriced_loss_reserve_usd: self.metrics.unpriced_loss_reserve_usd,
+            intra_window_unpriced_reserve_usd: self.metrics.intra_window_unpriced_reserve_usd,
+            last_unpriced_reserve_ms: self.metrics.last_unpriced_reserve_ms,
+        };
+        match store.roll_live_if_new_day(today, live_snap) {
+            Ok(Some(rolled)) => {
+                self.metrics.incomplete_cash_cycles = rolled.incomplete_cash_cycles;
+                self.metrics.unpriced_loss_reserve_usd = rolled.unpriced_loss_reserve_usd;
+                self.metrics.intra_window_unpriced_reserve_usd =
+                    rolled.intra_window_unpriced_reserve_usd;
+                self.metrics.last_unpriced_reserve_ms = rolled.last_unpriced_reserve_ms;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(
+                    pair_id = %self.cfg.pair_id,
+                    error = %err,
+                    "pair_basis_cash_guard_rollover_failed: latching entries fail-closed"
+                );
+            }
+        }
+    }
+
+    pub(super) fn note_new_day_unpriced_booking(&mut self, done_ms: u64) {
+        self.roll_cash_guard_if_new_day(done_ms);
+        if let Some(store) = self.cash_guard.as_mut() {
+            store.clear_carried_over_flag();
+        }
+    }
+
     pub(super) fn persist_cash_guard(&mut self, today_utc_day: i32) {
         let Some(store) = self.cash_guard.as_mut() else {
             return;
@@ -339,10 +470,27 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
     }
 
     pub(crate) fn clear_intra_window_unpriced_reserve(&mut self, now_ms: u64) {
+        self.roll_cash_guard_if_new_day(now_ms);
         if self.metrics.intra_window_unpriced_reserve_usd == 0.0 {
             return;
         }
         self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+        let clear_carried = self
+            .cash_guard
+            .as_ref()
+            .is_some_and(CashGuardStore::carried_over_reserve_only)
+            && self.metrics.incomplete_cash_cycles == 0;
+        if clear_carried {
+            self.metrics.unpriced_loss_reserve_usd = 0.0;
+            self.metrics.last_unpriced_reserve_ms = 0;
+            if let Some(store) = self.cash_guard.as_mut() {
+                store.clear_carried_over_flag();
+            }
+        }
         self.persist_cash_guard(crate::daily_loss::utc_day_from_ms(now_ms));
     }
 }
+
+#[cfg(test)]
+#[path = "pair_basis_m14_rollover_tests.rs"]
+mod rollover_tests;

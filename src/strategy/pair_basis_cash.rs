@@ -275,6 +275,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
     #[cfg(test)]
     pub(crate) fn seed_unpriced_reserve_for_test(&mut self, reserve_usd: f64, done_ms: u64) {
+        self.note_new_day_unpriced_booking(done_ms);
         self.book_unpriced_loss_reserve(reserve_usd, done_ms);
         self.persist_cash_guard(utc_day_from_ms(done_ms));
     }
@@ -298,12 +299,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub(super) fn resolve_entry_block_reason(
-        &self,
+        &mut self,
         now_ms: u64,
         fx_block_reason: Option<&'static str>,
         has_funding_clock: bool,
         external_daily_loss: Option<&DailyLossGuard>,
     ) -> Option<&'static str> {
+        self.roll_cash_guard_if_new_day(now_ms);
         if self.has_pending_position_confirmation() {
             return Some("pending_position_confirmation");
         }
@@ -324,14 +326,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         now_ms: u64,
         external_daily_loss: Option<&DailyLossGuard>,
     ) -> Option<&'static str> {
+        let today = utc_day_from_ms(now_ms);
         if self
             .cash_guard
             .as_ref()
-            .is_some_and(|g| g.is_blocked_at(utc_day_from_ms(now_ms)))
+            .is_some_and(|g| g.is_blocked_at(today))
         {
             return Some("cash_guard_persist_failed");
         }
-        if self.incomplete_cash_entry_blocked() {
+        let rolled_day = self
+            .cash_guard
+            .as_ref()
+            .is_some_and(|g| today > g.utc_day());
+        if !rolled_day && self.incomplete_cash_entry_blocked() {
             return Some("incomplete_cash_cycles_limit");
         }
         let reserve = self.metrics.intra_window_unpriced_reserve_usd;
@@ -339,7 +346,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let guard = external_daily_loss.unwrap_or(&self.daily_loss);
             let eff_eq =
                 effective_equity_after_reserve(self.metrics.last_reconciled_equity_usd, reserve);
-            if guard.would_breach(eff_eq, utc_day_from_ms(now_ms)) {
+            if guard.would_breach(eff_eq, today) {
                 return Some("daily_loss_unpriced_reserve_breach");
             }
         }
@@ -398,6 +405,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if let Some(fee_usd) = est_fee.and_then(|v| v.to_f64()).filter(|v| v.is_finite()) {
             self.metrics.total_est_fees_usd += fee_usd;
         } else {
+            self.note_new_day_unpriced_booking(done_ms);
             self.metrics.incomplete_cash_cycles += 1;
             let reserve = self.conservative_unpriced_leg_reserve_usd(
                 filled,
@@ -655,6 +663,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let estimate = estimate_cycle(&self.cfg, fills, requires_peg, effective_fx);
         self.metrics.total_est_fees_usd += estimate.priced_fees_usd;
         if estimate.cash.est_net_cash_usd.is_none() {
+            self.note_new_day_unpriced_booking(done_ms);
             self.metrics.incomplete_cash_cycles += 1;
             let (first_taker, second_taker) = match fills.first_leg {
                 LegRole::Primary => (self.cfg.primary.taker_fee_bps, self.cfg.hedge.taker_fee_bps),

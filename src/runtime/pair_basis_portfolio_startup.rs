@@ -81,11 +81,9 @@ pub(super) fn build_portfolio_coordinators<P: VenuePort, H: VenuePort>(
         cash_paths.push(cash_guard_path);
     }
     let mut coords = Vec::with_capacity(ready.len());
-    for ((cfg, primary, hedge, p, h, journal_path), cash_guard_path) in
-        ready.into_iter().zip(cash_paths)
-    {
+    for (cfg, primary, hedge, p, h, journal_path) in ready {
         let journal = ExecutionJournal::open_and_check_restart(&journal_path)?;
-        let mut coord = PairBasisCoordinator::new_for_portfolio(
+        coords.push(PairBasisCoordinator::new_for_portfolio(
             cfg,
             primary,
             hedge,
@@ -93,12 +91,13 @@ pub(super) fn build_portfolio_coordinators<P: VenuePort, H: VenuePort>(
             today,
             Some(journal),
             scope,
-        )?;
-        coord.attach_cash_guard_path(cash_guard_path, today)?;
-        coords.push(coord);
+        )?);
     }
     for coord in &coords {
         history.check_venue(coord.config(), &coord.session_venue())?;
+    }
+    for (coord, cash_guard_path) in coords.iter_mut().zip(cash_paths) {
+        coord.attach_cash_guard_path(cash_guard_path, today)?;
     }
     telemetry.clear_reconciled_unpriced_reserves(&mut coords);
     Ok(coords)

@@ -683,3 +683,87 @@ async fn shadow_tick_respects_open_headroom_confirmed_residual_priority_and_repo
     );
     assert_eq!(rep.budget_block_reasons.get("venue_cooldown"), Some(&3));
 }
+
+#[tokio::test]
+async fn shadow_tick_does_not_pass_n_venue_daily_loss_into_non_portfolio_slot() {
+    // [P2-2]: Even if a non-portfolio-managed coordinator (small 2-venue $200 equity + tiny $1
+    // reserve < 5% $10 budget) is passed into step_portfolio_shadow_tick alongside a large $10,000
+    // N-venue DailyLossGuard, it must NOT falsely trip daily_loss_unpriced_reserve_breach.
+    let today = utc_day_from_ms(T0);
+    let clock = VirtualClock::new(T0);
+    let mut primary = test_spec(VenueKind::TradeXyz, "xyz:NVDA");
+    primary.step_size = dec("0.01");
+    primary.min_order_size = dec("0.01");
+    primary.min_order_notional_usd = 5.0;
+    primary.settlement_currency = Some("USDC".to_owned());
+    primary.taker_fee_bps = 1.0;
+    let mut hedge = test_spec(VenueKind::Entropy, "io:NVDA");
+    hedge.step_size = dec("0.01");
+    hedge.min_order_size = dec("0.01");
+    hedge.min_order_notional_usd = 5.0;
+    hedge.settlement_currency = Some("USDC".to_owned());
+    hedge.taker_fee_bps = 1.0;
+    let mut cfg = test_cfg("non_port_slot", primary.clone(), hedge.clone());
+    cfg.dry_run = true;
+    cfg.entry_bp = 5.0;
+    cfg.clip_usd = 40.0;
+    cfg.max_order_usd = 40.0;
+    cfg.max_notional_usd = 80.0;
+    cfg.max_total_notional_usd = 160.0;
+    cfg.slippage_bps = 15.0;
+    cfg.daily_loss_limit_pct = 0.05;
+    cfg.toxicity_guard.enabled = false;
+    cfg.leg2_liquidity_guard.enabled = false;
+    let p = SimVenuePort::new(primary, 100.0).unwrap();
+    let h = SimVenuePort::new(hedge, 100.0).unwrap();
+    p.set_fast_book_max_age_ms(Some(5_000));
+    h.set_fast_book_max_age_ms(Some(5_000));
+    p.set_book(mk_book(T0, "99.58", "99.60"));
+    h.set_book(mk_book(T0, "100.00", "100.02"));
+    let mut coord = PairBasisCoordinator::new(cfg, p, h, 200.0, today, None).unwrap();
+    coord.seed_unpriced_reserve_for_test(1.0, T0);
+
+    let mut coords = vec![coord];
+    let caps = PortfolioRiskCaps {
+        portfolio_max_notional_usd: 500.0,
+        max_venue_margin_util: 0.70,
+        max_venue_leverage: 3.0,
+    };
+    let mut telemetry = PortfolioTelemetry::new_shadow(&coords, caps, T0);
+    telemetry.record_venue_account(VenueKind::TradeXyz.as_str(), &acct(5_000.0, 5_000.0, T0));
+    telemetry.record_venue_account(VenueKind::Entropy.as_str(), &acct(5_000.0, 5_000.0, T0));
+    let daily_loss = DailyLossGuard::open(None, 0.05, 10_000.0, today).unwrap();
+    let pass = SlotPass::new(1);
+    let mut fx_blocks = vec![BTreeMap::new()];
+    let mut last_fx = vec![None];
+    let mut budget_blocks = vec![BTreeMap::new()];
+
+    let outcomes = step_portfolio_shadow_tick(
+        &mut coords,
+        &pass,
+        &telemetry,
+        &daily_loss,
+        caps,
+        PortfolioNotionalCapBasis::TwoLegGross,
+        &[0],
+        &clock,
+        &mut fx_none,
+        &mut fx_blocks,
+        &mut last_fx,
+        &mut budget_blocks,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &outcomes[0].1,
+            PairStepOutcome::ShadowSignal {
+                action_kind: "enter_pair_ioc",
+                ..
+            }
+        ),
+        "non-portfolio slot with healthy 2-venue equity must not false-trip against N-venue daily_loss: {:?}",
+        outcomes[0].1
+    );
+    assert!(budget_blocks[0].is_empty());
+}

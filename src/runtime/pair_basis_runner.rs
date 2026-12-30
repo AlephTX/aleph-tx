@@ -195,9 +195,9 @@ where
         Some(journal),
         Some(daily_loss_path),
     )?;
-    coord.attach_cash_guard_path(cash_guard_path, utc_day_from_ms(start_ms))?;
     let venue = coord.session_venue();
     history.check_venue(&cfg, &venue)?;
+    coord.attach_cash_guard_path(cash_guard_path, utc_day_from_ms(start_ms))?;
     coord.maybe_clear_startup_unpriced_reserve(&p_acct, &h_acct, start_ms);
     let (_, journal) = coord.undispatched_journal()?;
     let session_epoch = journal.session_epoch();

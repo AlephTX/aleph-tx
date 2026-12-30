@@ -435,7 +435,7 @@ where
                     observed_fx = Some((decision_ms, quote));
                     quote
                 },
-                Some(daily_loss),
+                None,
                 blocked,
             )
             .await?;
