@@ -130,11 +130,136 @@ fn pick_fields<'de, const N: usize>(
     deserialize_seeded(raw, PickSeed(keys))
 }
 
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(d);
+    }
+    Some(val)
+}
+
+/// Zero-allocation linear byte pre-check matching `serde_json::Value`'s container recursion
+/// limit (`128` levels), IEEE-754 `f64` number range, and UTF-16 surrogate-pair / string-escape
+/// checks that `serde_json`'s `IgnoredAny` and `&RawValue` intentionally skip.
+///
+/// Normal frames (numbers without `e`/`E` and length `<= 300`, shallow nesting, plain strings)
+/// perform zero allocations and zero `serde_json::Number` parses.
+fn within_serde_value_limits(raw: &str) -> bool {
+    const MAX_CONTAINER_DEPTH: usize = 128;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            if i + 1 >= bytes.len() {
+                                return false;
+                            }
+                            match bytes[i + 1] {
+                                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                                    i += 2;
+                                }
+                                b'u' => {
+                                    let Some(u1) = bytes.get(i + 2..i + 6).and_then(parse_hex4)
+                                    else {
+                                        return false;
+                                    };
+                                    if (0xDC00..=0xDFFF).contains(&u1) {
+                                        return false;
+                                    }
+                                    if (0xD800..=0xDBFF).contains(&u1) {
+                                        if bytes.get(i + 6..i + 8) != Some(b"\\u") {
+                                            return false;
+                                        }
+                                        let Some(u2) =
+                                            bytes.get(i + 8..i + 12).and_then(parse_hex4)
+                                        else {
+                                            return false;
+                                        };
+                                        if !(0xDC00..=0xDFFF).contains(&u2) {
+                                            return false;
+                                        }
+                                        i += 12;
+                                    } else {
+                                        i += 6;
+                                    }
+                                }
+                                _ => return false,
+                            }
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        c if c < 0x20 => return false,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth >= MAX_CONTAINER_DEPTH {
+                    return false;
+                }
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                let mut has_exp = false;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'0'..=b'9' | b'.' | b'+' | b'-' => i += 1,
+                        b'e' | b'E' => {
+                            has_exp = true;
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if (has_exp || (i - start) > 300)
+                    && serde_json::from_str::<serde_json::Number>(&raw[start..i]).is_err()
+                {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 /// Single-pass Hyperliquid WS frame classifier (`channel == "post"` or `"error"`).
 pub(super) fn classify_frame_observed<'a>(
     raw: &'a str,
     shape_of: impl FnOnce(u64) -> Option<RequestShape>,
 ) -> ObservedWsReply<'a> {
+    if !within_serde_value_limits(raw) {
+        return malformed_reply();
+    }
     if !starts_with_obj(raw) {
         return match serde_json::from_str::<IgnoredAny>(raw) {
             Ok(_) => ObservedWsReply {
@@ -596,192 +721,5 @@ fn has_structured_transmission_failure(val: &serde_json::Value) -> bool {
 }
 
 #[cfg(test)]
-mod differential_tests {
-    use super::super::ActionKind;
-    use super::*;
-    use serde_json::{Value, json};
-
-    /// Independent reference DOM classifier mirroring the pre-refactor `serde_json::Value` logic.
-    fn reference_classify(
-        raw: &str,
-        shape: Option<RequestShape>,
-    ) -> (WsRpcReply, Option<(u64, Value)>) {
-        let Ok(val) = serde_json::from_str::<Value>(raw) else {
-            return (
-                WsRpcReply::Outcome {
-                    id: None,
-                    outcome: PostOutcome::Uncertain {
-                        status: None,
-                        message: "malformed JSON WS frame".to_owned(),
-                    },
-                },
-                None,
-            );
-        };
-        let data = val.get("data");
-        let id = data.and_then(|d| d.get("id")).and_then(|v| v.as_u64());
-        match val.get("channel").and_then(|v| v.as_str()) {
-            Some("post") => {}
-            Some("error") => {
-                let message = data
-                    .and_then(extract_message)
-                    .unwrap_or_else(|| "Hyperliquid WS error frame".to_owned());
-                return (
-                    WsRpcReply::Outcome {
-                        id,
-                        outcome: PostOutcome::Uncertain {
-                            status: leading_http_status(&message),
-                            message,
-                        },
-                    },
-                    None,
-                );
-            }
-            _ => return (WsRpcReply::NonRpcFrame, None),
-        }
-        let shape = id.and(shape);
-        let Some(response) = data.and_then(|d| d.get("response")) else {
-            return (
-                WsRpcReply::Outcome {
-                    id,
-                    outcome: PostOutcome::Uncertain {
-                        status: None,
-                        message: "Hyperliquid post reply without data.response".to_owned(),
-                    },
-                },
-                None,
-            );
-        };
-        let payload = response.get("payload").unwrap_or(&Value::Null);
-        let (outcome, captured) = match response.get("type").and_then(|v| v.as_str()) {
-            Some("action") => {
-                let cap = id.and_then(|i| response.get("payload").cloned().map(|p| (i, p)));
-                (classify_action_payload_value(payload, shape), cap)
-            }
-            Some("error") => (classify_error_payload(payload), None),
-            other => (
-                PostOutcome::Uncertain {
-                    status: None,
-                    message: format!("unexpected Hyperliquid post response type {other:?}"),
-                },
-                None,
-            ),
-        };
-        (WsRpcReply::Outcome { id, outcome }, captured)
-    }
-
-    #[test]
-    fn single_pass_matches_reference_dom_across_2000_seeded_frames_and_edge_cases() {
-        let shapes = [
-            None,
-            Some(RequestShape::new(ActionKind::Order, 1)),
-            Some(RequestShape::new(ActionKind::Order, 2)),
-            Some(RequestShape::new(ActionKind::Cancel, 1)),
-            Some(RequestShape::new(ActionKind::Modify, 1)),
-            Some(RequestShape::new(ActionKind::ScheduleCancel, 1)),
-        ];
-        let edges = [
-            r#"{}"#,
-            r#"[]"#,
-            r#"null"#,
-            r#"42"#,
-            r#""str""#,
-            r#"{malformed"#,
-            r#"{"channel":"pong"} extra"#,
-            r#"{"channel":"post","data":{"id":1,"response":{"type":"action","payload":{"status":"ok","code":"OTHER","response":{"data":{"statuses":[{"resting":{"oid":5}}]}}}}}}"#,
-            r#"{"channel":"post","data":{"id":2,"response":{"type":"action","payload":{"status":"ok","errorType":"Transmission","message":"OrderTransmissionFailed"}}}}"#,
-            r#"{"channel":"post","data":{"id":3,"response":{"type":"action","payload":{"status":"ok","response":{"data":{"statuses":[{"filled":{"oid":9}},{"error":"bad \"quote\""}]}}}}}}"#,
-            r#"{"channel":"post","data":{"id":4,"response":{"type":"action","payload":{"status":"ok","response":{"data":{"statuses":[123]}}}}}}"#,
-            r#"{"channel":"post","data":{"id":5,"response":{"type":"action","payload":null}}}"#,
-            r#"{"channel":"post","data":{"id":6,"response":{"type":"action"}}}"#,
-            r#"{"channel":"post","data":{"id":-1,"response":{"type":"action","payload":{"status":"ok"}}}}"#,
-            r#"{"channel":"post","data":{"id":7,"response":null}}"#,
-            r#"{"channel":"error","data":{"id":8,"message":"429 Too Many Requests"}}"#,
-            r#"{"channel":"error","data":"503 upstream"}"#,
-            r#"{"channel":"pong","channel":"post","data":{"id":1,"id":9,"response":{"type":"action","payload":{"status":"ok","response":{"data":{"statuses":["success"]}}}}}}"#,
-        ];
-
-        for raw in edges {
-            for &shape in &shapes {
-                let obs = classify_frame_observed(raw, |_| shape);
-                let (ref_reply, ref_cap) = reference_classify(raw, shape);
-                assert_eq!(
-                    obs.reply, ref_reply,
-                    "reply mismatch for {raw} shape={shape:?}"
-                );
-                let obs_cap = obs
-                    .action_payload
-                    .map(|(i, s)| (i, serde_json::from_str::<Value>(s).unwrap()));
-                assert_eq!(obs_cap, ref_cap, "payload mismatch for {raw}");
-            }
-        }
-
-        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
-        let mut next = || {
-            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = seed;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
-        let status_items = [
-            json!("success"),
-            json!({"resting": {"oid": 101}}),
-            json!({"filled": {"oid": 202, "totalSz": "0.1", "avgPx": "100.0"}}),
-            json!({"error": "Post only would cross"}),
-            json!({"error": "429 Too Many Requests"}),
-            json!({"resting": {"oid": 1}, "error": "err wins", "filled": {"oid": 2}}),
-            json!({"resting": {"oid": 3}, "filled": {"oid": 4}}),
-            json!({"unknown": true}),
-            json!(null),
-        ];
-        for i in 0..2_000usize {
-            let shape = shapes[i % shapes.len()];
-            let id_val = match next() % 5 {
-                0 => json!(1 + (next() % 500)),
-                1 => json!(0),
-                2 => json!(-5),
-                3 => json!("99"),
-                _ => Value::Null,
-            };
-            let chan = match next() % 4 {
-                0 | 1 => "post",
-                2 => "error",
-                _ => "l2Book",
-            };
-            let rtype = match next() % 3 {
-                0 => "action",
-                1 => "error",
-                _ => "other",
-            };
-            let n_items = (next() % 4) as usize;
-            let items: Vec<Value> = (0..n_items)
-                .map(|_| status_items[(next() as usize) % status_items.len()].clone())
-                .collect();
-            let payload = match next() % 6 {
-                0 => {
-                    json!({"status": "ok", "response": {"type": "order", "data": {"statuses": items}}})
-                }
-                1 => json!({"status": "ok", "response": {"type": "default"}}),
-                2 => json!({"status": "err", "response": "429 Too Many Requests"}),
-                3 => json!({"status": "err", "response": "Invalid nonce"}),
-                4 => {
-                    json!({"errorType": "Transmission", "status": "ok", "message": "OrderTransmissionFailed"})
-                }
-                _ => json!("400 Bad Request"),
-            };
-            let frame = json!({
-                "channel": chan,
-                "data": {"id": id_val, "response": {"type": rtype, "payload": payload}}
-            })
-            .to_string();
-            let obs = classify_frame_observed(&frame, |_| shape);
-            let (ref_reply, ref_cap) = reference_classify(&frame, shape);
-            assert_eq!(obs.reply, ref_reply, "iter={i} frame={frame}");
-            let obs_cap = obs
-                .action_payload
-                .map(|(id, s)| (id, serde_json::from_str::<Value>(s).unwrap()));
-            assert_eq!(obs_cap, ref_cap, "iter={i} cap mismatch frame={frame}");
-        }
-    }
-}
+#[path = "ws_codec_parse_tests.rs"]
+mod differential_tests;
