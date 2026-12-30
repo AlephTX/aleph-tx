@@ -3,9 +3,9 @@
 #[cfg(test)]
 use super::config::PortfolioNotionalCapBasis;
 use super::telemetry::{
-    PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, SlotSiblingState, VirtualSweepOverlay,
-    observe_portfolio_funding_settlements, slot_effective_imr, slot_effective_imr_raw,
-    uses_per_leg_venue_open,
+    PortfolioRotationState, PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, SlotSiblingState,
+    VirtualSweepOverlay, observe_portfolio_funding_settlements, slot_effective_imr,
+    slot_effective_imr_raw, uses_per_leg_venue_open,
 };
 use super::{
     PEG_MAX_FUTURE_SKEW_MS, PairPortfolioConfig, PortfolioLoopPolicy, PortfolioRiskCaps,
@@ -13,92 +13,22 @@ use super::{
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::runners::arcus_xyz::pegs;
-use crate::runtime::venue_port::{PairCapabilityAudit, VenuePort};
+use crate::runtime::venue_port::VenuePort;
+#[cfg(test)]
+use crate::strategy::pair_basis::PairBasisMetrics;
 use crate::strategy::pair_basis::{
-    FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
-    PairStepOutcome,
+    FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairStepOutcome,
 };
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Result, ensure};
-use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Read-only shadow sweep options shared by `--shadow` and `--portfolio-shadow`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShadowOptions {
-    pub duration_secs: u64,
-    pub poll_ms: u64,
-    /// Explicit diagnostic-only override substituting 1:1 FX at decision time; never readiness-eligible.
-    pub assume_fx_parity: bool,
-}
-
-impl Default for ShadowOptions {
-    fn default() -> Self {
-        Self {
-            duration_secs: 15,
-            poll_ms: 200,
-            assume_fx_parity: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SingleShadowReport {
-    pub pair_id: String,
-    pub primary: String,
-    pub hedge: String,
-    pub duration_secs: u64,
-    pub fx_source: String,
-    pub assume_fx_parity: bool,
-    pub valid_observations: u64,
-    pub readiness_eligible: bool,
-    pub fx_block_reasons: BTreeMap<String, u64>,
-    pub last_fx_block_reason: Option<String>,
-    pub audit: PairCapabilityAudit,
-    pub metrics: PairBasisMetrics,
-    pub primary_shm_hits: u64,
-    pub primary_rest_fallbacks: u64,
-    pub hedge_shm_hits: u64,
-    pub hedge_rest_fallbacks: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioShadowSlotReport {
-    pub pair_id: String,
-    pub primary: String,
-    pub hedge: String,
-    pub rt_taker_fee_bps: f64,
-    pub best_edge_bp: f64,
-    pub fx_block_reasons: BTreeMap<String, u64>,
-    pub last_fx_block_reason: Option<String>,
-    pub budget_block_reasons: BTreeMap<String, u64>,
-    pub metrics: PairBasisMetrics,
-    pub primary_shm_hits: u64,
-    pub primary_rest_fallbacks: u64,
-    pub hedge_shm_hits: u64,
-    pub hedge_rest_fallbacks: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioShadowReport {
-    pub portfolio_id: String,
-    pub pair_count: usize,
-    pub duration_secs: u64,
-    pub fx_source: String,
-    pub assume_fx_parity: bool,
-    pub total_valid_observations: u64,
-    pub readiness_eligible: bool,
-    pub total_signals_enter: u64,
-    pub total_fx_blocks: u64,
-    pub fx_block_reasons: BTreeMap<String, u64>,
-    pub total_budget_blocks: u64,
-    pub budget_block_reasons: BTreeMap<String, u64>,
-    pub total_shm_hits: u64,
-    pub total_rest_fallbacks: u64,
-    pub pairs: Vec<PortfolioShadowSlotReport>,
-}
+pub(crate) use super::types::build_portfolio_shadow_report;
+pub use super::types::{
+    PortfolioShadowReport, PortfolioShadowSlotReport, ShadowOptions, SingleShadowReport,
+};
 
 fn shadow_fx_source_label(any_cross_peg: bool, assume_fx_parity: bool) -> &'static str {
     if !any_cross_peg {
@@ -291,63 +221,6 @@ pub async fn run_portfolio_shadow(
     .await
 }
 
-pub(crate) fn build_portfolio_shadow_report(
-    portfolio_id: &str,
-    duration_secs: u64,
-    fx_source: &str,
-    assume_fx_parity: bool,
-    mut pairs: Vec<PortfolioShadowSlotReport>,
-) -> PortfolioShadowReport {
-    let mut total_signals_enter = 0_u64;
-    let mut total_valid_observations = 0_u64;
-    let mut total_fx_blocks = 0_u64;
-    let mut total_fx_block_reasons = BTreeMap::<String, u64>::new();
-    let mut total_budget_blocks = 0_u64;
-    let mut total_budget_block_reasons = BTreeMap::<String, u64>::new();
-    let mut total_shm_hits = 0_u64;
-    let mut total_rest_fallbacks = 0_u64;
-    for slot in &pairs {
-        total_signals_enter += slot.metrics.signals_enter;
-        total_valid_observations += slot.metrics.valid_observations;
-        total_fx_blocks += slot.metrics.fx_blocks;
-        for (reason, count) in &slot.fx_block_reasons {
-            *total_fx_block_reasons.entry(reason.clone()).or_insert(0) += *count;
-        }
-        for (reason, count) in &slot.budget_block_reasons {
-            total_budget_blocks += *count;
-            *total_budget_block_reasons
-                .entry(reason.clone())
-                .or_insert(0) += *count;
-        }
-        total_shm_hits += slot.primary_shm_hits + slot.hedge_shm_hits;
-        total_rest_fallbacks += slot.primary_rest_fallbacks + slot.hedge_rest_fallbacks;
-    }
-    let all_slots_observed =
-        !pairs.is_empty() && pairs.iter().all(|s| s.metrics.valid_observations > 0);
-    pairs.sort_by(|a, b| {
-        (b.metrics.valid_observations > 0)
-            .cmp(&(a.metrics.valid_observations > 0))
-            .then_with(|| b.best_edge_bp.total_cmp(&a.best_edge_bp))
-    });
-    PortfolioShadowReport {
-        portfolio_id: portfolio_id.to_owned(),
-        pair_count: pairs.len(),
-        duration_secs,
-        fx_source: fx_source.to_owned(),
-        assume_fx_parity,
-        total_valid_observations,
-        readiness_eligible: !assume_fx_parity && all_slots_observed,
-        total_signals_enter,
-        total_fx_blocks,
-        fx_block_reasons: total_fx_block_reasons,
-        total_budget_blocks,
-        budget_block_reasons: total_budget_block_reasons,
-        total_shm_hits,
-        total_rest_fallbacks,
-        pairs,
-    }
-}
-
 /// Execute one prioritized read-only portfolio shadow tick sharing the exact live
 /// [`SlotPass::order_with_budget`], [`PortfolioRiskCaps`], [`PortfolioNotionalCapBasis`],
 /// [`DailyLossGuard`] (with unpriced loss reserve), sibling residual/confirmation, and
@@ -394,6 +267,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn step_portfolio_shadow_tick_with_policy<P, H, C, F>(
     coords: &mut [PairBasisCoordinator<P, H>],
@@ -415,10 +289,53 @@ where
     C: Clock,
     F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
 {
+    let mut rot_state = PortfolioRotationState::new(coords.len());
+    step_portfolio_shadow_tick_with_rotation(
+        coords,
+        pass,
+        telemetry,
+        daily_loss,
+        caps,
+        policy,
+        slot_retry_after_ms,
+        &mut rot_state,
+        clock,
+        fx_provider,
+        slot_fx_blocks,
+        slot_last_fx_block,
+        slot_budget_blocks,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn step_portfolio_shadow_tick_with_rotation<P, H, C, F>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    pass: &SlotPass,
+    telemetry: &PortfolioTelemetry,
+    daily_loss: &DailyLossGuard,
+    caps: PortfolioRiskCaps,
+    policy: PortfolioLoopPolicy,
+    slot_retry_after_ms: &[u64],
+    rotation_state: &mut PortfolioRotationState,
+    clock: &C,
+    fx_provider: &mut F,
+    slot_fx_blocks: &mut [BTreeMap<String, u64>],
+    slot_last_fx_block: &mut [Option<String>],
+    slot_budget_blocks: &mut [BTreeMap<String, u64>],
+) -> Result<Vec<(usize, PairStepOutcome)>>
+where
+    P: VenuePort,
+    H: VenuePort,
+    C: Clock,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+{
     policy.flat_ranking_mode.validate()?;
+    policy.funding_carry_ranking.validate()?;
+    policy.cap_rotation.validate()?;
     let now_ms = clock.now_unix_ms();
     observe_portfolio_funding_settlements(coords, now_ms, fx_provider);
-    let budget = telemetry.ranking_budget_with_policy(
+    let mut budget = telemetry.ranking_budget_with_policy(
         coords,
         daily_loss,
         caps,
@@ -426,10 +343,25 @@ where
         slot_retry_after_ms,
         None,
     );
+    budget.rotation_reentry_until_ms = Some(rotation_state.reentry_blocked_until_ms());
     let mut order = pass.order_with_budget(coords, now_ms, fx_provider, Some(budget));
     let any_confirmed_residual = coords
         .iter()
         .any(|c| c.confirmed_unplanned_residual_since_ms().is_some());
+    let rot_plan = if !any_confirmed_residual {
+        rotation_state.plan_tick(
+            coords,
+            telemetry,
+            daily_loss,
+            caps,
+            policy,
+            slot_retry_after_ms,
+            now_ms,
+            fx_provider,
+        )
+    } else {
+        None
+    };
     let mut virtual_agg_one_side_usd = 0.0_f64;
     let mut virtual_venue_open = BTreeMap::<&'static str, f64>::new();
     let mut virtual_venue_margin = BTreeMap::<&'static str, f64>::new();
@@ -481,6 +413,8 @@ where
                 D::Block("pending_position_confirmation")
             } else if siblings.confirmed_unplanned_residual {
                 D::Block("sibling_unplanned_residual")
+            } else if rotation_state.is_reentry_blocked(idx, ts) {
+                D::Block("cap_rotation_cooldown")
             } else if daily_loss.would_breach(
                 gate_budget.live_effective_equity_usd(slot_val),
                 utc_day_from_ms(ts),
@@ -514,7 +448,12 @@ where
             dec
         };
         coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
-        let outcome = coords[idx]
+        let rot_ov = rot_plan
+            .filter(|d| d.incumbent_slot_idx == idx)
+            .map(|d| (d.target_exit_bp, d.force_ioc));
+        let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
+        coords[idx].set_rotation_exit_override(rot_ov);
+        let outcome_res = coords[idx]
             .step_live_with_entry_gate(
                 clock,
                 |p_ccy, h_ccy, decision_ms| {
@@ -525,7 +464,21 @@ where
                 None,
                 gate,
             )
-            .await?;
+            .await;
+        coords[idx].set_rotation_exit_override(None);
+        let outcome = outcome_res?;
+        if rot_ov.is_some()
+            && coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted
+            && matches!(
+                outcome,
+                PairStepOutcome::ShadowSignal {
+                    action_kind: "exit_pair_ioc",
+                    ..
+                } | PairStepOutcome::PairedExecuted { kind: "exit", .. }
+            )
+        {
+            rotation_state.record_rotation(idx, slot_now, policy.cap_rotation.cooldown_ms);
+        }
         let mut mutated_virtual = false;
         if let PairStepOutcome::ShadowSignal {
             action_kind: "enter_pair_ioc",
@@ -599,7 +552,7 @@ where
                     venue_open: Some(&virtual_venue_open),
                     venue_margin: Some(&virtual_venue_margin),
                 };
-                let nb = telemetry.ranking_budget_with_policy(
+                let mut nb = telemetry.ranking_budget_with_policy(
                     coords,
                     daily_loss,
                     caps,
@@ -607,6 +560,7 @@ where
                     slot_retry_after_ms,
                     Some(overlay),
                 );
+                nb.rotation_reentry_until_ms = Some(rotation_state.reentry_blocked_until_ms());
                 pass.rerank_tail_with_budget(
                     &mut order[pos + 1..],
                     coords,
@@ -679,10 +633,12 @@ pub async fn run_portfolio_shadow_with_options(
         notional_cap_basis: cfg.notional_cap_basis,
         flat_ranking_mode: cfg.flat_ranking_mode,
         funding_carry_ranking: cfg.funding_carry_ranking,
+        cap_rotation: cfg.cap_rotation,
     };
+    let mut rotation_state = PortfolioRotationState::new(coords.len());
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs);
     while Instant::now() < deadline {
-        let _ = step_portfolio_shadow_tick_with_policy(
+        let _ = step_portfolio_shadow_tick_with_rotation(
             &mut coords,
             &pass,
             &telemetry,
@@ -690,6 +646,7 @@ pub async fn run_portfolio_shadow_with_options(
             caps,
             policy,
             &slot_retry_after_ms,
+            &mut rotation_state,
             &SystemClock,
             &mut fx_provider,
             &mut slot_fx_blocks,
@@ -773,3 +730,7 @@ mod m20_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m20_r2_tests.rs"]
 mod m20_r2_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m22_tests.rs"]
+mod m22_tests;

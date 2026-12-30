@@ -122,6 +122,7 @@ enum CancelCause {
     EdgeFloor,
     HedgeUnavailable,
     Drain,
+    ImminentFunding,
     PartialFill,
 }
 
@@ -488,20 +489,20 @@ impl same_kernel::SameKernelSession<'_> {
         match cancel.cause {
             CancelCause::Expired => {}
             CancelCause::Drain => self.passive_stats().drain_cancels += 1,
+            CancelCause::ImminentFunding => {
+                self.passive_stats().drain_cancels += 1;
+                self.st.imminent_funding_passive_preempts += 1;
+            }
             CancelCause::EdgeFloor => self.passive_stats().edge_floor_cancels += 1,
             CancelCause::HedgeUnavailable => self.passive_stats().unavailable_hedge_cancels += 1,
             CancelCause::PartialFill => self.passive_stats().partial_fill_cancels += 1,
         }
-        if let Some(budget) = self.budget_for_leg(SequentialLeg::Entropy) {
-            budget
-                .borrow_mut()
+        if let Some(b) = self.budget_for_leg(SequentialLeg::Entropy) {
+            b.borrow_mut()
                 .record_observed_cancel(cancel.requested_ms, observed_ms);
         }
-        self.last_cancel_or_order_ms = Some(
-            self.last_cancel_or_order_ms
-                .unwrap_or(0)
-                .max(cancel.requested_ms),
-        );
+        let prev = self.last_cancel_or_order_ms.unwrap_or(0);
+        self.last_cancel_or_order_ms = Some(prev.max(cancel.requested_ms));
     }
 
     fn edge_cancel_cause(
@@ -522,7 +523,7 @@ impl same_kernel::SameKernelSession<'_> {
             && !self.st.current_fx_voluntary_exit_blocked
             && self.imminent_funding_preempts_resting_exit(frame, rest.order.qty - rest.filled)
         {
-            return Some(CancelCause::Drain);
+            return Some(CancelCause::ImminentFunding);
         }
         let (threshold_bp, fee_bps) = self
             .engine

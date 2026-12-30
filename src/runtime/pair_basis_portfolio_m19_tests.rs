@@ -707,6 +707,7 @@ async fn m19_p19b_carry_adjusted_ranking_modes_non_double_count_and_validation()
             notional_cap_basis: PortfolioNotionalCapBasis::LegacyOneSide,
             flat_ranking_mode: mode,
             funding_carry_ranking: carry_cfg,
+            ..PortfolioLoopPolicy::default()
         };
         let b = tele.ranking_budget_with_policy(&coords, &dl, caps, pol, &retry, None);
         assert_eq!(
@@ -722,6 +723,7 @@ async fn m19_p19b_carry_adjusted_ranking_modes_non_double_count_and_validation()
             default_off_hours_imr_multiplier: 1.5,
         },
         funding_carry_ranking: carry_cfg,
+        ..PortfolioLoopPolicy::default()
     };
     let outcomes = run_shadow(&mut coords, &tele, &dl, caps, pol, &clock).await;
     assert_eq!(outcomes[0].0, 1);
@@ -746,6 +748,7 @@ async fn m19_p19b_carry_adjusted_ranking_modes_non_double_count_and_validation()
         notional_cap_basis: PortfolioNotionalCapBasis::TwoLegGross,
         flat_ranking_mode: PortfolioFlatRankingMode::NetEdgeBps,
         funding_carry_ranking: fcr,
+        cap_rotation: Default::default(),
         risk_cap_plan: None,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,

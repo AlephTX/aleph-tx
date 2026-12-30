@@ -593,7 +593,7 @@ async fn dry_run_unfeasible_exit_never_halts_or_mutates_exit_state() -> Result<(
             &p_book,
             &h_book,
             admission,
-            t0,
+            (t0, t0),
             crate::strategy::kalman_basis::SessionRegime::UsRth,
             &VirtualClock::new(t0),
             None,

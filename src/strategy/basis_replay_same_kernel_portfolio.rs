@@ -82,6 +82,12 @@ pub struct PortfolioBasisReplayReport {
     pub venue_cap_blocked_entries: u64,
     #[serde(default)]
     pub total_portfolio_downsized_entries: u64,
+    #[serde(default)]
+    pub total_imminent_funding_exits_emitted: u64,
+    #[serde(default)]
+    pub total_imminent_funding_passive_preempts: u64,
+    #[serde(default)]
+    pub total_cap_rotation_exits_emitted: u64,
     /// Minimum mid-MTM effective equity observed per configured venue when
     /// `venue_risk_caps.dynamic_venue_equity` is `true` (empty/omitted otherwise).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -127,6 +133,7 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) observed_books: &'a [Option<(NormalizedLegBook, NormalizedLegBook)>],
     pub(super) batch_stepped: &'a [bool],
     pub(super) sym_last_declined_books: &'a [Option<(u64, u64)>],
+    pub(super) sym_rotation_reentry_until_ms: &'a [u64],
     pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
     pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
     pub(super) observed_funding_clock:
@@ -174,6 +181,9 @@ pub(super) fn finalize_portfolio_report(
     let mut total_rate_limit_blocked_entries = 0_u64;
     let mut total_portfolio_notional_blocked_entries = 0_u64;
     let mut total_portfolio_downsized_entries = 0_u64;
+    let mut total_imminent_funding_exits_emitted = 0_u64;
+    let mut total_imminent_funding_passive_preempts = 0_u64;
+    let mut total_cap_rotation_exits_emitted = 0_u64;
     let mut total_toxicity_blocked_entries = 0_u64;
     let mut unhedged_terminal_residual_symbols = 0_usize;
     let mut portfolio_realized_pnl_usd = 0.0_f64;
@@ -199,6 +209,9 @@ pub(super) fn finalize_portfolio_report(
         total_rate_limit_blocked_entries += rep.rate_limit_blocked_entries;
         total_portfolio_notional_blocked_entries += stats.portfolio_notional_blocked_entries;
         total_portfolio_downsized_entries += stats.portfolio_downsized_entries;
+        total_imminent_funding_exits_emitted += rep.imminent_funding_exits_emitted;
+        total_imminent_funding_passive_preempts += rep.imminent_funding_passive_preempts;
+        total_cap_rotation_exits_emitted += rep.cap_rotation_exits_emitted;
         total_toxicity_blocked_entries += rep.toxicity_blocked_entries;
         if (rep.terminal_inv_primary + rep.terminal_inv_hedge).abs() > 1e-9 {
             unhedged_terminal_residual_symbols += 1;
@@ -268,6 +281,9 @@ pub(super) fn finalize_portfolio_report(
         flat_ranking_blocked_entries,
         venue_cap_blocked_entries,
         total_portfolio_downsized_entries,
+        total_imminent_funding_exits_emitted,
+        total_imminent_funding_passive_preempts,
+        total_cap_rotation_exits_emitted,
         min_venue_equity_usd,
         terminal_venue_equity_usd,
         symbols: symbol_results,
@@ -727,6 +743,13 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             track02_hybrid_hedge_plans: self.engine.counters.track02_hybrid_hedge_plans,
             track02_carry_holds: self.engine.counters.track02_carry_holds,
             track02_carry_urgent_flattens: self.engine.counters.track02_carry_urgent_flattens,
+            imminent_funding_exits_emitted: self
+                .engine
+                .core()
+                .counters
+                .imminent_funding_exits_emitted,
+            imminent_funding_passive_preempts: self.st.imminent_funding_passive_preempts,
+            cap_rotation_exits_emitted: self.engine.core().counters.cap_rotation_exits_emitted,
             funding_evidence_complete: Some(self.funding_tracker.evidence_complete()),
             funding_attribution: self
                 .funding_tracker

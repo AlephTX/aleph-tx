@@ -32,9 +32,13 @@ pub(super) struct FastEntryScore {
     pub(super) actionable: bool,
     /// Executable L2 crossing-VWAP net entry edge (bps, after 4-leg taker fees & spread surcharge).
     pub(super) net_edge_bp: f64,
+    /// Executable one-side clip notional (`USD`) corresponding to `net_edge_bp`.
+    pub(super) executable_notional_usd: f64,
+    /// Exact shared-grid minimum executable one-side notional (`USD`).
+    pub(super) min_executable_notional_usd: f64,
 }
 
-fn book_l2_order_valid(book: &NormalizedLegBook) -> bool {
+pub(super) fn book_l2_order_valid(book: &NormalizedLegBook) -> bool {
     let mut prev_bid: Option<Decimal> = None;
     for &(px, sz) in &book.bids {
         if px <= Decimal::ZERO || sz <= Decimal::ZERO {
@@ -353,9 +357,22 @@ where
                 24.0,
             );
             if adj_edge_bp.is_finite() {
+                let exec_usd = plan_qty
+                    .checked_mul(p_touch.max(p_lim).max(h_touch.max(h_lim)))
+                    .and_then(|v| v.to_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(cap_limit_usd);
+                let min_exec_usd = constraints
+                    .min_executable_paired_entry_notional_usd(
+                        &eval_p, &h_book, dir_buy, p_lim, h_lim, None, None,
+                    )
+                    .unwrap_or(exec_usd)
+                    .min(exec_usd);
                 dir_score = Some(FastEntryScore {
                     actionable: carry_ok,
                     net_edge_bp: adj_edge_bp,
+                    executable_notional_usd: exec_usd,
+                    min_executable_notional_usd: min_exec_usd,
                 });
             }
         }
@@ -397,9 +414,16 @@ where
                     24.0,
                 );
                 if adj_edge_bp.is_finite() {
+                    let exec_usd = clip_qty
+                        .checked_mul(p_touch.max(p_lim).max(h_touch.max(h_lim)))
+                        .and_then(|v| v.to_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(cap_limit_usd);
                     dir_score = Some(FastEntryScore {
                         actionable: false,
                         net_edge_bp: adj_edge_bp,
+                        executable_notional_usd: exec_usd,
+                        min_executable_notional_usd: exec_usd,
                     });
                 }
             }
@@ -518,7 +542,12 @@ where
     }
     let cfg = coord.config();
     let (headroom_cap_usd, rank_mode, eff_imr, carry_cfg) = if let Some(b) = budget {
-        if portfolio_loss_blocked || b.slot_retry_after_ms.get(idx).copied().unwrap_or(0) > now_ms {
+        if portfolio_loss_blocked
+            || b.slot_retry_after_ms.get(idx).copied().unwrap_or(0) > now_ms
+            || b.rotation_reentry_until_ms
+                .and_then(|s| s.get(idx).copied())
+                .is_some_and(|until| now_ms < until)
+        {
             return None;
         }
         let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
@@ -568,6 +597,7 @@ where
             notional_cap_basis: b.notional_cap_basis,
             flat_ranking_mode: b.flat_ranking_mode,
             funding_carry_ranking: b.funding_carry_ranking,
+            ..PortfolioLoopPolicy::default()
         };
         let cap = match b.telemetry.resolve_entry_budget_with_policy_and_deductions(
             siblings,

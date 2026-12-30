@@ -40,6 +40,7 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) last_mid_eq_delta_by_leg: (f64, f64),
     pub(super) entry_inputs_fresh: bool,
     pub(super) decision_feed_override: Option<(Option<Decimal>, Option<FundingClockSample>)>,
+    pub(super) pending_rotation_exit_override: Option<(f64, bool)>,
     pub(super) funding_tracker: FundingTimelineTracker,
     pub(super) episodes: Option<same_kernel_episodes::EpisodeRecorder>,
     pub(super) cycles: Option<same_kernel_cycles::CycleRecorder>,
@@ -140,6 +141,7 @@ impl<'a> SameKernelSession<'a> {
             last_mid_eq_delta_by_leg: (0.0, 0.0),
             entry_inputs_fresh: true,
             decision_feed_override: None,
+            pending_rotation_exit_override: None,
             funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions).with_episode_cash(
                 cfg.execution_latency.episode_ledger || cfg.execution_latency.cycle_ledger,
             ),

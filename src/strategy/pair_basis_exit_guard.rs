@@ -102,7 +102,7 @@ pub(in crate::strategy::pair_basis) fn classify_pair_plan_reason(
     resolved: Option<(Decimal, Decimal, bool)>,
     reduce_only: bool,
     timed_out: bool,
-    force_ioc_imminent: bool,
+    force_ioc_reason: Option<&'static str>,
     passive_wait_ms: u64,
     passive_eligible: bool,
     use_passive_first_leg: bool,
@@ -118,8 +118,8 @@ pub(in crate::strategy::pair_basis) fn classify_pair_plan_reason(
         "entry"
     } else if timed_out {
         "timeout"
-    } else if force_ioc_imminent {
-        "imminent_funding_ioc"
+    } else if let Some(reason) = force_ioc_reason {
+        reason
     } else if passive_wait_ms == 0 {
         "passive_disabled"
     } else if !passive_eligible {
@@ -155,6 +155,9 @@ pub(in super::super::super) struct ExitDispatchPlan {
 /// Zero-I/O pre-dispatch gate attached exclusively to voluntary (`!timed_out`) paired exits.
 pub(in super::super::super) struct ExitGuard<'a, 's> {
     pub(in super::super::super) decision_now_ms: u64,
+    /// Sample-clock baseline (`decision.now_ms`) used to detect genuine wall-clock regressions
+    /// without false-tripping when `fetch_floor_ms` advanced monotonically during book fetch.
+    pub(in super::super::super) sample_decision_now_ms: u64,
     pub(in super::super::super) sample: Option<&'a mut Sample<'s>>,
     pub(in super::super::super) raw_primary: &'a NormalizedLegBook,
     pub(in super::super::super) primary: &'a NormalizedLegBook,
@@ -297,19 +300,23 @@ impl ExitGuard<'_, '_> {
         hedge_port: &dyn VenuePort,
     ) -> Result<(), Blocked> {
         let core = core_engine.config();
-        let (now_ms, live_fx_opt) = if let Some(sample_fn) = self.sample.as_deref_mut() {
+        let (raw_now_ms, live_fx_opt) = if let Some(sample_fn) = self.sample.as_deref_mut() {
             let cur = sample_fn(audit);
             (cur.now_ms, cur.fx)
         } else {
             (self.decision_now_ms, *self.out_decision_fx)
         };
+        if raw_now_ms < self.sample_decision_now_ms {
+            return Err(Blocked {
+                reason: "exit_clock_regressed".to_owned(),
+                now_ms: raw_now_ms,
+            });
+        }
+        let now_ms = raw_now_ms.max(self.decision_now_ms);
         let deny = |reason: &str| Blocked {
             reason: reason.to_owned(),
             now_ms,
         };
-        if now_ms < self.decision_now_ms {
-            return Err(deny("exit_clock_regressed"));
-        }
 
         // 1. Live cross-stablecoin FX check (fresh valid depeg allowed; untrusted/parity_fallback
         //    holds fail-closed on voluntary exits).
@@ -498,6 +505,33 @@ pub(in crate::strategy::pair_basis) fn ports_imminent_passive_preempt<
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub(crate) fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>) {
+        self.pending_rotation_exit_override = ov;
+    }
+
+    pub(in crate::strategy::pair_basis) fn core_voluntary_force_ioc_reason(
+        &self,
+        reduce_only: bool,
+        timed_out: bool,
+    ) -> Option<&'static str> {
+        (reduce_only && !timed_out && self.core.last_exit_forces_ioc()).then_some(
+            if self.core.last_exit_cap_rotation() {
+                "cap_rotation_ioc"
+            } else {
+                "imminent_funding_ioc"
+            },
+        )
+    }
+
+    pub(in crate::strategy::pair_basis) fn record_voluntary_exit_override_metrics(&mut self) {
+        if self.core.last_exit_imminent_funding() {
+            self.metrics.imminent_funding_exits_emitted += 1;
+        }
+        if self.core.last_exit_cap_rotation() {
+            self.metrics.cap_rotation_exits_emitted += 1;
+        }
+    }
+
     pub(in crate::strategy::pair_basis) fn maybe_preempt_resting_passive_for_imminent_funding(
         &mut self,
         now_ms: u64,
@@ -531,7 +565,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             now_ms,
             None,
         ) {
-            pending.preempted_for_imminent_funding = true;
+            if !pending.preempted_for_imminent_funding {
+                pending.preempted_for_imminent_funding = true;
+                self.metrics.imminent_funding_passive_preempts += 1;
+            }
             return Some("alo_imminent_funding_ioc");
         }
         None

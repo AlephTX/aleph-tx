@@ -1,0 +1,618 @@
+//! Live & shadow saturated-cap open-position opportunity-cost rotation controller
+//! (`Milestone 22A`) plus shared portfolio sleep/passive-wake utilities.
+
+use super::budget::{slot_effective_imr, uses_per_leg_venue_open};
+use super::ranking::{book_l2_order_valid, estimate_fast_net_entry_edge_bp_with_policy};
+use super::{PortfolioTelemetry, SiblingBudgetSnapshot};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
+use crate::runtime::app_harness::ShutdownLatch;
+use crate::runtime::pair_basis_portfolio::config::{
+    PortfolioFlatRankingMode, PortfolioNotionalCapBasis,
+};
+use crate::runtime::pair_basis_portfolio::{PortfolioLoopPolicy, PortfolioRiskCaps};
+use crate::runtime::venue_port::VenuePort;
+use crate::strategy::basis_core::quantize_shared_step_qty;
+use crate::strategy::basis_funding_ranking::{
+    evaluate_imminent_adverse_funding_exit, funding_carry_adjustment_bps,
+};
+use crate::strategy::basis_rotation::{
+    RotationChallengerCandidate, RotationDecision, RotationIncumbentCandidate,
+    evaluate_incumbent_close_edges, select_cap_rotation,
+};
+use crate::strategy::pair_basis::{
+    EntryGateDecision, FxQuote, PairBasisCoordinator, effective_equity_after_reserve,
+    scale_book_prices_sided,
+};
+use rust_decimal::Decimal;
+use std::time::{Duration, Instant};
+
+/// Bound total sleep by a monotonic checkpoint even if individual timers wake late.
+pub(in crate::runtime::pair_basis_portfolio) async fn sleep_interruptible(
+    shutdown: &ShutdownLatch,
+    duration: Duration,
+) {
+    let start = tokio::time::Instant::now();
+    while !shutdown.is_triggered() {
+        let rem = duration.saturating_sub(start.elapsed());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
+    }
+}
+
+pub(in crate::runtime::pair_basis_portfolio) fn next_passive_wake_at<P: VenuePort, H: VenuePort>(
+    coords: &[PairBasisCoordinator<P, H>],
+) -> Option<Instant> {
+    coords
+        .iter()
+        .filter_map(PairBasisCoordinator::next_passive_wake_at)
+        .min()
+}
+
+/// Stateful per-portfolio rotation cooldown & rotated-incumbent re-entry churn guard.
+pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRotationState {
+    last_rotation_ms: Option<u64>,
+    reentry_blocked_until_ms: Vec<u64>,
+}
+
+struct IncumbentMeta {
+    slot_idx: usize,
+    pair_id: String,
+    p_venue: &'static str,
+    h_venue: &'static str,
+    open_notional_usd: f64,
+}
+
+struct ChallengerMeta {
+    slot_idx: usize,
+    p_venue: &'static str,
+    h_venue: &'static str,
+    clip_usd: f64,
+    min_entry_usd: f64,
+    eff_imr: f64,
+    siblings: SiblingBudgetSnapshot,
+    slot_val: crate::strategy::pair_basis::SlotValuation,
+    venue_deductions: (f64, f64),
+}
+
+impl PortfolioRotationState {
+    pub(in crate::runtime::pair_basis_portfolio) fn new(slot_count: usize) -> Self {
+        Self {
+            last_rotation_ms: None,
+            reentry_blocked_until_ms: vec![0; slot_count],
+        }
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn reentry_blocked_until_ms(&self) -> &[u64] {
+        &self.reentry_blocked_until_ms
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn is_reentry_blocked(
+        &self,
+        slot_idx: usize,
+        now_ms: u64,
+    ) -> bool {
+        self.reentry_blocked_until_ms
+            .get(slot_idx)
+            .is_some_and(|&until| now_ms < until)
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn record_rotation(
+        &mut self,
+        incumbent_idx: usize,
+        now_ms: u64,
+        cooldown_ms: u64,
+    ) {
+        self.last_rotation_ms = Some(now_ms);
+        if let Some(slot) = self.reentry_blocked_until_ms.get_mut(incumbent_idx) {
+            *slot = (*slot).max(now_ms.saturating_add(cooldown_ms));
+        }
+    }
+
+    /// Evaluate whether an open balanced incumbent should proactively rotate out on this tick
+    /// to unlock a currently cap-blocked actionable flat challenger.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn plan_tick<P, H, F>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) -> Option<RotationDecision>
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    {
+        let rot_cfg = policy.cap_rotation;
+        if !rot_cfg.enabled || coords.len() < 2 {
+            return None;
+        }
+        if let Some(prev) = self.last_rotation_ms
+            && now_ms < prev.saturating_add(rot_cfg.cooldown_ms)
+        {
+            return None;
+        }
+        let eff_eq = effective_equity_after_reserve(
+            telemetry.total_equity_usd(),
+            telemetry.portfolio_equity_deduction_usd(coords),
+        );
+        if daily_loss.would_breach(eff_eq, utc_day_from_ms(now_ms)) {
+            return None;
+        }
+        if coords.iter().any(|c| {
+            c.has_pending_position_confirmation()
+                || c.confirmed_unplanned_residual_since_ms().is_some()
+        }) {
+            return None;
+        }
+
+        let mut incumbents = Vec::new();
+        let mut inc_meta = Vec::new();
+        for (idx, coord) in coords.iter().enumerate() {
+            if !coord.has_open_position()
+                || coord.is_halted()
+                || coord.has_active_passive_exit()
+                || coord.core().in_flight()
+                || slot_retry_after_ms.get(idx).copied().unwrap_or(0) > now_ms
+            {
+                continue;
+            }
+            let cfg = coord.config();
+            let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+            if telemetry.venue_in_cooldown(p_venue, now_ms)
+                || telemetry.venue_in_cooldown(h_venue, now_ms)
+            {
+                continue;
+            }
+            let inv_p = coord.core().inv_primary();
+            let inv_h = coord.core().inv_hedge();
+            let dust = cfg.primary.step_size.min(cfg.hedge.step_size) * Decimal::new(5, 1);
+            if inv_p.abs() <= dust || (inv_p + inv_h).abs() > dust {
+                continue;
+            }
+            let Some(open_ms) = coord.core().entry_open_ms() else {
+                continue;
+            };
+            if now_ms < open_ms || now_ms - open_ms < rot_cfg.min_hold_dwell_ms {
+                continue;
+            }
+            let open_notional_usd = coord.open_notional_usd();
+            if !open_notional_usd.is_finite()
+                || open_notional_usd <= 0.0
+                || !coord
+                    .open_valuation_valid_window()
+                    .is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi)
+            {
+                continue;
+            }
+            if !(coord.primary_port().has_fast_book_feed()
+                && coord.hedge_port().has_fast_book_feed())
+            {
+                continue;
+            }
+            let Some(p_book) = coord.primary_port().try_read_fast_book(now_ms) else {
+                continue;
+            };
+            let Some(h_book) = coord.hedge_port().try_read_fast_book(now_ms) else {
+                continue;
+            };
+            let core_cfg = coord.core().config();
+            if core_cfg.book_problem(now_ms, &p_book, &h_book).is_some()
+                || !book_l2_order_valid(&p_book)
+                || !book_l2_order_valid(&h_book)
+                || !coord
+                    .core()
+                    .entry_refresh_ready(p_book.receipt_ms, h_book.receipt_ms)
+            {
+                continue;
+            }
+            let audit = coord.audit();
+            let eval_p = if audit.requires_cross_stablecoin_peg {
+                let fx = fx_provider(&audit.primary_settlement, &audit.hedge_settlement, now_ms);
+                let Ok(resolved) = cfg.resolve_fx(true, fx, now_ms) else {
+                    continue;
+                };
+                if resolved.parity_fallback {
+                    continue;
+                }
+                let Ok(scaled) = scale_book_prices_sided(&p_book, resolved.scales) else {
+                    continue;
+                };
+                if core_cfg.book_problem(now_ms, &scaled, &h_book).is_some() {
+                    continue;
+                }
+                scaled
+            } else {
+                p_book
+            };
+            let Ok(close_qty) = quantize_shared_step_qty(
+                inv_p.abs().min(inv_h.abs()),
+                cfg.primary.step_size,
+                cfg.hedge.step_size,
+            ) else {
+                continue;
+            };
+            if close_qty <= dust {
+                continue;
+            }
+            let pos_sign: i8 = if inv_p > Decimal::ZERO { 1 } else { -1 };
+            let Some((close_l1_edge_bp, close_l2_vwap_edge_bp)) = evaluate_incumbent_close_edges(
+                &eval_p,
+                &h_book,
+                pos_sign,
+                close_qty,
+                cfg.slippage_bps,
+            ) else {
+                continue;
+            };
+            let funding_clock = if cfg.market_meta.funding_settlement.enabled
+                || policy.funding_carry_ranking.enabled
+            {
+                coord.venue_funding_sample(now_ms)
+            } else {
+                None
+            };
+            let eff_band_exit_bp = coord.effective_exit_bp(now_ms);
+            let funding_exit_adj_bp =
+                crate::strategy::pair_basis::market_meta::funding_exit_adjustment_bps(
+                    &cfg.market_meta.funding_settlement,
+                    funding_clock,
+                    pos_sign,
+                );
+            let eff_voluntary_exit_bp = evaluate_imminent_adverse_funding_exit(
+                &cfg.market_meta.funding_settlement,
+                funding_clock,
+                now_ms,
+                pos_sign,
+                eff_band_exit_bp,
+                eff_band_exit_bp + funding_exit_adj_bp,
+            )
+            .eff_exit_bp;
+            let incumbent_carry_bps = if policy.funding_carry_ranking.enabled {
+                funding_carry_adjustment_bps(
+                    &policy.funding_carry_ranking,
+                    funding_clock,
+                    now_ms,
+                    pos_sign > 0,
+                    24.0,
+                )
+            } else {
+                0.0
+            };
+            incumbents.push(RotationIncumbentCandidate {
+                slot_idx: idx,
+                open_notional_usd,
+                hold_ms: now_ms - open_ms,
+                eff_voluntary_exit_bp,
+                close_l1_edge_bp,
+                close_l2_vwap_edge_bp,
+                incumbent_carry_bps,
+            });
+            inc_meta.push(IncumbentMeta {
+                slot_idx: idx,
+                pair_id: cfg.pair_id.clone(),
+                p_venue,
+                h_venue,
+                open_notional_usd,
+            });
+        }
+        if incumbents.is_empty() {
+            return None;
+        }
+
+        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let mut challengers = Vec::new();
+        let mut chal_meta = Vec::new();
+        for (idx, coord) in coords.iter().enumerate() {
+            if coord.has_open_position()
+                || coord.is_halted()
+                || coord.entry_cooldown_active(now_ms)
+                || self.is_reentry_blocked(idx, now_ms)
+                || slot_retry_after_ms.get(idx).copied().unwrap_or(0) > now_ms
+                || coord
+                    .incomplete_cash_or_reserve_entry_block(now_ms, None)
+                    .is_some()
+            {
+                continue;
+            }
+            let cfg = coord.config();
+            let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+            if telemetry.venue_in_cooldown(p_venue, now_ms)
+                || telemetry.venue_in_cooldown(h_venue, now_ms)
+            {
+                continue;
+            }
+            let siblings =
+                SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
+            let slot_val = coord.slot_valuation();
+            let min_entry_usd = cfg
+                .primary
+                .min_order_notional_usd
+                .max(cfg.hedge.min_order_notional_usd);
+            let eff_imr = slot_effective_imr(
+                cfg,
+                caps.max_venue_leverage,
+                policy.flat_ranking_mode,
+                now_ms,
+            );
+            let venue_deductions =
+                telemetry.venue_equity_deductions_for_pair(coords, p_venue, h_venue);
+            let cur_dec = telemetry.resolve_entry_budget_with_policy_and_deductions(
+                siblings,
+                slot_val,
+                now_ms,
+                cfg.clip_usd,
+                min_entry_usd,
+                (p_venue, h_venue),
+                (0.0, 0.0),
+                venue_deductions,
+                caps,
+                policy,
+                Some(eff_imr),
+            );
+            // Rotation ONLY triggers for challengers strictly blocked by portfolio/venue caps.
+            if !matches!(cur_dec, EntryGateDecision::Block("portfolio_notional_cap")) {
+                continue;
+            }
+            let meta = ChallengerMeta {
+                slot_idx: idx,
+                p_venue,
+                h_venue,
+                clip_usd: cfg.clip_usd,
+                min_entry_usd,
+                eff_imr,
+                siblings,
+                slot_val,
+                venue_deductions,
+            };
+            let max_unlocked = inc_meta
+                .iter()
+                .filter_map(|inc| {
+                    telemetry.unlocked_cap_without_incumbent(inc, &meta, now_ms, caps, policy)
+                })
+                .fold(0.0_f64, f64::max);
+            if max_unlocked <= 0.0 {
+                continue;
+            }
+            let Some(score) = estimate_fast_net_entry_edge_bp_with_policy(
+                coord,
+                now_ms,
+                fx_provider,
+                Some(max_unlocked + 1e-6),
+                policy.funding_carry_ranking,
+            ) else {
+                continue;
+            };
+            if !score.actionable || !score.net_edge_bp.is_finite() || score.net_edge_bp <= 0.0 {
+                continue;
+            }
+            challengers.push(RotationChallengerCandidate {
+                slot_idx: idx,
+                net_edge_bp: score.net_edge_bp,
+                expected_exit_bp_floor: cfg.exit_bp.min(0.0),
+                requested_notional_usd: score.executable_notional_usd,
+                min_executable_notional_usd: score.min_executable_notional_usd.max(min_entry_usd),
+            });
+            chal_meta.push(meta);
+        }
+        if challengers.is_empty() {
+            return None;
+        }
+
+        select_cap_rotation(
+            &rot_cfg,
+            now_ms,
+            self.last_rotation_ms,
+            &incumbents,
+            &challengers,
+            |inc_slot, chal_slot| {
+                let inc = inc_meta.iter().find(|m| m.slot_idx == inc_slot)?;
+                let chal = chal_meta.iter().find(|m| m.slot_idx == chal_slot)?;
+                telemetry.unlocked_cap_without_incumbent(inc, chal, now_ms, caps, policy)
+            },
+        )
+    }
+}
+
+impl PortfolioTelemetry {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn maybe_rerank_live_tail_with_rotation<
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    >(
+        &self,
+        pass: &super::SlotPass,
+        tail: &mut [usize],
+        coords: &[PairBasisCoordinator<P, H>],
+        idx: usize,
+        before_sib: super::SlotSiblingState,
+        should_rerank: bool,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        rotation_reentry_until_ms: &[u64],
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) {
+        if tail.is_empty() {
+            return;
+        }
+        if should_rerank
+            || super::SlotSiblingState::capture(&coords[idx]).changed_since(before_sib, now_ms)
+        {
+            let mut nb = self.ranking_budget_with_policy(
+                coords,
+                daily_loss,
+                caps,
+                policy,
+                slot_retry_after_ms,
+                None,
+            );
+            nb.rotation_reentry_until_ms = Some(rotation_reentry_until_ms);
+            pass.rerank_tail_with_budget(tail, coords, now_ms, fx_provider, Some(nb));
+        }
+    }
+
+    fn slot_booked_intra_margin(&self, pair_id: &str, venue: &'static str) -> f64 {
+        self.slot_intra_margin_consumed
+            .get(&(pair_id.to_owned(), venue))
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn venue_headroom_with_released_margin(
+        &self,
+        venue: &'static str,
+        venue_open_notional_usd: f64,
+        released_margin_usd: f64,
+        venue_equity_deduction_usd: f64,
+        max_venue_margin_util: f64,
+        max_venue_leverage: f64,
+        margin_cap_imr: Option<(f64, f64)>,
+    ) -> Option<f64> {
+        let &(equity, avail) = self.venue_accounts.get(venue)?;
+        if !equity.is_finite()
+            || equity <= 0.0
+            || !avail.is_finite()
+            || !venue_equity_deduction_usd.is_finite()
+            || venue_equity_deduction_usd < 0.0
+            || !venue_open_notional_usd.is_finite()
+            || venue_open_notional_usd < 0.0
+            || !max_venue_margin_util.is_finite()
+            || !max_venue_leverage.is_finite()
+            || max_venue_leverage <= 0.0
+        {
+            return None;
+        }
+        let eff_equity = (equity - venue_equity_deduction_usd).max(0.0);
+        if eff_equity <= 0.0 {
+            return None;
+        }
+        let cur_intra = self
+            .venue_intra_margin_consumed
+            .get(venue)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let eff_intra = (cur_intra - released_margin_usd.max(0.0)).max(0.0);
+        let eff_avail = (avail - venue_equity_deduction_usd - eff_intra).max(0.0);
+        let used_margin = (eff_equity - eff_avail).max(0.0);
+        let util = used_margin / eff_equity;
+        if util >= max_venue_margin_util {
+            return None;
+        }
+        let rem = if let Some((eff_imr, legs_on_venue)) = margin_cap_imr {
+            if !eff_imr.is_finite()
+                || eff_imr <= 0.0
+                || !legs_on_venue.is_finite()
+                || legs_on_venue <= 0.0
+            {
+                return None;
+            }
+            let rem_lev = (eff_equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+                / legs_on_venue;
+            let rem_mgn = (eff_equity * max_venue_margin_util - used_margin).max(0.0)
+                / (legs_on_venue * eff_imr);
+            rem_lev.min(rem_mgn)
+        } else {
+            (eff_equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+        };
+        rem.is_finite().then_some(rem)
+    }
+
+    fn unlocked_cap_without_incumbent(
+        &self,
+        inc: &IncumbentMeta,
+        chal: &ChallengerMeta,
+        now_ms: u64,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+    ) -> Option<f64> {
+        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let mut adj_sib = chal.siblings;
+        adj_sib.agg_notional = (adj_sib.agg_notional - inc.open_notional_usd).max(0.0);
+        if per_leg {
+            if inc.p_venue == chal.p_venue {
+                adj_sib.primary_venue_open =
+                    (adj_sib.primary_venue_open - inc.open_notional_usd).max(0.0);
+            }
+            if inc.h_venue == chal.p_venue {
+                adj_sib.primary_venue_open =
+                    (adj_sib.primary_venue_open - inc.open_notional_usd).max(0.0);
+            }
+            if inc.p_venue == chal.h_venue {
+                adj_sib.hedge_venue_open =
+                    (adj_sib.hedge_venue_open - inc.open_notional_usd).max(0.0);
+            }
+            if inc.h_venue == chal.h_venue {
+                adj_sib.hedge_venue_open =
+                    (adj_sib.hedge_venue_open - inc.open_notional_usd).max(0.0);
+            }
+        } else {
+            if inc.p_venue == chal.p_venue || inc.h_venue == chal.p_venue {
+                adj_sib.primary_venue_open =
+                    (adj_sib.primary_venue_open - inc.open_notional_usd).max(0.0);
+            }
+            if inc.p_venue == chal.h_venue || inc.h_venue == chal.h_venue {
+                adj_sib.hedge_venue_open =
+                    (adj_sib.hedge_venue_open - inc.open_notional_usd).max(0.0);
+            }
+        }
+        let (window, total_open, p_open, h_open) =
+            adj_sib.with_slot_mode(chal.slot_val, per_leg && chal.p_venue == chal.h_venue);
+        if now_ms == 0 || !window.is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi) {
+            return None;
+        }
+        let scale = match policy.notional_cap_basis {
+            PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
+            PortfolioNotionalCapBasis::TwoLegGross => 2.0,
+        };
+        let port_rem = (caps.portfolio_max_notional_usd / scale - total_open).max(0.0);
+        if !port_rem.is_finite() || port_rem <= 1e-9 || port_rem + 1e-6 < chal.min_entry_usd {
+            return None;
+        }
+        let margin_cap = match policy.flat_ranking_mode {
+            PortfolioFlatRankingMode::NetEdgeBps => None,
+            PortfolioFlatRankingMode::MarginEfficiency { .. } => {
+                let legs = if chal.p_venue == chal.h_venue {
+                    2.0
+                } else {
+                    1.0
+                };
+                Some((chal.eff_imr, legs))
+            }
+        };
+        let rel_p = self.slot_booked_intra_margin(&inc.pair_id, chal.p_venue);
+        let rel_h = self.slot_booked_intra_margin(&inc.pair_id, chal.h_venue);
+        let p_rem = self.venue_headroom_with_released_margin(
+            chal.p_venue,
+            p_open,
+            rel_p,
+            chal.venue_deductions.0,
+            caps.max_venue_margin_util,
+            caps.max_venue_leverage,
+            margin_cap,
+        )?;
+        let h_rem = self.venue_headroom_with_released_margin(
+            chal.h_venue,
+            h_open,
+            rel_h,
+            chal.venue_deductions.1,
+            caps.max_venue_margin_util,
+            caps.max_venue_leverage,
+            margin_cap,
+        )?;
+        let cap = chal.clip_usd.min(port_rem).min(p_rem).min(h_rem);
+        (cap.is_finite() && cap > 1e-9 && cap + 1e-6 >= chal.min_entry_usd).then_some(cap)
+    }
+}

@@ -71,6 +71,7 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) arrival_latency: super::leg2_guard::ArrivalLatencyEwma,
     pub(super) funding_carry_ranking:
         crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
+    pub(super) pending_rotation_exit_override: Option<(f64, bool)>,
     pub(super) metrics: PairBasisMetrics,
 }
 
@@ -213,6 +214,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker::default(),
             arrival_latency: super::leg2_guard::ArrivalLatencyEwma::default(),
             funding_carry_ranking: Default::default(),
+            pending_rotation_exit_override: None,
             metrics: PairBasisMetrics::with_initial_equity(initial_equity_usd),
         })
     }
@@ -562,6 +564,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 hedge_valuation_floor_px: floor_px,
                 corrupt_fx_fallback,
                 block_voluntary_exit: fx_parity_fallback,
+                rotation_exit_override: self.pending_rotation_exit_override,
                 ..BasisMarketContext::default()
             },
         );
@@ -693,7 +696,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         &eval_primary,
                         &hedge_book,
                         admission,
-                        now_ms,
+                        (now_ms, decision.now_ms),
                         decision.regime,
                         clock,
                         entry_guard,
@@ -743,6 +746,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.route
                     .end_deferral(now_ms, &self.cfg.pair_id, "exit_signal");
                 self.metrics.signals_exit += 1;
+                self.record_voluntary_exit_override_metrics();
                 let unscale_fb = eval_scale != action_scale;
                 let (exit_scales, exit_eval) = if unscale_fb {
                     (FxScaleTriple::PARITY, &raw_primary)
@@ -767,7 +771,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         exit_eval,
                         &hedge_book,
                         admission,
-                        now_ms,
+                        (now_ms, decision.now_ms),
                         decision.regime,
                         clock,
                         None,

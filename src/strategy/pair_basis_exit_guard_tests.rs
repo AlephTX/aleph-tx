@@ -765,6 +765,7 @@ async fn m10_steady_state_tick2_dust_stub_ioc_and_l2_voluntary_clipping_end_to_e
     let (mut out_scale, mut out_fx) = (Decimal::ONE, None);
     let mut gate = ExitGuard {
         decision_now_ms: t0 + 300,
+        sample_decision_now_ms: t0 + 300,
         sample: None,
         raw_primary: &p_steady,
         primary: &p_steady,

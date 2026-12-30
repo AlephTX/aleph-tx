@@ -107,6 +107,7 @@ pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRankingBudget<'a> {
     pub(in crate::runtime::pair_basis_portfolio) flat_ranking_mode: PortfolioFlatRankingMode,
     pub(in crate::runtime::pair_basis_portfolio) funding_carry_ranking: FundingCarryRankingConfig,
     pub(in crate::runtime::pair_basis_portfolio) slot_retry_after_ms: &'a [u64],
+    pub(in crate::runtime::pair_basis_portfolio) rotation_reentry_until_ms: Option<&'a [u64]>,
     pub(in crate::runtime::pair_basis_portfolio) portfolio_unpriced_reserve_usd: f64,
     pub(in crate::runtime::pair_basis_portfolio) virtual_overlay: Option<VirtualSweepOverlay<'a>>,
 }
@@ -130,7 +131,8 @@ pub(in crate::runtime::pair_basis_portfolio) fn validate_caps_and_policy(
         "max_venue_leverage must be finite and > 0"
     );
     policy.flat_ranking_mode.validate()?;
-    policy.funding_carry_ranking.validate()
+    policy.funding_carry_ranking.validate()?;
+    policy.cap_rotation.validate()
 }
 
 /// Effective per-slot initial margin ratio from copied config fields (zero borrow across `gate`).
@@ -612,6 +614,7 @@ impl PortfolioTelemetry {
             flat_ranking_mode: policy.flat_ranking_mode,
             funding_carry_ranking: policy.funding_carry_ranking,
             slot_retry_after_ms,
+            rotation_reentry_until_ms: None,
             portfolio_unpriced_reserve_usd,
             virtual_overlay,
         }
@@ -753,44 +756,6 @@ impl PortfolioTelemetry {
     ) {
         for coord in coords {
             self.maybe_clear_slot_unpriced_reserve(coord);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::pair_basis_portfolio) fn maybe_rerank_live_tail<
-        P: VenuePort,
-        H: VenuePort,
-        F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote>,
-    >(
-        &self,
-        pass: &super::SlotPass,
-        tail: &mut [usize],
-        coords: &[PairBasisCoordinator<P, H>],
-        idx: usize,
-        before_sib: SlotSiblingState,
-        should_rerank: bool,
-        daily_loss: &DailyLossGuard,
-        caps: PortfolioRiskCaps,
-        policy: PortfolioLoopPolicy,
-        slot_retry_after_ms: &[u64],
-        now_ms: u64,
-        fx_provider: &mut F,
-    ) {
-        if tail.is_empty() {
-            return;
-        }
-        if should_rerank
-            || SlotSiblingState::capture(&coords[idx]).changed_since(before_sib, now_ms)
-        {
-            let nb = self.ranking_budget_with_policy(
-                coords,
-                daily_loss,
-                caps,
-                policy,
-                slot_retry_after_ms,
-                None,
-            );
-            pass.rerank_tail_with_budget(tail, coords, now_ms, fx_provider, Some(nb));
         }
     }
 }

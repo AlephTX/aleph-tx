@@ -284,6 +284,13 @@ fn sibling_alloc_eligible<'a>(
     same_kernel_portfolio::ReplayCompetitorState,
     Option<crate::strategy::pair_basis::FxScaleTriple>,
 )> {
+    if ctx
+        .sym_rotation_reentry_until_ms
+        .get(i)
+        .is_some_and(|&until| ctx.frame.now_ms < until)
+    {
+        return None;
+    }
     let (vp, vh) = observed_frames[i].as_ref()?;
     if ctx
         .sym_last_declined_books

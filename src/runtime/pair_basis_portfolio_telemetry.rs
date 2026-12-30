@@ -7,6 +7,7 @@
 //! the trading hot path.
 
 use crate::daily_loss::DailyLossSnapshot;
+#[cfg(test)]
 use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::venue_port::{VenueAccountState, VenuePort};
 pub(super) use crate::runtime::venue_port::{
@@ -27,26 +28,17 @@ mod cash;
 mod consumption;
 #[path = "pair_basis_portfolio_ranking.rs"]
 mod ranking;
+#[path = "pair_basis_portfolio_rotation.rs"]
+pub(super) mod rotation;
 pub(super) use budget::{
     PortfolioRankingBudget, SlotSiblingState, VirtualSweepOverlay,
     observe_portfolio_funding_settlements, slot_effective_imr, slot_effective_imr_raw,
     uses_per_leg_venue_open, validate_caps_and_policy,
 };
+pub(super) use rotation::{PortfolioRotationState, next_passive_wake_at, sleep_interruptible};
 
 const TELEMETRY_TARGET: &str = module_path!();
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Bound total sleep by a monotonic checkpoint even if individual timers wake late.
-pub(super) async fn sleep_interruptible(shutdown: &ShutdownLatch, duration: Duration) {
-    let start = tokio::time::Instant::now();
-    while !shutdown.is_triggered() {
-        let rem = duration.saturating_sub(start.elapsed());
-        if rem.is_zero() {
-            break;
-        }
-        tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
-    }
-}
 
 /// Preserve progress through account sweeps. An interrupted slot gets
 /// one retry behind peers of the same class, never ahead of a residual.
@@ -129,15 +121,6 @@ impl SlotPass {
             });
         }
     }
-}
-
-pub(super) fn next_passive_wake_at<P: VenuePort, H: VenuePort>(
-    coords: &[PairBasisCoordinator<P, H>],
-) -> Option<Instant> {
-    coords
-        .iter()
-        .filter_map(PairBasisCoordinator::next_passive_wake_at)
-        .min()
 }
 
 /// Rank portfolio slots for execution priority on each decision tick (zero extra network calls):
@@ -766,6 +749,9 @@ impl PortfolioTelemetry {
             passive_exit_fills = sum_u64(|m| m.passive_exit_fills),
             passive_exit_ioc_bypasses = sum_u64(|m| m.passive_exit_ioc_bypasses),
             timeout_exit_deferrals = sum_u64(|m| m.timeout_exit_deferrals),
+            imminent_funding_exits = sum_u64(|m| m.imminent_funding_exits_emitted),
+            imminent_funding_passive_preempts = sum_u64(|m| m.imminent_funding_passive_preempts),
+            cap_rotation_exits = sum_u64(|m| m.cap_rotation_exits_emitted),
             total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
             incomplete_cash_cycles = sum_u64(|m| m.incomplete_cash_cycles),
             unpriced_loss_reserve_usd = (unpriced_reserve * 10_000.0).round() / 10_000.0,

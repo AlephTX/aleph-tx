@@ -9,6 +9,21 @@ impl BasisCoreEngine {
     pub fn is_entry_persistence_armed(&self) -> bool {
         self.armed_dir.is_some()
     }
+    pub fn last_eff_exit_bp(&self) -> f64 {
+        self.last_eff_exit_bp
+    }
+    pub fn last_imminent_exit_target_bp(&self) -> Option<f64> {
+        self.last_imminent_exit_target_bp
+    }
+    pub fn last_exit_imminent_funding(&self) -> bool {
+        self.last_exit_imminent_funding
+    }
+    pub fn last_exit_cap_rotation(&self) -> bool {
+        self.last_exit_cap_rotation
+    }
+    pub fn last_exit_forces_ioc(&self) -> bool {
+        self.last_exit_forces_ioc
+    }
 }
 
 struct LegBookErrors {
@@ -495,42 +510,51 @@ impl BasisLegConstraints {
 
 impl BasisCoreEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn qualify_imminent_funding_exit(
-        &self,
+    pub(super) fn record_voluntary_exit_override_flags(
+        &mut self,
         mandatory_exit: bool,
+        eff_exit_bp: f64,
+        pre_rotation_exit_bp: f64,
         imminent_target_bp: Option<f64>,
+        rotation_override: Option<(f64, bool)>,
         close_edge_bp: f64,
         direction_primary_buy: bool,
         books: (&NormalizedLegBook, &NormalizedLegBook),
         limits: (Decimal, Decimal),
         max_close: Decimal,
-    ) -> bool {
-        !mandatory_exit
-            && imminent_target_bp.is_some_and(|t| {
-                close_edge_bp >= t
-                    && super::exit_sizing::l2::pair_crossing_vwap_edge_bps(
-                        books.0,
-                        books.1,
-                        direction_primary_buy,
-                        limits.0,
-                        limits.1,
-                        max_close,
-                    )
-                    .is_some_and(|vwap_bp| vwap_bp >= t)
-            })
-    }
-
-    pub(super) fn record_imminent_funding_exit(
-        &mut self,
-        eff_exit_bp: f64,
-        imminent_target_bp: Option<f64>,
     ) {
-        if let Some(t) = imminent_target_bp {
-            self.last_eff_exit_bp = eff_exit_bp.max(t);
+        if mandatory_exit || (imminent_target_bp.is_none() && rotation_override.is_none()) {
+            return;
         }
-        self.last_exit_imminent_funding = true;
-        self.last_exit_forces_ioc = self.config.funding_settlement.imminent_exit.force_ioc;
-        self.counters.imminent_funding_exits_emitted += 1;
+        let vwap_bp = super::exit_sizing::l2::pair_crossing_vwap_edge_bps(
+            books.0,
+            books.1,
+            direction_primary_buy,
+            limits.0,
+            limits.1,
+            max_close,
+        );
+        if let Some(t) = imminent_target_bp
+            && close_edge_bp >= t
+            && vwap_bp.is_some_and(|v| v >= t)
+        {
+            self.last_eff_exit_bp = eff_exit_bp.max(t);
+            self.last_exit_imminent_funding = true;
+            self.last_exit_forces_ioc = self.config.funding_settlement.imminent_exit.force_ioc;
+            self.counters.imminent_funding_exits_emitted += 1;
+            return;
+        }
+        if let Some((rot_bp, force_ioc)) = rotation_override {
+            let naturally_exiting = close_edge_bp >= pre_rotation_exit_bp
+                && vwap_bp.is_some_and(|v| v >= pre_rotation_exit_bp);
+            if !naturally_exiting && close_edge_bp >= rot_bp && vwap_bp.is_some_and(|v| v >= rot_bp)
+            {
+                self.last_eff_exit_bp = eff_exit_bp.max(rot_bp);
+                self.last_exit_cap_rotation = true;
+                self.last_exit_forces_ioc = force_ioc;
+                self.counters.cap_rotation_exits_emitted += 1;
+            }
+        }
     }
 
     /// Read-only post-trade dual-book refresh readiness check for ordered quotes.

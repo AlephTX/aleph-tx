@@ -201,6 +201,7 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
     observed_funding_clock: &[Option<FundingClockSample>],
     observed_primary_lease_ok: &[bool],
     observed_reference_oracle_px: &[Option<Decimal>],
+    sym_rotation_reentry_until_ms: &[u64],
     vc_view: Option<&VenueCapsView<'_>>,
     mode: ReplayFlatRankingMode,
 ) {
@@ -222,6 +223,12 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
             (1_u8, true, f64::INFINITY, sym_idx)
         } else {
             let score_opt = (|| {
+                if sym_rotation_reentry_until_ms
+                    .get(sym_idx)
+                    .is_some_and(|&until| batch_ms < until)
+                {
+                    return None;
+                }
                 let (vp, vh) = observed_books.get(sym_idx)?.as_ref()?;
                 let eff_reg = if configs[sym_idx].use_dynamic_session_regime {
                     session_regime_at(batch_ms)
@@ -572,7 +579,13 @@ fn resolve_flat_ranked_notional(
     });
 
     for i in 0..n {
-        if i == ctx.sym_idx || ctx.batch_stepped.get(i).copied().unwrap_or(false) {
+        if i == ctx.sym_idx
+            || ctx.batch_stepped.get(i).copied().unwrap_or(false)
+            || ctx
+                .sym_rotation_reentry_until_ms
+                .get(i)
+                .is_some_and(|&until| ctx.frame.now_ms < until)
+        {
             continue;
         }
         let Some((vp, vh)) = ctx.observed_books.get(i).and_then(|o| o.as_ref()) else {

@@ -493,6 +493,13 @@ pub(super) fn evaluate_portfolio_entry_gate(
     ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
     cand: PortfolioEntryCandidate<'_>,
 ) -> PortfolioEntryGateDecision {
+    if ctx
+        .sym_rotation_reentry_until_ms
+        .get(ctx.sym_idx)
+        .is_some_and(|&until| ctx.frame.now_ms < until)
+    {
+        return PortfolioEntryGateDecision::Block;
+    }
     let downsizing = ctx.manifest.allow_remaining_headroom_downsizing;
     let gross_cap = ctx.manifest.portfolio_max_gross_notional_usd;
     let has_venue_caps = ctx.venue_caps.is_some();
@@ -708,3 +715,7 @@ mod m21_tests;
 #[cfg(test)]
 #[path = "basis_replay_m21_r2_tests.rs"]
 mod m21_r2_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_m22_tests.rs"]
+mod m22_tests;

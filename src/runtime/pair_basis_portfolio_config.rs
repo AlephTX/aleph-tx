@@ -3,6 +3,7 @@
 use crate::runtime::venue_port::{LegRole, PairCapabilityAudit, VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::BasisToxicityGuardConfig;
 use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
+use crate::strategy::basis_rotation::CapRotationConfig;
 use crate::strategy::pair_basis::{
     Leg2LiquidityGuardOverride, PairBasisConfig, PassiveExitFeeScaledIocConfig,
 };
@@ -167,6 +168,9 @@ pub struct PairPortfolioConfig {
     /// Optional funding-carry-adjusted flat-slot ranking & imminent settlement demotion (default disabled).
     #[serde(default)]
     pub funding_carry_ranking: FundingCarryRankingConfig,
+    /// Optional saturated-cap open-position opportunity-cost rotation policy (default disabled).
+    #[serde(default, skip_serializing_if = "CapRotationConfig::is_default")]
+    pub cap_rotation: CapRotationConfig,
     /// Optional inverse-volatility + stressed-correlation risk cap plan that strictly tightens
     /// per-slot `clip_usd` / `max_notional_usd` caps at startup via [`crate::strategy::portfolio_risk::allocate_basis_portfolio_caps`].
     #[serde(default)]
@@ -219,6 +223,7 @@ impl PairPortfolioConfig {
         );
         self.flat_ranking_mode.validate()?;
         self.funding_carry_ranking.validate()?;
+        self.cap_rotation.validate()?;
         ensure!(
             !self.pairs.is_empty(),
             "portfolio must define at least 1 pair"

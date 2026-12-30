@@ -122,12 +122,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         eval_primary: &NormalizedLegBook,
         hedge_book: &NormalizedLegBook,
         admission: metrics::BookAdmission,
-        now_ms: u64,
+        decision_ms: (u64, u64),
         regime: SessionRegime,
         clock: &impl Clock,
         mut entry: Option<super::entry::Guard<'a>>,
         mut live_fx_sample: Option<&mut super::entry::Sample<'a>>,
     ) -> Result<PairStepOutcome> {
+        let (now_ms, sample_decision_now_ms) = decision_ms;
         let primary_price_scale = fx_scales.for_primary_side(direction_primary_buy);
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
@@ -326,6 +327,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if use_passive_first_leg && self.cfg.non_blocking_passive_supervision {
             let mut exit_guard = voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
                 decision_now_ms: now_ms,
+                sample_decision_now_ms,
                 sample: live_fx_sample.as_deref_mut(),
                 raw_primary: primary_book,
                 primary: eval_primary,
@@ -417,6 +419,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             if use_passive_first_leg {
                 let pre_dispatch = voluntary_exit_plan.map(|plan| PassivePreDispatch {
                     plan,
+                    sample_decision_now_ms,
                     raw_primary: primary_book,
                     eval_primary,
                     hedge: hedge_book,
@@ -466,6 +469,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 let mut exit_guard = if entry.is_none() {
                     voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
                         decision_now_ms: now_ms,
+                        sample_decision_now_ms,
                         sample: live_fx_sample.as_deref_mut(),
                         raw_primary: primary_book,
                         primary: eval_primary,
@@ -511,10 +515,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 post_fx_sample,
             )
             .await?;
-        if imminent_preempted && matches!(out, PairStepOutcome::Hold { .. }) {
-            return Ok(PairStepOutcome::Hold {
-                reason: "alo_imminent_funding_ioc".to_owned(),
-            });
+        if imminent_preempted {
+            self.metrics.imminent_funding_passive_preempts += 1;
+            if matches!(out, PairStepOutcome::Hold { .. }) {
+                return Ok(PairStepOutcome::Hold {
+                    reason: "alo_imminent_funding_ioc".to_owned(),
+                });
+            }
         }
         Ok(out)
     }

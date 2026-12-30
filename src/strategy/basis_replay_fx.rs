@@ -406,6 +406,7 @@ impl same_kernel::SameKernelSession<'_> {
                 entry_block_reason: fx_res.entry_block_reason,
                 corrupt_fx_fallback: fx_res.corrupt_fx_fallback,
                 block_voluntary_exit: fx_res.block_voluntary_exit,
+                rotation_exit_override: self.pending_rotation_exit_override,
                 ..BasisMarketContext::default()
             },
             gate,

@@ -34,6 +34,22 @@ impl<'a, K: PortfolioKernel<'a>> PortfolioKernel<'a> for EmptyTolerantKernel<'a,
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.inner.visible_books(at)
     }
+    fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>) {
+        self.inner.set_rotation_exit_override(ov);
+    }
+    fn cap_rotation_exits_emitted(&self) -> u64 {
+        self.inner.cap_rotation_exits_emitted()
+    }
+    fn open_incumbent_snapshot(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<rotation::ReplayIncumbentState> {
+        self.inner
+            .open_incumbent_snapshot(now_ms, vis_p, vis_h, regime)
+    }
     fn competitor_state(
         &self,
         now_ms: u64,

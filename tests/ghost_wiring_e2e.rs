@@ -617,17 +617,8 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
     std::fs::write(&cfg_path, "").unwrap();
     std::fs::write(&tape_path, "").unwrap();
     let make_manifest = |alloc: Option<EdgePerQuotaConfig>| PortfolioReplayManifest {
-        shared_hedge_budget: None,
         portfolio_max_gross_notional_usd: Some(400.0),
-        synthetic_rate_limit_bursts: Vec::new(),
-        quota_priority: None,
         track02_allocator: alloc,
-        evaluator_sha256: None,
-        min_m_cum_trials: None,
-        allow_remaining_headroom_downsizing: false,
-        venue_risk_caps: None,
-        funding_carry_ranking: Default::default(),
-        flat_ranking_mode: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "HIGH_EFF".into(),
@@ -650,6 +641,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
                 off_hours_imr_multiplier: None,
             },
         ],
+        ..Default::default()
     };
     off_cfg.core.persist_ms = 0;
     let mut c_high = off_cfg.clone();

@@ -867,6 +867,8 @@ pub struct BasisMarketContext<'a> {
     pub corrupt_fx_fallback: bool,
     /// True on 1:1 FX parity fallback: blocks voluntary exits while keeping P0/timeout/forced exits.
     pub block_voluntary_exit: bool,
+    /// Opt-in saturated-cap opportunity-cost rotation override `(target_exit_bp, force_ioc)`.
+    pub rotation_exit_override: Option<(f64, bool)>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1126,6 +1128,7 @@ pub struct BasisCoreCounters {
     pub brake_scaled_count: u64,
     pub toxicity_blocked_entries: u64,
     pub imminent_funding_exits_emitted: u64,
+    pub cap_rotation_exits_emitted: u64,
 }
 
 type KalmanLegObs = (u64, Decimal, Decimal);
@@ -1159,6 +1162,7 @@ pub struct BasisCoreEngine {
     last_eff_exit_bp: f64,
     last_imminent_exit_target_bp: Option<f64>,
     last_exit_imminent_funding: bool,
+    last_exit_cap_rotation: bool,
     last_exit_forces_ioc: bool,
     paired_exit_venue_unfeasible: bool,
     forced_paired_exit_blocked_since_ms: Option<u64>,
@@ -1217,6 +1221,7 @@ impl BasisCoreEngine {
             last_eff_exit_bp,
             last_imminent_exit_target_bp: None,
             last_exit_imminent_funding: false,
+            last_exit_cap_rotation: false,
             last_exit_forces_ioc: false,
             paired_exit_venue_unfeasible: false,
             forced_paired_exit_blocked_since_ms: None,
@@ -1278,18 +1283,6 @@ impl BasisCoreEngine {
     }
     pub fn in_flight(&self) -> bool {
         self.in_flight
-    }
-    pub fn last_eff_exit_bp(&self) -> f64 {
-        self.last_eff_exit_bp
-    }
-    pub fn last_imminent_exit_target_bp(&self) -> Option<f64> {
-        self.last_imminent_exit_target_bp
-    }
-    pub fn last_exit_imminent_funding(&self) -> bool {
-        self.last_exit_imminent_funding
-    }
-    pub fn last_exit_forces_ioc(&self) -> bool {
-        self.last_exit_forces_ioc
     }
     /// Release an un-dispatched `in_flight` flag without advancing `last_trade_*_rx_ms`.
     pub fn clear_undispatched_in_flight(&mut self) {
@@ -1574,6 +1567,7 @@ impl BasisCoreEngine {
         // Priority 1: Paired exit (NEVER blocked by oracle divergence).
         self.last_imminent_exit_target_bp = None;
         self.last_exit_imminent_funding = false;
+        self.last_exit_cap_rotation = false;
         self.last_exit_forces_ioc = false;
         if self.inv_primary.abs() > self.dust_qty {
             let pos_sign: i8 = if self.inv_primary > Decimal::ZERO {
@@ -1610,7 +1604,12 @@ impl BasisCoreEngine {
                     eff_band_exit_bp,
                     eff_band_exit_bp + funding_exit_adj_bp,
                 );
-            let eff_exit_bp = imminent_eval.eff_exit_bp;
+            let rot_ov = ctx
+                .rotation_exit_override
+                .filter(|&(t, _)| t.is_finite() && net_residual.abs() <= self.dust_qty);
+            let eff_exit_bp = rot_ov.map_or(imminent_eval.eff_exit_bp, |(t, _)| {
+                imminent_eval.eff_exit_bp.min(t)
+            });
             self.last_eff_exit_bp = eff_exit_bp;
             self.last_imminent_exit_target_bp = imminent_eval.imminent_target_bp;
             let forced_residual_exit = !ctx.corrupt_fx_fallback
@@ -1689,23 +1688,20 @@ impl BasisCoreEngine {
                     }
                     return BasisCoreAction::Hold { reason };
                 }
-                let imminent_qualified = self.qualify_imminent_funding_exit(
+                self.in_flight = true;
+                self.counters.exits_emitted += 1;
+                self.record_voluntary_exit_override_flags(
                     timed_out || forced_residual_exit,
+                    eff_exit_bp,
+                    imminent_eval.eff_exit_bp,
                     imminent_eval.imminent_target_bp,
+                    rot_ov,
                     close_edge_bp,
                     direction_primary_buy,
                     (primary, hedge),
                     lim,
                     max_close,
                 );
-                self.in_flight = true;
-                self.counters.exits_emitted += 1;
-                if imminent_qualified {
-                    self.record_imminent_funding_exit(
-                        eff_exit_bp,
-                        imminent_eval.imminent_target_bp,
-                    );
-                }
                 return BasisCoreAction::ExitPairIoc {
                     direction_primary_buy,
                     qty: max_close,

@@ -540,8 +540,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 primary_book,
             ),
         };
-        let force_ioc_imminent = reduce_only && !timed_out && self.core.last_exit_forces_ioc();
-        let passive_eligible = !force_ioc_imminent
+        let force_ioc_reason = self.core_voluntary_force_ioc_reason(reduce_only, timed_out);
+        let passive_eligible = force_ioc_reason.is_none()
             && metrics::is_passive_leg1_exit_eligible(&self.cfg, reduce_only, timed_out, regime);
         let passive_eval = metrics::PassiveExitEval {
             first_leg,
@@ -765,7 +765,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             resolved,
             reduce_only,
             timed_out,
-            force_ioc_imminent,
+            force_ioc_reason,
             self.cfg.passive_exit_wait_ms,
             passive_eligible,
             use_passive_first_leg,

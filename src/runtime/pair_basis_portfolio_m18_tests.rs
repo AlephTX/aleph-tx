@@ -767,6 +767,7 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
         notional_cap_basis: PortfolioNotionalCapBasis::TwoLegGross,
         flat_ranking_mode: me_pol.flat_ranking_mode,
         funding_carry_ranking: Default::default(),
+        cap_rotation: Default::default(),
         risk_cap_plan: None,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,

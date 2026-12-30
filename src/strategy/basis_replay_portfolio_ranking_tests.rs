@@ -151,6 +151,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
         venue_risk_caps: None,
         funding_carry_ranking: Default::default(),
         flat_ranking_mode: None,
+        cap_rotation: Default::default(),
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "DEEP_A".into(),

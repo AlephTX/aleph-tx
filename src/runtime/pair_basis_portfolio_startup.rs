@@ -1,10 +1,77 @@
 //! No slot is eligible to dispatch until every SessionStart has been synced.
 
+use super::config::shm_config;
 use super::*;
+use crate::runtime::app_harness::ProcessLockGuard;
 use crate::runtime::venue_port::VenueAccountState;
+use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, ShmBookPort};
+use crate::runtime::venue_port::live::{
+    LiveVenuePort, connect_live_port, load_env_files, validate_live_ports_hl_safety,
+};
 use crate::strategy::basis_core::NormalizedLegBook;
 use aleph_exec::ExecutionJournalRecord;
+use aleph_exec::journal::ExecutionJournal;
 use std::{collections::BTreeMap, path::Path};
+
+pub(crate) fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
+    let Some(shm_cfg) = shm_config(cfg) else {
+        return (None, None);
+    };
+    let (p_ex, h_ex) = (shm_cfg.primary_exchange_id, shm_cfg.hedge_exchange_id);
+    let Ok(Some(feed)) = SharedShmFeedHandle::open(&shm_cfg) else {
+        return (None, None);
+    };
+    let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone())
+        .ok()
+        .map(|s| s.with_freshness(cfg.max_book_age_ms, cfg.max_venue_clock_skew_ms));
+    let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed)
+        .ok()
+        .map(|s| s.with_freshness(cfg.max_book_age_ms, cfg.max_venue_clock_skew_ms));
+    (p, h)
+}
+
+/// Build SHM-first + public-REST fallback book ports using the single shared SHM initializer.
+pub(crate) fn build_hybrid_book_ports(
+    cfg: &PairBasisConfig,
+) -> Result<(HybridBookPort, HybridBookPort)> {
+    let (p_shm, h_shm) = build_shm_ports(cfg);
+    let p_port = HybridBookPort::new(cfg.primary.clone(), p_shm, cfg.max_book_age_ms)?;
+    let h_port = HybridBookPort::new(cfg.hedge.clone(), h_shm, cfg.max_book_age_ms)?;
+    Ok((p_port, h_port))
+}
+
+pub(crate) async fn connect_live_pair(
+    cfg: &PairBasisConfig,
+    env: &std::collections::BTreeMap<String, String>,
+    require_signer: bool,
+) -> Result<(LiveVenuePort, LiveVenuePort)> {
+    let (p, h) = build_shm_ports(cfg);
+    let age = cfg.max_book_age_ms;
+    tokio::try_join!(
+        connect_live_port(cfg.primary.clone(), env, p, age, require_signer),
+        connect_live_port(cfg.hedge.clone(), env, h, age, require_signer),
+    )
+}
+
+/// Main and emergency journals share the pair name across portfolios, even
+/// with different accounts. Hold the single-pair lock for each slot as well.
+pub(crate) fn lock_journals<'a>(
+    root: &std::path::Path,
+    route: &str,
+    pairs: impl Iterator<Item = &'a str>,
+) -> Result<Vec<ProcessLockGuard>> {
+    let mut ids = std::collections::BTreeSet::from([sanitize_id(route)?]);
+    for pair in pairs {
+        ids.insert(sanitize_id(pair)?);
+    }
+    ids.into_iter()
+        .map(|id| {
+            let path = root.join(format!("{id}.lock"));
+            ensure!(!path.is_symlink(), "symlinked pair lock");
+            ProcessLockGuard::acquire(path)
+        })
+        .collect()
+}
 
 /// Fetch a book for non-hot-path control operations (`--portfolio-preflight`,
 /// `--portfolio-flatten-once`), pacing cleanly past local `RestBookFallbackGuard` rate-budget
@@ -566,6 +633,7 @@ pub async fn run_portfolio_live_canary(
             notional_cap_basis: cfg.notional_cap_basis,
             flat_ranking_mode: cfg.flat_ranking_mode,
             funding_carry_ranking: cfg.funding_carry_ranking,
+            cap_rotation: cfg.cap_rotation,
         },
         connected,
         &opts,

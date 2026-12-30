@@ -32,6 +32,7 @@ pub(super) type SupervisedSecondBook =
 
 pub(super) struct PassivePreDispatch<'a> {
     pub(super) plan: super::exec::entry::ExitDispatchPlan,
+    pub(super) sample_decision_now_ms: u64,
     pub(super) raw_primary: &'a NormalizedLegBook,
     pub(super) eval_primary: &'a NormalizedLegBook,
     pub(super) hedge: &'a NormalizedLegBook,
@@ -133,6 +134,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>, u64, bool)> {
         let mut exit_guard = pre_dispatch.map(|pd| super::exec::entry::ExitGuard {
             decision_now_ms: now_ms,
+            sample_decision_now_ms: pd.sample_decision_now_ms,
             sample: live_fx_sample.as_deref_mut(),
             raw_primary: pd.raw_primary,
             primary: pd.eval_primary,

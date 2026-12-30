@@ -546,6 +546,12 @@ pub struct PairBasisMetrics {
     pub passive_exit_fills: u64,
     pub passive_exit_ioc_bypasses: u64,
     pub timeout_exit_deferrals: u64,
+    #[serde(default)]
+    pub imminent_funding_exits_emitted: u64,
+    #[serde(default)]
+    pub imminent_funding_passive_preempts: u64,
+    #[serde(default)]
+    pub cap_rotation_exits_emitted: u64,
     /// Subtotal of priceable fills on completed paired steps, excluding unknowns.
     pub total_est_fees_usd: f64,
     pub incomplete_cash_cycles: u64,

@@ -48,20 +48,18 @@ pub(crate) use telemetry::SiblingBudgetSnapshot;
 pub(crate) use telemetry::{portfolio_notional_entry_block_reason, prioritize_slot_indices};
 
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
-use crate::runtime::app_harness::{ProcessLockGuard, ShutdownLatch};
+use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::pair_basis_runner::PairBasisRunOptions;
 use crate::runtime::panic_guard::LivePanicHookGuard;
 use crate::runtime::runners::arcus_xyz::pegs;
 use crate::runtime::venue_port::VenuePort;
-use crate::runtime::venue_port::adapters::{HybridBookPort, SharedShmFeedHandle, ShmBookPort};
-use crate::runtime::venue_port::live::{
-    LiveVenuePort, connect_live_port, load_env_files, validate_live_ports_hl_safety,
-};
+use crate::runtime::venue_port::live::load_env_files;
 use crate::strategy::pair_basis::{
     FxQuote, OrderIdentityScope, PairBasisConfig, PairBasisCoordinator, PairBasisMetrics,
     PairStepOutcome,
 };
 use aleph_domain::{Clock, JournalNs, SystemClock};
+#[cfg(test)]
 use aleph_exec::journal::ExecutionJournal;
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use config::sanitize_id;
@@ -74,65 +72,9 @@ const MAX_CONSECUTIVE_TRANSIENT_RECONCILE_FAILURES: u32 = 14;
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 10;
 const PEG_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 
-pub(crate) fn build_shm_ports(cfg: &PairBasisConfig) -> (Option<ShmBookPort>, Option<ShmBookPort>) {
-    let Some(shm_cfg) = shm_config(cfg) else {
-        return (None, None);
-    };
-    let (p_ex, h_ex) = (shm_cfg.primary_exchange_id, shm_cfg.hedge_exchange_id);
-    let Ok(Some(feed)) = SharedShmFeedHandle::open(&shm_cfg) else {
-        return (None, None);
-    };
-    let p = ShmBookPort::from_shared_feed(cfg.primary.clone(), p_ex, feed.clone())
-        .ok()
-        .map(|s| s.with_freshness(cfg.max_book_age_ms, cfg.max_venue_clock_skew_ms));
-    let h = ShmBookPort::from_shared_feed(cfg.hedge.clone(), h_ex, feed)
-        .ok()
-        .map(|s| s.with_freshness(cfg.max_book_age_ms, cfg.max_venue_clock_skew_ms));
-    (p, h)
-}
-
-/// Build SHM-first + public-REST fallback book ports using the single shared SHM initializer.
-pub(crate) fn build_hybrid_book_ports(
-    cfg: &PairBasisConfig,
-) -> Result<(HybridBookPort, HybridBookPort)> {
-    let (p_shm, h_shm) = build_shm_ports(cfg);
-    let p_port = HybridBookPort::new(cfg.primary.clone(), p_shm, cfg.max_book_age_ms)?;
-    let h_port = HybridBookPort::new(cfg.hedge.clone(), h_shm, cfg.max_book_age_ms)?;
-    Ok((p_port, h_port))
-}
-
-pub(crate) async fn connect_live_pair(
-    cfg: &PairBasisConfig,
-    env: &std::collections::BTreeMap<String, String>,
-    require_signer: bool,
-) -> Result<(LiveVenuePort, LiveVenuePort)> {
-    let (p, h) = build_shm_ports(cfg);
-    let age = cfg.max_book_age_ms;
-    tokio::try_join!(
-        connect_live_port(cfg.primary.clone(), env, p, age, require_signer),
-        connect_live_port(cfg.hedge.clone(), env, h, age, require_signer),
-    )
-}
-
-/// Main and emergency journals share the pair name across portfolios, even
-/// with different accounts. Hold the single-pair lock for each slot as well.
-pub(crate) fn lock_journals<'a>(
-    root: &std::path::Path,
-    route: &str,
-    pairs: impl Iterator<Item = &'a str>,
-) -> Result<Vec<ProcessLockGuard>> {
-    let mut ids = std::collections::BTreeSet::from([sanitize_id(route)?]);
-    for pair in pairs {
-        ids.insert(sanitize_id(pair)?);
-    }
-    ids.into_iter()
-        .map(|id| {
-            let path = root.join(format!("{id}.lock"));
-            ensure!(!path.is_symlink(), "symlinked pair lock");
-            ProcessLockGuard::acquire(path)
-        })
-        .collect()
-}
+#[cfg(test)]
+pub(crate) use startup::build_shm_ports;
+pub(crate) use startup::{build_hybrid_book_ports, connect_live_pair, lock_journals};
 
 #[cfg(test)]
 use reconcile::clear_retry_backoff_for_confirmed_residuals;
@@ -358,6 +300,7 @@ where
     let mut reconcile_sweep = reconcile::ReconcileSweepState::with_initial_fence(account_fence);
     let mut drain_logged = false;
     let mut pass = telemetry::SlotPass::new(coords.len());
+    let mut rotation_state = telemetry::PortfolioRotationState::new(coords.len());
     let interval = Duration::from_millis(opts.reconcile_interval_ms);
 
     let stop_reason = loop {
@@ -400,7 +343,7 @@ where
             now_ms,
         ));
         telemetry::observe_portfolio_funding_settlements(&mut coords, now_ms, &mut fx_provider);
-        let budget = telemetry.ranking_budget_with_policy(
+        let mut budget = telemetry.ranking_budget_with_policy(
             &coords,
             &portfolio_daily_loss,
             caps,
@@ -408,9 +351,24 @@ where
             &slot_retry_after_ms,
             None,
         );
+        budget.rotation_reentry_until_ms = Some(rotation_state.reentry_blocked_until_ms());
         let mut order = pass.order_with_budget(&coords, now_ms, &mut fx_provider, Some(budget));
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
+        let rot_plan = if !draining && !sweep_active && !any_confirmed_residual {
+            rotation_state.plan_tick(
+                &coords,
+                &telemetry,
+                &portfolio_daily_loss,
+                caps,
+                policy,
+                &slot_retry_after_ms,
+                now_ms,
+                &mut fx_provider,
+            )
+        } else {
+            None
+        };
         let mut tick_ran_any_slot = false;
         let mut tick_had_err = false;
         let mut tick_systemic_err = false;
@@ -488,6 +446,8 @@ where
                     Some("pending_position_confirmation")
                 } else if siblings.confirmed_unplanned_residual {
                     Some("sibling_unplanned_residual")
+                } else if rotation_state.is_reentry_blocked(idx, ts) {
+                    Some("cap_rotation_cooldown")
                 } else if portfolio_daily_loss.would_breach(
                     gate_budget.live_effective_equity_usd(slot_val),
                     utc_day_from_ms(ts),
@@ -525,6 +485,11 @@ where
                 dec
             };
             coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
+            let rot_ov = rot_plan
+                .filter(|d| d.incumbent_slot_idx == idx)
+                .map(|d| (d.target_exit_bp, d.force_ioc));
+            let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
+            coords[idx].set_rotation_exit_override(rot_ov);
             coords[idx].set_passive_reconcile_at(Some(due.into()));
             let step = coords[idx]
                 .step_live_with_entry_gate(
@@ -534,10 +499,28 @@ where
                     gate,
                 )
                 .await;
+            coords[idx].set_rotation_exit_override(None);
             let truncated = coords[idx].finish_passive_checkpoint();
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
             let should_rerank = match step {
                 Ok(outcome) => {
+                    if rot_ov.is_some()
+                        && coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted
+                        && (matches!(
+                            outcome,
+                            PairStepOutcome::PairedExecuted { kind: "exit", .. }
+                                | PairStepOutcome::ShadowSignal {
+                                    action_kind: "exit_pair_ioc",
+                                    ..
+                                }
+                        ) || coords[idx].has_active_passive_exit())
+                    {
+                        rotation_state.record_rotation(
+                            idx,
+                            SystemClock.now_unix_ms(),
+                            policy.cap_rotation.cooldown_ms,
+                        );
+                    }
                     telemetry.record_step_outcome(&coords[idx], &outcome);
                     telemetry.record_paired_outcome_margin(
                         &outcome,
@@ -614,7 +597,7 @@ where
                     true
                 }
             };
-            telemetry.maybe_rerank_live_tail(
+            telemetry.maybe_rerank_live_tail_with_rotation(
                 &pass,
                 &mut order[pos + 1..],
                 &coords,
@@ -625,6 +608,7 @@ where
                 caps,
                 policy,
                 &slot_retry_after_ms,
+                rotation_state.reentry_blocked_until_ms(),
                 SystemClock.now_unix_ms(),
                 &mut fx_provider,
             );

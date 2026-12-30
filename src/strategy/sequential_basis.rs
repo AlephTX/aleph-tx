@@ -2667,7 +2667,9 @@ impl SequentialBasisEngine {
                         held_ms,
                     ) {
                         Some(FundingCarryExitDecision::HoldForCarry)
-                            if !timed_out && !self.core.last_exit_imminent_funding() =>
+                            if !timed_out
+                                && !(self.core.last_exit_imminent_funding()
+                                    || self.core.last_exit_cap_rotation()) =>
                         {
                             self.counters.track02_carry_holds += 1;
                             self.reconcile_core_idle_after_skip();
