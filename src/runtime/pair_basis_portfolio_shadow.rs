@@ -729,7 +729,8 @@ pub async fn run_portfolio_shadow_with_options(
         fx_source,
         opts.assume_fx_parity,
         pairs,
-    ))
+    )
+    .with_rotation_attribution(rotation_state.finalize_attribution(&coords)))
 }
 
 #[cfg(test)]
@@ -787,3 +788,7 @@ mod m23_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m23_r2_tests.rs"]
 mod m23_r2_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m24_tests.rs"]
+mod m24_tests;

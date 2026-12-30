@@ -264,6 +264,7 @@ where
             .to_owned(),
             all_clean_shutdown_verified: false,
             full_portfolio_flat_verified: full_flat,
+            rotation_attribution: None,
             pairs,
         });
     }
@@ -755,6 +756,7 @@ where
         stop_reason,
         all_clean_shutdown_verified: all_clean,
         full_portfolio_flat_verified: all_clean,
+        rotation_attribution: rotation_state.finalize_attribution(&coords),
         pairs: slot_reports,
     };
     if !all_clean {

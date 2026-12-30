@@ -3,7 +3,7 @@
 use super::config::{PortfolioFlatRankingMode, PortfolioNotionalCapBasis};
 use crate::runtime::venue_port::PairCapabilityAudit;
 use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
-use crate::strategy::basis_rotation::CapRotationConfig;
+use crate::strategy::basis_rotation::{CapRotationConfig, RotationAttributionSummary};
 use crate::strategy::pair_basis::PairBasisMetrics;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -82,6 +82,8 @@ pub struct PortfolioShadowReport {
     pub total_cap_rotation_exits_emitted: u64,
     #[serde(default)]
     pub total_cap_rotation_passive_preempts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_attribution: Option<RotationAttributionSummary>,
     pub total_fx_blocks: u64,
     pub fx_block_reasons: BTreeMap<String, u64>,
     pub total_budget_blocks: u64,
@@ -150,6 +152,7 @@ pub(crate) fn build_portfolio_shadow_report(
         total_imminent_funding_passive_preempts,
         total_cap_rotation_exits_emitted,
         total_cap_rotation_passive_preempts,
+        rotation_attribution: None,
         total_fx_blocks,
         fx_block_reasons: total_fx_block_reasons,
         total_budget_blocks,
@@ -157,6 +160,17 @@ pub(crate) fn build_portfolio_shadow_report(
         total_shm_hits,
         total_rest_fallbacks,
         pairs,
+    }
+}
+
+impl PortfolioShadowReport {
+    #[must_use]
+    pub(crate) fn with_rotation_attribution(
+        mut self,
+        rotation_attribution: Option<RotationAttributionSummary>,
+    ) -> Self {
+        self.rotation_attribution = rotation_attribution;
+        self
     }
 }
 
@@ -181,6 +195,8 @@ pub struct PortfolioLiveSessionReport {
     pub stop_reason: String,
     pub all_clean_shutdown_verified: bool,
     pub full_portfolio_flat_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_attribution: Option<RotationAttributionSummary>,
     pub pairs: Vec<PortfolioLiveSlotReport>,
 }
 
@@ -385,6 +401,12 @@ impl RotationStepCtx<'_> {
             .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
         let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
         let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
+        let before_open_ntl = coords[idx].open_notional_usd();
+        let before_inv_abs = coords[idx]
+            .core()
+            .inv_primary()
+            .abs()
+            .max(coords[idx].core().inv_hedge().abs());
         coords[idx].set_rotation_exit_override(rot_ov);
         if let Some(due) = passive_reconcile_at {
             coords[idx].set_passive_reconcile_at(Some(due));
@@ -411,6 +433,8 @@ impl RotationStepCtx<'_> {
             step.as_ref().ok(),
             before_rot_emitted,
             before_rot_preempts,
+            before_open_ntl,
+            before_inv_abs,
             clock.now_unix_ms(),
             self.policy.cap_rotation.cooldown_ms,
         );

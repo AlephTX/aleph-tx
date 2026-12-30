@@ -1,6 +1,10 @@
 //! Live & shadow saturated-cap open-position opportunity-cost rotation controller
 //! (`Milestone 22A`) plus shared portfolio sleep/passive-wake utilities.
 
+#[path = "pair_basis_portfolio_rotation_state.rs"]
+mod state;
+pub(in crate::runtime::pair_basis_portfolio) use state::PortfolioRotationState;
+
 pub(in crate::runtime::pair_basis_portfolio) use super::super::types::{
     apply_shadow_virtual_exit_release, next_passive_wake_at, promote_challenger_after_open_slots,
     sleep_interruptible,
@@ -20,22 +24,14 @@ use crate::strategy::basis_funding_ranking::{
 };
 use crate::strategy::basis_rotation::{
     RotationChallengerCandidate, RotationDecision, RotationIncumbentCandidate,
-    build_incumbent_partial_spec, evaluate_incumbent_close_edges,
-    select_cap_rotation_with_tranches,
+    UnlockedChallengerAllocation, build_incumbent_partial_spec, evaluate_incumbent_close_edges,
+    evaluate_incumbent_l1_close_edge, select_cap_rotation_with_tranches,
 };
 use crate::strategy::pair_basis::{
-    EntryGateDecision, FxQuote, PairBasisCoordinator, PairStepOutcome,
-    effective_equity_after_reserve, scale_book_prices_sided,
+    EntryGateDecision, FxQuote, PairBasisCoordinator, effective_equity_after_reserve,
+    scale_book_prices_sided,
 };
 use rust_decimal::Decimal;
-
-/// Stateful per-portfolio rotation cooldown & rotated-incumbent re-entry churn guard.
-pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRotationState {
-    last_rotation_ms: Option<u64>,
-    reentry_blocked_until_ms: Vec<u64>,
-    pending_challenger: Option<(usize, usize, u64)>,
-    pending_passive_preempt: Option<(usize, usize)>,
-}
 
 struct IncumbentMeta {
     slot_idx: usize,
@@ -55,6 +51,9 @@ struct ChallengerMeta {
     h_venue: &'static str,
     clip_usd: f64,
     min_entry_usd: f64,
+    requested_usd: f64,
+    min_exec_usd: f64,
+    full_net_edge_bp: f64,
     eff_imr: f64,
     siblings: SiblingBudgetSnapshot,
     slot_val: crate::strategy::pair_basis::SlotValuation,
@@ -63,151 +62,6 @@ struct ChallengerMeta {
 }
 
 impl PortfolioRotationState {
-    pub(in crate::runtime::pair_basis_portfolio) fn new(slot_count: usize) -> Self {
-        Self {
-            last_rotation_ms: None,
-            reentry_blocked_until_ms: vec![0; slot_count],
-            pending_challenger: None,
-            pending_passive_preempt: None,
-        }
-    }
-
-    pub(in crate::runtime::pair_basis_portfolio) fn reentry_blocked_until_ms(&self) -> &[u64] {
-        &self.reentry_blocked_until_ms
-    }
-
-    pub(in crate::runtime::pair_basis_portfolio) fn is_reentry_blocked(
-        &self,
-        slot_idx: usize,
-        now_ms: u64,
-    ) -> bool {
-        self.reentry_blocked_until_ms
-            .get(slot_idx)
-            .is_some_and(|&until| now_ms < until)
-    }
-
-    pub(in crate::runtime::pair_basis_portfolio) fn record_rotation_for_challenger(
-        &mut self,
-        incumbent_idx: usize,
-        challenger_idx: usize,
-        now_ms: u64,
-        cooldown_ms: u64,
-    ) {
-        self.last_rotation_ms = Some(now_ms);
-        let until = now_ms.saturating_add(cooldown_ms);
-        if let Some(slot) = self.reentry_blocked_until_ms.get_mut(incumbent_idx) {
-            *slot = (*slot).max(until);
-        }
-        self.pending_challenger = Some((incumbent_idx, challenger_idx, until));
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime::pair_basis_portfolio) fn record_rotation(
-        &mut self,
-        incumbent_idx: usize,
-        now_ms: u64,
-        cooldown_ms: u64,
-    ) {
-        self.last_rotation_ms = Some(now_ms);
-        if let Some(slot) = self.reentry_blocked_until_ms.get_mut(incumbent_idx) {
-            *slot = (*slot).max(now_ms.saturating_add(cooldown_ms));
-        }
-    }
-
-    pub(in crate::runtime::pair_basis_portfolio) fn active_challenger(
-        &self,
-        now_ms: u64,
-    ) -> Option<usize> {
-        self.pending_challenger
-            .and_then(|(_, chal, until)| (now_ms < until).then_some(chal))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::pair_basis_portfolio) fn record_step_rotation_outcome<
-        P: VenuePort,
-        H: VenuePort,
-    >(
-        &mut self,
-        idx: usize,
-        rot_plan: Option<RotationDecision>,
-        coord: &PairBasisCoordinator<P, H>,
-        outcome: Option<&PairStepOutcome>,
-        before_rot_emitted: u64,
-        before_rot_preempts: u64,
-        now_ms: u64,
-        cooldown_ms: u64,
-    ) {
-        let is_exit_outcome = matches!(
-            outcome,
-            Some(
-                PairStepOutcome::PairedExecuted { kind: "exit", .. }
-                    | PairStepOutcome::ShadowSignal {
-                        action_kind: "exit_pair_ioc",
-                        ..
-                    }
-            )
-        );
-        if let Some((inc, chal)) = self.pending_passive_preempt
-            && idx == inc
-            && !coord.has_active_passive_exit()
-        {
-            self.pending_passive_preempt = None;
-            if is_exit_outcome {
-                self.record_rotation_for_challenger(inc, chal, now_ms, cooldown_ms);
-            }
-            return;
-        }
-        let Some(dec) = rot_plan.filter(|d| d.incumbent_slot_idx == idx) else {
-            return;
-        };
-        let m = coord.metrics();
-        let emitted = m.cap_rotation_exits_emitted > before_rot_emitted;
-        let preempted = m.cap_rotation_passive_preempts > before_rot_preempts;
-        if emitted && (is_exit_outcome || coord.has_active_passive_exit()) {
-            self.pending_passive_preempt = None;
-            self.record_rotation_for_challenger(idx, dec.challenger_slot_idx, now_ms, cooldown_ms);
-        } else if preempted {
-            if coord.has_active_passive_exit() {
-                self.pending_passive_preempt = Some((idx, dec.challenger_slot_idx));
-            } else if is_exit_outcome {
-                self.pending_passive_preempt = None;
-                self.record_rotation_for_challenger(
-                    idx,
-                    dec.challenger_slot_idx,
-                    now_ms,
-                    cooldown_ms,
-                );
-            }
-        }
-    }
-
-    pub(in crate::runtime::pair_basis_portfolio) fn take_pending_passive_preempt(
-        &mut self,
-        idx: usize,
-    ) -> Option<usize> {
-        match self.pending_passive_preempt {
-            Some((inc, chal)) if inc == idx => {
-                self.pending_passive_preempt = None;
-                Some(chal)
-            }
-            _ => None,
-        }
-    }
-
-    pub(in crate::runtime::pair_basis_portfolio) fn on_slot_stepped<P: VenuePort, H: VenuePort>(
-        &mut self,
-        idx: usize,
-        coords: &[PairBasisCoordinator<P, H>],
-        shadow_virtual: bool,
-    ) {
-        if let Some((inc, chal, _)) = self.pending_challenger
-            && idx == chal
-            && (shadow_virtual || coords.get(inc).is_none_or(|c| !c.has_active_passive_exit()))
-        {
-            self.pending_challenger = None;
-        }
-    }
-
     /// Evaluate whether an open balanced incumbent should proactively rotate out on this tick
     /// to unlock a currently cap-blocked actionable flat challenger.
     #[allow(clippy::too_many_arguments)]
@@ -381,15 +235,22 @@ impl PortfolioRotationState {
                 continue;
             }
             let pos_sign: i8 = if inv_p > Decimal::ZERO { 1 } else { -1 };
-            let Some((close_l1_edge_bp, close_l2_vwap_edge_bp)) = evaluate_incumbent_close_edges(
+            let Some(close_l1_edge_bp) =
+                evaluate_incumbent_l1_close_edge(&eval_p, &h_book, pos_sign)
+            else {
+                continue;
+            };
+            let close_l2_vwap_edge_bp = evaluate_incumbent_close_edges(
                 &eval_p,
                 &h_book,
                 pos_sign,
                 close_qty,
                 cfg.slippage_bps,
-            ) else {
+            )
+            .map(|(_, l2)| l2);
+            if !rot_cfg.allow_partial_tranche && close_l2_vwap_edge_bp.is_none() {
                 continue;
-            };
+            }
             let funding_clock = if cfg.market_meta.funding_settlement.enabled
                 || policy.funding_carry_ranking.enabled
             {
@@ -538,12 +399,15 @@ impl PortfolioRotationState {
             if !matches!(cur_dec, EntryGateDecision::Block("portfolio_notional_cap")) {
                 continue;
             }
-            let meta = ChallengerMeta {
+            let mut meta = ChallengerMeta {
                 slot_idx: idx,
                 p_venue,
                 h_venue,
                 clip_usd: cfg.clip_usd,
                 min_entry_usd,
+                requested_usd: 0.0,
+                min_exec_usd: min_entry_usd,
+                full_net_edge_bp: 0.0,
                 eff_imr,
                 siblings,
                 slot_val,
@@ -572,12 +436,16 @@ impl PortfolioRotationState {
             if !score.actionable || !score.net_edge_bp.is_finite() || score.net_edge_bp <= 0.0 {
                 continue;
             }
+            let min_exec_usd = score.min_executable_notional_usd.max(min_entry_usd);
+            meta.requested_usd = score.executable_notional_usd;
+            meta.min_exec_usd = min_exec_usd;
+            meta.full_net_edge_bp = score.net_edge_bp;
             challengers.push(RotationChallengerCandidate {
                 slot_idx: idx,
                 net_edge_bp: score.net_edge_bp,
                 expected_exit_bp_floor: cfg.exit_bp.min(0.0),
                 requested_notional_usd: score.executable_notional_usd,
-                min_executable_notional_usd: score.min_executable_notional_usd.max(min_entry_usd),
+                min_executable_notional_usd: min_exec_usd,
             });
             chal_meta.push(meta);
         }
@@ -594,14 +462,43 @@ impl PortfolioRotationState {
             |inc_slot, chal_slot, release_frac| {
                 let inc = inc_meta.iter().find(|m| m.slot_idx == inc_slot)?;
                 let chal = chal_meta.iter().find(|m| m.slot_idx == chal_slot)?;
-                telemetry.unlocked_cap_for_release_fraction(
+                let post_rem = telemetry.unlocked_cap_for_release_fraction(
                     inc,
                     chal,
                     release_frac,
                     now_ms,
                     caps,
                     policy,
-                )
+                )?;
+                if !post_rem.is_finite() || post_rem + 1e-6 < chal.min_exec_usd {
+                    return None;
+                }
+                if post_rem + 1e-6 < chal.requested_usd {
+                    let re = estimate_fast_net_entry_edge_bp_with_policy(
+                        &coords[chal_slot],
+                        now_ms,
+                        fx_provider,
+                        Some(post_rem + 1e-6),
+                        policy.funding_carry_ranking,
+                    )?;
+                    if !re.actionable
+                        || !re.net_edge_bp.is_finite()
+                        || re.net_edge_bp <= 0.0
+                        || !re.executable_notional_usd.is_finite()
+                        || re.executable_notional_usd + 1e-6 < chal.min_exec_usd
+                    {
+                        return None;
+                    }
+                    Some(UnlockedChallengerAllocation {
+                        executable_notional_usd: re.executable_notional_usd.min(post_rem),
+                        net_edge_bp: re.net_edge_bp,
+                    })
+                } else {
+                    Some(UnlockedChallengerAllocation {
+                        executable_notional_usd: chal.requested_usd.min(post_rem),
+                        net_edge_bp: chal.full_net_edge_bp,
+                    })
+                }
             },
             |inc_slot, tranche_qty| {
                 let inc = inc_meta.iter().find(|m| m.slot_idx == inc_slot)?;

@@ -519,12 +519,10 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         if let Some(d) = fresh {
                             sessions[sym_idx]
                                 .set_latched_passive_rotation_override(Some(d.to_exit_override()));
-                            rot_tracker.update_pending_passive_preempt_challenger(
-                                sym_idx,
-                                d.challenger_slot_idx,
-                            );
+                            rot_tracker.update_pending_passive_preempt_decision(sym_idx, Some(d));
                         } else {
                             sessions[sym_idx].set_latched_passive_rotation_override(None);
+                            rot_tracker.update_pending_passive_preempt_decision(sym_idx, None);
                         }
                     } else {
                         batch_rot_plan = fresh;
@@ -597,6 +595,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 before_rot_preempts,
                 prev_abs_inv,
                 m.abs_inv,
+                sym_gross[sym_idx],
             );
             sym_abs_inv[sym_idx] = m.abs_inv;
             if m.abs_inv < prev_abs_inv {
@@ -736,6 +735,9 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         }
     }
 
+    rot_tracker.flush_pending_in_flight(&sym_abs_inv);
+    let symbol_names: Vec<&str> = manifest.entries.iter().map(|e| e.symbol.as_str()).collect();
+    let rotation_attribution = rot_tracker.finalize_attribution(&symbol_names);
     let mut reports_and_stats = Vec::with_capacity(n);
     for session in sessions {
         reports_and_stats.push(session.finish()?);
@@ -756,6 +758,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         venue_cap_blocked_entries.get(),
         min_venue_equity_usd,
         terminal_venue_equity_usd,
+        rotation_attribution,
     ))
 }
 

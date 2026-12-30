@@ -512,6 +512,7 @@ pub(super) fn pre_session_exit_report(
         .to_owned(),
         all_clean_shutdown_verified: false,
         full_portfolio_flat_verified: false,
+        rotation_attribution: None,
         pairs: Vec::new(),
     }
 }

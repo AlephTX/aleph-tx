@@ -9,6 +9,10 @@ use super::super::*;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 use std::collections::BTreeMap;
 
+#[path = "basis_replay_rotation_tracker.rs"]
+mod tracker;
+pub(in crate::strategy::basis_replay) use tracker::ReplayRotationTracker;
+
 /// Sort a same-timestamp FIFO batch (`flat_ranking_mode == None`), keeping Tier-1 open/active
 /// symbols at the back for `pop()`, followed immediately by `priority_challenger`, then lower
 /// symbol indices first.
@@ -328,148 +332,6 @@ impl<'a> ReplaySession<'a> {
     pub(in crate::strategy::basis_replay) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
         self.runner
             .reserved_notional_by_leg_at(self.last_pm, self.last_hm)
-    }
-}
-
-/// Stateful per-replay rotation cooldown, priority-challenger, and resting passive preempt tracker.
-pub(in crate::strategy::basis_replay) struct ReplayRotationTracker {
-    pub(in crate::strategy::basis_replay) last_rotation_ms: Option<u64>,
-    pub(in crate::strategy::basis_replay) reentry_until_ms: Vec<u64>,
-    active_challenger: Option<(usize, usize, u64)>,
-    pending_passive_preempt: Option<(usize, usize)>,
-}
-
-impl ReplayRotationTracker {
-    pub(in crate::strategy::basis_replay) fn new(n: usize) -> Self {
-        Self {
-            last_rotation_ms: None,
-            reentry_until_ms: vec![0_u64; n],
-            active_challenger: None,
-            pending_passive_preempt: None,
-        }
-    }
-
-    pub(in crate::strategy::basis_replay) fn batch_active_challenger<
-        'a,
-        K: portfolio::PortfolioKernel<'a>,
-    >(
-        &mut self,
-        batch_ms: u64,
-        sessions: &[K],
-    ) -> Option<usize> {
-        if let Some((_, chal_i, until_ms)) = self.active_challenger
-            && (batch_ms >= until_ms || sessions[chal_i].is_open_or_active())
-        {
-            self.active_challenger = None;
-        }
-        self.active_challenger.map(|(_, c, _)| c)
-    }
-
-    pub(in crate::strategy::basis_replay) fn can_plan_batch<
-        'a,
-        K: portfolio::PortfolioKernel<'a>,
-    >(
-        &self,
-        sessions: &[K],
-    ) -> bool {
-        !self.pending_passive_preempt.is_some_and(|(inc, _)| {
-            sessions[inc].has_resting_passive_exit() || sessions[inc].has_latched_passive_rotation()
-        })
-    }
-
-    pub(in crate::strategy::basis_replay) fn is_pending_passive_preempt_target(
-        &self,
-        sym_idx: usize,
-    ) -> bool {
-        self.pending_passive_preempt
-            .is_some_and(|(inc, _)| inc == sym_idx)
-    }
-
-    pub(in crate::strategy::basis_replay) fn update_pending_passive_preempt_challenger(
-        &mut self,
-        inc: usize,
-        chal: usize,
-    ) {
-        if self.pending_passive_preempt.is_some_and(|(i, _)| i == inc) {
-            self.pending_passive_preempt = Some((inc, chal));
-        }
-    }
-
-    pub(in crate::strategy::basis_replay) fn active_challenger_for_step<
-        'a,
-        K: portfolio::PortfolioKernel<'a>,
-    >(
-        &self,
-        now_ms: u64,
-        sessions: &[K],
-    ) -> Option<usize> {
-        self.active_challenger
-            .and_then(|(_, c, u)| (now_ms < u && !sessions[c].is_open_or_active()).then_some(c))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::strategy::basis_replay) fn on_symbol_stepped<
-        'a,
-        K: portfolio::PortfolioKernel<'a>,
-    >(
-        &mut self,
-        sym_idx: usize,
-        now_ms: u64,
-        cooldown_ms: u64,
-        batch_rot_plan: Option<crate::strategy::basis_rotation::RotationDecision>,
-        sessions: &[K],
-        before_rot_emitted: u64,
-        before_rot_preempts: u64,
-        prev_abs_inv: Decimal,
-        new_abs_inv: Decimal,
-    ) -> bool {
-        let mut rot_dispatched = false;
-        let inv_reduced = new_abs_inv < prev_abs_inv;
-        let arm = |this: &mut Self, inc: usize, chal: usize| {
-            let until = now_ms.saturating_add(cooldown_ms);
-            this.last_rotation_ms = Some(now_ms);
-            this.reentry_until_ms[inc] = this.reentry_until_ms[inc].max(until);
-            this.active_challenger = Some((inc, chal, until));
-        };
-        if let Some((inc, chal)) = self.pending_passive_preempt
-            && sym_idx == inc
-            && !sessions[inc].has_resting_passive_exit()
-            && !sessions[inc].has_latched_passive_rotation()
-        {
-            self.pending_passive_preempt = None;
-            if sessions[inc].cap_rotation_exits_emitted() > before_rot_emitted
-                || inv_reduced
-                || sessions[inc].has_in_flight_exit()
-            {
-                arm(self, inc, chal);
-                rot_dispatched = true;
-            }
-        } else if let Some(dec) = batch_rot_plan.filter(|d| d.incumbent_slot_idx == sym_idx) {
-            let emitted = sessions[sym_idx].cap_rotation_exits_emitted() > before_rot_emitted;
-            let preempted = sessions[sym_idx].cap_rotation_passive_preempts() > before_rot_preempts;
-            if emitted && (inv_reduced || sessions[sym_idx].has_in_flight_exit()) {
-                self.pending_passive_preempt = None;
-                arm(self, sym_idx, dec.challenger_slot_idx);
-                rot_dispatched = true;
-            } else if preempted {
-                if sessions[sym_idx].has_resting_passive_exit()
-                    || sessions[sym_idx].has_latched_passive_rotation()
-                {
-                    self.pending_passive_preempt = Some((sym_idx, dec.challenger_slot_idx));
-                } else if inv_reduced || sessions[sym_idx].has_in_flight_exit() {
-                    self.pending_passive_preempt = None;
-                    arm(self, sym_idx, dec.challenger_slot_idx);
-                    rot_dispatched = true;
-                }
-            }
-        }
-        if let Some((inc_i, chal_i, _)) = self.active_challenger
-            && sym_idx == chal_i
-            && !sessions[inc_i].has_in_flight_exit()
-        {
-            self.active_challenger = None;
-        }
-        rot_dispatched
     }
 }
 

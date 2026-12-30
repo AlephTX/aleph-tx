@@ -90,6 +90,8 @@ pub struct PortfolioBasisReplayReport {
     pub total_cap_rotation_exits_emitted: u64,
     #[serde(default)]
     pub total_cap_rotation_passive_preempts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_attribution: Option<crate::strategy::basis_rotation::RotationAttributionSummary>,
     /// Minimum mid-MTM effective equity observed per configured venue when
     /// `venue_risk_caps.dynamic_venue_equity` is `true` (empty/omitted otherwise).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -172,6 +174,7 @@ pub(super) fn finalize_portfolio_report(
     venue_cap_blocked_entries: u64,
     min_venue_equity_usd: BTreeMap<String, f64>,
     terminal_venue_equity_usd: BTreeMap<String, f64>,
+    rotation_attribution: Option<crate::strategy::basis_rotation::RotationAttributionSummary>,
 ) -> PortfolioBasisReplayReport {
     let n = manifest.entries.len();
     let mut symbol_results = Vec::with_capacity(n);
@@ -290,6 +293,7 @@ pub(super) fn finalize_portfolio_report(
         total_imminent_funding_passive_preempts,
         total_cap_rotation_exits_emitted,
         total_cap_rotation_passive_preempts,
+        rotation_attribution,
         min_venue_equity_usd,
         terminal_venue_equity_usd,
         symbols: symbol_results,

@@ -17,7 +17,8 @@ use crate::strategy::basis_funding_ranking::{
 };
 use crate::strategy::basis_rotation::{
     RotationChallengerCandidate, RotationDecision, RotationExitOverride,
-    RotationIncumbentCandidate, build_incumbent_partial_spec, evaluate_incumbent_close_edges,
+    RotationIncumbentCandidate, UnlockedChallengerAllocation, build_incumbent_partial_spec,
+    evaluate_incumbent_close_edges, evaluate_incumbent_l1_close_edge,
     select_cap_rotation_with_tranches,
 };
 use crate::strategy::pair_basis::scale_book_prices_sided;
@@ -260,6 +261,7 @@ struct ReplayChallengerMeta {
     sym_idx: usize,
     requested_usd: f64,
     min_req_usd: f64,
+    full_net_edge_bp: f64,
     comp_state: same_kernel_portfolio::ReplayCompetitorState,
     sibling_fx: Option<crate::strategy::pair_basis::FxScaleTriple>,
 }
@@ -516,11 +518,15 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             }
             _ => (effective_core.exit_bp, effective_core.slippage_bps),
         };
-        let Some((close_l1_edge_bp, close_l2_vwap_edge_bp)) =
-            evaluate_incumbent_close_edges(&eval_p, vh, pos_sign, close_qty, eff_slippage_bps)
-        else {
+        let Some(close_l1_edge_bp) = evaluate_incumbent_l1_close_edge(&eval_p, vh, pos_sign) else {
             continue;
         };
+        let close_l2_vwap_edge_bp =
+            evaluate_incumbent_close_edges(&eval_p, vh, pos_sign, close_qty, eff_slippage_bps)
+                .map(|(_, l2)| l2);
+        if !rot_cfg.allow_partial_tranche && close_l2_vwap_edge_bp.is_none() {
+            continue;
+        }
         let fc = observed_funding_clock.get(sym_idx).copied().flatten();
         let funding_exit_adj_bp =
             crate::strategy::pair_basis::market_meta::funding_exit_adjustment_bps(
@@ -690,6 +696,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             sym_idx: j,
             requested_usd: full_score.executable_notional_usd,
             min_req_usd,
+            full_net_edge_bp: full_score.net_edge_bp,
             comp_state,
             sibling_fx,
         });
@@ -735,12 +742,23 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
                     true,
                     use_conservative,
                 )?;
-                if alloc_min_edge.is_some_and(|m| re.net_edge_bp < m) {
+                if !re.net_edge_bp.is_finite()
+                    || re.net_edge_bp <= 0.0
+                    || !re.executable_notional_usd.is_finite()
+                    || re.executable_notional_usd + 1e-6 < meta.min_req_usd
+                    || alloc_min_edge.is_some_and(|m| re.net_edge_bp < m)
+                {
                     return None;
                 }
-                Some(re.executable_notional_usd.min(post_rem))
+                Some(UnlockedChallengerAllocation {
+                    executable_notional_usd: re.executable_notional_usd.min(post_rem),
+                    net_edge_bp: re.net_edge_bp,
+                })
             } else {
-                Some(meta.requested_usd.min(post_rem))
+                Some(UnlockedChallengerAllocation {
+                    executable_notional_usd: meta.requested_usd.min(post_rem),
+                    net_edge_bp: meta.full_net_edge_bp,
+                })
             }
         },
         |inc_idx, tranche_qty| {

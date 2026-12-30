@@ -743,3 +743,7 @@ mod m22_r2_tests;
 #[cfg(test)]
 #[path = "basis_replay_m23_tests.rs"]
 mod m23_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_m24_tests.rs"]
+mod m24_tests;

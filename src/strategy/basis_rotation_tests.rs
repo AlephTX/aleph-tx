@@ -28,7 +28,7 @@ fn inc(slot_idx: usize, open_ntl: f64, close_l2_bp: f64) -> RotationIncumbentCan
         hold_ms: 120_000,
         eff_voluntary_exit_bp: 2.0,
         close_l1_edge_bp: close_l2_bp,
-        close_l2_vwap_edge_bp: close_l2_bp,
+        close_l2_vwap_edge_bp: Some(close_l2_bp),
         incumbent_carry_bps: 0.0,
         partial: None,
     }
@@ -141,7 +141,7 @@ fn m22_p22a_rotation_math_size_scaling_dwell_floor_carry_and_target_bp() {
 
     // 4. Hard spread-blowout floor: L2 VWAP below exit_edge_floor_bps (-10.0) blocks even for huge chal.
     let mut blown = inc(0, 100.0, -1.0);
-    blown.close_l2_vwap_edge_bp = -10.5;
+    blown.close_l2_vwap_edge_bp = Some(-10.5);
     assert!(
         select_cap_rotation(
             &cfg,
@@ -302,7 +302,12 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
             None,
             &[inc3],
             &[chal(1, 15.0, 100.0)],
-            |_, _, f| Some(300.0 * f),
+            |_, _, f| {
+                Some(UnlockedChallengerAllocation {
+                    executable_notional_usd: 300.0 * f,
+                    net_edge_bp: 15.0,
+                })
+            },
             |_, _| Some((-1.0, -1.0)),
         )
         .is_none(),
@@ -314,7 +319,12 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
         None,
         &[inc3],
         &[chal(1, 15.0, 100.0)],
-        |_, _, f| Some(300.0 * f),
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 300.0 * f,
+                net_edge_bp: 15.0,
+            })
+        },
         |_, _| Some((-1.0, -1.0)),
     )
     .expect("partial tranche must unlock $100 challenger by unwinding 1.0 of 3.0");
@@ -337,7 +347,12 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
         None,
         &[inc_mgn],
         &[chal(1, 20.0, 50.0)],
-        |_, _, f| Some((200.0 * f * 0.10) / 0.20),
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: (200.0 * f * 0.10) / 0.20,
+                net_edge_bp: 20.0,
+            })
+        },
         |_, _| Some((-1.0, -1.0)),
     )
     .expect("heterogeneous IMR partial tranche must trigger");
@@ -359,7 +374,12 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
         None,
         &[inc_stub],
         &[chal(1, 20.0, 90.0)],
-        |_, _, f| Some(120.0 * f),
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 120.0 * f,
+                net_edge_bp: 20.0,
+            })
+        },
         |_, _| Some((-1.0, -1.0)),
     )
     .expect("unsafe partial stub must escalate cleanly to full unwind");
@@ -368,7 +388,7 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
     // 5. Thin L2 on full 3-clip (-20 bp < floor -10 bp) vs healthy L2 on 1-clip partial (-1 bp):
     //    Full unwind blocked; partial tranche re-evaluates L2 on 1.0 qty and passes cleanly!
     let mut inc_thin = inc3;
-    inc_thin.close_l2_vwap_edge_bp = -20.0;
+    inc_thin.close_l2_vwap_edge_bp = Some(-20.0);
     assert!(
         select_cap_rotation_with_tranches(
             &cfg_full,
@@ -376,7 +396,12 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
             None,
             &[inc_thin],
             &[chal(1, 25.0, 100.0)],
-            |_, _, f| Some(300.0 * f),
+            |_, _, f| {
+                Some(UnlockedChallengerAllocation {
+                    executable_notional_usd: 300.0 * f,
+                    net_edge_bp: 25.0,
+                })
+            },
             |_, q| Some((-1.0, if q <= dec("1.0") { -1.0 } else { -20.0 })),
         )
         .is_none()
@@ -387,9 +412,228 @@ fn m23_p23a_partial_tranche_economics_stub_safety_and_p23b_config_validation() {
         None,
         &[inc_thin],
         &[chal(1, 25.0, 100.0)],
-        |_, _, f| Some(300.0 * f),
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 300.0 * f,
+                net_edge_bp: 25.0,
+            })
+        },
         |_, q| Some((-1.0, if q <= dec("1.0") { -1.0 } else { -20.0 })),
     )
     .expect("1-clip tranche with clean L2 must pass even when 3-clip full L2 is thin");
     assert_eq!(d_thin.max_close_qty, Some(dec("1.0")));
+}
+
+#[test]
+fn m24_p24a_downsized_challenger_cosizing_and_p24b_attribution_summary() {
+    let now_ms = 200_000;
+
+    // 1. Default serde omits `allow_downsized_challenger`; validation requires `allow_partial_tranche`.
+    let def_json = serde_json::to_string(&CapRotationConfig::default()).unwrap();
+    assert!(!def_json.contains("allow_downsized_challenger"));
+    let bad = CapRotationConfig {
+        enabled: true,
+        allow_partial_tranche: false,
+        allow_downsized_challenger: true,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+    let mut disabled = bad;
+    disabled.enabled = false;
+    assert!(disabled.validate().is_ok());
+
+    let mut cfg_partial_only = enabled_cfg();
+    cfg_partial_only.allow_partial_tranche = true;
+    let mut cfg_cosize = cfg_partial_only;
+    cfg_cosize.allow_downsized_challenger = true;
+
+    let mut inc3 = inc(0, 300.0, -1.0);
+    inc3.close_l2_vwap_edge_bp = Some(-18.0);
+    inc3.partial = Some(RotationIncumbentPartialSpec {
+        close_qty: dec("3.0"),
+        shared_step: dec("0.1"),
+        min_partial_qty: dec("0.1"),
+        min_remaining_qty: dec("0.1"),
+        dust_qty: dec("0.05"),
+    });
+    let chal_200 = RotationChallengerCandidate {
+        slot_idx: 1,
+        net_edge_bp: 14.0,
+        expected_exit_bp_floor: 0.0,
+        requested_notional_usd: 200.0,
+        min_executable_notional_usd: 100.0,
+    };
+
+    // 2. L2-floor rescue: full $200 challenger needs 2.0 qty where L2 = -15 bp (< -10 bp floor),
+    //    while 1.2 qty ($120) clears L2 = -4 bp (>= -10 bp) and unlocks $120 downsized challenger!
+    assert!(
+        select_cap_rotation_with_tranches(
+            &cfg_partial_only,
+            now_ms,
+            None,
+            &[inc3],
+            &[chal_200],
+            |_, _, f| Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 300.0 * f,
+                net_edge_bp: 14.0,
+            }),
+            |_, q| Some((-1.0, if q <= dec("1.2") { -4.0 } else { -15.0 })),
+        )
+        .is_none(),
+        "without allow_downsized_challenger, thin L2 at $200 must skip rotation"
+    );
+    let d_l2 = select_cap_rotation_with_tranches(
+        &cfg_cosize,
+        now_ms,
+        None,
+        &[inc3],
+        &[chal_200],
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 300.0 * f,
+                net_edge_bp: 14.0,
+            })
+        },
+        |_, q| Some((-1.0, if q <= dec("1.2") { -4.0 } else { -15.0 })),
+    )
+    .expect("allow_downsized_challenger must co-size 1.2 qty ($120) clearing L2 floor");
+    assert_eq!(d_l2.max_close_qty, Some(dec("1.2")));
+    assert!(d_l2.downsized_challenger);
+    assert!((d_l2.planned_tranche_notional_usd - 120.0).abs() < 1e-6);
+    assert!((d_l2.planned_sacrifice_bps - 6.0).abs() < 1e-6);
+    assert!((d_l2.net_rotation_gain_bps - 8.0).abs() < 1e-6);
+
+    // 3. Minimal-tranche tightening when challenger quantizes to $100 steps ($100..$199 -> $100):
+    //    Even though L2 is clean up to 1.4 qty, tightening shrinks tranche from 1.4 -> 1.0 so we
+    //    never waste 0.4 of incumbent unwind for $0 extra challenger notional!
+    let d_tight = select_cap_rotation_with_tranches(
+        &cfg_cosize,
+        now_ms,
+        None,
+        &[inc3],
+        &[chal_200],
+        |_, _, f| {
+            let raw = 300.0 * f;
+            let quantized = (raw / 100.0).floor() * 100.0;
+            (quantized >= 100.0).then_some(UnlockedChallengerAllocation {
+                executable_notional_usd: quantized,
+                net_edge_bp: 16.0, // tighter downsized L1 edge
+            })
+        },
+        |_, q| Some((-1.0, if q <= dec("1.4") { -2.0 } else { -14.0 })),
+    )
+    .expect("tightening must pick 1.0 qty for $100 quantized challenger");
+    assert_eq!(d_tight.max_close_qty, Some(dec("1.0")));
+    assert!(d_tight.downsized_challenger);
+    assert!((d_tight.net_rotation_gain_bps - 12.0).abs() < 1e-6);
+
+    // 4. Non-monotonic MTM over-cap deficit ($50 deficit -> need >$150 to unlock $100):
+    //    k=1.0 unlocks $50 (<$100), k=1.5 unlocks $100 (scale=2/3, gain=14*2/3 - 3 = 6.33 >= 5),
+    //    k=2.0 has L2=-12 (fails floor). Co-sizer finds interior peak at k=1.5!
+    let d_def = select_cap_rotation_with_tranches(
+        &cfg_cosize,
+        now_ms,
+        None,
+        &[inc3],
+        &[chal_200],
+        |_, _, f| {
+            let rem = (300.0 * f - 50.0).max(0.0);
+            (rem >= 100.0).then_some(UnlockedChallengerAllocation {
+                executable_notional_usd: rem,
+                net_edge_bp: 14.0,
+            })
+        },
+        |_, q| Some((-1.0, if q <= dec("1.6") { -1.0 } else { -12.0 })),
+    )
+    .expect("interior feasible tranche under MTM deficit must be found");
+    assert_eq!(d_def.max_close_qty, Some(dec("1.6")));
+    assert!(d_def.downsized_challenger);
+
+    // 5. Net-gain rescue (L2 clears -10 bp floor at $200 with -9 bp, but net_gain = 14 - 11 = 3 < 5;
+    //    at 1.0 qty L2 = -1 bp => net_gain = 14 - 3 = 11 >= 5!).
+    let d_gain = select_cap_rotation_with_tranches(
+        &cfg_cosize,
+        now_ms,
+        None,
+        &[inc3],
+        &[chal_200],
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 300.0 * f,
+                net_edge_bp: 14.0,
+            })
+        },
+        |_, q| Some((-1.0, if q <= dec("1.0") { -1.0 } else { -9.0 })),
+    )
+    .expect("net-gain rescue must downsize when 2.0 qty passes L2 floor but fails min_gain");
+    assert_eq!(d_gain.max_close_qty, Some(dec("1.0")));
+    assert!(d_gain.downsized_challenger);
+
+    // 5b. Unexecutable full-clip L2 depth (`close_l2_vwap_edge_bp = None`, e.g., thin book beyond
+    //     `slippage_bps` for full 3.0 qty) is still cleanly rescued by partial/co-sized tranche!
+    let mut inc_depth_limited = inc3;
+    inc_depth_limited.close_l2_vwap_edge_bp = None;
+    let d_depth = select_cap_rotation_with_tranches(
+        &cfg_cosize,
+        now_ms,
+        None,
+        &[inc_depth_limited],
+        &[chal_200],
+        |_, _, f| {
+            Some(UnlockedChallengerAllocation {
+                executable_notional_usd: 300.0 * f,
+                net_edge_bp: 14.0,
+            })
+        },
+        |_, q| (q <= dec("1.2")).then_some((-1.0, -2.0)),
+    )
+    .expect("partial co-sizing must rescue incumbent whose full-clip L2 is depth-limited (None)");
+    assert_eq!(d_depth.max_close_qty, Some(dec("1.2")));
+    assert!(d_depth.downsized_challenger);
+
+    // 6. RotationAttributionAccumulator: empty -> None, weighted means & deterministic sorting.
+    let mut acc = RotationAttributionAccumulator::default();
+    assert!(acc.finalize(&["AAPL", "NVDA", "MSFT"]).is_none());
+    acc.record_passive_preempt(2, 0);
+    acc.record_rotation(RotationEvent {
+        incumbent_slot_idx: 2,
+        challenger_slot_idx: 0,
+        is_partial: true,
+        downsized_challenger: true,
+        rotated_notional_usd: 100.0,
+        realized_sacrifice_bps: 3.0,
+        expected_net_gain_bps: 11.0,
+    });
+    acc.record_rotation(RotationEvent {
+        incumbent_slot_idx: 2,
+        challenger_slot_idx: 0,
+        is_partial: false,
+        downsized_challenger: false,
+        rotated_notional_usd: 300.0,
+        realized_sacrifice_bps: 7.0,
+        expected_net_gain_bps: 7.0,
+    });
+    acc.record_rotation(RotationEvent {
+        incumbent_slot_idx: 0,
+        challenger_slot_idx: 1,
+        is_partial: false,
+        downsized_challenger: false,
+        rotated_notional_usd: 0.0, // zero notional ignored
+        realized_sacrifice_bps: 99.0,
+        expected_net_gain_bps: 99.0,
+    });
+    let sum = acc
+        .finalize(&["AAPL", "NVDA", "MSFT"])
+        .expect("non-empty summary");
+    assert_eq!(sum.total_rotations, 2);
+    assert_eq!(sum.total_partial_tranches, 1);
+    assert_eq!(sum.total_downsized_challengers, 1);
+    assert_eq!(sum.total_passive_preempts, 1);
+    assert!((sum.total_rotated_notional_usd - 400.0).abs() < 1e-9);
+    // Weighted mean: (100*3 + 300*7) / 400 = 2400 / 400 = 6.0; gain: (100*11 + 300*7) / 400 = 8.0.
+    assert!((sum.realized_sacrifice_bps - 6.0).abs() < 1e-9);
+    assert!((sum.expected_net_gain_bps - 8.0).abs() < 1e-9);
+    assert_eq!(sum.pairs.len(), 1);
+    assert_eq!(sum.pairs[0].incumbent_symbol, "MSFT");
+    assert_eq!(sum.pairs[0].challenger_symbol, "AAPL");
 }
