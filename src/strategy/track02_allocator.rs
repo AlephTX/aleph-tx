@@ -56,6 +56,9 @@ pub struct PairOpportunity {
     /// Existing reserved margin (USD) already held by this symbol on open/in-flight positions.
     #[serde(default)]
     pub existing_symbol_margin_usd: f64,
+    /// Minimum atomic clip notional (USD) required to execute (`0.0` allows partial allocation).
+    #[serde(default)]
+    pub min_executable_notional_usd: f64,
 }
 
 /// Ranked allocation decision produced by [`EdgePerQuotaAllocator`].
@@ -190,8 +193,11 @@ impl EdgePerQuotaAllocator {
                     || !c.net_expected_edge_bps.is_finite()
                     || !c.requested_notional_usd.is_finite()
                     || !c.base_imr_fraction.is_finite()
+                    || !c.min_executable_notional_usd.is_finite()
                     || c.requested_notional_usd <= 0.0
                     || c.base_imr_fraction <= 0.0
+                    || c.min_executable_notional_usd < 0.0
+                    || c.min_executable_notional_usd > c.requested_notional_usd + 1e-9
                     || c.net_expected_edge_bps < self.cfg.min_net_edge_bps
                 {
                     return None;
@@ -243,6 +249,11 @@ impl EdgePerQuotaAllocator {
                 continue;
             }
             let alloc_notional = alloc_margin / eff_imr;
+            if cand.min_executable_notional_usd > 0.0
+                && alloc_notional + 1e-9 < cand.min_executable_notional_usd
+            {
+                continue;
+            }
             remaining_margin = (remaining_margin - alloc_margin).max(0.0);
             *symbol_margin -= alloc_margin;
             out.push(QuotaAllocation {

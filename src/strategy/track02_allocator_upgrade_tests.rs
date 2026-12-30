@@ -17,6 +17,7 @@ fn non_actionable_sibling_does_not_phantom_starve_live_candidate() {
             actionable: false,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
         PairOpportunity {
             symbol: "LIVE".into(),
@@ -27,6 +28,7 @@ fn non_actionable_sibling_does_not_phantom_starve_live_candidate() {
             actionable: true,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
     ];
     let res = alloc.allocate(&cands, 100.0);
@@ -54,6 +56,7 @@ fn total_budget_cap_and_existing_symbol_margin_prevent_concentration_and_denomin
             actionable: true,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 40.0,
+            min_executable_notional_usd: 0.0,
         },
         PairOpportunity {
             symbol: "SYM_B".into(),
@@ -64,6 +67,7 @@ fn total_budget_cap_and_existing_symbol_margin_prevent_concentration_and_denomin
             actionable: true,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
     ];
     let res = alloc.allocate_with_context(
@@ -98,6 +102,7 @@ fn api_weight_shadow_price_penalizes_heavy_clips_and_zero_matches_legacy() {
             actionable: true,
             expected_api_weight: 4.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
         PairOpportunity {
             symbol: "LIGHT".into(),
@@ -108,6 +113,7 @@ fn api_weight_shadow_price_penalizes_heavy_clips_and_zero_matches_legacy() {
             actionable: true,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
     ];
     let legacy = alloc.allocate(&cands, 20.0);
@@ -124,4 +130,85 @@ fn api_weight_shadow_price_penalizes_heavy_clips_and_zero_matches_legacy() {
     // HEAVY eff_cost = 0.20 + 20/100 = 0.40 -> 15.0; LIGHT eff_cost = 0.20 + 5/100 = 0.25 -> 22.0.
     assert_eq!(shadow.len(), 1);
     assert_eq!(shadow[0].symbol, "LIGHT");
+}
+
+#[test]
+fn atomic_min_executable_notional_skips_unexecutable_ghost_and_rejects_invalid_bounds() {
+    let alloc = EdgePerQuotaAllocator::new(EdgePerQuotaConfig {
+        min_net_edge_bps: 1.0,
+        off_hours_imr_multiplier: 1.0,
+        max_single_symbol_quota_share: 0.50,
+    });
+    // Total margin budget = $20, max_single_symbol_quota_share = 50% => $10/symbol ($50 notional @ 0.20 IMR).
+    // GHOST wants $80 atomic clip (min_executable=$80 > $50 cap) with +30bp edge;
+    // FIT wants $40 atomic clip (min_executable=$40 <= $50 cap) with +12bp edge;
+    // NAN/NEG/OVER_REQ have invalid min_executable bounds and must fail closed.
+    let cands = vec![
+        PairOpportunity {
+            symbol: "GHOST".into(),
+            net_expected_edge_bps: 30.0,
+            requested_notional_usd: 80.0,
+            base_imr_fraction: 0.20,
+            is_off_hours: false,
+            actionable: true,
+            expected_api_weight: 1.0,
+            existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 80.0,
+        },
+        PairOpportunity {
+            symbol: "NAN_MIN".into(),
+            net_expected_edge_bps: 50.0,
+            requested_notional_usd: 40.0,
+            base_imr_fraction: 0.20,
+            is_off_hours: false,
+            actionable: true,
+            expected_api_weight: 1.0,
+            existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: f64::NAN,
+        },
+        PairOpportunity {
+            symbol: "NEG_MIN".into(),
+            net_expected_edge_bps: 50.0,
+            requested_notional_usd: 40.0,
+            base_imr_fraction: 0.20,
+            is_off_hours: false,
+            actionable: true,
+            expected_api_weight: 1.0,
+            existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: -5.0,
+        },
+        PairOpportunity {
+            symbol: "OVER_REQ".into(),
+            net_expected_edge_bps: 50.0,
+            requested_notional_usd: 40.0,
+            base_imr_fraction: 0.20,
+            is_off_hours: false,
+            actionable: true,
+            expected_api_weight: 1.0,
+            existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 45.0,
+        },
+        PairOpportunity {
+            symbol: "FIT".into(),
+            net_expected_edge_bps: 12.0,
+            requested_notional_usd: 40.0,
+            base_imr_fraction: 0.20,
+            is_off_hours: false,
+            actionable: true,
+            expected_api_weight: 1.0,
+            existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 40.0,
+        },
+    ];
+    let res = alloc.allocate_with_context(
+        &cands,
+        20.0,
+        QuotaAllocationContext {
+            total_margin_budget_usd: Some(20.0),
+            api_weight_shadow_price_usd: 0.0,
+        },
+    );
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].symbol, "FIT");
+    assert!((res[0].allocated_notional_usd - 40.0).abs() < 1e-6);
 }

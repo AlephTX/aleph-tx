@@ -55,6 +55,75 @@ impl PortfolioTelemetry {
         (equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn entry_budget_block_with_extra_margin(
+        &self,
+        siblings: SiblingBudgetSnapshot,
+        slot: crate::strategy::pair_basis::SlotValuation,
+        ts: u64,
+        clip: f64,
+        venues: (&'static str, &'static str),
+        extra_venue_margin_usd: (f64, f64),
+        caps: PortfolioRiskCaps,
+        notional_cap_basis: PortfolioNotionalCapBasis,
+    ) -> Option<&'static str> {
+        let (window, total, p, h) = siblings.with_slot(slot);
+        let allowed = |venue, open, extra_margin| {
+            self.venue_allows_entry_with_extra_margin(
+                venue,
+                open,
+                clip,
+                extra_margin,
+                caps.max_venue_margin_util,
+                caps.max_venue_leverage,
+            )
+        };
+        super::portfolio_notional_entry_block_reason_with_basis(
+            window,
+            ts,
+            total,
+            clip,
+            caps.portfolio_max_notional_usd,
+            allowed(venues.0, p, extra_venue_margin_usd.0),
+            allowed(venues.1, h, extra_venue_margin_usd.1),
+            notional_cap_basis,
+        )
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn venue_allows_entry_with_extra_margin(
+        &self,
+        venue: &'static str,
+        venue_open_notional_usd: f64,
+        clip_usd: f64,
+        extra_margin_usd: f64,
+        max_venue_margin_util: f64,
+        max_venue_leverage: f64,
+    ) -> bool {
+        let Some(&(equity, avail)) = self.venue_accounts.get(venue) else {
+            return false;
+        };
+        if !equity.is_finite()
+            || equity <= 0.0
+            || !avail.is_finite()
+            || !extra_margin_usd.is_finite()
+        {
+            return false;
+        }
+        let intra = self
+            .venue_intra_margin_consumed
+            .get(venue)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0)
+            + extra_margin_usd.max(0.0);
+        let eff_avail = (avail - intra).max(0.0);
+        let util = ((equity - eff_avail).max(0.0)) / equity;
+        if util >= max_venue_margin_util {
+            return false;
+        }
+        venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
+    }
+
     pub(in crate::runtime::pair_basis_portfolio) fn effective_equity_usd<
         P: VenuePort,
         H: VenuePort,

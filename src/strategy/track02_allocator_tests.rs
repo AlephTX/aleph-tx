@@ -17,6 +17,7 @@ fn edge_per_quota_allocator_applies_off_hours_1_5x_imr_and_ranks_fairly() {
             actionable: true,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
         PairOpportunity {
             symbol: "BTC".into(),
@@ -27,6 +28,7 @@ fn edge_per_quota_allocator_applies_off_hours_1_5x_imr_and_ranks_fairly() {
             actionable: true,
             expected_api_weight: 1.0,
             existing_symbol_margin_usd: 0.0,
+            min_executable_notional_usd: 0.0,
         },
     ];
     let res = alloc.allocate(&cands, 400.0);
@@ -51,6 +53,7 @@ fn edge_per_quota_allocator_shares_symbol_cap_across_opportunities() {
         actionable: true,
         expected_api_weight: 1.0,
         existing_symbol_margin_usd: 0.0,
+        min_executable_notional_usd: 0.0,
     };
     let second = PairOpportunity {
         net_expected_edge_bps: 7.0,
@@ -89,6 +92,7 @@ fn edge_per_quota_allocator_reserves_combined_imr_above_full_notional() {
         actionable: true,
         expected_api_weight: 1.0,
         existing_symbol_margin_usd: 0.0,
+        min_executable_notional_usd: 0.0,
     };
     let result = EdgePerQuotaAllocator::default().allocate(&[pair], 100.0);
 

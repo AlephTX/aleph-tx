@@ -298,6 +298,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.metrics.intra_window_unpriced_reserve_usd
     }
 
+    /// Estimate one-side USD notional for a dry-run `ShadowSignal` quantity using the
+    /// latest trusted hedge mid price, falling back to `cfg.clip_usd` if unavailable.
+    pub(crate) fn estimate_shadow_signal_notional_usd(&self, qty: Option<Decimal>) -> f64 {
+        let clip = self.cfg.clip_usd;
+        let mid = self.book_order.last_mid.mid_px;
+        qty.filter(|q| *q > Decimal::ZERO)
+            .and_then(|q| q.to_f64())
+            .filter(|q| q.is_finite() && *q > 0.0 && mid.is_finite() && mid > 0.0)
+            .map(|q| q * mid)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| {
+                if clip.is_finite() && clip > 0.0 {
+                    clip
+                } else {
+                    0.0
+                }
+            })
+    }
+
     pub(super) fn resolve_entry_block_reason(
         &mut self,
         now_ms: u64,

@@ -177,7 +177,6 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut portfolio_equity_delta = 0.0_f64;
     let mut peak_portfolio_equity_delta = 0.0_f64;
     let mut max_portfolio_drawdown_usd = 0.0_f64;
-    let mut sym_edges_bps: Vec<f64> = vec![0.0_f64; n];
     let mut sym_off_hours: Vec<bool> = vec![false; n];
     let mut allocator_state = manifest
         .track02_allocator
@@ -204,8 +203,6 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 sym_off_hours[i] =
                     same_kernel_helpers::session_is_off_hours_at(&configs[i], frame.now_ms);
                 if let Some((vp, vh)) = sess.visible_books(frame.now_ms) {
-                    sym_edges_bps[i] =
-                        same_kernel_helpers::compute_visible_pair_edge_bps(&configs[i], &vp, &vh);
                     observed_books[i] = Some((vp, vh));
                 }
             }
@@ -248,7 +245,6 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             has_shared_budget: shared_hedge_budget.is_some(),
             quota_util_pct,
             sym_reserved_gross: &sym_reserved_gross,
-            sym_edges_bps: &sym_edges_bps,
             sym_off_hours: &sym_off_hours,
             sym_imrs: &sym_imrs,
             total_capital_usd,
@@ -296,12 +292,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
 
         if let Some((_, observed_books)) = &mut allocator_state {
-            let vis = sessions[sym_idx].visible_books(frame.now_ms);
-            if let Some((ref vp, ref vh)) = vis {
-                sym_edges_bps[sym_idx] =
-                    same_kernel_helpers::compute_visible_pair_edge_bps(&configs[sym_idx], vp, vh);
-            }
-            observed_books[sym_idx] = vis;
+            observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
         }
         if let Some(next_f) = streams[sym_idx].next_frame()? {
             heap.push(Reverse((next_f.now_ms, sym_idx)));

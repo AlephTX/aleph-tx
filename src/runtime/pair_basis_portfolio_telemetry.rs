@@ -495,24 +495,14 @@ impl PortfolioTelemetry {
         caps: super::PortfolioRiskCaps,
         notional_cap_basis: super::config::PortfolioNotionalCapBasis,
     ) -> Option<&'static str> {
-        let (window, total, p, h) = siblings.with_slot(slot);
-        let allowed = |venue, open| {
-            self.venue_allows_entry(
-                venue,
-                open,
-                clip,
-                caps.max_venue_margin_util,
-                caps.max_venue_leverage,
-            )
-        };
-        portfolio_notional_entry_block_reason_with_basis(
-            window,
+        self.entry_budget_block_with_extra_margin(
+            siblings,
+            slot,
             ts,
-            total,
             clip,
-            caps.portfolio_max_notional_usd,
-            allowed(venues.0, p),
-            allowed(venues.1, h),
+            venues,
+            (0.0, 0.0),
+            caps,
             notional_cap_basis,
         )
     }
@@ -580,6 +570,7 @@ impl PortfolioTelemetry {
 
     /// Exchange-agnostic per-venue entry admission gate enforcing both margin utilization and
     /// venue-level gross leverage caps dynamically against the latest reconciled venue equity.
+    #[cfg(test)]
     pub(super) fn venue_allows_entry(
         &self,
         venue: &'static str,
@@ -588,24 +579,14 @@ impl PortfolioTelemetry {
         max_venue_margin_util: f64,
         max_venue_leverage: f64,
     ) -> bool {
-        let Some(&(equity, avail)) = self.venue_accounts.get(venue) else {
-            return false;
-        };
-        if !equity.is_finite() || equity <= 0.0 || !avail.is_finite() {
-            return false;
-        }
-        let intra = self
-            .venue_intra_margin_consumed
-            .get(venue)
-            .copied()
-            .unwrap_or(0.0)
-            .max(0.0);
-        let eff_avail = (avail - intra).max(0.0);
-        let util = ((equity - eff_avail).max(0.0)) / equity;
-        if util >= max_venue_margin_util {
-            return false;
-        }
-        venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
+        self.venue_allows_entry_with_extra_margin(
+            venue,
+            venue_open_notional_usd,
+            clip_usd,
+            0.0,
+            max_venue_margin_util,
+            max_venue_leverage,
+        )
     }
 
     pub(super) fn build_snapshot<P: VenuePort, H: VenuePort>(

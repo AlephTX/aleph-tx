@@ -380,6 +380,10 @@ where
     let any_confirmed_residual = coords
         .iter()
         .any(|c| c.confirmed_unplanned_residual_since_ms().is_some());
+    let mut virtual_agg_one_side_usd = 0.0_f64;
+    let mut virtual_venue_open = BTreeMap::<&'static str, f64>::new();
+    let mut virtual_venue_margin = BTreeMap::<&'static str, f64>::new();
+    let lev = caps.max_venue_leverage.max(1.0);
     let mut outcomes = Vec::with_capacity(order.len());
     for idx in order {
         let is_confirmed_residual = coords[idx]
@@ -395,7 +399,14 @@ where
         let cfg = coords[idx].config();
         let clip = cfg.clip_usd;
         let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
-        let siblings = SiblingBudgetSnapshot::capture(coords, idx, p_venue, h_venue);
+        let mut siblings = SiblingBudgetSnapshot::capture(coords, idx, p_venue, h_venue);
+        siblings.agg_notional += virtual_agg_one_side_usd;
+        siblings.primary_venue_open += virtual_venue_open.get(p_venue).copied().unwrap_or(0.0);
+        siblings.hedge_venue_open += virtual_venue_open.get(h_venue).copied().unwrap_or(0.0);
+        let extra_margin = (
+            virtual_venue_margin.get(p_venue).copied().unwrap_or(0.0),
+            virtual_venue_margin.get(h_venue).copied().unwrap_or(0.0),
+        );
         let eff_portfolio_equity = telemetry.effective_equity_usd(coords);
         let before_fx_blocks = coords[idx].metrics().fx_blocks;
         let mut observed_fx: Option<(u64, Option<FxQuote>)> = None;
@@ -412,12 +423,13 @@ where
             } else if daily_loss.would_breach(eff_portfolio_equity, utc_day_from_ms(ts)) {
                 Some("portfolio_daily_loss_halt")
             } else {
-                telemetry.entry_budget_block(
+                telemetry.entry_budget_block_with_extra_margin(
                     siblings,
                     slot_val,
                     ts,
                     clip,
                     (p_venue, h_venue),
+                    extra_margin,
                     caps,
                     notional_cap_basis,
                 )
@@ -439,6 +451,26 @@ where
                 blocked,
             )
             .await?;
+        if let PairStepOutcome::ShadowSignal {
+            action_kind: "enter_pair_ioc",
+            qty,
+            ..
+        } = outcome
+        {
+            let reserved_ntl = coords[idx].estimate_shadow_signal_notional_usd(qty);
+            if reserved_ntl.is_finite() && reserved_ntl > 0.0 {
+                virtual_agg_one_side_usd += reserved_ntl;
+                *virtual_venue_open.entry(p_venue).or_insert(0.0) += reserved_ntl;
+                if h_venue != p_venue {
+                    *virtual_venue_open.entry(h_venue).or_insert(0.0) += reserved_ntl;
+                }
+                let margin_usd = reserved_ntl / lev;
+                if margin_usd.is_finite() && margin_usd > 0.0 {
+                    *virtual_venue_margin.entry(p_venue).or_insert(0.0) += margin_usd;
+                    *virtual_venue_margin.entry(h_venue).or_insert(0.0) += margin_usd;
+                }
+            }
+        }
         if let Some(reason) = last_budget_block
             && matches!(&outcome, PairStepOutcome::Hold { reason: r } if r == reason)
         {
@@ -592,3 +624,7 @@ mod tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_shadow_m14_tests.rs"]
 mod m14_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_shadow_m15_tests.rs"]
+mod m15_tests;

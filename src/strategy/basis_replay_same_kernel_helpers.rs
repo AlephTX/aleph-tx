@@ -35,23 +35,6 @@ pub(super) fn require_legacy_compatible(cfg: &BasisReplayConfig) -> Result<()> {
 
 use crate::strategy::sequential_basis::SequentialLeg;
 
-pub(super) fn compute_visible_pair_edge_bps(
-    cfg: &BasisReplayConfig,
-    vis_p: &NormalizedLegBook,
-    vis_h: &NormalizedLegBook,
-) -> f64 {
-    let pa = vis_p.ask_px.to_f64().unwrap_or(0.0);
-    let pb = vis_p.bid_px.to_f64().unwrap_or(0.0);
-    let ha = vis_h.ask_px.to_f64().unwrap_or(0.0);
-    let hb = vis_h.bid_px.to_f64().unwrap_or(0.0);
-    if pa > 0.0 && ha > 0.0 {
-        let fee = effective_core_with_roundtrip_fee_gate(cfg).total_roundtrip_fee_bps();
-        ((hb / pa - 1.0).max(pb / ha - 1.0) * 1e4 - fee).max(0.0)
-    } else {
-        0.0
-    }
-}
-
 pub(super) fn session_is_off_hours_at(cfg: &BasisReplayConfig, now_ms: u64) -> bool {
     let regime = if cfg.use_dynamic_session_regime {
         session_regime_at(now_ms)

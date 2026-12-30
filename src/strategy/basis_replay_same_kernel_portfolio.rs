@@ -1,6 +1,9 @@
 //! Same-kernel multi-symbol portfolio replay (`VirtualClock` + `SimVenueGateway`) and
 //! Track 02 extension helpers for legacy parity.
 
+#[path = "basis_replay_portfolio_ranking.rs"]
+mod portfolio_ranking;
+
 pub(super) use super::same_kernel_helpers::{
     LegacyL2DepthClipInput, apply_legacy_carry_exit, apply_legacy_hybrid_hedge,
     apply_legacy_l2_depth_clip, evaluate_legacy_independent_carry_urgent_exit,
@@ -91,7 +94,6 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) has_shared_budget: bool,
     pub(super) quota_util_pct: f64,
     pub(super) sym_reserved_gross: &'a [f64],
-    pub(super) sym_edges_bps: &'a [f64],
     pub(super) sym_off_hours: &'a [bool],
     pub(super) sym_imrs: &'a [f64],
     pub(super) total_capital_usd: f64,
@@ -131,38 +133,50 @@ pub(super) fn evaluate_portfolio_entry_gate(
         let used_margin: f64 = (0..n).map(sym_existing_margin).sum();
         let cap_margin = gross_cap.map_or(ctx.total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
         let avail_margin = (cap_margin - used_margin).max(0.0);
-        let opps: Vec<PairOpportunity> = (0..n)
-            .filter(|&i| {
-                i == ctx.sym_idx
-                    || observed_frames[i].as_ref().is_some_and(|(vp, vh)| {
-                        ctx.configs[i]
-                            .core
-                            .book_problem(ctx.frame.now_ms, vp, vh)
-                            .is_none()
-                    })
-            })
-            .map(|i| PairOpportunity {
+        let port_rem_one_side = gross_cap.map(|cap| 0.5 * (cap - ctx.reserved_before).max(0.0));
+        let mut opps = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == ctx.sym_idx {
+                let net_edge =
+                    (cand.raw_edge_bp - cand.req_edge_bp + ctx.configs[i].core.entry_bp).max(0.0);
+                opps.push(PairOpportunity {
+                    symbol: ctx.manifest.entries[i].symbol.clone(),
+                    net_expected_edge_bps: net_edge,
+                    requested_notional_usd: cand.candidate_usd,
+                    base_imr_fraction: ctx.sym_imrs[i],
+                    is_off_hours: ctx.sym_off_hours[i],
+                    actionable: true,
+                    expected_api_weight: 1.0,
+                    existing_symbol_margin_usd: sym_existing_margin(i),
+                    min_executable_notional_usd: cand.candidate_usd,
+                });
+                continue;
+            }
+            let Some((vp, vh)) = observed_frames[i].as_ref() else {
+                continue;
+            };
+            let Some(score) = portfolio_ranking::score_visible_replay_competitor(
+                &ctx.configs[i],
+                ctx.frame.now_ms,
+                vp,
+                vh,
+                ctx.sym_reserved_gross[i],
+                port_rem_one_side,
+            ) else {
+                continue;
+            };
+            opps.push(PairOpportunity {
                 symbol: ctx.manifest.entries[i].symbol.clone(),
-                net_expected_edge_bps: if i == ctx.sym_idx {
-                    (cand.raw_edge_bp - cand.req_edge_bp + ctx.configs[i].core.entry_bp).max(0.0)
-                } else {
-                    ctx.sym_edges_bps[i]
-                },
-                requested_notional_usd: if i == ctx.sym_idx {
-                    cand.candidate_usd
-                } else {
-                    ctx.configs[i].core.clip_usd
-                },
+                net_expected_edge_bps: score.net_edge_bp,
+                requested_notional_usd: score.executable_notional_usd,
                 base_imr_fraction: ctx.sym_imrs[i],
                 is_off_hours: ctx.sym_off_hours[i],
-                actionable: i == ctx.sym_idx
-                    || (ctx.sym_edges_bps[i].is_finite()
-                        && ctx.sym_edges_bps[i] >= ctx.configs[i].core.entry_bp
-                        && ctx.sym_edges_bps[i] <= ctx.configs[i].core.max_entry_bp),
+                actionable: true,
                 expected_api_weight: 1.0,
                 existing_symbol_margin_usd: sym_existing_margin(i),
-            })
-            .collect();
+                min_executable_notional_usd: score.executable_notional_usd,
+            });
+        }
         let allocs = EdgePerQuotaAllocator::new(*alloc_cfg).allocate_with_context(
             &opps,
             avail_margin,
