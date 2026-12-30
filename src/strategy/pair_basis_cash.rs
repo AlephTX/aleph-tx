@@ -427,7 +427,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if let Some(fee_usd) = est_fee.and_then(|v| v.to_f64()).filter(|v| v.is_finite()) {
             self.metrics.total_est_fees_usd += fee_usd;
             self.record_priced_leg_fill_loss(
-                leg, is_buy, filled, avg_px, fx_usd, taker_bp, done_ms,
+                leg, is_buy, filled, avg_px, fx_usd, taker_bp, done_ms, false,
             );
         } else {
             self.note_new_day_unpriced_booking(done_ms);

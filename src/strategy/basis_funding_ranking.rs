@@ -21,7 +21,7 @@ fn default_max_abs_carry_adjust_bps() -> f64 {
     25.0
 }
 
-/// Opt-in funding-carry ranking and pre-settlement adverse-funding demotion policy.
+/// Opt-in funding-carry ranking and pre-settlement adverse-funding entry guard policy.
 ///
 /// Defaults keep `enabled = false` so existing portfolios and replay manifests remain bit-identical.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -30,9 +30,10 @@ pub struct FundingCarryRankingConfig {
     /// Enable carry-adjusted ranking (`net_edge_bp + carry_adj_bp`). Default `false`.
     pub enabled: bool,
     /// Expected holding horizon in hours used to value continuous funding carry (bps).
-    /// When inside `imminent_settlement_horizon_ms` with `imminent_settlement_weight > 0`, one
-    /// funding period is priced by the discrete upcoming settlement and only residual hold hours
-    /// accrue continuous carry, avoiding double-counting.
+    /// Decomposed independently per leg: when a leg settles inside `imminent_settlement_horizon_ms`
+    /// with `imminent_settlement_weight > 0`, that leg's own inferred cadence period is priced by
+    /// its discrete upcoming settlement and only its residual hold hours accrue continuous carry,
+    /// while a non-settling counter-leg still accrues its full `expected_hold_hours` carry.
     pub expected_hold_hours: f64,
     /// Weight in `[0.0, 2.0]` applied to continuous hold carry (default `1.0`).
     #[serde(default = "default_one")]
@@ -50,8 +51,9 @@ pub struct FundingCarryRankingConfig {
     /// Symmetric clamp on carry adjustment magnitude (`bps`, default `25.0`).
     #[serde(default = "default_max_abs_carry_adjust_bps")]
     pub max_abs_carry_adjust_bps: f64,
-    /// Optional minimum carry-adjusted edge (`bps`) required for a candidate to remain actionable
-    /// (live/shadow demotes below actionable peers; replay allocator excludes it).
+    /// Optional minimum carry-adjusted edge (`bps`) enforced uniformly across live, shadow, and
+    /// dual-kernel `research-replay` (entries below this floor are demoted in ranking AND hard-blocked
+    /// in live/shadow `entry_gate` / pre-dispatch guard and replay `evaluate_portfolio_entry_gate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_carry_adjusted_edge_bps: Option<f64>,
 }
@@ -143,36 +145,50 @@ pub(crate) fn funding_direction_blackout_blocked(
     dir_carry < -cfg.adverse_funding_block_bps
 }
 
-fn infer_synchronous_period_hours(fc: FundingClockSample, fallback_periods_per_day: f64) -> f64 {
-    let inferred = if let Some(p_day) = fc.primary_daily_carry_bps
-        && p_day.is_finite()
-        && fc.primary_funding_bps_per_period.is_finite()
-        && fc.primary_funding_bps_per_period.abs() > 1e-9
-    {
-        Some((p_day / fc.primary_funding_bps_per_period).abs())
-    } else if let Some(h_day) = fc.hedge_daily_carry_bps
-        && h_day.is_finite()
-        && fc.hedge_funding_bps_per_period.is_finite()
-        && fc.hedge_funding_bps_per_period.abs() > 1e-9
-    {
-        Some((h_day / fc.hedge_funding_bps_per_period).abs())
+#[allow(clippy::too_many_arguments)]
+fn leg_carry_contribution_bps(
+    cfg: &FundingCarryRankingConfig,
+    settle_bps: f64,
+    daily_opt: Option<f64>,
+    synchronous: bool,
+    imminent_active: bool,
+    fb_ppd: f64,
+    leg_sign: f64,
+) -> f64 {
+    let valid_day = daily_opt.filter(|d| d.is_finite());
+    let valid_settle = if settle_bps.is_finite() {
+        settle_bps
     } else {
-        None
+        0.0
     };
-    let ppd = inferred
-        .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 96.0)
-        .unwrap_or_else(|| {
-            if fallback_periods_per_day.is_finite() && fallback_periods_per_day > 0.0 {
-                fallback_periods_per_day.clamp(1.0, 96.0)
-            } else {
-                24.0
-            }
-        });
-    (24.0 / ppd).clamp(0.25, 24.0)
+    let leg_hourly_bps = if let Some(day) = valid_day {
+        day / 24.0
+    } else if synchronous {
+        valid_settle * (fb_ppd / 24.0)
+    } else {
+        0.0
+    };
+    let raw_leg = if imminent_active && valid_settle.abs() > 1e-12 {
+        let covered_hours = if let Some(day) = valid_day
+            && day.abs() > 1e-12
+        {
+            (24.0 * (valid_settle / day).abs()).clamp(0.25, 24.0)
+        } else {
+            (24.0 / fb_ppd).clamp(0.25, 24.0)
+        };
+        let residual_hours = (cfg.expected_hold_hours - covered_hours).max(0.0);
+        valid_settle * cfg.imminent_settlement_weight
+            + leg_hourly_bps * residual_hours * cfg.carry_weight
+    } else {
+        leg_hourly_bps * cfg.expected_hold_hours * cfg.carry_weight
+    };
+    let out = leg_sign * raw_leg;
+    if out.is_finite() { out } else { 0.0 }
 }
 
-/// Compute signed funding-carry adjustment (bps) for a candidate entry direction without
-/// double-counting imminent settlements against continuous expected hold carry.
+/// Compute signed funding-carry adjustment (bps) for a candidate entry direction via independent
+/// per-leg decomposition so staggered settlements (`:00` vs `:30`) never erase counter-leg carry
+/// and heterogeneous `8h vs 1h` schedules produce identical live & replay carry scores (`P1-3`).
 ///
 /// Returns `0.0` when `cfg.enabled` is `false`, `clock` is `None`, or `clock.next_settlement_ms`
 /// is non-zero and already expired (`< now_ms`).
@@ -194,56 +210,36 @@ pub(crate) fn funding_carry_adjustment_bps(
     if fc.next_settlement_ms > 0 && fc.next_settlement_ms < now_ms {
         return 0.0;
     }
-    let settle_carry_bps = if fc.primary_funding_bps_per_period.is_finite()
-        && fc.hedge_funding_bps_per_period.is_finite()
-    {
-        if dir_buy_primary {
-            fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
-        } else {
-            fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
-        }
-    } else {
-        0.0
-    };
     let fb_ppd = if fallback_periods_per_day.is_finite() && fallback_periods_per_day > 0.0 {
         fallback_periods_per_day.clamp(1.0, 96.0)
     } else {
         24.0
     };
-    let hourly_carry_bps = if let (Some(p_day), Some(h_day)) =
-        (fc.primary_daily_carry_bps, fc.hedge_daily_carry_bps)
-        && p_day.is_finite()
-        && h_day.is_finite()
-    {
-        let net_day = if dir_buy_primary {
-            h_day - p_day
-        } else {
-            p_day - h_day
-        };
-        net_day / 24.0
-    } else if fc.carry_rates_synchronous {
-        settle_carry_bps * (fb_ppd / 24.0)
-    } else {
-        0.0
-    };
-
     let imminent_active = cfg.imminent_settlement_horizon_ms > 0
         && cfg.imminent_settlement_weight > 0.0
         && fc.next_settlement_ms >= now_ms
         && fc.next_settlement_ms - now_ms <= cfg.imminent_settlement_horizon_ms;
 
-    let raw_carry = if imminent_active {
-        let period_hours = if fc.carry_rates_synchronous {
-            infer_synchronous_period_hours(fc, fb_ppd)
-        } else {
-            1.0
-        };
-        let residual_hours = (cfg.expected_hold_hours - period_hours).max(0.0);
-        settle_carry_bps * cfg.imminent_settlement_weight
-            + hourly_carry_bps * residual_hours * cfg.carry_weight
-    } else {
-        hourly_carry_bps * cfg.expected_hold_hours * cfg.carry_weight
-    };
+    // Long Primary pays positive primary funding (-1.0) and receives positive hedge funding (+1.0).
+    let primary_sign = if dir_buy_primary { -1.0 } else { 1.0 };
+    let hedge_sign = -primary_sign;
+    let raw_carry = leg_carry_contribution_bps(
+        cfg,
+        fc.primary_funding_bps_per_period,
+        fc.primary_daily_carry_bps,
+        fc.carry_rates_synchronous,
+        imminent_active,
+        fb_ppd,
+        primary_sign,
+    ) + leg_carry_contribution_bps(
+        cfg,
+        fc.hedge_funding_bps_per_period,
+        fc.hedge_daily_carry_bps,
+        fc.carry_rates_synchronous,
+        imminent_active,
+        fb_ppd,
+        hedge_sign,
+    );
     if !raw_carry.is_finite() {
         return 0.0;
     }

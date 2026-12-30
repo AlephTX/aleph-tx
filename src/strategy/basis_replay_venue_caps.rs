@@ -595,6 +595,10 @@ pub(super) fn evaluate_portfolio_entry_gate(
         }
     }
 
+    if !venue_alloc::no_allocator_entry_passes_carry_floor(ctx, &cand, capped_qty) {
+        return PortfolioEntryGateDecision::Block;
+    }
+
     if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state {
         let (active_net_edge, active_req_usd, active_min_usd) = if let Some(cq) = capped_qty {
             let vwap_raw =

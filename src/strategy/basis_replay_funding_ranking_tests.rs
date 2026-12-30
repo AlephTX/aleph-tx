@@ -460,10 +460,67 @@ fn m19_p19b_replay_carry_adjusted_allocator_and_expired_clock_dual_kernel() {
     );
 
     // Subcase E: Manifest validation rejects invalid FundingCarryRankingConfig:
-    let mut bad = base_manifest;
+    let mut bad = base_manifest.clone();
     bad.funding_carry_ranking = FundingCarryRankingConfig {
         adverse_carry_penalty_multiplier: 0.9,
         ..carry_cfg
     };
     assert!(bad.validate().is_err());
+
+    // Subcase F (M19 R2 [P1-2] + [P1-3]): No-allocator carry floor enforcement + staggered :00/:30
+    // counter-leg preservation in dual-kernel replay!
+    let fc_staggered_toxic = Some(FundingClockSample {
+        next_settlement_ms: settle_ms,
+        primary_funding_bps_per_period: 1.0,
+        hedge_funding_bps_per_period: 0.0, // Hedge settles at :30, not :00!
+        primary_daily_carry_bps: Some(24.0),
+        hedge_daily_carry_bps: Some(-480.0), // -20bp/h adverse hedge carry!
+        carry_rates_synchronous: false,
+    });
+    let staggered_manifest = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(500.0),
+        track02_allocator: None,
+        funding_carry_ranking: FundingCarryRankingConfig {
+            enabled: true,
+            expected_hold_hours: 1.0,
+            carry_weight: 1.0,
+            imminent_settlement_horizon_ms: 600_000,
+            imminent_settlement_weight: 1.0,
+            adverse_carry_penalty_multiplier: 1.0,
+            max_abs_carry_adjust_bps: 30.0,
+            min_carry_adjusted_edge_bps: Some(1.0),
+        },
+        entries: vec![sym_spec("SYM_STAG", "entropy-lighter")],
+        ..Default::default()
+    };
+    let stag_cfgs = vec![mk_cfg(t0, t0 + 30_000, fs)];
+    let stag_tapes = vec![vec![
+        frame(
+            t0,
+            "99.98",
+            "100.00",
+            "100.20",
+            "100.22",
+            fc_staggered_toxic,
+        ), // +16bp net - 21bp carry = -5bp < 1bp!
+        frame(
+            t0 + 20_000,
+            "100.05",
+            "100.07",
+            "100.00",
+            "100.02",
+            fc_staggered_toxic,
+        ),
+    ]];
+    let (st_leg, st_sk) = run_both_kernels(&staggered_manifest, &stag_cfgs, &stag_tapes);
+    for (name, rep) in [("legacy", &st_leg), ("same_kernel", &st_sk)] {
+        assert_eq!(
+            rep.total_entries_filled, 0,
+            "{name}: staggered -21bp carry must hard-block +16bp entry even without track02_allocator"
+        );
+        assert!(
+            rep.total_portfolio_notional_blocked_entries >= 1,
+            "{name}: blocked entry recorded"
+        );
+    }
 }

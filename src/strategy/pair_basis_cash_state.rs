@@ -436,8 +436,8 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
                     rolled.intra_window_unpriced_reserve_usd;
                 self.metrics.last_unpriced_reserve_ms = rolled.last_unpriced_reserve_ms;
                 if rolled.intra_window_unpriced_reserve_usd == 0.0 {
-                    self.metrics.intra_window_unpriced_reserve_by_leg_usd = [0.0, 0.0];
-                    self.metrics.last_unpriced_reserve_ms_by_leg = [0, 0];
+                    self.metrics.intra_window_unpriced_reserve_events_by_leg =
+                        [Vec::new(), Vec::new()];
                 }
             }
             Ok(None) => {}
@@ -483,8 +483,7 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
             return;
         }
         self.metrics.intra_window_unpriced_reserve_usd = 0.0;
-        self.metrics.intra_window_unpriced_reserve_by_leg_usd = [0.0, 0.0];
-        self.metrics.last_unpriced_reserve_ms_by_leg = [0, 0];
+        self.metrics.intra_window_unpriced_reserve_events_by_leg = [Vec::new(), Vec::new()];
         let clear_carried = self
             .cash_guard
             .as_ref()

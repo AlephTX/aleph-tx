@@ -18,8 +18,8 @@ pub(in crate::strategy::pair_basis) use exit_guard::{
 };
 pub(in crate::strategy::pair_basis) use guard::Sample;
 pub(in super::super) use guard::{
-    Blocked, EntryDispatchPlan, FastBookObservation, Guard, Inputs, combined_spread_bps,
-    observe_fast_book,
+    BlockCheck, Blocked, EntryDispatchPlan, FastBookObservation, Guard, Inputs,
+    combined_spread_bps, entry_passes_funding_carry_floor, observe_fast_book,
 };
 pub(crate) use guard::{EntryGateDecision, SlotValuation};
 

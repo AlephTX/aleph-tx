@@ -555,18 +555,27 @@ impl PortfolioTelemetry {
     }
 
     pub(super) fn record_venue_account(&mut self, venue: &'static str, acct: &VenueAccountState) {
-        if acct.equity_usd.is_finite() && acct.available_margin_usd.is_finite() {
-            self.venue_accounts
-                .insert(venue, (acct.equity_usd, acct.available_margin_usd));
-            self.venue_intra_margin_consumed.insert(venue, 0.0);
-            self.slot_intra_margin_consumed
-                .retain(|(_, v), _| *v != venue);
-            if acct.is_authoritative && acct.equity_usd > 0.0 && acct.observed_at_ms > 0 {
-                self.venue_account_observed_ms
-                    .entry(venue)
-                    .and_modify(|prev| *prev = (*prev).max(acct.observed_at_ms))
-                    .or_insert(acct.observed_at_ms);
-            }
+        if !acct.equity_usd.is_finite() || !acct.available_margin_usd.is_finite() {
+            return;
+        }
+        let prev_obs = self
+            .venue_account_observed_ms
+            .get(venue)
+            .copied()
+            .unwrap_or(0);
+        if prev_obs > 0 && (!acct.is_authoritative || acct.observed_at_ms < prev_obs) {
+            return;
+        }
+        self.venue_accounts
+            .insert(venue, (acct.equity_usd, acct.available_margin_usd));
+        self.venue_intra_margin_consumed.insert(venue, 0.0);
+        self.slot_intra_margin_consumed
+            .retain(|(_, v), _| *v != venue);
+        if acct.is_authoritative && acct.equity_usd > 0.0 && acct.observed_at_ms > 0 {
+            self.venue_account_observed_ms
+                .entry(venue)
+                .and_modify(|prev| *prev = (*prev).max(acct.observed_at_ms))
+                .or_insert(acct.observed_at_ms);
         }
     }
 

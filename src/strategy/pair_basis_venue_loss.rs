@@ -1,13 +1,19 @@
-//! Per-leg intra-window realized cash loss and unpriced loss-reserve attribution for
-//! [`PairBasisCoordinator`] (Milestone 19 Pillar 19A).
+//! Per-leg timestamped intra-window realized cash loss, hedged portfolio signed net-cash,
+//! and unpriced loss-reserve attribution for [`PairBasisCoordinator`] (Milestone 19 Pillar 19A).
 //!
-//! Tracks monotonic loss-only equity outflows per leg (fees + realized close losses + orphan
-//! entry-unwind losses + conservative unpriced reserves) until each leg's venue delivers an
-//! authoritative account snapshot with `observed_at_ms >= last_loss_ms`, matching replay
-//! Pillar 18A's dynamic per-venue equity contraction between REST account polls.
+//! - Isolated per-venue collateral (`unreconciled_venue_equity_deduction_usd`) uses strictly
+//!   loss-only outflows (`fee + (-close_pnl).max(0)`) + unpriced reserves so an un-transferred
+//!   gain on one venue can never inflate leverage/margin headroom on another venue.
+//! - Portfolio-wide daily-loss equity (`unreconciled_slot_realized_loss_usd`, `P1-1`) uses
+//!   signed per-leg net cash (crediting positive close PnL ONLY on balanced fully-hedged exits
+//!   with valid dual-leg cost basis) so profitable hedged exits never trip false portfolio halts
+//!   while asymmetric venue reconciliation still prevents transient single-sided gain inflation.
+//! - Compact timestamped `Vec<(u64, f64)>` per leg (`P2-1`) prunes `ts <= obs_ms` so interleaved
+//!   async REST polls never double-deduct already-reconciled fills.
 
 use super::{CycleFills, PairBasisCoordinator};
 use crate::runtime::venue_port::{LegRole, VenuePort};
+use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
 use crate::strategy::pair_basis::FxQuote;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -16,9 +22,173 @@ fn leg_index(leg: LegRole) -> usize {
     usize::from(leg == LegRole::Hedge)
 }
 
+fn push_nonneg_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
+    if delta == 0.0 {
+        return;
+    }
+    let val = if delta.is_finite() && delta > 0.0 {
+        delta
+    } else {
+        f64::INFINITY
+    };
+    if let Some(last) = events.last_mut()
+        && last.0 == ts_ms
+    {
+        if !last.1.is_finite() || !val.is_finite() {
+            last.1 = f64::INFINITY;
+        } else {
+            last.1 += val;
+        }
+    } else {
+        events.push((ts_ms, val));
+    }
+}
+
+fn push_signed_event(events: &mut Vec<(u64, f64)>, ts_ms: u64, delta: f64) {
+    if !delta.is_finite() || delta == 0.0 {
+        return;
+    }
+    if let Some(last) = events.last_mut()
+        && last.0 == ts_ms
+    {
+        last.1 += delta;
+    } else {
+        events.push((ts_ms, delta));
+    }
+}
+
+fn sum_unreconciled(events: &[(u64, f64)], obs_ms: u64) -> f64 {
+    events
+        .iter()
+        .filter(|&&(ts, _)| obs_ms == 0 || ts > obs_ms)
+        .map(|&(_, v)| v)
+        .sum()
+}
+
+fn sum_all(events: &[(u64, f64)]) -> f64 {
+    events.iter().map(|&(_, v)| v).sum()
+}
+
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
-    /// Book a conservative unpriced loss reserve attributed to `leg` (updating both per-leg and
-    /// slot-wide intra-window reserve totals).
+    /// Update opt-in funding-carry ranking & entry-floor policy enforced by live/shadow `entry_gate`
+    /// and pre-dispatch `Guard::check` (`P1-2`).
+    pub(crate) fn set_funding_carry_ranking(&mut self, cfg: FundingCarryRankingConfig) {
+        self.funding_carry_ranking = cfg;
+    }
+
+    /// Apply `entry_gate` (block or clip downsize), post-downsize `min_carry_adjusted_edge_bps`
+    /// floor (`P1-2`), and `entry_cooldown_until_ms` to candidate entries before signal/dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn apply_entry_gate_and_carry_floor(
+        &mut self,
+        action: &mut crate::strategy::basis_core::BasisCoreAction,
+        eval_primary: &crate::strategy::basis_core::NormalizedLegBook,
+        hedge_book: &crate::strategy::basis_core::NormalizedLegBook,
+        floor_px: Option<Decimal>,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+        funding_clock: Option<crate::strategy::basis_core::FundingClockSample>,
+        now_ms: u64,
+        slot_valuation: super::super::entry::SlotValuation,
+        check_blocked: &mut super::super::entry::BlockCheck<'_>,
+    ) -> Option<super::PairStepOutcome> {
+        use crate::strategy::basis_core::BasisCoreAction;
+        if !matches!(
+            action,
+            BasisCoreAction::EnterPairIoc { .. }
+                | BasisCoreAction::Hold {
+                    reason: super::super::FX_ENTRY_HOLD_REASON
+                }
+        ) {
+            return None;
+        }
+        match check_blocked(now_ms, slot_valuation) {
+            super::super::entry::EntryGateDecision::Block(reason) => {
+                self.core.clear_undispatched_in_flight();
+                return Some(super::PairStepOutcome::Hold {
+                    reason: reason.to_owned(),
+                });
+            }
+            super::super::entry::EntryGateDecision::AllowCapped(cap_usd) => {
+                if matches!(action, BasisCoreAction::EnterPairIoc { .. })
+                    && !self.core.downsize_enter_action(
+                        action,
+                        eval_primary,
+                        hedge_book,
+                        floor_px,
+                        cap_usd,
+                    )
+                {
+                    self.core.clear_undispatched_in_flight();
+                    return Some(super::PairStepOutcome::Hold {
+                        reason: "portfolio_notional_cap".to_owned(),
+                    });
+                }
+            }
+            super::super::entry::EntryGateDecision::Allow => {}
+        }
+        if !self.action_passes_funding_carry_floor(
+            action,
+            eval_primary,
+            hedge_book,
+            regime,
+            funding_clock,
+            now_ms,
+        ) {
+            self.core.clear_undispatched_in_flight();
+            return Some(super::PairStepOutcome::Hold {
+                reason: "funding_carry_edge_below_min".to_owned(),
+            });
+        }
+        if now_ms < self.entry_cooldown_until_ms {
+            self.core.clear_undispatched_in_flight();
+            self.metrics.cooldown_blocks += 1;
+            return Some(super::PairStepOutcome::Hold {
+                reason: "orphan_unwind_cooldown".to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Enforce `funding_carry_ranking.min_carry_adjusted_edge_bps` on a (possibly downsized)
+    /// `EnterPairIoc` action before signal/dispatch accounting (`P1-2`).
+    pub(super) fn action_passes_funding_carry_floor(
+        &self,
+        action: &crate::strategy::basis_core::BasisCoreAction,
+        eval_primary: &crate::strategy::basis_core::NormalizedLegBook,
+        hedge_book: &crate::strategy::basis_core::NormalizedLegBook,
+        regime: crate::strategy::kalman_basis::SessionRegime,
+        funding_clock: Option<crate::strategy::basis_core::FundingClockSample>,
+        now_ms: u64,
+    ) -> bool {
+        let crate::strategy::basis_core::BasisCoreAction::EnterPairIoc {
+            direction_primary_buy,
+            qty,
+            primary_limit_px,
+            hedge_limit_px,
+            req_edge_bp,
+            ..
+        } = *action
+        else {
+            return true;
+        };
+        super::super::entry::entry_passes_funding_carry_floor(
+            &self.funding_carry_ranking,
+            self.core.config(),
+            regime,
+            eval_primary,
+            hedge_book,
+            direction_primary_buy,
+            primary_limit_px,
+            hedge_limit_px,
+            qty,
+            req_edge_bp,
+            funding_clock,
+            now_ms,
+        )
+    }
+
+    /// Book a conservative unpriced loss reserve attributed to `leg` (updating both per-leg
+    /// timestamped events and slot-wide intra-window reserve totals).
     pub(super) fn book_leg_unpriced_loss_reserve(
         &mut self,
         leg: LegRole,
@@ -29,13 +199,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             return;
         }
         let idx = leg_index(leg);
-        self.metrics.last_unpriced_reserve_ms_by_leg[idx] =
-            self.metrics.last_unpriced_reserve_ms_by_leg[idx].max(done_ms);
-        if reserve_usd.is_finite() && reserve_usd > 0.0 {
-            self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx] += reserve_usd;
-        } else {
-            self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx] = f64::INFINITY;
-        }
+        push_nonneg_event(
+            &mut self.metrics.intra_window_unpriced_reserve_events_by_leg[idx],
+            done_ms,
+            reserve_usd,
+        );
         self.metrics.leg_open_pos_cost_usd[idx] = (Decimal::ZERO, 0.0);
         self.book_unpriced_loss_reserve(reserve_usd, done_ms);
     }
@@ -50,29 +218,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if reserve_usd == 0.0 {
             return;
         }
-        for idx in 0..2 {
-            self.metrics.last_unpriced_reserve_ms_by_leg[idx] =
-                self.metrics.last_unpriced_reserve_ms_by_leg[idx].max(done_ms);
-            if reserve_usd.is_finite() && reserve_usd > 0.0 {
-                self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx] =
-                    self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx].max(reserve_usd);
-            } else {
-                self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx] = f64::INFINITY;
-            }
+        for events in &mut self.metrics.intra_window_unpriced_reserve_events_by_leg {
+            push_nonneg_event(events, done_ms, reserve_usd);
         }
     }
 
-    fn book_leg_realized_loss(&mut self, idx: usize, loss_usd: f64, done_ms: u64) {
-        if !loss_usd.is_finite() || loss_usd <= 0.0 {
-            return;
-        }
-        self.metrics.intra_window_realized_loss_by_leg_usd[idx] += loss_usd;
-        self.metrics.last_realized_loss_ms_by_leg[idx] =
-            self.metrics.last_realized_loss_ms_by_leg[idx].max(done_ms);
-    }
-
-    /// Update per-leg USD cost basis and record conservative loss-only realized equity outflows
-    /// (taker/maker fees + negative close PnL; never inflates equity on un-reconciled gains).
+    /// Update per-leg USD cost basis and record:
+    /// 1. Strictly loss-only realized outflows (fees + negative close PnL) for isolated venue caps.
+    /// 2. Signed per-leg net cash for portfolio-wide daily-loss equity (crediting positive close
+    ///    PnL ONLY when `allow_positive_portfolio_credit` is true on a balanced hedged close).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_priced_leg_fill_loss(
         &mut self,
@@ -83,6 +237,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         fx_usd: Option<Decimal>,
         fee_bps: f64,
         done_ms: u64,
+        allow_positive_portfolio_credit: bool,
     ) {
         if qty <= Decimal::ZERO {
             return;
@@ -101,13 +256,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.metrics.leg_open_pos_cost_usd[idx] = (Decimal::ZERO, 0.0);
             return;
         };
-        let mut loss_usd = 0.0_f64;
-        if fee_bps.is_finite() && fee_bps > 0.0 {
-            let fee_usd = qty_f * unit_usd * (fee_bps / 10_000.0);
-            if fee_usd.is_finite() && fee_usd > 0.0 {
-                loss_usd += fee_usd;
-            }
-        }
+        let fee_usd = if fee_bps.is_finite() && fee_bps > 0.0 {
+            let f = qty_f * unit_usd * (fee_bps / 10_000.0);
+            if f.is_finite() && f > 0.0 { f } else { 0.0 }
+        } else {
+            0.0
+        };
+        let mut realized_pnl = 0.0_f64;
         let signed_delta = if is_buy { qty } else { -qty };
         let (prev_qty, prev_avg) = self.metrics.leg_open_pos_cost_usd[idx];
         if prev_qty.is_zero() || (prev_qty > Decimal::ZERO) == is_buy {
@@ -126,9 +281,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 && let Some(close_f) = close_qty.to_f64().filter(|v| v.is_finite() && *v > 0.0)
             {
                 let close_sign = if prev_qty > Decimal::ZERO { 1.0 } else { -1.0 };
-                let realized_pnl = close_f * (unit_usd - prev_avg) * close_sign;
-                if realized_pnl.is_finite() && realized_pnl < 0.0 {
-                    loss_usd += -realized_pnl;
+                let pnl = close_f * (unit_usd - prev_avg) * close_sign;
+                if pnl.is_finite() {
+                    realized_pnl = pnl;
                 }
             }
             let next_qty = prev_qty + signed_delta;
@@ -141,11 +296,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             };
             self.metrics.leg_open_pos_cost_usd[idx] = (next_qty, next_avg);
         }
-        self.book_leg_realized_loss(idx, loss_usd, done_ms);
+
+        let venue_loss_usd = fee_usd + (-realized_pnl).max(0.0);
+        if venue_loss_usd.is_finite() && venue_loss_usd > 0.0 {
+            push_nonneg_event(
+                &mut self.metrics.intra_window_realized_loss_events_by_leg[idx],
+                done_ms,
+                venue_loss_usd,
+            );
+        }
+        let port_pnl = if allow_positive_portfolio_credit {
+            realized_pnl
+        } else {
+            realized_pnl.min(0.0)
+        };
+        push_signed_event(
+            &mut self.metrics.intra_window_signed_net_cash_events_by_leg[idx],
+            done_ms,
+            port_pnl - fee_usd,
+        );
     }
 
-    /// Attribute per-leg fees, orphan entry-unwind round-trip losses, and close PnL losses from
-    /// a completed [`CycleFills`] step directly to each leg's venue.
+    /// Attribute per-leg fees, orphan entry-unwind round-trip losses, and close PnL from a
+    /// completed [`CycleFills`] step to both isolated venue loss ledgers and portfolio net-cash.
     pub(super) fn record_paired_leg_losses(
         &mut self,
         fills: CycleFills,
@@ -175,6 +348,31 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let first_taker_bp = first_spec.taker_fee_bps;
         let second_taker_bp = second_spec.taker_fee_bps;
 
+        // Credit positive close PnL into portfolio signed net cash ONLY when this cycle is a
+        // balanced, fully hedged, dual-priced reduction against valid opposite-signed cost bases.
+        let idx1 = leg_index(fills.first_leg);
+        let idx2 = leg_index(fills.first_leg.other());
+        let (q1, avg1) = self.metrics.leg_open_pos_cost_usd[idx1];
+        let (q2, avg2) = self.metrics.leg_open_pos_cost_usd[idx2];
+        let balanced_hedged_close = fills.first.0 > Decimal::ZERO
+            && fills.first.0 == fills.second.0
+            && fills.entry_unwound.is_zero()
+            && fx1.is_some()
+            && fx2.is_some()
+            && fills.first.1.is_some_and(|p| p > Decimal::ZERO)
+            && fills.second.1.is_some_and(|p| p > Decimal::ZERO)
+            && !q1.is_zero()
+            && !q2.is_zero()
+            && (q1 > Decimal::ZERO) != (q2 > Decimal::ZERO)
+            && (q1 > Decimal::ZERO) != fills.first_buy
+            && (q2 > Decimal::ZERO) != !fills.first_buy
+            && fills.first.0 <= q1.abs()
+            && fills.second.0 <= q2.abs()
+            && avg1.is_finite()
+            && avg1 > 0.0
+            && avg2.is_finite()
+            && avg2 > 0.0;
+
         self.record_priced_leg_fill_loss(
             fills.first_leg,
             fills.first_buy,
@@ -183,6 +381,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             fx1,
             first_bp,
             done_ms,
+            balanced_hedged_close,
         );
         if fills.entry_unwound > Decimal::ZERO {
             self.record_priced_leg_fill_loss(
@@ -193,6 +392,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 fx1,
                 first_taker_bp,
                 done_ms,
+                false,
             );
         }
         self.record_priced_leg_fill_loss(
@@ -203,6 +403,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             fx2,
             second_taker_bp,
             done_ms,
+            balanced_hedged_close,
         );
     }
 
@@ -217,28 +418,20 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
     }
 
-    /// Clear a leg's intra-window realized losses and per-leg unpriced reserve once its venue
-    /// delivers an authoritative account snapshot at `obs_ms >= last_*_ms`.
+    /// Prune timestamped intra-window realized losses, signed net cash, and per-leg unpriced
+    /// reserves at or before an authoritative `obs_ms` venue account watermark (`P2-1`).
     pub(crate) fn clear_reconciled_leg_intra_state(&mut self, leg: LegRole, obs_ms: u64) {
         if obs_ms == 0 {
             return;
         }
         let idx = leg_index(leg);
-        if self.metrics.last_realized_loss_ms_by_leg[idx] > 0
-            && obs_ms >= self.metrics.last_realized_loss_ms_by_leg[idx]
-        {
-            self.metrics.intra_window_realized_loss_by_leg_usd[idx] = 0.0;
-            self.metrics.last_realized_loss_ms_by_leg[idx] = 0;
-        }
-        if self.metrics.last_unpriced_reserve_ms_by_leg[idx] > 0
-            && obs_ms >= self.metrics.last_unpriced_reserve_ms_by_leg[idx]
-        {
-            self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx] = 0.0;
-            self.metrics.last_unpriced_reserve_ms_by_leg[idx] = 0;
-        }
+        self.metrics.intra_window_realized_loss_events_by_leg[idx].retain(|&(ts, _)| ts > obs_ms);
+        self.metrics.intra_window_signed_net_cash_events_by_leg[idx].retain(|&(ts, _)| ts > obs_ms);
+        self.metrics.intra_window_unpriced_reserve_events_by_leg[idx]
+            .retain(|&(ts, _)| ts > obs_ms);
     }
 
-    /// Sync per-leg cost basis and (in single-pair mode) clear reconciled per-leg intra-window
+    /// Sync per-leg cost basis and (in single-pair mode) prune reconciled per-leg intra-window
     /// realized losses / unpriced reserves after venue account reconciliation.
     pub(crate) fn sync_reconciled_accounts_intra_state(
         &mut self,
@@ -256,9 +449,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
     }
 
-    /// Un-reconciled equity deduction (unpriced loss reserves + realized cash losses) attributed
-    /// by this slot to `venue`, active until `venue_observed_ms >= last_*_ms` (`obs == 0` stays
-    /// conservatively active).
+    /// Un-reconciled isolated-venue equity deduction (loss-only realized outflows + unpriced
+    /// reserves) attributed by this slot to `venue`, summing only events with `ts > obs_ms`
+    /// (`obs_ms == 0` keeps all events active).
     pub(crate) fn unreconciled_venue_equity_deduction_usd(
         &self,
         venue: &str,
@@ -269,33 +462,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if !p_hit && !h_hit {
             return 0.0;
         }
-        let leg_unpriced = |idx: usize| -> f64 {
-            let r = self.metrics.intra_window_unpriced_reserve_by_leg_usd[idx];
-            let ms = self.metrics.last_unpriced_reserve_ms_by_leg[idx];
-            if (r > 0.0 || !r.is_finite()) && (venue_observed_ms == 0 || venue_observed_ms < ms) {
-                r
-            } else {
-                0.0
-            }
-        };
-        let leg_loss = |idx: usize| -> f64 {
-            let l = self.metrics.intra_window_realized_loss_by_leg_usd[idx];
-            let ms = self.metrics.last_realized_loss_ms_by_leg[idx];
-            if (l > 0.0 || !l.is_finite()) && (venue_observed_ms == 0 || venue_observed_ms < ms) {
-                l
-            } else {
-                0.0
-            }
-        };
         let mut unpriced = 0.0_f64;
         let mut loss = 0.0_f64;
         if p_hit {
-            unpriced += leg_unpriced(0);
-            loss += leg_loss(0);
+            unpriced += sum_unreconciled(
+                &self.metrics.intra_window_unpriced_reserve_events_by_leg[0],
+                venue_observed_ms,
+            );
+            loss += sum_unreconciled(
+                &self.metrics.intra_window_realized_loss_events_by_leg[0],
+                venue_observed_ms,
+            );
         }
         if h_hit {
-            unpriced += leg_unpriced(1);
-            loss += leg_loss(1);
+            unpriced += sum_unreconciled(
+                &self.metrics.intra_window_unpriced_reserve_events_by_leg[1],
+                venue_observed_ms,
+            );
+            loss += sum_unreconciled(
+                &self.metrics.intra_window_realized_loss_events_by_leg[1],
+                venue_observed_ms,
+            );
         }
         if p_hit && h_hit {
             let slot_tot = self.metrics.intra_window_unpriced_reserve_usd;
@@ -306,25 +493,32 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         unpriced + loss
     }
 
-    /// Total un-reconciled realized cash losses across both legs for portfolio-wide equity checks.
+    /// Portfolio-wide un-reconciled net realized drawdown for `DailyLossGuard` (`P1-1`):
+    /// nets hedged counter-leg close gains against losing-leg drawdowns (`(-(net_p + net_h)).max(0)`)
+    /// so profitable hedged exits never trip false portfolio halts while asymmetric venue polling
+    /// still blocks transient single-sided gain inflation.
     pub(crate) fn unreconciled_slot_realized_loss_usd(&self, p_obs_ms: u64, h_obs_ms: u64) -> f64 {
-        let active = |idx: usize, obs: u64| -> f64 {
-            let l = self.metrics.intra_window_realized_loss_by_leg_usd[idx];
-            let ms = self.metrics.last_realized_loss_ms_by_leg[idx];
-            if (l > 0.0 || !l.is_finite()) && (obs == 0 || obs < ms) {
-                l
-            } else {
-                0.0
-            }
-        };
-        active(0, p_obs_ms) + active(1, h_obs_ms)
+        let net_p = sum_unreconciled(
+            &self.metrics.intra_window_signed_net_cash_events_by_leg[0],
+            p_obs_ms,
+        );
+        let net_h = sum_unreconciled(
+            &self.metrics.intra_window_signed_net_cash_events_by_leg[1],
+            h_obs_ms,
+        );
+        let combined = net_p + net_h;
+        if !combined.is_finite() {
+            f64::INFINITY
+        } else {
+            (-combined).max(0.0)
+        }
     }
 
-    /// O(1) summary of this slot's intra-window loss & unpriced reserve state for intra-sweep
+    /// O(1)-ish summary of this slot's intra-window loss & unpriced reserve state for intra-sweep
     /// sibling change detection (`SlotSiblingState`).
     pub(crate) fn total_intra_equity_deduction_usd(&self) -> f64 {
         self.metrics.intra_window_unpriced_reserve_usd
-            + self.metrics.intra_window_realized_loss_by_leg_usd[0]
-            + self.metrics.intra_window_realized_loss_by_leg_usd[1]
+            + sum_all(&self.metrics.intra_window_realized_loss_events_by_leg[0])
+            + sum_all(&self.metrics.intra_window_realized_loss_events_by_leg[1])
     }
 }

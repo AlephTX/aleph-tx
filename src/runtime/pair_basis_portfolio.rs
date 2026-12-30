@@ -523,6 +523,7 @@ where
                 }
                 dec
             };
+            coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
             coords[idx].set_passive_reconcile_at(Some(due.into()));
             let step = coords[idx]
                 .step_live_with_entry_gate(

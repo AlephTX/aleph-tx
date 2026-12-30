@@ -17,6 +17,59 @@ pub(super) struct ActiveAllocInput {
     pub(super) min_usd: f64,
 }
 
+/// Enforce `funding_carry_ranking.min_carry_adjusted_edge_bps` when `track02_allocator` is `None`,
+/// keeping carry-floor gating uniform across live, shadow, and replay (`P1-2`).
+pub(super) fn no_allocator_entry_passes_carry_floor(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+    cand: &PortfolioEntryCandidate<'_>,
+    capped_qty: Option<Decimal>,
+) -> bool {
+    if ctx.allocator_state.is_some()
+        || !ctx.manifest.funding_carry_ranking.enabled
+        || ctx
+            .manifest
+            .funding_carry_ranking
+            .min_carry_adjusted_edge_bps
+            .is_none()
+    {
+        return true;
+    }
+    let sym_cfg = &ctx.configs[ctx.sym_idx];
+    let active_net = if let Some(cq) = capped_qty {
+        let vwap_raw =
+            crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
+                cand.primary_book,
+                cand.hedge_book,
+                cand.direction_primary_buy,
+                cand.primary_limit_px,
+                cand.hedge_limit_px,
+                cq,
+            );
+        same_kernel_portfolio::vwap_net_edge_for_regime(
+            sym_cfg,
+            cand.regime,
+            cand.req_edge_bp,
+            vwap_raw,
+        )
+    } else {
+        cand.vwap_net_edge_bp
+    };
+    let active_ppd = sym_cfg
+        .track02_extensions
+        .map_or(24.0, |e| e.effective_funding_periods_per_day());
+    active_net.is_some_and(|net| {
+        crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
+            &ctx.manifest.funding_carry_ranking,
+            net,
+            ctx.frame.funding_clock,
+            ctx.frame.now_ms,
+            cand.direction_primary_buy,
+            active_ppd,
+        )
+        .1
+    })
+}
+
 #[derive(Clone)]
 struct VenueAllocCandidate {
     sym_idx: usize,

@@ -69,6 +69,8 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) book_order: metrics::BookOrderState,
     pub(super) leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker,
     pub(super) arrival_latency: super::leg2_guard::ArrivalLatencyEwma,
+    pub(super) funding_carry_ranking:
+        crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
     pub(super) metrics: PairBasisMetrics,
 }
 
@@ -210,6 +212,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             book_order: metrics::BookOrderState::default(),
             leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker::default(),
             arrival_latency: super::leg2_guard::ArrivalLatencyEwma::default(),
+            funding_carry_ranking: Default::default(),
             metrics: PairBasisMetrics::with_initial_equity(initial_equity_usd),
         })
     }
@@ -542,45 +545,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         );
 
         let slot_valuation = self.slot_valuation();
-        if matches!(
-            action,
-            BasisCoreAction::EnterPairIoc { .. }
-                | BasisCoreAction::Hold {
-                    reason: FX_ENTRY_HOLD_REASON
-                }
+        if let Some(early) = self.apply_entry_gate_and_carry_floor(
+            &mut action,
+            &eval_primary,
+            &hedge_book,
+            floor_px,
+            regime,
+            funding_clock,
+            now_ms,
+            slot_valuation,
+            check_blocked,
         ) {
-            match check_blocked(now_ms, slot_valuation) {
-                entry::EntryGateDecision::Block(reason) => {
-                    self.core.clear_undispatched_in_flight();
-                    return Ok(PairStepOutcome::Hold {
-                        reason: reason.to_owned(),
-                    });
-                }
-                entry::EntryGateDecision::AllowCapped(cap_usd) => {
-                    if matches!(action, BasisCoreAction::EnterPairIoc { .. })
-                        && !self.core.downsize_enter_action(
-                            &mut action,
-                            &eval_primary,
-                            &hedge_book,
-                            floor_px,
-                            cap_usd,
-                        )
-                    {
-                        self.core.clear_undispatched_in_flight();
-                        return Ok(PairStepOutcome::Hold {
-                            reason: "portfolio_notional_cap".to_owned(),
-                        });
-                    }
-                }
-                entry::EntryGateDecision::Allow => {}
-            }
-            if now_ms < self.entry_cooldown_until_ms {
-                self.core.clear_undispatched_in_flight();
-                self.metrics.cooldown_blocks += 1;
-                return Ok(PairStepOutcome::Hold {
-                    reason: "orphan_unwind_cooldown".to_owned(),
-                });
-            }
+            return Ok(early);
         }
         match action {
             BasisCoreAction::Hold {
@@ -676,6 +652,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         had_funding_at_decision: funding_clock.is_some(),
                         had_oracle_at_decision,
                     },
+                    funding_carry_ranking: self.funding_carry_ranking,
                     dispatch_plan: None,
                 });
                 let out = self

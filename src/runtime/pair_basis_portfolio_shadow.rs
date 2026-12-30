@@ -508,6 +508,7 @@ where
             }
             dec
         };
+        coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
         let outcome = coords[idx]
             .step_live_with_entry_gate(
                 clock,
@@ -564,6 +565,7 @@ where
                 "incomplete_cash_cycles_limit"
                     | "daily_loss_unpriced_reserve_breach"
                     | "cash_guard_persist_failed"
+                    | "funding_carry_edge_below_min"
             )
         {
             *slot_budget_blocks[idx].entry(reason.clone()).or_insert(0) += 1;
@@ -753,3 +755,7 @@ mod m18_r2_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m19_tests.rs"]
 mod m19_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m19_r2_tests.rs"]
+mod m19_r2_tests;

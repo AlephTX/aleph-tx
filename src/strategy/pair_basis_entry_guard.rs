@@ -75,7 +75,60 @@ pub(in super::super::super) struct Guard<'a> {
     pub(in super::super) second_leg: LegRole,
     pub(in super::super) fx_scales: FxScaleTriple,
     pub(in super::super) market_meta: EntryMarketMetaDecision,
+    pub(in super::super) funding_carry_ranking:
+        crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
     pub(in super::super) dispatch_plan: Option<EntryDispatchPlan>,
+}
+
+/// Evaluate opt-in `min_carry_adjusted_edge_bps` floor against executable crossing-VWAP net edge
+/// (`vwap_raw - req_edge_bp + eff_entry_bp`) and causal funding carry (`P1-2`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::strategy::pair_basis) fn entry_passes_funding_carry_floor(
+    carry_cfg: &crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
+    core_cfg: &crate::strategy::basis_core::BasisCoreConfig,
+    regime: SessionRegime,
+    eval_primary: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+    direction_primary_buy: bool,
+    primary_limit_px: Decimal,
+    hedge_limit_px: Decimal,
+    qty: Decimal,
+    req_edge_bp: f64,
+    funding_clock: Option<crate::strategy::basis_core::FundingClockSample>,
+    now_ms: u64,
+) -> bool {
+    if !carry_cfg.enabled || carry_cfg.min_carry_adjusted_edge_bps.is_none() {
+        return true;
+    }
+    let Some(vwap_raw) =
+        crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
+            eval_primary,
+            hedge_book,
+            direction_primary_buy,
+            primary_limit_px,
+            hedge_limit_px,
+            qty,
+        )
+    else {
+        return false;
+    };
+    let eff_entry_bp = match core_cfg.session_bands {
+        Some(bands) if bands.enabled => bands.active_band(regime).entry_bp,
+        _ => core_cfg.entry_bp,
+    };
+    let net_edge_bp = vwap_raw - req_edge_bp + eff_entry_bp;
+    if !net_edge_bp.is_finite() {
+        return false;
+    }
+    let (_, carry_ok) = crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
+        carry_cfg,
+        net_edge_bp,
+        funding_clock,
+        now_ms,
+        direction_primary_buy,
+        24.0,
+    );
+    carry_ok
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -618,14 +671,20 @@ impl Guard<'_> {
             return Err(deny(reason));
         }
 
-        let (primary_funding, hedge_funding) = if cfg.market_meta.funding_settlement.enabled {
-            (
-                primary_port.try_read_funding_sample(now_ms),
-                hedge_port.try_read_funding_sample(now_ms),
-            )
-        } else {
-            (None, None)
-        };
+        let need_carry_floor = self.funding_carry_ranking.enabled
+            && self
+                .funding_carry_ranking
+                .min_carry_adjusted_edge_bps
+                .is_some();
+        let (primary_funding, hedge_funding) =
+            if cfg.market_meta.funding_settlement.enabled || need_carry_floor {
+                (
+                    primary_port.try_read_funding_sample(now_ms),
+                    hedge_port.try_read_funding_sample(now_ms),
+                )
+            } else {
+                (None, None)
+            };
         if let Some(reason) = revalidate_entry_market_meta(
             &cfg.market_meta,
             cfg.max_venue_clock_skew_ms,
@@ -639,6 +698,48 @@ impl Guard<'_> {
             hedge_port.try_read_oracle_sample(now_ms),
         ) {
             return Err(deny(reason));
+        }
+        if need_carry_floor {
+            let fresh_fc = super::super::super::market_meta::join_leg_funding_samples(
+                primary_funding,
+                hedge_funding,
+                now_ms,
+                cfg.market_meta.max_funding_sample_age_ms,
+                cfg.market_meta.funding_settlement_sync_tol_ms,
+            );
+            if self.market_meta.had_funding_at_decision && fresh_fc.is_none() {
+                return Err(deny("funding_carry_edge_below_min"));
+            }
+            let dir_buy = match plan.first_leg {
+                LegRole::Primary => plan.first_buy,
+                LegRole::Hedge => !plan.first_buy,
+            };
+            let (raw_p_px, h_px) = match plan.first_leg {
+                LegRole::Primary => (plan.first_wire_px, plan.second_wire_px),
+                LegRole::Hedge => (plan.second_wire_px, plan.first_wire_px),
+            };
+            let eval_p_px = raw_p_px
+                .checked_mul(self.fx_scales.for_primary_side(dir_buy))
+                .ok_or_else(|| deny("invalid_cross_stablecoin_fx"))?;
+            let spread_delta = combined_spread_bps(eff_eval_primary, eff_hedge)
+                .map_or(0.0, |s| (s - plan.decision_combined_spread_bps).max(0.0));
+            let eff_req = plan.req_edge_bp + cfg.spread_cost_entry_coeff.max(0.0) * spread_delta;
+            if !entry_passes_funding_carry_floor(
+                &self.funding_carry_ranking,
+                core_engine.config(),
+                self.decision.regime,
+                eff_eval_primary,
+                eff_hedge,
+                dir_buy,
+                eval_p_px,
+                h_px,
+                plan.qty,
+                eff_req,
+                fresh_fc,
+                now_ms,
+            ) {
+                return Err(deny("funding_carry_edge_below_min"));
+            }
         }
         Ok(())
     }
