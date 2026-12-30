@@ -384,6 +384,7 @@ fn m17_venue_leverage_margin_util_caps_isolation_and_offhours_refresh_parity() {
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues,
             fail_closed_unknown_venue: true,
+            ..Default::default()
         }),
         entries: vec![
             sym_spec("S1", "small_dex-lighter", None),
@@ -456,6 +457,7 @@ fn m17_venue_leverage_margin_util_caps_isolation_and_offhours_refresh_parity() {
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues: m_venues,
             fail_closed_unknown_venue: false,
+            ..Default::default()
         }),
         entries: vec![
             sym_spec("M1", "tight_dex-lighter", None),
@@ -516,6 +518,7 @@ fn m17_same_venue_primary_equals_hedge_double_leg_accounting_and_exits_exempt_pa
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues,
             fail_closed_unknown_venue: true,
+            ..Default::default()
         }),
         entries: vec![sym_spec("SAMEV", "hl-hl", None)],
         ..Default::default()
@@ -603,6 +606,7 @@ fn m17_venue_capped_sibling_never_starves_uncapped_peer_and_validation() {
             venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
                 venues: venues.clone(),
                 fail_closed_unknown_venue: true,
+                ..Default::default()
             }),
             entries: vec![
                 sym_spec("S0", "small_dex-lighter", Some(0.20)),
@@ -636,6 +640,7 @@ fn m17_venue_capped_sibling_never_starves_uncapped_peer_and_validation() {
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues,
             fail_closed_unknown_venue: true,
+            ..Default::default()
         }),
         entries: vec![sym_spec("UNK", "mystery-lighter", Some(0.20))],
         ..Default::default()
@@ -666,6 +671,7 @@ fn m17_venue_capped_sibling_never_starves_uncapped_peer_and_validation() {
         ReplayPortfolioVenueCapsConfig {
             venues: dup,
             fail_closed_unknown_venue: false,
+            ..Default::default()
         }
         .validate()
         .is_err()

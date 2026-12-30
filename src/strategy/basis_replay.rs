@@ -1256,6 +1256,7 @@ struct BookExecParams {
 }
 
 fn execute_single_leg_at_book(
+    leg: PairedLeg,
     book: &NormalizedLegBook,
     p: BookExecParams,
     leg_pos: &mut Decimal,
@@ -1299,6 +1300,7 @@ fn execute_single_leg_at_book(
             leg_cost_basis,
             ledger,
             LegTouchFill {
+                leg,
                 is_buy,
                 qty: exec_qty,
                 exec_px: settled_vwap,
@@ -1324,13 +1326,13 @@ fn execute_leg_with_depletion_vwap(
     let prev_realized = ledger.realized_pnl_usd;
     let (filled, vwap) = if let Some(dep) = depletion {
         let eff_book = dep.materialized_book(leg, raw_book, false);
-        let res = execute_single_leg_at_book(&eff_book, p, leg_pos, leg_cost_basis, ledger)?;
+        let res = execute_single_leg_at_book(leg, &eff_book, p, leg_pos, leg_cost_basis, ledger)?;
         if res.0 > Decimal::ZERO {
             dep.record_fill(leg, raw_book, p.is_buy, res.0);
         }
         res
     } else {
-        execute_single_leg_at_book(raw_book, p, leg_pos, leg_cost_basis, ledger)?
+        execute_single_leg_at_book(leg, raw_book, p, leg_pos, leg_cost_basis, ledger)?
     };
     Ok((
         filled,
@@ -1509,6 +1511,7 @@ struct PortfolioEntryCandidate<'a> {
     primary_book: &'a NormalizedLegBook,
     hedge_book: &'a NormalizedLegBook,
     active_reserved_by_leg: (f64, f64),
+    active_equity_delta_by_leg: (f64, f64),
 }
 
 #[derive(Clone, Copy)]
@@ -1681,6 +1684,7 @@ impl<'a> ReplayRunner<'a> {
                 cash_usd: cfg.initial_capital_usd,
                 realized_pnl_usd: 0.0_f64,
                 fees_usd: 0.0_f64,
+                leg_net_cash_usd: [0.0_f64; 2],
                 traded_notional_usd: 0.0_f64,
             },
             jitter_state,
@@ -2714,6 +2718,7 @@ impl<'a> ReplayRunner<'a> {
                                 &mut self.primary_cost,
                                 &mut self.ledger,
                                 LegTouchFill {
+                                    leg: PairedLeg::Primary,
                                     is_buy: direction_primary_buy,
                                     qty: close_q,
                                     exec_px: p_exec_px,
@@ -2726,6 +2731,7 @@ impl<'a> ReplayRunner<'a> {
                                 &mut self.hedge_cost,
                                 &mut self.ledger,
                                 LegTouchFill {
+                                    leg: PairedLeg::Hedge,
                                     is_buy: !direction_primary_buy,
                                     qty: close_q,
                                     exec_px: h_vwap,
@@ -3136,6 +3142,7 @@ impl<'a> ReplayRunner<'a> {
                                 &mut self.primary_cost,
                                 &mut self.ledger,
                                 LegTouchFill {
+                                    leg: PairedLeg::Primary,
                                     is_buy: direction_primary_buy,
                                     qty: fill_q,
                                     exec_px: p_exec_px,
@@ -3150,6 +3157,7 @@ impl<'a> ReplayRunner<'a> {
                                 &mut self.hedge_cost,
                                 &mut self.ledger,
                                 LegTouchFill {
+                                    leg: PairedLeg::Hedge,
                                     is_buy: !direction_primary_buy,
                                     qty: fill_q,
                                     exec_px: h_vwap,
@@ -3329,7 +3337,7 @@ struct ReplaySession<'a> {
     last_hedge: Option<NormalizedLegBook>,
     last_pm: f64,
     last_hm: f64,
-    last_mid_eq_delta_usd: f64,
+    last_mid_eq_delta_by_leg: (f64, f64),
     frame_count: usize,
 }
 
@@ -3366,7 +3374,7 @@ impl<'a> ReplaySession<'a> {
             last_hedge: None,
             last_pm: 0.0,
             last_hm: 0.0,
-            last_mid_eq_delta_usd: 0.0,
+            last_mid_eq_delta_by_leg: (0.0, 0.0),
             frame_count: 0,
         })
     }
@@ -3421,8 +3429,8 @@ impl<'a> ReplaySession<'a> {
     }
 
     #[inline]
-    fn current_mid_equity_delta_usd(&self) -> f64 {
-        self.last_mid_eq_delta_usd
+    fn current_mid_equity_delta_by_leg(&self) -> (f64, f64) {
+        self.last_mid_eq_delta_by_leg
     }
 
     fn step_frame(
@@ -3850,14 +3858,10 @@ impl<'a> ReplaySession<'a> {
         let post_gross_ntl = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.peak_gross_notional_usd = self.peak_gross_notional_usd.max(post_gross_ntl);
-        let post_mtm_p = (p_mid_dec - self.runner.primary_cost) * self.runner.inv_primary;
-        let post_mtm_h = (h_mid_dec - self.runner.hedge_cost) * self.runner.inv_hedge;
         self.last_pm = pm;
         self.last_hm = hm;
-        self.last_mid_eq_delta_usd = self.runner.ledger.realized_pnl_usd
-            - self.runner.ledger.fees_usd
-            + post_mtm_p.to_f64().unwrap_or(0.0)
-            + post_mtm_h.to_f64().unwrap_or(0.0);
+        self.last_mid_eq_delta_by_leg =
+            self.runner.mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
         if self.runner.inv_primary.is_zero() && self.runner.inv_hedge.is_zero() {
@@ -5069,6 +5073,7 @@ fn apply_adl_shock_on_legs(
                 cost,
                 st.ledger,
                 LegTouchFill {
+                    leg: shock.leg,
                     is_buy: *pos < Decimal::ZERO,
                     qty: cut,
                     exec_px: (book.bid_px + book.ask_px) * Decimal::new(5, 1) * scale,

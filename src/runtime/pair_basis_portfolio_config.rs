@@ -91,6 +91,10 @@ pub struct PairPortfolioSlotOverride {
     pub primary_min_order_notional_usd: Option<f64>,
     #[serde(default)]
     pub hedge_min_order_notional_usd: Option<f64>,
+    #[serde(default)]
+    pub base_imr_fraction: Option<f64>,
+    #[serde(default)]
+    pub off_hours_imr_multiplier: Option<f64>,
 }
 
 fn default_max_venue_margin_util() -> f64 {
@@ -99,6 +103,41 @@ fn default_max_venue_margin_util() -> f64 {
 
 fn default_max_venue_leverage() -> f64 {
     1.5
+}
+
+fn default_off_hours_imr_multiplier() -> f64 {
+    1.5
+}
+
+/// Flat-slot ranking objective for executable candidates across portfolio sweeps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PortfolioFlatRankingMode {
+    /// Legacy descending executable L2 crossing-VWAP net entry edge (bps).
+    #[default]
+    NetEdgeBps,
+    /// Margin-efficiency ranking (`net_edge_bp / eff_imr`) aligned with `EdgePerQuotaAllocator`,
+    /// scaling per-slot `base_imr_fraction` outside US RTH and enforcing post-trade margin caps.
+    MarginEfficiency {
+        #[serde(default = "default_off_hours_imr_multiplier")]
+        default_off_hours_imr_multiplier: f64,
+    },
+}
+
+impl PortfolioFlatRankingMode {
+    pub fn validate(self) -> Result<()> {
+        if let Self::MarginEfficiency {
+            default_off_hours_imr_multiplier,
+        } = self
+        {
+            ensure!(
+                default_off_hours_imr_multiplier.is_finite()
+                    && default_off_hours_imr_multiplier >= 1.0,
+                "flat_ranking_mode.default_off_hours_imr_multiplier must be finite and >= 1.0"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Accounting basis for comparing open exposure + incoming clip against `portfolio_max_notional_usd`.
@@ -121,6 +160,9 @@ pub struct PairPortfolioConfig {
     /// Optional notional-cap accounting basis (`legacy_one_side` default, `two_leg_gross` recommended).
     #[serde(default)]
     pub notional_cap_basis: PortfolioNotionalCapBasis,
+    /// Optional flat-slot ranking objective (`net_edge_bps` default, or `margin_efficiency`).
+    #[serde(default)]
+    pub flat_ranking_mode: PortfolioFlatRankingMode,
     /// Optional inverse-volatility + stressed-correlation risk cap plan that strictly tightens
     /// per-slot `clip_usd` / `max_notional_usd` caps at startup via [`crate::strategy::portfolio_risk::allocate_basis_portfolio_caps`].
     #[serde(default)]
@@ -171,6 +213,7 @@ impl PairPortfolioConfig {
             self.max_venue_leverage.is_finite() && self.max_venue_leverage > 0.0,
             "max_venue_leverage must be finite and > 0"
         );
+        self.flat_ranking_mode.validate()?;
         ensure!(
             !self.pairs.is_empty(),
             "portfolio must define at least 1 pair"
@@ -270,6 +313,12 @@ impl PairPortfolioConfig {
             if let Some(v) = slot.max_notional_usd {
                 cfg.max_notional_usd = v;
                 cfg.max_total_notional_usd = cfg.max_total_notional_usd.max(v);
+            }
+            if let Some(v) = slot.base_imr_fraction {
+                cfg.base_imr_fraction = Some(v);
+            }
+            if let Some(v) = slot.off_hours_imr_multiplier {
+                cfg.off_hours_imr_multiplier = Some(v);
             }
             for (venue, market) in [
                 (cfg.primary.venue, &cfg.primary.market),

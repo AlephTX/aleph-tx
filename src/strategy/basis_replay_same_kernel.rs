@@ -37,7 +37,7 @@ pub(super) struct SameKernelSession<'a> {
     pub(super) last_visible_hedge: Option<NormalizedLegBook>,
     pub(super) last_pm: f64,
     pub(super) last_hm: f64,
-    pub(super) last_mid_eq_delta_usd: f64,
+    pub(super) last_mid_eq_delta_by_leg: (f64, f64),
     pub(super) entry_inputs_fresh: bool,
     pub(super) decision_feed_override: Option<(Option<Decimal>, Option<FundingClockSample>)>,
     pub(super) funding_tracker: FundingTimelineTracker,
@@ -121,6 +121,7 @@ impl<'a> SameKernelSession<'a> {
                 cash_usd: cfg.initial_capital_usd,
                 realized_pnl_usd: 0.0,
                 fees_usd: 0.0,
+                leg_net_cash_usd: [0.0; 2],
                 traded_notional_usd: 0.0,
             },
             jitter_state,
@@ -136,7 +137,7 @@ impl<'a> SameKernelSession<'a> {
             last_visible_hedge: None,
             last_pm: 0.0,
             last_hm: 0.0,
-            last_mid_eq_delta_usd: 0.0,
+            last_mid_eq_delta_by_leg: (0.0, 0.0),
             entry_inputs_fresh: true,
             decision_feed_override: None,
             funding_tracker: FundingTimelineTracker::new(cfg.track02_extensions).with_episode_cash(
@@ -693,6 +694,7 @@ impl<'a> SameKernelSession<'a> {
             let cfg = self.cfg;
             let eff_regime = same_kernel_portfolio::same_kernel_regime(cfg, now_ms, frame.regime);
             let active_reserved_by_leg = self.current_reserved_notional_by_leg_at(pm, hm);
+            let active_eq_by_leg = self.current_mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
             let gate_fn = portfolio_entry_allow.map(|allow_fn| {
                 move |seq_cand: SequentialPortfolioEntryCand<'_>| {
                     allow_fn(same_kernel_portfolio::make_entry_candidate_from_seq(
@@ -700,6 +702,7 @@ impl<'a> SameKernelSession<'a> {
                         eff_regime,
                         seq_cand,
                         active_reserved_by_leg,
+                        active_eq_by_leg,
                     ))
                 }
             });
@@ -761,14 +764,8 @@ impl<'a> SameKernelSession<'a> {
         self.last_hm = hm;
         self.funding_tracker
             .on_frame_post_action(now_ms, self.inv_primary, self.inv_hedge);
-        self.last_mid_eq_delta_usd = self.ledger.realized_pnl_usd - self.ledger.fees_usd
-            + self.funding_tracker.realized_funding_net_usd()
-            + ((p_mid_dec - self.primary_cost) * self.inv_primary)
-                .to_f64()
-                .unwrap_or(0.0)
-            + ((h_mid_dec - self.hedge_cost) * self.inv_hedge)
-                .to_f64()
-                .unwrap_or(0.0);
+        self.last_mid_eq_delta_by_leg =
+            self.current_mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
         self.last_primary = Some(frame.primary.clone());
         self.last_hedge = Some(frame.hedge.clone());
         if self.episodes.is_some() || self.cycles.is_some() {

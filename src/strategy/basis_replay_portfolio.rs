@@ -8,7 +8,8 @@ pub(super) struct Metrics {
     reserved_primary: f64,
     reserved_hedge: f64,
     entry_reserved: f64,
-    equity: f64,
+    equity_primary: f64,
+    equity_hedge: f64,
 }
 
 fn scheduled_refusal(
@@ -88,12 +89,14 @@ impl<'a> PortfolioKernel<'a> for ReplaySession<'a> {
     }
     fn metrics(&self) -> Metrics {
         let (reserved_primary, reserved_hedge) = self.current_reserved_notional_by_leg();
+        let (equity_primary, equity_hedge) = self.current_mid_equity_delta_by_leg();
         Metrics {
             gross: self.current_gross_notional_usd(),
             reserved_primary,
             reserved_hedge,
             entry_reserved: self.current_entry_reserved_gross_notional_usd(),
-            equity: self.current_mid_equity_delta_usd(),
+            equity_primary,
+            equity_hedge,
         }
     }
     fn finish(
@@ -141,12 +144,14 @@ impl<'a> PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     }
     fn metrics(&self) -> Metrics {
         let (reserved_primary, reserved_hedge) = self.current_reserved_notional_by_leg();
+        let (equity_primary, equity_hedge) = self.current_mid_equity_delta_by_leg();
         Metrics {
             gross: self.current_gross_notional_usd(),
             reserved_primary,
             reserved_hedge,
             entry_reserved: self.current_entry_reserved_gross_notional_usd(),
-            equity: self.current_mid_equity_delta_usd(),
+            equity_primary,
+            equity_hedge,
         }
     }
     fn finish(
@@ -214,7 +219,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut sym_reserved_primary = vec![0.0_f64; n];
     let mut sym_reserved_hedge = vec![0.0_f64; n];
     let mut sym_entry_reserved_gross = vec![0.0_f64; n];
-    let mut sym_eq_delta = vec![0.0_f64; n];
+    let mut sym_eq_delta_primary = vec![0.0_f64; n];
+    let mut sym_eq_delta_hedge = vec![0.0_f64; n];
     let mut portfolio_gross = 0.0_f64;
     let mut portfolio_reserved_gross = 0.0_f64;
     let mut portfolio_entry_reserved_gross = 0.0_f64;
@@ -232,6 +238,10 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         .track02_allocator
         .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
     let venue_caps_rt = venue_caps::VenueCapsRuntime::new(manifest, configs);
+    let mut min_venue_equity_usd = venue_caps_rt.as_ref().map_or_else(
+        BTreeMap::new,
+        venue_caps::VenueCapsRuntime::initial_dynamic_venue_equity,
+    );
     let sym_imrs: Vec<f64> = manifest
         .entries
         .iter()
@@ -325,9 +335,15 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 Vec::new()
             };
 
-        let venue_caps_view = venue_caps_rt
-            .as_ref()
-            .map(|rt| rt.view(&sym_reserved_primary, &sym_reserved_hedge, &sym_off_hours));
+        let venue_caps_view = venue_caps_rt.as_ref().map(|rt| {
+            rt.view(
+                &sym_reserved_primary,
+                &sym_reserved_hedge,
+                &sym_eq_delta_primary,
+                &sym_eq_delta_hedge,
+                &sym_off_hours,
+            )
+        });
         let gate_ctx = same_kernel_portfolio::PortfolioGateContext {
             manifest,
             configs,
@@ -350,18 +366,12 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand)
         })?;
 
-        let Metrics {
-            gross: new_gross,
-            reserved_primary: new_res_p,
-            reserved_hedge: new_res_h,
-            entry_reserved: new_entry_reserved,
-            equity: new_eq,
-        } = sessions[sym_idx].metrics();
-        let new_reserved = new_res_p + new_res_h;
-        sym_reserved_primary[sym_idx] = new_res_p;
-        sym_reserved_hedge[sym_idx] = new_res_h;
-        portfolio_gross = (portfolio_gross - sym_gross[sym_idx] + new_gross).max(0.0);
-        sym_gross[sym_idx] = new_gross;
+        let m = sessions[sym_idx].metrics();
+        let new_reserved = m.reserved_primary + m.reserved_hedge;
+        sym_reserved_primary[sym_idx] = m.reserved_primary;
+        sym_reserved_hedge[sym_idx] = m.reserved_hedge;
+        portfolio_gross = (portfolio_gross - sym_gross[sym_idx] + m.gross).max(0.0);
+        sym_gross[sym_idx] = m.gross;
         peak_portfolio_gross_notional_usd = peak_portfolio_gross_notional_usd.max(portfolio_gross);
 
         portfolio_reserved_gross =
@@ -370,11 +380,10 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         peak_portfolio_reserved_gross_notional_usd =
             peak_portfolio_reserved_gross_notional_usd.max(portfolio_reserved_gross);
 
-        portfolio_entry_reserved_gross = (portfolio_entry_reserved_gross
-            - sym_entry_reserved_gross[sym_idx]
-            + new_entry_reserved)
-            .max(0.0);
-        sym_entry_reserved_gross[sym_idx] = new_entry_reserved;
+        portfolio_entry_reserved_gross =
+            (portfolio_entry_reserved_gross - sym_entry_reserved_gross[sym_idx] + m.entry_reserved)
+                .max(0.0);
+        sym_entry_reserved_gross[sym_idx] = m.entry_reserved;
         peak_portfolio_entry_reserved_gross_notional_usd =
             peak_portfolio_entry_reserved_gross_notional_usd.max(portfolio_entry_reserved_gross);
         if let Some(cap) = manifest.portfolio_max_gross_notional_usd
@@ -384,11 +393,21 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             mtm_drift_above_cap_events += 1;
         }
 
-        portfolio_equity_delta += new_eq - sym_eq_delta[sym_idx];
-        sym_eq_delta[sym_idx] = new_eq;
+        let prev_eq = sym_eq_delta_primary[sym_idx] + sym_eq_delta_hedge[sym_idx];
+        sym_eq_delta_primary[sym_idx] = m.equity_primary;
+        sym_eq_delta_hedge[sym_idx] = m.equity_hedge;
+        portfolio_equity_delta += (m.equity_primary + m.equity_hedge) - prev_eq;
         peak_portfolio_equity_delta = peak_portfolio_equity_delta.max(portfolio_equity_delta);
         max_portfolio_drawdown_usd =
             max_portfolio_drawdown_usd.max(peak_portfolio_equity_delta - portfolio_equity_delta);
+        if let Some(rt) = &venue_caps_rt {
+            rt.update_min_venue_equity(
+                sym_idx,
+                &sym_eq_delta_primary,
+                &sym_eq_delta_hedge,
+                &mut min_venue_equity_usd,
+            );
+        }
 
         if let Some((_, observed_books)) = &mut allocator_state {
             observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
@@ -403,6 +422,9 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     for session in sessions {
         reports_and_stats.push(session.finish()?);
     }
+    let terminal_venue_equity_usd = venue_caps_rt.as_ref().map_or_else(BTreeMap::new, |rt| {
+        rt.terminal_dynamic_venue_equity(&sym_eq_delta_primary, &sym_eq_delta_hedge)
+    });
     Ok(same_kernel_portfolio::finalize_portfolio_report(
         manifest,
         reports_and_stats,
@@ -413,6 +435,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         max_portfolio_drawdown_usd,
         allocator_blocked_entries.get(),
         venue_cap_blocked_entries.get(),
+        min_venue_equity_usd,
+        terminal_venue_equity_usd,
     ))
 }
 

@@ -27,12 +27,14 @@ mod telemetry;
 #[path = "pair_basis_portfolio_types.rs"]
 mod types;
 
-pub use config::{PairPortfolioConfig, PairPortfolioSlotOverride, PortfolioNotionalCapBasis};
+pub use config::{
+    PairPortfolioConfig, PairPortfolioSlotOverride, PortfolioFlatRankingMode,
+    PortfolioNotionalCapBasis,
+};
 pub use flatten::{
     FlattenLegReport, FlattenSlotReport, PairPortfolioFlattenOptions, PortfolioFlattenReport,
     run_portfolio_flatten_once, run_portfolio_flatten_with_ports, run_single_flatten_once,
 };
-use rust_decimal::prelude::ToPrimitive;
 pub use shadow::{
     PortfolioShadowReport, PortfolioShadowSlotReport, ShadowOptions, SingleShadowReport,
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
@@ -237,20 +239,7 @@ where
 {
     let safe_portfolio = sanitize_id(portfolio_id)?;
     let portfolio_max_notional_usd = caps.portfolio_max_notional_usd;
-    ensure!(
-        portfolio_max_notional_usd.is_finite() && portfolio_max_notional_usd > 0.0,
-        "portfolio_max_notional_usd must be finite and > 0"
-    );
-    ensure!(
-        caps.max_venue_margin_util.is_finite()
-            && caps.max_venue_margin_util > 0.0
-            && caps.max_venue_margin_util <= 1.0,
-        "max_venue_margin_util must be in (0, 1]"
-    );
-    ensure!(
-        caps.max_venue_leverage.is_finite() && caps.max_venue_leverage > 0.0,
-        "max_venue_leverage must be finite and > 0"
-    );
+    telemetry::validate_caps_and_policy(caps, policy)?;
     ensure!(!slots.is_empty(), "portfolio must have at least 1 slot");
     ensure!(opts.poll_ms > 0, "poll_ms must be > 0");
     ensure!(
@@ -411,15 +400,16 @@ where
             now_ms,
         ));
 
-        // Prioritize open positions (exits/reduces) first, then budget-eligible flat slots by net edge.
-        let budget = telemetry.ranking_budget(
+        // Prioritize open positions (exits/reduces) first, then budget-eligible flat slots.
+        let budget = telemetry.ranking_budget_with_policy(
             &coords,
             &portfolio_daily_loss,
             caps,
-            policy.notional_cap_basis,
+            policy,
             &slot_retry_after_ms,
+            None,
         );
-        let order = pass.order_with_budget(&coords, now_ms, &mut fx_provider, Some(budget));
+        let mut order = pass.order_with_budget(&coords, now_ms, &mut fx_provider, Some(budget));
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let mut tick_ran_any_slot = false;
@@ -431,7 +421,8 @@ where
         let mut urgent_reservice = false;
         let mut residual_retry_yield = false;
         let mut yield_to_sweep = false;
-        for idx in order {
+        for pos in 0..order.len() {
+            let idx = order[pos];
             let is_confirmed_residual = coords[idx]
                 .confirmed_unplanned_residual_since_ms()
                 .is_some();
@@ -461,6 +452,8 @@ where
             tick_ran_any_slot = true;
             let cfg = coords[idx].config();
             let clip = cfg.clip_usd;
+            let slot_base_imr = cfg.base_imr_fraction;
+            let slot_off_mult = cfg.off_hours_imr_multiplier;
             let min_entry_usd = cfg
                 .primary
                 .min_order_notional_usd
@@ -501,7 +494,14 @@ where
                 if let Some(reason) = pre {
                     return D::Block(reason);
                 }
-                let dec = telemetry.resolve_entry_budget_with_extra_margin(
+                let eff_imr = telemetry::slot_effective_imr_raw(
+                    slot_base_imr,
+                    slot_off_mult,
+                    caps.max_venue_leverage,
+                    policy.flat_ranking_mode,
+                    ts,
+                );
+                let dec = telemetry.resolve_entry_budget_with_policy(
                     siblings,
                     slot_val,
                     ts,
@@ -510,7 +510,8 @@ where
                     (p_venue, h_venue),
                     (0.0, 0.0),
                     caps,
-                    policy.notional_cap_basis,
+                    policy,
+                    Some(eff_imr),
                 );
                 if let D::AllowCapped(c) = dec {
                     last_eff_clip = c;
@@ -528,41 +529,17 @@ where
                 .await;
             let truncated = coords[idx].finish_passive_checkpoint();
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
-            match step {
+            let should_rerank = match step {
                 Ok(outcome) => {
                     telemetry.record_step_outcome(&coords[idx], &outcome);
-                    if let PairStepOutcome::PairedExecuted {
-                        kind,
-                        first_leg,
-                        first_filled,
-                        second_filled,
-                        first_avg_px,
-                        second_avg_px,
-                        ..
-                    } = &outcome
-                    {
-                        let lev = caps.max_venue_leverage.max(1.0);
-                        let leg_margin = |qty: Decimal, px: Option<Decimal>| -> f64 {
-                            let ntl = px
-                                .and_then(|p| (qty.abs() * p).to_f64())
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                                .unwrap_or(last_eff_clip);
-                            ntl / lev
-                        };
-                        let m1 = leg_margin(*first_filled, *first_avg_px);
-                        let m2 = leg_margin(*second_filled, *second_avg_px);
-                        let (v1, v2) = match first_leg {
-                            crate::runtime::venue_port::LegRole::Primary => (p_venue, h_venue),
-                            crate::runtime::venue_port::LegRole::Hedge => (h_venue, p_venue),
-                        };
-                        if *kind == "enter" {
-                            telemetry.record_intra_window_margin_entry(v1, m1);
-                            telemetry.record_intra_window_margin_entry(v2, m2);
-                        } else if *kind == "exit" {
-                            telemetry.release_intra_window_margin_exit(v1, m1);
-                            telemetry.release_intra_window_margin_exit(v2, m2);
-                        }
-                    }
+                    telemetry.record_paired_outcome_margin(
+                        &outcome,
+                        last_eff_clip,
+                        caps.max_venue_leverage,
+                        policy.flat_ranking_mode,
+                        coords[idx].config(),
+                        SystemClock.now_unix_ms(),
+                    );
                     if matches!(&outcome, PairStepOutcome::Hold { reason } if reason == "reconcile_due")
                     {
                         pass.defer_once(idx);
@@ -594,6 +571,7 @@ where
                             residual_retry_yield = true;
                         }
                     }
+                    !matches!(&outcome, PairStepOutcome::Hold { .. })
                 }
                 Err(err) => {
                     tick_had_err = true;
@@ -626,7 +604,26 @@ where
                         ));
                         break;
                     }
+                    true
                 }
+            };
+            if should_rerank && pos + 1 < order.len() {
+                let rr_ms = SystemClock.now_unix_ms();
+                let nb = telemetry.ranking_budget_with_policy(
+                    &coords,
+                    &portfolio_daily_loss,
+                    caps,
+                    policy,
+                    &slot_retry_after_ms,
+                    None,
+                );
+                pass.rerank_tail_with_budget(
+                    &mut order[pos + 1..],
+                    &coords,
+                    rr_ms,
+                    &mut fx_provider,
+                    Some(nb),
+                );
             }
         }
         if let Some(reason) = halted_reason {

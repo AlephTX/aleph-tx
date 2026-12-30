@@ -194,9 +194,11 @@ async fn shadow_tick_deduplicates_correlated_spike_against_two_leg_gross_headroo
     )
     .await
     .unwrap();
+    // Milestone 18B: once Slot 0 claims $30, intra-sweep dynamic re-ranking moves executable
+    // Slot 2 ahead of now-blocked Slot 1 (`[0, 2, 1]`).
     assert_eq!(
         outcomes.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-        vec![0, 1, 2]
+        vec![0, 2, 1]
     );
     assert!(matches!(
         outcomes[0].1,
@@ -205,19 +207,19 @@ async fn shadow_tick_deduplicates_correlated_spike_against_two_leg_gross_headroo
             ..
         }
     ));
-    assert_eq!(
-        outcomes[1].1,
-        PairStepOutcome::Hold {
-            reason: "portfolio_notional_cap".to_owned()
-        }
-    );
     assert!(matches!(
-        outcomes[2].1,
+        outcomes[1].1,
         PairStepOutcome::ShadowSignal {
             action_kind: "enter_pair_ioc",
             ..
         }
     ));
+    assert_eq!(
+        outcomes[2].1,
+        PairStepOutcome::Hold {
+            reason: "portfolio_notional_cap".to_owned()
+        }
+    );
     assert_eq!(coords[0].metrics().signals_enter, 1);
     assert_eq!(coords[1].metrics().signals_enter, 0);
     assert_eq!(coords[2].metrics().signals_enter, 1);
@@ -250,20 +252,24 @@ async fn shadow_tick_deduplicates_correlated_spike_against_two_leg_gross_headroo
     )
     .await
     .unwrap();
+    assert_eq!(
+        outcomes2.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        vec![0, 2, 1]
+    );
     assert!(matches!(
         outcomes2[0].1,
         PairStepOutcome::ShadowSignal { .. }
     ));
-    assert_eq!(
+    assert!(matches!(
         outcomes2[1].1,
+        PairStepOutcome::ShadowSignal { .. }
+    ));
+    assert_eq!(
+        outcomes2[2].1,
         PairStepOutcome::Hold {
             reason: "portfolio_notional_cap".to_owned()
         }
     );
-    assert!(matches!(
-        outcomes2[2].1,
-        PairStepOutcome::ShadowSignal { .. }
-    ));
 }
 
 #[tokio::test]
@@ -340,24 +346,26 @@ async fn shadow_tick_reserves_per_venue_margin_and_leverage_isolating_disjoint_v
     )
     .await
     .unwrap();
+    // Milestone 18B: once Slot 0 exhausts TradeXyz margin, intra-sweep dynamic re-ranking
+    // moves disjoint-venue Slot 2 ahead of blocked Slot 1 (`[0, 2, 1]`).
     assert_eq!(
         outcomes.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-        vec![0, 1, 2]
+        vec![0, 2, 1]
     );
     assert!(matches!(
         outcomes[0].1,
         PairStepOutcome::ShadowSignal { .. }
     ));
-    assert_eq!(
+    assert!(matches!(
         outcomes[1].1,
+        PairStepOutcome::ShadowSignal { .. }
+    ));
+    assert_eq!(
+        outcomes[2].1,
         PairStepOutcome::Hold {
             reason: "portfolio_notional_cap".to_owned()
         }
     );
-    assert!(matches!(
-        outcomes[2].1,
-        PairStepOutcome::ShadowSignal { .. }
-    ));
 }
 
 #[tokio::test]

@@ -19,13 +19,18 @@ use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[path = "pair_basis_portfolio_budget.rs"]
+mod budget;
 #[path = "pair_basis_cash_telemetry.rs"]
 mod cash;
 #[path = "pair_basis_quote_consumption.rs"]
 mod consumption;
 #[path = "pair_basis_portfolio_ranking.rs"]
 mod ranking;
-pub(super) use ranking::PortfolioRankingBudget;
+pub(super) use budget::{
+    PortfolioRankingBudget, VirtualSweepOverlay, slot_effective_imr, slot_effective_imr_raw,
+    validate_caps_and_policy,
+};
 
 const TELEMETRY_TARGET: &str = module_path!();
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
@@ -90,9 +95,25 @@ impl SlotPass {
         fx: &mut impl FnMut(&str, &str, u64) -> Option<FxQuote>,
         budget: Option<PortfolioRankingBudget<'_>>,
     ) -> Vec<usize> {
-        let mut order = ranking::prioritize_slot_indices_with_budget(coords, now_ms, fx, budget);
+        let mut order: Vec<usize> = (0..coords.len()).collect();
+        self.rerank_tail_with_budget(&mut order, coords, now_ms, fx, budget);
+        order
+    }
+
+    pub(super) fn rerank_tail_with_budget<P: VenuePort, H: VenuePort>(
+        &self,
+        tail: &mut [usize],
+        coords: &[PairBasisCoordinator<P, H>],
+        now_ms: u64,
+        fx: &mut impl FnMut(&str, &str, u64) -> Option<FxQuote>,
+        budget: Option<PortfolioRankingBudget<'_>>,
+    ) {
+        if tail.len() <= 1 {
+            return;
+        }
+        ranking::sort_slot_indices_with_budget(tail, coords, now_ms, fx, budget);
         if self.deferred.contains(&true) {
-            order.sort_by_key(|&idx| {
+            tail.sort_by_key(|&idx| {
                 let c = &coords[idx];
                 if c.confirmed_unplanned_residual_since_ms().is_some() {
                     (0, false)
@@ -106,7 +127,6 @@ impl SlotPass {
                 }
             });
         }
-        order
     }
 }
 
@@ -704,6 +724,51 @@ impl PortfolioTelemetry {
             cooldown_blocks = sum_u64(|m| m.cooldown_blocks),
             "pair_basis_portfolio_heartbeat"
         );
+    }
+
+    pub(super) fn record_paired_outcome_margin(
+        &mut self,
+        outcome: &crate::strategy::pair_basis::PairStepOutcome,
+        fallback_clip_usd: f64,
+        max_venue_leverage: f64,
+        ranking_mode: super::config::PortfolioFlatRankingMode,
+        cfg: &PairBasisConfig,
+        now_ms: u64,
+    ) {
+        if let crate::strategy::pair_basis::PairStepOutcome::PairedExecuted {
+            kind,
+            first_leg,
+            first_filled,
+            second_filled,
+            first_avg_px,
+            second_avg_px,
+            ..
+        } = outcome
+        {
+            let eff_imr = slot_effective_imr(cfg, max_venue_leverage, ranking_mode, now_ms);
+            let leg_margin =
+                |qty: rust_decimal::Decimal, px: Option<rust_decimal::Decimal>| -> f64 {
+                    let ntl = px
+                        .and_then(|p| (qty.abs() * p).to_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(fallback_clip_usd);
+                    ntl * eff_imr
+                };
+            let m1 = leg_margin(*first_filled, *first_avg_px);
+            let m2 = leg_margin(*second_filled, *second_avg_px);
+            let venues = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+            let (v1, v2) = match first_leg {
+                crate::runtime::venue_port::LegRole::Primary => venues,
+                crate::runtime::venue_port::LegRole::Hedge => (venues.1, venues.0),
+            };
+            if *kind == "enter" {
+                self.record_intra_window_margin_entry(v1, m1);
+                self.record_intra_window_margin_entry(v2, m2);
+            } else if *kind == "exit" {
+                self.release_intra_window_margin_exit(v1, m1);
+                self.release_intra_window_margin_exit(v2, m2);
+            }
+        }
     }
 
     pub(super) async fn finish<P: VenuePort, H: VenuePort>(

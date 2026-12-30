@@ -267,6 +267,8 @@ fn sim_slot(
         leg2_liquidity_guard: Default::default(),
         market_meta: Default::default(),
         max_incomplete_cash_cycles: 3,
+        base_imr_fraction: None,
+        off_hours_imr_multiplier: None,
     };
     let p = SimVenuePort::new(primary, 100.0).unwrap();
     let h = SimVenuePort::new(hedge, 100.0).unwrap();
@@ -678,6 +680,7 @@ async fn portfolio_loop_two_leg_gross_policy_blocks_second_slot_when_gross_cap_e
             },
             PortfolioLoopPolicy {
                 notional_cap_basis: basis,
+                ..Default::default()
             },
             vec![s1, s2],
             &opts,

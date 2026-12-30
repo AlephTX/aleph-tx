@@ -3,8 +3,9 @@
 //! double-counting while preserving bit-identical legacy allocation when `venue_risk_caps`
 //! is `None`.
 
-use super::venue_caps::{ActiveLegOverride, VenueCapsView, VenueHeadroom};
+use super::venue_caps::{ActiveSymbolOverride, VenueCapsView, VenueHeadroom};
 use super::*;
+use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 use crate::strategy::track02_allocator::{
     EdgePerQuotaAllocator, PairOpportunity, QuotaAllocationContext,
 };
@@ -41,7 +42,7 @@ pub(super) fn resolve_allocator_notional(
     alloc_cfg: EdgePerQuotaConfig,
     observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
     active: ActiveAllocInput,
-    active_override: ActiveLegOverride,
+    active_override: ActiveSymbolOverride,
     port_rem_one_side: Option<f64>,
     downsizing: bool,
 ) -> Option<f64> {
@@ -49,9 +50,9 @@ pub(super) fn resolve_allocator_notional(
     let norm_cfg = allocator.config();
     let n = ctx.manifest.entries.len();
     let gross_cap = ctx.manifest.portfolio_max_gross_notional_usd;
-    let active_gross = active_override.1.0 + active_override.1.1;
+    let active_gross = active_override.reserved_by_leg.0 + active_override.reserved_by_leg.1;
     let sym_gross_at = |i: usize| {
-        if i == active_override.0 {
+        if i == active_override.sym_idx {
             active_gross
         } else {
             ctx.sym_reserved_gross[i]
@@ -194,7 +195,7 @@ fn resolve_with_venue_caps(
     vc_view: &VenueCapsView<'_>,
     observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
     active: ActiveAllocInput,
-    active_override: ActiveLegOverride,
+    active_override: ActiveSymbolOverride,
     port_rem_one_side: Option<f64>,
     downsizing: bool,
     avail_margin: f64,
@@ -414,4 +415,166 @@ fn resolve_with_venue_caps(
         );
     }
     None
+}
+
+impl<'a> ReplayRunner<'a> {
+    /// Per-leg equity delta (`leg_net_cash + unrealized_mtm`) at `(p_mid_dec, h_mid_dec)`.
+    pub(super) fn mid_equity_delta_by_leg_at(
+        &self,
+        p_mid_dec: Decimal,
+        h_mid_dec: Decimal,
+    ) -> (f64, f64) {
+        let mtm_p = ((p_mid_dec - self.primary_cost) * self.inv_primary)
+            .to_f64()
+            .unwrap_or(0.0);
+        let mtm_h = ((h_mid_dec - self.hedge_cost) * self.inv_hedge)
+            .to_f64()
+            .unwrap_or(0.0);
+        (
+            self.ledger.leg_net_cash_usd[0] + mtm_p,
+            self.ledger.leg_net_cash_usd[1] + mtm_h,
+        )
+    }
+
+    /// Filled + worst-case in-flight entry & cancel-entry reserved notional at `(pm, hm)`
+    /// split by `(primary, hedge)`.
+    pub(super) fn reserved_notional_by_leg_at(&self, pm: f64, hm: f64) -> (f64, f64) {
+        let p_scale = self.primary_mtm_scale().to_f64().unwrap_or(1.0);
+        let scale_px = |leg: PairedLeg, limit: Decimal| {
+            limit.to_f64().map_or(
+                match leg {
+                    PairedLeg::Primary => pm,
+                    PairedLeg::Hedge => hm,
+                },
+                |raw| match leg {
+                    PairedLeg::Primary => raw * p_scale,
+                    PairedLeg::Hedge => raw,
+                },
+            )
+        };
+        let mut primary = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm;
+        let mut hedge = self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
+        let add_leg = |leg: PairedLeg, ntl: f64, p: &mut f64, h: &mut f64| match leg {
+            PairedLeg::Primary => *p += ntl,
+            PairedLeg::Hedge => *h += ntl,
+        };
+        for pend in &self.pending_legs {
+            if !pend.is_entry {
+                continue;
+            }
+            let q = pend.qty.to_f64().unwrap_or(0.0);
+            add_leg(
+                pend.leg,
+                q * scale_px(pend.leg, pend.limit_price),
+                &mut primary,
+                &mut hedge,
+            );
+            if !pend.is_sequential_leg2
+                && let Some(tpl2) = self.seq_pending_leg2
+                && tpl2.is_entry
+            {
+                add_leg(
+                    tpl2.leg,
+                    q * scale_px(tpl2.leg, tpl2.limit_price),
+                    &mut primary,
+                    &mut hedge,
+                );
+            }
+        }
+        for pc in &self.pending_cancels {
+            if !pc.was_entry {
+                continue;
+            }
+            add_leg(
+                pc.leg,
+                pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price),
+                &mut primary,
+                &mut hedge,
+            );
+        }
+        (primary, hedge)
+    }
+
+    /// Evaluate an optional portfolio entry gate and downsize `qty` in place on `AllowCapped`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_portfolio_entry_gate(
+        &self,
+        allow_fn: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
+        frame: &BasisReplayFrame,
+        pm: f64,
+        hm: f64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        direction_primary_buy: bool,
+        qty: &mut Decimal,
+        primary_limit_px: Decimal,
+        hedge_limit_px: Decimal,
+        candidate_usd: f64,
+        raw_edge_bp: f64,
+        req_edge_bp: f64,
+    ) -> std::result::Result<bool, ()> {
+        let orig_qty = *qty;
+        let vwap_raw =
+            crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
+                vis_p,
+                vis_h,
+                direction_primary_buy,
+                primary_limit_px,
+                hedge_limit_px,
+                orig_qty,
+            );
+        let eff_regime =
+            same_kernel_portfolio::same_kernel_regime(self.cfg, frame.now_ms, frame.regime);
+        let active_reserved_by_leg = self.reserved_notional_by_leg_at(pm, hm);
+        let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px)
+            * Decimal::new(5, 1)
+            * self.primary_mtm_scale();
+        let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
+        let active_equity_delta_by_leg = self.mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
+        let decision = allow_fn(same_kernel_portfolio::make_entry_candidate(
+            self.cfg,
+            eff_regime,
+            candidate_usd,
+            raw_edge_bp,
+            req_edge_bp,
+            vwap_raw,
+            direction_primary_buy,
+            orig_qty,
+            primary_limit_px,
+            hedge_limit_px,
+            vis_p,
+            vis_h,
+            active_reserved_by_leg,
+            active_equity_delta_by_leg,
+        ));
+        match decision {
+            PortfolioEntryGateDecision::Allow => Ok(false),
+            PortfolioEntryGateDecision::AllowCapped(cap_usd) => {
+                let Some(next_q) = self.cfg.constraints.downsize_paired_entry_qty(
+                    orig_qty,
+                    vis_p,
+                    vis_h,
+                    direction_primary_buy,
+                    primary_limit_px,
+                    hedge_limit_px,
+                    None,
+                    None,
+                    cap_usd,
+                ) else {
+                    return Err(());
+                };
+                *qty = next_q;
+                Ok(next_q < orig_qty)
+            }
+            PortfolioEntryGateDecision::Block => Err(()),
+        }
+    }
+}
+
+impl<'a> ReplaySession<'a> {
+    /// Filled + worst-case in-flight entry & cancel-entry reserved notional split by `(primary, hedge)`.
+    pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
+        self.runner
+            .reserved_notional_by_leg_at(self.last_pm, self.last_hm)
+    }
 }

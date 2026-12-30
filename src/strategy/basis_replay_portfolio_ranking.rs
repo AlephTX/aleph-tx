@@ -118,6 +118,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate_from_seq<'a>(
     regime: SessionRegime,
     seq: SequentialPortfolioEntryCand<'a>,
     active_reserved_by_leg: (f64, f64),
+    active_equity_delta_by_leg: (f64, f64),
 ) -> PortfolioEntryCandidate<'a> {
     let vwap_net_edge_bp =
         vwap_net_edge_for_regime(cfg, regime, seq.req_edge_bp, seq.vwap_raw_edge_bp);
@@ -138,6 +139,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate_from_seq<'a>(
         primary_book: seq.primary_book,
         hedge_book: seq.hedge_book,
         active_reserved_by_leg,
+        active_equity_delta_by_leg,
     }
 }
 
@@ -157,6 +159,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate<'a>(
     primary_book: &'a NormalizedLegBook,
     hedge_book: &'a NormalizedLegBook,
     active_reserved_by_leg: (f64, f64),
+    active_equity_delta_by_leg: (f64, f64),
 ) -> PortfolioEntryCandidate<'a> {
     let cap_px = BasisLegConstraints::paired_entry_cap_px(
         primary_book,
@@ -198,6 +201,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate<'a>(
         primary_book,
         hedge_book,
         active_reserved_by_leg,
+        active_equity_delta_by_leg,
     }
 }
 

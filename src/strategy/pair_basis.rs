@@ -249,6 +249,14 @@ pub struct PairBasisConfig {
     /// (`0` disables the count latch; exits and Priority-0 single-leg reductions remain exempt).
     #[serde(default = "default_max_incomplete_cash_cycles")]
     pub max_incomplete_cash_cycles: u64,
+    /// Optional per-slot base initial margin ratio in `(0, 1]` used by `MarginEfficiency`
+    /// portfolio flat-slot ranking (defaults to `1 / max_venue_leverage` when omitted).
+    #[serde(default)]
+    pub base_imr_fraction: Option<f64>,
+    /// Optional per-slot off-hours IMR multiplier (`>= 1.0`) applied outside US RTH when
+    /// `MarginEfficiency` ranking is active (e.g. `1.0` for 24/7 crypto vs `1.5` for equity RWA).
+    #[serde(default)]
+    pub off_hours_imr_multiplier: Option<f64>,
 }
 
 fn default_max_incomplete_cash_cycles() -> u64 {
@@ -388,6 +396,18 @@ impl PairBasisConfig {
             ensure!(
                 min_timeout_bp.is_finite() && (-100.0..=self.exit_bp).contains(&min_timeout_bp),
                 "timeout_exit_min_edge_bp must be finite and in [-100, exit_bp]"
+            );
+        }
+        if let Some(imr) = self.base_imr_fraction {
+            ensure!(
+                imr.is_finite() && imr > 0.0 && imr <= 1.0,
+                "base_imr_fraction must be finite and in (0, 1]"
+            );
+        }
+        if let Some(mult) = self.off_hours_imr_multiplier {
+            ensure!(
+                mult.is_finite() && mult >= 1.0,
+                "off_hours_imr_multiplier must be finite and >= 1.0"
             );
         }
         Ok(audit)

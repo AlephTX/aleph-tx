@@ -80,6 +80,14 @@ pub struct PortfolioBasisReplayReport {
     pub venue_cap_blocked_entries: u64,
     #[serde(default)]
     pub total_portfolio_downsized_entries: u64,
+    /// Minimum mid-MTM effective equity observed per configured venue when
+    /// `venue_risk_caps.dynamic_venue_equity` is `true` (empty/omitted otherwise).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub min_venue_equity_usd: BTreeMap<String, f64>,
+    /// Terminal mid-MTM effective equity per configured venue when
+    /// `venue_risk_caps.dynamic_venue_equity` is `true` (empty/omitted otherwise).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terminal_venue_equity_usd: BTreeMap<String, f64>,
     pub symbols: Vec<PortfolioSymbolResult>,
 }
 
@@ -141,6 +149,8 @@ pub(super) fn finalize_portfolio_report(
     max_portfolio_drawdown_usd: f64,
     track02_allocator_blocked_entries: u64,
     venue_cap_blocked_entries: u64,
+    min_venue_equity_usd: BTreeMap<String, f64>,
+    terminal_venue_equity_usd: BTreeMap<String, f64>,
 ) -> PortfolioBasisReplayReport {
     let n = manifest.entries.len();
     let mut symbol_results = Vec::with_capacity(n);
@@ -246,6 +256,8 @@ pub(super) fn finalize_portfolio_report(
         track02_allocator_blocked_entries,
         venue_cap_blocked_entries,
         total_portfolio_downsized_entries,
+        min_venue_equity_usd,
+        terminal_venue_equity_usd,
         symbols: symbol_results,
     }
 }
@@ -539,8 +551,27 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     }
 
     #[inline]
-    pub(super) fn current_mid_equity_delta_usd(&self) -> f64 {
-        self.last_mid_eq_delta_usd
+    pub(super) fn current_mid_equity_delta_by_leg_at(
+        &self,
+        p_mid_dec: Decimal,
+        h_mid_dec: Decimal,
+    ) -> (f64, f64) {
+        let (fund_p, fund_h) = self.funding_tracker.realized_funding_by_leg_usd();
+        let mtm_p = ((p_mid_dec - self.primary_cost) * self.inv_primary)
+            .to_f64()
+            .unwrap_or(0.0);
+        let mtm_h = ((h_mid_dec - self.hedge_cost) * self.inv_hedge)
+            .to_f64()
+            .unwrap_or(0.0);
+        (
+            self.ledger.leg_net_cash_usd[0] + fund_p + mtm_p,
+            self.ledger.leg_net_cash_usd[1] + fund_h + mtm_h,
+        )
+    }
+
+    #[inline]
+    pub(super) fn current_mid_equity_delta_by_leg(&self) -> (f64, f64) {
+        self.last_mid_eq_delta_by_leg
     }
 
     pub(super) fn finalize_with_portfolio_stats(

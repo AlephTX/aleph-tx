@@ -213,6 +213,7 @@ fn m17_r2_p1_1_live_active_valuation_prevents_rally_overshoot_and_post_exit_phan
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues: venues.clone(),
             fail_closed_unknown_venue: true,
+            ..Default::default()
         }),
         entries: vec![sym_spec("SYM0", "small_dex-lighter", Some(0.20))],
         ..Default::default()
@@ -346,6 +347,7 @@ fn m17_r2_p1_2_multi_sibling_shared_venue_never_double_counts_or_starves_other_v
             venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
                 venues: venues.clone(),
                 fail_closed_unknown_venue: true,
+                ..Default::default()
             }),
             entries: vec![
                 sym_spec("S1", "small_dex-lighter", Some(0.20)),
@@ -385,6 +387,7 @@ fn m17_r2_p1_2_multi_sibling_shared_venue_never_double_counts_or_starves_other_v
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues: venues.clone(),
             fail_closed_unknown_venue: true,
+            ..Default::default()
         }),
         entries: vec![
             sym_spec("S1", "small_dex-lighter", Some(0.20)),
@@ -413,6 +416,7 @@ fn m17_r2_p1_2_multi_sibling_shared_venue_never_double_counts_or_starves_other_v
         venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
             venues,
             fail_closed_unknown_venue: true,
+            ..Default::default()
         }),
         entries: vec![
             sym_spec("S1", "small_dex-lighter", Some(0.20)),

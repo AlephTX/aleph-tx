@@ -1,10 +1,14 @@
 //! Read-only single-pair and multi-symbol SHM/REST shadow sweeps sharing the live FX rules.
 
-use super::config::PortfolioNotionalCapBasis;
-use super::telemetry::{PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass};
+#[cfg(test)]
+use super::config::{PortfolioFlatRankingMode, PortfolioNotionalCapBasis};
+use super::telemetry::{
+    PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, VirtualSweepOverlay, slot_effective_imr,
+    slot_effective_imr_raw,
+};
 use super::{
-    PEG_MAX_FUTURE_SKEW_MS, PairPortfolioConfig, PortfolioRiskCaps, build_hybrid_book_ports,
-    sanitize_id,
+    PEG_MAX_FUTURE_SKEW_MS, PairPortfolioConfig, PortfolioLoopPolicy, PortfolioRiskCaps,
+    build_hybrid_book_ports, sanitize_id,
 };
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use crate::runtime::runners::arcus_xyz::pegs;
@@ -347,6 +351,7 @@ pub(crate) fn build_portfolio_shadow_report(
 /// [`SlotPass::order_with_budget`], [`PortfolioRiskCaps`], [`PortfolioNotionalCapBasis`],
 /// [`DailyLossGuard`] (with unpriced loss reserve), sibling residual/confirmation, and
 /// per-venue cooldown / margin / leverage admission gates as `pair_basis_portfolio.rs`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn step_portfolio_shadow_tick<P, H, C, F>(
     coords: &mut [PairBasisCoordinator<P, H>],
@@ -368,24 +373,67 @@ where
     C: Clock,
     F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
 {
+    step_portfolio_shadow_tick_with_policy(
+        coords,
+        pass,
+        telemetry,
+        daily_loss,
+        caps,
+        PortfolioLoopPolicy {
+            notional_cap_basis,
+            flat_ranking_mode: PortfolioFlatRankingMode::NetEdgeBps,
+        },
+        slot_retry_after_ms,
+        clock,
+        fx_provider,
+        slot_fx_blocks,
+        slot_last_fx_block,
+        slot_budget_blocks,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn step_portfolio_shadow_tick_with_policy<P, H, C, F>(
+    coords: &mut [PairBasisCoordinator<P, H>],
+    pass: &SlotPass,
+    telemetry: &PortfolioTelemetry,
+    daily_loss: &DailyLossGuard,
+    caps: PortfolioRiskCaps,
+    policy: PortfolioLoopPolicy,
+    slot_retry_after_ms: &[u64],
+    clock: &C,
+    fx_provider: &mut F,
+    slot_fx_blocks: &mut [BTreeMap<String, u64>],
+    slot_last_fx_block: &mut [Option<String>],
+    slot_budget_blocks: &mut [BTreeMap<String, u64>],
+) -> Result<Vec<(usize, PairStepOutcome)>>
+where
+    P: VenuePort,
+    H: VenuePort,
+    C: Clock,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+{
+    policy.flat_ranking_mode.validate()?;
     let now_ms = clock.now_unix_ms();
-    let budget = telemetry.ranking_budget(
+    let budget = telemetry.ranking_budget_with_policy(
         coords,
         daily_loss,
         caps,
-        notional_cap_basis,
+        policy,
         slot_retry_after_ms,
+        None,
     );
-    let order = pass.order_with_budget(coords, now_ms, fx_provider, Some(budget));
+    let mut order = pass.order_with_budget(coords, now_ms, fx_provider, Some(budget));
     let any_confirmed_residual = coords
         .iter()
         .any(|c| c.confirmed_unplanned_residual_since_ms().is_some());
     let mut virtual_agg_one_side_usd = 0.0_f64;
     let mut virtual_venue_open = BTreeMap::<&'static str, f64>::new();
     let mut virtual_venue_margin = BTreeMap::<&'static str, f64>::new();
-    let lev = caps.max_venue_leverage.max(1.0);
     let mut outcomes = Vec::with_capacity(order.len());
-    for idx in order {
+    for pos in 0..order.len() {
+        let idx = order[pos];
         let is_confirmed_residual = coords[idx]
             .confirmed_unplanned_residual_since_ms()
             .is_some();
@@ -398,6 +446,8 @@ where
         }
         let cfg = coords[idx].config();
         let clip = cfg.clip_usd;
+        let slot_base_imr = cfg.base_imr_fraction;
+        let slot_off_mult = cfg.off_hours_imr_multiplier;
         let min_entry_usd = cfg
             .primary
             .min_order_notional_usd
@@ -428,7 +478,14 @@ where
             } else if daily_loss.would_breach(eff_portfolio_equity, utc_day_from_ms(ts)) {
                 D::Block("portfolio_daily_loss_halt")
             } else {
-                telemetry.resolve_entry_budget_with_extra_margin(
+                let eff_imr = slot_effective_imr_raw(
+                    slot_base_imr,
+                    slot_off_mult,
+                    caps.max_venue_leverage,
+                    policy.flat_ranking_mode,
+                    ts,
+                );
+                telemetry.resolve_entry_budget_with_policy(
                     siblings,
                     slot_val,
                     ts,
@@ -437,7 +494,8 @@ where
                     (p_venue, h_venue),
                     extra_margin,
                     caps,
-                    notional_cap_basis,
+                    policy,
+                    Some(eff_imr),
                 )
             };
             if let Some(reason) = dec.block_reason() {
@@ -457,6 +515,7 @@ where
                 gate,
             )
             .await?;
+        let mut mutated_virtual = false;
         if let PairStepOutcome::ShadowSignal {
             action_kind: "enter_pair_ioc",
             qty,
@@ -470,11 +529,18 @@ where
                 if h_venue != p_venue {
                     *virtual_venue_open.entry(h_venue).or_insert(0.0) += reserved_ntl;
                 }
-                let margin_usd = reserved_ntl / lev;
+                let eff_imr = slot_effective_imr(
+                    coords[idx].config(),
+                    caps.max_venue_leverage,
+                    policy.flat_ranking_mode,
+                    slot_now,
+                );
+                let margin_usd = reserved_ntl * eff_imr;
                 if margin_usd.is_finite() && margin_usd > 0.0 {
                     *virtual_venue_margin.entry(p_venue).or_insert(0.0) += margin_usd;
                     *virtual_venue_margin.entry(h_venue).or_insert(0.0) += margin_usd;
                 }
+                mutated_virtual = true;
             }
         }
         if let Some(reason) = last_budget_block
@@ -510,6 +576,29 @@ where
             slot_last_fx_block[idx] = None;
         }
         outcomes.push((idx, outcome));
+        if mutated_virtual && pos + 1 < order.len() {
+            let overlay = VirtualSweepOverlay {
+                agg_one_side_usd: virtual_agg_one_side_usd,
+                venue_open: Some(&virtual_venue_open),
+                venue_margin: Some(&virtual_venue_margin),
+            };
+            let rr_ms = clock.now_unix_ms();
+            let nb = telemetry.ranking_budget_with_policy(
+                coords,
+                daily_loss,
+                caps,
+                policy,
+                slot_retry_after_ms,
+                Some(overlay),
+            );
+            pass.rerank_tail_with_budget(
+                &mut order[pos + 1..],
+                coords,
+                rr_ms,
+                fx_provider,
+                Some(nb),
+            );
+        }
     }
     Ok(outcomes)
 }
@@ -569,15 +658,19 @@ pub async fn run_portfolio_shadow_with_options(
         )
     };
 
+    let policy = PortfolioLoopPolicy {
+        notional_cap_basis: cfg.notional_cap_basis,
+        flat_ranking_mode: cfg.flat_ranking_mode,
+    };
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs);
     while Instant::now() < deadline {
-        let _ = step_portfolio_shadow_tick(
+        let _ = step_portfolio_shadow_tick_with_policy(
             &mut coords,
             &pass,
             &telemetry,
             &daily_loss,
             caps,
-            cfg.notional_cap_basis,
+            policy,
             &slot_retry_after_ms,
             &SystemClock,
             &mut fx_provider,
@@ -638,3 +731,7 @@ mod m15_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m16_tests.rs"]
 mod m16_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m18_tests.rs"]
+mod m18_tests;

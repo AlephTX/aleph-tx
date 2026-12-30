@@ -643,6 +643,8 @@ mod tests {
             leg2_liquidity_guard: Default::default(),
             market_meta: Default::default(),
             max_incomplete_cash_cycles: 3,
+            base_imr_fraction: None,
+            off_hours_imr_multiplier: None,
         };
         let now = SystemClock.now_unix_ms();
         let b = NormalizedLegBook::from_l1(

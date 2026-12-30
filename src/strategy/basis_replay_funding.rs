@@ -12,10 +12,12 @@ pub(super) struct ReplayCashLedger {
     pub(super) cash_usd: f64,
     pub(super) realized_pnl_usd: f64,
     pub(super) fees_usd: f64,
+    pub(super) leg_net_cash_usd: [f64; 2],
     pub(super) traded_notional_usd: f64,
 }
 
 pub(super) struct LegTouchFill {
+    pub(super) leg: PairedLeg,
     pub(super) is_buy: bool,
     pub(super) qty: Decimal,
     pub(super) exec_px: Decimal,
@@ -44,6 +46,7 @@ pub(super) fn fill_leg_at_touch(
 
     let signed_delta = if fill.is_buy { fill.qty } else { -fill.qty };
     let prev = *leg_pos;
+    let mut realized_usd = 0.0_f64;
     if prev.is_zero() || (prev > Decimal::ZERO) == fill.is_buy {
         let next_abs = prev.abs() + fill.qty;
         if next_abs > Decimal::ZERO {
@@ -61,6 +64,7 @@ pub(super) fn fill_leg_at_touch(
             .to_f64()
             .context("realized PnL overflow")?;
         ledger.realized_pnl_usd += realized;
+        realized_usd = realized;
         *leg_pos = prev + signed_delta;
         if leg_pos.is_zero() {
             *leg_cost_basis = Decimal::ZERO;
@@ -69,6 +73,8 @@ pub(super) fn fill_leg_at_touch(
         }
     }
 
+    let leg_idx = usize::from(fill.leg == PairedLeg::Hedge);
+    ledger.leg_net_cash_usd[leg_idx] += realized_usd - fee;
     let delta_cash = if fill.is_buy { -notional } else { notional };
     ledger.cash_usd += delta_cash - fee;
     Ok(())
@@ -382,6 +388,14 @@ impl FundingTimelineTracker {
     #[inline]
     pub(super) fn realized_funding_net_usd(&self) -> f64 {
         self.primary_leg_realized_funding_usd + self.hedge_leg_realized_funding_usd
+    }
+
+    #[inline]
+    pub(super) fn realized_funding_by_leg_usd(&self) -> (f64, f64) {
+        (
+            self.primary_leg_realized_funding_usd,
+            self.hedge_leg_realized_funding_usd,
+        )
     }
 
     pub(super) fn evidence_complete(&self) -> bool {

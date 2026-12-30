@@ -8,8 +8,13 @@
 use super::*;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 
-/// Live decision-time `(primary_reserved_usd, hedge_reserved_usd)` override for `sym_idx`.
-pub(super) type ActiveLegOverride = (usize, (f64, f64));
+/// Live decision-time per-leg reserved notional and equity-delta override for `sym_idx`.
+#[derive(Clone, Copy)]
+pub(super) struct ActiveSymbolOverride {
+    pub(super) sym_idx: usize,
+    pub(super) reserved_by_leg: (f64, f64),
+    pub(super) eq_delta_by_leg: (f64, f64),
+}
 
 /// Per-venue leverage and margin-utilization hard ceiling inside [`ReplayPortfolioVenueCapsConfig`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +76,11 @@ pub struct ReplayPortfolioVenueCapsConfig {
     /// When `true` (default `false`), any symbol leg referencing a venue absent from `venues`
     /// fails closed instead of running uncapped on that leg.
     pub fail_closed_unknown_venue: bool,
+    /// When `true` (default `false`), each venue's effective equity dynamically incorporates
+    /// cumulative per-leg realized PnL, fees, settled funding (same-kernel), and unrealized
+    /// MTM attributed to that venue (`equity_usd + venue_eq_delta`). Depleted venues
+    /// (`eff_equity <= 0`) fail closed for new entries while exits/unwinds remain exempt.
+    pub dynamic_venue_equity: bool,
 }
 
 impl ReplayPortfolioVenueCapsConfig {
@@ -115,6 +125,7 @@ pub(super) enum VenueHeadroom {
 pub(super) struct VenueCapsRuntime {
     normalized_caps: BTreeMap<String, ReplayVenueRiskCap>,
     fail_closed_unknown_venue: bool,
+    dynamic_venue_equity: bool,
     sym_venues: Vec<(String, String)>,
     sym_explicit_imrs: Vec<Option<f64>>,
     alloc_off_mult: Option<f64>,
@@ -129,6 +140,7 @@ impl VenueCapsRuntime {
         Some(Self {
             normalized_caps: vc.normalized_map(),
             fail_closed_unknown_venue: vc.fail_closed_unknown_venue,
+            dynamic_venue_equity: vc.dynamic_venue_equity,
             sym_venues: configs
                 .iter()
                 .map(|c| {
@@ -153,18 +165,82 @@ impl VenueCapsRuntime {
         &'a self,
         sym_reserved_primary: &'a [f64],
         sym_reserved_hedge: &'a [f64],
+        sym_eq_delta_primary: &'a [f64],
+        sym_eq_delta_hedge: &'a [f64],
         sym_off_hours: &'a [bool],
     ) -> VenueCapsView<'a> {
         VenueCapsView {
             normalized_caps: &self.normalized_caps,
             fail_closed_unknown_venue: self.fail_closed_unknown_venue,
+            dynamic_venue_equity: self.dynamic_venue_equity,
             sym_venues: &self.sym_venues,
             sym_reserved_primary,
             sym_reserved_hedge,
+            sym_eq_delta_primary,
+            sym_eq_delta_hedge,
             sym_explicit_imrs: &self.sym_explicit_imrs,
             sym_off_hours,
             alloc_off_mult: self.alloc_off_mult,
         }
+    }
+
+    fn venue_equity_for(&self, venue: &str, sym_eq_p: &[f64], sym_eq_h: &[f64]) -> Option<f64> {
+        let vc = self.normalized_caps.get(venue)?;
+        let mut delta = 0.0_f64;
+        for (j, (pv, hv)) in self.sym_venues.iter().enumerate() {
+            if pv == venue {
+                delta += sym_eq_p[j];
+            }
+            if hv == venue {
+                delta += sym_eq_h[j];
+            }
+        }
+        Some(vc.equity_usd + delta)
+    }
+
+    pub(super) fn initial_dynamic_venue_equity(&self) -> BTreeMap<String, f64> {
+        if !self.dynamic_venue_equity {
+            return BTreeMap::new();
+        }
+        self.normalized_caps
+            .iter()
+            .map(|(k, v)| (k.clone(), v.equity_usd))
+            .collect()
+    }
+
+    pub(super) fn update_min_venue_equity(
+        &self,
+        sym_idx: usize,
+        sym_eq_p: &[f64],
+        sym_eq_h: &[f64],
+        min_map: &mut BTreeMap<String, f64>,
+    ) {
+        if !self.dynamic_venue_equity {
+            return;
+        }
+        let (ref pv, ref hv) = self.sym_venues[sym_idx];
+        for venue in [pv.as_str(), hv.as_str()] {
+            if let Some(eq) = self.venue_equity_for(venue, sym_eq_p, sym_eq_h)
+                && eq.is_finite()
+                && let Some(slot) = min_map.get_mut(venue)
+            {
+                *slot = slot.min(eq);
+            }
+        }
+    }
+
+    pub(super) fn terminal_dynamic_venue_equity(
+        &self,
+        sym_eq_p: &[f64],
+        sym_eq_h: &[f64],
+    ) -> BTreeMap<String, f64> {
+        if !self.dynamic_venue_equity {
+            return BTreeMap::new();
+        }
+        self.normalized_caps
+            .keys()
+            .filter_map(|v| Some((v.clone(), self.venue_equity_for(v, sym_eq_p, sym_eq_h)?)))
+            .collect()
     }
 }
 
@@ -172,9 +248,12 @@ impl VenueCapsRuntime {
 pub(super) struct VenueCapsView<'a> {
     pub(super) normalized_caps: &'a BTreeMap<String, ReplayVenueRiskCap>,
     pub(super) fail_closed_unknown_venue: bool,
+    pub(super) dynamic_venue_equity: bool,
     pub(super) sym_venues: &'a [(String, String)],
     pub(super) sym_reserved_primary: &'a [f64],
     pub(super) sym_reserved_hedge: &'a [f64],
+    pub(super) sym_eq_delta_primary: &'a [f64],
+    pub(super) sym_eq_delta_hedge: &'a [f64],
     pub(super) sym_explicit_imrs: &'a [Option<f64>],
     pub(super) sym_off_hours: &'a [bool],
     pub(super) alloc_off_mult: Option<f64>,
@@ -204,7 +283,7 @@ impl VenueCapsView<'_> {
         venue: &str,
         sym_idx: usize,
         legs_on_venue: f64,
-        active_override: ActiveLegOverride,
+        active_override: ActiveSymbolOverride,
         extra_notional: &BTreeMap<String, f64>,
         extra_margin: &BTreeMap<String, f64>,
     ) -> VenueHeadroom {
@@ -217,10 +296,10 @@ impl VenueCapsView<'_> {
         };
         let mut reserved_ntl = extra_notional.get(venue).copied().unwrap_or(0.0);
         let mut used_margin = extra_margin.get(venue).copied().unwrap_or(0.0);
-        let (ov_idx, (ov_p, ov_h)) = active_override;
+        let mut venue_eq_delta = 0.0_f64;
         for j in 0..self.sym_venues.len() {
-            let (rp, rh) = if j == ov_idx {
-                (ov_p, ov_h)
+            let (rp, rh) = if j == active_override.sym_idx {
+                active_override.reserved_by_leg
             } else {
                 (self.sym_reserved_primary[j], self.sym_reserved_hedge[j])
             };
@@ -241,15 +320,35 @@ impl VenueCapsView<'_> {
                 reserved_ntl += leg_ntl;
                 used_margin += leg_ntl * imr_j;
             }
+            if self.dynamic_venue_equity {
+                let (eq_p, eq_h) = if j == active_override.sym_idx {
+                    active_override.eq_delta_by_leg
+                } else {
+                    (self.sym_eq_delta_primary[j], self.sym_eq_delta_hedge[j])
+                };
+                if self.sym_venues[j].0 == venue {
+                    venue_eq_delta += eq_p;
+                }
+                if self.sym_venues[j].1 == venue {
+                    venue_eq_delta += eq_h;
+                }
+            }
         }
-        if !reserved_ntl.is_finite()
+        let eff_equity = if self.dynamic_venue_equity {
+            vc.equity_usd + venue_eq_delta
+        } else {
+            vc.equity_usd
+        };
+        if !eff_equity.is_finite()
+            || eff_equity <= 0.0
+            || !reserved_ntl.is_finite()
             || reserved_ntl < 0.0
             || !used_margin.is_finite()
             || used_margin < 0.0
         {
             return VenueHeadroom::Blocked;
         }
-        let util = used_margin / vc.equity_usd;
+        let util = used_margin / eff_equity;
         if !util.is_finite() || util >= vc.max_margin_util - 1e-12 {
             return VenueHeadroom::Blocked;
         }
@@ -262,9 +361,9 @@ impl VenueCapsView<'_> {
         if !eff_imr.is_finite() || eff_imr <= 0.0 {
             return VenueHeadroom::Blocked;
         }
-        let rem_lev = (vc.equity_usd * vc.max_leverage - reserved_ntl).max(0.0) / legs_on_venue;
+        let rem_lev = (eff_equity * vc.max_leverage - reserved_ntl).max(0.0) / legs_on_venue;
         let rem_mgn =
-            (vc.equity_usd * vc.max_margin_util - used_margin).max(0.0) / (legs_on_venue * eff_imr);
+            (eff_equity * vc.max_margin_util - used_margin).max(0.0) / (legs_on_venue * eff_imr);
         let rem = rem_lev.min(rem_mgn);
         if !rem.is_finite() || rem <= 1e-9 {
             return VenueHeadroom::Blocked;
@@ -275,7 +374,7 @@ impl VenueCapsView<'_> {
     pub(super) fn symbol_headroom_with_extra(
         &self,
         sym_idx: usize,
-        active_override: ActiveLegOverride,
+        active_override: ActiveSymbolOverride,
         extra_notional: &BTreeMap<String, f64>,
         extra_margin: &BTreeMap<String, f64>,
     ) -> VenueHeadroom {
@@ -366,17 +465,24 @@ pub(super) fn evaluate_portfolio_entry_gate(
         cand.candidate_usd
     };
     let (act_p, act_h) = cand.active_reserved_by_leg;
+    let (act_eq_p, act_eq_h) = cand.active_equity_delta_by_leg;
     if !active_full_usd.is_finite()
         || active_full_usd <= 0.0
         || !act_p.is_finite()
         || act_p < 0.0
         || !act_h.is_finite()
         || act_h < 0.0
+        || !act_eq_p.is_finite()
+        || !act_eq_h.is_finite()
     {
         return PortfolioEntryGateDecision::Block;
     }
 
-    let active_override: ActiveLegOverride = (ctx.sym_idx, (act_p, act_h));
+    let active_override = ActiveSymbolOverride {
+        sym_idx: ctx.sym_idx,
+        reserved_by_leg: (act_p, act_h),
+        eq_delta_by_leg: (act_eq_p, act_eq_h),
+    };
     let live_reserved_before: f64 = ctx
         .sym_reserved_gross
         .iter()
@@ -621,144 +727,6 @@ pub(super) fn evaluate_portfolio_entry_gate(
     }
 }
 
-impl<'a> ReplayRunner<'a> {
-    /// Filled + worst-case in-flight entry & cancel-entry reserved notional at `(pm, hm)`
-    /// split by `(primary, hedge)`.
-    pub(super) fn reserved_notional_by_leg_at(&self, pm: f64, hm: f64) -> (f64, f64) {
-        let p_scale = self.primary_mtm_scale().to_f64().unwrap_or(1.0);
-        let scale_px = |leg: PairedLeg, limit: Decimal| {
-            limit.to_f64().map_or(
-                match leg {
-                    PairedLeg::Primary => pm,
-                    PairedLeg::Hedge => hm,
-                },
-                |raw| match leg {
-                    PairedLeg::Primary => raw * p_scale,
-                    PairedLeg::Hedge => raw,
-                },
-            )
-        };
-        let mut primary = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm;
-        let mut hedge = self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
-        let add_leg = |leg: PairedLeg, ntl: f64, p: &mut f64, h: &mut f64| match leg {
-            PairedLeg::Primary => *p += ntl,
-            PairedLeg::Hedge => *h += ntl,
-        };
-        for pend in &self.pending_legs {
-            if !pend.is_entry {
-                continue;
-            }
-            let q = pend.qty.to_f64().unwrap_or(0.0);
-            add_leg(
-                pend.leg,
-                q * scale_px(pend.leg, pend.limit_price),
-                &mut primary,
-                &mut hedge,
-            );
-            if !pend.is_sequential_leg2
-                && let Some(tpl2) = self.seq_pending_leg2
-                && tpl2.is_entry
-            {
-                add_leg(
-                    tpl2.leg,
-                    q * scale_px(tpl2.leg, tpl2.limit_price),
-                    &mut primary,
-                    &mut hedge,
-                );
-            }
-        }
-        for pc in &self.pending_cancels {
-            if !pc.was_entry {
-                continue;
-            }
-            add_leg(
-                pc.leg,
-                pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price),
-                &mut primary,
-                &mut hedge,
-            );
-        }
-        (primary, hedge)
-    }
-
-    /// Evaluate an optional portfolio entry gate and downsize `qty` in place on `AllowCapped`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_portfolio_entry_gate(
-        &self,
-        allow_fn: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
-        frame: &BasisReplayFrame,
-        pm: f64,
-        hm: f64,
-        vis_p: &NormalizedLegBook,
-        vis_h: &NormalizedLegBook,
-        direction_primary_buy: bool,
-        qty: &mut Decimal,
-        primary_limit_px: Decimal,
-        hedge_limit_px: Decimal,
-        candidate_usd: f64,
-        raw_edge_bp: f64,
-        req_edge_bp: f64,
-    ) -> std::result::Result<bool, ()> {
-        let orig_qty = *qty;
-        let vwap_raw =
-            crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                vis_p,
-                vis_h,
-                direction_primary_buy,
-                primary_limit_px,
-                hedge_limit_px,
-                orig_qty,
-            );
-        let eff_regime =
-            same_kernel_portfolio::same_kernel_regime(self.cfg, frame.now_ms, frame.regime);
-        let active_reserved_by_leg = self.reserved_notional_by_leg_at(pm, hm);
-        let decision = allow_fn(same_kernel_portfolio::make_entry_candidate(
-            self.cfg,
-            eff_regime,
-            candidate_usd,
-            raw_edge_bp,
-            req_edge_bp,
-            vwap_raw,
-            direction_primary_buy,
-            orig_qty,
-            primary_limit_px,
-            hedge_limit_px,
-            vis_p,
-            vis_h,
-            active_reserved_by_leg,
-        ));
-        match decision {
-            PortfolioEntryGateDecision::Allow => Ok(false),
-            PortfolioEntryGateDecision::AllowCapped(cap_usd) => {
-                let Some(next_q) = self.cfg.constraints.downsize_paired_entry_qty(
-                    orig_qty,
-                    vis_p,
-                    vis_h,
-                    direction_primary_buy,
-                    primary_limit_px,
-                    hedge_limit_px,
-                    None,
-                    None,
-                    cap_usd,
-                ) else {
-                    return Err(());
-                };
-                *qty = next_q;
-                Ok(next_q < orig_qty)
-            }
-            PortfolioEntryGateDecision::Block => Err(()),
-        }
-    }
-}
-
-impl<'a> ReplaySession<'a> {
-    /// Filled + worst-case in-flight entry & cancel-entry reserved notional split by `(primary, hedge)`.
-    pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
-        self.runner
-            .reserved_notional_by_leg_at(self.last_pm, self.last_hm)
-    }
-}
-
 #[cfg(test)]
 #[path = "basis_replay_venue_caps_tests.rs"]
 mod tests;
@@ -766,3 +734,7 @@ mod tests;
 #[cfg(test)]
 #[path = "basis_replay_venue_caps_r2_tests.rs"]
 mod r2_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_venue_equity_tests.rs"]
+mod equity_tests;

@@ -577,6 +577,7 @@ impl same_kernel::SameKernelSession<'_> {
             &mut self.primary_cost,
             &mut self.ledger,
             LegTouchFill {
+                leg: PairedLeg::Primary,
                 is_buy: ord.is_buy,
                 qty: q,
                 exec_px,
