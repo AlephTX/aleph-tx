@@ -44,74 +44,33 @@ fn fx_q(observed_at_ms: u64, bid: f64, ask: f64) -> FxQuote {
 }
 
 fn fx_base_cfg(start_ms: u64, end_ms: u64, max_hold_ms: u64) -> BasisReplayConfig {
-    BasisReplayConfig {
-        core: BasisCoreConfig {
-            primary_venue_id: "entropy".into(),
-            hedge_venue_id: "lighter".into(),
-            entry_bp: 8.0,
-            exit_bp: 0.0,
-            max_entry_bp: 100.0,
-            persist_ms: 0,
-            post_trade_refresh_lock: false,
-            clip_usd: 100.0,
-            max_notional_usd: 100.0,
-            max_order_usd: 100.0,
-            max_total_notional_usd: 100.0,
-            ladder_floor_frac: 0.25,
-            ladder_scale_bps: 0.0,
-            ladder_convex_power: 1.0,
-            max_hold_ms,
-            max_primary_book_age_ms: 5_000,
-            max_hedge_book_age_ms: 5_000,
-            max_venue_clock_skew_ms: 500,
-            slippage_bps: 8.0,
-            max_oracle_divergence_bps: 100.0,
-            require_reference_oracle_for_entry: false,
-            residual_policy: ResidualRecoveryPolicy::PreferReduceOnlySurvivingLeg,
-            adl_delta_breaker: AdlDeltaBreakerConfig::default(),
-            kalman_basis: None,
-            funding_settlement: Default::default(),
-            multi_oracle: None,
-            latency_budget: Default::default(),
-            spread_cost_entry_coeff: 0.0,
-            primary_entry_fee_bps: 0.0,
-            primary_exit_fee_bps: 0.0,
-            hedge_entry_fee_bps: 0.0,
-            hedge_exit_fee_bps: 0.0,
-            fee_rebate_bps: 0.0,
-            take_fraction: 1.0,
-            session_bands: None,
-            toxicity_guard: Default::default(),
-        },
-        constraints: BasisLegConstraints::default(),
-        window: ReplayWindowSpec {
-            warmup_start_ms: start_ms,
-            eval_start_ms: start_ms,
-            eval_end_ms: end_ms,
-            drain_end_ms: end_ms + 1_000,
-        },
-        initial_capital_usd: 1_000.0,
-        daily_loss_limit_pct: 0.10,
-        primary_taker_fee_bps: 0.0,
-        hedge_taker_fee_bps: 0.0,
-        primary_maker_fee_bps: None,
-        tape_session_regime: SessionRegime::UsRth,
-        use_dynamic_session_regime: false,
-        execution_latency: ReplayExecutionLatencyConfig {
-            execution_mode: ReplayExecutionMode::SequentialBounded,
-            sequential_first_leg: PairedLeg::Primary,
-            enforce_roundtrip_fee_gate: false,
-            drain_flatten_positions: false,
-            ..ReplayExecutionLatencyConfig::default()
-        },
-        track02_extensions: None,
-        slow_band: None,
-        cross_stablecoin_fx: Some(ReplayCrossStablecoinFxConfig {
-            enabled: true,
-            max_fx_age_ms: 1_000,
-            max_depeg_bps: 15.0,
-        }),
-    }
+    let mut cfg = parity_base_config(start_ms, end_ms);
+    cfg.window.drain_end_ms = end_ms + 1_000;
+    cfg.core.entry_bp = 8.0;
+    cfg.core.max_entry_bp = 100.0;
+    cfg.core.persist_ms = 0;
+    cfg.core.post_trade_refresh_lock = false;
+    cfg.core.clip_usd = 100.0;
+    cfg.core.max_notional_usd = 100.0;
+    cfg.core.max_order_usd = 100.0;
+    cfg.core.max_total_notional_usd = 100.0;
+    cfg.core.max_hold_ms = max_hold_ms;
+    cfg.core.max_venue_clock_skew_ms = 500;
+    cfg.core.max_oracle_divergence_bps = 100.0;
+    cfg.core.primary_entry_fee_bps = 0.0;
+    cfg.core.primary_exit_fee_bps = 0.0;
+    cfg.initial_capital_usd = 1_000.0;
+    cfg.daily_loss_limit_pct = 0.10;
+    cfg.primary_taker_fee_bps = 0.0;
+    cfg.tape_session_regime = SessionRegime::UsRth;
+    cfg.use_dynamic_session_regime = false;
+    cfg.execution_latency.enforce_roundtrip_fee_gate = false;
+    cfg.cross_stablecoin_fx = Some(ReplayCrossStablecoinFxConfig {
+        enabled: true,
+        max_fx_age_ms: 1_000,
+        max_depeg_bps: 15.0,
+    });
+    cfg
 }
 
 #[test]
@@ -608,5 +567,231 @@ fn passive_leg1_fx_cancels_on_outage_and_settles_maker_fill_in_usd() {
         "expected USD-settled maker notional ~{}, got {}",
         0.99 * 99.99 * 0.9992,
         p_fill.maker_filled_notional_usd
+    );
+}
+
+#[test]
+fn p1_1_orphan_unwind_during_fx_outage_avoids_phantom_abort_and_unscales_primary_limit() {
+    // Case A (`orphan_leg == Entropy`): Leg 1 buys Primary at 100.00 * 1.0040 = 100.40 USD;
+    // Leg 2 sell limit ~100.47 misses at t=2_025 when Hedge bid dips to 100.42 (still >= 100.40
+    // so OneLegRecovery waits unwind_delay_ms=100ms instead of aborting). At t=2_150, fx_quote is
+    // None while native primary is flat (99.98 / 100.00) and hedge is 100.45 / 100.47.
+    // Retained last_valid_fx_scales keeps eval_p at 100.36/100.40 USD (-4bp < 8bp abort) so it
+    // places a bounded hedge instead of phantom-aborting (-41.8bp) and dumping Leg 1!
+    let mut cfg_a = fx_base_cfg(2_000, 5_000, 60_000);
+    cfg_a.core.entry_bp = 5.0;
+    cfg_a.core.slippage_bps = 8.0;
+    cfg_a.cross_stablecoin_fx = Some(ReplayCrossStablecoinFxConfig {
+        enabled: true,
+        max_fx_age_ms: 1_000,
+        max_depeg_bps: 50.0,
+    });
+    cfg_a.execution_latency.hedge_order_delay_ms = 25;
+    cfg_a.execution_latency.orphan_unwind = OrphanUnwindConfig {
+        enabled: true,
+        unwind_delay_ms: 100,
+        protective_limit_bps: 8.0,
+        max_retries: 3,
+        retry_interval_ms: 100,
+        max_hold_ms: 1_000,
+    };
+    let frames_a = vec![
+        fx_frame(
+            2_000,
+            "99.98",
+            "100.00",
+            "100.55",
+            "100.57",
+            Some(fx_q(2_000, 1.0038, 1.0040)),
+        ),
+        fx_frame(
+            2_025,
+            "99.98",
+            "100.00",
+            "100.42",
+            "100.44",
+            Some(fx_q(2_025, 1.0038, 1.0040)),
+        ),
+        // FX outage on orphan recovery tick with flat primary + healthy hedge -> bounded hedge!
+        fx_frame(2_150, "99.98", "100.00", "100.45", "100.47", None),
+        fx_frame(2_200, "99.98", "100.00", "100.45", "100.47", None),
+    ];
+    let rep_a = run_same_kernel_basis_replay(&cfg_a, &frames_a).unwrap();
+    assert_eq!(rep_a.single_leg_orphans, 1);
+    assert!(rep_a.orphan_unwind_fills >= 1);
+    assert!(
+        rep_a.terminal_inv_primary > 0.5
+            && (rep_a.terminal_inv_primary + rep_a.terminal_inv_hedge).abs() <= 1e-9,
+        "must recover via bounded hedge on flat primary rather than phantom-abort dumping Leg 1: p={}, h={}",
+        rep_a.terminal_inv_primary,
+        rep_a.terminal_inv_hedge
+    );
+
+    // Case B (`orphan_leg == Lighter`, `sequential_first_leg == Hedge`): Leg 1 sells Hedge at 100.55
+    // (fx=1.0040); Leg 2 Primary (limit 100.08) misses at t=2_025 when native ask ticks to 100.12
+    // (100.12 * 1.0040 = 100.5205 <= 100.55, so recovery stays profitable and waits 100ms).
+    // At t=2_150, fx_quote is None while native ask is 100.12 -> PlaceBoundedHedge emits USD limit
+    // ~100.58, which MUST unscale by retained 1.0040 to native ~100.18 (NOT raw 100.58!).
+    // When Leg 2 arrives at t=2_175 with native ask 100.35 (> 100.18, < 100.58), it MUST NOT fill!
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.execution_latency.sequential_first_leg = PairedLeg::Hedge;
+    cfg_b.execution_latency.hedge_order_delay_ms = 0;
+    cfg_b.execution_latency.primary_order_delay_ms = 25;
+    let frames_b = vec![
+        fx_frame(
+            2_000,
+            "99.98",
+            "100.00",
+            "100.55",
+            "100.57",
+            Some(fx_q(2_000, 1.0038, 1.0040)),
+        ),
+        fx_frame(
+            2_025,
+            "100.10",
+            "100.12",
+            "100.55",
+            "100.57",
+            Some(fx_q(2_025, 1.0038, 1.0040)),
+        ),
+        fx_frame(2_150, "100.10", "100.12", "100.55", "100.57", None),
+        fx_frame(2_175, "100.33", "100.35", "100.55", "100.57", None),
+    ];
+    let rep_b = run_same_kernel_basis_replay(&cfg_b, &frames_b).unwrap();
+    assert_eq!(rep_b.single_leg_orphans, 1);
+    assert!(
+        rep_b.terminal_inv_primary.abs() <= 1e-9,
+        "must not dispatch unscaled USD limit onto native primary book at 100.35: p={}",
+        rep_b.terminal_inv_primary
+    );
+}
+
+#[test]
+fn p1_2_delayed_hedge_leg1_rebases_primary_leg2_limit_across_fx_outage_and_drift() {
+    let mut cfg = fx_base_cfg(2_000, 5_000, 60_000);
+    cfg.core.entry_bp = 5.0;
+    cfg.core.slippage_bps = 8.0;
+    cfg.cross_stablecoin_fx = Some(ReplayCrossStablecoinFxConfig {
+        enabled: true,
+        max_fx_age_ms: 1_000,
+        max_depeg_bps: 50.0,
+    });
+    cfg.execution_latency.sequential_first_leg = PairedLeg::Hedge;
+    cfg.execution_latency.hedge_order_delay_ms = 25;
+    cfg.execution_latency.primary_order_delay_ms = 10;
+
+    // t0=2_000: native primary ask=100.00, fx=1.0040 => t0 native protective limit = 100.08.
+    // t1=2_025: Hedge Leg 1 fills while native primary ask is still 100.00 (under FX outage None
+    //   OR FX drift 0.9970) and dispatches Primary Leg 2 with 10ms order delay.
+    // t2=2_035: Primary Leg 2 arrives when native primary ask jumped to 100.25 (> 100.08 native
+    //   limit, < 100.48 unscaled outage / 100.78 un-rebased drift limit).
+    // Both SameKernelSession and legacy ReplayRunner MUST stay capped at 100.08 and miss 100.25!
+    let f0 = fx_frame(
+        2_000,
+        "99.98",
+        "100.00",
+        "100.55",
+        "100.57",
+        Some(fx_q(2_000, 1.0038, 1.0040)),
+    );
+    for (label, fx_t1) in [
+        ("outage_none", None),
+        ("drift_0_9970", Some(fx_q(2_025, 0.9968, 0.9970))),
+    ] {
+        let f1 = fx_frame(2_025, "99.98", "100.00", "100.55", "100.57", fx_t1);
+        let frames_miss = vec![
+            f0.clone(),
+            f1.clone(),
+            fx_frame(2_035, "100.23", "100.25", "100.55", "100.57", fx_t1),
+        ];
+        let sk_miss = run_same_kernel_basis_replay(&cfg, &frames_miss).unwrap();
+        let leg_miss = run_continuous_basis_replay(&cfg, &frames_miss).unwrap();
+        assert_eq!(
+            sk_miss.entries_filled, 0,
+            "{label}: sk must not overpay at 100.25"
+        );
+        assert_eq!(
+            leg_miss.entries_filled, 0,
+            "{label}: legacy must not overpay at 100.25"
+        );
+        assert_eq!(sk_miss.single_leg_orphans, 1, "{label}: sk orphan recorded");
+        assert_eq!(
+            leg_miss.single_leg_orphans, 1,
+            "{label}: legacy orphan recorded"
+        );
+
+        // When native primary ask at t2=2_035 is 100.05 (<= 100.08), BOTH kernels fill in lockstep.
+        let frames_hit = vec![
+            f0.clone(),
+            f1,
+            fx_frame(2_035, "100.03", "100.05", "100.55", "100.57", fx_t1),
+        ];
+        let sk_hit = run_same_kernel_basis_replay(&cfg, &frames_hit).unwrap();
+        let leg_hit = run_continuous_basis_replay(&cfg, &frames_hit).unwrap();
+        assert_eq!(sk_hit.entries_filled, 1, "{label}: sk fills within 100.08");
+        assert_eq!(
+            leg_hit.entries_filled, 1,
+            "{label}: legacy fills within 100.08"
+        );
+        assert!((sk_hit.terminal_inv_primary - leg_hit.terminal_inv_primary).abs() <= 1e-9);
+    }
+}
+
+#[test]
+fn p2_2_fx_unscale_rejection_drives_terminal_transition_without_wedging_engine() {
+    use crate::strategy::sequential_basis::{SequentialLeg, SequentialState};
+    let cfg = fx_base_cfg(2_000, 5_000, 60_000);
+    let mut sess = same_kernel::SameKernelSession::new_with_budgets(&cfg, None, 0).unwrap();
+    let f = fx_frame(
+        2_000,
+        "99.99",
+        "100.00",
+        "100.02",
+        "100.03",
+        Some(fx_q(2_000, 0.9990, 0.9992)),
+    );
+    // Drive engine into Leg1InFlight via normal evaluation, then force unscale rejection (limit <= 0).
+    let mut fx_res = sess.observe_frame_fx(&f);
+    let act = sess.evaluate_books_with_fx(
+        &f,
+        &f.primary,
+        &f.hedge,
+        None,
+        None,
+        &mut fx_res,
+        crate::strategy::sequential_basis::SequentialEntryGate {
+            external_budget_ok: true,
+            portfolio_entry_allow: None,
+        },
+    );
+    let crate::strategy::sequential_basis::SequentialAction::DispatchLeg1 {
+        client_id,
+        is_buy,
+        qty,
+        ..
+    } = act
+    else {
+        panic!("expected DispatchLeg1, got {act:?}");
+    };
+    assert!(matches!(
+        sess.engine.state(),
+        SequentialState::Leg1InFlight(_)
+    ));
+    let req = SameKernelSubmitReq {
+        kind: SameKernelOrderKind::Leg1 { is_entry: true },
+        leg: SequentialLeg::Entropy,
+        client_id,
+        is_buy,
+        qty,
+        limit_price: Decimal::ZERO, // triggers unscale_submit_req_if_primary == false
+        time_in_force: aleph_exec::OmsTimeInForce::Ioc,
+        reduce_only: false,
+    };
+    let next = sess.submit_and_dispatch(req, &f).unwrap();
+    assert!(next.is_some());
+    assert_eq!(
+        *sess.engine.state(),
+        SequentialState::Idle,
+        "rejected Leg 1 unscale must transition engine back to Idle instead of wedging"
     );
 }

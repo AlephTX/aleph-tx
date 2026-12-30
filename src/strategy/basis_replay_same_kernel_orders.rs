@@ -22,8 +22,7 @@ impl same_kernel::SameKernelSession<'_> {
         frame: &BasisReplayFrame,
     ) -> Result<Option<SequentialAction>> {
         if !self.unscale_submit_req_if_primary(&mut req, frame) {
-            self.st.needs_reconcile = true;
-            return Ok(None);
+            return self.reject_unscaled_submit_req(req, frame);
         }
         self.start_episode(frame.now_ms, &req);
         let delay = self.effective_delay_ms(req.leg);

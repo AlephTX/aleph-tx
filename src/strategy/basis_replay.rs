@@ -5146,6 +5146,7 @@ struct SameKernelStats {
     passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
     last_valid_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
     current_eval_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
+    leg1_eval_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
     current_valuation_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
     current_fx_entry_blocked: bool,
     current_fx_voluntary_exit_blocked: bool,

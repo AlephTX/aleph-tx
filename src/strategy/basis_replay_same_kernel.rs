@@ -1,7 +1,7 @@
 use super::*;
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialBooksInput, SequentialEntryGate,
-    SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput, SequentialState,
+    SequentialAction, SequentialBasisEngine, SequentialEntryGate, SequentialLeg,
+    SequentialLegConstraints, SequentialLegTerminalInput, SequentialState,
 };
 
 pub(super) struct SameKernelSession<'a> {
@@ -705,27 +705,13 @@ impl<'a> SameKernelSession<'a> {
             let (decision_oracle_px, decision_funding_clock) = self
                 .decision_feed_override
                 .unwrap_or((frame.reference_oracle_px, frame.funding_clock));
-            let eval_p = self.eval_primary_book(&vis_p, &mut fx_res);
-            let act = self.engine.on_books_with_portfolio_gate(
-                SequentialBooksInput {
-                    now_ms,
-                    mono_ns: self.clock.now_monotonic_ns().0,
-                    entropy_book: &eval_p,
-                    lighter_book: &vis_h,
-                    daily_loss: &self.daily_loss,
-                    reference_oracle_px: decision_oracle_px,
-                },
-                BasisMarketContext {
-                    funding_clock: decision_funding_clock,
-                    hedge_rtt_ms: frame.hedge_rtt_ms,
-                    realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
-                    session_regime_override: (!self.cfg.use_dynamic_session_regime)
-                        .then_some(frame.regime),
-                    entry_block_reason: fx_res.entry_block_reason,
-                    corrupt_fx_fallback: fx_res.corrupt_fx_fallback,
-                    block_voluntary_exit: fx_res.block_voluntary_exit,
-                    ..BasisMarketContext::default()
-                },
+            let act = self.evaluate_books_with_fx(
+                frame,
+                &vis_p,
+                &vis_h,
+                decision_oracle_px,
+                decision_funding_clock,
+                &mut fx_res,
                 gate,
             );
             if self.engine.core().counters.oracle_blocked_entries > prev_oracle_blocks {

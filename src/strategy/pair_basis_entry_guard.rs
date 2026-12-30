@@ -434,20 +434,9 @@ impl Guard<'_> {
         let Some(plan) = self.dispatch_plan else {
             return Err(deny("missing_entry_dispatch_plan"));
         };
-        match (self.check_blocked)(now_ms, self.slot_valuation) {
-            EntryGateDecision::Allow => {}
-            EntryGateDecision::Block(reason) => return Err(deny(reason)),
-            EntryGateDecision::AllowCapped(cap_usd) => {
-                let est_ntl = plan.qty.to_f64().unwrap_or(f64::INFINITY)
-                    * self.hedge.mid_px_upper().to_f64().unwrap_or(f64::INFINITY);
-                if !cap_usd.is_finite()
-                    || cap_usd <= 0.0
-                    || !est_ntl.is_finite()
-                    || est_ntl > cap_usd + 1e-6
-                {
-                    return Err(deny("portfolio_notional_cap"));
-                }
-            }
+        let gate_decision = (self.check_blocked)(now_ms, self.slot_valuation);
+        if let EntryGateDecision::Block(reason) = gate_decision {
+            return Err(deny(reason));
         }
         if now_ms < self.decision.now_ms || current.regime != self.decision.regime {
             return Err(deny("entry_clock_or_session_changed"));
@@ -571,6 +560,41 @@ impl Guard<'_> {
         let eff_raw_primary = newer_raw_primary.as_ref().unwrap_or(self.raw_primary);
         let eff_eval_primary = newer_eval_primary.as_ref().unwrap_or(self.primary);
         let eff_hedge = newer_hedge.as_ref().unwrap_or(self.hedge);
+        if let EntryGateDecision::AllowCapped(cap_usd) = gate_decision {
+            let direction_primary_buy = match plan.first_leg {
+                LegRole::Primary => plan.first_buy,
+                LegRole::Hedge => !plan.first_buy,
+            };
+            let (raw_p_wire_px, h_wire_px) = match plan.first_leg {
+                LegRole::Primary => (plan.first_wire_px, plan.second_wire_px),
+                LegRole::Hedge => (plan.second_wire_px, plan.first_wire_px),
+            };
+            let eval_p_wire_px = raw_p_wire_px
+                .checked_mul(self.fx_scales.for_primary_side(direction_primary_buy))
+                .ok_or_else(|| deny("invalid_cross_stablecoin_fx"))?;
+            let eff_p_touch = if direction_primary_buy {
+                eff_eval_primary.ask_px
+            } else {
+                eff_eval_primary.bid_px
+            };
+            let eff_h_touch = if direction_primary_buy {
+                eff_hedge.bid_px
+            } else {
+                eff_hedge.ask_px
+            };
+            let cap_px = eff_p_touch
+                .max(eval_p_wire_px)
+                .max(eff_h_touch.max(h_wire_px).max(eff_hedge.mid_px_upper()));
+            let est_ntl = plan.qty.to_f64().unwrap_or(f64::INFINITY)
+                * cap_px.to_f64().unwrap_or(f64::INFINITY);
+            if !cap_usd.is_finite()
+                || cap_usd <= 0.0
+                || !est_ntl.is_finite()
+                || est_ntl > cap_usd + 1e-6
+            {
+                return Err(deny("portfolio_notional_cap"));
+            }
+        }
         if (primary_newer || hedge_newer)
             && let Some(reason) = revalidate_newer_fast_books(
                 cfg,

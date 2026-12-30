@@ -397,3 +397,189 @@ async fn m16b_live_execution_and_ranking_downsize_for_portfolio_and_venue_levera
     );
     assert_eq!(s_guard.metrics().executed_entries, 0);
 }
+
+#[tokio::test]
+async fn m16b_p1_3_guard_enforces_allow_capped_on_fresh_fast_book_and_higher_primary_leg() {
+    let today = utc_day_from_ms(T0);
+    // (a) Pre-dispatch SHM fast-book rally bypass: decision at 99.70/99.75 vs 100.00/100.02
+    // with slippage=100bps and AllowCapped(24.20) sizes qty=0.24 (0.24 * 100.7475 = 24.1794 <= 24.20).
+    // Before wire send, fast books rally +92bp to 100.60/100.65 vs 100.92/100.94 (0.24 * 100.93 = 24.2232 > 24.20).
+    // Guard::check MUST reject with portfolio_notional_cap instead of checking stale 100.01 hedge mid!
+    let (s_rally_base, _, _) = mk_slot(
+        "guard_rally",
+        VenueKind::TradeXyz,
+        "xyz:NVDA",
+        VenueKind::Entropy,
+        "io:NVDA",
+        40.0,
+        10.0,
+        false,
+        today,
+    );
+    let mut cfg_r = s_rally_base.config().clone();
+    cfg_r.slippage_bps = 100.0;
+    cfg_r.orphan_unwind_slippage_bps = 120.0;
+    cfg_r.max_entry_bp = 200.0;
+    let pr = SimVenuePort::new(cfg_r.primary.clone(), 500.0).unwrap();
+    let hr = SimVenuePort::new(cfg_r.hedge.clone(), 500.0).unwrap();
+    pr.set_fast_book_max_age_ms(Some(5_000));
+    hr.set_fast_book_max_age_ms(Some(5_000));
+    let mut s_rally =
+        PairBasisCoordinator::new(cfg_r, pr.clone(), hr.clone(), 500.0, today, None).unwrap();
+    pr.set_book(mk_book(T0, "99.70", "99.75", "100"));
+    hr.set_book(mk_book(T0, "100.00", "100.02", "100"));
+    let clock_r = VirtualClock::new(T0);
+    let pr_c = pr.clone();
+    let hr_c = hr.clone();
+    let clock_rc = clock_r.clone();
+    let calls_r = std::sync::atomic::AtomicU32::new(0);
+    let out_rally = s_rally
+        .step_live_with_entry_gate(&clock_r, fx_none, None, move |_, _| {
+            let n = calls_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n == 0 {
+                clock_rc.set_ms(T0 + 10);
+                pr_c.set_book(mk_book(T0 + 10, "100.60", "100.65", "100"));
+                hr_c.set_book(mk_book(T0 + 10, "100.92", "100.94", "100"));
+            }
+            EntryGateDecision::AllowCapped(24.20)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out_rally,
+        PairStepOutcome::Hold {
+            reason: "portfolio_notional_cap".to_owned()
+        }
+    );
+    assert!(pr.submitted_orders().is_empty());
+
+    // (b) Higher-priced primary leg (`direction_primary_buy == false`): short primary at 102.00 /
+    // buy hedge at 100.01 (hedge mid 100.00). Decision AllowCapped(25.00) sizes qty=0.24
+    // (0.24 * 102.00 = 24.48 <= 25.00). Pre-dispatch cap tightens to AllowCapped(24.10):
+    // 0.24 * 100.00 = 24.00 <= 24.10, BUT 0.24 * 102.00 = 24.48 > 24.10 -> MUST block!
+    let (s_short_base, _, _) = mk_slot(
+        "guard_short_p",
+        VenueKind::TradeXyz,
+        "xyz:AAPL",
+        VenueKind::Entropy,
+        "io:AAPL",
+        40.0,
+        10.0,
+        false,
+        today,
+    );
+    let mut cfg_s = s_short_base.config().clone();
+    cfg_s.max_entry_bp = 250.0;
+    let ps = SimVenuePort::new(cfg_s.primary.clone(), 500.0).unwrap();
+    let hs = SimVenuePort::new(cfg_s.hedge.clone(), 500.0).unwrap();
+    let mut s_short =
+        PairBasisCoordinator::new(cfg_s, ps.clone(), hs.clone(), 500.0, today, None).unwrap();
+    ps.set_book(mk_book(T0, "102.00", "102.02", "100"));
+    hs.set_book(mk_book(T0, "99.99", "100.01", "100"));
+    let clock_s = VirtualClock::new(T0);
+    let calls_s = std::sync::atomic::AtomicU32::new(0);
+    let out_short = s_short
+        .step_live_with_entry_gate(&clock_s, fx_none, None, move |_, _| {
+            let n = calls_s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n == 0 {
+                EntryGateDecision::AllowCapped(25.00)
+            } else {
+                EntryGateDecision::AllowCapped(24.10)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out_short,
+        PairStepOutcome::Hold {
+            reason: "portfolio_notional_cap".to_owned()
+        }
+    );
+    assert!(ps.submitted_orders().is_empty());
+}
+
+#[tokio::test]
+async fn m16b_p2_1_ieee754_one_microdollar_slack_on_min_entry_and_capped_sizing() {
+    let today = utc_day_from_ms(T0);
+    let mut tel = PortfolioTelemetry::from_env("m16b_p2_1", T0);
+    let acct = VenueAccountState {
+        equity_usd: 500.0,
+        available_margin_usd: 500.0,
+        position_qty: Decimal::ZERO,
+        open_orders_count: 0,
+        observed_at_ms: T0,
+        is_authoritative: true,
+    };
+    tel.record_venue_account(VenueKind::TradeXyz.as_str(), &acct);
+    tel.record_venue_account(VenueKind::Entropy.as_str(), &acct);
+    let caps = PortfolioRiskCaps {
+        portfolio_max_notional_usd: 60.0, // TwoLegGross => 30.0 one-side
+        max_venue_margin_util: 0.90,
+        max_venue_leverage: 10.0,
+    };
+    let siblings = SiblingBudgetSnapshot {
+        agg_notional: 20.000_000_05, // port_rem = 9.99999995, within 1e-6 of min_entry_usd=10.0
+        primary_venue_open: 0.0,
+        hedge_venue_open: 0.0,
+        valuation_window: Some((T0, T0 + 1_000)),
+        pending_position_confirmation: false,
+        confirmed_unplanned_residual: false,
+    };
+    let slot_val = crate::strategy::pair_basis::SlotValuation {
+        open_notional_usd: 0.0,
+        valid_window: Some((T0, T0 + 1_000)),
+    };
+    let dec_slack = tel.resolve_entry_budget_with_extra_margin(
+        siblings,
+        slot_val,
+        T0,
+        10.0,
+        10.0,
+        (VenueKind::TradeXyz.as_str(), VenueKind::Entropy.as_str()),
+        (0.0, 0.0),
+        caps,
+        PortfolioNotionalCapBasis::TwoLegGross,
+    );
+    assert_eq!(
+        dec_slack,
+        EntryGateDecision::Allow,
+        "port_rem=9.99999995 must stay within 1e-6 slack for clip==min==10.0"
+    );
+
+    // AllowCapped(19.999999999999996) at 100.00 with step 0.10 must preserve 0.20 (not truncate to 0.10).
+    let (s_step_base, _, _) = mk_slot(
+        "p2_1_step",
+        VenueKind::TradeXyz,
+        "xyz:MSFT",
+        VenueKind::Entropy,
+        "io:MSFT",
+        40.0,
+        10.0,
+        false,
+        today,
+    );
+    let mut cfg = s_step_base.config().clone();
+    cfg.primary.step_size = dec("0.10");
+    cfg.primary.min_order_size = dec("0.10");
+    cfg.hedge.step_size = dec("0.10");
+    cfg.hedge.min_order_size = dec("0.10");
+    cfg.slippage_bps = 0.01;
+    let p = SimVenuePort::new(cfg.primary.clone(), 500.0).unwrap();
+    let h = SimVenuePort::new(cfg.hedge.clone(), 500.0).unwrap();
+    let mut s_step =
+        PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 500.0, today, None).unwrap();
+    p.set_book(mk_book(T0, "99.70", "99.72", "100"));
+    h.set_book(mk_book(T0, "99.99", "100.00", "100"));
+    let clock = VirtualClock::new(T0);
+    let out = s_step
+        .step_live_with_entry_gate(&clock, fx_none, None, |_, _| {
+            EntryGateDecision::AllowCapped(19.999_999_999_999_996)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        out,
+        PairStepOutcome::PairedExecuted { kind: "enter", .. }
+    ));
+    assert_eq!(p.position(), dec("0.20"));
+}

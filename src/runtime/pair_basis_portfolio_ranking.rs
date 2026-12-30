@@ -111,7 +111,7 @@ impl PortfolioTelemetry {
             PortfolioNotionalCapBasis::TwoLegGross => 2.0,
         };
         let port_rem = (caps.portfolio_max_notional_usd / scale - total_open).max(0.0);
-        if !port_rem.is_finite() || port_rem <= 1e-9 || port_rem < min_entry_usd {
+        if !port_rem.is_finite() || port_rem <= 1e-9 || port_rem + 1e-6 < min_entry_usd {
             return EntryGateDecision::Block("portfolio_notional_cap");
         }
         let Some(p_rem) = self.venue_leverage_headroom_checked(
@@ -132,7 +132,11 @@ impl PortfolioTelemetry {
         ) else {
             return EntryGateDecision::Block("portfolio_notional_cap");
         };
-        if p_rem <= 1e-9 || p_rem < min_entry_usd || h_rem <= 1e-9 || h_rem < min_entry_usd {
+        if p_rem <= 1e-9
+            || p_rem + 1e-6 < min_entry_usd
+            || h_rem <= 1e-9
+            || h_rem + 1e-6 < min_entry_usd
+        {
             return EntryGateDecision::Block("portfolio_notional_cap");
         }
         let eff_clip = clip_usd.min(port_rem).min(p_rem).min(h_rem);
@@ -704,7 +708,7 @@ where
         ) {
             EntryGateDecision::Block(_) => return None,
             EntryGateDecision::Allow => Some(cfg.clip_usd),
-            EntryGateDecision::AllowCapped(cap) => Some(cap),
+            EntryGateDecision::AllowCapped(cap) => Some(cap + 1e-6),
         }
     } else {
         None

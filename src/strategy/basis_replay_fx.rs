@@ -6,7 +6,10 @@ use super::*;
 use crate::strategy::pair_basis::{
     FxQuote, FxScaleTriple, resolve_fx_with_bounds, scale_book_prices_sided,
 };
-use crate::strategy::sequential_basis::SequentialLeg;
+use crate::strategy::sequential_basis::{
+    SequentialAction, SequentialBooksInput, SequentialEntryGate, SequentialLeg,
+    SequentialLegTerminalInput, SequentialState,
+};
 
 const DEFAULT_REPLAY_MAX_FX_AGE_MS: u64 = 10_000;
 const DEFAULT_REPLAY_MAX_DEPEG_BPS: f64 = 15.0;
@@ -351,10 +354,62 @@ impl same_kernel::SameKernelSession<'_> {
         &mut self,
         raw_p: &NormalizedLegBook,
         res: &mut ReplayFxResolution,
-    ) -> NormalizedLegBook {
+    ) -> Option<NormalizedLegBook> {
+        if self.fx_enabled()
+            && matches!(self.engine.state(), SequentialState::OrphanUnwindActive(_))
+            && (res.parity_fallback || res.corrupt_fx_fallback)
+        {
+            let val_scales = self
+                .st
+                .current_valuation_fx_scales
+                .unwrap_or(FxScaleTriple::PARITY);
+            let scaled = scale_book_prices_sided(raw_p, val_scales).ok()?;
+            self.st.current_eval_fx_scales = Some(val_scales);
+            return Some(scaled);
+        }
         let scaled = scale_replay_primary_book(raw_p, res);
         self.st.current_eval_fx_scales = Some(res.scales);
-        scaled
+        Some(scaled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_books_with_fx(
+        &mut self,
+        frame: &BasisReplayFrame,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        decision_oracle_px: Option<Decimal>,
+        decision_funding_clock: Option<FundingClockSample>,
+        fx_res: &mut ReplayFxResolution,
+        gate: SequentialEntryGate<'_>,
+    ) -> SequentialAction {
+        let Some(eval_p) = self.eval_primary_book(vis_p, fx_res) else {
+            return SequentialAction::Hold {
+                reason: "orphan_fx_scale_overflow",
+            };
+        };
+        self.engine.on_books_with_portfolio_gate(
+            SequentialBooksInput {
+                now_ms: frame.now_ms,
+                mono_ns: self.clock.now_monotonic_ns().0,
+                entropy_book: &eval_p,
+                lighter_book: vis_h,
+                daily_loss: &self.daily_loss,
+                reference_oracle_px: decision_oracle_px,
+            },
+            BasisMarketContext {
+                funding_clock: decision_funding_clock,
+                hedge_rtt_ms: frame.hedge_rtt_ms,
+                realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
+                session_regime_override: (!self.cfg.use_dynamic_session_regime)
+                    .then_some(frame.regime),
+                entry_block_reason: fx_res.entry_block_reason,
+                corrupt_fx_fallback: fx_res.corrupt_fx_fallback,
+                block_voluntary_exit: fx_res.block_voluntary_exit,
+                ..BasisMarketContext::default()
+            },
+            gate,
+        )
     }
 
     pub(super) fn eval_last_visible_primary_for_terminal(
@@ -369,9 +424,18 @@ impl same_kernel::SameKernelSession<'_> {
         if !self.fx_enabled() {
             return raw_vis;
         }
-        let mut res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
-        let scaled = scale_replay_primary_book(&raw_vis, &mut res);
-        self.st.current_eval_fx_scales = Some(res.scales);
+        let res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
+        let eff_scales = effective_valuation_fx(self.cfg, &res, self.st.last_valid_fx_scales);
+        let (scaled, applied) = match scale_book_prices_sided(&raw_vis, eff_scales) {
+            Ok(s) => (s, eff_scales),
+            Err(_) => (raw_vis, FxScaleTriple::PARITY),
+        };
+        self.st.current_eval_fx_scales = Some(applied);
+        if let Some(old_scales) = self.st.leg1_eval_fx_scales {
+            self.engine
+                .rebase_pending_leg2_primary_limit_fx(old_scales, applied);
+            self.st.leg1_eval_fx_scales = Some(applied);
+        }
         scaled
     }
 
@@ -387,6 +451,9 @@ impl same_kernel::SameKernelSession<'_> {
             .st
             .current_eval_fx_scales
             .unwrap_or(FxScaleTriple::PARITY);
+        if matches!(req.kind, SameKernelOrderKind::Leg1 { .. }) {
+            self.st.leg1_eval_fx_scales = Some(cur_eval);
+        }
         if req.leg != SequentialLeg::Entropy
             || matches!(req.kind, SameKernelOrderKind::Flatten { .. })
         {
@@ -406,6 +473,57 @@ impl same_kernel::SameKernelSession<'_> {
         };
         req.limit_price = native;
         true
+    }
+
+    pub(super) fn reject_unscaled_submit_req(
+        &mut self,
+        req: SameKernelSubmitReq,
+        frame: &BasisReplayFrame,
+    ) -> Result<Option<SequentialAction>> {
+        self.clock.advance_ns(100_000);
+        let mono_ns = self.clock.now_monotonic_ns().0;
+        let vis_primary = self.eval_last_visible_primary_for_terminal(frame);
+        let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);
+        let term_inp = SequentialLegTerminalInput {
+            now_ms: frame.now_ms,
+            mono_ns,
+            client_id: &req.client_id,
+            venue_order_id: None,
+            filled_qty: Decimal::ZERO,
+            avg_fill_px: Decimal::ZERO,
+            fee_usd: 0.0,
+            status_label: "rejected",
+            entropy_book: &vis_primary,
+            lighter_book: vis_hedge,
+            daily_loss: &self.daily_loss,
+        };
+        match req.kind {
+            SameKernelOrderKind::Leg1 { .. } => Ok(Some(self.engine.on_leg1_terminal(term_inp)?)),
+            SameKernelOrderKind::Leg2 { .. } => {
+                let next = self.engine.on_leg2_terminal(term_inp)?;
+                if matches!(self.engine.state(), SequentialState::OrphanUnwindActive(_)) {
+                    self.st.orphan_detected_ms.get_or_insert(frame.now_ms);
+                }
+                Ok(Some(next))
+            }
+            SameKernelOrderKind::OrphanUnwind => {
+                if let Some(det) = self.st.orphan_detected_ms {
+                    self.st.orphan_max_hold_ms = self
+                        .st
+                        .orphan_max_hold_ms
+                        .max(frame.now_ms.saturating_sub(det));
+                }
+                let next = self.engine.on_orphan_unwind_terminal(term_inp)?;
+                if !matches!(self.engine.state(), SequentialState::OrphanUnwindActive(_)) {
+                    self.st.orphan_detected_ms = None;
+                }
+                Ok(Some(next))
+            }
+            SameKernelOrderKind::EmergencyReduce { .. } | SameKernelOrderKind::Flatten { .. } => {
+                self.st.needs_reconcile = true;
+                Ok(None)
+            }
+        }
     }
 }
 

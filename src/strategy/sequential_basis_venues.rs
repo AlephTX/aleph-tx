@@ -3,8 +3,10 @@ use super::{
     SequentialOrderBudget, SequentialState,
 };
 use crate::order_budget::{BudgetPool, LighterTxType, OrderIntentClass};
+use crate::strategy::pair_basis::FxScaleTriple;
 use aleph_domain::VenueId;
 use anyhow::{Result, bail};
+use rust_decimal::Decimal;
 
 impl EntropyLighterConfig {
     pub(super) fn primary_venue(&self) -> Result<(VenueId, &'static str)> {
@@ -81,6 +83,37 @@ impl SequentialBasisEngine {
         match leg {
             SequentialLeg::Entropy => self.primary_venue_id,
             SequentialLeg::Lighter => VenueId::LIGHTER_CORE,
+        }
+    }
+
+    /// Rebase `Leg1Pending.paired_leg2_limit_px` when Leg 2 is primary (`Entropy`) and
+    /// cross-stablecoin FX scales changed between Leg 1 dispatch (`old_scales`) and Leg 1
+    /// terminal processing (`new_scales`), keeping `on_leg1_terminal`'s protective bound
+    /// (`max`/`min`) in a single coherent FX unit.
+    pub(crate) fn rebase_pending_leg2_primary_limit_fx(
+        &mut self,
+        old_scales: FxScaleTriple,
+        new_scales: FxScaleTriple,
+    ) {
+        if old_scales == new_scales {
+            return;
+        }
+        if let SequentialState::Leg1InFlight(ref mut pending) = self.state
+            && pending.leg == SequentialLeg::Lighter
+        {
+            let leg2_is_buy = !pending.first_leg_is_buy;
+            let old_s = old_scales.for_primary_side(leg2_is_buy);
+            let new_s = new_scales.for_primary_side(leg2_is_buy);
+            if old_s > Decimal::ZERO
+                && new_s > Decimal::ZERO
+                && let Some(rebased) = pending
+                    .paired_leg2_limit_px
+                    .checked_div(old_s)
+                    .and_then(|native| native.checked_mul(new_s))
+                && rebased > Decimal::ZERO
+            {
+                pending.paired_leg2_limit_px = rebased;
+            }
         }
     }
 }

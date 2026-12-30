@@ -229,7 +229,7 @@ impl BasisCoreEngine {
         if cap_px <= Decimal::ZERO {
             return false;
         }
-        let Some(cap_dec) = super::decimal_from_f64(external_cap_usd) else {
+        let Some(cap_dec) = super::decimal_from_f64(external_cap_usd + 1e-6) else {
             return false;
         };
         let raw_qty = (*qty).min(cap_dec / cap_px);
