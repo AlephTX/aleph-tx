@@ -5949,6 +5949,9 @@ mod tests {
     #[test]
     fn basis_replay_prices_multi_level_ioc_fills_at_l2_vwap_not_l1_touch() {
         let mut core = test_basis_core(110.0, 120.0, 120.0);
+        // Full 1.0 multi-level exit VWAP is 100.05 vs 100.20 (-14.97 bp); authorize it explicitly
+        // so M10 decision-time L2 voluntary-exit clipping lets the full 1.0 sweep exercise VWAP fill pricing.
+        core.exit_bp = -20.0;
         core.max_entry_bp = 50.0;
         core.ladder_scale_bps = 0.0;
         core.slippage_bps = 50.0;

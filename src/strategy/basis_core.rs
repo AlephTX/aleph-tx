@@ -1685,9 +1685,9 @@ impl BasisCoreEngine {
                     hedge,
                     primary_limit_px,
                     hedge_limit_px,
-                    p_vis,
-                    h_vis,
+                    (p_vis, h_vis),
                     eff_slippage_bps,
+                    (!(timed_out || forced_residual_exit)).then_some(eff_exit_bp),
                 );
                 let lim = (primary_limit_px, hedge_limit_px);
                 if let Err(reason) =

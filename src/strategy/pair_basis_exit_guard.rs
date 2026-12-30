@@ -12,66 +12,8 @@ use super::super::super::{scale_book_prices, scale_book_prices_sided};
 use super::super::*;
 use super::guard::{Blocked, FastBookObservation, Guard, Sample, observe_fast_book};
 use crate::runtime::venue_port::VenuePort;
+pub(in crate::strategy::pair_basis) use crate::strategy::basis_core::exit_sizing::l2::book_crossing_vwap_within_limit;
 use crate::strategy::basis_core::{BasisCoreEngine, NormalizedLegBook};
-
-/// Compute the size-weighted crossing VWAP for `qty` across displayed L2 levels on `book`
-/// (`asks` when `is_buy`, `bids` when `!is_buy`), optionally bounded by `limit_price`.
-/// Fails closed (`None`) on non-positive/crossed BBO, insufficient cumulative depth, out-of-order
-/// or BBO-violating L2 levels, or decimal overflow.
-pub(in crate::strategy::pair_basis) fn book_crossing_vwap_within_limit(
-    book: &NormalizedLegBook,
-    is_buy: bool,
-    limit_price: Option<Decimal>,
-    qty: Decimal,
-) -> Option<Decimal> {
-    if qty <= Decimal::ZERO || book.bid_px <= Decimal::ZERO || book.ask_px <= book.bid_px {
-        return None;
-    }
-    let within_limit = |px: Decimal| -> bool {
-        limit_price.is_none_or(|lim| if is_buy { px <= lim } else { px >= lim })
-    };
-    let levels = if is_buy { &book.asks } else { &book.bids };
-    if levels.is_empty() {
-        let (touch_px, touch_sz) = if is_buy {
-            (book.ask_px, book.ask_sz)
-        } else {
-            (book.bid_px, book.bid_sz)
-        };
-        return (touch_px > Decimal::ZERO && touch_sz >= qty && within_limit(touch_px))
-            .then_some(touch_px);
-    }
-    let mut remaining = qty;
-    let mut notional = Decimal::ZERO;
-    let mut consumed = 0usize;
-    let mut prev_px: Option<Decimal> = None;
-    for &(px, sz) in levels {
-        if px <= Decimal::ZERO || sz <= Decimal::ZERO {
-            continue;
-        }
-        if is_buy {
-            if px < book.ask_px || prev_px.is_some_and(|prev| px < prev) {
-                return None;
-            }
-        } else if px > book.bid_px || prev_px.is_some_and(|prev| px > prev) {
-            return None;
-        }
-        if !within_limit(px) {
-            break;
-        }
-        prev_px = Some(px);
-        let take = remaining.min(sz);
-        consumed += 1;
-        if consumed == 1 && take == qty {
-            return Some(px);
-        }
-        notional = notional.checked_add(take.checked_mul(px)?)?;
-        remaining -= take;
-        if remaining.is_zero() {
-            return notional.checked_div(qty);
-        }
-    }
-    None
-}
 
 fn passive_l2_net_edge_bps(
     first_buy: bool,
@@ -122,6 +64,71 @@ pub(in crate::strategy::pair_basis) fn hedge_book_allows_exit(
             passive_l2_net_edge_bps(first_buy, limit_common, &book, unhedged_qty)
                 .is_some_and(|edge| edge >= threshold_bp)
         }),
+    }
+}
+
+/// Decision-time passive-exit L2 VWAP gate used by `plan_pair` so `use_passive_first_leg` is
+/// authorized only when `second_book` supports the full planned clip `qty` at `passive_px`.
+pub(in crate::strategy::pair_basis) fn passive_exit_plan_allows(
+    second_book: &NormalizedLegBook,
+    first_leg: LegRole,
+    primary_price_scale: Decimal,
+    first_buy: bool,
+    passive_px: Decimal,
+    qty: Decimal,
+    threshold_bp: f64,
+) -> bool {
+    let Some(limit_common) = (match first_leg {
+        LegRole::Primary => passive_px.checked_mul(primary_price_scale),
+        LegRole::Hedge => Some(passive_px),
+    }) else {
+        return false;
+    };
+    hedge_book_allows_exit(
+        second_book,
+        first_leg,
+        primary_price_scale,
+        first_buy,
+        limit_common,
+        qty,
+        threshold_bp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::strategy::pair_basis) fn classify_pair_plan_reason(
+    limits_none: bool,
+    leg2_block_reason: Option<&'static str>,
+    resolved: Option<(Decimal, Decimal, bool)>,
+    reduce_only: bool,
+    timed_out: bool,
+    passive_wait_ms: u64,
+    passive_eligible: bool,
+    use_passive_first_leg: bool,
+    arrival_latency_gated: bool,
+) -> &'static str {
+    if limits_none {
+        "entry_net_edge_floor"
+    } else if let Some(block) = leg2_block_reason {
+        block
+    } else if resolved.is_none() {
+        "infeasible"
+    } else if !reduce_only {
+        "entry"
+    } else if timed_out {
+        "timeout"
+    } else if passive_wait_ms == 0 {
+        "passive_disabled"
+    } else if !passive_eligible {
+        "rth_disabled"
+    } else if !use_passive_first_leg {
+        "crossing_edge"
+    } else if resolved.is_some_and(|(_, _, passive)| !passive) {
+        "passive_infeasible"
+    } else if arrival_latency_gated {
+        "arrival_latency_gated"
+    } else {
+        "passive"
     }
 }
 
@@ -344,7 +351,6 @@ impl ExitGuard<'_, '_> {
             FastBookObservation::Newer(book) => Some(book),
         };
         let primary_newer = newer_raw_primary.is_some();
-        let hedge_newer = newer_hedge.is_some();
 
         let eff_raw_primary = newer_raw_primary.as_ref().unwrap_or(self.raw_primary);
         let eff_hedge = newer_hedge.as_ref().unwrap_or(self.hedge);
@@ -405,15 +411,13 @@ impl ExitGuard<'_, '_> {
             ) {
                 return Err(deny("pre_dispatch_passive_exit_edge_evaporated"));
             }
-        } else if (primary_newer || hedge_newer || fx_changed)
-            && let Some(reason) = revalidate_voluntary_ioc_exit(
-                self.plan,
-                live_action_scale,
-                eff_raw_primary,
-                eff_eval_primary,
-                eff_hedge,
-            )
-        {
+        } else if let Some(reason) = revalidate_voluntary_ioc_exit(
+            self.plan,
+            live_action_scale,
+            eff_raw_primary,
+            eff_eval_primary,
+            eff_hedge,
+        ) {
             return Err(deny(reason));
         }
 

@@ -121,9 +121,9 @@ impl BasisCoreEngine {
             &h_synth,
             p_lim,
             h_lim,
-            depth,
-            depth,
+            (depth, depth),
             eff_slippage_bps,
+            None,
         );
         self.validate_exit_qty(
             qty,

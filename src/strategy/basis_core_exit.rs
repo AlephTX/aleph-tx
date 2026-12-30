@@ -4,6 +4,9 @@
 //! `$10` minimum notional rule, but reject **partial** `reduce_only` orders below venue minimum
 //! notional (observed live on `NBIS-USD` when `0.13` inventory was trimmed to `0.11` = `$9.34`).
 
+#[path = "basis_core_exit_l2.rs"]
+pub(crate) mod l2;
+
 use super::{
     BasisCoreEngine, BasisLegConstraints, Decimal, NormalizedLegBook, ToPrimitive,
     protective_limit, quantize_shared_step_qty,
@@ -275,10 +278,11 @@ impl BasisCoreEngine {
         hedge: &NormalizedLegBook,
         primary_limit_px: Decimal,
         hedge_limit_px: Decimal,
-        p_vis: Decimal,
-        h_vis: Decimal,
+        vis: (Decimal, Decimal),
         eff_slippage_bps: f64,
+        voluntary_exit_bp: Option<f64>,
     ) -> Decimal {
+        let (p_vis, h_vis) = vis;
         let (p_touch, h_touch) = if direction_primary_buy {
             (primary.ask_px, hedge.bid_px)
         } else {
@@ -308,33 +312,29 @@ impl BasisCoreEngine {
         if raw_close <= Decimal::ZERO {
             return Decimal::ZERO;
         }
-        let mut max_close = quantize_shared_step_qty(
-            raw_close,
-            self.constraints.primary_step_size,
-            self.constraints.hedge_step_size,
-        )
-        .unwrap_or(Decimal::ZERO);
-        // When `max_order_usd` (`cap_qty`) clipped below `inv_and_vis` or a sub-1% unbalanced
-        // residual would strand a non-exempt sub-min-lot remainder on either leg, step down ONLY
-        // when the stepped clip satisfies partial-exit minimums and leaves legal remainders on
-        // both legs (preserving `thin_exit_book` hold on balanced thin visible books).
+        let c = &self.constraints;
+        let mut max_close =
+            quantize_shared_step_qty(raw_close, c.primary_step_size, c.hedge_step_size)
+                .unwrap_or(Decimal::ZERO);
         let has_sub_adl_imbalance = (self.inv_primary + self.inv_hedge).abs() > self.dust_qty;
         if (cap_qty < inv_and_vis || has_sub_adl_imbalance) && max_close > Decimal::ZERO {
-            let p_rem_min = if self.constraints.primary_full_close_min_size_exempt {
-                self.constraints.primary_step_size
-            } else {
-                self.constraints.primary_min_order_size
-            };
-            let h_rem_min = if self.constraints.hedge_full_close_min_size_exempt {
-                self.constraints.hedge_step_size
-            } else {
-                self.constraints.hedge_min_order_size
-            };
+            let (p_rem_min, h_rem_min) = (
+                if c.primary_full_close_min_size_exempt {
+                    c.primary_step_size
+                } else {
+                    c.primary_min_order_size
+                },
+                if c.hedge_full_close_min_size_exempt {
+                    c.hedge_step_size
+                } else {
+                    c.hedge_min_order_size
+                },
+            );
             let rem_p = (self.inv_primary.abs() - max_close).max(Decimal::ZERO);
             let rem_h = (self.inv_hedge.abs() - max_close).max(Decimal::ZERO);
-            let bad_p = rem_p > self.dust_qty && rem_p < p_rem_min;
-            let bad_h = rem_h > self.dust_qty && rem_h < h_rem_min;
-            if bad_p || bad_h {
+            if (rem_p > self.dust_qty && rem_p < p_rem_min)
+                || (rem_h > self.dust_qty && rem_h < h_rem_min)
+            {
                 let mut target = max_close;
                 for _ in 0..2 {
                     for (rem_min, leg_abs) in [
@@ -347,39 +347,42 @@ impl BasisCoreEngine {
                         }
                     }
                 }
-                let min_partial = self
-                    .constraints
-                    .primary_min_order_size
-                    .max(self.constraints.hedge_min_order_size);
-                let stepped = quantize_shared_step_qty(
-                    target,
-                    self.constraints.primary_step_size,
-                    self.constraints.hedge_step_size,
-                )
-                .unwrap_or(Decimal::ZERO);
+                let min_partial = c.primary_min_order_size.max(c.hedge_min_order_size);
+                let stepped =
+                    quantize_shared_step_qty(target, c.primary_step_size, c.hedge_step_size)
+                        .unwrap_or(Decimal::ZERO);
                 let p_cons_px =
                     conservative_exit_notional_px(primary.bid_px, p_touch, primary_limit_px);
                 let h_cons_px =
                     conservative_exit_notional_px(hedge.bid_px, h_touch, hedge_limit_px);
                 let p_ntl_ok = (stepped * p_cons_px).to_f64().unwrap_or(0.0)
-                    >= self.constraints.primary_min_order_notional_usd;
-                let h_ntl_ok = (stepped * h_cons_px).to_f64().unwrap_or(0.0)
-                    >= self.constraints.hedge_min_order_notional_usd;
-                let final_p_rem = (self.inv_primary.abs() - stepped).max(Decimal::ZERO);
-                let final_h_rem = (self.inv_hedge.abs() - stepped).max(Decimal::ZERO);
-                let p_rem_ok = final_p_rem <= self.dust_qty || final_p_rem >= p_rem_min;
-                let h_rem_ok = final_h_rem <= self.dust_qty || final_h_rem >= h_rem_min;
+                    >= c.primary_min_order_notional_usd;
+                let h_ntl_ok =
+                    (stepped * h_cons_px).to_f64().unwrap_or(0.0) >= c.hedge_min_order_notional_usd;
+                let rem_ok = (self.inv_primary.abs() - stepped).max(Decimal::ZERO) <= self.dust_qty
+                    || (self.inv_primary.abs() - stepped) >= p_rem_min;
+                let h_rem_ok = (self.inv_hedge.abs() - stepped).max(Decimal::ZERO) <= self.dust_qty
+                    || (self.inv_hedge.abs() - stepped) >= h_rem_min;
                 if stepped > Decimal::ZERO
                     && stepped < max_close
                     && stepped >= min_partial
                     && p_ntl_ok
                     && h_ntl_ok
-                    && p_rem_ok
+                    && rem_ok
                     && h_rem_ok
                 {
                     max_close = stepped;
                 }
             }
+        }
+        if let Some(eff_exit_bp) = voluntary_exit_bp {
+            max_close = self.clip_voluntary_exit_l2_vwap(
+                max_close,
+                eff_exit_bp,
+                direction_primary_buy,
+                (primary, hedge),
+                (primary_limit_px, hedge_limit_px),
+            );
         }
         max_close
     }

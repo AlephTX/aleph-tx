@@ -287,6 +287,26 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 
         let second_wire_px = self
             .quantize_leg_limit_price(second_leg, second_px, second_buy)
+            .filter(|&px| {
+                if second_buy {
+                    px >= second_book.ask_px
+                } else {
+                    px <= second_book.bid_px
+                }
+            })
+            .or_else(|| {
+                reduce_only
+                    .then(|| {
+                        crate::strategy::pair_basis::protective_unwind_price(
+                            second_book,
+                            second_buy,
+                            self.cfg.orphan_unwind_slippage_bps,
+                        )
+                        .ok()
+                        .and_then(|px| self.quantize_leg_limit_price(second_leg, px, second_buy))
+                    })
+                    .flatten()
+            })
             .unwrap_or(second_px);
         let voluntary_exit_plan =
             (reduce_only && !timed_out).then(|| super::entry::ExitDispatchPlan {

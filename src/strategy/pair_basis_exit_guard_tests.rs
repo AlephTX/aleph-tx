@@ -650,3 +650,143 @@ async fn mandatory_timed_out_forced_residual_and_p0_reductions_bypass_exit_guard
     assert!(p_fr.position().abs() < d("0.50"));
     let _ = Duration::from_millis(0);
 }
+
+#[tokio::test]
+async fn m10_steady_state_tick2_dust_stub_ioc_and_l2_voluntary_clipping_end_to_end() {
+    let t0 = 1_797_400_000_000_u64;
+
+    // 1. Tick-1 (SHM update) AND Tick-2 (steady-state unchanged decision book) dust L1 stub +
+    //    gapped L2 voluntary IOC exit MUST hold with ZERO orders dispatched, while mandatory
+    //    timed_out on the exact same book flattens cleanly!
+    let (mut coord, p, h) = make_pair(false, |c| {
+        c.passive_exit_wait_ms = 0;
+        c.max_hold_ms = 60_000;
+    });
+    p.set_book(mk_book(t0, "99.98", "100.00"));
+    h.set_book(mk_book(t0, "100.20", "100.22"));
+    assert!(matches!(
+        coord.step(t0, None, SessionRegime::UsRth).await.unwrap(),
+        PairStepOutcome::PairedExecuted { kind: "enter", .. }
+    ));
+    let dust_hedge = mk_l2_book(
+        t0 + 500,
+        &[("99.96", "10.0")],
+        &[("99.98", "0.01"), ("100.40", "20.0")],
+    );
+    p.set_book(mk_book(t0 + 500, "100.10", "100.12"));
+    h.set_book(dust_hedge.clone());
+    let pre_orders = p.submitted_orders().len() + h.submitted_orders().len();
+    for dt in [500_u64, 600_u64] {
+        let mut p_tick = mk_book(t0 + dt, "100.10", "100.12");
+        p_tick.source_ms = t0 + dt;
+        let mut h_tick = dust_hedge.clone();
+        h_tick.source_ms = t0 + dt;
+        h_tick.receipt_ms = t0 + dt;
+        p.set_book(p_tick);
+        h.set_book(h_tick);
+        let held = coord
+            .step(t0 + dt, None, SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(
+            matches!(held, PairStepOutcome::Hold { .. }),
+            "dt={dt}: steady-state dust L1 + gapped L2 voluntary IOC must hold: {held:?}"
+        );
+    }
+    assert_eq!(
+        p.submitted_orders().len() + h.submitted_orders().len(),
+        pre_orders
+    );
+
+    // Same dust-L1 + gapped-L2 book at timeout (`t0 + 61_000`) -> mandatory risk exit flattens!
+    let t_exp = t0 + 61_000;
+    p.set_book(mk_book(t_exp, "100.10", "100.12"));
+    h.set_book(mk_l2_book(
+        t_exp,
+        &[("99.96", "10.0")],
+        &[("99.98", "0.01"), ("100.40", "20.0")],
+    ));
+    let timed = coord.step(t_exp, None, SessionRegime::UsRth).await.unwrap();
+    assert!(
+        matches!(timed, PairStepOutcome::PairedExecuted { kind: "exit", .. }),
+        "mandatory timed_out on dust-L1 + gapped-L2 book must still flatten: {timed:?}"
+    );
+    assert!(p.position().is_zero() && h.position().is_zero());
+
+    // 2. Decision-time voluntary L2 prefix clipping executes exact legal prefix (0.39 out of 0.50,
+    //    leaving legal 0.11 >= $10.00 under conservative limit valuation) and leaves coordinator ready.
+    let (mut c2, p2, h2) = make_pair(false, |c| {
+        c.passive_exit_wait_ms = 0;
+        c.exit_bp = 5.0;
+    });
+    p2.set_position(d("0.50"));
+    h2.set_position(d("-0.50"));
+    c2.reconcile_from_venues(t0).await.unwrap();
+    p2.set_book(mk_l2_book(
+        t0 + 200,
+        &[("100.15", "10.0")],
+        &[("100.17", "10.0")],
+    ));
+    h2.set_book(mk_l2_book(
+        t0 + 200,
+        &[("99.98", "10.0")],
+        &[("100.00", "0.20"), ("100.10", "0.20"), ("100.50", "20.0")],
+    ));
+    let clipped = c2.step(t0 + 200, None, SessionRegime::UsRth).await.unwrap();
+    assert!(
+        matches!(
+            clipped,
+            PairStepOutcome::PairedExecuted {
+                kind: "exit",
+                first_filled,
+                second_filled,
+                ..
+            } if first_filled == d("0.39") && second_filled == d("0.39")
+        ),
+        "expected clipped 0.39 voluntary exit leaving 0.11 legal remainder: {clipped:?}"
+    );
+    assert_eq!(p2.position(), d("0.11"));
+    assert_eq!(h2.position(), d("-0.11"));
+
+    // 3. Direct ExitGuard unconditional steady-state check catches a dust-L1 + gapped-L2 IOC
+    //    book even when `primary_newer == false && hedge_newer == false && !fx_changed`!
+    let (mut c3, p3, h3) = make_pair(false, |c| c.passive_exit_wait_ms = 0);
+    p3.set_position(d("0.50"));
+    h3.set_position(d("-0.50"));
+    c3.reconcile_from_venues(t0).await.unwrap();
+    let p_steady = mk_book(t0 + 300, "100.10", "100.12");
+    let h_steady = mk_l2_book(
+        t0 + 300,
+        &[("99.96", "10.0")],
+        &[("99.98", "0.01"), ("100.40", "20.0")],
+    );
+    p3.set_book(p_steady.clone());
+    h3.set_book(h_steady.clone());
+    let (mut out_scale, mut out_fx) = (Decimal::ONE, None);
+    let mut gate = ExitGuard {
+        decision_now_ms: t0 + 300,
+        sample: None,
+        raw_primary: &p_steady,
+        primary: &p_steady,
+        hedge: &h_steady,
+        decision_fx_scales: FxScaleTriple::PARITY,
+        plan: ExitDispatchPlan {
+            first_leg: LegRole::Primary,
+            first_buy: false,
+            first_wire_px: d("99.30"),
+            second_buy: true,
+            second_wire_px: d("100.78"),
+            qty: d("0.50"),
+            direction_primary_buy: false,
+            use_passive_first_leg: false,
+            core_exit_bp: 5.0,
+            passive_threshold_bp: 3.0,
+        },
+        out_primary_price_scale: &mut out_scale,
+        out_decision_fx: &mut out_fx,
+    };
+    let err = gate
+        .check(c3.config(), c3.core(), c3.audit(), &p3, &h3)
+        .expect_err("unconditional ExitGuard must reject steady-state dust-L1 + gapped-L2 IOC");
+    assert_eq!(err.reason, "pre_dispatch_exit_edge_evaporated");
+}

@@ -12,8 +12,10 @@ use crate::strategy::tail_risk::PairedLeg;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
-pub(in crate::strategy::pair_basis) use exit_guard::hedge_book_allows_exit;
 pub(in super::super) use exit_guard::{DispatchGate, ExitDispatchPlan, ExitGuard};
+pub(in crate::strategy::pair_basis) use exit_guard::{
+    classify_pair_plan_reason, hedge_book_allows_exit, passive_exit_plan_allows,
+};
 pub(in crate::strategy::pair_basis) use guard::Sample;
 pub(crate) use guard::SlotValuation;
 pub(in super::super) use guard::{Blocked, EntryDispatchPlan, Guard, Inputs, combined_spread_bps};

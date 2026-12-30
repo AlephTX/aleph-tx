@@ -480,7 +480,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         now_ms: u64,
         regime: SessionRegime,
     ) -> PairPlan<'a> {
-        let effective_exit_bp = self.effective_exit_bp(now_ms);
+        let effective_exit_bp = if reduce_only && !timed_out {
+            self.core.last_eff_exit_bp()
+        } else {
+            self.effective_exit_bp(now_ms)
+        };
+        let passive_floor = effective_exit_bp - self.cfg.passive_exit_cancel_edge_floor_bps;
         let context = PairLimitContext {
             first_leg,
             direction_primary_buy,
@@ -713,13 +718,22 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         } else {
             self.quantize_leg_limit_price(first_leg, first_px, first_buy)
         };
-        // Precedence: (1) full `plan_qty` passive, (2) full `plan_qty` IOC, (3) stepped-down passive,
-        // (4) stepped-down IOC. Preserves full-size IOC fallback when passive breaches cap/min,
-        // while still stepping down on `shared_step` before holding on hard time-stop exits.
+        let passive_ok = |px: Decimal, q: Decimal| {
+            super::entry::passive_exit_plan_allows(
+                second_book,
+                first_leg,
+                primary_price_scale,
+                first_buy,
+                px,
+                q,
+                passive_floor,
+            )
+        };
         let resolved = if limits.is_none() || leg2_block_reason.is_some() {
             None
         } else if let Some(px) = passive_px
             && self.foreseeable_pair_legs_feasible(mk_args(px))
+            && passive_ok(px, plan_qty)
         {
             Some((plan_qty, px, true))
         } else if let Some(px) = ioc_px
@@ -727,7 +741,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         {
             Some((plan_qty, px, false))
         } else if let Some(px) = passive_px
-            && let Some(q) = try_resolve(px)
+            && let Some(q) = try_resolve(px).filter(|&q| passive_ok(px, q))
         {
             Some((q, px, true))
         } else if let Some(px) = ioc_px
@@ -738,38 +752,22 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             None
         };
         let cov_denom = resolved.map_or(plan_qty, |(q, _, _)| q);
-        let leg2_coverage_ratio = if cov_denom > Decimal::ZERO {
-            second_visible_qty
-                .checked_div(cov_denom)
-                .and_then(|r| r.to_f64())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let reason = if limits.is_none() {
-            "entry_net_edge_floor"
-        } else if let Some(block) = leg2_block_reason {
-            block
-        } else if resolved.is_none() {
-            "infeasible"
-        } else if !reduce_only {
-            "entry"
-        } else if timed_out {
-            "timeout"
-        } else if self.cfg.passive_exit_wait_ms == 0 {
-            "passive_disabled"
-        } else if !passive_eligible {
-            "rth_disabled"
-        } else if !use_passive_first_leg {
-            "crossing_edge"
-        } else if resolved.is_some_and(|(_, _, passive)| !passive) {
-            "passive_infeasible"
-        } else if arrival_latency_gated {
-            "arrival_latency_gated"
-        } else {
-            "passive"
-        };
+        let leg2_coverage_ratio = (cov_denom > Decimal::ZERO)
+            .then(|| second_visible_qty.checked_div(cov_denom)?.to_f64())
+            .flatten()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let reason = super::entry::classify_pair_plan_reason(
+            limits.is_none(),
+            leg2_block_reason,
+            resolved,
+            reduce_only,
+            timed_out,
+            self.cfg.passive_exit_wait_ms,
+            passive_eligible,
+            use_passive_first_leg,
+            arrival_latency_gated,
+        );
         PairPlan {
             first_buy,
             first_step,
