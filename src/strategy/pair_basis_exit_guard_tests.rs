@@ -107,7 +107,7 @@ fn l2_vwap_passive_exit_guard_rejects_dust_l1_stub_thin_depth_and_unsorted_books
         d("1.00"),
         3.0,
     ));
-    // Once partial fill shrinks remaining_qty to 0.01, L1 covers the entire remaining exposure -> TRUE!
+    // A smaller unhedged target qty=0.01 fully covered by L1 clears the threshold -> TRUE!
     assert!(hedge_book_allows_exit(
         &stub_bids,
         LegRole::Primary,
@@ -246,104 +246,131 @@ async fn blocking_and_nonblocking_passive_supervision_cancel_on_l1_dust_stub_and
         s
     };
 
-    // Blocking supervision cancels immediately when L2 decays to dust L1 stub + gapped L2.
-    let p = SimVenuePort::new(spec(VenueKind::TradeXyz, "xyz:NVDA"), 500.0).unwrap();
-    let h = SimVenuePort::new(spec(VenueKind::Entropy, "io:NVDA"), 500.0).unwrap();
-    h.set_fast_book_max_age_ms(Some(5_000));
-    h.set_book(mk_l2_book(
-        t0,
-        &[("99.83", "10.0")],
-        &[("99.85", "0.01"), ("100.60", "20.0")],
-    ));
-    p.push_outcome(SimOrderOutcome::RestUntilCanceled {
-        fill_on_cancel_ratio: Decimal::ZERO,
-    });
+    // Blocking supervision cancels immediately on both zero-fill and unhedged 0.49/0.50 partial
+    // fill when `second_leg` depth behind a 0.01 L1 stub cannot profitably cover full `req.qty`.
+    for initial_filled in [Decimal::ZERO, d("0.49")] {
+        let p = SimVenuePort::new(spec(VenueKind::TradeXyz, "xyz:NVDA"), 500.0).unwrap();
+        let h = SimVenuePort::new(spec(VenueKind::Entropy, "io:NVDA"), 500.0).unwrap();
+        h.set_fast_book_max_age_ms(Some(5_000));
+        h.set_book(mk_l2_book(
+            t0,
+            &[("99.83", "10.0")],
+            &[("99.85", "0.01"), ("100.60", "20.0")],
+        ));
+        p.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: if initial_filled > Decimal::ZERO {
+                d("0.98")
+            } else {
+                Decimal::ZERO
+            },
+        });
+        let req = VenueOrderReq {
+            client_order_id: "m9-block-stub".into(),
+            is_buy: false,
+            qty: d("0.50"),
+            limit_price: d("100.00"),
+            tif: OrderTimeInForce::PostOnly,
+            reduce_only: true,
+        };
+        let mut initial = p.submit_order(&req).await.unwrap();
+        initial.filled_qty = initial_filled;
+        let settled = supervise_resting_passive_leg1(
+            &p,
+            &h,
+            initial,
+            &req,
+            LegRole::Primary,
+            Decimal::ONE,
+            2_000,
+            5.0,
+            2.0,
+            t0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            settled.status,
+            if initial_filled > Decimal::ZERO {
+                VenueOrderStatus::PartialFill
+            } else {
+                VenueOrderStatus::Rejected
+            }
+        );
+        assert_eq!(
+            p.cancel_calls(),
+            1,
+            "initial_filled={initial_filled}: unhedged 0.50 exposure must cancel immediately: {settled:?}"
+        );
+    }
+
+    // Non-blocking supervision (Carbon R7 P1-1): an unhedged 0.49/0.50 resting partial fill MUST
+    // still evaluate L2 VWAP over full unhedged `req.qty = 0.50` — canceling immediately on a 0.01
+    // L1 stub + gapped L2 (or thin 0.01 total depth), and staying resting only when full 0.50 is
+    // profitably covered on `second_leg`.
     let req = VenueOrderReq {
-        client_order_id: "m9-block-stub".into(),
+        client_order_id: "m9-nb-stub".into(),
         is_buy: false,
         qty: d("0.50"),
         limit_price: d("100.00"),
         tif: OrderTimeInForce::PostOnly,
         reduce_only: true,
     };
-    let initial = p.submit_order(&req).await.unwrap();
-    let settled = supervise_resting_passive_leg1(
-        &p,
-        &h,
-        initial,
-        &req,
-        LegRole::Primary,
-        Decimal::ONE,
-        2_000,
-        5.0,
-        2.0,
-        t0,
-    )
-    .await
-    .unwrap();
-    assert_eq!(settled.status, VenueOrderStatus::Rejected);
-    assert_eq!(p.cancel_calls(), 1);
-
-    // Non-blocking supervision: dust L1 stub + gapped L2 cancels for full 0.50 remaining,
-    // but stays resting once partial fill reduces remaining_qty to 0.01 (covered by L1).
-    let p2 = SimVenuePort::new(spec(VenueKind::TradeXyz, "xyz:NVDA"), 500.0).unwrap();
-    let h2 = SimVenuePort::new(spec(VenueKind::Entropy, "io:NVDA"), 500.0).unwrap();
-    h2.set_fast_book_max_age_ms(Some(5_000));
-    h2.set_book(mk_l2_book(
-        t0,
-        &[("99.83", "10.0")],
-        &[("99.85", "0.01"), ("100.60", "20.0")],
-    ));
-    p2.push_outcome(SimOrderOutcome::RestUntilCanceled {
-        fill_on_cancel_ratio: Decimal::ZERO,
-    });
-    let init2 = p2.submit_order(&req).await.unwrap();
     let now_mono = std::time::Instant::now();
-    let mut partial_state = ActivePassiveExit::new(
-        req.clone(),
-        VenueOrderResult {
-            filled_qty: d("0.49"),
-            ..init2.clone()
-        },
-        LegRole::Primary,
-        Decimal::ONE,
-        2_000,
-        5.0,
-        2.0,
-        now_mono,
-        true,
-    );
-    let keep = poll_passive_exit_once(&mut partial_state, &p2, &h2, t0 + 10, now_mono)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            keep,
-            crate::strategy::pair_basis::passive::nonblocking::PassiveStepResult::StillActive { .. }
+    for (label, hedge_asks, expect_cancel) in [
+        (
+            "dust_stub_gapped_l2",
+            vec![("99.85", "0.01"), ("100.60", "20.0")],
+            true,
         ),
-        "remaining_qty=0.01 covered by L1 must not falsely cancel: {keep:?}"
-    );
-    assert_eq!(p2.cancel_calls(), 0);
-
-    let mut full_state = ActivePassiveExit::new(
-        req,
-        init2,
-        LegRole::Primary,
-        Decimal::ONE,
-        2_000,
-        5.0,
-        2.0,
-        now_mono,
-        true,
-    );
-    let canceled = poll_passive_exit_once(&mut full_state, &p2, &h2, t0 + 10, now_mono)
-        .await
-        .unwrap();
-    assert_eq!(
-        p2.cancel_calls(),
-        1,
-        "full remaining_qty=0.50 must cancel: {canceled:?}"
-    );
+        ("thin_total_depth_lt_filled", vec![("99.85", "0.01")], true),
+        (
+            "healthy_full_depth",
+            vec![("99.85", "0.50"), ("99.86", "10.0")],
+            false,
+        ),
+    ] {
+        let p2 = SimVenuePort::new(spec(VenueKind::TradeXyz, "xyz:NVDA"), 500.0).unwrap();
+        let h2 = SimVenuePort::new(spec(VenueKind::Entropy, "io:NVDA"), 500.0).unwrap();
+        h2.set_fast_book_max_age_ms(Some(5_000));
+        h2.set_book(mk_l2_book(t0, &[("99.83", "10.0")], &hedge_asks));
+        p2.push_outcome(SimOrderOutcome::RestUntilCanceled {
+            fill_on_cancel_ratio: d("0.98"),
+        });
+        let init2 = p2.submit_order(&req).await.unwrap();
+        let mut partial_state = ActivePassiveExit::new(
+            req.clone(),
+            VenueOrderResult {
+                filled_qty: d("0.49"),
+                ..init2
+            },
+            LegRole::Primary,
+            Decimal::ONE,
+            2_000,
+            5.0,
+            2.0,
+            now_mono,
+            true,
+        );
+        let step = poll_passive_exit_once(&mut partial_state, &p2, &h2, t0 + 10, now_mono)
+            .await
+            .unwrap();
+        if expect_cancel {
+            assert_eq!(
+                p2.cancel_calls(),
+                1,
+                "{label}: unhedged 0.49/0.50 partial fill must cancel immediately: {step:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    step,
+                    crate::strategy::pair_basis::passive::nonblocking::PassiveStepResult::StillActive { .. }
+                ),
+                "{label}: healthy full 0.50 depth must stay resting: {step:?}"
+            );
+            assert_eq!(p2.cancel_calls(), 0, "{label}");
+        }
+    }
 }
 
 #[tokio::test]

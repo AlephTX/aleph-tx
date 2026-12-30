@@ -77,11 +77,11 @@ fn passive_l2_net_edge_bps(
     first_buy: bool,
     limit_common: Decimal,
     book_common: &NormalizedLegBook,
-    remaining_qty: Decimal,
+    unhedged_qty: Decimal,
 ) -> Option<f64> {
     let limit = limit_common.to_f64()?;
     let vwap =
-        book_crossing_vwap_within_limit(book_common, !first_buy, None, remaining_qty)?.to_f64()?;
+        book_crossing_vwap_within_limit(book_common, !first_buy, None, unhedged_qty)?.to_f64()?;
     if !(limit.is_finite() && vwap.is_finite() && limit > 0.0 && vwap > 0.0) {
         return None;
     }
@@ -94,31 +94,32 @@ fn passive_l2_net_edge_bps(
     edge.is_finite().then_some(edge)
 }
 
-/// Evaluate whether `second_leg`'s displayed L2 book supports hedging `remaining_qty` of a
-/// resting passive Leg-1 exit at `limit_common` while preserving `>= threshold_bp` net edge.
+/// Evaluate whether `second_leg`'s displayed L2 book supports hedging `unhedged_qty` (the full
+/// unhedged Leg-1 order target `req.qty`, since `hedged_leg2_qty == 0` while Leg 1 rests) at
+/// `limit_common` while preserving `>= threshold_bp` net edge.
 pub(in crate::strategy::pair_basis) fn hedge_book_allows_exit(
     raw: &NormalizedLegBook,
     first_leg: LegRole,
     scale: Decimal,
     first_buy: bool,
     limit_common: Decimal,
-    remaining_qty: Decimal,
+    unhedged_qty: Decimal,
     threshold_bp: f64,
 ) -> bool {
     if raw.bid_px <= Decimal::ZERO
         || raw.ask_px <= raw.bid_px
         || scale <= Decimal::ZERO
         || limit_common <= Decimal::ZERO
-        || remaining_qty <= Decimal::ZERO
+        || unhedged_qty <= Decimal::ZERO
         || !threshold_bp.is_finite()
     {
         return false;
     }
     match first_leg {
-        LegRole::Primary => passive_l2_net_edge_bps(first_buy, limit_common, raw, remaining_qty)
+        LegRole::Primary => passive_l2_net_edge_bps(first_buy, limit_common, raw, unhedged_qty)
             .is_some_and(|edge| edge >= threshold_bp),
         LegRole::Hedge => scale_book_prices(raw, scale).is_ok_and(|book| {
-            passive_l2_net_edge_bps(first_buy, limit_common, &book, remaining_qty)
+            passive_l2_net_edge_bps(first_buy, limit_common, &book, unhedged_qty)
                 .is_some_and(|edge| edge >= threshold_bp)
         }),
     }

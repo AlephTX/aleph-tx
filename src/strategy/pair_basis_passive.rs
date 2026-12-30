@@ -590,14 +590,15 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 break;
             };
             let obs_ms = sample_now().max(book_now_ms);
-            let remaining_qty = (req.qty - initial.filled_qty).max(Decimal::ZERO);
+            // `hedged_leg2_qty == 0` throughout resting supervision, so L2 VWAP must cover the
+            // full unhedged order target `req.qty` (never `req.qty - filled_qty`).
             let allow = hedge_book_allows_exit(
                 &book,
                 first_leg,
                 scale,
                 req.is_buy,
                 limit_common,
-                remaining_qty,
+                req.qty,
                 threshold_bp,
             );
             on_second_book(obs_ms, book);
@@ -670,14 +671,13 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                                 LegRole::Hedge => req.limit_price,
                             };
                         }
-                        let remaining_qty = (req.qty - initial.filled_qty).max(Decimal::ZERO);
                         let allow = hedge_book_allows_exit(
                             &book,
                             first_leg,
                             scale,
                             req.is_buy,
                             limit_common,
-                            remaining_qty,
+                            req.qty,
                             threshold_bp,
                         );
                         on_second_book(obs_ms, book);

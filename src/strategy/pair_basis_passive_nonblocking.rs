@@ -498,8 +498,8 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
                     LegRole::Hedge => Some(state.req.limit_price),
                 };
                 if let Some(limit_common) = limit_common {
-                    let remaining_qty =
-                        (state.req.qty - state.progress.filled_qty).max(Decimal::ZERO);
+                    // `hedged_leg2_qty == 0` throughout resting supervision, so L2 VWAP must cover
+                    // the full unhedged order target `state.req.qty` (never `qty - filled_qty`).
                     if has_fast_book {
                         if let Some(sec_book) = second_port.try_read_fast_book(now_ms) {
                             let allow = hedge_book_allows_exit(
@@ -508,7 +508,7 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
                                 state.primary_price_scale,
                                 state.req.is_buy,
                                 limit_common,
-                                remaining_qty,
+                                state.req.qty,
                                 threshold_bp,
                             );
                             on_second_book(now_ms, sec_book);
@@ -529,7 +529,7 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
                                     state.primary_price_scale,
                                     state.req.is_buy,
                                     limit_common,
-                                    remaining_qty,
+                                    state.req.qty,
                                     threshold_bp,
                                 );
                                 on_second_book(now_ms, sec_book);
