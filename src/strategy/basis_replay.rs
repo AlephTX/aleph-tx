@@ -2443,6 +2443,7 @@ impl<'a> ReplayRunner<'a> {
         };
 
         if shared_q <= Decimal::ZERO {
+            self.engine.rollback_undispatched_voluntary_exit_override();
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
             return Ok(());
         }
@@ -2471,6 +2472,7 @@ impl<'a> ReplayRunner<'a> {
             ) {
                 Some(pxs) => pxs,
                 None => {
+                    self.engine.rollback_undispatched_voluntary_exit_override();
                     self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
                     return Ok(());
                 }
@@ -2484,6 +2486,7 @@ impl<'a> ReplayRunner<'a> {
             primary_limit_px,
             true,
         ) else {
+            self.engine.rollback_undispatched_voluntary_exit_override();
             self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
             return Ok(());
         };

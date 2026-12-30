@@ -21,6 +21,7 @@ pub(super) struct ActiveAllocInput {
 struct VenueAllocCandidate {
     sym_idx: usize,
     is_active: bool,
+    is_priority_challenger: bool,
     symbol: String,
     efficiency: f64,
     eff_imr: f64,
@@ -331,7 +332,7 @@ fn resolve_without_venue_caps(
     active: ActiveAllocInput,
     port_rem_one_side: Option<f64>,
     downsizing: bool,
-    avail_margin: f64,
+    mut avail_margin: f64,
     cap_margin: f64,
     sym_gross_at: &dyn Fn(usize) -> f64,
     sym_existing_margin: &dyn Fn(usize) -> f64,
@@ -385,6 +386,15 @@ fn resolve_without_venue_caps(
             existing_symbol_margin_usd: sym_existing_margin(i),
             min_executable_notional_usd: score.min_executable_notional_usd,
         });
+    }
+    if let Some(res) = rotation::preallocate_priority_challenger_without_venue_caps(
+        ctx,
+        allocator.config(),
+        &mut opps,
+        &mut avail_margin,
+        cap_margin,
+    ) {
+        return res;
     }
     let allocs = allocator.allocate_with_context(
         &opps,
@@ -450,6 +460,7 @@ fn resolve_with_venue_caps(
         out.push(VenueAllocCandidate {
             sym_idx,
             is_active,
+            is_priority_challenger: ctx.active_rotation_challenger == Some(sym_idx),
             symbol: ctx.manifest.entries[sym_idx].symbol.clone(),
             efficiency,
             eff_imr,
@@ -511,9 +522,13 @@ fn resolve_with_venue_caps(
     }
 
     cands.sort_by(|a, b| {
-        b.efficiency
-            .partial_cmp(&a.efficiency)
-            .unwrap_or(Ordering::Equal)
+        b.is_priority_challenger
+            .cmp(&a.is_priority_challenger)
+            .then_with(|| {
+                b.efficiency
+                    .partial_cmp(&a.efficiency)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
@@ -705,88 +720,5 @@ impl<'a> ReplayRunner<'a> {
             );
         }
         (primary, hedge)
-    }
-
-    /// Evaluate an optional portfolio entry gate and downsize `qty` in place on `AllowCapped`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_portfolio_entry_gate(
-        &self,
-        allow_fn: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
-        frame: &BasisReplayFrame,
-        pm: f64,
-        hm: f64,
-        vis_p: &NormalizedLegBook,
-        vis_h: &NormalizedLegBook,
-        direction_primary_buy: bool,
-        qty: &mut Decimal,
-        primary_limit_px: Decimal,
-        hedge_limit_px: Decimal,
-        candidate_usd: f64,
-        raw_edge_bp: f64,
-        req_edge_bp: f64,
-    ) -> std::result::Result<bool, ()> {
-        let orig_qty = *qty;
-        let vwap_raw =
-            crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                vis_p,
-                vis_h,
-                direction_primary_buy,
-                primary_limit_px,
-                hedge_limit_px,
-                orig_qty,
-            );
-        let eff_regime =
-            same_kernel_portfolio::same_kernel_regime(self.cfg, frame.now_ms, frame.regime);
-        let active_reserved_by_leg = self.reserved_notional_by_leg_at(pm, hm);
-        let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px)
-            * Decimal::new(5, 1)
-            * self.primary_mtm_scale();
-        let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
-        let active_equity_delta_by_leg = self.mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
-        let decision = allow_fn(same_kernel_portfolio::make_entry_candidate(
-            self.cfg,
-            eff_regime,
-            candidate_usd,
-            raw_edge_bp,
-            req_edge_bp,
-            vwap_raw,
-            direction_primary_buy,
-            orig_qty,
-            primary_limit_px,
-            hedge_limit_px,
-            vis_p,
-            vis_h,
-            active_reserved_by_leg,
-            active_equity_delta_by_leg,
-        ));
-        match decision {
-            PortfolioEntryGateDecision::Allow => Ok(false),
-            PortfolioEntryGateDecision::AllowCapped(cap_usd) => {
-                let Some(next_q) = self.cfg.constraints.downsize_paired_entry_qty(
-                    orig_qty,
-                    vis_p,
-                    vis_h,
-                    direction_primary_buy,
-                    primary_limit_px,
-                    hedge_limit_px,
-                    None,
-                    None,
-                    cap_usd,
-                ) else {
-                    return Err(());
-                };
-                *qty = next_q;
-                Ok(next_q < orig_qty)
-            }
-            PortfolioEntryGateDecision::Block => Err(()),
-        }
-    }
-}
-
-impl<'a> ReplaySession<'a> {
-    /// Filled + worst-case in-flight entry & cancel-entry reserved notional split by `(primary, hedge)`.
-    pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
-        self.runner
-            .reserved_notional_by_leg_at(self.last_pm, self.last_hm)
     }
 }

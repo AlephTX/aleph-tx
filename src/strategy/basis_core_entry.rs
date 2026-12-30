@@ -3,8 +3,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 impl BasisCoreEngine {
-    /// Returns `true` iff an entry direction is currently arming persistence (`persist_ms > 0`
-    /// or `session_bands.active_band(regime).persist_ms > 0`).
+    /// Returns `true` iff an entry direction is currently arming persistence.
     #[must_use]
     pub fn is_entry_persistence_armed(&self) -> bool {
         self.armed_dir.is_some()
@@ -555,6 +554,16 @@ impl BasisCoreEngine {
                 self.counters.cap_rotation_exits_emitted += 1;
             }
         }
+    }
+    pub(crate) fn rollback_undispatched_voluntary_exit_override(&mut self) {
+        let c = &mut self.counters;
+        if std::mem::take(&mut self.last_exit_imminent_funding) {
+            c.imminent_funding_exits_emitted = c.imminent_funding_exits_emitted.saturating_sub(1);
+        }
+        if std::mem::take(&mut self.last_exit_cap_rotation) {
+            c.cap_rotation_exits_emitted = c.cap_rotation_exits_emitted.saturating_sub(1);
+        }
+        self.last_exit_forces_ioc = false;
     }
 
     /// Read-only post-trade dual-book refresh readiness check for ordered quotes.

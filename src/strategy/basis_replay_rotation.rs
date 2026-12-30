@@ -9,6 +9,8 @@
 
 use super::venue_caps::{ActiveSymbolOverride, VenueCapsView, VenueHeadroom};
 use super::*;
+#[path = "basis_replay_rotation_priority.rs"]
+pub(super) mod priority;
 use crate::strategy::basis_core::exit_sizing::l2::book_l2_order_valid;
 use crate::strategy::basis_funding_ranking::{
     evaluate_imminent_adverse_funding_exit, funding_carry_adjustment_bps,
@@ -20,6 +22,10 @@ use crate::strategy::basis_rotation::{
 use crate::strategy::pair_basis::scale_book_prices_sided;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 use crate::strategy::track02_allocator::EdgePerQuotaAllocator;
+pub(super) use priority::{
+    apply_fifo_challenger_headroom_reservation, build_fifo_challenger_competitors,
+    preallocate_priority_challenger_without_venue_caps, sort_fifo_batch,
+};
 
 impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
     fn open(
@@ -44,6 +50,9 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
     }
     fn is_entry_persistence_armed(&self) -> bool {
         self.runner.engine.is_entry_persistence_armed()
+    }
+    fn has_in_flight_exit(&self) -> bool {
+        self.runner.exit_cycle.active || self.runner.pending_legs.iter().any(|p| p.is_exit)
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
@@ -141,6 +150,16 @@ impl<'a> ReplaySession<'a> {
         {
             return None;
         }
+        if now_ms < self.runner.synthetic_rate_limit_until_ms[0]
+            || now_ms < self.runner.synthetic_rate_limit_until_ms[1]
+            || !peek_replay_entry_budget(
+                self.runner.primary_budget.as_ref(),
+                self.runner.hedge_budget.as_ref(),
+                now_ms,
+            )
+        {
+            return None;
+        }
         let open_ms = self.runner.engine.entry_open_ms()?;
         let gross = self.current_gross_notional_usd();
         let one_side = 0.5 * gross;
@@ -180,6 +199,17 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             && self.last_cancel_or_order_ms.is_some_and(|t| {
                 now_ms < t.saturating_add(self.cfg.execution_latency.cancel_delay_ms)
             })
+        {
+            return None;
+        }
+        if now_ms < self.synthetic_rate_limit_until_ms[0]
+            || now_ms < self.synthetic_rate_limit_until_ms[1]
+            || !peek_replay_entry_budget(
+                self.primary_budget.as_ref(),
+                self.hedge_budget.as_ref(),
+                now_ms,
+            )
+            || !self.engine.peek_budget_entry_allowed(now_ms)
         {
             return None;
         }

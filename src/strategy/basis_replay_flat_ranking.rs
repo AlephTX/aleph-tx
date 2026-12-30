@@ -175,6 +175,7 @@ pub(super) fn causal_batch_visible_books(
 struct FlatRankCandidate {
     sym_idx: usize,
     is_active: bool,
+    is_priority_challenger: bool,
     rank_score: f64,
     requested_usd: f64,
     min_usd: f64,
@@ -202,6 +203,7 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
     observed_primary_lease_ok: &[bool],
     observed_reference_oracle_px: &[Option<Decimal>],
     sym_rotation_reentry_until_ms: &[u64],
+    priority_challenger: Option<usize>,
     vc_view: Option<&VenueCapsView<'_>>,
     mode: ReplayFlatRankingMode,
 ) {
@@ -216,11 +218,11 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
         .map(|cap| 0.5 * (cap - total_reserved).max(0.0));
     let empty_extra = BTreeMap::new();
 
-    type BatchSortKey = (u8, bool, f64, usize);
+    type BatchSortKey = (u8, bool, bool, f64, usize);
     let mut keyed: Vec<(BatchSortKey, (usize, BasisReplayFrame))> = Vec::with_capacity(tail.len());
     for (sym_idx, frame) in tail.drain(..) {
         let key = if sessions[sym_idx].is_open_or_active() {
-            (1_u8, true, f64::INFINITY, sym_idx)
+            (1_u8, true, false, f64::INFINITY, sym_idx)
         } else {
             let score_opt = (|| {
                 if sym_rotation_reentry_until_ms
@@ -291,9 +293,10 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
                 let rs = flat_rank_score(mode, score.net_edge_bp, eff_imr);
                 rs.is_finite().then_some(rs)
             })();
+            let is_prio = priority_challenger == Some(sym_idx);
             match score_opt {
-                Some(rs) => (0_u8, true, rs, sym_idx),
-                None => (0_u8, false, f64::NEG_INFINITY, sym_idx),
+                Some(rs) => (0_u8, true, is_prio, rs, sym_idx),
+                None => (0_u8, false, false, f64::NEG_INFINITY, sym_idx),
             }
         };
         keyed.push((key, (sym_idx, frame)));
@@ -302,8 +305,9 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
         a.0.0
             .cmp(&b.0.0)
             .then_with(|| a.0.1.cmp(&b.0.1))
-            .then_with(|| a.0.2.total_cmp(&b.0.2))
-            .then_with(|| b.0.3.cmp(&a.0.3))
+            .then_with(|| a.0.2.cmp(&b.0.2))
+            .then_with(|| a.0.3.total_cmp(&b.0.3))
+            .then_with(|| b.0.4.cmp(&a.0.4))
     });
     for (_, item) in keyed {
         tail.push(item);
@@ -573,6 +577,7 @@ fn resolve_flat_ranked_notional(
     cands.push(FlatRankCandidate {
         sym_idx: ctx.sym_idx,
         is_active: true,
+        is_priority_challenger: ctx.active_rotation_challenger == Some(ctx.sym_idx),
         rank_score: active_score,
         requested_usd: active_req_usd,
         min_usd: active_min_usd,
@@ -656,6 +661,7 @@ fn resolve_flat_ranked_notional(
         cands.push(FlatRankCandidate {
             sym_idx: i,
             is_active: false,
+            is_priority_challenger: ctx.active_rotation_challenger == Some(i),
             rank_score: rs,
             requested_usd: score.executable_notional_usd,
             min_usd: score.min_executable_notional_usd,
@@ -663,9 +669,13 @@ fn resolve_flat_ranked_notional(
     }
 
     cands.sort_by(|a, b| {
-        b.rank_score
-            .partial_cmp(&a.rank_score)
-            .unwrap_or(Ordering::Equal)
+        b.is_priority_challenger
+            .cmp(&a.is_priority_challenger)
+            .then_with(|| {
+                b.rank_score
+                    .partial_cmp(&a.rank_score)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.sym_idx.cmp(&b.sym_idx))
     });
 

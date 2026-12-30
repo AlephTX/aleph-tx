@@ -2779,6 +2779,7 @@ impl SequentialBasisEngine {
     fn reconcile_core_idle_after_skip(&mut self) {
         // Clear `core.in_flight` without advancing `last_trade_*_rx_ms` if no order actually left.
         // Calling `reconcile_positions` with `0, 0` rx_ms preserves `last_trade_*_rx_ms` via `.max()`.
+        self.core.rollback_undispatched_voluntary_exit_override();
         self.core
             .reconcile_positions(self.inv_entropy, self.inv_lighter, 0, 0, 0);
     }

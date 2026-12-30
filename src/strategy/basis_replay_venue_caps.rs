@@ -660,6 +660,22 @@ pub(super) fn evaluate_portfolio_entry_gate(
         return decision;
     }
 
+    if ctx.allocator_state.is_none()
+        && ctx.manifest.flat_ranking_mode.is_none()
+        && ctx.active_rotation_challenger.is_some()
+        && let Some(decision) = rotation::apply_fifo_challenger_headroom_reservation(
+            ctx,
+            &cand,
+            active_full_usd,
+            active_override,
+            port_rem_one_side,
+            &mut eff_cap,
+            &mut downsized,
+        )
+    {
+        return decision;
+    }
+
     if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state
         && let Some(decision) = venue_alloc::apply_allocator_entry_gate(
             ctx,
@@ -719,3 +735,7 @@ mod m21_r2_tests;
 #[cfg(test)]
 #[path = "basis_replay_m22_tests.rs"]
 mod m22_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_m22_r2_tests.rs"]
+mod m22_r2_tests;

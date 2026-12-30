@@ -54,6 +54,7 @@ pub(in crate::runtime::pair_basis_portfolio) fn next_passive_wake_at<P: VenuePor
 pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRotationState {
     last_rotation_ms: Option<u64>,
     reentry_blocked_until_ms: Vec<u64>,
+    pending_challenger: Option<(usize, usize, u64)>,
 }
 
 struct IncumbentMeta {
@@ -81,6 +82,7 @@ impl PortfolioRotationState {
         Self {
             last_rotation_ms: None,
             reentry_blocked_until_ms: vec![0; slot_count],
+            pending_challenger: None,
         }
     }
 
@@ -98,6 +100,22 @@ impl PortfolioRotationState {
             .is_some_and(|&until| now_ms < until)
     }
 
+    pub(in crate::runtime::pair_basis_portfolio) fn record_rotation_for_challenger(
+        &mut self,
+        incumbent_idx: usize,
+        challenger_idx: usize,
+        now_ms: u64,
+        cooldown_ms: u64,
+    ) {
+        self.last_rotation_ms = Some(now_ms);
+        let until = now_ms.saturating_add(cooldown_ms);
+        if let Some(slot) = self.reentry_blocked_until_ms.get_mut(incumbent_idx) {
+            *slot = (*slot).max(until);
+        }
+        self.pending_challenger = Some((incumbent_idx, challenger_idx, until));
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime::pair_basis_portfolio) fn record_rotation(
         &mut self,
         incumbent_idx: usize,
@@ -107,6 +125,28 @@ impl PortfolioRotationState {
         self.last_rotation_ms = Some(now_ms);
         if let Some(slot) = self.reentry_blocked_until_ms.get_mut(incumbent_idx) {
             *slot = (*slot).max(now_ms.saturating_add(cooldown_ms));
+        }
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn active_challenger(
+        &self,
+        now_ms: u64,
+    ) -> Option<usize> {
+        self.pending_challenger
+            .and_then(|(_, chal, until)| (now_ms < until).then_some(chal))
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn on_slot_stepped<P: VenuePort, H: VenuePort>(
+        &mut self,
+        idx: usize,
+        coords: &[PairBasisCoordinator<P, H>],
+        shadow_virtual: bool,
+    ) {
+        if let Some((inc, chal, _)) = self.pending_challenger
+            && idx == chal
+            && (shadow_virtual || coords.get(inc).is_none_or(|c| !c.has_active_passive_exit()))
+        {
+            self.pending_challenger = None;
         }
     }
 
@@ -420,6 +460,97 @@ impl PortfolioRotationState {
     }
 }
 
+/// Give `chal_idx` first right of refusal ahead of all other flat slots in `slice` while
+/// preserving Tier-1 priority for open positions, active passive exits, and confirmed residuals.
+pub(in crate::runtime::pair_basis_portfolio) fn promote_challenger_after_open_slots<
+    P: VenuePort,
+    H: VenuePort,
+>(
+    slice: &mut [usize],
+    coords: &[PairBasisCoordinator<P, H>],
+    chal_idx: Option<usize>,
+) {
+    let Some(chal) = chal_idx else {
+        return;
+    };
+    if coords
+        .get(chal)
+        .is_none_or(|c| c.has_open_position() || c.has_active_passive_exit())
+    {
+        return;
+    }
+    let Some(chal_pos) = slice.iter().position(|&s| s == chal) else {
+        return;
+    };
+    let Some(first_flat) = slice.iter().position(|&s| {
+        let c = &coords[s];
+        !c.has_open_position()
+            && !c.has_active_passive_exit()
+            && c.confirmed_unplanned_residual_since_ms().is_none()
+    }) else {
+        return;
+    };
+    if chal_pos > first_flat {
+        slice[first_flat..=chal_pos].rotate_right(1);
+    }
+}
+
+/// Apply virtual notional, venue-open, and booked intra-window margin releases when a `dry_run`
+/// shadow sweep emits `ShadowSignal { action_kind: "exit_pair_ioc", .. }` (`P1-1`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::pair_basis_portfolio) fn apply_shadow_virtual_exit_release<
+    P: VenuePort,
+    H: VenuePort,
+>(
+    coord: &PairBasisCoordinator<P, H>,
+    telemetry: &PortfolioTelemetry,
+    qty: Option<Decimal>,
+    p_venue: &'static str,
+    h_venue: &'static str,
+    per_leg: bool,
+    virtual_agg_one_side_usd: &mut f64,
+    virtual_venue_open: &mut std::collections::BTreeMap<&'static str, f64>,
+    virtual_venue_margin: &mut std::collections::BTreeMap<&'static str, f64>,
+) -> bool {
+    use rust_decimal::prelude::ToPrimitive;
+    let open_ntl = coord.open_notional_usd();
+    let inv_abs = coord
+        .core()
+        .inv_primary()
+        .abs()
+        .max(coord.core().inv_hedge().abs());
+    if !open_ntl.is_finite() || open_ntl <= 0.0 || inv_abs <= Decimal::ZERO {
+        return false;
+    }
+    let cfg = coord.config();
+    let dust = cfg.primary.step_size.min(cfg.hedge.step_size) * Decimal::new(5, 1);
+    let frac = match qty {
+        Some(q) if q > Decimal::ZERO && (inv_abs - q).abs() <= dust => 1.0,
+        Some(q) if q > Decimal::ZERO => (q / inv_abs).to_f64().unwrap_or(1.0).clamp(0.0, 1.0),
+        _ => return false,
+    };
+    let released_ntl = open_ntl * frac;
+    if !released_ntl.is_finite() || released_ntl <= 0.0 {
+        return false;
+    }
+    *virtual_agg_one_side_usd -= released_ntl;
+    *virtual_venue_open.entry(p_venue).or_insert(0.0) -= released_ntl;
+    if per_leg || h_venue != p_venue {
+        *virtual_venue_open.entry(h_venue).or_insert(0.0) -= released_ntl;
+    }
+    let rel_p = telemetry.slot_booked_intra_margin(&cfg.pair_id, p_venue) * frac;
+    if rel_p.is_finite() && rel_p > 0.0 {
+        *virtual_venue_margin.entry(p_venue).or_insert(0.0) -= rel_p;
+    }
+    if h_venue != p_venue {
+        let rel_h = telemetry.slot_booked_intra_margin(&cfg.pair_id, h_venue) * frac;
+        if rel_h.is_finite() && rel_h > 0.0 {
+            *virtual_venue_margin.entry(h_venue).or_insert(0.0) -= rel_h;
+        }
+    }
+    true
+}
+
 impl PortfolioTelemetry {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::pair_basis_portfolio) fn maybe_rerank_live_tail_with_rotation<
@@ -439,6 +570,7 @@ impl PortfolioTelemetry {
         policy: PortfolioLoopPolicy,
         slot_retry_after_ms: &[u64],
         rotation_reentry_until_ms: &[u64],
+        priority_challenger: Option<usize>,
         now_ms: u64,
         fx_provider: &mut F,
     ) {
@@ -459,6 +591,7 @@ impl PortfolioTelemetry {
             nb.rotation_reentry_until_ms = Some(rotation_reentry_until_ms);
             pass.rerank_tail_with_budget(tail, coords, now_ms, fx_provider, Some(nb));
         }
+        promote_challenger_after_open_slots(tail, coords, priority_challenger);
     }
 
     fn slot_booked_intra_margin(&self, pair_id: &str, venue: &'static str) -> f64 {

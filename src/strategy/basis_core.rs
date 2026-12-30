@@ -1287,6 +1287,7 @@ impl BasisCoreEngine {
     /// Release an un-dispatched `in_flight` flag without advancing `last_trade_*_rx_ms`.
     pub fn clear_undispatched_in_flight(&mut self) {
         self.in_flight = false;
+        self.rollback_undispatched_voluntary_exit_override();
     }
     pub fn last_kalman_snapshot(&self) -> Option<KalmanBasisSnapshot> {
         self.last_kalman_snapshot

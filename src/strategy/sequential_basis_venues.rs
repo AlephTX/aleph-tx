@@ -122,6 +122,11 @@ impl SequentialBasisEngine {
             && self.budget.peek_entry_allowed(now_ms)
     }
 
+    #[must_use]
+    pub fn peek_budget_entry_allowed(&self, now_ms: u64) -> bool {
+        self.budget.peek_entry_allowed(now_ms)
+    }
+
     pub(crate) fn venue_name_for(&self, leg: SequentialLeg) -> &str {
         let cfg = self.core.config();
         match leg {

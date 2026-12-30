@@ -80,7 +80,7 @@ pub struct PassiveLeg1Attribution {
 }
 
 pub(super) struct RestingLeg1 {
-    order: SameKernelPendingOrder,
+    pub(super) order: SameKernelPendingOrder,
     arrived_ms: u64,
     rest_until_ms: u64,
     cancel: Option<PassiveCancel>,

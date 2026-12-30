@@ -353,6 +353,11 @@ where
         );
         budget.rotation_reentry_until_ms = Some(rotation_state.reentry_blocked_until_ms());
         let mut order = pass.order_with_budget(&coords, now_ms, &mut fx_provider, Some(budget));
+        telemetry::rotation::promote_challenger_after_open_slots(
+            &mut order,
+            &coords,
+            rotation_state.active_challenger(now_ms),
+        );
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let rot_plan = if !draining && !sweep_active && !any_confirmed_residual {
@@ -504,7 +509,7 @@ where
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
             let should_rerank = match step {
                 Ok(outcome) => {
-                    if rot_ov.is_some()
+                    if let Some(dec) = rot_plan.filter(|d| d.incumbent_slot_idx == idx)
                         && coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted
                         && (matches!(
                             outcome,
@@ -515,8 +520,9 @@ where
                                 }
                         ) || coords[idx].has_active_passive_exit())
                     {
-                        rotation_state.record_rotation(
+                        rotation_state.record_rotation_for_challenger(
                             idx,
+                            dec.challenger_slot_idx,
                             SystemClock.now_unix_ms(),
                             policy.cap_rotation.cooldown_ms,
                         );
@@ -597,6 +603,8 @@ where
                     true
                 }
             };
+            let rr_ms = SystemClock.now_unix_ms();
+            rotation_state.on_slot_stepped(idx, &coords, false);
             telemetry.maybe_rerank_live_tail_with_rotation(
                 &pass,
                 &mut order[pos + 1..],
@@ -609,7 +617,8 @@ where
                 policy,
                 &slot_retry_after_ms,
                 rotation_state.reentry_blocked_until_ms(),
-                SystemClock.now_unix_ms(),
+                rotation_state.active_challenger(rr_ms),
+                rr_ms,
                 &mut fx_provider,
             );
         }

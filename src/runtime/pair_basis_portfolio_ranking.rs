@@ -563,15 +563,17 @@ where
             .telemetry
             .venue_equity_deductions_for_pair(coords, p_venue, h_venue);
         let extra_margin = if let Some(ov) = b.virtual_overlay {
-            siblings.agg_notional += ov.agg_one_side_usd;
-            siblings.primary_venue_open += ov
-                .venue_open
-                .and_then(|m| m.get(p_venue).copied())
-                .unwrap_or(0.0);
-            siblings.hedge_venue_open += ov
-                .venue_open
-                .and_then(|m| m.get(h_venue).copied())
-                .unwrap_or(0.0);
+            siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
+            siblings.primary_venue_open = (siblings.primary_venue_open
+                + ov.venue_open
+                    .and_then(|m| m.get(p_venue).copied())
+                    .unwrap_or(0.0))
+            .max(0.0);
+            siblings.hedge_venue_open = (siblings.hedge_venue_open
+                + ov.venue_open
+                    .and_then(|m| m.get(h_venue).copied())
+                    .unwrap_or(0.0))
+            .max(0.0);
             (
                 ov.venue_margin
                     .and_then(|m| m.get(p_venue).copied())

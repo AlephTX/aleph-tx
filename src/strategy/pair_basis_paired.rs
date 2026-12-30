@@ -189,6 +189,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             }
             if self.cfg.dry_run {
                 if reduce_only {
+                    self.core.rollback_undispatched_voluntary_exit_override();
                     self.clear_in_flight_no_fill(now_ms);
                 } else {
                     self.core.clear_undispatched_in_flight();
@@ -208,6 +209,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 });
             }
             if reduce_only {
+                self.core.rollback_undispatched_voluntary_exit_override();
                 self.clear_in_flight_no_fill(now_ms);
                 self.core
                     .mark_paired_exit_venue_unfeasible(now_ms, qty, eval_primary, hedge_book);

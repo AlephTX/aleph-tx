@@ -134,6 +134,7 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) batch_stepped: &'a [bool],
     pub(super) sym_last_declined_books: &'a [Option<(u64, u64)>],
     pub(super) sym_rotation_reentry_until_ms: &'a [u64],
+    pub(super) active_rotation_challenger: Option<usize>,
     pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
     pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
     pub(super) observed_funding_clock:

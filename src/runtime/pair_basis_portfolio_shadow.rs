@@ -345,6 +345,11 @@ where
     );
     budget.rotation_reentry_until_ms = Some(rotation_state.reentry_blocked_until_ms());
     let mut order = pass.order_with_budget(coords, now_ms, fx_provider, Some(budget));
+    super::telemetry::rotation::promote_challenger_after_open_slots(
+        &mut order,
+        coords,
+        rotation_state.active_challenger(now_ms),
+    );
     let any_confirmed_residual = coords
         .iter()
         .any(|c| c.confirmed_unplanned_residual_since_ms().is_some());
@@ -393,9 +398,13 @@ where
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
         let gate_budget = telemetry.capture_active_slot_gate_budget(coords, idx, p_venue, h_venue);
-        siblings.agg_notional += virtual_agg_one_side_usd;
-        siblings.primary_venue_open += virtual_venue_open.get(p_venue).copied().unwrap_or(0.0);
-        siblings.hedge_venue_open += virtual_venue_open.get(h_venue).copied().unwrap_or(0.0);
+        siblings.agg_notional = (siblings.agg_notional + virtual_agg_one_side_usd).max(0.0);
+        siblings.primary_venue_open = (siblings.primary_venue_open
+            + virtual_venue_open.get(p_venue).copied().unwrap_or(0.0))
+        .max(0.0);
+        siblings.hedge_venue_open = (siblings.hedge_venue_open
+            + virtual_venue_open.get(h_venue).copied().unwrap_or(0.0))
+        .max(0.0);
         let extra_margin = (
             virtual_venue_margin.get(p_venue).copied().unwrap_or(0.0),
             virtual_venue_margin.get(h_venue).copied().unwrap_or(0.0),
@@ -467,46 +476,71 @@ where
             .await;
         coords[idx].set_rotation_exit_override(None);
         let outcome = outcome_res?;
-        if rot_ov.is_some()
+        if let Some(dec) = rot_plan.filter(|d| d.incumbent_slot_idx == idx)
             && coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted
-            && matches!(
+            && (matches!(
                 outcome,
                 PairStepOutcome::ShadowSignal {
                     action_kind: "exit_pair_ioc",
                     ..
                 } | PairStepOutcome::PairedExecuted { kind: "exit", .. }
-            )
+            ) || coords[idx].has_active_passive_exit())
         {
-            rotation_state.record_rotation(idx, slot_now, policy.cap_rotation.cooldown_ms);
+            rotation_state.record_rotation_for_challenger(
+                idx,
+                dec.challenger_slot_idx,
+                slot_now,
+                policy.cap_rotation.cooldown_ms,
+            );
         }
         let mut mutated_virtual = false;
-        if let PairStepOutcome::ShadowSignal {
-            action_kind: "enter_pair_ioc",
-            qty,
-            ..
-        } = outcome
-        {
-            let reserved_ntl = coords[idx].estimate_shadow_signal_notional_usd(qty);
-            if reserved_ntl.is_finite() && reserved_ntl > 0.0 {
-                virtual_agg_one_side_usd += reserved_ntl;
-                *virtual_venue_open.entry(p_venue).or_insert(0.0) += reserved_ntl;
-                if per_leg || h_venue != p_venue {
-                    *virtual_venue_open.entry(h_venue).or_insert(0.0) += reserved_ntl;
+        match outcome {
+            PairStepOutcome::ShadowSignal {
+                action_kind: "enter_pair_ioc",
+                qty,
+                ..
+            } => {
+                let reserved_ntl = coords[idx].estimate_shadow_signal_notional_usd(qty);
+                if reserved_ntl.is_finite() && reserved_ntl > 0.0 {
+                    virtual_agg_one_side_usd += reserved_ntl;
+                    *virtual_venue_open.entry(p_venue).or_insert(0.0) += reserved_ntl;
+                    if per_leg || h_venue != p_venue {
+                        *virtual_venue_open.entry(h_venue).or_insert(0.0) += reserved_ntl;
+                    }
+                    let eff_imr = slot_effective_imr(
+                        coords[idx].config(),
+                        caps.max_venue_leverage,
+                        policy.flat_ranking_mode,
+                        slot_now,
+                    );
+                    let margin_usd = reserved_ntl * eff_imr;
+                    if margin_usd.is_finite() && margin_usd > 0.0 {
+                        *virtual_venue_margin.entry(p_venue).or_insert(0.0) += margin_usd;
+                        *virtual_venue_margin.entry(h_venue).or_insert(0.0) += margin_usd;
+                    }
+                    mutated_virtual = true;
                 }
-                let eff_imr = slot_effective_imr(
-                    coords[idx].config(),
-                    caps.max_venue_leverage,
-                    policy.flat_ranking_mode,
-                    slot_now,
-                );
-                let margin_usd = reserved_ntl * eff_imr;
-                if margin_usd.is_finite() && margin_usd > 0.0 {
-                    *virtual_venue_margin.entry(p_venue).or_insert(0.0) += margin_usd;
-                    *virtual_venue_margin.entry(h_venue).or_insert(0.0) += margin_usd;
-                }
-                mutated_virtual = true;
             }
+            PairStepOutcome::ShadowSignal {
+                action_kind: "exit_pair_ioc",
+                qty,
+                ..
+            } => {
+                mutated_virtual = super::telemetry::rotation::apply_shadow_virtual_exit_release(
+                    &coords[idx],
+                    telemetry,
+                    qty,
+                    p_venue,
+                    h_venue,
+                    per_leg,
+                    &mut virtual_agg_one_side_usd,
+                    &mut virtual_venue_open,
+                    &mut virtual_venue_margin,
+                );
+            }
+            _ => {}
         }
+        rotation_state.on_slot_stepped(idx, coords, coords[idx].config().dry_run);
         if let Some(reason) = last_budget_block
             && matches!(&outcome, PairStepOutcome::Hold { reason: r } if r == reason)
         {
@@ -569,6 +603,11 @@ where
                     Some(nb),
                 );
             }
+            super::telemetry::rotation::promote_challenger_after_open_slots(
+                &mut order[pos + 1..],
+                coords,
+                rotation_state.active_challenger(rr_ms),
+            );
         }
     }
     Ok(outcomes)
@@ -734,3 +773,7 @@ mod m20_r2_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m22_tests.rs"]
 mod m22_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m22_r2_tests.rs"]
+mod m22_r2_tests;

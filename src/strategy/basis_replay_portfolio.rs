@@ -33,6 +33,9 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn refuse(&mut self, burst: SyntheticRateLimitBurst);
     fn is_open_or_active(&self) -> bool;
     fn is_entry_persistence_armed(&self) -> bool;
+    fn has_in_flight_exit(&self) -> bool {
+        false
+    }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)>;
     fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>);
     fn cap_rotation_exits_emitted(&self) -> u64;
@@ -86,6 +89,19 @@ impl<'a> PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     }
     fn is_entry_persistence_armed(&self) -> bool {
         self.engine.core().is_entry_persistence_armed()
+    }
+    fn has_in_flight_exit(&self) -> bool {
+        self.pending_orders.iter().any(|o| {
+            matches!(
+                o.kind,
+                SameKernelOrderKind::Leg1 { is_entry: false }
+                    | SameKernelOrderKind::Leg2 { is_exit: true, .. }
+            )
+        }) || self
+            .st
+            .resting_leg1
+            .iter()
+            .any(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: false }))
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
@@ -242,6 +258,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         };
     let mut last_rotation_ms: Option<u64> = None;
     let mut sym_rotation_reentry_until_ms: Vec<u64> = vec![0; n];
+    let mut active_rotation_challenger: Option<(usize, usize, u64)> = None;
     let venue_caps_rt = venue_caps::VenueCapsRuntime::new(manifest, configs);
     let mut min_venue_equity_usd = venue_caps_rt.as_ref().map_or_else(
         BTreeMap::new,
@@ -324,6 +341,13 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             }
         }
 
+        if let Some((_, chal_i, until_ms)) = active_rotation_challenger
+            && (batch_ms >= until_ms || sessions[chal_i].is_open_or_active())
+        {
+            active_rotation_challenger = None;
+        }
+        let batch_active_chal = active_rotation_challenger.map(|(_, c, _)| c);
+
         if track_batch_books {
             if flat_mode.is_some() {
                 batch_stepped.fill(false);
@@ -341,6 +365,9 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 ) {
                     flat_observed_books[sym_idx] = Some(vis);
                 }
+            }
+            if let Some((_, alloc_books)) = &mut allocator_state {
+                alloc_books.clone_from(&flat_observed_books);
             }
             if let Some(mode) = flat_mode {
                 if batch.len() > 1 {
@@ -368,17 +395,13 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         &observed_primary_lease_ok,
                         &observed_reference_oracle_px,
                         &sym_rotation_reentry_until_ms,
+                        batch_active_chal,
                         vc.as_ref(),
                         mode,
                     );
                 }
             } else if batch.len() > 1 {
-                batch.sort_by(|a, b| {
-                    sessions[a.0]
-                        .is_open_or_active()
-                        .cmp(&sessions[b.0].is_open_or_active())
-                        .then_with(|| b.0.cmp(&a.0))
-                });
+                rotation::sort_fifo_batch(&mut batch, &sessions, batch_active_chal);
             }
         }
 
@@ -421,7 +444,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             .flatten();
 
         while let Some((sym_idx, frame)) = batch.pop() {
-            if let Some((_, observed_books)) = &mut allocator_state {
+            if !track_batch_books && let Some((_, observed_books)) = &mut allocator_state {
                 for (i, sess) in sessions.iter_mut().enumerate() {
                     if i == sym_idx {
                         continue;
@@ -431,6 +454,9 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                     }
                 }
             }
+            let active_chal = active_rotation_challenger.and_then(|(_, c, u)| {
+                (frame.now_ms < u && !sessions[c].is_open_or_active()).then_some(c)
+            });
 
             let quota_util_pct = if manifest.quota_priority.is_some() {
                 shared_hedge_budget
@@ -476,7 +502,15 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         })
                         .collect()
                 } else {
-                    Vec::new()
+                    rotation::build_fifo_challenger_competitors(
+                        &sessions,
+                        &flat_observed_books,
+                        &sym_last_regime,
+                        eff_regime_for,
+                        frame.now_ms,
+                        sym_idx,
+                        active_chal,
+                    )
                 };
 
             let pre_step_eligible = if track_batch_books {
@@ -542,6 +576,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 batch_stepped: &batch_stepped,
                 sym_last_declined_books: &sym_last_declined_books,
                 sym_rotation_reentry_until_ms: &sym_rotation_reentry_until_ms,
+                active_rotation_challenger: active_chal,
                 competitor_states: &competitor_states,
                 observed_fx: &observed_fx,
                 observed_funding_clock: &observed_funding_clock,
@@ -556,6 +591,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 .filter(|d| d.incumbent_slot_idx == sym_idx)
                 .map(|d| (d.target_exit_bp, d.force_ioc));
             let before_rot_emitted = sessions[sym_idx].cap_rotation_exits_emitted();
+            let prev_gross = sym_gross[sym_idx];
             sessions[sym_idx].set_rotation_exit_override(rot_ov);
             let adv_res = sessions[sym_idx].advance(&frame, &|cand| {
                 let d = same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand);
@@ -566,15 +602,28 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             });
             sessions[sym_idx].set_rotation_exit_override(None);
             adv_res?;
-            if rot_ov.is_some()
-                && sessions[sym_idx].cap_rotation_exits_emitted() > before_rot_emitted
-            {
-                last_rotation_ms = Some(frame.now_ms);
-                sym_rotation_reentry_until_ms[sym_idx] = sym_rotation_reentry_until_ms[sym_idx]
-                    .max(frame.now_ms.saturating_add(cap_rot.cooldown_ms));
-            }
 
             let m = sessions[sym_idx].metrics();
+            let rot_dispatched = if let Some(dec) =
+                batch_rot_plan.filter(|d| d.incumbent_slot_idx == sym_idx)
+                && sessions[sym_idx].cap_rotation_exits_emitted() > before_rot_emitted
+                && (m.gross + 1e-6 < prev_gross || sessions[sym_idx].has_in_flight_exit())
+            {
+                let until = frame.now_ms.saturating_add(cap_rot.cooldown_ms);
+                last_rotation_ms = Some(frame.now_ms);
+                sym_rotation_reentry_until_ms[sym_idx] =
+                    sym_rotation_reentry_until_ms[sym_idx].max(until);
+                active_rotation_challenger = Some((sym_idx, dec.challenger_slot_idx, until));
+                true
+            } else {
+                false
+            };
+            if let Some((inc_i, chal_i, _)) = active_rotation_challenger
+                && sym_idx == chal_i
+                && !sessions[inc_i].is_open_or_active()
+            {
+                active_rotation_challenger = None;
+            }
             let prev_res_p = sym_reserved_primary[sym_idx];
             let prev_res_h = sym_reserved_hedge[sym_idx];
             let prev_eq_p = sym_eq_delta_primary[sym_idx];
@@ -624,27 +673,14 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 );
             }
 
-            if let Some((_, observed_books)) = &mut allocator_state {
-                observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
-                sym_last_declined_books[sym_idx] = if pre_step_eligible
-                    && !gate_blocked.get()
-                    && !sessions[sym_idx].is_entry_persistence_armed()
-                    && !sessions[sym_idx].is_open_or_active()
-                    && m.gross == 0.0
-                    && new_reserved == 0.0
-                {
-                    observed_books[sym_idx]
-                        .as_ref()
-                        .map(|(vp, vh)| (vp.receipt_ms, vh.receipt_ms))
-                } else {
-                    None
-                };
-            }
             if track_batch_books {
                 if flat_mode.is_some() {
                     batch_stepped[sym_idx] = true;
                 }
                 flat_observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
+                if let Some((_, observed_books)) = &mut allocator_state {
+                    observed_books[sym_idx] = flat_observed_books[sym_idx].clone();
+                }
                 sym_last_declined_books[sym_idx] = if pre_step_eligible
                     && !gate_blocked.get()
                     && !sessions[sym_idx].is_entry_persistence_armed()
@@ -658,8 +694,12 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 } else {
                     None
                 };
+                let cur_chal = active_rotation_challenger.and_then(|(_, c, u)| {
+                    (batch_ms < u && !sessions[c].is_open_or_active()).then_some(c)
+                });
                 if let Some(mode) = flat_mode {
-                    let changed = (m.reserved_primary - prev_res_p).abs() > 1e-6
+                    let changed = rot_dispatched
+                        || (m.reserved_primary - prev_res_p).abs() > 1e-6
                         || (m.reserved_hedge - prev_res_h).abs() > 1e-6
                         || (m.equity_primary - prev_eq_p).abs() > 1e-6
                         || (m.equity_hedge - prev_eq_h).abs() > 1e-6;
@@ -688,11 +728,29 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                             &observed_primary_lease_ok,
                             &observed_reference_oracle_px,
                             &sym_rotation_reentry_until_ms,
+                            cur_chal,
                             vc.as_ref(),
                             mode,
                         );
                     }
+                } else if batch.len() > 1 && rot_dispatched {
+                    rotation::sort_fifo_batch(&mut batch, &sessions, cur_chal);
                 }
+            } else if let Some((_, observed_books)) = &mut allocator_state {
+                observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
+                sym_last_declined_books[sym_idx] = if pre_step_eligible
+                    && !gate_blocked.get()
+                    && !sessions[sym_idx].is_entry_persistence_armed()
+                    && !sessions[sym_idx].is_open_or_active()
+                    && m.gross == 0.0
+                    && new_reserved == 0.0
+                {
+                    observed_books[sym_idx]
+                        .as_ref()
+                        .map(|(vp, vh)| (vp.receipt_ms, vh.receipt_ms))
+                } else {
+                    None
+                };
             }
 
             if let Some(next_f) = streams[sym_idx].next_frame()? {

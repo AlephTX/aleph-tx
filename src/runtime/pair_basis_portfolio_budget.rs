@@ -333,13 +333,14 @@ impl PortfolioTelemetry {
         if eff_equity <= 0.0 {
             return None;
         }
-        let intra = self
+        let intra = (self
             .venue_intra_margin_consumed
             .get(venue)
             .copied()
             .unwrap_or(0.0)
             .max(0.0)
-            + extra_margin_usd.max(0.0);
+            + extra_margin_usd)
+            .max(0.0);
         let eff_avail = (avail - venue_equity_deduction_usd - intra).max(0.0);
         let used_margin = (eff_equity - eff_avail).max(0.0);
         let util = used_margin / eff_equity;
@@ -536,13 +537,14 @@ impl PortfolioTelemetry {
         {
             return false;
         }
-        let intra = self
+        let intra = (self
             .venue_intra_margin_consumed
             .get(venue)
             .copied()
             .unwrap_or(0.0)
             .max(0.0)
-            + extra_margin_usd.max(0.0);
+            + extra_margin_usd)
+            .max(0.0);
         let eff_avail = (avail - intra).max(0.0);
         let util = ((equity - eff_avail).max(0.0)) / equity;
         if util >= max_venue_margin_util {

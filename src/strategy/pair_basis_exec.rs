@@ -723,6 +723,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     action_scale,
                     timed_out,
                 ) else {
+                    self.core.rollback_undispatched_voluntary_exit_override();
                     self.clear_in_flight_no_fill(now_ms);
                     return Ok(PairStepOutcome::Hold {
                         reason: "invalid_primary_fx_unscale".to_owned(),
@@ -746,7 +747,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.route
                     .end_deferral(now_ms, &self.cfg.pair_id, "exit_signal");
                 self.metrics.signals_exit += 1;
-                self.record_voluntary_exit_override_metrics();
                 let unscale_fb = eval_scale != action_scale;
                 let (exit_scales, exit_eval) = if unscale_fb {
                     (FxScaleTriple::PARITY, &raw_primary)
@@ -778,6 +778,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         Some(sample),
                     )
                     .await?;
+                self.record_voluntary_exit_override_metrics();
                 if matches!(out, PairStepOutcome::PairedExecuted { .. }) {
                     self.metrics.executed_exits += 1;
                 }
