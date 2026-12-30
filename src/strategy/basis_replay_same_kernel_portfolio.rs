@@ -4,6 +4,10 @@
 #[path = "basis_replay_portfolio_ranking.rs"]
 mod portfolio_ranking;
 
+pub(super) use portfolio_ranking::{
+    ReplayCompetitorState, make_entry_candidate, same_kernel_regime,
+};
+
 pub(super) use super::same_kernel_helpers::{
     LegacyL2DepthClipInput, apply_legacy_carry_exit, apply_legacy_hybrid_hedge,
     apply_legacy_l2_depth_clip, evaluate_legacy_independent_carry_urgent_exit,
@@ -98,6 +102,7 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) sym_imrs: &'a [f64],
     pub(super) total_capital_usd: f64,
     pub(super) allocator_state: &'a Option<PortfolioAllocatorState>,
+    pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
 }
 
@@ -121,6 +126,11 @@ pub(super) fn evaluate_portfolio_entry_gate(
         }
     }
     if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state {
+        let Some(active_net_edge) = cand.vwap_net_edge_bp else {
+            ctx.allocator_blocked_entries
+                .set(ctx.allocator_blocked_entries.get() + 1);
+            return false;
+        };
         let n = ctx.manifest.entries.len();
         let sym_existing_margin = |i: usize| {
             let mult = if ctx.sym_off_hours[i] {
@@ -137,11 +147,9 @@ pub(super) fn evaluate_portfolio_entry_gate(
         let mut opps = Vec::with_capacity(n);
         for i in 0..n {
             if i == ctx.sym_idx {
-                let net_edge =
-                    (cand.raw_edge_bp - cand.req_edge_bp + ctx.configs[i].core.entry_bp).max(0.0);
                 opps.push(PairOpportunity {
                     symbol: ctx.manifest.entries[i].symbol.clone(),
-                    net_expected_edge_bps: net_edge,
+                    net_expected_edge_bps: active_net_edge,
                     requested_notional_usd: cand.candidate_usd,
                     base_imr_fraction: ctx.sym_imrs[i],
                     is_off_hours: ctx.sym_off_hours[i],
@@ -155,13 +163,18 @@ pub(super) fn evaluate_portfolio_entry_gate(
             let Some((vp, vh)) = observed_frames[i].as_ref() else {
                 continue;
             };
-            let Some(score) = portfolio_ranking::score_visible_replay_competitor(
+            let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
+                continue;
+            };
+            let Some(score) = portfolio_ranking::score_visible_replay_competitor_with_state(
                 &ctx.configs[i],
                 ctx.frame.now_ms,
                 vp,
                 vh,
                 ctx.sym_reserved_gross[i],
                 port_rem_one_side,
+                comp_state,
+                None,
             ) else {
                 continue;
             };
@@ -374,6 +387,113 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             )
     }
 
+    pub(super) fn competitor_state(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<ReplayCompetitorState> {
+        if now_ms < self.cfg.window.eval_start_ms || now_ms > self.cfg.window.eval_end_ms {
+            return None;
+        }
+        let brake_scale = self.daily_loss.risk_scale();
+        if !brake_scale.is_finite() || brake_scale <= 0.0 {
+            return None;
+        }
+        if !self.no_open_orders()
+            || !self.pending_cancels.is_empty()
+            || !self.entry_inputs_fresh
+            || (self.inv_primary + self.inv_hedge).abs() > self.dust
+            || !self.engine.peek_competitor_entry_allowed(now_ms)
+            || !self
+                .engine
+                .core()
+                .entry_refresh_ready(vis_p.receipt_ms, vis_h.receipt_ms)
+        {
+            return None;
+        }
+        if self.cfg.execution_latency.cancel_delay_ms > 0
+            && self.last_cancel_or_order_ms.is_some_and(|t| {
+                now_ms < t.saturating_add(self.cfg.execution_latency.cancel_delay_ms)
+            })
+        {
+            return None;
+        }
+        if now_ms < self.synthetic_rate_limit_until_ms[0]
+            || now_ms < self.synthetic_rate_limit_until_ms[1]
+            || !peek_replay_entry_budget(
+                self.primary_budget.as_ref(),
+                self.hedge_budget.as_ref(),
+                now_ms,
+            )
+        {
+            return None;
+        }
+        Some(ReplayCompetitorState {
+            inv_primary: self.inv_primary,
+            dust_qty: self.dust,
+            entry_open_ms: self.engine.core().entry_open_ms(),
+            brake_scale,
+            regime,
+        })
+    }
+}
+
+impl<'a> ReplaySession<'a> {
+    pub(super) fn competitor_state(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<ReplayCompetitorState> {
+        if now_ms < self.cfg.window.eval_start_ms || now_ms > self.cfg.window.eval_end_ms {
+            return None;
+        }
+        let brake_scale = self.runner.daily_loss.risk_scale();
+        if !brake_scale.is_finite() || brake_scale <= 0.0 {
+            return None;
+        }
+        if self.runner.has_active_execution()
+            || self.runner.entry_cycle.active
+            || self.runner.exit_cycle.active
+            || (self.runner.inv_primary + self.runner.inv_hedge).abs() > self.runner.dust
+            || !self
+                .runner
+                .engine
+                .entry_refresh_ready(vis_p.receipt_ms, vis_h.receipt_ms)
+        {
+            return None;
+        }
+        if self.cfg.execution_latency.cancel_delay_ms > 0
+            && self.runner.last_cancel_or_order_ms.is_some_and(|t| {
+                now_ms < t.saturating_add(self.cfg.execution_latency.cancel_delay_ms)
+            })
+        {
+            return None;
+        }
+        if now_ms < self.runner.synthetic_rate_limit_until_ms[0]
+            || now_ms < self.runner.synthetic_rate_limit_until_ms[1]
+            || !peek_replay_entry_budget(
+                self.runner.primary_budget.as_ref(),
+                self.runner.hedge_budget.as_ref(),
+                now_ms,
+            )
+        {
+            return None;
+        }
+        Some(ReplayCompetitorState {
+            inv_primary: self.runner.inv_primary,
+            dust_qty: self.runner.dust,
+            entry_open_ms: self.runner.engine.entry_open_ms(),
+            brake_scale,
+            regime,
+        })
+    }
+}
+
+impl<'a> same_kernel::SameKernelSession<'a> {
     pub(super) fn trigger_rate_limit(&mut self, burst: SyntheticRateLimitBurst) {
         let budget = leg_budget_ref(burst.leg, &self.primary_budget, &self.hedge_budget);
         if budget.is_none() {

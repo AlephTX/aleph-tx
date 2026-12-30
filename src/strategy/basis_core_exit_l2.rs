@@ -69,6 +69,54 @@ pub(crate) fn book_crossing_vwap_within_limit(
     None
 }
 
+/// Verify displayed L2 levels do not violate BBO ordering or monotonicity on either side.
+pub(crate) fn book_l2_order_valid(book: &NormalizedLegBook) -> bool {
+    let mut prev_bid: Option<Decimal> = None;
+    for &(px, sz) in &book.bids {
+        if px <= Decimal::ZERO || sz <= Decimal::ZERO {
+            continue;
+        }
+        if px > book.bid_px || prev_bid.is_some_and(|prev| px > prev) {
+            return false;
+        }
+        prev_bid = Some(px);
+    }
+    let mut prev_ask: Option<Decimal> = None;
+    for &(px, sz) in &book.asks {
+        if px <= Decimal::ZERO || sz <= Decimal::ZERO {
+            continue;
+        }
+        if px < book.ask_px || prev_ask.is_some_and(|prev| px < prev) {
+            return false;
+        }
+        prev_ask = Some(px);
+    }
+    true
+}
+
+/// Compute the paired L2 crossing VWAP edge (bps) after validating full-book L2 monotonicity on
+/// both legs (`bids` and `asks`).
+pub(crate) fn pair_crossing_vwap_edge_bps_checked(
+    primary: &NormalizedLegBook,
+    hedge: &NormalizedLegBook,
+    direction_primary_buy: bool,
+    primary_limit_px: Decimal,
+    hedge_limit_px: Decimal,
+    qty: Decimal,
+) -> Option<f64> {
+    if !book_l2_order_valid(primary) || !book_l2_order_valid(hedge) {
+        return None;
+    }
+    pair_crossing_vwap_edge_bps(
+        primary,
+        hedge,
+        direction_primary_buy,
+        primary_limit_px,
+        hedge_limit_px,
+        qty,
+    )
+}
+
 /// Compute the paired L2 crossing VWAP edge (bps) for `qty` across `(primary, hedge)` within
 /// `(primary_limit_px, hedge_limit_px)` using the exact `BasisCoreEngine` close-edge formula.
 pub(crate) fn pair_crossing_vwap_edge_bps(

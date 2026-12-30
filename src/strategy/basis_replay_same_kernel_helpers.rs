@@ -35,15 +35,6 @@ pub(super) fn require_legacy_compatible(cfg: &BasisReplayConfig) -> Result<()> {
 
 use crate::strategy::sequential_basis::SequentialLeg;
 
-pub(super) fn session_is_off_hours_at(cfg: &BasisReplayConfig, now_ms: u64) -> bool {
-    let regime = if cfg.use_dynamic_session_regime {
-        session_regime_at(now_ms)
-    } else {
-        cfg.tape_session_regime
-    };
-    regime != SessionRegime::UsRth
-}
-
 pub(super) fn build_same_kernel_budgets(
     cfg: &BasisReplayConfig,
     shared_hedge_budget: Option<SharedBudgetHandle>,

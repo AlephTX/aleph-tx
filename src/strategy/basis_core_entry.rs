@@ -91,7 +91,7 @@ impl NormalizedLegBook {
     /// Overflow-safe midpoint price, conservatively falling back to `ask_px` if `bid + ask`
     /// exceeds `Decimal::MAX`.
     #[must_use]
-    pub(super) fn mid_px_upper(&self) -> Decimal {
+    pub fn mid_px_upper(&self) -> Decimal {
         self.bid_px
             .checked_add(self.ask_px)
             .map_or(self.ask_px, |sum| sum / Decimal::TWO)
@@ -185,6 +185,12 @@ impl BasisCoreConfig {
 }
 
 impl BasisCoreEngine {
+    /// Read-only post-trade dual-book refresh readiness check for ordered quotes.
+    #[must_use]
+    pub fn entry_refresh_ready(&self, primary_rx_ms: u64, hedge_rx_ms: u64) -> bool {
+        self.dual_refresh_ok(primary_rx_ms, hedge_rx_ms, true)
+    }
+
     pub(super) fn check_entry_persistence(
         &mut self,
         now_ms: u64,

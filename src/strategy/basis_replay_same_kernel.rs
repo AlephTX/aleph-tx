@@ -684,20 +684,20 @@ impl<'a> SameKernelSession<'a> {
             );
             let prev_oracle_blocks = self.engine.core().counters.oracle_blocked_entries;
             self.clock.advance_ns(100_000);
+            let cfg = self.cfg;
+            let eff_regime = same_kernel_portfolio::same_kernel_regime(cfg, now_ms, frame.regime);
             let gate_fn = portfolio_entry_allow.map(|allow_fn| {
-                move |candidate_usd: f64, raw_edge_bp: f64, req_edge_bp: f64| {
-                    allow_fn(PortfolioEntryCandidate {
-                        candidate_usd,
-                        raw_edge_bp,
-                        req_edge_bp,
-                    })
+                move |c_usd, raw_bp, req_bp, vwap_raw| {
+                    allow_fn(same_kernel_portfolio::make_entry_candidate(
+                        cfg, eff_regime, c_usd, raw_bp, req_bp, vwap_raw,
+                    ))
                 }
             });
             let gate = SequentialEntryGate {
                 external_budget_ok: self.admit_external_budget(now_ms),
                 portfolio_entry_allow: gate_fn
                     .as_ref()
-                    .map(|f| f as &dyn Fn(f64, f64, f64) -> bool),
+                    .map(|f| f as &dyn Fn(f64, f64, f64, Option<f64>) -> bool),
             };
             let (decision_oracle_px, decision_funding_clock) = self
                 .decision_feed_override

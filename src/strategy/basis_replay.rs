@@ -854,6 +854,13 @@ impl RestBudgetPool {
         }
     }
 
+    fn peek_admit(&self, now_ms: u64, class: OrderIntentClass, weight: u32) -> bool {
+        match self {
+            Self::SlidingWindow(b) => b.peek_admit(now_ms, class, weight).is_allowed(),
+            Self::LighterStandard(b) => b.peek_admit(now_ms, class, weight).is_allowed(),
+        }
+    }
+
     fn record_dispatch(&mut self, now_ms: u64, weight: u32) {
         match self {
             Self::SlidingWindow(b) => b.record_dispatch(now_ms, weight),
@@ -968,6 +975,18 @@ impl ReplayLegBudget {
             .rest_budget
             .as_mut()
             .is_none_or(|r| r.admit(now_ms, class, 1));
+        create_ok && rest_ok
+    }
+
+    fn peek_admit_create(&self, now_ms: u64, class: OrderIntentClass) -> bool {
+        if !class.is_exempt() && now_ms < self.synthetic_cooldown_until_ms {
+            return false;
+        }
+        let create_ok = self.create_budget.peek_admit(now_ms, class, 1).is_allowed();
+        let rest_ok = self
+            .rest_budget
+            .as_ref()
+            .is_none_or(|r| r.peek_admit(now_ms, class, 1));
         create_ok && rest_ok
     }
 
@@ -1344,6 +1363,20 @@ fn admit_replay_entry_budget(
     ) && admit_replay_leg_budget(hedge_budget, now_ms, OrderIntentClass::RiskIncreasingEntry)
 }
 
+fn peek_replay_entry_budget(
+    primary_budget: Option<&SharedBudgetHandle>,
+    hedge_budget: Option<&SharedBudgetHandle>,
+    now_ms: u64,
+) -> bool {
+    let peek = |budget: Option<&SharedBudgetHandle>| {
+        budget.is_none_or(|b| {
+            b.borrow()
+                .peek_admit_create(now_ms, OrderIntentClass::RiskIncreasingEntry)
+        })
+    };
+    peek(primary_budget) && peek(hedge_budget)
+}
+
 fn record_replay_rate_limit(
     budget: Option<&SharedBudgetHandle>,
     deadlines: &mut [u64; 2],
@@ -1432,6 +1465,7 @@ struct PortfolioEntryCandidate {
     candidate_usd: f64,
     raw_edge_bp: f64,
     req_edge_bp: f64,
+    vwap_net_edge_bp: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -2800,16 +2834,28 @@ impl<'a> ReplayRunner<'a> {
             }
         }
 
-        if let Some(allow_fn) = portfolio_entry_allow
-            && !allow_fn(PortfolioEntryCandidate {
+        if let Some(allow_fn) = portfolio_entry_allow {
+            let vwap_raw =
+                crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
+                    vis_p,
+                    vis_h,
+                    direction_primary_buy,
+                    primary_limit_px,
+                    hedge_limit_px,
+                    qty,
+                );
+            if !allow_fn(same_kernel_portfolio::make_entry_candidate(
+                self.cfg,
+                frame.regime,
                 candidate_usd,
                 raw_edge_bp,
                 req_edge_bp,
-            })
-        {
-            self.portfolio_notional_blocked_entries += 1;
-            self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-            return Ok(false);
+                vwap_raw,
+            )) {
+                self.portfolio_notional_blocked_entries += 1;
+                self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+                return Ok(false);
+            }
         }
 
         let budget_allowed = now_ms >= self.synthetic_rate_limit_until_ms[0]

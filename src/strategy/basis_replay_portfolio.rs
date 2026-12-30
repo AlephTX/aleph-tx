@@ -29,6 +29,13 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn bursts(&mut self) -> &mut VecDeque<SyntheticRateLimitBurst>;
     fn refuse(&mut self, burst: SyntheticRateLimitBurst);
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)>;
+    fn competitor_state(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<same_kernel_portfolio::ReplayCompetitorState>;
     fn advance(
         &mut self,
         frame: &BasisReplayFrame,
@@ -54,6 +61,15 @@ impl<'a> PortfolioKernel<'a> for ReplaySession<'a> {
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
+    }
+    fn competitor_state(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<same_kernel_portfolio::ReplayCompetitorState> {
+        ReplaySession::competitor_state(self, now_ms, vis_p, vis_h, regime)
     }
     fn advance(
         &mut self,
@@ -92,6 +108,15 @@ impl<'a> PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
+    }
+    fn competitor_state(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<same_kernel_portfolio::ReplayCompetitorState> {
+        same_kernel::SameKernelSession::competitor_state(self, now_ms, vis_p, vis_h, regime)
     }
     fn advance(
         &mut self,
@@ -178,6 +203,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut peak_portfolio_equity_delta = 0.0_f64;
     let mut max_portfolio_drawdown_usd = 0.0_f64;
     let mut sym_off_hours: Vec<bool> = vec![false; n];
+    let mut sym_last_regime: Vec<Option<SessionRegime>> = vec![None; n];
     let mut allocator_state = manifest
         .track02_allocator
         .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
@@ -193,15 +219,22 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         let frame = current_frames[sym_idx]
             .take()
             .expect("heap entry implies frame present");
+        sym_last_regime[sym_idx] = Some(frame.regime);
+        let eff_regime_for = |i: usize, last_reg: Option<SessionRegime>| {
+            if configs[i].use_dynamic_session_regime {
+                session_regime_at(frame.now_ms)
+            } else {
+                last_reg.unwrap_or(configs[i].tape_session_regime)
+            }
+        };
         sym_off_hours[sym_idx] =
-            same_kernel_helpers::session_is_off_hours_at(&configs[sym_idx], frame.now_ms);
+            eff_regime_for(sym_idx, sym_last_regime[sym_idx]) != SessionRegime::UsRth;
         if let Some((_, observed_books)) = &mut allocator_state {
             for (i, sess) in sessions.iter_mut().enumerate() {
                 if i == sym_idx {
                     continue;
                 }
-                sym_off_hours[i] =
-                    same_kernel_helpers::session_is_off_hours_at(&configs[i], frame.now_ms);
+                sym_off_hours[i] = eff_regime_for(i, sym_last_regime[i]) != SessionRegime::UsRth;
                 if let Some((vp, vh)) = sess.visible_books(frame.now_ms) {
                     observed_books[i] = Some((vp, vh));
                 }
@@ -236,6 +269,28 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             0.0
         };
 
+        let competitor_states: Vec<Option<same_kernel_portfolio::ReplayCompetitorState>> =
+            if let Some((_, observed_books)) = &allocator_state {
+                sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sess)| {
+                        if i == sym_idx {
+                            return None;
+                        }
+                        let (vp, vh) = observed_books[i].as_ref()?;
+                        sess.competitor_state(
+                            frame.now_ms,
+                            vp,
+                            vh,
+                            eff_regime_for(i, sym_last_regime[i]),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
         let gate_ctx = same_kernel_portfolio::PortfolioGateContext {
             manifest,
             configs,
@@ -249,6 +304,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             sym_imrs: &sym_imrs,
             total_capital_usd,
             allocator_state: &allocator_state,
+            competitor_states: &competitor_states,
             allocator_blocked_entries: &allocator_blocked_entries,
         };
         sessions[sym_idx].advance(&frame, &|cand| {
@@ -347,6 +403,15 @@ mod tests {
         }
         fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
             self.inner.visible_books(at)
+        }
+        fn competitor_state(
+            &self,
+            now_ms: u64,
+            vis_p: &NormalizedLegBook,
+            vis_h: &NormalizedLegBook,
+            regime: SessionRegime,
+        ) -> Option<same_kernel_portfolio::ReplayCompetitorState> {
+            self.inner.competitor_state(now_ms, vis_p, vis_h, regime)
         }
         fn advance(
             &mut self,
