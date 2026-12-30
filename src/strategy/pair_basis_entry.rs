@@ -3,12 +3,14 @@
 #[path = "pair_basis_entry_guard.rs"]
 mod guard;
 
+use super::super::{ResolvedFx, scale_book_prices_sided};
 use super::*;
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::tail_risk::PairedLeg;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
+pub(in crate::strategy::pair_basis) use guard::Sample;
 pub(crate) use guard::SlotValuation;
 pub(in super::super) use guard::{Blocked, EntryDispatchPlan, Guard, Inputs, combined_spread_bps};
 
@@ -18,8 +20,9 @@ pub(super) enum BookFetchOutcome {
 }
 
 pub(super) struct ReadyPrimaryBook {
-    pub(super) scale: Decimal,
+    pub(super) scales: FxScaleTriple,
     pub(super) fx_entry_blocked_reason: Option<String>,
+    pub(super) fx_parity_fallback: bool,
     pub(super) eval_primary: NormalizedLegBook,
     pub(super) corrupt_fx_fallback: bool,
 }
@@ -87,20 +90,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             &raw_primary,
             &mut self.book_order.primary_quote,
         );
-        let (primary_price_scale, eval_primary) = match self.cfg.resolve_fx_scale(
-            self.audit.requires_cross_stablecoin_peg,
-            decision.fx,
-            now_ms,
-        ) {
-            Ok((scale, _)) if scale != Decimal::ONE => {
-                match scale_book_prices(&raw_primary, scale) {
-                    Ok(scaled) => (scale, scaled),
-                    Err(_) => (Decimal::ONE, raw_primary.clone()),
-                }
-            }
-            Ok((scale, _)) => (scale, raw_primary.clone()),
-            Err(_) => (Decimal::ONE, raw_primary.clone()),
-        };
+        let resolved_fx = self
+            .cfg
+            .resolve_fx(
+                self.audit.requires_cross_stablecoin_peg,
+                decision.fx,
+                now_ms,
+            )
+            .unwrap_or_else(|_| ResolvedFx::same_currency());
+        let (fx_scales, eval_primary) =
+            match scale_book_prices_sided(&raw_primary, resolved_fx.scales) {
+                Ok(scaled) => (resolved_fx.scales, scaled),
+                Err(_) => (FxScaleTriple::PARITY, raw_primary.clone()),
+            };
         if let Some(action) =
             self.core
                 .on_single_leg_residual_book(now_ms, PairedLeg::Primary, &eval_primary)
@@ -116,12 +118,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     limit_price,
                     ..
                 } => {
+                    let s = fx_scales.for_primary_side(is_buy);
                     self.execute_single_reduce(
                         LegRole::Primary,
                         is_buy,
                         qty,
-                        limit_price / primary_price_scale,
-                        primary_price_scale,
+                        limit_price / s,
+                        s,
                         &raw_primary,
                         p_order,
                         None,
@@ -235,42 +238,42 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         let allow_corrupt_fx_fallback = self.core.has_active_adl_delta_breach()
             || self.core.is_material_paired_exit_adl_breach();
-        let (primary_price_scale, fx_entry_blocked_reason, mut corrupt_fx_fallback) = match self
+        let (
+            resolved_scales,
+            fx_entry_blocked_reason,
+            mut fx_parity_fallback,
+            mut corrupt_fx_fallback,
+        ) = match self
             .cfg
-            .resolve_fx_scale(self.audit.requires_cross_stablecoin_peg, fx_quote, now_ms)
+            .resolve_fx(self.audit.requires_cross_stablecoin_peg, fx_quote, now_ms)
         {
-            Ok((scale, reason)) => (scale, reason, false),
+            Ok(fx) => (fx.scales, fx.entry_block_reason, fx.parity_fallback, false),
             Err(err) if allow_corrupt_fx_fallback => (
-                Decimal::ONE,
+                FxScaleTriple::PARITY,
                 Some(format!("corrupt_fx_fallback:{err}")),
+                true,
                 true,
             ),
             Err(err) => return Err(err),
         };
-        let (scale, fx_entry_blocked_reason, eval_primary) = if primary_price_scale == Decimal::ONE
-        {
-            (
-                primary_price_scale,
-                fx_entry_blocked_reason,
-                raw_primary.clone(),
-            )
-        } else {
-            match scale_book_prices(raw_primary, primary_price_scale) {
-                Ok(scaled) => (primary_price_scale, fx_entry_blocked_reason, scaled),
+        let (scales, fx_entry_blocked_reason, eval_primary) =
+            match scale_book_prices_sided(raw_primary, resolved_scales) {
+                Ok(scaled) => (resolved_scales, fx_entry_blocked_reason, scaled),
                 Err(err) if allow_corrupt_fx_fallback => {
+                    fx_parity_fallback = true;
                     corrupt_fx_fallback = true;
                     (
-                        Decimal::ONE,
+                        FxScaleTriple::PARITY,
                         Some(format!("corrupt_fx_fallback:{err}")),
                         raw_primary.clone(),
                     )
                 }
                 Err(err) => return Err(err),
-            }
-        };
+            };
         Ok(ResolvedPrimaryBook::Ready(ReadyPrimaryBook {
-            scale,
+            scales,
             fx_entry_blocked_reason,
+            fx_parity_fallback,
             eval_primary,
             corrupt_fx_fallback,
         }))

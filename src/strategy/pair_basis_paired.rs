@@ -125,6 +125,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         regime: SessionRegime,
         clock: &impl Clock,
         mut entry: Option<super::entry::Guard<'_>>,
+        live_fx_sample: Option<&mut super::entry::Sample<'_>>,
     ) -> Result<PairStepOutcome> {
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
@@ -258,7 +259,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let elapsed = clock.now_monotonic_ns().0.saturating_sub(start_mono_ns) / 1_000_000;
             clock.now_unix_ms().max(now_ms.saturating_add(elapsed))
         };
-        let finish_ctx = PairedFinishCtx {
+        let mut finish_ctx = PairedFinishCtx {
             kind,
             first_leg,
             second_leg,
@@ -362,6 +363,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     effective_exit_bp,
                     now_ms,
                     &sample_now,
+                    live_fx_sample,
+                    &mut finish_ctx.primary_price_scale,
+                    &mut finish_ctx.decision_fx,
                 )
                 .await
             {

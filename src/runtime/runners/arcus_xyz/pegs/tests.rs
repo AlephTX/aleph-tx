@@ -11,6 +11,8 @@ fn record(snapshot: &mut PegSnapshot, slot: usize, at: u64, px: f64, id: u64) {
             max_source_ms: at,
             price: px,
             fair_price: px,
+            bid_price: px,
+            ask_price: px,
             id,
             cross_legs: None,
         }),
@@ -154,6 +156,8 @@ async fn entry_admitted_at_decision_is_blocked_at_dispatch_when_quorum_disappear
             Some(Trade {
                 price: 1.0,
                 fair_price: 1.0,
+                bid_price: 1.0,
+                ask_price: 1.0,
                 source_ms: now,
                 max_source_ms: now,
                 id: 42,
@@ -419,8 +423,10 @@ fn fx_quote_for_enforces_two_source_quorum_uses_median_pricing_and_preserves_wor
     let q3 = snapshot
         .fx_quote_for("USDG", "USDC", NOW + 1_000, 60_000, 5_000)
         .expect("3-source quorum");
-    // Median of [0.9970, 0.9994, 0.9999] is 0.9994 (immune to the 0.9960 extreme bid!).
+    // Median of [0.9970, 0.9994, 0.9999] is 0.9994; sided bid/ask stay ordered around mid.
     assert!((q3.primary_usd - 0.9994).abs() < 1e-12);
+    assert!((q3.primary_bid_usd.unwrap() - 0.9994).abs() < 1e-12);
+    assert!((q3.primary_ask_usd.unwrap() - 0.9994).abs() < 1e-12);
     // Conservative depeg alarm still reports full 40.0 bp (> 30 bp reduce-only threshold!).
     assert!((q3.max_depeg_bps() - 40.0).abs() < 1e-9);
 
@@ -430,6 +436,8 @@ fn fx_quote_for_enforces_two_source_quorum_uses_median_pricing_and_preserves_wor
         max_source_ms: NOW + 1_000,
         price: 0.9997,
         fair_price: 0.9997,
+        bid_price: 0.9997,
+        ask_price: 0.9997,
         id: 400_000_123,
         cross_legs: None,
     };

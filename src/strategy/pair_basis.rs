@@ -12,11 +12,15 @@ pub(crate) mod dispatch;
 mod entry_limits;
 #[path = "pair_basis_exec.rs"]
 mod exec;
+#[path = "pair_basis_fx.rs"]
+mod fx;
 pub(crate) use exec::entry::SlotValuation;
 pub(crate) use exec::{
     MIN_FLATTEN_SLIPPAGE_BPS, ReconcileReadError, ShutdownBudget, SweepFences,
     fresh_monotonic_fence,
 };
+pub use fx::{FxQuote, FxScaleTriple, ResolvedFx};
+pub(super) use fx::{scale_book_prices, scale_book_prices_sided};
 #[path = "pair_basis_ids.rs"]
 pub(crate) mod ids;
 #[path = "pair_basis_leg2_guard.rs"]
@@ -33,6 +37,9 @@ pub mod passive;
 #[cfg(test)]
 #[path = "pair_basis_entry_limits_tests.rs"]
 mod entry_limits_tests;
+#[cfg(test)]
+#[path = "pair_basis_fx_exit_tests.rs"]
+mod fx_exit_tests;
 #[cfg(test)]
 #[path = "pair_basis_prelaunch_tests.rs"]
 mod prelaunch_tests;
@@ -61,30 +68,6 @@ use serde::{Deserialize, Serialize};
 pub use exec::PairBasisCoordinator;
 pub use ids::OrderIdentityScope;
 
-pub(super) fn scale_book_prices(
-    book: &NormalizedLegBook,
-    mult: Decimal,
-) -> Result<NormalizedLegBook> {
-    use anyhow::Context;
-    ensure!(mult > Decimal::ZERO, "FX scale factor must be positive");
-    let scale_levels = |levels: &[(Decimal, Decimal)]| -> Result<Vec<(Decimal, Decimal)>> {
-        levels
-            .iter()
-            .map(|&(px, sz)| Ok((px.checked_mul(mult).context("FX price overflow")?, sz)))
-            .collect()
-    };
-    Ok(NormalizedLegBook {
-        source_ms: book.source_ms,
-        receipt_ms: book.receipt_ms,
-        bid_px: book.bid_px.checked_mul(mult).context("FX bid overflow")?,
-        bid_sz: book.bid_sz,
-        ask_px: book.ask_px.checked_mul(mult).context("FX ask overflow")?,
-        ask_sz: book.ask_sz,
-        bids: scale_levels(&book.bids)?,
-        asks: scale_levels(&book.asks)?,
-    })
-}
-
 pub(crate) fn protective_unwind_price(
     book: &NormalizedLegBook,
     is_buy: bool,
@@ -101,56 +84,6 @@ pub(crate) fn protective_unwind_price(
     let px = touch * mult;
     ensure!(px > Decimal::ZERO, "computed unwind price must be positive");
     Ok(px)
-}
-
-/// Live cross-stablecoin FX observation used ONLY when primary and hedge settle in different assets.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FxQuote {
-    pub primary_usd: f64,
-    pub hedge_usd: f64,
-    pub observed_at_ms: u64,
-    /// Optional worst-case single-venue conservative depeg (bps) across fresh peg sources so
-    /// median pricing stays unbiased while depeg circuit breakers remain maximally conservative.
-    #[serde(default)]
-    pub worst_depeg_bps: Option<f64>,
-}
-
-impl FxQuote {
-    #[must_use]
-    pub fn new(primary_usd: f64, hedge_usd: f64, observed_at_ms: u64) -> Self {
-        Self {
-            primary_usd,
-            hedge_usd,
-            observed_at_ms,
-            worst_depeg_bps: None,
-        }
-    }
-
-    pub fn ratio_primary_to_hedge(&self) -> Option<f64> {
-        if self.primary_usd.is_finite()
-            && self.hedge_usd.is_finite()
-            && self.primary_usd > 0.0
-            && self.hedge_usd > 0.0
-        {
-            Some(self.primary_usd / self.hedge_usd)
-        } else {
-            None
-        }
-    }
-
-    pub fn max_depeg_bps(&self) -> f64 {
-        let p = (self.primary_usd - 1.0).abs() * 10_000.0;
-        let h = (self.hedge_usd - 1.0).abs() * 10_000.0;
-        if !(p.is_finite() && h.is_finite()) {
-            return f64::INFINITY;
-        }
-        let base = p.max(h);
-        match self.worst_depeg_bps {
-            Some(w) if w.is_finite() && w >= 0.0 => base.max(w),
-            Some(_) => f64::INFINITY,
-            None => base,
-        }
-    }
 }
 
 fn default_true() -> bool {
@@ -469,50 +402,32 @@ impl PairBasisConfig {
         self.exit_bp + frac * (floor_bp - self.exit_bp)
     }
 
-    /// Validate and resolve cross-stablecoin FX scale factor (primary -> hedge currency).
-    /// Returns `(scale, entry_block_reason)` without altering non-cross-stablecoin pairs.
+    /// Validate and resolve cross-stablecoin FX multipliers and parity-fallback trust state.
+    pub fn resolve_fx(
+        &self,
+        requires_peg: bool,
+        fx_quote: Option<FxQuote>,
+        now_ms: u64,
+    ) -> Result<ResolvedFx> {
+        fx::resolve_fx_with_bounds(
+            requires_peg,
+            fx_quote,
+            now_ms,
+            self.max_venue_clock_skew_ms,
+            self.cross_stablecoin_max_fx_age_ms,
+            self.cross_stablecoin_max_depeg_bps,
+        )
+    }
+
+    /// Validate and resolve cross-stablecoin mid FX scale factor (primary -> hedge currency).
     pub fn resolve_fx_scale(
         &self,
         requires_peg: bool,
         fx_quote: Option<FxQuote>,
         now_ms: u64,
     ) -> Result<(Decimal, Option<String>)> {
-        use anyhow::Context;
-        if !requires_peg {
-            return Ok((Decimal::ONE, None));
-        }
-        let Some(fx) = fx_quote else {
-            return Ok((
-                Decimal::ONE,
-                Some("missing_cross_stablecoin_fx_quote".to_owned()),
-            ));
-        };
-        if fx.observed_at_ms > now_ms.saturating_add(self.max_venue_clock_skew_ms) {
-            return Ok((Decimal::ONE, Some("future_cross_stablecoin_fx".to_owned())));
-        }
-        let age_ms = now_ms.saturating_sub(fx.observed_at_ms);
-        if age_ms > self.cross_stablecoin_max_fx_age_ms {
-            return Ok((
-                Decimal::ONE,
-                Some(format!("stale_cross_stablecoin_fx:{age_ms}ms")),
-            ));
-        }
-        if fx.max_depeg_bps() > self.cross_stablecoin_max_depeg_bps {
-            return Ok((
-                Decimal::ONE,
-                Some(format!(
-                    "cross_stablecoin_depeg:{:.2}bp",
-                    fx.max_depeg_bps()
-                )),
-            ));
-        }
-        match fx.ratio_primary_to_hedge() {
-            Some(ratio) => Ok((
-                Decimal::from_f64_retain(ratio).context("invalid FX scale factor")?,
-                None,
-            )),
-            None => Ok((Decimal::ONE, Some("invalid_cross_stablecoin_fx".to_owned()))),
-        }
+        let resolved = self.resolve_fx(requires_peg, fx_quote, now_ms)?;
+        Ok((resolved.scales.mid, resolved.entry_block_reason))
     }
 
     /// Native limits before venue rounding. An infeasible entry returns zero prices.

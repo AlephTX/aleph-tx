@@ -206,15 +206,43 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok(None)
     }
 
-    pub(crate) async fn step_active_passive_exit(
+    pub(in crate::strategy::pair_basis) async fn step_active_passive_exit(
         &mut self,
         clock: &impl Clock,
+        sample: &mut (
+                 impl FnMut(
+            &crate::runtime::venue_port::PairCapabilityAudit,
+        ) -> super::super::exec::entry::Inputs
+                 + Send
+             ),
     ) -> Result<PairStepOutcome> {
-        let force_reason = self
+        let mut force_reason = self
             .confirmed_unplanned_residual_since_ms()
             .map(|_| "alo_residual_preempt");
         let now_ms_fn = || clock.now_unix_ms();
         let mono_ns_fn = || clock.now_monotonic_ns().0;
+        let audit = self.audit().clone();
+        if audit.requires_cross_stablecoin_peg
+            && let Some(pending) = self.active_passive_exit.as_mut()
+            && matches!(pending.active.phase, PassiveExitPhase::Resting)
+        {
+            let live = sample(&audit);
+            let fx_now = live.now_ms.max(now_ms_fn());
+            match self.cfg.resolve_fx(true, live.fx, fx_now) {
+                Ok(fx) if !fx.parity_fallback => {
+                    let primary_is_buy =
+                        (pending.active.first_leg == LegRole::Primary) == pending.active.req.is_buy;
+                    let sided = fx.for_primary_side(primary_is_buy);
+                    pending.active.primary_price_scale = sided;
+                    pending.finish_ctx.primary_price_scale = sided;
+                    pending.finish_ctx.decision_fx = live.fx;
+                }
+                _ => {
+                    pending.finish_ctx.decision_fx = None;
+                    force_reason = force_reason.or(Some("alo_fx_untrusted"));
+                }
+            }
+        }
         self.step_active_passive_exit_inner(&now_ms_fn, &mono_ns_fn, force_reason, None)
             .await
     }

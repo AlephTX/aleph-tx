@@ -597,6 +597,7 @@ async fn dry_run_unfeasible_exit_never_halts_or_mutates_exit_state() -> Result<(
             crate::strategy::kalman_basis::SessionRegime::UsRth,
             &VirtualClock::new(t0),
             None,
+            None,
         )
         .await?;
     let cand = c

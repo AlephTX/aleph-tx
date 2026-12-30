@@ -4,6 +4,7 @@
 
 use super::super::super::leg2_guard::Leg2MidJumpTracker;
 use super::super::super::market_meta::{EntryMarketMetaDecision, revalidate_entry_market_meta};
+use super::super::super::scale_book_prices_sided;
 use super::super::*;
 use crate::runtime::venue_port::VenuePort;
 use crate::strategy::basis_core::{BasisCoreEngine, NormalizedLegBook};
@@ -36,7 +37,8 @@ pub(in super::super::super) struct EntryDispatchPlan {
     pub(in super::super::super) decision_combined_spread_bps: f64,
 }
 
-pub(in super::super::super) type Sample<'a> = dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
+pub(in crate::strategy::pair_basis) type Sample<'a> =
+    dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
 pub(in super::super::super) type BlockCheck<'a> =
     dyn FnMut(u64, SlotValuation) -> Option<&'static str> + Send + 'a;
 
@@ -50,6 +52,7 @@ pub(in super::super::super) struct Guard<'a> {
     pub(in super::super) hedge: &'a NormalizedLegBook,
     pub(in super::super) admission: metrics::BookAdmission,
     pub(in super::super) second_leg: LegRole,
+    pub(in super::super) fx_scales: FxScaleTriple,
     pub(in super::super) market_meta: EntryMarketMetaDecision,
     pub(in super::super) dispatch_plan: Option<EntryDispatchPlan>,
 }
@@ -186,6 +189,7 @@ fn revalidate_newer_fast_books(
     regime: SessionRegime,
     decision_now_ms: u64,
     now_ms: u64,
+    fx_scales: FxScaleTriple,
     market_meta: EntryMarketMetaDecision,
     plan: EntryDispatchPlan,
     decision_raw_primary: &NormalizedLegBook,
@@ -360,8 +364,8 @@ fn revalidate_newer_fast_books(
         LegRole::Primary => (plan.first_wire_px, plan.second_wire_px),
         LegRole::Hedge => (plan.second_wire_px, plan.first_wire_px),
     };
-    let Some(eval_primary_wire_px) = primary_wire_px.checked_mul(market_meta.primary_price_scale)
-    else {
+    let action_primary_scale = fx_scales.for_primary_side(market_meta.direction_primary_buy);
+    let Some(eval_primary_wire_px) = primary_wire_px.checked_mul(action_primary_scale) else {
         return Some("invalid_cross_stablecoin_fx");
     };
     let Some(fresh_arb) = crate::strategy::basis_core::plan_arb(
@@ -513,12 +517,8 @@ impl Guard<'_> {
             if let Some(reason) = core.primary_book_problem(now_ms, fresh_raw_p) {
                 return Err(deny(reason));
             }
-            let scaled = if self.market_meta.primary_price_scale == Decimal::ONE {
-                fresh_raw_p.clone()
-            } else {
-                scale_book_prices(fresh_raw_p, self.market_meta.primary_price_scale)
-                    .map_err(|_| deny("invalid_cross_stablecoin_fx"))?
-            };
+            let scaled = scale_book_prices_sided(fresh_raw_p, self.fx_scales)
+                .map_err(|_| deny("invalid_cross_stablecoin_fx"))?;
             if let Some(reason) = core.primary_book_problem(now_ms, &scaled) {
                 return Err(deny(reason));
             }
@@ -543,6 +543,7 @@ impl Guard<'_> {
                 self.decision.regime,
                 self.decision.now_ms,
                 now_ms,
+                self.fx_scales,
                 self.market_meta,
                 plan,
                 self.raw_primary,

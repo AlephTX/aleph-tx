@@ -96,6 +96,7 @@ fn half_hedge() -> CycleFills {
 async fn stale_fx_exit_preserves_inventory_actions_and_leaves_usd_unknown() {
     let t = 1_780_000_000_000;
     let cfg = config();
+    let max_hold_ms = cfg.max_hold_ms;
     let p = SimVenuePort::new(cfg.primary.clone(), 500.0).unwrap();
     let h = SimVenuePort::new(cfg.hedge.clone(), 500.0).unwrap();
     p.set_book(test_book(t, "99.98", "100"));
@@ -121,9 +122,24 @@ async fn stale_fx_exit_preserves_inventory_actions_and_leaves_usd_unknown() {
     assert!(priced > 0.0);
     p.set_book(test_book(t + 250, "100.15", "100.17"));
     h.set_book(test_book(t + 250, "100.00", "100.02"));
-    let out = c
+    let held = c
         .step(
             t + 250,
+            Some(FxQuote::new(1.0, 1.0, t - 60_000)),
+            SessionRegime::UsRth,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(held, PairStepOutcome::Hold { ref reason } if reason == "voluntary_exit_fx_untrusted"),
+        "voluntary exit before max_hold_ms must hold under stale FX, got {held:?}"
+    );
+    let t_protect = t + max_hold_ms;
+    p.set_book(test_book(t_protect, "100.15", "100.17"));
+    h.set_book(test_book(t_protect, "100.00", "100.02"));
+    let out = c
+        .step(
+            t_protect,
             Some(FxQuote::new(1.0, 1.0, t - 60_000)),
             SessionRegime::UsRth,
         )

@@ -22,7 +22,7 @@ pub(crate) use reconcile::{ReconcileReadError, fresh_monotonic_fence};
 pub(crate) use shutdown::{MIN_FLATTEN_SLIPPAGE_BPS, ShutdownBudget, SweepFences};
 
 use super::ids::{OrderIdentityScope, OrderNamespace, OrderPurpose};
-use super::{FxQuote, PairBasisConfig, PairBasisMetrics, PairStepOutcome, scale_book_prices};
+use super::{FxQuote, FxScaleTriple, PairBasisConfig, PairBasisMetrics, PairStepOutcome};
 use crate::daily_loss::{DailyLossGuard, DailyLossSnapshot};
 use crate::runtime::venue_port::{
     LegRole, OrderTimeInForce, PairCapabilityAudit, VenueAccountState, VenueOrderReq,
@@ -467,7 +467,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             });
         }
         if self.active_passive_exit.is_some() {
-            return self.step_active_passive_exit(clock).await;
+            return self.step_active_passive_exit(clock, sample).await;
         }
         let (raw_primary, hedge_book, fetch_ms, fetch_floor_ms) =
             match self.fetch_books_or_single_leg_rescue(clock, sample).await? {
@@ -483,8 +483,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             ..
         } = decision;
         let entry::ReadyPrimaryBook {
-            scale: primary_price_scale,
+            scales: fx_scales,
             fx_entry_blocked_reason,
+            fx_parity_fallback,
             eval_primary,
             corrupt_fx_fallback,
         } = match self.resolve_eval_primary_with_residual_guard(now_ms, fx_quote, &raw_primary)? {
@@ -517,7 +518,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let funding_clock = self.venue_funding_sample(now_ms);
         let oracle_inputs = self.venue_oracle_inputs(
             now_ms,
-            primary_price_scale,
+            fx_scales.mid,
             primary_fx_untrusted,
             &eval_primary,
             &hedge_book,
@@ -559,6 +560,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 hedge_entry_receipt_ms: admission.hedge_effective_receipt_ms,
                 hedge_valuation_floor_px: floor_px,
                 corrupt_fx_fallback,
+                block_voluntary_exit: fx_parity_fallback,
                 ..BasisMarketContext::default()
             },
         );
@@ -609,12 +611,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             } => {
                 let other_rx = (admission.hedge_order != metrics::LegQuoteOrder::InvalidBook)
                     .then_some(hedge_book.receipt_ms);
+                let s = fx_scales.for_primary_side(is_buy);
                 self.execute_single_reduce(
                     LegRole::Primary,
                     is_buy,
                     qty,
-                    limit_price / primary_price_scale,
-                    primary_price_scale,
+                    limit_price / s,
+                    s,
                     &raw_primary,
                     admission.primary_order,
                     other_rx,
@@ -656,6 +659,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             } => {
                 self.metrics.signals_enter += 1;
                 let second_leg = self.resolved_first_leg().other();
+                let action_scale = fx_scales.for_primary_side(direction_primary_buy);
                 let had_oracle_at_decision = oracle_inputs.reference_oracle_px.is_some()
                     || !oracle_inputs.reference_oracles.is_empty();
                 let entry_guard = (!self.cfg.dry_run).then_some(entry::Guard {
@@ -668,9 +672,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     hedge: &hedge_book,
                     admission,
                     second_leg,
+                    fx_scales,
                     market_meta: super::market_meta::EntryMarketMetaDecision {
                         direction_primary_buy,
-                        primary_price_scale,
+                        primary_price_scale: fx_scales.mid,
                         had_funding_at_decision: funding_clock.is_some(),
                         had_oracle_at_decision,
                     },
@@ -681,12 +686,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "enter",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px / primary_price_scale,
+                        primary_limit_px / action_scale,
                         hedge_limit_px,
                         false,
                         false,
                         Some((raw_edge_bp, req_edge_bp)),
-                        primary_price_scale,
+                        action_scale,
                         fx_quote.filter(|_| fx_entry_blocked_reason.is_none()),
                         &raw_primary,
                         &eval_primary,
@@ -696,6 +701,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         decision.regime,
                         clock,
                         entry_guard,
+                        None,
                     )
                     .await?;
                 if matches!(out, PairStepOutcome::PairedExecuted { .. }) {
@@ -710,6 +716,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 hedge_limit_px,
                 timed_out,
             } => {
+                let action_scale = fx_scales.for_primary_side(direction_primary_buy);
                 let hold_ms = self
                     .core
                     .entry_open_ms()
@@ -733,9 +740,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         qty,
                         primary_book: &raw_primary,
                         hedge_book: &hedge_book,
-                        primary_limit_px: primary_limit_px / primary_price_scale,
+                        primary_limit_px: primary_limit_px / action_scale,
                         hedge_limit_px,
-                        primary_price_scale,
+                        primary_price_scale: action_scale,
                     });
                     if l2_edge_bp.is_none_or(|edge| edge < min_timeout_edge_bp) {
                         self.clear_in_flight_no_fill(now_ms);
@@ -754,13 +761,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "exit",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px / primary_price_scale,
+                        primary_limit_px / action_scale,
                         hedge_limit_px,
                         true,
                         timed_out,
                         None,
-                        primary_price_scale,
-                        fx_quote.filter(|_| fx_entry_blocked_reason.is_none()),
+                        action_scale,
+                        fx_quote.filter(|_| !fx_parity_fallback && !corrupt_fx_fallback),
                         &raw_primary,
                         &eval_primary,
                         &hedge_book,
@@ -769,6 +776,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         decision.regime,
                         clock,
                         None,
+                        Some(sample),
                     )
                     .await?;
                 if matches!(out, PairStepOutcome::PairedExecuted { .. }) {

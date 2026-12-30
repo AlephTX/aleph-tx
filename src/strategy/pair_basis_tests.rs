@@ -139,10 +139,8 @@ async fn cross_stablecoin_arcus_xyz_blocks_without_fx_and_executes_with_fresh_fx
         .step(
             T0 + 150,
             Some(FxQuote {
-                primary_usd: 0.9999,
-                hedge_usd: 1.0,
-                observed_at_ms: T0 + 150,
                 worst_depeg_bps: Some(35.0),
+                ..FxQuote::new(0.9999, 1.0, T0 + 150)
             }),
             SessionRegime::UsRth,
         )

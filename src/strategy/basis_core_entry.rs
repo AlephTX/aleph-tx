@@ -237,6 +237,37 @@ impl BasisCoreEngine {
         }
         min_pt.zip(max_pt)
     }
+
+    pub(super) fn resolve_no_entry_dir_hold(
+        &mut self,
+        outer_entry_blocked: bool,
+        entry_block_reason: Option<&'static str>,
+        leung_li_hit: bool,
+        funding_blocked: bool,
+        kalman_blocked: bool,
+    ) -> super::BasisCoreAction {
+        self.reset_persist();
+        if outer_entry_blocked
+            && (leung_li_hit || funding_blocked || kalman_blocked)
+            && let Some(reason) = entry_block_reason
+        {
+            return super::BasisCoreAction::Hold { reason };
+        }
+        if leung_li_hit {
+            self.counters.leung_li_blocked += 1;
+        }
+        super::BasisCoreAction::Hold {
+            reason: if leung_li_hit {
+                "leung_li_structural_cap"
+            } else if funding_blocked {
+                "funding_blackout_adverse_carry"
+            } else if kalman_blocked {
+                "kalman_ou_entry_blocked"
+            } else {
+                "below_entry_threshold"
+            },
+        }
+    }
 }
 
 #[cfg(test)]

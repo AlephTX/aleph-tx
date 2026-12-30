@@ -217,6 +217,7 @@ impl PassiveExchange {
                 t0,
                 &clock,
                 &mut on_book,
+                None,
             ),
             async {
                 timeout(READY, first_book.notified())

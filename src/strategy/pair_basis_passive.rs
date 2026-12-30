@@ -116,6 +116,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         effective_exit_bp: f64,
         now_ms: u64,
         sample_now: &impl Fn() -> u64,
+        mut live_fx_sample: Option<&mut super::exec::entry::Sample<'_>>,
+        out_primary_price_scale: &mut Decimal,
+        out_decision_fx: &mut Option<super::FxQuote>,
     ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>, u64)> {
         let initial = self
             .dispatch_leg(
@@ -136,6 +139,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let second_leg = first_leg.other();
         let primary = &self.primary;
         let hedge = &self.hedge;
+        let audit = self.audit().clone();
+        let cfg = &self.cfg;
         let core = &mut self.core;
         let book_order = &mut self.book_order;
         let mut last_supervised: Option<SupervisedSecondBook> = None;
@@ -144,6 +149,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 core, book_order, second_leg, obs_ms, &book,
             );
             last_supervised = Some((book, order, obs_ms));
+        };
+        let primary_is_buy = (first_leg == LegRole::Primary) == first_buy;
+        let mut check_live_fx = |obs_ms: u64| -> Option<Decimal> {
+            if !audit.requires_cross_stablecoin_peg {
+                return Some(*out_primary_price_scale);
+            }
+            let Some(sample_fn) = live_fx_sample.as_deref_mut() else {
+                return Some(*out_primary_price_scale);
+            };
+            let live = sample_fn(&audit);
+            let fx_now = live.now_ms.max(obs_ms);
+            match cfg.resolve_fx(true, live.fx, fx_now) {
+                Ok(fx) if !fx.parity_fallback => {
+                    let sided = fx.for_primary_side(primary_is_buy);
+                    *out_primary_price_scale = sided;
+                    *out_decision_fx = live.fx;
+                    Some(sided)
+                }
+                _ => {
+                    *out_decision_fx = None;
+                    None
+                }
+            }
         };
         let settled = settle_resting_passive_leg1(
             primary,
@@ -163,6 +191,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             now_ms,
             sample_now,
             &mut on_second_book,
+            audit
+                .requires_cross_stablecoin_peg
+                .then_some(&mut check_live_fx as &mut (dyn FnMut(u64) -> Option<Decimal> + Send)),
         )
         .await?;
         // Model the displaced account observation, including the measured
@@ -250,6 +281,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     now_ms: u64,
     sample_now: &impl Fn() -> u64,
     on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
+    live_fx: Option<&mut (dyn FnMut(u64) -> Option<Decimal> + Send)>,
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -278,6 +310,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 now_ms,
                 sample_now,
                 on_second_book,
+                live_fx,
             )
             .await
         }
@@ -296,6 +329,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 now_ms,
                 sample_now,
                 on_second_book,
+                live_fx,
             )
             .await
         }
@@ -406,6 +440,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         now_ms,
         &|| now_ms,
         &mut noop,
+        None,
     )
     .await
 }
@@ -450,17 +485,18 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     now_ms: u64,
     sample_now: &impl Fn() -> u64,
     on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
+    mut live_fx: Option<&mut (dyn FnMut(u64) -> Option<Decimal> + Send)>,
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
     }
-    let scale = if primary_price_scale > Decimal::ZERO {
+    let mut scale = if primary_price_scale > Decimal::ZERO {
         primary_price_scale
     } else {
         Decimal::ONE
     };
     let threshold_bp = exit_bp - cancel_edge_floor_bps;
-    let limit_common = match first_leg {
+    let mut limit_common = match first_leg {
         LegRole::Primary => req.limit_price * scale,
         LegRole::Hedge => req.limit_price,
     };
@@ -500,6 +536,17 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 tracing::info!(wait_ms, elapsed_ms, "pair_basis_passive_reconcile_due");
             }
             break;
+        }
+        if let Some(check_fx) = live_fx.as_deref_mut() {
+            let Some(live_scale) = check_fx(live_now_ms) else {
+                cancel_reason = "alo_fx_untrusted";
+                break;
+            };
+            scale = live_scale;
+            limit_common = match first_leg {
+                LegRole::Primary => req.limit_price * scale,
+                LegRole::Hedge => req.limit_price,
+            };
         }
 
         if has_fast_book {
@@ -567,6 +614,18 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                         )
                         .unwrap_or(u64::MAX);
                         let obs_ms = sample_now().max(now_ms.saturating_add(post_elapsed));
+                        if let Some(check_fx) = live_fx.as_deref_mut() {
+                            let Some(live_scale) = check_fx(obs_ms) else {
+                                on_second_book(obs_ms, book);
+                                cancel_reason = "alo_fx_untrusted";
+                                break;
+                            };
+                            scale = live_scale;
+                            limit_common = match first_leg {
+                                LegRole::Primary => req.limit_price * scale,
+                                LegRole::Hedge => req.limit_price,
+                            };
+                        }
                         let allow = hedge_book_allows_exit(
                             &book,
                             first_leg,

@@ -163,10 +163,13 @@ async fn same_currency_persist_and_zero_persist_and_open_exit_under_missing_fx_r
         );
     }
 
-    // 2. Cross-currency pair with persist_ms=0 enters immediately on valid FX, then exits cleanly under missing FX.
+    // 2. Cross-currency pair with persist_ms=0 enters immediately on valid FX; voluntary normal
+    //    exit before max_hold_ms MUST hold under missing FX (no phantom 1:1 parity exit), while
+    //    mandatory timeout exit under missing FX still executes cleanly to flat.
     let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
     let xyz2 = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
     let cfg = mk_cfg(arcus.clone(), xyz2.clone(), false);
+    let max_hold_ms = cfg.max_hold_ms;
     let p = SimVenuePort::new(arcus, 500.0).unwrap();
     let h = SimVenuePort::new(xyz2, 500.0).unwrap();
     p.set_book(book(T0, "99.98", "100.00"));
@@ -187,13 +190,26 @@ async fn same_currency_persist_and_zero_persist_and_open_exit_under_missing_fx_r
     let exit_at = T0 + 250;
     p.set_book(book(exit_at, "100.15", "100.17"));
     h.set_book(book(exit_at, "100.00", "100.02"));
-    let exit = coord
+    let blocked_voluntary = coord
         .step(exit_at, None, SessionRegime::UsRth)
         .await
         .unwrap();
     assert!(
+        matches!(blocked_voluntary, PairStepOutcome::Hold { ref reason } if reason == "voluntary_exit_fx_untrusted"),
+        "voluntary normal exit must not fire on 1:1 parity fallback: {blocked_voluntary:?}"
+    );
+    assert!(p.position() > Decimal::ZERO && h.position() < Decimal::ZERO);
+
+    let timeout_at = T0 + max_hold_ms;
+    p.set_book(book(timeout_at, "100.15", "100.17"));
+    h.set_book(book(timeout_at, "100.00", "100.02"));
+    let exit = coord
+        .step(timeout_at, None, SessionRegime::UsRth)
+        .await
+        .unwrap();
+    assert!(
         matches!(exit, PairStepOutcome::PairedExecuted { kind: "exit", .. }),
-        "{exit:?}"
+        "mandatory timeout exit must remain unblocked under missing FX: {exit:?}"
     );
     assert_eq!(p.position(), Decimal::ZERO);
     assert_eq!(h.position(), Decimal::ZERO);
@@ -319,7 +335,8 @@ async fn book_fetch_errors_reset_entry_persistence_across_fx_states_and_modes() 
         }
     }
 
-    // Open-position paired exit still succeeds right after a transient book fetch error.
+    // Open-position voluntary exit still succeeds right after a transient book fetch error once
+    // fresh FX is supplied (while holding on missing FX prior to max_hold_ms).
     let arcus = mk_spec(VenueKind::Arcus, "NVDA-USD", 0.0, 2.25, 0);
     let xyz = mk_spec(VenueKind::TradeXyz, "xyz:NVDA", 0.30, 0.90, 0);
     let cfg = mk_cfg(arcus.clone(), xyz.clone(), false);
@@ -349,7 +366,11 @@ async fn book_fetch_errors_reset_entry_persistence_across_fx_states_and_modes() 
     h.set_book(book(T0 + 100, "100.00", "100.02"));
     assert!(matches!(
         coord
-            .step(T0 + 100, None, SessionRegime::UsRth)
+            .step(
+                T0 + 100,
+                Some(FxQuote::new(1.0, 1.0, T0 + 100)),
+                SessionRegime::UsRth
+            )
             .await
             .unwrap(),
         PairStepOutcome::PairedExecuted { kind: "exit", .. }

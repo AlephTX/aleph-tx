@@ -837,10 +837,7 @@ impl BasisSessionBandsConfig {
     }
 }
 
-/// Causal entry-only adverse-selection, freshness, spread, and hedge jump velocity guard.
-///
-/// Strictly enforced ONLY on Priority 2 new entries — Priority 0 unplanned residuals and
-/// Priority 1 paired exits remain permanently exempt so risk reduction is never blocked.
+/// Causal entry-only freshness, spread, and hedge jump velocity guard (P0/P1 exits exempt).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BasisToxicityGuardConfig {
@@ -893,27 +890,24 @@ pub struct BasisMarketContext<'a> {
     pub hedge_rtt_ms: Option<f64>,
     pub realized_vol_bps_per_sqrt_s: Option<f64>,
     pub session_regime_override: Option<SessionRegime>,
-    /// External entry gate that clears entry persistence while leaving risk reductions available.
+    /// External entry gate clearing persistence while leaving risk reductions available.
     pub entry_block_reason: Option<&'static str>,
-    /// External oracle gate (dual-leg divergence, inter-oracle conflict, or invalid oracle clock)
-    /// that clears entry persistence and increments `counters.oracle_blocked_entries`.
+    /// External oracle gate clearing persistence and incrementing `oracle_blocked_entries`.
     pub oracle_entry_block_reason: Option<&'static str>,
-    /// Quote-admission gate (e.g. time regression, same-ms conflict, or duplicate original-receipt
-    /// expiry) that short-circuits new entries and non-timeout refresh checks while preserving
-    /// Priority 0/1 emergency reductions and timeout exits.
+    /// Quote-admission gate blocking entries/non-timeout refresh while keeping risk reductions.
     pub quote_block_reason: Option<&'static str>,
     pub exit_refresh_quotes_ordered: bool,
-    /// True when the hedge quote alone failed order/freshness validation so `hedge_mid_history`
-    /// must not ingest it (primary-only blocks keep valid hedge samples flowing).
+    /// True when the hedge quote alone failed validation so `hedge_mid_history` skips it.
     pub hedge_quote_blocked: bool,
     /// Candidate original receipt times for post-trade refresh and entry toxicity-age checks.
     pub primary_entry_receipt_ms: Option<u64>,
     pub hedge_entry_receipt_ms: Option<u64>,
     /// Conservative retained hedge valuation floor (`> hedge.mid_px_upper()`) for entry clip sizing.
     pub hedge_valuation_floor_px: Option<Decimal>,
-    /// True when cross-stablecoin FX scaling failed and degraded to `1:1` solely for native-price
-    /// Priority 0 emergency reduction; Priority 1/2 paired-basis logic must never execute on it.
+    /// True on 1:1 corrupt-FX fallback solely for P0 emergency reduction (blocks P1/P2).
     pub corrupt_fx_fallback: bool,
+    /// True on 1:1 FX parity fallback: blocks voluntary exits while keeping P0/timeout/forced exits.
+    pub block_voluntary_exit: bool,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1635,7 +1629,8 @@ impl BasisCoreEngine {
                     reason: "forced_exit_awaiting_refresh",
                 };
             }
-            if timed_out || forced_residual_exit || (close_edge_bp >= eff_exit_bp && refresh_ok) {
+            let voluntary_ready = close_edge_bp >= eff_exit_bp && refresh_ok;
+            if timed_out || forced_residual_exit || (!ctx.block_voluntary_exit && voluntary_ready) {
                 self.reset_persist();
                 let direction_primary_buy = pos_sign < 0;
                 let p_touch = if direction_primary_buy {
@@ -1707,6 +1702,11 @@ impl BasisCoreEngine {
                     primary_limit_px,
                     hedge_limit_px,
                     timed_out: timed_out || forced_residual_exit,
+                };
+            } else if ctx.block_voluntary_exit && voluntary_ready {
+                self.reset_persist();
+                return BasisCoreAction::Hold {
+                    reason: "voluntary_exit_fx_untrusted",
                 };
             }
         }
@@ -1964,21 +1964,13 @@ impl BasisCoreEngine {
         }
 
         if best_dir == 0 {
-            if leung_li_hit {
-                self.counters.leung_li_blocked += 1;
-            }
-            self.reset_persist();
-            return BasisCoreAction::Hold {
-                reason: if leung_li_hit {
-                    "leung_li_structural_cap"
-                } else if funding_blocked {
-                    "funding_blackout_adverse_carry"
-                } else if kalman_blocked {
-                    "kalman_ou_entry_blocked"
-                } else {
-                    "below_entry_threshold"
-                },
-            };
+            return self.resolve_no_entry_dir_hold(
+                outer_entry_blocked,
+                ctx.entry_block_reason,
+                leung_li_hit,
+                funding_blocked,
+                kalman_blocked,
+            );
         }
 
         if let Err(reason) =
