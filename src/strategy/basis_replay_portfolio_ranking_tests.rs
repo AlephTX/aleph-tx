@@ -147,6 +147,8 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
         }),
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        allow_remaining_headroom_downsizing: false,
+        venue_risk_caps: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "DEEP_A".into(),
@@ -645,6 +647,7 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
         Some(100.0),
         ReplayCompetitorState::flat(&cfg_lad, 1_050),
         None,
+        false,
     )
     .unwrap();
     let long_state = ReplayCompetitorState {
@@ -661,6 +664,7 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
         Some(100.0),
         long_state,
         None,
+        false,
     )
     .unwrap();
     assert!(lad_sc.net_edge_bp + 3.0 < flat_sc.net_edge_bp);
@@ -674,6 +678,7 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
             Some(100.0),
             long_state,
             None,
+            false,
         )
         .is_none()
     );

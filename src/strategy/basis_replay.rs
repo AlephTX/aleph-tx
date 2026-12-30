@@ -1491,12 +1491,23 @@ fn splitmix64_next(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PortfolioEntryCandidate {
+#[derive(Clone, Copy)]
+struct PortfolioEntryCandidate<'a> {
     candidate_usd: f64,
+    conservative_usd: f64,
+    min_executable_usd: Option<f64>,
     raw_edge_bp: f64,
     req_edge_bp: f64,
     vwap_net_edge_bp: Option<f64>,
+    regime: SessionRegime,
+    direction_primary_buy: bool,
+    qty: Decimal,
+    primary_limit_px: Decimal,
+    hedge_limit_px: Decimal,
+    extra_px_floor: Option<Decimal>,
+    passive_primary_limit_px: Option<Decimal>,
+    primary_book: &'a NormalizedLegBook,
+    hedge_book: &'a NormalizedLegBook,
 }
 
 #[derive(Clone, Copy)]
@@ -1566,6 +1577,7 @@ struct ReplayRunner<'a> {
     oracle_blocked_ticks: u64,
     rate_limit_blocked_entries: u64,
     portfolio_notional_blocked_entries: u64,
+    portfolio_downsized_entries: u64,
     latency_blocked_entries: u64,
     delayed_order_misses: u64,
     single_leg_orphans: u64,
@@ -1682,6 +1694,7 @@ impl<'a> ReplayRunner<'a> {
             oracle_blocked_ticks: 0,
             rate_limit_blocked_entries: 0,
             portfolio_notional_blocked_entries: 0,
+            portfolio_downsized_entries: 0,
             latency_blocked_entries: 0,
             delayed_order_misses: 0,
             single_leg_orphans: 0,
@@ -2815,7 +2828,11 @@ impl<'a> ReplayRunner<'a> {
         &mut self,
         frame: &BasisReplayFrame,
         inp: EntryActionInput<'_>,
-        portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
+        portfolio_entry_allow: Option<
+            &dyn Fn(
+                PortfolioEntryCandidate<'_>,
+            ) -> crate::strategy::sequential_basis::PortfolioEntryGateDecision,
+        >,
     ) -> Result<bool> {
         let EntryActionInput {
             in_warmup,
@@ -2849,7 +2866,7 @@ impl<'a> ReplayRunner<'a> {
             return Ok(false);
         }
 
-        let qty = if let Some(ext) = self.cfg.track02_extensions {
+        let mut qty = if let Some(ext) = self.cfg.track02_extensions {
             match same_kernel_portfolio::apply_legacy_l2_depth_clip(
                 same_kernel_portfolio::LegacyL2DepthClipInput {
                     ext,
@@ -2903,27 +2920,27 @@ impl<'a> ReplayRunner<'a> {
             }
         }
 
+        let mut portfolio_downsized = false;
         if let Some(allow_fn) = portfolio_entry_allow {
-            let vwap_raw =
-                crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                    vis_p,
-                    vis_h,
-                    direction_primary_buy,
-                    primary_limit_px,
-                    hedge_limit_px,
-                    qty,
-                );
-            if !allow_fn(same_kernel_portfolio::make_entry_candidate(
-                self.cfg,
-                frame.regime,
+            match self.apply_portfolio_entry_gate(
+                allow_fn,
+                frame,
+                vis_p,
+                vis_h,
+                direction_primary_buy,
+                &mut qty,
+                primary_limit_px,
+                hedge_limit_px,
                 candidate_usd,
                 raw_edge_bp,
                 req_edge_bp,
-                vwap_raw,
-            )) {
-                self.portfolio_notional_blocked_entries += 1;
-                self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
-                return Ok(false);
+            ) {
+                Ok(downsized) => portfolio_downsized = downsized,
+                Err(()) => {
+                    self.portfolio_notional_blocked_entries += 1;
+                    self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+                    return Ok(false);
+                }
             }
         }
 
@@ -2952,6 +2969,9 @@ impl<'a> ReplayRunner<'a> {
 
         let p_delay = self.effective_order_delay_ms(PairedLeg::Primary);
         let h_delay = self.effective_order_delay_ms(PairedLeg::Hedge);
+        if portfolio_downsized {
+            self.portfolio_downsized_entries += 1;
+        }
         self.entry_cycle = ActiveEntryCycle {
             active: true,
             ..ActiveEntryCycle::default()
@@ -3354,45 +3374,6 @@ impl<'a> ReplaySession<'a> {
             + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm
     }
 
-    /// Filled gross notional plus worst-case in-flight entry and un-acked cancel-entry notional.
-    #[inline]
-    fn current_reserved_gross_notional_usd(&self) -> f64 {
-        let p_scale = self.runner.primary_mtm_scale().to_f64().unwrap_or(1.0);
-        let scale_px = |leg: PairedLeg, limit: Decimal| {
-            limit.to_f64().map_or(
-                match leg {
-                    PairedLeg::Primary => self.last_pm,
-                    PairedLeg::Hedge => self.last_hm,
-                },
-                |raw| match leg {
-                    PairedLeg::Primary => raw * p_scale,
-                    PairedLeg::Hedge => raw,
-                },
-            )
-        };
-        let mut total = self.current_gross_notional_usd();
-        for pend in &self.runner.pending_legs {
-            if !pend.is_entry {
-                continue;
-            }
-            let q = pend.qty.to_f64().unwrap_or(0.0);
-            total += q * scale_px(pend.leg, pend.limit_price);
-            if !pend.is_sequential_leg2
-                && let Some(tpl2) = self.runner.seq_pending_leg2
-                && tpl2.is_entry
-            {
-                total += q * scale_px(tpl2.leg, tpl2.limit_price);
-            }
-        }
-        for pc in &self.runner.pending_cancels {
-            if !pc.was_entry {
-                continue;
-            }
-            total += pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price);
-        }
-        total
-    }
-
     /// Entry-cost filled gross notional (`|inv_primary|*primary_cost + |inv_hedge|*hedge_cost`)
     /// plus worst-case in-flight entry and un-acked cancel-entry notional (MTM-drift-invariant).
     #[inline]
@@ -3444,7 +3425,11 @@ impl<'a> ReplaySession<'a> {
     fn step_frame(
         &mut self,
         frame: &BasisReplayFrame,
-        portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
+        portfolio_entry_allow: Option<
+            &dyn Fn(
+                PortfolioEntryCandidate<'_>,
+            ) -> crate::strategy::sequential_basis::PortfolioEntryGateDecision,
+        >,
     ) -> Result<bool> {
         let idx = self.frame_count;
         self.frame_count += 1;
@@ -3880,8 +3865,16 @@ impl<'a> ReplaySession<'a> {
         Ok(entry_admitted)
     }
 
-    fn finalize(mut self) -> Result<(BasisReplayReport, u64)> {
-        let portfolio_blocked = self.runner.portfolio_notional_blocked_entries;
+    fn finalize(
+        mut self,
+    ) -> Result<(
+        BasisReplayReport,
+        same_kernel_portfolio::PortfolioSymbolFinishStats,
+    )> {
+        let finish_stats = same_kernel_portfolio::PortfolioSymbolFinishStats {
+            portfolio_notional_blocked_entries: self.runner.portfolio_notional_blocked_entries,
+            portfolio_downsized_entries: self.runner.portfolio_downsized_entries,
+        };
         let report = build_basis_replay_report(FinalizeReportInput {
             cfg: self.cfg,
             frame_count: self.frame_count,
@@ -3937,7 +3930,7 @@ impl<'a> ReplaySession<'a> {
             fx_blocked_entries: self.runner.fx_blocked_entries,
             primary_terminal_fx: self.runner.current_valuation_fx_scales,
         })?;
-        Ok((report, portfolio_blocked))
+        Ok((report, finish_stats))
     }
 }
 
@@ -4341,6 +4334,12 @@ pub struct PortfolioReplayManifest {
     /// Optional preregistered cumulative trial floor shared with `aleph-sealed-eval`.
     #[serde(default)]
     pub min_m_cum_trials: Option<u64>,
+    /// Opt-in remaining-headroom & partial-allocator clip downsizing matching live M16B (default `false`).
+    #[serde(default)]
+    pub allow_remaining_headroom_downsizing: bool,
+    /// Optional opt-in per-venue leverage & margin-utilization risk caps (default `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_risk_caps: Option<ReplayPortfolioVenueCapsConfig>,
     pub entries: Vec<PortfolioSymbolSpec>,
 }
 
@@ -4373,6 +4372,9 @@ impl PortfolioReplayManifest {
         }
         if let Some(qp) = &self.quota_priority {
             qp.validate()?;
+        }
+        if let Some(vc) = &self.venue_risk_caps {
+            vc.validate()?;
         }
         if let Some(m) = self.min_m_cum_trials {
             ensure!(m > 0, "min_m_cum_trials must be > 0");
@@ -5166,6 +5168,9 @@ mod same_kernel_orders;
 use same_kernel_orders::effective_core_with_roundtrip_fee_gate;
 #[path = "basis_replay_portfolio.rs"]
 mod portfolio;
+#[path = "basis_replay_venue_caps.rs"]
+mod venue_caps;
+pub use venue_caps::{ReplayPortfolioVenueCapsConfig, ReplayVenueRiskCap};
 #[path = "basis_replay_same_kernel_helpers.rs"]
 mod same_kernel_helpers;
 #[path = "basis_replay_same_kernel_passive.rs"]

@@ -1017,8 +1017,6 @@ fn build_portfolio_parity_fixture(
             off_hours_imr_multiplier: 1.5,
             max_single_symbol_quota_share: 0.80,
         }),
-        evaluator_sha256: None,
-        min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "SYMA".into(),
@@ -1037,6 +1035,7 @@ fn build_portfolio_parity_fixture(
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
     std::fs::write(
         &manifest_path,
@@ -1618,22 +1617,14 @@ fn portfolio_same_kernel_wires_realized_funding_into_drawdown_and_settlement_cur
     std::fs::write(&tape_path, format!("{f1}\n{f2}\n")).unwrap();
     let manifest_path = dir.join("manifest.json");
     let manifest = PortfolioReplayManifest {
-        shared_hedge_budget: None,
-        portfolio_max_gross_notional_usd: None,
-        synthetic_rate_limit_bursts: Vec::new(),
-        quota_priority: None,
-        track02_allocator: None,
-        evaluator_sha256: None,
-        min_m_cum_trials: None,
         entries: vec![PortfolioSymbolSpec {
             symbol: "ETH".into(),
             venue_pair: "entropy-lighter".into(),
             config_path: std::path::PathBuf::from("cfg.json"),
             tape_path: std::path::PathBuf::from("tape.ndjson"),
-            max_notional_usd_override: None,
-            clip_usd_override: None,
-            base_imr_fraction: None,
+            ..Default::default()
         }],
+        ..Default::default()
     };
     std::fs::write(
         &manifest_path,

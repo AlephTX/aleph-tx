@@ -199,36 +199,30 @@ fn portfolio_allocator_ranks_competitors_using_delayed_books_in_both_kernels() {
 
     let manifest = PortfolioReplayManifest {
         portfolio_max_gross_notional_usd: Some(250.0),
-        shared_hedge_budget: None,
-        quota_priority: None,
-        synthetic_rate_limit_bursts: Vec::new(),
         track02_allocator: Some(EdgePerQuotaConfig {
             min_net_edge_bps: 1.0,
             off_hours_imr_multiplier: 1.0,
             max_single_symbol_quota_share: 0.45,
         }),
-        evaluator_sha256: None,
-        min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "SYM_A".to_owned(),
                 venue_pair: "entropy_x_lighter".to_owned(),
                 config_path: PathBuf::from("a.json"),
                 tape_path: PathBuf::from("a.ndjson"),
-                max_notional_usd_override: None,
-                clip_usd_override: None,
                 base_imr_fraction: Some(0.20),
+                ..Default::default()
             },
             PortfolioSymbolSpec {
                 symbol: "SYM_B".to_owned(),
                 venue_pair: "entropy_x_lighter".to_owned(),
                 config_path: PathBuf::from("b.json"),
                 tape_path: PathBuf::from("b.ndjson"),
-                max_notional_usd_override: None,
-                clip_usd_override: None,
                 base_imr_fraction: Some(0.20),
+                ..Default::default()
             },
         ],
+        ..Default::default()
     };
 
     // SYM_B sees +8bp delayed at t=1000, raw jumps to +50bp at t=1010 (visible at t=1060).
@@ -278,21 +272,14 @@ fn same_kernel_ioc_single_shot_does_not_rematch_while_alo_keeps_cancel_in_flight
     port_cfg.core.max_order_usd = 50.0;
     let manifest = PortfolioReplayManifest {
         portfolio_max_gross_notional_usd: Some(250.0),
-        shared_hedge_budget: None,
-        quota_priority: None,
-        synthetic_rate_limit_bursts: Vec::new(),
-        track02_allocator: None,
-        evaluator_sha256: None,
-        min_m_cum_trials: None,
         entries: vec![PortfolioSymbolSpec {
             symbol: "SYM_IOC".to_owned(),
             venue_pair: "entropy_x_lighter".to_owned(),
             config_path: PathBuf::from("ioc.json"),
             tape_path: PathBuf::from("ioc.ndjson"),
-            max_notional_usd_override: None,
-            clip_usd_override: None,
-            base_imr_fraction: None,
+            ..Default::default()
         }],
+        ..Default::default()
     };
     let port_rep =
         run_same_kernel_portfolio_basis_replay(&manifest, &[port_cfg], vec![frames.clone()])

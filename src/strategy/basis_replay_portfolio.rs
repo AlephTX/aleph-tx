@@ -1,10 +1,12 @@
 //! Chronological portfolio clock, venue budgets and capital shared by both replay engines.
 
 use super::*;
+use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 
 pub(super) struct Metrics {
     gross: f64,
-    reserved: f64,
+    reserved_primary: f64,
+    reserved_hedge: f64,
     entry_reserved: f64,
     equity: f64,
 }
@@ -39,10 +41,15 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn advance(
         &mut self,
         frame: &BasisReplayFrame,
-        gate: &dyn Fn(PortfolioEntryCandidate) -> bool,
+        gate: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
     ) -> Result<()>;
     fn metrics(&self) -> Metrics;
-    fn finish(self) -> Result<(BasisReplayReport, u64)>;
+    fn finish(
+        self,
+    ) -> Result<(
+        BasisReplayReport,
+        same_kernel_portfolio::PortfolioSymbolFinishStats,
+    )>;
 }
 
 impl<'a> PortfolioKernel<'a> for ReplaySession<'a> {
@@ -74,20 +81,27 @@ impl<'a> PortfolioKernel<'a> for ReplaySession<'a> {
     fn advance(
         &mut self,
         frame: &BasisReplayFrame,
-        gate: &dyn Fn(PortfolioEntryCandidate) -> bool,
+        gate: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
     ) -> Result<()> {
         self.step_frame(frame, Some(gate))?;
         Ok(())
     }
     fn metrics(&self) -> Metrics {
+        let (reserved_primary, reserved_hedge) = self.current_reserved_notional_by_leg();
         Metrics {
             gross: self.current_gross_notional_usd(),
-            reserved: self.current_reserved_gross_notional_usd(),
+            reserved_primary,
+            reserved_hedge,
             entry_reserved: self.current_entry_reserved_gross_notional_usd(),
             equity: self.current_mid_equity_delta_usd(),
         }
     }
-    fn finish(self) -> Result<(BasisReplayReport, u64)> {
+    fn finish(
+        self,
+    ) -> Result<(
+        BasisReplayReport,
+        same_kernel_portfolio::PortfolioSymbolFinishStats,
+    )> {
         self.finalize()
     }
 }
@@ -121,19 +135,26 @@ impl<'a> PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     fn advance(
         &mut self,
         frame: &BasisReplayFrame,
-        gate: &dyn Fn(PortfolioEntryCandidate) -> bool,
+        gate: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
     ) -> Result<()> {
         self.step_frame_with_gate(frame, Some(gate))
     }
     fn metrics(&self) -> Metrics {
+        let (reserved_primary, reserved_hedge) = self.current_reserved_notional_by_leg();
         Metrics {
             gross: self.current_gross_notional_usd(),
-            reserved: self.current_reserved_gross_notional_usd(),
+            reserved_primary,
+            reserved_hedge,
             entry_reserved: self.current_entry_reserved_gross_notional_usd(),
             equity: self.current_mid_equity_delta_usd(),
         }
     }
-    fn finish(self) -> Result<(BasisReplayReport, u64)> {
+    fn finish(
+        self,
+    ) -> Result<(
+        BasisReplayReport,
+        same_kernel_portfolio::PortfolioSymbolFinishStats,
+    )> {
         self.finalize_with_portfolio_stats()
     }
 }
@@ -190,6 +211,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut scheduled = scheduled.into_iter().peekable();
     let mut sym_gross = vec![0.0_f64; n];
     let mut sym_reserved_gross = vec![0.0_f64; n];
+    let mut sym_reserved_primary = vec![0.0_f64; n];
+    let mut sym_reserved_hedge = vec![0.0_f64; n];
     let mut sym_entry_reserved_gross = vec![0.0_f64; n];
     let mut sym_eq_delta = vec![0.0_f64; n];
     let mut portfolio_gross = 0.0_f64;
@@ -208,6 +231,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut allocator_state = manifest
         .track02_allocator
         .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
+    let venue_caps_rt = venue_caps::VenueCapsRuntime::new(manifest, configs);
     let sym_imrs: Vec<f64> = manifest
         .entries
         .iter()
@@ -215,6 +239,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         .collect();
     let total_capital_usd: f64 = configs.iter().map(|c| c.initial_capital_usd).sum();
     let allocator_blocked_entries = Cell::new(0_u64);
+    let venue_cap_blocked_entries = Cell::new(0_u64);
 
     while let Some(Reverse((_, sym_idx))) = heap.pop() {
         let frame = current_frames[sym_idx]
@@ -231,12 +256,19 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         };
         sym_off_hours[sym_idx] =
             eff_regime_for(sym_idx, sym_last_regime[sym_idx]) != SessionRegime::UsRth;
+        if allocator_state.is_some() || venue_caps_rt.is_some() {
+            for i in 0..n {
+                if i != sym_idx {
+                    sym_off_hours[i] =
+                        eff_regime_for(i, sym_last_regime[i]) != SessionRegime::UsRth;
+                }
+            }
+        }
         if let Some((_, observed_books)) = &mut allocator_state {
             for (i, sess) in sessions.iter_mut().enumerate() {
                 if i == sym_idx {
                     continue;
                 }
-                sym_off_hours[i] = eff_regime_for(i, sym_last_regime[i]) != SessionRegime::UsRth;
                 if let Some((vp, vh)) = sess.visible_books(frame.now_ms) {
                     observed_books[i] = Some((vp, vh));
                 }
@@ -293,6 +325,9 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 Vec::new()
             };
 
+        let venue_caps_view = venue_caps_rt
+            .as_ref()
+            .map(|rt| rt.view(&sym_reserved_primary, &sym_reserved_hedge, &sym_off_hours));
         let gate_ctx = same_kernel_portfolio::PortfolioGateContext {
             manifest,
             configs,
@@ -309,6 +344,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             competitor_states: &competitor_states,
             observed_fx: &observed_fx,
             allocator_blocked_entries: &allocator_blocked_entries,
+            venue_caps: venue_caps_view,
+            venue_cap_blocked_entries: &venue_cap_blocked_entries,
         };
         sessions[sym_idx].advance(&frame, &|cand| {
             same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand)
@@ -316,10 +353,14 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
 
         let Metrics {
             gross: new_gross,
-            reserved: new_reserved,
+            reserved_primary: new_res_p,
+            reserved_hedge: new_res_h,
             entry_reserved: new_entry_reserved,
             equity: new_eq,
         } = sessions[sym_idx].metrics();
+        let new_reserved = new_res_p + new_res_h;
+        sym_reserved_primary[sym_idx] = new_res_p;
+        sym_reserved_hedge[sym_idx] = new_res_h;
         portfolio_gross = (portfolio_gross - sym_gross[sym_idx] + new_gross).max(0.0);
         sym_gross[sym_idx] = new_gross;
         peak_portfolio_gross_notional_usd = peak_portfolio_gross_notional_usd.max(portfolio_gross);
@@ -359,19 +400,20 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         }
     }
 
-    let mut reports_and_blocked = Vec::with_capacity(n);
+    let mut reports_and_stats = Vec::with_capacity(n);
     for session in sessions {
-        reports_and_blocked.push(session.finish()?);
+        reports_and_stats.push(session.finish()?);
     }
     Ok(same_kernel_portfolio::finalize_portfolio_report(
         manifest,
-        reports_and_blocked,
+        reports_and_stats,
         peak_portfolio_gross_notional_usd,
         peak_portfolio_reserved_gross_notional_usd,
         peak_portfolio_entry_reserved_gross_notional_usd,
         mtm_drift_above_cap_events,
         max_portfolio_drawdown_usd,
         allocator_blocked_entries.get(),
+        venue_cap_blocked_entries.get(),
     ))
 }
 
@@ -419,7 +461,7 @@ mod tests {
         fn advance(
             &mut self,
             frame: &BasisReplayFrame,
-            gate: &dyn Fn(PortfolioEntryCandidate) -> bool,
+            gate: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
         ) -> Result<()> {
             self.saw_frames = true;
             self.inner.advance(frame, gate)
@@ -427,13 +469,21 @@ mod tests {
         fn metrics(&self) -> Metrics {
             self.inner.metrics()
         }
-        fn finish(self) -> Result<(BasisReplayReport, u64)> {
+        fn finish(
+            self,
+        ) -> Result<(
+            BasisReplayReport,
+            same_kernel_portfolio::PortfolioSymbolFinishStats,
+        )> {
             if self.saw_frames {
                 self.inner.finish()
             } else {
                 let dummy = flat_frame(self.cfg.window.warmup_start_ms);
                 let rep = run_continuous_basis_replay(self.cfg, &[dummy])?;
-                Ok((rep, 0))
+                Ok((
+                    rep,
+                    same_kernel_portfolio::PortfolioSymbolFinishStats::default(),
+                ))
             }
         }
     }

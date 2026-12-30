@@ -12,24 +12,29 @@ use crate::strategy::basis_core::exit_sizing::l2::{
     book_l2_order_valid, pair_crossing_vwap_edge_bps,
 };
 use crate::strategy::basis_core::{
-    BasisCoreConfig, NormalizedLegBook, plan_arb, quantize_shared_step_qty, session_regime_at,
+    BasisCoreConfig, BasisLegConstraints, NormalizedLegBook, plan_arb, quantize_shared_step_qty,
+    session_regime_at,
 };
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::{
     FxScaleTriple, protective_unwind_price, scale_book_prices_sided,
 };
+use crate::strategy::sequential_basis::SequentialPortfolioEntryCand;
 use crate::strategy::track02_allocator::{DepthLevel, cap_paired_clip_notional};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct ReplayCompetitorScore {
+pub(in crate::strategy::basis_replay) struct ReplayCompetitorScore {
     /// Executable L2 crossing-VWAP net entry edge (bps, after roundtrip fees, spread surcharge,
     /// and laddering penalty).
-    pub(super) net_edge_bp: f64,
-    /// Natural atomic one-side clip notional (`plan_qty * max(p_lim, h_lim)`), matching
-    /// `PortfolioEntryCandidate::candidate_usd`.
-    pub(super) executable_notional_usd: f64,
+    pub(in crate::strategy::basis_replay) net_edge_bp: f64,
+    /// Natural (or headroom-capped when downsizing is enabled) one-side clip notional (USD).
+    pub(in crate::strategy::basis_replay) executable_notional_usd: f64,
+    /// Minimum executable one-side clip notional (USD) for `EdgePerQuotaAllocator`: equals
+    /// `executable_notional_usd` in legacy atomic mode, or the shared-grid venue minimum in
+    /// remaining-headroom downsizing mode.
+    pub(in crate::strategy::basis_replay) min_executable_notional_usd: f64,
 }
 
 /// Read-only execution/inventory snapshot of an eligible sibling replay symbol at `now_ms`.
@@ -78,16 +83,14 @@ pub(in crate::strategy::basis_replay) fn same_kernel_regime(
     }
 }
 
-/// Build an active [`PortfolioEntryCandidate`] using the post-clip executable L2 crossing-VWAP
-/// net edge aligned with the active `session_bands` hurdle and `max_entry_bp` cap.
-pub(in crate::strategy::basis_replay) fn make_entry_candidate(
+/// Convert a raw crossing-VWAP edge (bps) into a net entry edge aligned with the active
+/// `session_bands` hurdle and `max_entry_bp` cap.
+pub(in crate::strategy::basis_replay) fn vwap_net_edge_for_regime(
     cfg: &BasisReplayConfig,
     regime: SessionRegime,
-    candidate_usd: f64,
-    raw_edge_bp: f64,
     req_edge_bp: f64,
     vwap_raw_edge_bp: Option<f64>,
-) -> PortfolioEntryCandidate {
+) -> Option<f64> {
     let (eff_entry_bp, eff_max_entry_bp) = match cfg.core.session_bands {
         Some(bands) if bands.enabled => {
             let b = bands.active_band(regime);
@@ -95,7 +98,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate(
         }
         _ => (cfg.core.entry_bp, cfg.core.max_entry_bp),
     };
-    let vwap_net_edge_bp = vwap_raw_edge_bp.and_then(|vwap| {
+    vwap_raw_edge_bp.and_then(|vwap| {
         (vwap.is_finite()
             && req_edge_bp.is_finite()
             && eff_entry_bp.is_finite()
@@ -104,12 +107,91 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate(
             && vwap <= eff_max_entry_bp)
             .then(|| (vwap - req_edge_bp + eff_entry_bp).max(0.0))
             .filter(|net| net.is_finite())
-    });
+    })
+}
+
+/// Build an active [`PortfolioEntryCandidate`] from a borrowed [`SequentialPortfolioEntryCand`].
+pub(in crate::strategy::basis_replay) fn make_entry_candidate_from_seq<'a>(
+    cfg: &BasisReplayConfig,
+    regime: SessionRegime,
+    seq: SequentialPortfolioEntryCand<'a>,
+) -> PortfolioEntryCandidate<'a> {
+    let vwap_net_edge_bp =
+        vwap_net_edge_for_regime(cfg, regime, seq.req_edge_bp, seq.vwap_raw_edge_bp);
+    PortfolioEntryCandidate {
+        candidate_usd: seq.candidate_usd,
+        conservative_usd: seq.conservative_usd,
+        min_executable_usd: seq.min_executable_usd,
+        raw_edge_bp: seq.raw_edge_bp,
+        req_edge_bp: seq.req_edge_bp,
+        vwap_net_edge_bp,
+        regime,
+        direction_primary_buy: seq.direction_primary_buy,
+        qty: seq.qty,
+        primary_limit_px: seq.primary_limit_px,
+        hedge_limit_px: seq.hedge_limit_px,
+        extra_px_floor: seq.extra_px_floor,
+        passive_primary_limit_px: seq.passive_primary_limit_px,
+        primary_book: seq.primary_book,
+        hedge_book: seq.hedge_book,
+    }
+}
+
+/// Build an active [`PortfolioEntryCandidate`] for legacy `ReplayRunner::handle_entry_action`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::strategy::basis_replay) fn make_entry_candidate<'a>(
+    cfg: &BasisReplayConfig,
+    regime: SessionRegime,
+    candidate_usd: f64,
+    raw_edge_bp: f64,
+    req_edge_bp: f64,
+    vwap_raw_edge_bp: Option<f64>,
+    direction_primary_buy: bool,
+    qty: Decimal,
+    primary_limit_px: Decimal,
+    hedge_limit_px: Decimal,
+    primary_book: &'a NormalizedLegBook,
+    hedge_book: &'a NormalizedLegBook,
+) -> PortfolioEntryCandidate<'a> {
+    let cap_px = BasisLegConstraints::paired_entry_cap_px(
+        primary_book,
+        hedge_book,
+        direction_primary_buy,
+        primary_limit_px,
+        hedge_limit_px,
+        None,
+    );
+    let conservative_usd = qty
+        .checked_mul(cap_px)
+        .and_then(|v| v.to_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(f64::MAX);
+    let min_executable_usd = cfg.constraints.min_executable_paired_entry_notional_usd(
+        primary_book,
+        hedge_book,
+        direction_primary_buy,
+        primary_limit_px,
+        hedge_limit_px,
+        None,
+        None,
+    );
+    let vwap_net_edge_bp = vwap_net_edge_for_regime(cfg, regime, req_edge_bp, vwap_raw_edge_bp);
     PortfolioEntryCandidate {
         candidate_usd,
+        conservative_usd,
+        min_executable_usd,
         raw_edge_bp,
         req_edge_bp,
         vwap_net_edge_bp,
+        regime,
+        direction_primary_buy,
+        qty,
+        primary_limit_px,
+        hedge_limit_px,
+        extra_px_floor: None,
+        passive_primary_limit_px: None,
+        primary_book,
+        hedge_book,
     }
 }
 
@@ -163,6 +245,7 @@ pub(super) fn score_visible_replay_competitor(
         port_remaining_one_side_usd,
         ReplayCompetitorState::flat(cfg, now_ms),
         None,
+        false,
     )
 }
 
@@ -186,13 +269,14 @@ pub(super) fn score_visible_replay_competitor_with_fx(
         port_remaining_one_side_usd,
         ReplayCompetitorState::flat(cfg, now_ms),
         fx_scales,
+        false,
     )
 }
 
-/// Score an eligible sibling replay symbol with its read-only [`ReplayCompetitorState`] and
-/// optional sided cross-stablecoin [`FxScaleTriple`].
+/// Score an eligible sibling replay symbol with its read-only [`ReplayCompetitorState`],
+/// optional sided cross-stablecoin [`FxScaleTriple`], and remaining-headroom downsizing mode.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn score_visible_replay_competitor_with_state(
+pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_state(
     cfg: &BasisReplayConfig,
     now_ms: u64,
     vis_p: &NormalizedLegBook,
@@ -201,6 +285,7 @@ pub(super) fn score_visible_replay_competitor_with_state(
     port_remaining_one_side_usd: Option<f64>,
     state: ReplayCompetitorState,
     fx_scales: Option<FxScaleTriple>,
+    allow_downsizing: bool,
 ) -> Option<ReplayCompetitorScore> {
     if now_ms < cfg.window.eval_start_ms
         || now_ms > cfg.window.eval_end_ms
@@ -329,11 +414,18 @@ pub(super) fn score_visible_replay_competitor_with_state(
         .max(0.0)
         .min(remaining_pos_usd.max(0.0));
     let eff_clip_usd = (effective_core.clip_usd * state.brake_scale).min(remaining_pos_usd);
-    let cap_limit_usd = eff_clip_usd.min(effective_core.max_order_usd).min(sym_rem);
-    if cap_limit_usd < min_entry_usd {
+    let mut cap_limit_usd = eff_clip_usd.min(effective_core.max_order_usd).min(sym_rem);
+    if allow_downsizing && let Some(ext_rem) = port_remaining_one_side_usd {
+        cap_limit_usd = cap_limit_usd.min(ext_rem);
+    }
+    if cap_limit_usd + 1e-6 < min_entry_usd {
         return None;
     }
-    let cap_usd = decimal_from_pos_f64(cap_limit_usd)?;
+    let cap_usd = decimal_from_pos_f64(if allow_downsizing {
+        cap_limit_usd + 1e-6
+    } else {
+        cap_limit_usd
+    })?;
     let p_step = cfg.constraints.primary_step_size;
     let h_step = cfg.constraints.hedge_step_size;
 
@@ -357,14 +449,19 @@ pub(super) fn score_visible_replay_competitor_with_state(
         let Ok(h_lim) = protective_unwind_price(vis_h, !dir_buy, eff_slippage_bps) else {
             continue;
         };
-        let (p_touch, h_touch) = if dir_buy {
-            (eval_p.ask_px, vis_h.bid_px)
+        let cap_px = if allow_downsizing {
+            BasisLegConstraints::paired_entry_cap_px(&eval_p, vis_h, dir_buy, p_lim, h_lim, None)
         } else {
-            (eval_p.bid_px, vis_h.ask_px)
+            let (p_touch, h_touch) = if dir_buy {
+                (eval_p.ask_px, vis_h.bid_px)
+            } else {
+                (eval_p.bid_px, vis_h.ask_px)
+            };
+            p_touch
+                .max(p_lim)
+                .max(h_touch.max(h_lim).max(vis_h.mid_px_upper()))
         };
-        let p_bound = p_touch.max(p_lim);
-        let h_bound = h_touch.max(h_lim).max(vis_h.mid_px_upper());
-        let Some(raw_cap_qty) = cap_usd.checked_div(p_bound.max(h_bound)) else {
+        let Some(raw_cap_qty) = cap_usd.checked_div(cap_px) else {
             continue;
         };
         let Ok(cap_qty) = quantize_shared_step_qty(raw_cap_qty, p_step, h_step) else {
@@ -424,7 +521,14 @@ pub(super) fn score_visible_replay_competitor_with_state(
         {
             continue;
         }
-        let exec_notional_usd = plan_qty.to_f64().unwrap_or(0.0) * ref_px;
+        let exec_notional_usd = if allow_downsizing {
+            plan_qty
+                .checked_mul(cap_px)
+                .and_then(|v| v.to_f64())
+                .unwrap_or(0.0)
+        } else {
+            plan_qty.to_f64().unwrap_or(0.0) * ref_px
+        };
         if !exec_notional_usd.is_finite() || exec_notional_usd <= 0.0 {
             continue;
         }
@@ -433,6 +537,16 @@ pub(super) fn score_visible_replay_competitor_with_state(
         {
             continue;
         }
+        let min_executable_notional_usd = if allow_downsizing {
+            let Some(min_u) = cfg.constraints.min_executable_paired_entry_notional_usd(
+                &eval_p, vis_h, dir_buy, p_lim, h_lim, None, None,
+            ) else {
+                continue;
+            };
+            min_u.min(exec_notional_usd)
+        } else {
+            exec_notional_usd
+        };
         let Some(vwap_raw) =
             pair_crossing_vwap_edge_bps(&eval_p, vis_h, dir_buy, p_lim, h_lim, plan_qty)
         else {
@@ -448,6 +562,7 @@ pub(super) fn score_visible_replay_competitor_with_state(
         let cand = ReplayCompetitorScore {
             net_edge_bp,
             executable_notional_usd: exec_notional_usd,
+            min_executable_notional_usd,
         };
         if best.is_none_or(|cur| cand.net_edge_bp > cur.net_edge_bp) {
             best = Some(cand);

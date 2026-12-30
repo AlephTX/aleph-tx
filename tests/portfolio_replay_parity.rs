@@ -205,6 +205,14 @@ fn assert_portfolio_parity(
         "{label}: track02_allocator_blocked_entries"
     );
     assert_eq!(
+        leg.venue_cap_blocked_entries, sk.venue_cap_blocked_entries,
+        "{label}: venue_cap_blocked_entries"
+    );
+    assert_eq!(
+        leg.total_portfolio_downsized_entries, sk.total_portfolio_downsized_entries,
+        "{label}: total_portfolio_downsized_entries"
+    );
+    assert_eq!(
         leg.unhedged_terminal_residual_symbols, sk.unhedged_terminal_residual_symbols,
         "{label}: unhedged_terminal_residual_symbols"
     );

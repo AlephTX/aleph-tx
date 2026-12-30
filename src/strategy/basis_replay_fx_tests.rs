@@ -386,16 +386,11 @@ fn fx_outage_blocks_voluntary_exit_while_timeout_and_moderate_depeg_exit_still_e
 fn portfolio_allocator_fx_gating_and_sided_ranking_in_both_kernels() {
     let manifest = PortfolioReplayManifest {
         portfolio_max_gross_notional_usd: Some(250.0),
-        shared_hedge_budget: None,
-        quota_priority: None,
-        synthetic_rate_limit_bursts: Vec::new(),
         track02_allocator: Some(EdgePerQuotaConfig {
             min_net_edge_bps: 1.0,
             off_hours_imr_multiplier: 1.0,
             max_single_symbol_quota_share: 1.0,
         }),
-        evaluator_sha256: None,
-        min_m_cum_trials: None,
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "SYM_A".into(),
@@ -412,6 +407,7 @@ fn portfolio_allocator_fx_gating_and_sided_ranking_in_both_kernels() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
 
     // Part 1: SYM_B has huge +30 bp raw edge but missing FX -> MUST NOT starve healthy SYM_A (+12 bp).

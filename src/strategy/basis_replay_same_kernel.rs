@@ -1,7 +1,8 @@
 use super::*;
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialBasisEngine, SequentialEntryGate, SequentialLeg,
-    SequentialLegConstraints, SequentialLegTerminalInput, SequentialState,
+    PortfolioEntryGateDecision, SequentialAction, SequentialBasisEngine, SequentialEntryGate,
+    SequentialLeg, SequentialLegConstraints, SequentialLegTerminalInput,
+    SequentialPortfolioEntryCand, SequentialState,
 };
 
 pub(super) struct SameKernelSession<'a> {
@@ -482,7 +483,9 @@ impl<'a> SameKernelSession<'a> {
     pub(super) fn step_frame_with_gate(
         &mut self,
         frame: &BasisReplayFrame,
-        portfolio_entry_allow: Option<&dyn Fn(PortfolioEntryCandidate) -> bool>,
+        portfolio_entry_allow: Option<
+            &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
+        >,
     ) -> Result<()> {
         let idx = self.st.frame_count;
         self.st.frame_count += 1;
@@ -690,17 +693,17 @@ impl<'a> SameKernelSession<'a> {
             let cfg = self.cfg;
             let eff_regime = same_kernel_portfolio::same_kernel_regime(cfg, now_ms, frame.regime);
             let gate_fn = portfolio_entry_allow.map(|allow_fn| {
-                move |c_usd, raw_bp, req_bp, vwap_raw| {
-                    allow_fn(same_kernel_portfolio::make_entry_candidate(
-                        cfg, eff_regime, c_usd, raw_bp, req_bp, vwap_raw,
+                move |seq_cand: SequentialPortfolioEntryCand<'_>| {
+                    allow_fn(same_kernel_portfolio::make_entry_candidate_from_seq(
+                        cfg, eff_regime, seq_cand,
                     ))
                 }
             });
             let gate = SequentialEntryGate {
                 external_budget_ok: self.admit_external_budget(now_ms),
-                portfolio_entry_allow: gate_fn
-                    .as_ref()
-                    .map(|f| f as &dyn Fn(f64, f64, f64, Option<f64>) -> bool),
+                portfolio_entry_allow: gate_fn.as_ref().map(|f| {
+                    f as &dyn Fn(SequentialPortfolioEntryCand<'_>) -> PortfolioEntryGateDecision
+                }),
             };
             let (decision_oracle_px, decision_funding_clock) = self
                 .decision_feed_override

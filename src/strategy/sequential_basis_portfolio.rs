@@ -46,24 +46,7 @@ impl EntropyLighterConfig {
     }
 }
 
-/// Portfolio-level entry admission predicate: `(candidate_usd, raw_edge_bp, req_edge_bp, vwap_raw_bp)`.
-pub(crate) type PortfolioEntryAllowFn<'a> = &'a (dyn Fn(f64, f64, f64, Option<f64>) -> bool + 'a);
-
-/// Optional portfolio-level admission and shared-budget gate evaluated before Leg 1 dispatch.
-#[derive(Clone, Copy)]
-pub(crate) struct SequentialEntryGate<'a> {
-    pub(crate) external_budget_ok: bool,
-    pub(crate) portfolio_entry_allow: Option<PortfolioEntryAllowFn<'a>>,
-}
-
-impl Default for SequentialEntryGate<'_> {
-    fn default() -> Self {
-        Self {
-            external_budget_ok: true,
-            portfolio_entry_allow: None,
-        }
-    }
-}
+use super::route_venues::SequentialEntryGate;
 
 impl SequentialBasisEngine {
     pub(super) fn prepare_sequential_leg1_with_gate(
@@ -217,6 +200,7 @@ impl SequentialBasisEngine {
             }
         }
 
+        let mut portfolio_downsized = false;
         if is_entry {
             if !self.check_residual_reserve_gate(
                 q,
@@ -232,16 +216,27 @@ impl SequentialBasisEngine {
             }
 
             if let Some(allow_fn) = gate.portfolio_entry_allow {
-                let cand_px = leg1_px.max(leg2_px).to_f64().unwrap_or(0.0);
-                let candidate_usd = q.to_f64().unwrap_or(f64::MAX) * cand_px;
-                let vwap_raw = crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps_checked(
-                    entropy_book, lighter_book, direction_entropy_buy, entropy_limit_px, lighter_limit_px, q,
-                );
-                if !allow_fn(candidate_usd, raw_edge_bp, req_edge_bp, vwap_raw) {
-                    self.reconcile_core_idle_after_skip();
-                    return SequentialAction::Hold {
-                        reason: "portfolio_notional_blocked",
-                    };
+                match self.apply_portfolio_entry_gate(
+                    allow_fn,
+                    &mut q,
+                    entropy_book,
+                    lighter_book,
+                    direction_entropy_buy,
+                    entropy_limit_px,
+                    lighter_limit_px,
+                    leg1_px,
+                    leg2_px,
+                    time_in_force.is_post_only(),
+                    raw_edge_bp,
+                    req_edge_bp,
+                ) {
+                    Ok(downsized) => portfolio_downsized = downsized,
+                    Err(()) => {
+                        self.reconcile_core_idle_after_skip();
+                        return SequentialAction::Hold {
+                            reason: "portfolio_notional_blocked",
+                        };
+                    }
                 }
             }
 
@@ -407,6 +402,9 @@ impl SequentialBasisEngine {
         self.counters.leg1_dispatched += 1;
         if is_entry {
             self.counters.entries_emitted += 1;
+            if portfolio_downsized {
+                self.counters.portfolio_downsized_entries += 1;
+            }
         } else {
             self.counters.exits_emitted += 1;
         }

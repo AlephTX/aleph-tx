@@ -1,5 +1,6 @@
-use super::{BasisCoreConfig, BasisCoreEngine, NormalizedLegBook};
+use super::{BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, NormalizedLegBook};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 
 struct LegBookErrors {
     invalid_book: &'static str,
@@ -258,7 +259,232 @@ impl BasisCoreEngine {
         *qty = next_qty;
         true
     }
+}
 
+/// Smallest positive multiple of `lcm(primary_step_size, hedge_step_size)` satisfying both
+/// venues' minimum lot sizes and minimum notional constraints.
+fn ceil_to_shared_step(raw: Decimal, lcm_step: Decimal) -> Option<Decimal> {
+    if lcm_step <= Decimal::ZERO || raw <= Decimal::ZERO {
+        return None;
+    }
+    let ratio = raw.checked_div(lcm_step)?;
+    let steps = ratio.ceil();
+    let qty = steps.checked_mul(lcm_step)?;
+    (qty > Decimal::ZERO).then_some(qty.normalize())
+}
+
+impl BasisLegConstraints {
+    /// Protective upper-bound per-unit price (`max(p_touch, p_lim, p_mid, h_touch, h_lim, h_mid, extra)`),
+    /// guaranteeing that any quantized `qty` satisfying `qty * cap_px <= cap_usd + 1e-6` keeps both
+    /// limit-price reservations and post-fill mid-price MTM within `cap_usd` per leg.
+    pub(crate) fn paired_entry_cap_px(
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+        direction_primary_buy: bool,
+        primary_limit_px: Decimal,
+        hedge_limit_px: Decimal,
+        extra_px_floor: Option<Decimal>,
+    ) -> Decimal {
+        let p_touch = if direction_primary_buy {
+            primary.ask_px
+        } else {
+            primary.bid_px
+        };
+        let h_touch = if direction_primary_buy {
+            hedge.bid_px
+        } else {
+            hedge.ask_px
+        };
+        let p_bound = p_touch.max(primary_limit_px).max(primary.mid_px_upper());
+        let h_bound = h_touch.max(hedge_limit_px).max(hedge.mid_px_upper());
+        p_bound.max(h_bound).max(extra_px_floor.unwrap_or_default())
+    }
+
+    /// Smallest positive multiple of `lcm(primary_step_size, hedge_step_size)` satisfying both
+    /// venues' minimum lot sizes and minimum notional constraints (including optional passive
+    /// primary limit floor when `passive_primary_limit_px` is `Some`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn min_executable_paired_entry_qty(
+        &self,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+        direction_primary_buy: bool,
+        primary_limit_px: Decimal,
+        hedge_limit_px: Decimal,
+        passive_primary_limit_px: Option<Decimal>,
+    ) -> Option<Decimal> {
+        let lcm_step = super::shared_step_lcm(self.primary_step_size, self.hedge_step_size).ok()?;
+        if lcm_step <= Decimal::ZERO {
+            return None;
+        }
+        let min_lot = self
+            .primary_min_order_size
+            .max(self.hedge_min_order_size)
+            .max(lcm_step);
+        let mut min_qty = ceil_to_shared_step(min_lot, lcm_step)?;
+        let p_touch = if direction_primary_buy {
+            primary.ask_px
+        } else {
+            primary.bid_px
+        };
+        let h_touch = if direction_primary_buy {
+            hedge.bid_px
+        } else {
+            hedge.ask_px
+        };
+        let mut p_min_px = p_touch.min(primary_limit_px);
+        if let Some(pas_px) = passive_primary_limit_px {
+            if pas_px <= Decimal::ZERO {
+                return None;
+            }
+            p_min_px = p_min_px.min(pas_px);
+        }
+        let h_min_px = h_touch.min(hedge_limit_px);
+        if p_min_px <= Decimal::ZERO || h_min_px <= Decimal::ZERO {
+            return None;
+        }
+        if self.primary_min_order_notional_usd > 0.0 {
+            let min_p = super::decimal_from_f64(self.primary_min_order_notional_usd)?;
+            let q_p = ceil_to_shared_step(min_p.checked_div(p_min_px)?, lcm_step)?;
+            min_qty = min_qty.max(q_p);
+        }
+        if self.hedge_min_order_notional_usd > 0.0 {
+            let min_h = super::decimal_from_f64(self.hedge_min_order_notional_usd)?;
+            let q_h = ceil_to_shared_step(min_h.checked_div(h_min_px)?, lcm_step)?;
+            min_qty = min_qty.max(q_h);
+        }
+        let passes = |q: Decimal| {
+            let base_ok = super::exit_sizing::entry_meets_venue_mins(
+                q,
+                primary,
+                hedge,
+                direction_primary_buy,
+                primary_limit_px,
+                hedge_limit_px,
+                self,
+            );
+            let pas_ok = passive_primary_limit_px.is_none_or(|px| {
+                q.checked_mul(px)
+                    .and_then(|v| v.to_f64())
+                    .is_some_and(|n| n.is_finite() && n >= self.primary_min_order_notional_usd)
+            });
+            base_ok && pas_ok
+        };
+        if !passes(min_qty) {
+            min_qty = min_qty.checked_add(lcm_step)?;
+            if !passes(min_qty) {
+                return None;
+            }
+        }
+        Some(min_qty)
+    }
+
+    /// Exact minimum one-side USD ceiling (`min_qty * cap_px`) needed for
+    /// [`BasisLegConstraints::downsize_paired_entry_qty`] to produce a valid shared-grid lot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn min_executable_paired_entry_notional_usd(
+        &self,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+        direction_primary_buy: bool,
+        primary_limit_px: Decimal,
+        hedge_limit_px: Decimal,
+        extra_px_floor: Option<Decimal>,
+        passive_primary_limit_px: Option<Decimal>,
+    ) -> Option<f64> {
+        let min_qty = self.min_executable_paired_entry_qty(
+            primary,
+            hedge,
+            direction_primary_buy,
+            primary_limit_px,
+            hedge_limit_px,
+            passive_primary_limit_px,
+        )?;
+        let cap_px = Self::paired_entry_cap_px(
+            primary,
+            hedge,
+            direction_primary_buy,
+            primary_limit_px,
+            hedge_limit_px,
+            extra_px_floor,
+        );
+        min_qty
+            .checked_mul(cap_px)?
+            .to_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Downsize `current_qty` to fit within `external_cap_usd` per leg using shared-grid LCM
+    /// quantization, protective upper-bound pricing, and venue minimum checks.
+    /// Never upsizes above `current_qty`; returns `None` (fail-closed) when `external_cap_usd`
+    /// is non-finite/non-positive or the resulting lot fails dust or venue minimum constraints.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn downsize_paired_entry_qty(
+        &self,
+        current_qty: Decimal,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+        direction_primary_buy: bool,
+        primary_limit_px: Decimal,
+        hedge_limit_px: Decimal,
+        extra_px_floor: Option<Decimal>,
+        passive_primary_limit_px: Option<Decimal>,
+        external_cap_usd: f64,
+    ) -> Option<Decimal> {
+        if !external_cap_usd.is_finite() || external_cap_usd <= 0.0 || current_qty <= Decimal::ZERO
+        {
+            return None;
+        }
+        let cap_px = Self::paired_entry_cap_px(
+            primary,
+            hedge,
+            direction_primary_buy,
+            primary_limit_px,
+            hedge_limit_px,
+            extra_px_floor,
+        );
+        if cap_px <= Decimal::ZERO {
+            return None;
+        }
+        let cap_dec = super::decimal_from_f64(external_cap_usd + 1e-6)?;
+        let raw_qty = current_qty.min(cap_dec.checked_div(cap_px)?);
+        let next_qty = (raw_qty > Decimal::ZERO)
+            .then(|| {
+                super::quantize_shared_step_qty(
+                    raw_qty,
+                    self.primary_step_size,
+                    self.hedge_step_size,
+                )
+                .ok()
+            })
+            .flatten()?;
+        let dust_qty = self.primary_step_size.min(self.hedge_step_size) * Decimal::new(5, 1);
+        if next_qty <= dust_qty
+            || next_qty < self.primary_min_order_size
+            || next_qty < self.hedge_min_order_size
+            || !super::exit_sizing::entry_meets_venue_mins(
+                next_qty,
+                primary,
+                hedge,
+                direction_primary_buy,
+                primary_limit_px,
+                hedge_limit_px,
+                self,
+            )
+        {
+            return None;
+        }
+        if let Some(pas_px) = passive_primary_limit_px {
+            let pas_ntl = next_qty.checked_mul(pas_px).and_then(|v| v.to_f64())?;
+            if !pas_ntl.is_finite() || pas_ntl < self.primary_min_order_notional_usd {
+                return None;
+            }
+        }
+        Some(next_qty)
+    }
+}
+
+impl BasisCoreEngine {
     /// Read-only post-trade dual-book refresh readiness check for ordered quotes.
     #[must_use]
     pub fn entry_refresh_ready(&self, primary_rx_ms: u64, hedge_rx_ms: u64) -> bool {

@@ -75,7 +75,9 @@ mod portfolio_ext;
 #[path = "sequential_basis_venues.rs"]
 mod route_venues;
 use orphan::OrphanAttribution;
-pub(crate) use portfolio_ext::SequentialEntryGate;
+pub(crate) use route_venues::{
+    PortfolioEntryGateDecision, SequentialEntryGate, SequentialPortfolioEntryCand,
+};
 
 /// Venue IDs inside [`UnifiedOms`] matching `src/shm_reader.rs` slot conventions.
 pub const VENUE_ID_LIGHTER: VenueId = VenueId::LIGHTER_CORE;
@@ -1963,6 +1965,7 @@ pub struct SequentialBasisCounters {
     pub track02_hybrid_hedge_plans: u64,
     pub track02_carry_holds: u64,
     pub track02_carry_urgent_flattens: u64,
+    pub portfolio_downsized_entries: u64,
 }
 
 /// Core `entropy_x_lighter` `SequentialBounded` basis engine unifying [`BasisCoreEngine`],

@@ -5,7 +5,8 @@
 mod portfolio_ranking;
 
 pub(super) use portfolio_ranking::{
-    ReplayCompetitorState, make_entry_candidate, same_kernel_regime,
+    ReplayCompetitorState, make_entry_candidate, make_entry_candidate_from_seq, same_kernel_regime,
+    score_visible_replay_competitor_with_state, vwap_net_edge_for_regime,
 };
 
 pub(super) use super::same_kernel_helpers::{
@@ -13,10 +14,16 @@ pub(super) use super::same_kernel_helpers::{
     apply_legacy_l2_depth_clip, evaluate_legacy_independent_carry_urgent_exit,
 };
 use super::*;
-use crate::strategy::sequential_basis::{SequentialLeg, SequentialState};
-use crate::strategy::track02_allocator::{
-    EdgePerQuotaAllocator, PairOpportunity, QuotaAllocationContext,
+use crate::strategy::sequential_basis::{
+    PortfolioEntryGateDecision, SequentialLeg, SequentialState,
 };
+
+/// Per-symbol portfolio gate stats emitted on session finalization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PortfolioSymbolFinishStats {
+    pub(super) portfolio_notional_blocked_entries: u64,
+    pub(super) portfolio_downsized_entries: u64,
+}
 
 /// Per-symbol breakdown inside [`PortfolioBasisReplayReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +31,8 @@ pub struct PortfolioSymbolResult {
     pub symbol: String,
     pub venue_pair: String,
     pub portfolio_notional_blocked_entries: u64,
+    #[serde(default)]
+    pub portfolio_downsized_entries: u64,
     pub report: BasisReplayReport,
 }
 
@@ -67,6 +76,10 @@ pub struct PortfolioBasisReplayReport {
     pub max_portfolio_drawdown_usd: f64,
     #[serde(default)]
     pub track02_allocator_blocked_entries: u64,
+    #[serde(default)]
+    pub venue_cap_blocked_entries: u64,
+    #[serde(default)]
+    pub total_portfolio_downsized_entries: u64,
     pub symbols: Vec<PortfolioSymbolResult>,
 }
 
@@ -105,131 +118,30 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
     pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
+    pub(super) venue_caps: Option<venue_caps::VenueCapsView<'a>>,
+    pub(super) venue_cap_blocked_entries: &'a Cell<u64>,
 }
 
-/// Evaluate portfolio gross-notional cap, `quota_priority`, and `track02_allocator` gating.
+/// Evaluate portfolio gross-notional cap, per-venue caps, `quota_priority`, `track02_allocator`,
+/// and optional remaining-headroom clip downsizing.
 pub(super) fn evaluate_portfolio_entry_gate(
     ctx: &PortfolioGateContext<'_>,
-    cand: PortfolioEntryCandidate,
-) -> bool {
-    let gross_cap = ctx.manifest.portfolio_max_gross_notional_usd;
-    if !gross_cap.is_none_or(|cap| ctx.reserved_before + 2.0 * cand.candidate_usd <= cap) {
-        return false;
-    }
-    if let Some(qp) = ctx.manifest.quota_priority {
-        let over_quota = ctx.has_shared_budget && ctx.quota_util_pct > qp.high_water_pct;
-        let low_headroom = gross_cap
-            .is_some_and(|cap| (cap - ctx.reserved_before) / cap < qp.notional_reserve_frac);
-        if (over_quota || low_headroom)
-            && cand.raw_edge_bp < cand.req_edge_bp + qp.high_water_extra_edge_bps
-        {
-            return false;
-        }
-    }
-    if let Some((alloc_cfg, observed_frames)) = ctx.allocator_state {
-        let Some(active_net_edge) = cand.vwap_net_edge_bp else {
-            ctx.allocator_blocked_entries
-                .set(ctx.allocator_blocked_entries.get() + 1);
-            return false;
-        };
-        let n = ctx.manifest.entries.len();
-        let sym_existing_margin = |i: usize| {
-            let mult = if ctx.sym_off_hours[i] {
-                alloc_cfg.off_hours_imr_multiplier.max(1.0)
-            } else {
-                1.0
-            };
-            0.5 * ctx.sym_reserved_gross[i] * ctx.sym_imrs[i] * mult
-        };
-        let used_margin: f64 = (0..n).map(sym_existing_margin).sum();
-        let cap_margin = gross_cap.map_or(ctx.total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
-        let avail_margin = (cap_margin - used_margin).max(0.0);
-        let port_rem_one_side = gross_cap.map(|cap| 0.5 * (cap - ctx.reserved_before).max(0.0));
-        let mut opps = Vec::with_capacity(n);
-        for i in 0..n {
-            if i == ctx.sym_idx {
-                opps.push(PairOpportunity {
-                    symbol: ctx.manifest.entries[i].symbol.clone(),
-                    net_expected_edge_bps: active_net_edge,
-                    requested_notional_usd: cand.candidate_usd,
-                    base_imr_fraction: ctx.sym_imrs[i],
-                    is_off_hours: ctx.sym_off_hours[i],
-                    actionable: true,
-                    expected_api_weight: 1.0,
-                    existing_symbol_margin_usd: sym_existing_margin(i),
-                    min_executable_notional_usd: cand.candidate_usd,
-                });
-                continue;
-            }
-            let Some((vp, vh)) = observed_frames[i].as_ref() else {
-                continue;
-            };
-            let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
-                continue;
-            };
-            let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
-                &ctx.configs[i],
-                ctx.observed_fx.get(i).copied().flatten(),
-                ctx.frame.now_ms,
-            ) else {
-                continue;
-            };
-            let Some(score) = portfolio_ranking::score_visible_replay_competitor_with_state(
-                &ctx.configs[i],
-                ctx.frame.now_ms,
-                vp,
-                vh,
-                ctx.sym_reserved_gross[i],
-                port_rem_one_side,
-                comp_state,
-                sibling_fx,
-            ) else {
-                continue;
-            };
-            opps.push(PairOpportunity {
-                symbol: ctx.manifest.entries[i].symbol.clone(),
-                net_expected_edge_bps: score.net_edge_bp,
-                requested_notional_usd: score.executable_notional_usd,
-                base_imr_fraction: ctx.sym_imrs[i],
-                is_off_hours: ctx.sym_off_hours[i],
-                actionable: true,
-                expected_api_weight: 1.0,
-                existing_symbol_margin_usd: sym_existing_margin(i),
-                min_executable_notional_usd: score.executable_notional_usd,
-            });
-        }
-        let allocs = EdgePerQuotaAllocator::new(*alloc_cfg).allocate_with_context(
-            &opps,
-            avail_margin,
-            QuotaAllocationContext {
-                total_margin_budget_usd: Some(cap_margin),
-                api_weight_shadow_price_usd: 0.0,
-            },
-        );
-        let target_sym = &ctx.manifest.entries[ctx.sym_idx].symbol;
-        let ok = allocs
-            .iter()
-            .find(|a| &a.symbol == target_sym)
-            .is_some_and(|a| a.allocated_notional_usd + 1e-6 >= cand.candidate_usd);
-        if !ok {
-            ctx.allocator_blocked_entries
-                .set(ctx.allocator_blocked_entries.get() + 1);
-            return false;
-        }
-    }
-    true
+    cand: PortfolioEntryCandidate<'_>,
+) -> PortfolioEntryGateDecision {
+    venue_caps::evaluate_portfolio_entry_gate(ctx, cand)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_portfolio_report(
     manifest: &PortfolioReplayManifest,
-    reports_and_blocked: Vec<(BasisReplayReport, u64)>,
+    reports_and_stats: Vec<(BasisReplayReport, PortfolioSymbolFinishStats)>,
     peak_portfolio_gross_notional_usd: f64,
     peak_portfolio_reserved_gross_notional_usd: f64,
     peak_portfolio_entry_reserved_gross_notional_usd: f64,
     mtm_drift_above_cap_events: u64,
     max_portfolio_drawdown_usd: f64,
     track02_allocator_blocked_entries: u64,
+    venue_cap_blocked_entries: u64,
 ) -> PortfolioBasisReplayReport {
     let n = manifest.entries.len();
     let mut symbol_results = Vec::with_capacity(n);
@@ -241,6 +153,7 @@ pub(super) fn finalize_portfolio_report(
     let mut total_orphan_unwind_fills = 0_u64;
     let mut total_rate_limit_blocked_entries = 0_u64;
     let mut total_portfolio_notional_blocked_entries = 0_u64;
+    let mut total_portfolio_downsized_entries = 0_u64;
     let mut total_toxicity_blocked_entries = 0_u64;
     let mut unhedged_terminal_residual_symbols = 0_usize;
     let mut portfolio_realized_pnl_usd = 0.0_f64;
@@ -253,7 +166,7 @@ pub(super) fn finalize_portfolio_report(
     let mut portfolio_terminal_net_equity_delta_usd = 0.0_f64;
     let mut portfolio_traded_notional_usd = 0.0_f64;
 
-    for (idx, (rep, port_blocked)) in reports_and_blocked.into_iter().enumerate() {
+    for (idx, (rep, stats)) in reports_and_stats.into_iter().enumerate() {
         let entry = &manifest.entries[idx];
         if rep.is_full_10h_continuous {
             full_10h_symbol_count += 1;
@@ -264,7 +177,8 @@ pub(super) fn finalize_portfolio_report(
         total_single_leg_orphans += rep.single_leg_orphans;
         total_orphan_unwind_fills += rep.orphan_unwind_fills;
         total_rate_limit_blocked_entries += rep.rate_limit_blocked_entries;
-        total_portfolio_notional_blocked_entries += port_blocked;
+        total_portfolio_notional_blocked_entries += stats.portfolio_notional_blocked_entries;
+        total_portfolio_downsized_entries += stats.portfolio_downsized_entries;
         total_toxicity_blocked_entries += rep.toxicity_blocked_entries;
         if (rep.terminal_inv_primary + rep.terminal_inv_hedge).abs() > 1e-9 {
             unhedged_terminal_residual_symbols += 1;
@@ -285,7 +199,8 @@ pub(super) fn finalize_portfolio_report(
         symbol_results.push(PortfolioSymbolResult {
             symbol: entry.symbol.clone(),
             venue_pair: entry.venue_pair.clone(),
-            portfolio_notional_blocked_entries: port_blocked,
+            portfolio_notional_blocked_entries: stats.portfolio_notional_blocked_entries,
+            portfolio_downsized_entries: stats.portfolio_downsized_entries,
             report: rep,
         });
     }
@@ -330,6 +245,8 @@ pub(super) fn finalize_portfolio_report(
         mtm_drift_above_cap_events,
         max_portfolio_drawdown_usd,
         track02_allocator_blocked_entries,
+        venue_cap_blocked_entries,
+        total_portfolio_downsized_entries,
         symbols: symbol_results,
     }
 }
@@ -524,9 +441,14 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm
     }
 
-    fn reserved_pending_entry_notional_usd(&self) -> f64 {
+    fn reserved_pending_entry_notional_by_leg(&self) -> (f64, f64) {
         let p_scale = self.primary_mtm_scale().to_f64().unwrap_or(1.0);
-        let mut total = 0.0;
+        let mut primary = 0.0_f64;
+        let mut hedge = 0.0_f64;
+        let add_seq = |leg: SequentialLeg, ntl: f64, p: &mut f64, h: &mut f64| match leg {
+            SequentialLeg::Entropy => *p += ntl,
+            SequentialLeg::Lighter => *h += ntl,
+        };
         for ord in &self.pending_orders {
             let is_entry = matches!(
                 ord.kind,
@@ -547,7 +469,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                     SequentialLeg::Lighter => raw,
                 },
             );
-            total += q * px;
+            add_seq(ord.leg, q * px, &mut primary, &mut hedge);
             if matches!(ord.kind, SameKernelOrderKind::Leg1 { is_entry: true })
                 && let SequentialState::Leg1InFlight(pend) = self.engine.state()
             {
@@ -555,10 +477,12 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                     SequentialLeg::Entropy => self.last_hm,
                     SequentialLeg::Lighter => self.last_pm,
                 });
-                total += q * px2;
+                add_seq(ord.leg.other(), q * px2, &mut primary, &mut hedge);
             }
         }
-        total += self.resting_leg1_reserved_notional_usd();
+        let (rest_p, rest_h) = self.resting_leg1_reserved_notional_by_leg();
+        primary += rest_p;
+        hedge += rest_h;
         for pc in &self.pending_cancels {
             if !pc.was_entry {
                 continue;
@@ -574,14 +498,21 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                     PairedLeg::Hedge => raw,
                 },
             );
-            total += q * px;
+            match pc.leg {
+                PairedLeg::Primary => primary += q * px,
+                PairedLeg::Hedge => hedge += q * px,
+            }
         }
-        total
+        (primary, hedge)
     }
 
     #[inline]
-    pub(super) fn current_reserved_gross_notional_usd(&self) -> f64 {
-        self.current_gross_notional_usd() + self.reserved_pending_entry_notional_usd()
+    pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
+        let (pend_p, pend_h) = self.reserved_pending_entry_notional_by_leg();
+        (
+            self.inv_primary.abs().to_f64().unwrap_or(0.0) * self.last_pm + pend_p,
+            self.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm + pend_h,
+        )
     }
 
     #[inline]
@@ -590,7 +521,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             * self.primary_cost.to_f64().unwrap_or(0.0)
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0)
                 * self.hedge_cost.to_f64().unwrap_or(0.0);
-        filled + self.reserved_pending_entry_notional_usd()
+        let (pend_p, pend_h) = self.reserved_pending_entry_notional_by_leg();
+        filled + pend_p + pend_h
     }
 
     #[inline]
@@ -598,7 +530,9 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         self.last_mid_eq_delta_usd
     }
 
-    pub(super) fn finalize_with_portfolio_stats(mut self) -> Result<(BasisReplayReport, u64)> {
+    pub(super) fn finalize_with_portfolio_stats(
+        mut self,
+    ) -> Result<(BasisReplayReport, PortfolioSymbolFinishStats)> {
         if self.cfg.execution_latency.decision_interval_ms.is_some() {
             ensure!(
                 self.st.prev_ms == self.cfg.window.drain_end_ms
@@ -607,7 +541,10 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 "independent decision clock needs coverage through terminal drain and all pending arrivals/cancels"
             );
         }
-        let port_blocked = self.st.portfolio_notional_blocked_entries;
+        let finish_stats = PortfolioSymbolFinishStats {
+            portfolio_notional_blocked_entries: self.st.portfolio_notional_blocked_entries,
+            portfolio_downsized_entries: self.engine.counters.portfolio_downsized_entries,
+        };
         let open_primary = self
             .entropy_gw
             .reconcile_open_orders(self.entropy_market_id)?;
@@ -687,7 +624,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         })?;
         rep.episode_ledger = self.finalize_episode_ledger(terminal_drain_verified);
         rep.cycle_ledger = self.finalize_cycle_ledger(terminal_drain_verified);
-        Ok((rep, port_blocked))
+        Ok((rep, finish_stats))
     }
 }
 

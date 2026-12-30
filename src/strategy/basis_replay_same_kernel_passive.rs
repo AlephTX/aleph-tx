@@ -729,13 +729,14 @@ impl same_kernel::SameKernelSession<'_> {
         })
     }
 
-    /// Entry notional still reserved by resting passive Leg 1 orders and their pending hedges.
-    pub(super) fn resting_leg1_reserved_notional_usd(&self) -> f64 {
+    /// Entry notional still reserved by resting passive Leg 1 orders and their pending hedges,
+    /// split by `(primary_usd, hedge_usd)`.
+    pub(super) fn resting_leg1_reserved_notional_by_leg(&self) -> (f64, f64) {
         self.st
             .resting_leg1
             .iter()
             .filter(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: true }))
-            .map(|r| {
+            .fold((0.0_f64, 0.0_f64), |(p_acc, h_acc), r| {
                 let q = (r.order.qty - r.filled).to_f64().unwrap_or(0.0);
                 let px = (r.order.limit_price * self.primary_mtm_scale())
                     .to_f64()
@@ -746,9 +747,11 @@ impl same_kernel::SameKernelSession<'_> {
                     }
                     _ => self.last_hm,
                 };
-                q * px + r.order.qty.to_f64().unwrap_or(0.0) * hedge_px
+                (
+                    p_acc + q * px,
+                    h_acc + r.order.qty.to_f64().unwrap_or(0.0) * hedge_px,
+                )
             })
-            .sum()
     }
 }
 

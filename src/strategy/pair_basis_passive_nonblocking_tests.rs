@@ -338,8 +338,8 @@ async fn p0_1_reconcile_due_truncates_nonblocking_passive_exit_and_allows_clean_
     ));
     let fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
 
-    // Reconcile checkpoint fires 30ms into a 2,500ms passive wait.
-    let due = tokio::time::Instant::now() + Duration::from_millis(30);
+    // Reconcile checkpoint fires 250ms into a 2,500ms passive wait (wide margin against CI scheduler jitter).
+    let due = tokio::time::Instant::now() + Duration::from_millis(250);
     c.set_passive_reconcile_at(Some(due));
     let out1 = c
         .step_live(&VirtualClock::new(T0 + 150), fx, |_| None)
@@ -353,7 +353,7 @@ async fn p0_1_reconcile_due_truncates_nonblocking_passive_exit_and_allows_clean_
     );
     assert!(c.has_active_passive_exit());
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(280)).await;
     let out2 = c
         .step_live(&VirtualClock::new(T0 + 200), fx, |_| None)
         .await
