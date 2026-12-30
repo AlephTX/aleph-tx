@@ -118,6 +118,37 @@ fn estimate_cycle(
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    /// Revalidate cross-stablecoin FX at final cycle completion (`done_ms`) after any multi-slice
+    /// Leg-2 retries, orphan unwinds, or VWAP backfill. Refreshes from `live_fx_sample` when
+    /// available and degrades stale, missing, future-skewed, or corrupt (`> 5_000 bp`) quotes
+    /// cleanly to `(Decimal::ONE, None)` so `PairCycleCash` emits `fx_basis = "missing"`.
+    pub(super) fn resolve_settlement_fx_at(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        primary_price_scale: Decimal,
+        decision_fx: Option<FxQuote>,
+        done_ms: u64,
+        live_fx_sample: Option<&mut super::entry::Sample<'_>>,
+    ) -> (Decimal, Option<FxQuote>) {
+        if !self.audit.requires_cross_stablecoin_peg {
+            return (primary_price_scale, decision_fx);
+        }
+        let primary_is_buy = (first_leg == LegRole::Primary) == first_buy;
+        let (candidate_fx, fx_now) = if let Some(sample_fn) = live_fx_sample {
+            let live = sample_fn(&self.audit);
+            (live.fx, live.now_ms.max(done_ms))
+        } else {
+            (decision_fx, done_ms)
+        };
+        match self.cfg.resolve_fx(true, candidate_fx, fx_now) {
+            Ok(resolved) if !resolved.parity_fallback => {
+                (resolved.for_primary_side(primary_is_buy), candidate_fx)
+            }
+            _ => (Decimal::ONE, None),
+        }
+    }
+
     /// Report execution economics after inventory has already been updated.
     pub(super) fn report_paired_cash(
         &mut self,
@@ -125,24 +156,36 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         report: CycleReport,
         primary_price_scale: Decimal,
         decision_fx: Option<FxQuote>,
+        done_ms: u64,
     ) -> PairStepOutcome {
         let requires_peg = self.audit.requires_cross_stablecoin_peg;
+        let primary_is_buy = (fills.first_leg == LegRole::Primary) == fills.first_buy;
+        let (effective_scale, effective_fx) = if requires_peg {
+            match self.cfg.resolve_fx(true, decision_fx, done_ms) {
+                Ok(resolved) if !resolved.parity_fallback => {
+                    (resolved.for_primary_side(primary_is_buy), decision_fx)
+                }
+                _ => (Decimal::ONE, None),
+            }
+        } else {
+            (primary_price_scale, decision_fx)
+        };
         // A protective exit may use a 1:1 fallback that cannot value an economic spread.
         let realized_edge_bps = if fills.first.0 > fills.entry_unwound
             && fills.second.0 > Decimal::ZERO
-            && (!requires_peg || decision_fx.is_some())
+            && (!requires_peg || effective_fx.is_some())
         {
             metrics::compute_realized_pair_edge_bps(
                 fills.first_leg,
                 fills.first_buy,
                 fills.first.1,
                 fills.second.1,
-                primary_price_scale,
+                effective_scale,
             )
         } else {
             None
         };
-        let estimate = estimate_cycle(&self.cfg, fills, requires_peg, decision_fx);
+        let estimate = estimate_cycle(&self.cfg, fills, requires_peg, effective_fx);
         self.metrics.total_est_fees_usd += estimate.priced_fees_usd;
         if estimate.cash.est_net_cash_usd.is_none() {
             self.metrics.incomplete_cash_cycles += 1;

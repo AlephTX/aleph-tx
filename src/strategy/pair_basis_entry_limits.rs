@@ -14,15 +14,19 @@ struct EntryFactors {
 }
 
 impl EntryFactors {
-    fn new(cfg: &PairBasisConfig, ctx: PairLimitContext<'_>) -> Option<Self> {
-        let fx = ctx.primary_price_scale;
+    fn from_params(
+        cfg: &PairBasisConfig,
+        direction_primary_buy: bool,
+        primary_price_scale: Decimal,
+    ) -> Option<Self> {
+        let fx = primary_price_scale;
         let floor = Decimal::from_f64(cfg.leg1_edge_bounded_min_net_bps?)?;
         let primary = Decimal::from_f64(cfg.primary.taker_fee_bps)?;
         let hedge = Decimal::from_f64(cfg.hedge.taker_fee_bps)?;
         if fx <= Decimal::ZERO || primary.is_sign_negative() || hedge.is_sign_negative() {
             return None;
         }
-        let (buy_fee, sell_fee, buy_fx, sell_fx) = if ctx.direction_primary_buy {
+        let (buy_fee, sell_fee, buy_fx, sell_fx) = if direction_primary_buy {
             (primary, hedge, fx, Decimal::ONE)
         } else {
             (hedge, primary, Decimal::ONE, fx)
@@ -36,6 +40,10 @@ impl EntryFactors {
         let buy = buy.checked_mul(buy_fx)?;
         let sell = sell.checked_mul(sell_fx)?;
         (buy > Decimal::ZERO && sell > Decimal::ZERO).then_some(Self { buy, sell })
+    }
+
+    fn new(cfg: &PairBasisConfig, ctx: PairLimitContext<'_>) -> Option<Self> {
+        Self::from_params(cfg, ctx.direction_primary_buy, ctx.primary_price_scale)
     }
 
     fn covers(&self, first_buy: bool, first: Decimal, second: Decimal) -> Option<bool> {
@@ -134,5 +142,62 @@ impl PairBasisConfig {
             common <= ctx.eval_primary.bid_px && hedge >= ctx.hedge_book.ask_px
         };
         marketable.then_some((primary, hedge))
+    }
+
+    /// Worst Leg-2 native price still satisfying `leg1_edge_bounded_min_net_bps` given a realized
+    /// Leg-1 native fill price (`leg1_fill_px`). Returns `None` if unbounded, invalid, or overflow.
+    pub(super) fn entry_leg2_adverse_bound(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        primary_price_scale: Decimal,
+        leg1_fill_px: Decimal,
+    ) -> Option<Decimal> {
+        if leg1_fill_px <= Decimal::ZERO {
+            return None;
+        }
+        let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
+        let factors = EntryFactors::from_params(self, direction_primary_buy, primary_price_scale)?;
+        let second_buy = !first_buy;
+        // Require `sell_px * factors.sell >= buy_px * factors.buy`:
+        // - If `second_buy` (`first_buy == false`): `second_px <= leg1_fill_px * sell / buy`
+        // - If `!second_buy` (`first_buy == true`): `second_px >= leg1_fill_px * buy / sell`
+        let (num, den) = if second_buy {
+            (factors.sell, factors.buy)
+        } else {
+            (factors.buy, factors.sell)
+        };
+        let mut bound = leg1_fill_px.checked_mul(num)?.checked_div(den)?;
+        if bound <= Decimal::ZERO {
+            return None;
+        }
+        if !factors.covers(first_buy, leg1_fill_px, bound)? {
+            bound.rescale(Decimal::MAX_SCALE);
+            let unit = Decimal::new(1, bound.scale());
+            bound = if second_buy {
+                bound.checked_sub(unit)?
+            } else {
+                bound.checked_add(unit)?
+            };
+        }
+        (bound > Decimal::ZERO && factors.covers(first_buy, leg1_fill_px, bound)?).then_some(bound)
+    }
+
+    /// Verify that a quantized Leg-2 wire price still satisfies `leg1_edge_bounded_min_net_bps`
+    /// against `leg1_fill_px`.
+    pub(super) fn entry_limits_cover_floor(
+        &self,
+        first_leg: LegRole,
+        first_buy: bool,
+        primary_price_scale: Decimal,
+        leg1_fill_px: Decimal,
+        second_wire_px: Decimal,
+    ) -> Option<bool> {
+        if leg1_fill_px <= Decimal::ZERO || second_wire_px <= Decimal::ZERO {
+            return None;
+        }
+        let direction_primary_buy = (first_leg == LegRole::Primary) == first_buy;
+        let factors = EntryFactors::from_params(self, direction_primary_buy, primary_price_scale)?;
+        factors.covers(first_buy, leg1_fill_px, second_wire_px)
     }
 }

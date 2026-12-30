@@ -81,7 +81,7 @@ pub(crate) fn protective_unwind_price(
     } else {
         Decimal::ONE - slip
     };
-    let px = touch * mult;
+    let px = touch.checked_mul(mult).context("unwind price overflow")?;
     ensure!(px > Decimal::ZERO, "computed unwind price must be positive");
     Ok(px)
 }

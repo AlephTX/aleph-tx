@@ -485,11 +485,14 @@ async fn unwind_resamples_clock_that_advances_during_fetch_book() {
                 // T0+500 through fetch_ms and advances to T0+500+lag DURING unwind fetch_book().
                 let rec_arm = rec_port.clone();
                 let b_arm = b.clone();
+                let mut armed = false;
                 let exit = c
                     .step_live(
                         &clock,
                         |_, _, ts| {
-                            rec_arm.arm_next_fetch(T0 + 500 + lag, b_arm.clone());
+                            if !std::mem::replace(&mut armed, true) {
+                                rec_arm.arm_next_fetch(T0 + 500 + lag, b_arm.clone());
+                            }
                             Some(FxQuote::new(1.0, 1.0, ts))
                         },
                         |_| None,

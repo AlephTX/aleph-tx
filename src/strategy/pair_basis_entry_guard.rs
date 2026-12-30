@@ -97,7 +97,7 @@ fn mid_price_f64(book: &NormalizedLegBook) -> Option<f64> {
     (b.is_finite() && a.is_finite() && m.is_finite() && m > 0.0 && a > b).then_some(m)
 }
 
-pub(super) enum FastBookObservation {
+pub(in super::super::super) enum FastBookObservation {
     Unchanged,
     FeedStale,
     SameSourceConflict,
@@ -114,7 +114,7 @@ pub(super) enum FastBookObservation {
 /// - Same `source_ms` with conflicting prices/depth returns
 ///   [`FastBookObservation::SameSourceConflict`] so `Guard::check` fails closed identically to
 ///   quote-order admission.
-pub(super) fn observe_fast_book(
+pub(in super::super::super) fn observe_fast_book(
     port: &dyn VenuePort,
     decision_book: &NormalizedLegBook,
     now_ms: u64,

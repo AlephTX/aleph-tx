@@ -46,6 +46,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         leg1_res: Result<VenueOrderResult>,
         supervised_second: Option<SupervisedSecondBook>,
         sample_now: &impl Fn() -> u64,
+        mut live_fx_sample: Option<&mut super::entry::Sample<'_>>,
     ) -> Result<PairStepOutcome> {
         let PairedFinishCtx {
             kind,
@@ -58,7 +59,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             second_step,
             reduce_only,
             use_passive_first_leg,
-            primary_price_scale,
+            mut primary_price_scale,
             decision_fx,
             primary_book,
             hedge_book,
@@ -192,6 +193,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         return Err(err);
                     }
                 };
+                leg2_dispatch_ms = rep.dispatch_ms;
+                let px = rep.repriced_px.unwrap_or(second_px);
+                repricing = Some(rep);
+                px
+            } else if let Some(rep) = self.resolve_entry_leg2_fast_repricing(
+                first_leg,
+                first_buy,
+                second_leg,
+                second_buy,
+                hedge_qty,
+                second_px,
+                &second_book,
+                leg1.avg_fill_price,
+                &mut primary_price_scale,
+                decision_fx,
+                post_leg1_ms,
+                live_fx_sample.as_deref_mut(),
+            ) {
                 leg2_dispatch_ms = rep.dispatch_ms;
                 let px = rep.repriced_px.unwrap_or(second_px);
                 repricing = Some(rep);
@@ -605,6 +624,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             done_ms,
         );
 
+        let (settlement_scale, settlement_fx) = self.resolve_settlement_fx_at(
+            first_leg,
+            first_buy,
+            primary_price_scale,
+            decision_fx,
+            done_ms,
+            live_fx_sample,
+        );
+
         Ok(self.report_paired_cash(
             CycleFills {
                 first_leg,
@@ -621,8 +649,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 residual,
                 orphan_unwound,
             },
-            primary_price_scale,
-            decision_fx,
+            settlement_scale,
+            settlement_fx,
+            done_ms,
         ))
     }
 }

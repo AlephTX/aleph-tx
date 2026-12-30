@@ -2,14 +2,17 @@
 //! for [`PairBasisCoordinator`].
 
 use super::PairBasisCoordinator;
+use super::entry::{FastBookObservation, observe_fast_book};
+use super::leg2::slices::plan_cap_compliant_slices;
 use crate::daily_loss::utc_day_from_ms;
 use crate::runtime::venue_port::{
     LegRole, VenueAccountState, VenueOrderResult, VenuePort, looks_like_transient_outage,
     verification_error,
 };
 use crate::strategy::basis_core::NormalizedLegBook;
-use crate::strategy::pair_basis::protective_unwind_price;
+use crate::strategy::pair_basis::{FxQuote, protective_unwind_price, scale_book_prices};
 use anyhow::{Result, bail, ensure};
+use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
 
 /// Only a successful, unchanged, exactly matched first read of a held
@@ -193,6 +196,186 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         })
     }
 
+    /// Zero-I/O post-Leg-1 opportunistic SHM fast-book pricing for Attempt #1 of an entry Leg-2
+    /// IOC dispatch. Never triggers REST, accepts only strictly monotonic causal books
+    /// (`FastBookObservation::Newer` + full admission-before-pricing + FX-scaling safety),
+    /// tightens on favorable moves, and bounds adverse widening by `orphan_unwind_slippage_bps`
+    /// and any configured `leg1_edge_bounded_min_net_bps` floor (refusing to chase crashes).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::strategy::pair_basis) fn resolve_entry_leg2_fast_repricing(
+        &mut self,
+        first_leg: LegRole,
+        first_buy: bool,
+        second_leg: LegRole,
+        second_buy: bool,
+        hedge_qty: Decimal,
+        second_px: Decimal,
+        second_book: &NormalizedLegBook,
+        leg1_fill_px: Option<Decimal>,
+        primary_price_scale: &mut Decimal,
+        decision_fx: Option<FxQuote>,
+        post_leg1_ms: u64,
+        live_fx_sample: Option<&mut super::entry::Sample<'_>>,
+    ) -> Option<ReduceOnlyLeg2Repricing> {
+        let obs = match second_leg {
+            LegRole::Primary => observe_fast_book(&self.primary, second_book, post_leg1_ms),
+            LegRole::Hedge => observe_fast_book(&self.hedge, second_book, post_leg1_ms),
+        };
+        let FastBookObservation::Newer(cand) = obs else {
+            return None;
+        };
+        if super::metrics::is_book_future_skewed_at_receipt(self.core.config(), &cand) {
+            return None;
+        }
+        let ord = super::metrics::observe_supervised_leg_book(
+            &mut self.core,
+            &mut self.book_order,
+            second_leg,
+            post_leg1_ms,
+            &cand,
+        );
+        if !super::metrics::is_exit_leg2_candidate_admissible(
+            self.core.config(),
+            &self.book_order,
+            second_leg,
+            &cand,
+            ord,
+            post_leg1_ms,
+        ) {
+            return None;
+        }
+        let primary_is_buy = (first_leg == LegRole::Primary) == first_buy;
+        let (eff_scale, fx_trusted) = if self.audit.requires_cross_stablecoin_peg {
+            let (fx_q, fx_now) = if let Some(sample_fn) = live_fx_sample {
+                let live = sample_fn(&self.audit);
+                (live.fx, live.now_ms.max(post_leg1_ms))
+            } else {
+                (decision_fx, post_leg1_ms)
+            };
+            match self.cfg.resolve_fx(true, fx_q, fx_now) {
+                Ok(fx) if !fx.parity_fallback => (fx.for_primary_side(primary_is_buy), true),
+                _ => (*primary_price_scale, false),
+            }
+        } else {
+            (*primary_price_scale, true)
+        };
+        if second_leg == LegRole::Primary && self.audit.requires_cross_stablecoin_peg {
+            if !fx_trusted || eff_scale <= Decimal::ZERO {
+                return None;
+            }
+            let scaled = scale_book_prices(&cand, eff_scale).ok()?;
+            if self
+                .core
+                .config()
+                .primary_book_problem(post_leg1_ms, &scaled)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        let live_touch = if second_buy { cand.ask_px } else { cand.bid_px };
+        let fresh_slip_px =
+            protective_unwind_price(&cand, second_buy, self.cfg.slippage_bps).ok()?;
+        let favorable = if second_buy {
+            fresh_slip_px <= second_px
+        } else {
+            fresh_slip_px >= second_px
+        };
+        let (cand_px, widened, edge_fill_px) = if favorable {
+            (fresh_slip_px, false, None)
+        } else {
+            if !fx_trusted {
+                return None;
+            }
+            let unwind_cap = protective_unwind_price(
+                second_book,
+                second_buy,
+                self.cfg.orphan_unwind_slippage_bps,
+            )
+            .ok()?;
+            let (adverse_cap, fill_for_floor) = if self.cfg.leg1_edge_bounded_min_net_bps.is_some()
+            {
+                let fill1 = leg1_fill_px.filter(|p| *p > Decimal::ZERO)?;
+                let edge_cap = self
+                    .cfg
+                    .entry_leg2_adverse_bound(first_leg, first_buy, eff_scale, fill1)?;
+                let tighter_cap = if second_buy {
+                    unwind_cap.min(edge_cap)
+                } else {
+                    unwind_cap.max(edge_cap)
+                };
+                (tighter_cap, Some(fill1))
+            } else {
+                (unwind_cap, None)
+            };
+            let touch_inside_cap = if second_buy {
+                live_touch <= adverse_cap
+            } else {
+                live_touch >= adverse_cap
+            };
+            if !touch_inside_cap {
+                return None;
+            }
+            let clamped = if second_buy {
+                fresh_slip_px.min(adverse_cap)
+            } else {
+                fresh_slip_px.max(adverse_cap)
+            };
+            (clamped, true, fill_for_floor)
+        };
+        let wire_px = self.quantize_leg_limit_price(second_leg, cand_px, second_buy)?;
+        let wire_marketable = if second_buy {
+            wire_px >= cand.ask_px
+        } else {
+            wire_px <= cand.bid_px
+        };
+        if !wire_marketable {
+            return None;
+        }
+        if widened {
+            let unwind_cap = protective_unwind_price(
+                second_book,
+                second_buy,
+                self.cfg.orphan_unwind_slippage_bps,
+            )
+            .ok()?;
+            let wire_within_unwind = if second_buy {
+                wire_px <= unwind_cap
+            } else {
+                wire_px >= unwind_cap
+            };
+            if !wire_within_unwind {
+                return None;
+            }
+            if let Some(fill1) = edge_fill_px
+                && self
+                    .cfg
+                    .entry_limits_cover_floor(first_leg, first_buy, eff_scale, fill1, wire_px)
+                    != Some(true)
+            {
+                return None;
+            }
+        }
+        let leg_pos = self.leg_position(second_leg);
+        let plan_req = self.build_slice_plan_request(
+            second_leg, hedge_qty, leg_pos, second_buy, false, wire_px, eff_scale,
+        );
+        if !plan_cap_compliant_slices(plan_req).is_ok_and(|plan| plan.complete) {
+            return None;
+        }
+        if self.audit.requires_cross_stablecoin_peg && fx_trusted {
+            *primary_price_scale = eff_scale;
+        }
+        Some(ReduceOnlyLeg2Repricing {
+            dispatch_ms: post_leg1_ms,
+            repriced_px: Some(cand_px),
+            live_book: Some(cand),
+            live_order: Some(ord),
+            live_admitted: true,
+            sup_admitted: false,
+        })
+    }
+
     pub(in super::super) fn journal_terminal(
         &mut self,
         result: &VenueOrderResult,
@@ -230,8 +413,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         timeout: Duration,
     ) -> Option<NormalizedLegBook> {
         let fast = match leg {
-            LegRole::Primary => self.primary.try_read_fast_book(now_ms),
-            LegRole::Hedge => self.hedge.try_read_fast_book(now_ms),
+            LegRole::Primary => self
+                .primary
+                .has_fast_book_feed()
+                .then(|| self.primary.try_read_fast_book(now_ms))
+                .flatten(),
+            LegRole::Hedge => self
+                .hedge
+                .has_fast_book_feed()
+                .then(|| self.hedge.try_read_fast_book(now_ms))
+                .flatten(),
         };
         if fast.is_some() {
             return fast;
@@ -493,3 +684,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "pair_basis_leg2_m11_tests.rs"]
+mod m11_tests;

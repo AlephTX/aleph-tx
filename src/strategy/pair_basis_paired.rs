@@ -106,7 +106,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn execute_paired_order(
+    pub(super) async fn execute_paired_order<'a>(
         &mut self,
         kind: &'static str,
         direction_primary_buy: bool,
@@ -125,8 +125,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         now_ms: u64,
         regime: SessionRegime,
         clock: &impl Clock,
-        mut entry: Option<super::entry::Guard<'_>>,
-        live_fx_sample: Option<&mut super::entry::Sample<'_>>,
+        mut entry: Option<super::entry::Guard<'a>>,
+        mut live_fx_sample: Option<&mut super::entry::Sample<'a>>,
     ) -> Result<PairStepOutcome> {
         let primary_price_scale = fx_scales.for_primary_side(direction_primary_buy);
         let first_leg = self.resolved_first_leg();
@@ -326,7 +326,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if use_passive_first_leg && self.cfg.non_blocking_passive_supervision {
             let mut exit_guard = voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
                 decision_now_ms: now_ms,
-                sample: live_fx_sample,
+                sample: live_fx_sample.as_deref_mut(),
                 raw_primary: primary_book,
                 primary: eval_primary,
                 hedge: hedge_book,
@@ -402,7 +402,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 });
             }
             return self
-                .finish_paired_after_leg1(finish_ctx, initial_res, None, &sample_now)
+                .finish_paired_after_leg1(
+                    finish_ctx,
+                    initial_res,
+                    None,
+                    &sample_now,
+                    live_fx_sample,
+                )
                 .await;
         }
 
@@ -424,7 +430,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     effective_exit_bp,
                     now_ms,
                     &sample_now,
-                    live_fx_sample,
+                    live_fx_sample.as_deref_mut(),
                     pre_dispatch,
                     &mut finish_ctx.primary_price_scale,
                     &mut finish_ctx.decision_fx,
@@ -458,7 +464,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             let mut exit_guard = if entry.is_none() {
                 voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
                     decision_now_ms: now_ms,
-                    sample: live_fx_sample,
+                    sample: live_fx_sample.as_deref_mut(),
                     raw_primary: primary_book,
                     primary: eval_primary,
                     hedge: hedge_book,
@@ -492,8 +498,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .await;
             (res, None, now_ms)
         };
+        let post_fx_sample = live_fx_sample.or_else(|| entry.as_mut().map(|g| &mut *g.sample));
         let sample_now = || sample_now().max(passive_end_ms);
-        self.finish_paired_after_leg1(finish_ctx, leg1_res, supervised_second, &sample_now)
-            .await
+        self.finish_paired_after_leg1(
+            finish_ctx,
+            leg1_res,
+            supervised_second,
+            &sample_now,
+            post_fx_sample,
+        )
+        .await
     }
 }

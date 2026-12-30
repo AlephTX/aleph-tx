@@ -185,6 +185,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     &|| 0,
                     Some("alo_shutdown_drain"),
                     Some(until),
+                    None,
                 )
                 .await;
             if self.active_passive_exit.is_none() {
@@ -247,8 +248,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
             }
         }
-        self.step_active_passive_exit_inner(&now_ms_fn, &mono_ns_fn, force_reason, None)
-            .await
+        self.step_active_passive_exit_inner(
+            &now_ms_fn,
+            &mono_ns_fn,
+            force_reason,
+            None,
+            Some(sample),
+        )
+        .await
     }
 
     async fn step_active_passive_exit_inner(
@@ -257,6 +264,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         mono_ns_fn: &impl Fn() -> u64,
         force_cancel_reason: Option<&'static str>,
         cancel_deadline_cap: Option<Instant>,
+        live_fx_sample: Option<&mut super::super::exec::entry::Sample<'_>>,
     ) -> Result<PairStepOutcome> {
         let Some(mut pending) = self.active_passive_exit.take() else {
             return Ok(PairStepOutcome::Hold {
@@ -398,6 +406,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         Ok(leg1),
                         pending.last_supervised,
                         &finish_now,
+                        live_fx_sample,
                     )
                     .await?;
                 if matches!(out, PairStepOutcome::PairedExecuted { kind: "exit", .. }) {
@@ -412,6 +421,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     Err(err),
                     pending.last_supervised,
                     &sample_now,
+                    live_fx_sample,
                 )
                 .await
             }

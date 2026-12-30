@@ -18,7 +18,10 @@ pub(in crate::strategy::pair_basis) use exit_guard::{
 };
 pub(in crate::strategy::pair_basis) use guard::Sample;
 pub(crate) use guard::SlotValuation;
-pub(in super::super) use guard::{Blocked, EntryDispatchPlan, Guard, Inputs, combined_spread_bps};
+pub(in super::super) use guard::{
+    Blocked, EntryDispatchPlan, FastBookObservation, Guard, Inputs, combined_spread_bps,
+    observe_fast_book,
+};
 
 pub(super) enum BookFetchOutcome {
     Both(NormalizedLegBook, NormalizedLegBook, u64, u64),
