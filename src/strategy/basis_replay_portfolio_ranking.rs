@@ -397,6 +397,22 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
         } else {
             ((h_bid / p_ask) - 1.0) * 10_000.0
         };
+        let funding_exit_adj_bp =
+            crate::strategy::pair_basis::market_meta::funding_exit_adjustment_bps(
+                &effective_core.funding_settlement,
+                sibling_funding_clock,
+                pos_sign,
+            );
+        let eff_exit_bp =
+            crate::strategy::basis_funding_ranking::evaluate_imminent_adverse_funding_exit(
+                &effective_core.funding_settlement,
+                sibling_funding_clock,
+                now_ms,
+                pos_sign,
+                eff_exit_bp,
+                eff_exit_bp + funding_exit_adj_bp,
+            )
+            .eff_exit_bp;
         if timed_out || !close_edge_bp.is_finite() || close_edge_bp >= eff_exit_bp {
             return None;
         }

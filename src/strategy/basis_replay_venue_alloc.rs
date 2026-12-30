@@ -274,6 +274,48 @@ pub(super) fn resolve_allocator_notional(
     )
 }
 
+fn sibling_alloc_eligible<'a>(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+    observed_frames: &'a [Option<(NormalizedLegBook, NormalizedLegBook)>],
+    i: usize,
+) -> Option<(
+    &'a NormalizedLegBook,
+    &'a NormalizedLegBook,
+    same_kernel_portfolio::ReplayCompetitorState,
+    Option<crate::strategy::pair_basis::FxScaleTriple>,
+)> {
+    let (vp, vh) = observed_frames[i].as_ref()?;
+    if ctx
+        .sym_last_declined_books
+        .get(i)
+        .copied()
+        .flatten()
+        .is_some_and(|(pr, hr)| pr == vp.receipt_ms && hr == vh.receipt_ms)
+    {
+        return None;
+    }
+    let comp_state = ctx.competitor_states.get(i).copied().flatten()?;
+    let sibling_fx = replay_fx::resolve_sibling_fx_scales(
+        &ctx.configs[i],
+        ctx.observed_fx.get(i).copied().flatten(),
+        ctx.frame.now_ms,
+    )
+    .ok()?;
+    if !flat_ranking::sibling_lease_and_oracle_ok(
+        &ctx.configs[i],
+        vp,
+        sibling_fx,
+        ctx.observed_primary_lease_ok
+            .get(i)
+            .copied()
+            .unwrap_or(true),
+        ctx.observed_reference_oracle_px.get(i).copied().flatten(),
+    ) {
+        return None;
+    }
+    Some((vp, vh, comp_state, sibling_fx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_without_venue_caps(
     ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
@@ -304,17 +346,9 @@ fn resolve_without_venue_caps(
             });
             continue;
         }
-        let Some((vp, vh)) = observed_frames[i].as_ref() else {
-            continue;
-        };
-        let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
-            continue;
-        };
-        let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
-            &ctx.configs[i],
-            ctx.observed_fx.get(i).copied().flatten(),
-            ctx.frame.now_ms,
-        ) else {
+        let Some((vp, vh, comp_state, sibling_fx)) =
+            sibling_alloc_eligible(ctx, observed_frames, i)
+        else {
             continue;
         };
         let Some(score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
@@ -430,10 +464,9 @@ fn resolve_with_venue_caps(
             );
             continue;
         }
-        let Some((vp, vh)) = observed_frames[i].as_ref() else {
-            continue;
-        };
-        let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
+        let Some((vp, vh, comp_state, sibling_fx)) =
+            sibling_alloc_eligible(ctx, observed_frames, i)
+        else {
             continue;
         };
         let mut ext_rem = port_rem_one_side;
@@ -444,13 +477,6 @@ fn resolve_with_venue_caps(
             }
             VenueHeadroom::Unbounded => {}
         }
-        let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
-            &ctx.configs[i],
-            ctx.observed_fx.get(i).copied().flatten(),
-            ctx.frame.now_ms,
-        ) else {
-            continue;
-        };
         let Some(score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
             &ctx.configs[i],
             ctx.frame.now_ms,

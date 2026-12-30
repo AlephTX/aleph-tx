@@ -2547,7 +2547,7 @@ impl<'a> ReplayRunner<'a> {
                 direction_primary_buy,
                 primary_limit_px,
                 hedge_limit_px,
-                timed_out,
+                timed_out || self.engine.last_exit_imminent_funding(),
                 &mut self.track02_carry_holds,
                 &mut self.track02_carry_urgent_flattens,
             ) {
@@ -5915,6 +5915,7 @@ mod tests {
             adverse_funding_block_bps: 0.5,
             funding_exit_weight: 1.0,
             max_exit_bp_adjust: 10.0,
+            ..Default::default()
         };
         let mut engine = BasisCoreEngine::new(core_cfg, BasisLegConstraints::default()).unwrap();
         let dl = DailyLossGuard::open(None, 0.05, 1_000.0, utc_day_from_ms(now)).unwrap();

@@ -102,6 +102,7 @@ pub(in crate::strategy::pair_basis) fn classify_pair_plan_reason(
     resolved: Option<(Decimal, Decimal, bool)>,
     reduce_only: bool,
     timed_out: bool,
+    force_ioc_imminent: bool,
     passive_wait_ms: u64,
     passive_eligible: bool,
     use_passive_first_leg: bool,
@@ -117,6 +118,8 @@ pub(in crate::strategy::pair_basis) fn classify_pair_plan_reason(
         "entry"
     } else if timed_out {
         "timeout"
+    } else if force_ioc_imminent {
+        "imminent_funding_ioc"
     } else if passive_wait_ms == 0 {
         "passive_disabled"
     } else if !passive_eligible {

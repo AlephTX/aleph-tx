@@ -115,7 +115,7 @@ pub(super) fn flat_rank_score(mode: ReplayFlatRankingMode, adj_edge_bp: f64, eff
 /// Causal sibling lease & reference-oracle admission check matching `BasisCoreEngine` (`P1-3`),
 /// preventing delayed-feed or same-batch siblings with diverged/missing oracles or dropped leases
 /// from phantom-blocking executable peers.
-fn sibling_lease_and_oracle_ok(
+pub(super) fn sibling_lease_and_oracle_ok(
     cfg: &BasisReplayConfig,
     vp: &NormalizedLegBook,
     fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,

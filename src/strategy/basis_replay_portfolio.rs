@@ -274,11 +274,12 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     } else {
         Vec::new()
     };
-    let mut sym_last_declined_books: Vec<Option<(u64, u64)>> = if flat_mode.is_some() {
-        vec![None; n]
-    } else {
-        Vec::new()
-    };
+    let mut sym_last_declined_books: Vec<Option<(u64, u64)>> =
+        if flat_mode.is_some() || allocator_state.is_some() {
+            vec![None; n]
+        } else {
+            Vec::new()
+        };
     let venue_caps_rt = venue_caps::VenueCapsRuntime::new(manifest, configs);
     let mut min_venue_equity_usd = venue_caps_rt.as_ref().map_or_else(
         BTreeMap::new,
@@ -466,7 +467,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                     Vec::new()
                 };
 
-            let pre_flat_eligible = if flat_mode.is_some() {
+            let pre_step_eligible = if flat_mode.is_some() {
                 flat_observed_books[sym_idx]
                     .as_ref()
                     .and_then(|(vp, vh)| {
@@ -478,6 +479,27 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         )
                     })
                     .is_some()
+            } else if let Some((_, observed_books)) = &mut allocator_state {
+                if (configs[sym_idx].execution_latency.primary_feed_delay_ms > 0
+                    || configs[sym_idx].execution_latency.hedge_feed_delay_ms > 0)
+                    && let Some(vis) = sessions[sym_idx].visible_books(frame.now_ms)
+                {
+                    observed_books[sym_idx] = Some(vis);
+                }
+                flat_ranking::causal_batch_visible_books(
+                    &configs[sym_idx],
+                    &frame,
+                    observed_books[sym_idx].clone(),
+                )
+                .and_then(|(vp, vh)| {
+                    sessions[sym_idx].competitor_state(
+                        frame.now_ms,
+                        &vp,
+                        &vh,
+                        eff_regime_for(sym_idx, sym_last_regime[sym_idx]),
+                    )
+                })
+                .is_some()
             } else {
                 false
             };
@@ -577,11 +599,24 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
 
             if let Some((_, observed_books)) = &mut allocator_state {
                 observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
+                sym_last_declined_books[sym_idx] = if pre_step_eligible
+                    && !gate_blocked.get()
+                    && !sessions[sym_idx].is_entry_persistence_armed()
+                    && !sessions[sym_idx].is_open_or_active()
+                    && m.gross == 0.0
+                    && new_reserved == 0.0
+                {
+                    observed_books[sym_idx]
+                        .as_ref()
+                        .map(|(vp, vh)| (vp.receipt_ms, vh.receipt_ms))
+                } else {
+                    None
+                };
             }
             if let Some(mode) = flat_mode {
                 batch_stepped[sym_idx] = true;
                 flat_observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
-                sym_last_declined_books[sym_idx] = if pre_flat_eligible
+                sym_last_declined_books[sym_idx] = if pre_step_eligible
                     && !gate_blocked.get()
                     && !sessions[sym_idx].is_entry_persistence_armed()
                     && !sessions[sym_idx].is_open_or_active()

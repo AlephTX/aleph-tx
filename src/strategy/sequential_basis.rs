@@ -2658,16 +2658,17 @@ impl SequentialBasisEngine {
             } => {
                 let mut urgent_flatten = false;
                 if let Some(ext) = self.config.track02_extensions {
-                    let rem_bps = raw_mid_basis_bps.abs();
                     let held_ms = now_ms.saturating_sub(self.position_opened_ms.unwrap_or(now_ms));
                     match evaluate_track02_carry_exit_from_clock(
                         &ext,
                         ctx.funding_clock,
                         self.inv_entropy >= Decimal::ZERO,
-                        rem_bps,
+                        raw_mid_basis_bps.abs(),
                         held_ms,
                     ) {
-                        Some(FundingCarryExitDecision::HoldForCarry) if !timed_out => {
+                        Some(FundingCarryExitDecision::HoldForCarry)
+                            if !timed_out && !self.core.last_exit_imminent_funding() =>
+                        {
                             self.counters.track02_carry_holds += 1;
                             self.reconcile_core_idle_after_skip();
                             return SequentialAction::Hold {
@@ -2677,26 +2678,28 @@ impl SequentialBasisEngine {
                         Some(FundingCarryExitDecision::UrgentFlatten) => {
                             urgent_flatten = true;
                             self.counters.track02_carry_urgent_flattens += 1;
-                            let slip = Decimal::from_f64_retain(
+                            let s = Decimal::from_f64_retain(
                                 self.config.orphan_unwind.flatten_slippage_bps / 10_000.0,
                             )
                             .unwrap_or(Decimal::ZERO);
-                            primary_limit_px = if direction_primary_buy {
-                                entropy_book.ask_px * (Decimal::ONE + slip)
+                            let (p_m, h_m) = (Decimal::ONE + s, Decimal::ONE - s);
+                            (primary_limit_px, hedge_limit_px) = if direction_primary_buy {
+                                (entropy_book.ask_px * p_m, lighter_book.bid_px * h_m)
                             } else {
-                                entropy_book.bid_px * (Decimal::ONE - slip)
-                            };
-                            hedge_limit_px = if !direction_primary_buy {
-                                lighter_book.ask_px * (Decimal::ONE + slip)
-                            } else {
-                                lighter_book.bid_px * (Decimal::ONE - slip)
+                                (entropy_book.bid_px * h_m, lighter_book.ask_px * p_m)
                             };
                         }
-                        Some(FundingCarryExitDecision::HoldForCarry)
-                        | Some(FundingCarryExitDecision::PassiveUnwind)
-                        | None => {}
+                        _ => {}
                     }
                 }
+                let allow_passive_exit = !timed_out
+                    && !urgent_flatten
+                    && !self.core.last_exit_forces_ioc()
+                    && self.entry_admission_enabled
+                    && self
+                        .config
+                        .track02_extensions
+                        .is_none_or(|e| e.leg1_early_passive_exit_bp.is_none());
                 self.prepare_sequential_leg1_with_gate(
                     SequentialLeg1Plan {
                         now_ms,
@@ -2706,13 +2709,7 @@ impl SequentialBasisEngine {
                         daily_loss,
                         is_entry: false,
                         is_exit: true,
-                        allow_passive_exit: !timed_out
-                            && !urgent_flatten
-                            && self.entry_admission_enabled
-                            && self
-                                .config
-                                .track02_extensions
-                                .is_none_or(|e| e.leg1_early_passive_exit_bp.is_none()),
+                        allow_passive_exit,
                         direction_entropy_buy: direction_primary_buy,
                         qty,
                         entropy_limit_px: primary_limit_px,

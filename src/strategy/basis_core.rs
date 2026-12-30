@@ -601,50 +601,9 @@ impl Default for FundingClockSample {
     }
 }
 
-/// Funding settlement blackout & exit-threshold adjustment config. Default `enabled = false`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct FundingSettlementConfig {
-    pub enabled: bool,
-    /// Block adverse-carry entries inside this window prior to next settlement (`ms`).
-    pub pre_settlement_blackout_ms: u64,
-    /// Adverse net carry magnitude (`bps`) that triggers the pre-settlement entry block (`>= 0`).
-    pub adverse_funding_block_bps: f64,
-    /// Weight applied to net funding carry (`hedge - primary` for +1 pair) when shifting `exit_bp`.
-    pub funding_exit_weight: f64,
-    /// Symmetric clamp on funding-induced `exit_bp` adjustment (`bps >= 0`).
-    pub max_exit_bp_adjust: f64,
-}
-
-impl Default for FundingSettlementConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            pre_settlement_blackout_ms: 120_000,
-            adverse_funding_block_bps: 0.5,
-            funding_exit_weight: 0.5,
-            max_exit_bp_adjust: 5.0,
-        }
-    }
-}
-
-impl FundingSettlementConfig {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.adverse_funding_block_bps.is_finite() && self.adverse_funding_block_bps >= 0.0,
-            "funding_settlement.adverse_funding_block_bps must be finite and >= 0"
-        );
-        ensure!(
-            self.funding_exit_weight.is_finite() && self.funding_exit_weight >= 0.0,
-            "funding_settlement.funding_exit_weight must be finite and >= 0"
-        );
-        ensure!(
-            self.max_exit_bp_adjust.is_finite() && self.max_exit_bp_adjust >= 0.0,
-            "funding_settlement.max_exit_bp_adjust must be finite and >= 0"
-        );
-        Ok(())
-    }
-}
+pub use crate::strategy::basis_funding_ranking::{
+    FundingSettlementConfig, ImminentFundingExitConfig,
+};
 
 /// Rolling hedge-leg RTT latency budget & adaptive entry slippage/clip config. Default `enabled = false`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1166,6 +1125,7 @@ pub struct BasisCoreCounters {
     pub persist_reset_count: u64,
     pub brake_scaled_count: u64,
     pub toxicity_blocked_entries: u64,
+    pub imminent_funding_exits_emitted: u64,
 }
 
 type KalmanLegObs = (u64, Decimal, Decimal);
@@ -1197,6 +1157,8 @@ pub struct BasisCoreEngine {
     last_hedge_bbo: Option<(Decimal, Decimal)>,
     last_eff_slippage_bps: f64,
     last_eff_exit_bp: f64,
+    last_exit_imminent_funding: bool,
+    last_exit_forces_ioc: bool,
     paired_exit_venue_unfeasible: bool,
     forced_paired_exit_blocked_since_ms: Option<u64>,
     pub counters: BasisCoreCounters,
@@ -1252,6 +1214,8 @@ impl BasisCoreEngine {
             last_hedge_bbo: None,
             last_eff_slippage_bps,
             last_eff_exit_bp,
+            last_exit_imminent_funding: false,
+            last_exit_forces_ioc: false,
             paired_exit_venue_unfeasible: false,
             forced_paired_exit_blocked_since_ms: None,
             counters: BasisCoreCounters::default(),
@@ -1315,6 +1279,12 @@ impl BasisCoreEngine {
     }
     pub fn last_eff_exit_bp(&self) -> f64 {
         self.last_eff_exit_bp
+    }
+    pub fn last_exit_imminent_funding(&self) -> bool {
+        self.last_exit_imminent_funding
+    }
+    pub fn last_exit_forces_ioc(&self) -> bool {
+        self.last_exit_forces_ioc
     }
     /// Release an un-dispatched `in_flight` flag without advancing `last_trade_*_rx_ms`.
     pub fn clear_undispatched_in_flight(&mut self) {
@@ -1597,6 +1567,8 @@ impl BasisCoreEngine {
         let refresh_ok = self.dual_refresh_ok(primary_entry_rx, hedge_entry_rx, quotes_ok);
 
         // Priority 1: Paired exit (NEVER blocked by oracle divergence).
+        self.last_exit_imminent_funding = false;
+        self.last_exit_forces_ioc = false;
         if self.inv_primary.abs() > self.dust_qty {
             let pos_sign: i8 = if self.inv_primary > Decimal::ZERO {
                 1
@@ -1623,8 +1595,19 @@ impl BasisCoreEngine {
                     ctx.funding_clock,
                     pos_sign,
                 );
-            let eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
+            let imminent_eval =
+                crate::strategy::basis_funding_ranking::evaluate_imminent_adverse_funding_exit(
+                    &self.config.funding_settlement,
+                    ctx.funding_clock,
+                    now_ms,
+                    pos_sign,
+                    eff_band_exit_bp,
+                    eff_band_exit_bp + funding_exit_adj_bp,
+                );
+            let eff_exit_bp = imminent_eval.eff_exit_bp;
             self.last_eff_exit_bp = eff_exit_bp;
+            self.last_exit_imminent_funding = imminent_eval.imminent_active;
+            self.last_exit_forces_ioc = imminent_eval.force_ioc;
             let forced_residual_exit = !ctx.corrupt_fx_fallback
                 && self.is_forced_paired_exit_for_adl_breach(primary, hedge, eff_slippage_bps);
             if forced_residual_exit && !refresh_ok {
@@ -1703,6 +1686,9 @@ impl BasisCoreEngine {
                 }
                 self.in_flight = true;
                 self.counters.exits_emitted += 1;
+                if imminent_eval.imminent_active && !(timed_out || forced_residual_exit) {
+                    self.counters.imminent_funding_exits_emitted += 1;
+                }
                 return BasisCoreAction::ExitPairIoc {
                     direction_primary_buy,
                     qty: max_close,
@@ -1944,25 +1930,16 @@ impl BasisCoreEngine {
                     continue;
                 }
             }
-            if self.config.funding_settlement.enabled
-                && let Some(fc) = ctx.funding_clock
-                && fc.primary_funding_bps_per_period.is_finite()
-                && fc.hedge_funding_bps_per_period.is_finite()
-                && fc.next_settlement_ms >= now_ms
-                && fc.next_settlement_ms - now_ms
-                    <= self.config.funding_settlement.pre_settlement_blackout_ms
-            {
-                let dir_carry = if dir > 0 {
-                    fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
-                } else {
-                    fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
-                };
-                if dir_carry < -self.config.funding_settlement.adverse_funding_block_bps {
-                    if raw_bp >= req_edge_bp {
-                        funding_blocked = true;
-                    }
-                    continue;
+            if crate::strategy::basis_funding_ranking::funding_direction_blackout_blocked(
+                &self.config.funding_settlement,
+                ctx.funding_clock,
+                now_ms,
+                dir > 0,
+            ) {
+                if raw_bp >= req_edge_bp {
+                    funding_blocked = true;
                 }
+                continue;
             }
             if raw_bp >= req_edge_bp && raw_bp > best_raw_bp {
                 best_raw_bp = raw_bp;
@@ -2684,6 +2661,7 @@ mod tests {
             adverse_funding_block_bps: 0.5,
             funding_exit_weight: 0.5,
             max_exit_bp_adjust: 5.0,
+            ..Default::default()
         };
         cfg.multi_oracle = Some(MultiOraclePolicy {
             min_sources: 2,
@@ -2859,6 +2837,7 @@ mod tests {
             adverse_funding_block_bps: 0.5,
             funding_exit_weight: 0.5,
             max_exit_bp_adjust: 5.0,
+            ..Default::default()
         };
         let mut engine = BasisCoreEngine::new(cfg, constraints).unwrap();
         let guard = DailyLossGuard::open(None, 0.05, 1_000.0, utc_day_now()).unwrap();

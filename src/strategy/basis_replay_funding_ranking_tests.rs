@@ -163,6 +163,7 @@ fn m19_p19b_replay_sibling_pre_settlement_blackout_never_phantom_starves_active_
         adverse_funding_block_bps: 1.0,
         funding_exit_weight: 0.0,
         max_exit_bp_adjust: 0.0,
+        ..Default::default()
     };
     let cfgs = vec![mk_cfg(t0, t0 + 30_000, fs), mk_cfg(t0, t0 + 30_000, fs)];
 

@@ -5,9 +5,245 @@
 //! Zero network I/O, zero `.unwrap()`/`.expect()`, and 100% bit-identical to legacy ranking when
 //! `FundingCarryRankingConfig::enabled` is `false` (default).
 
-use crate::strategy::basis_core::{FundingClockSample, FundingSettlementConfig};
+use crate::strategy::basis_core::FundingClockSample;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_imminent_exit_horizon_ms() -> u64 {
+    300_000
+}
+
+fn default_imminent_exit_min_adverse_bps() -> f64 {
+    5.0
+}
+
+fn default_imminent_exit_min_net_savings_bps() -> f64 {
+    1.0
+}
+
+fn default_imminent_exit_edge_floor_bps() -> f64 {
+    -15.0
+}
+
+/// Opt-in imminent-settlement open-position adverse-funding proactive unwind policy.
+///
+/// Defaults keep `enabled = false` so existing live, shadow, and replay runs remain bit-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImminentFundingExitConfig {
+    /// Enable proactive unwind ahead of an imminent discrete adverse funding print. Default `false`.
+    pub enabled: bool,
+    /// Lookahead window prior to `next_settlement_ms` inside which an imminent adverse funding
+    /// outflow lowers the open position's exit hurdle (`ms`, default `300_000` = 5 min).
+    #[serde(default = "default_imminent_exit_horizon_ms")]
+    pub horizon_ms: u64,
+    /// Minimum discrete imminent adverse funding outflow (`bps`, default `5.0`, must be `> 0`
+    /// when enabled) required to activate the proactive exit override for the open `pos_sign`.
+    #[serde(default = "default_imminent_exit_min_adverse_bps")]
+    pub min_adverse_funding_bps: f64,
+    /// Minimum expected net basis savings (`bps >= 0`, default `1.0`) required relative to
+    /// `eff_band_exit_bp - adverse_bps` so we only cross early when dodging the settlement print
+    /// beats holding through it by at least this margin.
+    #[serde(default = "default_imminent_exit_min_net_savings_bps")]
+    pub min_net_savings_bps: f64,
+    /// Hard minimum executable close edge (`bps`, default `-15.0`) below which the proactive
+    /// exit will NOT cross (protects against thin/blown-out books worse than the funding print).
+    #[serde(default = "default_imminent_exit_edge_floor_bps")]
+    pub exit_edge_floor_bps: f64,
+    /// When `true` (default), bypass passive Post-Only Leg-1 exit resting while an imminent
+    /// adverse funding print is active so the unwind executes immediately via IOC before
+    /// `next_settlement_ms` while preserving `ExitGuard` L2 floor & FX trust revalidation.
+    #[serde(default = "default_true")]
+    pub force_ioc: bool,
+}
+
+impl Default for ImminentFundingExitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            horizon_ms: default_imminent_exit_horizon_ms(),
+            min_adverse_funding_bps: default_imminent_exit_min_adverse_bps(),
+            min_net_savings_bps: default_imminent_exit_min_net_savings_bps(),
+            exit_edge_floor_bps: default_imminent_exit_edge_floor_bps(),
+            force_ioc: default_true(),
+        }
+    }
+}
+
+impl ImminentFundingExitConfig {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.horizon_ms <= 86_400_000,
+            "funding_settlement.imminent_exit.horizon_ms must be <= 86_400_000 ms"
+        );
+        ensure!(
+            self.min_adverse_funding_bps.is_finite()
+                && (0.0..=500.0).contains(&self.min_adverse_funding_bps),
+            "funding_settlement.imminent_exit.min_adverse_funding_bps must be finite and in [0, 500]"
+        );
+        ensure!(
+            self.min_net_savings_bps.is_finite()
+                && (0.0..=500.0).contains(&self.min_net_savings_bps),
+            "funding_settlement.imminent_exit.min_net_savings_bps must be finite and in [0, 500]"
+        );
+        ensure!(
+            self.exit_edge_floor_bps.is_finite()
+                && (-500.0..=500.0).contains(&self.exit_edge_floor_bps),
+            "funding_settlement.imminent_exit.exit_edge_floor_bps must be finite and in [-500, 500]"
+        );
+        if self.enabled {
+            ensure!(
+                self.horizon_ms > 0,
+                "funding_settlement.imminent_exit.horizon_ms must be > 0 when enabled"
+            );
+            ensure!(
+                self.min_adverse_funding_bps > 0.0,
+                "funding_settlement.imminent_exit.min_adverse_funding_bps must be > 0 when enabled"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Funding settlement blackout, exit-threshold adjustment, and opt-in imminent-settlement
+/// adverse-funding proactive exit config. Default `enabled = false`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FundingSettlementConfig {
+    pub enabled: bool,
+    /// Block adverse-carry entries inside this window prior to next settlement (`ms`).
+    pub pre_settlement_blackout_ms: u64,
+    /// Adverse net carry magnitude (`bps`) that triggers the pre-settlement entry block (`>= 0`).
+    pub adverse_funding_block_bps: f64,
+    /// Weight applied to net funding carry (`hedge - primary` for +1 pair) when shifting `exit_bp`.
+    pub funding_exit_weight: f64,
+    /// Symmetric clamp on funding-induced `exit_bp` adjustment (`bps >= 0`).
+    pub max_exit_bp_adjust: f64,
+    /// Opt-in imminent-settlement proactive adverse-funding unwind guard for open positions.
+    #[serde(default, skip_serializing_if = "ImminentFundingExitConfig::is_default")]
+    pub imminent_exit: ImminentFundingExitConfig,
+}
+
+impl Default for FundingSettlementConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pre_settlement_blackout_ms: 120_000,
+            adverse_funding_block_bps: 0.5,
+            funding_exit_weight: 0.5,
+            max_exit_bp_adjust: 5.0,
+            imminent_exit: ImminentFundingExitConfig::default(),
+        }
+    }
+}
+
+impl FundingSettlementConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.adverse_funding_block_bps.is_finite() && self.adverse_funding_block_bps >= 0.0,
+            "funding_settlement.adverse_funding_block_bps must be finite and >= 0"
+        );
+        ensure!(
+            self.funding_exit_weight.is_finite() && self.funding_exit_weight >= 0.0,
+            "funding_settlement.funding_exit_weight must be finite and >= 0"
+        );
+        ensure!(
+            self.max_exit_bp_adjust.is_finite() && self.max_exit_bp_adjust >= 0.0,
+            "funding_settlement.max_exit_bp_adjust must be finite and >= 0"
+        );
+        self.imminent_exit.validate()?;
+        ensure!(
+            !self.imminent_exit.enabled || self.enabled,
+            "funding_settlement.imminent_exit.enabled requires funding_settlement.enabled = true"
+        );
+        Ok(())
+    }
+}
+
+/// Evaluation result of [`evaluate_imminent_adverse_funding_exit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ImminentFundingExitEval {
+    /// Effective voluntary exit hurdle (`bps`), lowered when imminent adverse funding triggers.
+    pub(crate) eff_exit_bp: f64,
+    /// True iff an imminent discrete adverse funding outflow `>= min_adverse_funding_bps` is
+    /// pending within `horizon_ms` for the held `pos_sign`.
+    pub(crate) imminent_active: bool,
+    /// True iff passive Leg-1 waiting should be bypassed in favor of immediate IOC execution.
+    pub(crate) force_ioc: bool,
+}
+
+/// Evaluate the opt-in imminent-settlement adverse-funding proactive exit floor for an open
+/// paired position (`pos_sign`: `+1` = Long Primary / Short Hedge, `-1` = Short Primary / Long Hedge).
+///
+/// Uses the discrete settling-leg cashflows populated on [`FundingClockSample`] (both live
+/// `join_leg_funding_samples` and replay `build_funding_clock_sample` zero non-settling counter-legs
+/// on staggered `:00` vs `:30` clocks), never lowers below `exit_edge_floor_bps`, never tightens
+/// above `base_eff_exit_bp`, and fails closed (returning `base_eff_exit_bp`) on disabled, missing,
+/// expired (`next_settlement_ms < now_ms`), or non-finite samples.
+#[must_use]
+pub(crate) fn evaluate_imminent_adverse_funding_exit(
+    cfg: &FundingSettlementConfig,
+    clock: Option<FundingClockSample>,
+    now_ms: u64,
+    pos_sign: i8,
+    eff_band_exit_bp: f64,
+    base_eff_exit_bp: f64,
+) -> ImminentFundingExitEval {
+    let fallback = ImminentFundingExitEval {
+        eff_exit_bp: base_eff_exit_bp,
+        imminent_active: false,
+        force_ioc: false,
+    };
+    if !cfg.enabled || !cfg.imminent_exit.enabled || pos_sign == 0 {
+        return fallback;
+    }
+    let Some(fc) = clock else {
+        return fallback;
+    };
+    let im = cfg.imminent_exit;
+    if im.horizon_ms == 0
+        || fc.next_settlement_ms == 0
+        || fc.next_settlement_ms < now_ms
+        || fc.next_settlement_ms - now_ms > im.horizon_ms
+        || !fc.primary_funding_bps_per_period.is_finite()
+        || !fc.hedge_funding_bps_per_period.is_finite()
+        || !eff_band_exit_bp.is_finite()
+        || !base_eff_exit_bp.is_finite()
+        || !im.min_adverse_funding_bps.is_finite()
+        || !im.min_net_savings_bps.is_finite()
+        || !im.exit_edge_floor_bps.is_finite()
+    {
+        return fallback;
+    }
+    let long_cashflow_bps = fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period;
+    let pos_cashflow_bps = if pos_sign > 0 {
+        long_cashflow_bps
+    } else {
+        -long_cashflow_bps
+    };
+    let adverse_bps = -pos_cashflow_bps;
+    if !adverse_bps.is_finite() || adverse_bps < im.min_adverse_funding_bps {
+        return fallback;
+    }
+    let target_bp =
+        (eff_band_exit_bp - adverse_bps + im.min_net_savings_bps).max(im.exit_edge_floor_bps);
+    if !target_bp.is_finite() {
+        return fallback;
+    }
+    ImminentFundingExitEval {
+        eff_exit_bp: base_eff_exit_bp.min(target_bp),
+        imminent_active: true,
+        force_ioc: im.force_ioc,
+    }
+}
 
 fn default_one() -> f64 {
     1.0
@@ -114,8 +350,13 @@ impl FundingCarryRankingConfig {
     }
 }
 
-/// Exact pre-settlement adverse-funding directional blackout check matching
-/// [`crate::strategy::basis_core::BasisCoreEngine`].
+/// Exact pre-settlement adverse-funding directional blackout check shared across
+/// [`crate::strategy::basis_core::BasisCoreEngine`], live/shadow pre-dispatch revalidation,
+/// live/shadow portfolio ranking, and dual-kernel `research-replay` sibling scoring.
+///
+/// When `cfg.imminent_exit.enabled` is `true`, also blocks opening/adding in any direction that
+/// would immediately qualify for imminent adverse-funding exit inside `imminent_exit.horizon_ms`,
+/// preventing open -> imminent-exit -> re-open taker churn loops.
 #[must_use]
 pub(crate) fn funding_direction_blackout_blocked(
     cfg: &FundingSettlementConfig,
@@ -132,17 +373,26 @@ pub(crate) fn funding_direction_blackout_blocked(
     if !(fc.primary_funding_bps_per_period.is_finite()
         && fc.hedge_funding_bps_per_period.is_finite()
         && cfg.adverse_funding_block_bps.is_finite()
-        && fc.next_settlement_ms >= now_ms
-        && fc.next_settlement_ms - now_ms <= cfg.pre_settlement_blackout_ms)
+        && fc.next_settlement_ms > 0
+        && fc.next_settlement_ms >= now_ms)
     {
         return false;
     }
+    let time_to_settle_ms = fc.next_settlement_ms - now_ms;
     let dir_carry = if dir_buy_primary {
         fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
     } else {
         fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
     };
-    dir_carry < -cfg.adverse_funding_block_bps
+    let blackout_hit = time_to_settle_ms <= cfg.pre_settlement_blackout_ms
+        && dir_carry < -cfg.adverse_funding_block_bps;
+    let im = cfg.imminent_exit;
+    let imminent_churn_guard = im.enabled
+        && im.horizon_ms > 0
+        && time_to_settle_ms <= im.horizon_ms
+        && im.min_adverse_funding_bps.is_finite()
+        && -dir_carry >= im.min_adverse_funding_bps;
+    blackout_hit || imminent_churn_guard
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,3 +538,7 @@ pub(crate) fn apply_funding_carry_to_edge(
             .is_none_or(|min_bp| score >= min_bp);
     (score, ok)
 }
+
+#[cfg(test)]
+#[path = "basis_imminent_funding_exit_tests.rs"]
+mod imminent_funding_exit_tests;

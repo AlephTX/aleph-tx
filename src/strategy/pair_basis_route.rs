@@ -540,8 +540,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 primary_book,
             ),
         };
-        let passive_eligible =
-            metrics::is_passive_leg1_exit_eligible(&self.cfg, reduce_only, timed_out, regime);
+        let force_ioc_imminent = reduce_only && !timed_out && self.core.last_exit_forces_ioc();
+        let passive_eligible = !force_ioc_imminent
+            && metrics::is_passive_leg1_exit_eligible(&self.cfg, reduce_only, timed_out, regime);
         let passive_eval = metrics::PassiveExitEval {
             first_leg,
             first_buy,
@@ -554,12 +555,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             hedge_limit_px,
             primary_price_scale,
         };
-        let use_passive_first_leg = metrics::should_use_passive_leg1_exit_at_latency(
-            &self.cfg,
-            passive_eval,
-            regime,
-            self.observed_arrival_ms(),
-        );
+        let use_passive_first_leg = passive_eligible
+            && metrics::should_use_passive_leg1_exit_at_latency(
+                &self.cfg,
+                passive_eval,
+                regime,
+                self.observed_arrival_ms(),
+            );
         let arrival_latency_gated = use_passive_first_leg
             && metrics::is_passive_exit_arrival_latency_gated(
                 &self.cfg,
@@ -763,6 +765,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             resolved,
             reduce_only,
             timed_out,
+            force_ioc_imminent,
             self.cfg.passive_exit_wait_ms,
             passive_eligible,
             use_passive_first_leg,

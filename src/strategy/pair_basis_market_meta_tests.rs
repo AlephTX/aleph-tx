@@ -94,6 +94,7 @@ fn funding_join_handles_asynchronous_and_heterogeneous_settlement_clocks() {
         adverse_funding_block_bps: 0.5,
         funding_exit_weight: 0.5,
         max_exit_bp_adjust: 5.0,
+        ..Default::default()
     };
 
     // Case 1: Primary 1h (+2 bps/h = +48/day) settles in 60s; Hedge 8h (+16 bps/8h = +48/day)
@@ -159,6 +160,7 @@ async fn coordinator_enforces_two_leg_funding_blackout_and_missing_funding_while
         adverse_funding_block_bps: 0.5,
         funding_exit_weight: 0.5,
         max_exit_bp_adjust: 5.0,
+        ..Default::default()
     };
     cfg.market_meta.require_fresh_funding_for_entry = true;
     cfg.validate().unwrap();
@@ -582,6 +584,7 @@ async fn pre_dispatch_guard_revalidates_funding_blackout_expiry_and_oracle_drift
             adverse_funding_block_bps: 0.5,
             funding_exit_weight: 0.5,
             max_exit_bp_adjust: 5.0,
+            ..Default::default()
         };
         cfg.market_meta.require_fresh_funding_for_entry = true;
         cfg.market_meta.max_funding_sample_age_ms = 120_000;

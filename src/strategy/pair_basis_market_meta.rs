@@ -514,18 +514,13 @@ pub(crate) fn revalidate_entry_market_meta(
                 {
                     return Some("invalid_funding_clock");
                 }
-                if fc.next_settlement_ms >= now_ms
-                    && fc.next_settlement_ms - now_ms
-                        <= cfg.funding_settlement.pre_settlement_blackout_ms
-                {
-                    let dir_carry = if decision.direction_primary_buy {
-                        fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
-                    } else {
-                        fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
-                    };
-                    if dir_carry < -cfg.funding_settlement.adverse_funding_block_bps {
-                        return Some("funding_blackout_adverse_carry");
-                    }
+                if crate::strategy::basis_funding_ranking::funding_direction_blackout_blocked(
+                    &cfg.funding_settlement,
+                    Some(fc),
+                    now_ms,
+                    decision.direction_primary_buy,
+                ) {
+                    return Some("funding_blackout_adverse_carry");
                 }
             }
             None => {}
