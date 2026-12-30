@@ -3,6 +3,9 @@
 //! Supports Hyperliquid Native Core (e.g. `BTC`), TradeXYZ (`xyz:*`), and Entropy (`io:*`)
 //! perpetuals over the shared `wss://api.hyperliquid.xyz/ws` protocol.
 
+#[path = "ws_codec_parse.rs"]
+mod parse;
+
 use super::model::{
     BatchModifyAction, CancelAction, CancelByCloidAction, Network, OrderAction, OrderWire,
     ScheduleCancelAction, validate_batch_modify_cloids, validate_hex,
@@ -10,10 +13,10 @@ use super::model::{
 use super::signing::{HyperliquidSigner, L1Signature};
 use crate::transport::{
     PriorityLane, RejectEffect,
-    http_rest::RateLimitReason,
-    ws_exec::{PostOutcome, WsPostCodec, WsRpcReply},
+    ws_exec::{WsPostCodec, WsRpcReply},
 };
 use anyhow::{Context, Result, ensure};
+pub(crate) use parse::{ObservedWsReply, is_rate_limit_message};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use std::{
@@ -553,359 +556,7 @@ const MAX_TRACKED_POST_SHAPES: usize = 1_024;
 /// size, and a refusal's [`RejectEffect`] stays `Unknown`. [`HyperliquidWsCodec`] records
 /// each post's shape at encode time and classifies with it.
 pub fn classify_ws_response(raw: &str) -> WsRpcReply {
-    classify_frame(raw, |_| None)
-}
-
-/// Only `channel == "post"` frames answer a post (`data.id`, `data.response`). Subscription
-/// pushes, `pong`, and any other channel are never RPC replies, even if they carry an `id`
-/// or `status` field. A `channel == "error"` frame is surfaced as `Uncertain`, never as a
-/// refusal, because the venue does not tie it to a request.
-fn classify_frame(raw: &str, shape_of: impl FnOnce(u64) -> Option<RequestShape>) -> WsRpcReply {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return WsRpcReply::Outcome {
-            id: None,
-            outcome: PostOutcome::Uncertain {
-                status: None,
-                message: "malformed JSON WS frame".to_owned(),
-            },
-        };
-    };
-    let data = val.get("data");
-    let id = data.and_then(|d| d.get("id")).and_then(|v| v.as_u64());
-
-    match val.get("channel").and_then(|v| v.as_str()) {
-        Some("post") => {}
-        Some("error") => {
-            let message = data
-                .and_then(extract_message)
-                .unwrap_or_else(|| "Hyperliquid WS error frame".to_owned());
-            return WsRpcReply::Outcome {
-                id,
-                outcome: PostOutcome::Uncertain {
-                    status: leading_http_status(&message),
-                    message,
-                },
-            };
-        }
-        _ => return WsRpcReply::NonRpcFrame,
-    }
-
-    let shape = id.and_then(shape_of);
-    let Some(response) = data.and_then(|d| d.get("response")) else {
-        return WsRpcReply::Outcome {
-            id,
-            outcome: PostOutcome::Uncertain {
-                status: None,
-                message: "Hyperliquid post reply without data.response".to_owned(),
-            },
-        };
-    };
-    let payload = response.get("payload").unwrap_or(&serde_json::Value::Null);
-    let outcome = match response.get("type").and_then(|v| v.as_str()) {
-        Some("action") => classify_action_payload(payload, shape),
-        Some("error") => classify_error_payload(payload),
-        other => PostOutcome::Uncertain {
-            status: None,
-            message: format!("unexpected Hyperliquid post response type {other:?}"),
-        },
-    };
-    WsRpcReply::Outcome { id, outcome }
-}
-
-/// `response.type == "action"`: the request reached the L1, which answers with
-/// `{"status":"ok"|"err","response":...}`, like HTTP `/exchange`.
-fn classify_action_payload(
-    payload: &serde_json::Value,
-    shape: Option<RequestShape>,
-) -> PostOutcome {
-    if has_structured_transmission_failure(payload) {
-        return PostOutcome::TransmissionFailed {
-            message: extract_message(payload)
-                .unwrap_or_else(|| "OrderTransmissionFailed".to_owned()),
-        };
-    }
-    match payload.get("status").and_then(|v| v.as_str()) {
-        Some("ok") => classify_ok_payload(payload, shape),
-        Some("err" | "error") => {
-            let message = payload
-                .get("response")
-                .and_then(extract_message)
-                .or_else(|| extract_message(payload))
-                .unwrap_or_else(|| "Hyperliquid action error".to_owned());
-            if is_rate_limit_message(&message) {
-                return rate_limited(message);
-            }
-            // The L1 refused the whole signed action, batch or not; one result is exact.
-            PostOutcome::Rejected {
-                status: None,
-                code: None,
-                message,
-                effect: shape.map_or(RejectEffect::Unknown, |s| s.kind.action_refusal_effect()),
-            }
-        }
-        _ => {
-            let status = extract_http_status(payload);
-            let message = extract_message(payload)
-                .unwrap_or_else(|| "unrecognized Hyperliquid WS post response".to_owned());
-            if status == Some(429) {
-                return rate_limited(message);
-            }
-            PostOutcome::Uncertain { status, message }
-        }
-    }
-}
-
-/// `response.type == "error"`. Per the post-requests docs: "For errors, a `String` is
-/// returned mirroring the HTTP status code and description that would have been returned if
-/// the request were sent through HTTP." Only a definite 4xx proves the gateway refused the
-/// request before the L1 saw it, so no order changed whatever the action (modify included).
-/// `5xx`, `408`, `499`, timeouts ("Request timed out") and text without a leading status may
-/// have been applied, so they stay `Uncertain` and the OMS reconciles.
-fn classify_error_payload(payload: &serde_json::Value) -> PostOutcome {
-    if has_structured_transmission_failure(payload) {
-        return PostOutcome::TransmissionFailed {
-            message: extract_message(payload)
-                .unwrap_or_else(|| "OrderTransmissionFailed".to_owned()),
-        };
-    }
-    let message = extract_message(payload).unwrap_or_else(|| payload.to_string());
-    let status = extract_http_status(payload).or_else(|| leading_http_status(&message));
-    match status {
-        Some(429) => rate_limited(message),
-        Some(s) if is_definite_refusal(s) => PostOutcome::Rejected {
-            status: Some(s),
-            code: None,
-            message,
-            effect: RejectEffect::OriginalSurvives,
-        },
-        _ => PostOutcome::Uncertain { status, message },
-    }
-}
-
-/// 4xx except `408 Request Timeout` and `499 Client Closed Request`, which do not prove
-/// the request went unprocessed.
-fn is_definite_refusal(status: u16) -> bool {
-    (400..500).contains(&status) && status != 408 && status != 499
-}
-
-/// Parse the leading 3-digit HTTP status of an error string such as `"429 Too Many Requests"`.
-pub(crate) fn leading_http_status(message: &str) -> Option<u16> {
-    let token = message
-        .trim_start()
-        .split(|c: char| c.is_ascii_whitespace() || c == ':')
-        .next()?;
-    if token.len() != 3 || !token.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    token.parse().ok().filter(|s| (100..600).contains(s))
-}
-
-fn rate_limited(message: String) -> PostOutcome {
-    PostOutcome::RateLimited429 {
-        reason: RateLimitReason::Ip,
-        retry_after_ms: 1_000,
-        message,
-    }
-}
-
-/// One entry of `response.data.statuses`.
-enum ItemStatus<'a> {
-    Accepted {
-        label: &'static str,
-        oid: Option<u64>,
-    },
-    Error(&'a str),
-    Unrecognized,
-}
-
-fn parse_item_status(item: &serde_json::Value) -> ItemStatus<'_> {
-    if let Some(err) = item.get("error").and_then(|v| v.as_str()) {
-        return ItemStatus::Error(err);
-    }
-    if item.as_str() == Some("success") {
-        return ItemStatus::Accepted {
-            label: "success",
-            oid: None,
-        };
-    }
-    for (key, label) in [("resting", "resting"), ("filled", "filled")] {
-        if let Some(oid) = item
-            .get(key)
-            .and_then(|v| v.get("oid"))
-            .and_then(|v| v.as_u64())
-        {
-            return ItemStatus::Accepted {
-                label,
-                oid: Some(oid),
-            };
-        }
-    }
-    ItemStatus::Unrecognized
-}
-
-/// `{"status":"ok"}` replies. The L1 accepted the action, but each item has its own status
-/// and one [`PostOutcome`] can summarize them only when the action holds exactly one item,
-/// or when every item of a batch succeeded.
-fn classify_ok_payload(payload: &serde_json::Value, shape: Option<RequestShape>) -> PostOutcome {
-    let Some(statuses) = payload
-        .pointer("/response/data/statuses")
-        .and_then(|v| v.as_array())
-    else {
-        if let Some(shape) = shape.filter(|s| s.kind.expects_statuses()) {
-            return PostOutcome::Uncertain {
-                status: Some(200),
-                message: format!(
-                    "Hyperliquid ok reply without statuses for a {:?} action",
-                    shape.kind
-                ),
-            };
-        }
-        return PostOutcome::Confirmed200 {
-            order_id: None,
-            client_id: None,
-            status: "ok".to_owned(),
-        };
-    };
-
-    let expected = shape.map_or(statuses.len(), |s| s.items);
-    if statuses.is_empty() || statuses.len() != expected {
-        return PostOutcome::Uncertain {
-            status: Some(200),
-            message: format!(
-                "Hyperliquid statuses count {} does not match {expected} request items",
-                statuses.len()
-            ),
-        };
-    }
-    if let [item] = statuses.as_slice() {
-        return classify_single_status(item, shape.map(|s| s.kind));
-    }
-    classify_batch_statuses(statuses)
-}
-
-fn classify_single_status(item: &serde_json::Value, kind: Option<ActionKind>) -> PostOutcome {
-    match parse_item_status(item) {
-        ItemStatus::Accepted { label, oid } => PostOutcome::Confirmed200 {
-            order_id: oid.map(|o| o.to_string()),
-            client_id: None,
-            status: label.to_owned(),
-        },
-        ItemStatus::Error(err) if is_rate_limit_message(err) => rate_limited(err.to_owned()),
-        ItemStatus::Error(err) => PostOutcome::Rejected {
-            status: Some(200),
-            code: Some("ACTION_STATUS_ERROR".to_owned()),
-            message: err.to_owned(),
-            effect: kind.map_or(RejectEffect::Unknown, ActionKind::item_error_effect),
-        },
-        ItemStatus::Unrecognized => PostOutcome::Uncertain {
-            status: Some(200),
-            message: format!("unrecognized Hyperliquid status entry: {item}"),
-        },
-    }
-}
-
-/// A multi-item batch is `Confirmed200` only when every item succeeded, and then with
-/// `order_id: None`: one id cannot stand for the batch, so callers attribute oids per cloid
-/// from `orderUpdates` (or `openOrders`). Any refused or unrecognized item makes the whole
-/// request `Uncertain` so the OMS keeps every reservation and reconciles item by item.
-fn classify_batch_statuses(statuses: &[serde_json::Value]) -> PostOutcome {
-    let mut accepted = 0usize;
-    let mut refused = 0usize;
-    let mut unrecognized = 0usize;
-    let mut common_label: Option<&'static str> = None;
-    let mut labels_differ = false;
-    let mut first_error: Option<&str> = None;
-    for item in statuses {
-        match parse_item_status(item) {
-            ItemStatus::Accepted { label, .. } => {
-                accepted += 1;
-                match common_label {
-                    None => common_label = Some(label),
-                    Some(prev) if prev != label => labels_differ = true,
-                    Some(_) => {}
-                }
-            }
-            ItemStatus::Error(err) => {
-                refused += 1;
-                first_error.get_or_insert(err);
-            }
-            ItemStatus::Unrecognized => unrecognized += 1,
-        }
-    }
-    if accepted == statuses.len() {
-        let status = if labels_differ {
-            "ok"
-        } else {
-            common_label.unwrap_or("ok")
-        };
-        return PostOutcome::Confirmed200 {
-            order_id: None,
-            client_id: None,
-            status: status.to_owned(),
-        };
-    }
-    PostOutcome::Uncertain {
-        status: Some(200),
-        message: format!(
-            "Hyperliquid batch of {}: {accepted} accepted, {refused} refused, {unrecognized} \
-             unrecognized; reconcile each item (first error: {})",
-            statuses.len(),
-            first_error.unwrap_or("none")
-        ),
-    }
-}
-
-fn extract_http_status(val: &serde_json::Value) -> Option<u16> {
-    val.get("httpStatus")
-        .and_then(|v| v.as_u64())
-        .or_else(|| val.get("status").and_then(|v| v.as_u64()))
-        .and_then(|s| u16::try_from(s).ok())
-}
-
-fn extract_message(val: &serde_json::Value) -> Option<String> {
-    if let Some(s) = val.as_str() {
-        return Some(s.to_owned());
-    }
-    for key in ["message", "error", "response", "reason"] {
-        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
-            return Some(s.to_owned());
-        }
-    }
-    None
-}
-
-/// `TransmissionFailed` tells the OMS the request is guaranteed unsent and may be resent, so
-/// it requires an explicit structured marker. Hyperliquid documents no such marker; free
-/// text that merely mentions "transmission" is classified like any other error.
-fn has_structured_transmission_failure(val: &serde_json::Value) -> bool {
-    val.get("errorType")
-        .and_then(|v| v.as_str())
-        .is_some_and(|t| t.eq_ignore_ascii_case("Transmission"))
-        || val.get("code").and_then(|v| v.as_str()) == Some("OrderTransmissionFailed")
-}
-
-/// Phrases that open a Hyperliquid rate-limit refusal. `"Too many requests"` is the
-/// description of HTTP `429` (RFC 6585 §4), which post errors mirror: "For errors, a
-/// `String` is returned mirroring the HTTP status code and description" (gitbook
-/// `websocket/post-requests`). `"Too many cumulative requests"` opens the L1 address-based
-/// limit refusal ("1 request per 1 USDC traded cumulatively", gitbook
-/// `rate-limits-and-user-limits`); the gitbook does not print that refusal's text, so the
-/// phrase is kept from the prior classifier rather than quoted from the docs.
-const HL_RATE_LIMIT_PREFIXES: [&str; 2] = ["too many requests", "too many cumulative requests"];
-
-/// A rate limit is recognised only by a leading HTTP `429` status or a message that opens
-/// with one of [`HL_RATE_LIMIT_PREFIXES`]. Substrings are never trusted: an order refusal
-/// naming `asset=110429` or a price `429.5` is not a rate limit.
-pub(crate) fn is_rate_limit_message(msg: &str) -> bool {
-    if leading_http_status(msg) == Some(429) {
-        return true;
-    }
-    let trimmed = msg.trim_start();
-    HL_RATE_LIMIT_PREFIXES.iter().any(|prefix| {
-        trimmed
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    })
+    parse::classify_frame_observed(raw, |_| None).reply
 }
 
 /// Codec connecting [`HyperliquidWsOp`] to [`crate::transport::ws_exec::WsExecutionTransport`].
@@ -941,6 +592,13 @@ impl HyperliquidWsCodec {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id)
     }
+
+    /// Single-pass classification returning both the transport [`WsRpcReply`] and (for
+    /// `channel == "post"`, `data.response.type == "action"`) the zero-copy borrowed raw JSON
+    /// slice of `data.response.payload` inside `frame_text`.
+    pub(crate) fn classify_observed<'a>(&self, frame_text: &'a str) -> ObservedWsReply<'a> {
+        parse::classify_frame_observed(frame_text, |id| self.take_shape(id))
+    }
 }
 
 impl WsPostCodec<HyperliquidWsOp> for HyperliquidWsCodec {
@@ -951,7 +609,7 @@ impl WsPostCodec<HyperliquidWsOp> for HyperliquidWsCodec {
     }
 
     fn classify_response(&self, frame_text: &str) -> WsRpcReply {
-        classify_frame(frame_text, |id| self.take_shape(id))
+        self.classify_observed(frame_text).reply
     }
 
     fn is_place_for(&self, op: &HyperliquidWsOp, client_id: &str) -> bool {
@@ -987,7 +645,9 @@ mod tests {
     use crate::exchanges::hyperliquid::model::{
         CancelByCloidWire, CancelWire, ModifyWire, PerpAsset, PerpOrder, TimeInForce,
     };
-    use crate::transport::ws_exec::{WsExecEvent, WsExecutionConfig, WsExecutionTransport};
+    use crate::transport::ws_exec::{
+        PostOutcome, WsExecEvent, WsExecutionConfig, WsExecutionTransport,
+    };
     use futures::{SinkExt, StreamExt};
     use rust_decimal::Decimal;
     use serde_json::json;
@@ -1560,9 +1220,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(leading_http_status("  404 Not Found"), Some(404));
-        assert_eq!(leading_http_status("4040 bytes"), None);
-        assert_eq!(leading_http_status("12"), None);
+        assert_eq!(parse::leading_http_status("  404 Not Found"), Some(404));
+        assert_eq!(parse::leading_http_status("4040 bytes"), None);
+        assert_eq!(parse::leading_http_status("12"), None);
     }
 
     #[test]

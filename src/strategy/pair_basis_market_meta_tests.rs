@@ -545,3 +545,220 @@ fn market_meta_config_validation_rejects_invalid_knobs() {
     c.funding_settlement_sync_tol_ms = 60_001;
     assert!(c.validate().is_err());
 }
+
+#[tokio::test]
+async fn pre_dispatch_guard_revalidates_funding_blackout_expiry_and_oracle_drift_across_awaits() {
+    use aleph_domain::{Clock, MonotonicNs};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct StepClock(Arc<AtomicU64>);
+    impl Clock for StepClock {
+        fn now_unix_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn now_unix_ns(&self) -> u64 {
+            self.0.load(Ordering::SeqCst).saturating_mul(1_000_000)
+        }
+        fn now_monotonic_ns(&self) -> MonotonicNs {
+            MonotonicNs(self.0.load(Ordering::SeqCst).saturating_mul(1_000_000))
+        }
+    }
+
+    let make_coord = |multi: bool| {
+        let mut cfg: PairBasisConfig = test_support::test_cfg(
+            "hl_xyz_guard_reval",
+            mk_spec(VenueKind::TradeXyz, "xyz:NVDA", "USDC"),
+            mk_spec(VenueKind::Entropy, "io:NVDA", "USDC"),
+        );
+        cfg.max_order_usd = 50.0;
+        cfg.max_book_age_ms = 10_000;
+        cfg.market_meta.funding_settlement = FundingSettlementConfig {
+            enabled: true,
+            pre_settlement_blackout_ms: 120_000,
+            adverse_funding_block_bps: 0.5,
+            funding_exit_weight: 0.5,
+            max_exit_bp_adjust: 5.0,
+        };
+        cfg.market_meta.require_fresh_funding_for_entry = true;
+        cfg.market_meta.max_funding_sample_age_ms = 120_000;
+        cfg.market_meta.max_oracle_divergence_bps = 25.0;
+        cfg.market_meta.max_oracle_sample_age_ms = 5_000;
+        if multi {
+            cfg.market_meta.multi_oracle = Some(MultiOraclePolicy {
+                min_sources: 2,
+                max_oracle_age_ms: 5_000,
+                max_future_skew_ms: 2_000,
+                max_inter_source_spread_bps: 15.0,
+            });
+        }
+        cfg.validate().unwrap();
+        let p = SimVenuePort::new(cfg.primary.clone(), 200.0).unwrap();
+        let h = SimVenuePort::new(cfg.hedge.clone(), 200.0).unwrap();
+        let coord =
+            PairBasisCoordinator::new(cfg, p.clone(), h.clone(), 400.0, 20_000, None).unwrap();
+        (coord, p, h)
+    };
+
+    let mk_fund = |rate: f64, settle: u64, sampled: u64| VenueLegFundingSample {
+        rate_bps_per_period: rate,
+        period_ms: 3_600_000,
+        next_settlement_ms: settle,
+        sampled_at_ms: sampled,
+    };
+    let mk_ora = |id: &str, px: &str, ts: u64| ReferenceOracleSample {
+        source_id: id.into(),
+        price: dec(px),
+        source_ms: ts,
+        receipt_ms: ts,
+    };
+
+    // Wednesday 2026-12-16 16:00:00 UTC (mid-US RTH so +200ms stays in the exact same regime).
+    let t0 = 1_797_436_800_000_u64;
+
+    // 1. Pre-send clock advance (+200ms) crosses into pre_settlement_blackout_ms (120_000ms)
+    //    with adverse funding carry (-2.0 bps < -0.5) -> Guard::check blocks BEFORE wire send!
+    {
+        let (mut coord, p, h) = make_coord(false);
+        p.set_book(mk_book(t0, "99.98", "100.00"));
+        h.set_book(mk_book(t0, "100.20", "100.22"));
+        p.set_funding_sample(Some(mk_fund(3.0, t0 + 120_100, t0 - 1_000)));
+        h.set_funding_sample(Some(mk_fund(1.0, t0 + 120_100, t0 - 1_000)));
+        let clk_val = Arc::new(AtomicU64::new(t0));
+        let clk = StepClock(Arc::clone(&clk_val));
+        let bumped = Arc::clone(&clk_val);
+        let out = coord
+            .step_live(
+                &clk,
+                |_, _, _| None,
+                move |_| {
+                    bumped.store(t0 + 200, Ordering::SeqCst);
+                    None
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::Hold { ref reason } if reason == "funding_blackout_adverse_carry"),
+            "pre-dispatch blackout crossing must block entry: {out:?}"
+        );
+        assert_eq!(coord.metrics().executed_entries, 0);
+        assert!(coord.core().inv_primary().is_zero());
+    }
+
+    // 2. Pre-send clock advance (+200ms) ages multi-oracle samples past max_oracle_age_ms (5_000ms)
+    //    -> Guard::check blocks with multi_oracle_consensus_failed!
+    {
+        let (mut coord, p, h) = make_coord(true);
+        p.set_book(mk_book(t0, "99.98", "100.00"));
+        h.set_book(mk_book(t0, "100.20", "100.22"));
+        p.set_funding_sample(Some(mk_fund(1.0, t0 + 600_000, t0 - 1_000)));
+        h.set_funding_sample(Some(mk_fund(3.0, t0 + 600_000, t0 - 1_000)));
+        p.set_oracle_sample(Some(mk_ora("hl_xyz", "100.10", t0 - 4_900)));
+        h.set_oracle_sample(Some(mk_ora("hl_io", "100.10", t0 - 4_900)));
+        let clk_val = Arc::new(AtomicU64::new(t0));
+        let clk = StepClock(Arc::clone(&clk_val));
+        let bumped = Arc::clone(&clk_val);
+        let out = coord
+            .step_live(
+                &clk,
+                |_, _, _| None,
+                move |_| {
+                    bumped.store(t0 + 200, Ordering::SeqCst);
+                    None
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::Hold { ref reason } if reason == "multi_oracle_consensus_failed"),
+            "pre-dispatch stale multi-oracle must block entry: {out:?}"
+        );
+        assert_eq!(coord.metrics().executed_entries, 0);
+    }
+
+    // 3. Background meta poller publishes a +60bp divergent oracle right before dispatch ->
+    //    Guard::check blocks with oracle_divergence_reduce_only!
+    {
+        let (mut coord, p, h) = make_coord(false);
+        p.set_book(mk_book(t0, "99.98", "100.00"));
+        h.set_book(mk_book(t0, "100.20", "100.22"));
+        p.set_funding_sample(Some(mk_fund(1.0, t0 + 600_000, t0 - 1_000)));
+        h.set_funding_sample(Some(mk_fund(3.0, t0 + 600_000, t0 - 1_000)));
+        h.set_oracle_sample(Some(mk_ora("hl_io", "100.10", t0 - 100)));
+        let clk_val = Arc::new(AtomicU64::new(t0));
+        let clk = StepClock(Arc::clone(&clk_val));
+        let h_mut = h.clone();
+        let bumped = Arc::clone(&clk_val);
+        let out = coord
+            .step_live(
+                &clk,
+                |_, _, _| None,
+                move |_| {
+                    bumped.store(t0 + 50, Ordering::SeqCst);
+                    h_mut.set_oracle_sample(Some(mk_ora("hl_io", "100.80", t0 + 50)));
+                    None
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, PairStepOutcome::Hold { ref reason } if reason == "oracle_divergence_reduce_only"),
+            "fresh divergent oracle arriving pre-dispatch must block entry: {out:?}"
+        );
+        assert_eq!(coord.metrics().executed_entries, 0);
+    }
+
+    // 4. Direct unit checks: single-oracle expiry (oracle_stale_at_dispatch) & funding expiry.
+    let mut meta_cfg = PairMarketMetaConfig::default();
+    meta_cfg.funding_settlement.enabled = true;
+    meta_cfg.max_funding_sample_age_ms = 60_000;
+    meta_cfg.max_oracle_sample_age_ms = 5_000;
+    let (pb, hb) = (
+        mk_book(t0, "99.98", "100.00"),
+        mk_book(t0, "100.20", "100.22"),
+    );
+    assert_eq!(
+        revalidate_entry_market_meta(
+            &meta_cfg,
+            2_000,
+            t0 + 200,
+            &pb,
+            &hb,
+            EntryMarketMetaDecision {
+                direction_primary_buy: true,
+                primary_price_scale: Decimal::ONE,
+                had_funding_at_decision: true,
+                had_oracle_at_decision: false,
+            },
+            Some(mk_fund(1.0, t0 + 600_000, t0 - 59_900)),
+            Some(mk_fund(2.0, t0 + 600_000, t0 - 59_900)),
+            None,
+            None,
+        ),
+        Some("funding_sample_missing_or_stale")
+    );
+    assert_eq!(
+        revalidate_entry_market_meta(
+            &meta_cfg,
+            2_000,
+            t0 + 200,
+            &pb,
+            &hb,
+            EntryMarketMetaDecision {
+                direction_primary_buy: true,
+                primary_price_scale: Decimal::ONE,
+                had_funding_at_decision: false,
+                had_oracle_at_decision: true,
+            },
+            None,
+            None,
+            None,
+            Some(mk_ora("hl_io", "100.10", t0 - 4_900)),
+        ),
+        Some("oracle_stale_at_dispatch")
+    );
+}

@@ -668,3 +668,113 @@ async fn hl_ws_exec_outer_timeout_drop_still_records_live_action_weight() {
     let _ = std::fs::remove_file(&attempts_path);
     let _ = std::fs::remove_file(&events_path);
 }
+
+#[test]
+fn hl_ws_codec_classify_observed_single_pass_borrows_zero_copy_slice_and_matches_dom() {
+    use crate::exchanges::hyperliquid::ws_codec::{HyperliquidWsCodec, classify_ws_response};
+    use crate::exchanges::hyperliquid::ws_exec::RecordingHlWsCodec;
+    use crate::transport::{
+        RejectEffect,
+        ws_exec::{PostOutcome, WsPostCodec, WsRpcReply},
+    };
+    use serde_json::Value;
+
+    let codec = HyperliquidWsCodec::new();
+    let payloads = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let recording = RecordingHlWsCodec::new(Arc::clone(&payloads));
+
+    // 1. Hot-path action reply: action_payload must borrow directly inside `frame` (zero-copy!).
+    let payload_body = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"oid":4242,"totalSz":"0.1","avgPx":"100.5"}}]}}}"#;
+    let frame = format!(
+        r#"{{"channel":"post","data":{{"id":7,"response":{{"type":"action","payload":{payload_body}}}}}}}"#
+    );
+    let obs = codec.classify_observed(&frame);
+    assert_eq!(
+        obs.reply,
+        WsRpcReply::Outcome {
+            id: Some(7),
+            outcome: PostOutcome::Confirmed200 {
+                order_id: Some("4242".to_owned()),
+                client_id: None,
+                status: "filled".to_owned(),
+            },
+        }
+    );
+    let (cap_id, cap_slice) = obs.action_payload.expect("action payload captured");
+    assert_eq!(cap_id, 7);
+    assert_eq!(cap_slice, payload_body);
+    let base = frame.as_ptr() as usize;
+    let end = base + frame.len();
+    let ptr = cap_slice.as_ptr() as usize;
+    assert!(
+        ptr >= base && ptr + cap_slice.len() <= end,
+        "action_payload must borrow zero-copy subslice of frame_text"
+    );
+
+    // 2. Duplicate keys use last-wins semantics matching serde_json::Value.
+    let dup = r#"{"channel":"pong","channel":"post","data":{"id":7,"id":8,"response":{"type":"error","type":"action","payload":{"status":"err","status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":99}}]}}}}}}"#;
+    let obs_dup = codec.classify_observed(dup);
+    assert_eq!(
+        obs_dup.reply,
+        WsRpcReply::Outcome {
+            id: Some(8),
+            outcome: PostOutcome::Confirmed200 {
+                order_id: Some("99".to_owned()),
+                client_id: None,
+                status: "resting".to_owned(),
+            },
+        }
+    );
+    let (dup_id, dup_slice) = obs_dup.action_payload.expect("dup action payload");
+    assert_eq!(dup_id, 8);
+    let dup_val: Value = serde_json::from_str(dup_slice).unwrap();
+    assert_eq!(dup_val["status"], "ok");
+
+    // 3. Transmission failure takes precedence even when status=="ok"; item key precedence matches DOM.
+    let tx_fail = r#"{"channel":"post","data":{"id":9,"response":{"type":"action","payload":{"status":"ok","errorType":"Transmission","message":"OrderTransmissionFailed"}}}}"#;
+    assert!(matches!(
+        codec.classify_observed(tx_fail).reply,
+        WsRpcReply::Outcome {
+            id: Some(9),
+            outcome: PostOutcome::TransmissionFailed { .. }
+        }
+    ));
+    let item_prec = r#"{"channel":"post","data":{"id":10,"response":{"type":"action","payload":{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":1},"error":"denied","filled":{"oid":2}}]}}}}}}"#;
+    assert!(matches!(
+        codec.classify_observed(item_prec).reply,
+        WsRpcReply::Outcome {
+            id: Some(10),
+            outcome: PostOutcome::Rejected {
+                effect: RejectEffect::Unknown,
+                ref message,
+                ..
+            }
+        } if message == "denied"
+    ));
+
+    // 4. Non-object valid JSON -> NonRpcFrame; malformed / trailing garbage -> Uncertain.
+    for non_obj in ["null", "[]", "123", "\"hello\"", r#"{"channel":"pong"}"#] {
+        let o = codec.classify_observed(non_obj);
+        assert_eq!(o.reply, WsRpcReply::NonRpcFrame, "input={non_obj}");
+        assert_eq!(o.action_payload, None);
+    }
+    for bad in ["{bad", r#"{"channel":"pong"} trailing"#, ""] {
+        assert!(matches!(
+            classify_ws_response(bad),
+            WsRpcReply::Outcome {
+                id: None,
+                outcome: PostOutcome::Uncertain { .. }
+            }
+        ));
+    }
+
+    // 5. RecordingHlWsCodec caches id>0 single-pass raw payload and skips unusable id==0.
+    let id0_frame = r#"{"channel":"post","data":{"id":0,"response":{"type":"action","payload":{"status":"ok"}}}}"#;
+    let _ = recording.classify_response(id0_frame);
+    assert!(!payloads.lock().unwrap().contains_key(&0));
+    let _ = recording.classify_response(&frame);
+    assert_eq!(
+        payloads.lock().unwrap().get(&7).map(String::as_str),
+        Some(payload_body)
+    );
+}

@@ -30,46 +30,19 @@ const MAX_CACHED_PAYLOADS: usize = 256;
 const DEFAULT_HL_WS_SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Codec wrapper capturing raw `response.payload` JSON strings from `channel="post"` action frames
-/// so callers can run exact `ExecutionStatus` parsing (`avgPx`, `totalSz`, `oid`, `expiresAfter`).
-struct RecordingHlWsCodec {
+/// in a single parse pass via [`HyperliquidWsCodec::classify_observed`] so callers can run exact
+/// `ExecutionStatus` parsing (`avgPx`, `totalSz`, `oid`, `expiresAfter`) without double JSON
+/// parsing or under-lock `serde_json::Value::to_string()` re-serialization.
+pub(super) struct RecordingHlWsCodec {
     inner: HyperliquidWsCodec,
     payloads: Arc<Mutex<BTreeMap<u64, String>>>,
 }
 
 impl RecordingHlWsCodec {
-    fn new(payloads: Arc<Mutex<BTreeMap<u64, String>>>) -> Self {
+    pub(super) fn new(payloads: Arc<Mutex<BTreeMap<u64, String>>>) -> Self {
         Self {
             inner: HyperliquidWsCodec::new(),
             payloads,
-        }
-    }
-
-    fn record_action_payload(&self, frame_text: &str) {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(frame_text) else {
-            return;
-        };
-        if val.get("channel").and_then(|v| v.as_str()) != Some("post") {
-            return;
-        }
-        let Some(data) = val.get("data") else {
-            return;
-        };
-        let Some(id) = data.get("id").and_then(|v| v.as_u64()) else {
-            return;
-        };
-        let Some(response) = data.get("response") else {
-            return;
-        };
-        if response.get("type").and_then(|v| v.as_str()) != Some("action") {
-            return;
-        }
-        let Some(payload) = response.get("payload") else {
-            return;
-        };
-        let mut map = self.payloads.lock().unwrap_or_else(PoisonError::into_inner);
-        map.insert(id, payload.to_string());
-        while map.len() > MAX_CACHED_PAYLOADS {
-            map.pop_first();
         }
     }
 }
@@ -86,8 +59,19 @@ impl WsPostCodec<HyperliquidWsOp> for RecordingHlWsCodec {
     }
 
     fn classify_response(&self, frame_text: &str) -> WsRpcReply {
-        self.record_action_payload(frame_text);
-        self.inner.classify_response(frame_text)
+        let observed = self.inner.classify_observed(frame_text);
+        if let Some((id, raw_payload)) = observed.action_payload
+            && id > 0
+        {
+            // Copy the exact wire slice outside the lock; zero JSON DOM re-serialization.
+            let owned = raw_payload.to_owned();
+            let mut map = self.payloads.lock().unwrap_or_else(PoisonError::into_inner);
+            map.insert(id, owned);
+            while map.len() > MAX_CACHED_PAYLOADS {
+                map.pop_first();
+            }
+        }
+        observed.reply
     }
 
     fn is_place_for(&self, op: &HyperliquidWsOp, client_id: &str) -> bool {

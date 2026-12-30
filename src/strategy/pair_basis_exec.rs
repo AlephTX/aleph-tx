@@ -656,6 +656,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             } => {
                 self.metrics.signals_enter += 1;
                 let second_leg = self.resolved_first_leg().other();
+                let had_oracle_at_decision = oracle_inputs.reference_oracle_px.is_some()
+                    || !oracle_inputs.reference_oracles.is_empty();
                 let entry_guard = (!self.cfg.dry_run).then_some(entry::Guard {
                     decision,
                     slot_valuation,
@@ -665,6 +667,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     hedge: &hedge_book,
                     admission,
                     second_leg,
+                    market_meta: super::market_meta::EntryMarketMetaDecision {
+                        direction_primary_buy,
+                        primary_price_scale,
+                        had_funding_at_decision: funding_clock.is_some(),
+                        had_oracle_at_decision,
+                    },
                 });
                 let out = self
                     .execute_paired_order(

@@ -472,6 +472,121 @@ pub(crate) fn resolve_pair_oracle_inputs(
     }
 }
 
+/// Decision-time market-metadata context carried into pre-dispatch [`entry::Guard`] revalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntryMarketMetaDecision {
+    pub(crate) direction_primary_buy: bool,
+    pub(crate) primary_price_scale: Decimal,
+    pub(crate) had_funding_at_decision: bool,
+    pub(crate) had_oracle_at_decision: bool,
+}
+
+/// Revalidate funding-settlement blackout/freshness and oracle consensus/divergence right before
+/// dispatching a new pair's opening leg, catching boundary crossings or metadata expiry that
+/// occurred during async pre-send awaits or journal appends.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn revalidate_entry_market_meta(
+    cfg: &PairMarketMetaConfig,
+    max_venue_clock_skew_ms: u64,
+    now_ms: u64,
+    eval_primary: &NormalizedLegBook,
+    hedge_book: &NormalizedLegBook,
+    decision: EntryMarketMetaDecision,
+    primary_funding: Option<VenueLegFundingSample>,
+    hedge_funding: Option<VenueLegFundingSample>,
+    primary_oracle: Option<ReferenceOracleSample>,
+    hedge_oracle: Option<ReferenceOracleSample>,
+) -> Option<&'static str> {
+    if cfg.funding_settlement.enabled {
+        match join_leg_funding_samples(
+            primary_funding,
+            hedge_funding,
+            now_ms,
+            cfg.max_funding_sample_age_ms,
+            cfg.funding_settlement_sync_tol_ms,
+        ) {
+            None if cfg.require_fresh_funding_for_entry || decision.had_funding_at_decision => {
+                return Some("funding_sample_missing_or_stale");
+            }
+            Some(fc) => {
+                if !fc.primary_funding_bps_per_period.is_finite()
+                    || !fc.hedge_funding_bps_per_period.is_finite()
+                {
+                    return Some("invalid_funding_clock");
+                }
+                if fc.next_settlement_ms >= now_ms
+                    && fc.next_settlement_ms - now_ms
+                        <= cfg.funding_settlement.pre_settlement_blackout_ms
+                {
+                    let dir_carry = if decision.direction_primary_buy {
+                        fc.hedge_funding_bps_per_period - fc.primary_funding_bps_per_period
+                    } else {
+                        fc.primary_funding_bps_per_period - fc.hedge_funding_bps_per_period
+                    };
+                    if dir_carry < -cfg.funding_settlement.adverse_funding_block_bps {
+                        return Some("funding_blackout_adverse_carry");
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    if decision.primary_price_scale <= Decimal::ZERO {
+        return Some("oracle_invalid_reduce_only");
+    }
+    let oracles = resolve_pair_oracle_inputs(
+        primary_oracle,
+        hedge_oracle,
+        decision.primary_price_scale,
+        false,
+        eval_primary,
+        hedge_book,
+        now_ms,
+        max_venue_clock_skew_ms,
+        cfg,
+    );
+    if let Some(reason) = oracles.oracle_entry_block_reason {
+        return Some(reason);
+    }
+    if let Some(ref policy) = cfg.multi_oracle {
+        match evaluate_multi_source_oracle_median(now_ms, &oracles.reference_oracles, policy) {
+            Ok(consensus) => {
+                if !books_within_oracle_divergence(
+                    eval_primary,
+                    hedge_book,
+                    consensus.median_price,
+                    cfg.max_oracle_divergence_bps,
+                ) {
+                    return Some("oracle_divergence_reduce_only");
+                }
+            }
+            Err(_) => return Some("multi_oracle_consensus_failed"),
+        }
+    } else {
+        match oracles.reference_oracle_px {
+            Some(oracle_px) => {
+                if !books_within_oracle_divergence(
+                    eval_primary,
+                    hedge_book,
+                    oracle_px,
+                    cfg.max_oracle_divergence_bps,
+                ) {
+                    return Some("oracle_divergence_reduce_only");
+                }
+            }
+            None if cfg.require_reference_oracle_for_entry => {
+                return Some("oracle_missing_reduce_only");
+            }
+            None if decision.had_oracle_at_decision => {
+                return Some("oracle_stale_at_dispatch");
+            }
+            None => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "pair_basis_market_meta_tests.rs"]
 mod tests;
