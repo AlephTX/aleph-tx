@@ -58,15 +58,18 @@ pub(in crate::strategy::basis_replay) fn build_fifo_challenger_competitors<
     states
 }
 
-/// Give `active_rotation_challenger` first right of refusal on available margin in
-/// `EdgePerQuotaAllocator` without venue caps (`P1-2`). Returns `Some(res)` if `ctx.sym_idx`
-/// IS the challenger; otherwise deducts the challenger's reserved margin from `avail_margin`.
+/// Give `active_rotation_challenger` first right of refusal on available margin AND portfolio
+/// gross notional headroom in `EdgePerQuotaAllocator` without venue caps (`P1-2`, `R3 P1-1`).
+/// Returns `Some(res)` if `ctx.sym_idx` IS the challenger; otherwise deducts the challenger's
+/// reserved margin from `avail_margin` and one-side notional from `port_rem_one_side`.
 pub(in crate::strategy::basis_replay) fn preallocate_priority_challenger_without_venue_caps(
     ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
     norm_cfg: EdgePerQuotaConfig,
     opps: &mut Vec<crate::strategy::track02_allocator::PairOpportunity>,
     avail_margin: &mut f64,
+    port_rem_one_side: &mut Option<f64>,
     cap_margin: f64,
+    downsizing: bool,
 ) -> Option<Option<f64>> {
     let chal_idx = ctx.active_rotation_challenger?;
     let chal_sym = &ctx.manifest.entries[chal_idx].symbol;
@@ -80,6 +83,16 @@ pub(in crate::strategy::basis_replay) fn preallocate_priority_challenger_without
     {
         return (ctx.sym_idx == chal_idx).then_some(None);
     }
+    let eff_req = match *port_rem_one_side {
+        Some(p) if !p.is_finite() || p <= 1e-9 => {
+            return (ctx.sym_idx == chal_idx).then_some(None);
+        }
+        Some(p) if !downsizing && chal.requested_notional_usd > p + 1e-6 => {
+            return (ctx.sym_idx == chal_idx).then_some(None);
+        }
+        Some(p) => chal.requested_notional_usd.min(p),
+        None => chal.requested_notional_usd,
+    };
     let mult = if chal.is_off_hours {
         norm_cfg.off_hours_imr_multiplier
     } else {
@@ -88,11 +101,10 @@ pub(in crate::strategy::basis_replay) fn preallocate_priority_challenger_without
     let eff_imr = (chal.base_imr_fraction * mult).max(1e-4);
     let max_sym = cap_margin * norm_cfg.max_single_symbol_quota_share;
     let sym_rem = (max_sym - chal.existing_symbol_margin_usd.max(0.0)).max(0.0);
-    let alloc_margin = (chal.requested_notional_usd * eff_imr)
-        .min(sym_rem)
-        .min(*avail_margin);
+    let alloc_margin = (eff_req * eff_imr).min(sym_rem).min(*avail_margin);
     let alloc_ntl = alloc_margin / eff_imr;
     if alloc_margin <= 1e-9
+        || (!downsizing && alloc_ntl + 1e-6 < chal.requested_notional_usd)
         || (chal.min_executable_notional_usd > 0.0
             && alloc_ntl + 1e-9 < chal.min_executable_notional_usd)
     {
@@ -102,6 +114,9 @@ pub(in crate::strategy::basis_replay) fn preallocate_priority_challenger_without
         return Some(Some(alloc_ntl));
     }
     *avail_margin = (*avail_margin - alloc_margin).max(0.0);
+    if let Some(p) = port_rem_one_side.as_mut() {
+        *p = (*p - alloc_ntl).max(0.0);
+    }
     None
 }
 

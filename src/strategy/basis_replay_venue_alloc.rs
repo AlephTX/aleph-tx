@@ -330,7 +330,7 @@ fn resolve_without_venue_caps(
     allocator: EdgePerQuotaAllocator,
     observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
     active: ActiveAllocInput,
-    port_rem_one_side: Option<f64>,
+    mut port_rem_one_side: Option<f64>,
     downsizing: bool,
     mut avail_margin: f64,
     cap_margin: f64,
@@ -392,7 +392,9 @@ fn resolve_without_venue_caps(
         allocator.config(),
         &mut opps,
         &mut avail_margin,
+        &mut port_rem_one_side,
         cap_margin,
+        downsizing,
     ) {
         return res;
     }
@@ -405,10 +407,22 @@ fn resolve_without_venue_caps(
         },
     );
     let target_sym = &ctx.manifest.entries[ctx.sym_idx].symbol;
-    allocs
+    let alloc_ntl = allocs
         .iter()
         .find(|a| &a.symbol == target_sym)
-        .map(|a| a.allocated_notional_usd)
+        .map(|a| a.allocated_notional_usd)?;
+    if let Some(rem) = port_rem_one_side {
+        let capped = alloc_ntl.min(rem);
+        if !capped.is_finite()
+            || capped <= 1e-9
+            || (!downsizing && capped + 1e-6 < active.requested_usd)
+            || (downsizing && active.min_usd > 0.0 && capped + 1e-6 < active.min_usd)
+        {
+            return None;
+        }
+        return Some(capped);
+    }
+    Some(alloc_ntl)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -533,6 +547,7 @@ fn resolve_with_venue_caps(
     });
 
     let mut remaining_margin = avail_margin;
+    let mut rem_port = ctx.active_rotation_challenger.and(port_rem_one_side);
     let mut remaining_margin_by_symbol = BTreeMap::<String, f64>::new();
     let mut extra_venue_notional = BTreeMap::<String, f64>::new();
     let mut extra_venue_margin = BTreeMap::<String, f64>::new();
@@ -558,8 +573,14 @@ fn resolve_with_venue_caps(
             VenueHeadroom::Unbounded => None,
             VenueHeadroom::Capped(v_rem) => Some(v_rem),
         };
+        let cap_rem = match (venue_rem, rem_port) {
+            (Some(v), Some(p)) => Some(v.min(p)),
+            (Some(v), None) => Some(v),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
 
-        let (eff_req, eff_min) = if let Some(v_rem) = venue_rem {
+        let (eff_req, eff_min) = if let Some(v_rem) = cap_rem {
             if !downsizing {
                 if cand.requested_usd > v_rem + 1e-6 {
                     continue;
@@ -586,7 +607,7 @@ fn resolve_with_venue_caps(
                     ) else {
                         continue;
                     };
-                    let ext_rem = Some(port_rem_one_side.map_or(v_rem, |p| p.min(v_rem)));
+                    let ext_rem = Some(rem_port.map_or(v_rem, |p| p.min(v_rem)));
                     let Some(re_score) =
                         same_kernel_portfolio::score_visible_replay_competitor_with_state(
                             &ctx.configs[cand.sym_idx],
@@ -633,6 +654,9 @@ fn resolve_with_venue_caps(
             return Some(alloc_notional);
         }
         remaining_margin = (remaining_margin - alloc_margin).max(0.0);
+        if let Some(p) = rem_port.as_mut() {
+            *p = (*p - alloc_notional).max(0.0);
+        }
         *sym_margin -= alloc_margin;
         vc_view.record_virtual_allocation(
             cand.sym_idx,

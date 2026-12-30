@@ -532,3 +532,92 @@ fn m22_r2_p1_3_rate_limited_incumbent_skipped_and_zero_counter_or_cooldown_infla
         );
     }
 }
+
+#[test]
+fn m22_r3_p1_1_allocator_staggered_low_imr_peer_cannot_steal_gross_cap_dual_kernel() {
+    // Carbon High Round 4 [P1-1] exact counterexample:
+    // portfolio_max_gross_notional_usd = Some(200.0) ($100 one-side, cap_margin = $20),
+    // delay_ms = 50, staggered = true (SYM_0 ticks at t1+100, SYM_2 challenger ticks at t1+101):
+    // SYM_2 has IMR = 0.10 (+20 bp -> $10 margin), SYM_0 has IMR = 0.05 (+7 bp -> $5 margin).
+    // Even though $5 <= ($20 - $10) margin remains, SYM_2 claims the entire $100 one-side gross
+    // notional headroom, so SYM_0 MUST be blocked under BOTH `alloc_no_vcaps` AND `alloc_vcaps`
+    // (and with both `downsizing = false` and `downsizing = true`)!
+    let t0 = 1_760_000_000_000_u64;
+    let (t1, t2) = (t0 + 10_000, t0 + 15_000);
+    let win = ReplayWindowSpec {
+        warmup_start_ms: t0,
+        eval_start_ms: t0,
+        eval_end_ms: t1 + 500,
+        drain_end_ms: t2,
+    };
+    let mut configs = vec![
+        sym_cfg(win, "trade_xyz", 50, false),
+        sym_cfg(win, "trade_xyz", 50, false),
+        sym_cfg(win, "trade_xyz", 50, false),
+    ];
+    for c in &mut configs {
+        c.constraints.primary_min_order_notional_usd = 20.0;
+        c.constraints.hedge_min_order_notional_usd = 20.0;
+    }
+    let mut frames = three_sym_frames(t0, t1, true, t2);
+    // Drop SYM_2's t1+50 frame so SYM_0 attacks at BOTH t1+50 (mid-exit partial headroom) AND
+    // t1+100 (full post-exit headroom) before challenger SYM_2 arrives at t1+101!
+    frames[2].retain(|f| f.now_ms != t1 + 50);
+    let mut venues = BTreeMap::new();
+    for v in ["trade_xyz", "lighter"] {
+        venues.insert(
+            v.to_owned(),
+            ReplayVenueRiskCap {
+                equity_usd: 500.0,
+                max_leverage: 10.0,
+                max_margin_util: 0.90,
+                default_imr_fraction: None,
+                off_hours_imr_multiplier: None,
+            },
+        );
+    }
+    let vcaps = ReplayPortfolioVenueCapsConfig {
+        venues,
+        fail_closed_unknown_venue: true,
+        dynamic_venue_equity: false,
+    };
+    let alloc = EdgePerQuotaConfig {
+        min_net_edge_bps: 1.0,
+        max_single_symbol_quota_share: 1.0,
+        off_hours_imr_multiplier: 1.0,
+    };
+    for downsizing in [false, true] {
+        for (label, venue_risk_caps) in [
+            ("alloc_no_vcaps", None),
+            ("alloc_vcaps", Some(vcaps.clone())),
+        ] {
+            let manifest = PortfolioReplayManifest {
+                entries: vec![
+                    entry("SYM_0", "trade_xyz_x_lighter", Some(0.05)),
+                    entry("SYM_1", "trade_xyz_x_lighter", Some(0.20)),
+                    entry("SYM_2", "trade_xyz_x_lighter", Some(0.10)),
+                ],
+                portfolio_max_gross_notional_usd: Some(200.0),
+                allow_remaining_headroom_downsizing: downsizing,
+                track02_allocator: Some(alloc),
+                venue_risk_caps,
+                cap_rotation: rot_cfg(30_000),
+                ..Default::default()
+            };
+            for (kname, rep) in run_both(&manifest, &configs, &frames) {
+                assert_eq!(
+                    rep.symbols[1].report.cap_rotation_exits_emitted, 1,
+                    "{label}/{kname} ds={downsizing}"
+                );
+                assert_eq!(
+                    rep.symbols[2].report.entries_filled, 1,
+                    "{label}/{kname} ds={downsizing}: SYM_2 challenger must win gross cap"
+                );
+                assert_eq!(
+                    rep.symbols[0].report.entries_filled, 0,
+                    "{label}/{kname} ds={downsizing}: low-IMR SYM_0 must not steal gross cap"
+                );
+            }
+        }
+    }
+}
