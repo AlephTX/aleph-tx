@@ -396,6 +396,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     had_initial_order_id: initial.exchange_order_id.is_some(),
                     last_supervised: None,
                     route_candidate: self.route.candidate.clone(),
+                    preempted_for_imminent_funding: false,
                 }));
                 return Ok(PairStepOutcome::Hold {
                     reason: "passive_exit_resting".to_owned(),
@@ -412,101 +413,109 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 .await;
         }
 
-        let (leg1_res, supervised_second, passive_end_ms) = if use_passive_first_leg {
-            let pre_dispatch = voluntary_exit_plan.map(|plan| PassivePreDispatch {
-                plan,
-                raw_primary: primary_book,
-                eval_primary,
-                hedge: hedge_book,
-                fx_scales,
-            });
-            match self
-                .dispatch_passive_leg1_exit(
-                    first_leg,
-                    first_buy,
-                    effective_qty,
-                    effective_first_wire_px,
-                    reduce_only,
-                    effective_exit_bp,
-                    now_ms,
-                    &sample_now,
-                    live_fx_sample.as_deref_mut(),
-                    pre_dispatch,
-                    &mut finish_ctx.primary_price_scale,
-                    &mut finish_ctx.decision_fx,
-                )
-                .await
-            {
-                Ok((res, sup, end_ms)) => (Ok(res), sup, end_ms),
-                Err(err) => (Err(err), None, now_ms),
-            }
-        } else {
-            let purpose = if reduce_only {
-                OrderPurpose::Exit
-            } else {
-                OrderPurpose::Entry
-            };
-            if let Some(gate) = entry.as_mut() {
-                let decision_combined_spread_bps =
-                    super::entry::combined_spread_bps(eval_primary, hedge_book).unwrap_or(0.0);
-                let req_edge_bp = shadow_edges.map_or(0.0, |(_, req)| req);
-                gate.set_dispatch_plan(super::entry::EntryDispatchPlan {
-                    first_leg,
-                    first_buy,
-                    first_wire_px: effective_first_wire_px,
-                    second_buy,
-                    second_wire_px,
-                    qty: effective_qty,
-                    req_edge_bp,
-                    decision_combined_spread_bps,
-                });
-            }
-            let mut exit_guard = if entry.is_none() {
-                voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
-                    decision_now_ms: now_ms,
-                    sample: live_fx_sample.as_deref_mut(),
+        let (leg1_res, supervised_second, passive_end_ms, imminent_preempted) =
+            if use_passive_first_leg {
+                let pre_dispatch = voluntary_exit_plan.map(|plan| PassivePreDispatch {
+                    plan,
                     raw_primary: primary_book,
-                    primary: eval_primary,
+                    eval_primary,
                     hedge: hedge_book,
-                    decision_fx_scales: fx_scales,
-                    plan: exit_plan,
-                    out_primary_price_scale: &mut finish_ctx.primary_price_scale,
-                    out_decision_fx: &mut finish_ctx.decision_fx,
-                })
+                    fx_scales,
+                });
+                match self
+                    .dispatch_passive_leg1_exit(
+                        first_leg,
+                        first_buy,
+                        effective_qty,
+                        effective_first_wire_px,
+                        reduce_only,
+                        effective_exit_bp,
+                        now_ms,
+                        &sample_now,
+                        live_fx_sample.as_deref_mut(),
+                        pre_dispatch,
+                        &mut finish_ctx.primary_price_scale,
+                        &mut finish_ctx.decision_fx,
+                    )
+                    .await
+                {
+                    Ok((res, sup, end_ms, preempted)) => (Ok(res), sup, end_ms, preempted),
+                    Err(err) => (Err(err), None, now_ms, false),
+                }
             } else {
-                None
+                let purpose = if reduce_only {
+                    OrderPurpose::Exit
+                } else {
+                    OrderPurpose::Entry
+                };
+                if let Some(gate) = entry.as_mut() {
+                    let decision_combined_spread_bps =
+                        super::entry::combined_spread_bps(eval_primary, hedge_book).unwrap_or(0.0);
+                    let req_edge_bp = shadow_edges.map_or(0.0, |(_, req)| req);
+                    gate.set_dispatch_plan(super::entry::EntryDispatchPlan {
+                        first_leg,
+                        first_buy,
+                        first_wire_px: effective_first_wire_px,
+                        second_buy,
+                        second_wire_px,
+                        qty: effective_qty,
+                        req_edge_bp,
+                        decision_combined_spread_bps,
+                    });
+                }
+                let mut exit_guard = if entry.is_none() {
+                    voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
+                        decision_now_ms: now_ms,
+                        sample: live_fx_sample.as_deref_mut(),
+                        raw_primary: primary_book,
+                        primary: eval_primary,
+                        hedge: hedge_book,
+                        decision_fx_scales: fx_scales,
+                        plan: exit_plan,
+                        out_primary_price_scale: &mut finish_ctx.primary_price_scale,
+                        out_decision_fx: &mut finish_ctx.decision_fx,
+                    })
+                } else {
+                    None
+                };
+                let gate = if let Some(entry_gate) = entry.as_mut() {
+                    super::entry::DispatchGate::Entry(entry_gate)
+                } else if let Some(eg) = exit_guard.as_mut() {
+                    super::entry::DispatchGate::VoluntaryExit(eg)
+                } else {
+                    super::entry::DispatchGate::None
+                };
+                let res = self
+                    .dispatch_leg(
+                        first_leg,
+                        purpose,
+                        first_buy,
+                        effective_qty,
+                        effective_first_wire_px,
+                        OrderTimeInForce::Ioc,
+                        reduce_only,
+                        now_ms,
+                        gate,
+                    )
+                    .await;
+                (res, None, now_ms, false)
             };
-            let gate = if let Some(entry_gate) = entry.as_mut() {
-                super::entry::DispatchGate::Entry(entry_gate)
-            } else if let Some(eg) = exit_guard.as_mut() {
-                super::entry::DispatchGate::VoluntaryExit(eg)
-            } else {
-                super::entry::DispatchGate::None
-            };
-            let res = self
-                .dispatch_leg(
-                    first_leg,
-                    purpose,
-                    first_buy,
-                    effective_qty,
-                    effective_first_wire_px,
-                    OrderTimeInForce::Ioc,
-                    reduce_only,
-                    now_ms,
-                    gate,
-                )
-                .await;
-            (res, None, now_ms)
-        };
         let post_fx_sample = live_fx_sample.or_else(|| entry.as_mut().map(|g| &mut *g.sample));
         let sample_now = || sample_now().max(passive_end_ms);
-        self.finish_paired_after_leg1(
-            finish_ctx,
-            leg1_res,
-            supervised_second,
-            &sample_now,
-            post_fx_sample,
-        )
-        .await
+        let out = self
+            .finish_paired_after_leg1(
+                finish_ctx,
+                leg1_res,
+                supervised_second,
+                &sample_now,
+                post_fx_sample,
+            )
+            .await?;
+        if imminent_preempted && matches!(out, PairStepOutcome::Hold { .. }) {
+            return Ok(PairStepOutcome::Hold {
+                reason: "alo_imminent_funding_ioc".to_owned(),
+            });
+        }
+        Ok(out)
     }
 }

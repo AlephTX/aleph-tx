@@ -158,6 +158,7 @@ pub(in crate::strategy::pair_basis) struct PendingPassiveExit {
     pub(in crate::strategy::pair_basis) had_initial_order_id: bool,
     pub(in crate::strategy::pair_basis) last_supervised: Option<SupervisedSecondBook>,
     pub(in crate::strategy::pair_basis) route_candidate: Option<RouteCandidate>,
+    pub(in crate::strategy::pair_basis) preempted_for_imminent_funding: bool,
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
@@ -248,6 +249,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 }
             }
+        }
+        if force_reason.is_none() {
+            force_reason = self.maybe_preempt_resting_passive_for_imminent_funding(now_ms_fn());
         }
         self.step_active_passive_exit_inner(
             &now_ms_fn,
@@ -401,6 +405,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 {
                     pending.finish_ctx.decision_fx = None;
                 }
+                let preempted = pending.preempted_for_imminent_funding;
                 let out = self
                     .finish_paired_after_leg1(
                         pending.finish_ctx,
@@ -412,6 +417,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     .await?;
                 if matches!(out, PairStepOutcome::PairedExecuted { kind: "exit", .. }) {
                     self.metrics.executed_exits += 1;
+                }
+                if preempted && matches!(out, PairStepOutcome::Hold { .. }) {
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "alo_imminent_funding_ioc".to_owned(),
+                    });
                 }
                 Ok(out)
             }

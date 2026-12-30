@@ -494,6 +494,45 @@ impl BasisLegConstraints {
 }
 
 impl BasisCoreEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn qualify_imminent_funding_exit(
+        &self,
+        mandatory_exit: bool,
+        imminent_target_bp: Option<f64>,
+        close_edge_bp: f64,
+        direction_primary_buy: bool,
+        books: (&NormalizedLegBook, &NormalizedLegBook),
+        limits: (Decimal, Decimal),
+        max_close: Decimal,
+    ) -> bool {
+        !mandatory_exit
+            && imminent_target_bp.is_some_and(|t| {
+                close_edge_bp >= t
+                    && super::exit_sizing::l2::pair_crossing_vwap_edge_bps(
+                        books.0,
+                        books.1,
+                        direction_primary_buy,
+                        limits.0,
+                        limits.1,
+                        max_close,
+                    )
+                    .is_some_and(|vwap_bp| vwap_bp >= t)
+            })
+    }
+
+    pub(super) fn record_imminent_funding_exit(
+        &mut self,
+        eff_exit_bp: f64,
+        imminent_target_bp: Option<f64>,
+    ) {
+        if let Some(t) = imminent_target_bp {
+            self.last_eff_exit_bp = eff_exit_bp.max(t);
+        }
+        self.last_exit_imminent_funding = true;
+        self.last_exit_forces_ioc = self.config.funding_settlement.imminent_exit.force_ioc;
+        self.counters.imminent_funding_exits_emitted += 1;
+    }
+
     /// Read-only post-trade dual-book refresh readiness check for ordered quotes.
     #[must_use]
     pub fn entry_refresh_ready(&self, primary_rx_ms: u64, hedge_rx_ms: u64) -> bool {

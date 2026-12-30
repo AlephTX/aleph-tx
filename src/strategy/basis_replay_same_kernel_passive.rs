@@ -241,7 +241,7 @@ impl same_kernel::SameKernelSession<'_> {
             Admission::Rejected(reason) => {
                 return self.reject_admission(frame, &rest.order, reason).map(Some);
             }
-            Admission::Admitted | Admission::Waiting => self.request_due_cancel(now_ms, &mut rest),
+            Admission::Admitted | Admission::Waiting => self.request_due_cancel(frame, &mut rest),
         }
         self.st.resting_leg1.push(rest);
         Ok(None)
@@ -329,7 +329,7 @@ impl same_kernel::SameKernelSession<'_> {
             if !rest.admitted {
                 match self.try_admit(frame, &mut rest) {
                     Admission::Waiting => {
-                        self.request_due_cancel(frame.now_ms, &mut rest);
+                        self.request_due_cancel(frame, &mut rest);
                         self.st.resting_leg1.push(rest);
                         continue;
                     }
@@ -374,7 +374,7 @@ impl same_kernel::SameKernelSession<'_> {
             return Ok(());
         }
         let now_ms = frame.now_ms;
-        self.request_due_cancel(now_ms, rest);
+        self.request_due_cancel(frame, rest);
         let raw = &frame.primary;
         let max_age = self.cfg.core.max_primary_book_age_ms;
         // Even an aged frame can prove the exchange clock has passed the cancel boundary.
@@ -438,14 +438,15 @@ impl same_kernel::SameKernelSession<'_> {
                 let trigger_ms = now_ms.saturating_add(notif_delay);
                 rest.pending_partial_cancel_at_ms = Some(trigger_ms);
                 if notif_delay == 0 {
-                    self.request_due_cancel(now_ms, rest);
+                    self.request_due_cancel(frame, rest);
                 }
             }
         }
         Ok(())
     }
 
-    fn request_due_cancel(&mut self, now_ms: u64, rest: &mut RestingLeg1) {
+    fn request_due_cancel(&mut self, frame: &BasisReplayFrame, rest: &mut RestingLeg1) {
+        let now_ms = frame.now_ms;
         if rest.cancel.is_some() || rest.filled >= rest.order.qty {
             return;
         }
@@ -468,7 +469,7 @@ impl same_kernel::SameKernelSession<'_> {
         {
             Some(CancelCause::PartialFill)
         } else {
-            self.edge_cancel_cause(now_ms, &rest.order)
+            self.edge_cancel_cause(frame, rest)
         }) else {
             return;
         };
@@ -505,14 +506,21 @@ impl same_kernel::SameKernelSession<'_> {
 
     fn edge_cancel_cause(
         &self,
-        now_ms: u64,
-        order: &SameKernelPendingOrder,
+        frame: &BasisReplayFrame,
+        rest: &RestingLeg1,
     ) -> Option<CancelCause> {
+        let (now_ms, order) = (frame.now_ms, &rest.order);
         let SameKernelOrderKind::Leg1 { is_entry } = order.kind else {
             return None;
         };
         if !is_entry
             && (now_ms > self.cfg.window.eval_end_ms || self.engine.is_position_timed_out(now_ms))
+        {
+            return Some(CancelCause::Drain);
+        }
+        if !is_entry
+            && !self.st.current_fx_voluntary_exit_blocked
+            && self.imminent_funding_preempts_resting_exit(frame, rest.order.qty - rest.filled)
         {
             return Some(CancelCause::Drain);
         }

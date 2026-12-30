@@ -12,9 +12,13 @@ use crate::strategy::tail_risk::PairedLeg;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
+#[cfg(test)]
+pub(crate) use exit_guard::compute_passive_post_only_price;
 pub(in super::super) use exit_guard::{DispatchGate, ExitDispatchPlan, ExitGuard};
+pub(crate) use exit_guard::{PassivePriceInputs, prepare_passive_leg1_price};
 pub(in crate::strategy::pair_basis) use exit_guard::{
     classify_pair_plan_reason, hedge_book_allows_exit, passive_exit_plan_allows,
+    ports_imminent_passive_preempt,
 };
 pub(in crate::strategy::pair_basis) use guard::Sample;
 pub(in super::super) use guard::{

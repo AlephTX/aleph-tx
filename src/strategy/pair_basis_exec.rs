@@ -429,9 +429,19 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
         self.route.begin(self.seq_counter + 1, live_calendar);
-        let out = self
+        let mut out = self
             .evaluate_tick(clock, external_daily_loss, sample, check_blocked)
             .await;
+        if let Ok(PairStepOutcome::Hold { ref reason }) = out
+            && reason == "alo_imminent_funding_ioc"
+            && !self.halted
+            && self.active_passive_exit.is_none()
+            && self.has_open_position()
+        {
+            out = self
+                .evaluate_tick(clock, external_daily_loss, sample, check_blocked)
+                .await;
+        }
         if self.halted || !self.has_open_position() {
             self.route.end_deferral(
                 clock.now_unix_ms(),

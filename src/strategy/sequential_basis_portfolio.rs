@@ -591,6 +591,8 @@ impl SequentialBasisEngine {
         if ext.leg1_passive_exit_wait_ms == 0
             || self.config.first_leg != SequentialLeg::Entropy
             || !self.entry_admission_enabled
+            || (self.config.funding_settlement.imminent_exit.force_ioc
+                && self.core.last_imminent_exit_target_bp().is_some())
             || self.is_position_timed_out(now_ms)
             || now_ms < self.passive_exit_cooldown_until_ms
             || entropy_book.source_ms == 0

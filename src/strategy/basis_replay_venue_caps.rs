@@ -704,3 +704,7 @@ mod flat_ranking_r2_tests;
 #[cfg(test)]
 #[path = "basis_replay_m21_tests.rs"]
 mod m21_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_m21_r2_tests.rs"]
+mod m21_r2_tests;

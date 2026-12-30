@@ -6,7 +6,10 @@
 //! can capture spread + maker fees on normal convergence exits while fast-canceling on live
 //! hedge-leg edge degradation and fail-closing if post-cancel terminal state cannot be verified.
 use super::PairBasisCoordinator;
+#[cfg(test)]
+pub(crate) use super::exec::entry::compute_passive_post_only_price;
 pub(super) use super::exec::entry::hedge_book_allows_exit;
+pub(crate) use super::exec::entry::{PassivePriceInputs, prepare_passive_leg1_price};
 #[path = "pair_basis_passive_nonblocking.rs"]
 pub mod nonblocking;
 use crate::runtime::venue_port::{
@@ -15,7 +18,7 @@ use crate::runtime::venue_port::{
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::ids::OrderPurpose;
 use anyhow::Result;
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -127,7 +130,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         pre_dispatch: Option<PassivePreDispatch<'_>>,
         out_primary_price_scale: &mut Decimal,
         out_decision_fx: &mut Option<super::FxQuote>,
-    ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>, u64)> {
+    ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>, u64, bool)> {
         let mut exit_guard = pre_dispatch.map(|pd| super::exec::entry::ExitGuard {
             decision_now_ms: now_ms,
             sample: live_fx_sample.as_deref_mut(),
@@ -165,6 +168,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let hedge = &self.hedge;
         let audit = self.audit().clone();
         let cfg = &self.cfg;
+        let pos_sign: i8 = if self.core.inv_primary() > Decimal::ZERO {
+            1
+        } else if self.core.inv_primary() < Decimal::ZERO {
+            -1
+        } else {
+            0
+        };
+        let entry_open_ms = self.core.entry_open_ms();
+        let core_cfg_snap = self.core.config().clone();
         let core = &mut self.core;
         let book_order = &mut self.book_order;
         let mut last_supervised: Option<SupervisedSecondBook> = None;
@@ -197,7 +209,25 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
             }
         };
-        let settled = settle_resting_passive_leg1(
+        let mut check_imminent_preempt =
+            |obs_ms: u64, live_scale: Decimal, sec_book: Option<&NormalizedLegBook>| -> bool {
+                let hold_ms = obs_ms.saturating_sub(entry_open_ms.unwrap_or(obs_ms));
+                super::exec::entry::ports_imminent_passive_preempt(
+                    primary,
+                    hedge,
+                    &core_cfg_snap,
+                    &cfg.market_meta,
+                    first_leg,
+                    pos_sign,
+                    cfg.effective_exit_bp(hold_ms),
+                    live_scale,
+                    qty,
+                    obs_ms,
+                    sec_book,
+                )
+            };
+        let mut imminent_preempted = false;
+        let settled = settle_resting_passive_leg1_inner(
             primary,
             hedge,
             first_leg,
@@ -218,6 +248,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             audit
                 .requires_cross_stablecoin_peg
                 .then_some(&mut check_live_fx as &mut (dyn FnMut(u64) -> Option<Decimal> + Send)),
+            Some((&mut check_imminent_preempt, &mut imminent_preempted)),
         )
         .await?;
         // Model the displaced account observation, including the measured
@@ -248,49 +279,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if was_resting && (terminal || (!had_order_id && settled.exchange_order_id.is_some())) {
             self.journal_terminal(&settled, passive_end_ms)?;
         }
-        Ok((settled, last_supervised, passive_end_ms))
+        Ok((settled, last_supervised, passive_end_ms, imminent_preempted))
     }
 }
 
-/// Inputs for [`prepare_passive_leg1_price`].
-pub(crate) struct PassivePriceInputs<'a> {
-    pub(crate) first_leg: LegRole,
-    pub(crate) first_buy: bool,
-    pub(crate) first_book: &'a NormalizedLegBook,
-    pub(crate) second_book: &'a NormalizedLegBook,
-    pub(crate) primary_price_scale: Decimal,
-    pub(crate) tick: Option<Decimal>,
-    pub(crate) improve_inside_spread: bool,
-    pub(crate) exit_bp: f64,
-}
-
-#[must_use]
-pub(crate) fn prepare_passive_leg1_price(inp: PassivePriceInputs<'_>) -> Decimal {
-    let scale = if inp.primary_price_scale > Decimal::ZERO {
-        inp.primary_price_scale
-    } else {
-        Decimal::ONE
-    };
-    let sec_touch_raw = if inp.first_buy {
-        inp.second_book.bid_px
-    } else {
-        inp.second_book.ask_px
-    };
-    let sec_touch_in_first = match inp.first_leg {
-        LegRole::Primary => sec_touch_raw / scale,
-        LegRole::Hedge => sec_touch_raw * scale,
-    };
-    compute_passive_post_only_price(
-        inp.first_buy,
-        inp.first_book,
-        sec_touch_in_first,
-        inp.tick,
-        inp.improve_inside_spread,
-        inp.exit_bp,
-    )
-}
+type ImminentPreemptHook<'a> = (
+    &'a mut (dyn FnMut(u64, Decimal, Option<&NormalizedLegBook>) -> bool + Send),
+    &'a mut bool,
+);
 
 /// Dispatch the resting supervision helper across `(Primary, Hedge)` generic ports.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     primary: &P,
@@ -310,6 +309,50 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
     sample_now: &impl Fn() -> u64,
     on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
     live_fx: Option<&mut (dyn FnMut(u64) -> Option<Decimal> + Send)>,
+) -> Result<VenueOrderResult> {
+    settle_resting_passive_leg1_inner(
+        primary,
+        hedge,
+        first_leg,
+        initial,
+        first_buy,
+        qty,
+        passive_px,
+        reduce_only,
+        primary_price_scale,
+        wait_ms,
+        reconcile_at,
+        exit_bp,
+        cancel_edge_floor_bps,
+        now_ms,
+        sample_now,
+        on_second_book,
+        live_fx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_resting_passive_leg1_inner<P: VenuePort, H: VenuePort>(
+    primary: &P,
+    hedge: &H,
+    first_leg: LegRole,
+    initial: VenueOrderResult,
+    first_buy: bool,
+    qty: Decimal,
+    passive_px: Decimal,
+    reduce_only: bool,
+    primary_price_scale: Decimal,
+    wait_ms: u64,
+    reconcile_at: Option<(Instant, &mut Option<Instant>)>,
+    exit_bp: f64,
+    cancel_edge_floor_bps: f64,
+    now_ms: u64,
+    sample_now: &impl Fn() -> u64,
+    on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
+    live_fx: Option<&mut (dyn FnMut(u64) -> Option<Decimal> + Send)>,
+    imminent_preempt: Option<ImminentPreemptHook<'_>>,
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -339,6 +382,7 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 sample_now,
                 on_second_book,
                 live_fx,
+                imminent_preempt,
             )
             .await
         }
@@ -358,81 +402,9 @@ pub(crate) async fn settle_resting_passive_leg1<P: VenuePort, H: VenuePort>(
                 sample_now,
                 on_second_book,
                 live_fx,
+                imminent_preempt,
             )
             .await
-        }
-    }
-}
-
-/// Compute a strictly non-crossing passive Post-Only quote price in Leg-1's native currency.
-///
-/// When `improve_inside_spread` is enabled and `tick` is known, steps inside wide spreads up to
-/// `1 tick` shy of the opposite Leg-1 touch while preserving `target_edge_bp` against Leg-2's
-/// touch (expressed in Leg-1's native currency).
-#[must_use]
-pub(crate) fn compute_passive_post_only_price(
-    is_buy: bool,
-    first_book: &NormalizedLegBook,
-    second_touch_in_first_ccy: Decimal,
-    tick: Option<Decimal>,
-    improve_inside_spread: bool,
-    target_edge_bp: f64,
-) -> Decimal {
-    let join_px = if is_buy {
-        first_book.bid_px
-    } else {
-        first_book.ask_px
-    };
-    if !improve_inside_spread
-        || first_book.bid_px <= Decimal::ZERO
-        || first_book.ask_px <= first_book.bid_px
-        || second_touch_in_first_ccy <= Decimal::ZERO
-        || !target_edge_bp.is_finite()
-    {
-        return join_px;
-    }
-    let Some(tick) = tick.filter(|t| *t > Decimal::ZERO) else {
-        return join_px;
-    };
-    let Some(edge_frac) = Decimal::from_f64_retain(target_edge_bp / 10_000.0) else {
-        return join_px;
-    };
-
-    if is_buy {
-        let max_non_cross = first_book.ask_px - tick;
-        if max_non_cross <= first_book.bid_px {
-            return join_px;
-        }
-        let denom = Decimal::ONE + edge_frac;
-        if denom <= Decimal::ZERO {
-            return join_px;
-        }
-        let econ_cap = second_touch_in_first_ccy / denom;
-        let raw = max_non_cross.min(econ_cap).max(first_book.bid_px);
-        let units = (raw / tick).round_dp_with_strategy(0, RoundingStrategy::ToNegativeInfinity);
-        let q = (units * tick).normalize();
-        if q >= first_book.bid_px && q < first_book.ask_px {
-            q
-        } else {
-            join_px
-        }
-    } else {
-        let min_non_cross = first_book.bid_px + tick;
-        if min_non_cross >= first_book.ask_px {
-            return join_px;
-        }
-        let denom = Decimal::ONE - edge_frac;
-        if denom <= Decimal::ZERO {
-            return join_px;
-        }
-        let econ_floor = second_touch_in_first_ccy / denom;
-        let raw = min_non_cross.max(econ_floor).min(first_book.ask_px);
-        let units = (raw / tick).round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity);
-        let q = (units * tick).normalize();
-        if q <= first_book.ask_px && q > first_book.bid_px {
-            q
-        } else {
-            join_px
         }
     }
 }
@@ -468,6 +440,7 @@ pub(crate) async fn supervise_resting_passive_leg1<F: VenuePort, S: VenuePort>(
         now_ms,
         &|| now_ms,
         &mut noop,
+        None,
         None,
     )
     .await
@@ -514,6 +487,7 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     sample_now: &impl Fn() -> u64,
     on_second_book: &mut impl FnMut(u64, NormalizedLegBook),
     mut live_fx: Option<&mut (dyn FnMut(u64) -> Option<Decimal> + Send)>,
+    mut imminent_preempt: Option<ImminentPreemptHook<'_>>,
 ) -> Result<VenueOrderResult> {
     if initial.status != VenueOrderStatus::Resting {
         return Ok(initial);
@@ -590,6 +564,14 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 break;
             };
             let obs_ms = sample_now().max(book_now_ms);
+            if let Some((check, flag)) = imminent_preempt.as_mut()
+                && check(obs_ms, scale, Some(&book))
+            {
+                on_second_book(obs_ms, book);
+                **flag = true;
+                cancel_reason = "alo_imminent_funding_ioc";
+                break;
+            }
             // `hedged_leg2_qty == 0` throughout resting supervision, so L2 VWAP must cover the
             // full unhedged order target `req.qty` (never `req.qty - filled_qty`).
             let allow = hedge_book_allows_exit(
@@ -606,10 +588,19 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 cancel_reason = "alo_edge_below_floor";
                 break;
             }
-        } else if book_poll.is_none() && loop_now >= next_rest_book_poll {
-            next_rest_book_poll =
-                loop_now + Duration::from_millis(PASSIVE_REST_BOOK_POLL_INTERVAL_MS);
-            book_poll = Some(second_port.fetch_book(live_now_ms));
+        } else {
+            if let Some((check, flag)) = imminent_preempt.as_mut()
+                && check(live_now_ms, scale, None)
+            {
+                **flag = true;
+                cancel_reason = "alo_imminent_funding_ioc";
+                break;
+            }
+            if book_poll.is_none() && loop_now >= next_rest_book_poll {
+                next_rest_book_poll =
+                    loop_now + Duration::from_millis(PASSIVE_REST_BOOK_POLL_INTERVAL_MS);
+                book_poll = Some(second_port.fetch_book(live_now_ms));
+            }
         }
 
         if terminal_poll.is_none() && loop_now >= next_terminal_poll {

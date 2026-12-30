@@ -171,13 +171,14 @@ impl FundingSettlementConfig {
 /// Evaluation result of [`evaluate_imminent_adverse_funding_exit`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ImminentFundingExitEval {
-    /// Effective voluntary exit hurdle (`bps`), lowered when imminent adverse funding triggers.
+    /// Effective voluntary exit hurdle (`bps`), lowered to `base_eff_exit_bp.min(target_bp)`
+    /// whenever imminent adverse funding applies.
     pub(crate) eff_exit_bp: f64,
-    /// True iff an imminent discrete adverse funding outflow `>= min_adverse_funding_bps` is
-    /// pending within `horizon_ms` for the held `pos_sign`.
-    pub(crate) imminent_active: bool,
-    /// True iff passive Leg-1 waiting should be bypassed in favor of immediate IOC execution.
-    pub(crate) force_ioc: bool,
+    /// Imminent proactive exit hurdle `Some(target_bp)` when inside `horizon_ms` with
+    /// `adverse_bps >= min_adverse_funding_bps`, where
+    /// `target_bp = (eff_band_exit_bp - adverse_bps + min_net_savings_bps).max(exit_edge_floor_bps)`.
+    /// `None` when disabled, outside horizon, expired, non-finite, or below `min_adverse_funding_bps`.
+    pub(crate) imminent_target_bp: Option<f64>,
 }
 
 /// Evaluate the opt-in imminent-settlement adverse-funding proactive exit floor for an open
@@ -186,8 +187,9 @@ pub(crate) struct ImminentFundingExitEval {
 /// Uses the discrete settling-leg cashflows populated on [`FundingClockSample`] (both live
 /// `join_leg_funding_samples` and replay `build_funding_clock_sample` zero non-settling counter-legs
 /// on staggered `:00` vs `:30` clocks), never lowers below `exit_edge_floor_bps`, never tightens
-/// above `base_eff_exit_bp`, and fails closed (returning `base_eff_exit_bp`) on disabled, missing,
-/// expired (`next_settlement_ms < now_ms`), or non-finite samples.
+/// above `base_eff_exit_bp`, and fails closed (returning `base_eff_exit_bp` and
+/// `imminent_target_bp = None`) on disabled, missing, expired (`next_settlement_ms < now_ms`), or
+/// non-finite samples.
 #[must_use]
 pub(crate) fn evaluate_imminent_adverse_funding_exit(
     cfg: &FundingSettlementConfig,
@@ -199,8 +201,7 @@ pub(crate) fn evaluate_imminent_adverse_funding_exit(
 ) -> ImminentFundingExitEval {
     let fallback = ImminentFundingExitEval {
         eff_exit_bp: base_eff_exit_bp,
-        imminent_active: false,
-        force_ioc: false,
+        imminent_target_bp: None,
     };
     if !cfg.enabled || !cfg.imminent_exit.enabled || pos_sign == 0 {
         return fallback;
@@ -240,9 +241,115 @@ pub(crate) fn evaluate_imminent_adverse_funding_exit(
     }
     ImminentFundingExitEval {
         eff_exit_bp: base_eff_exit_bp.min(target_bp),
-        imminent_active: true,
-        force_ioc: im.force_ioc,
+        imminent_target_bp: Some(target_bp),
     }
+}
+
+/// Shared preemption check for resting passive Post-Only Leg-1 exits across live/shadow
+/// (`PairBasisCoordinator` blocking & non-blocking) and same-kernel replay (`SameKernelSession`).
+///
+/// Returns `true` iff `imminent_exit` (`enabled && force_ioc`) produces `imminent_target_bp = Some(t)`
+/// for `pos_sign` at `now_ms`, AND the current FX-scaled `(primary, hedge)` books clear `t` at both
+/// L1 touch and L2 crossing VWAP across `qty` (matching `BasisCoreEngine`'s exact `[P1-2]`
+/// qualification predicate so preemption never triggers a passive cancel-resubmit churn loop when
+/// `base_eff_exit_bp <= close_edge < target_bp`). When fresh books are unavailable synchronously on
+/// a REST-only port (`books == None`), preempts only when `target_bp <= base_eff_exit_bp`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn should_preempt_resting_passive_exit_for_imminent_funding(
+    cfg: &FundingSettlementConfig,
+    clock: Option<FundingClockSample>,
+    now_ms: u64,
+    pos_sign: i8,
+    eff_band_exit_bp: f64,
+    slippage_bps: f64,
+    qty: rust_decimal::Decimal,
+    books: Option<(
+        &crate::strategy::basis_core::NormalizedLegBook,
+        &crate::strategy::basis_core::NormalizedLegBook,
+        rust_decimal::Decimal,
+    )>,
+) -> bool {
+    use crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps;
+    use rust_decimal::Decimal;
+    use rust_decimal::prelude::ToPrimitive;
+
+    if !cfg.enabled || !cfg.imminent_exit.enabled || !cfg.imminent_exit.force_ioc || pos_sign == 0 {
+        return false;
+    }
+    let funding_exit_adj_bp =
+        crate::strategy::pair_basis::market_meta::funding_exit_adjustment_bps(cfg, clock, pos_sign);
+    let base_eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
+    let Some(target_bp) = evaluate_imminent_adverse_funding_exit(
+        cfg,
+        clock,
+        now_ms,
+        pos_sign,
+        eff_band_exit_bp,
+        base_eff_exit_bp,
+    )
+    .imminent_target_bp
+    else {
+        return false;
+    };
+    let Some((raw_p, h_book, p_scale)) = books else {
+        return target_bp <= base_eff_exit_bp;
+    };
+    if qty <= Decimal::ZERO || p_scale <= Decimal::ZERO || !slippage_bps.is_finite() {
+        return false;
+    }
+    let scaled_owned;
+    let eval_p = if p_scale == Decimal::ONE {
+        raw_p
+    } else {
+        let Ok(scaled) = crate::strategy::pair_basis::scale_book_prices(raw_p, p_scale) else {
+            return false;
+        };
+        scaled_owned = scaled;
+        &scaled_owned
+    };
+    let (Some(pb), Some(pa), Some(hb), Some(ha)) = (
+        eval_p.bid_px.to_f64(),
+        eval_p.ask_px.to_f64(),
+        h_book.bid_px.to_f64(),
+        h_book.ask_px.to_f64(),
+    ) else {
+        return false;
+    };
+    if !(pb.is_finite()
+        && pa.is_finite()
+        && hb.is_finite()
+        && ha.is_finite()
+        && pb > 0.0
+        && pa > pb
+        && hb > 0.0
+        && ha > hb)
+    {
+        return false;
+    }
+    let dir_primary_buy = pos_sign < 0;
+    let close_edge_bp = if dir_primary_buy {
+        (hb / pa - 1.0) * 1e4
+    } else {
+        (pb / ha - 1.0) * 1e4
+    };
+    if !close_edge_bp.is_finite() || close_edge_bp < target_bp {
+        return false;
+    }
+    let Ok(p_lim) =
+        crate::strategy::pair_basis::protective_unwind_price(eval_p, dir_primary_buy, slippage_bps)
+    else {
+        return false;
+    };
+    let Ok(h_lim) = crate::strategy::pair_basis::protective_unwind_price(
+        h_book,
+        !dir_primary_buy,
+        slippage_bps,
+    ) else {
+        return false;
+    };
+    pair_crossing_vwap_edge_bps(eval_p, h_book, dir_primary_buy, p_lim, h_lim, qty)
+        .is_some_and(|vwap_bp| vwap_bp >= target_bp)
 }
 
 fn default_one() -> f64 {
@@ -542,3 +649,7 @@ pub(crate) fn apply_funding_carry_to_edge(
 #[cfg(test)]
 #[path = "basis_imminent_funding_exit_tests.rs"]
 mod imminent_funding_exit_tests;
+
+#[cfg(test)]
+#[path = "basis_imminent_funding_exit_r2_tests.rs"]
+mod imminent_funding_exit_r2_tests;

@@ -435,3 +435,217 @@ impl ExitGuard<'_, '_> {
 #[cfg(test)]
 #[path = "pair_basis_exit_guard_tests.rs"]
 mod tests;
+
+/// Shared zero-I/O check evaluating whether a live/shadow resting passive Post-Only exit should be
+/// immediately canceled for IOC escape under `imminent_exit` (`enabled && force_ioc`), checking
+/// both L1 touch and L2 crossing VWAP across `qty` via live non-blocking local books when present.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::strategy::pair_basis) fn ports_imminent_passive_preempt<
+    P: VenuePort,
+    H: VenuePort,
+>(
+    primary: &P,
+    hedge: &H,
+    core_cfg: &crate::strategy::basis_core::BasisCoreConfig,
+    meta: &crate::strategy::pair_basis::PairMarketMetaConfig,
+    first_leg: LegRole,
+    pos_sign: i8,
+    eff_band_exit_bp: f64,
+    primary_price_scale: Decimal,
+    qty: Decimal,
+    now_ms: u64,
+    sec_book_override: Option<&NormalizedLegBook>,
+) -> bool {
+    let fs = &meta.funding_settlement;
+    if !(fs.enabled && fs.imminent_exit.enabled && fs.imminent_exit.force_ioc && pos_sign != 0) {
+        return false;
+    }
+    let fc = crate::strategy::pair_basis::market_meta::join_leg_funding_samples(
+        primary.try_read_funding_sample(now_ms),
+        hedge.try_read_funding_sample(now_ms),
+        now_ms,
+        meta.max_funding_sample_age_ms,
+        meta.funding_settlement_sync_tol_ms,
+    );
+    let p_local = match first_leg {
+        LegRole::Primary => primary.try_read_local_book_nonblocking(now_ms),
+        LegRole::Hedge => sec_book_override
+            .cloned()
+            .or_else(|| primary.try_read_local_book_nonblocking(now_ms)),
+    };
+    let h_local = match first_leg {
+        LegRole::Primary => sec_book_override
+            .cloned()
+            .or_else(|| hedge.try_read_local_book_nonblocking(now_ms)),
+        LegRole::Hedge => hedge.try_read_local_book_nonblocking(now_ms),
+    };
+    let books = p_local.as_ref().zip(h_local.as_ref()).and_then(|(p, h)| {
+        core_cfg
+            .book_problem(now_ms, p, h)
+            .is_none()
+            .then_some((p, h, primary_price_scale))
+    });
+    crate::strategy::basis_funding_ranking::should_preempt_resting_passive_exit_for_imminent_funding(
+        fs,
+        fc,
+        now_ms,
+        pos_sign,
+        eff_band_exit_bp,
+        core_cfg.slippage_bps,
+        qty,
+        books,
+    )
+}
+
+impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    pub(in crate::strategy::pair_basis) fn maybe_preempt_resting_passive_for_imminent_funding(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        let inv_p = self.core.inv_primary();
+        let pos_sign: i8 = if inv_p > Decimal::ZERO {
+            1
+        } else if inv_p < Decimal::ZERO {
+            -1
+        } else {
+            0
+        };
+        let band_exit = self.effective_exit_bp(now_ms);
+        let pending = self.active_passive_exit.as_mut()?;
+        if !matches!(
+            pending.active.phase,
+            super::super::super::passive::nonblocking::PassiveExitPhase::Resting
+        ) {
+            return None;
+        }
+        if ports_imminent_passive_preempt(
+            &self.primary,
+            &self.hedge,
+            self.core.config(),
+            &self.cfg.market_meta,
+            pending.active.first_leg,
+            pos_sign,
+            band_exit,
+            pending.active.primary_price_scale,
+            pending.active.req.qty,
+            now_ms,
+            None,
+        ) {
+            pending.preempted_for_imminent_funding = true;
+            return Some("alo_imminent_funding_ioc");
+        }
+        None
+    }
+}
+
+/// Inputs for [`prepare_passive_leg1_price`].
+pub(crate) struct PassivePriceInputs<'a> {
+    pub(crate) first_leg: LegRole,
+    pub(crate) first_buy: bool,
+    pub(crate) first_book: &'a NormalizedLegBook,
+    pub(crate) second_book: &'a NormalizedLegBook,
+    pub(crate) primary_price_scale: Decimal,
+    pub(crate) tick: Option<Decimal>,
+    pub(crate) improve_inside_spread: bool,
+    pub(crate) exit_bp: f64,
+}
+
+#[must_use]
+pub(crate) fn prepare_passive_leg1_price(inp: PassivePriceInputs<'_>) -> Decimal {
+    let scale = if inp.primary_price_scale > Decimal::ZERO {
+        inp.primary_price_scale
+    } else {
+        Decimal::ONE
+    };
+    let sec_touch_raw = if inp.first_buy {
+        inp.second_book.bid_px
+    } else {
+        inp.second_book.ask_px
+    };
+    let sec_touch_in_first = match inp.first_leg {
+        LegRole::Primary => sec_touch_raw / scale,
+        LegRole::Hedge => sec_touch_raw * scale,
+    };
+    compute_passive_post_only_price(
+        inp.first_buy,
+        inp.first_book,
+        sec_touch_in_first,
+        inp.tick,
+        inp.improve_inside_spread,
+        inp.exit_bp,
+    )
+}
+
+/// Compute a strictly non-crossing passive Post-Only quote price in Leg-1's native currency.
+///
+/// When `improve_inside_spread` is enabled and `tick` is known, steps inside wide spreads up to
+/// `1 tick` shy of the opposite Leg-1 touch while preserving `target_edge_bp` against Leg-2's
+/// touch (expressed in Leg-1's native currency).
+#[must_use]
+pub(crate) fn compute_passive_post_only_price(
+    is_buy: bool,
+    first_book: &NormalizedLegBook,
+    second_touch_in_first_ccy: Decimal,
+    tick: Option<Decimal>,
+    improve_inside_spread: bool,
+    target_edge_bp: f64,
+) -> Decimal {
+    use rust_decimal::RoundingStrategy;
+    let join_px = if is_buy {
+        first_book.bid_px
+    } else {
+        first_book.ask_px
+    };
+    if !improve_inside_spread
+        || first_book.bid_px <= Decimal::ZERO
+        || first_book.ask_px <= first_book.bid_px
+        || second_touch_in_first_ccy <= Decimal::ZERO
+        || !target_edge_bp.is_finite()
+    {
+        return join_px;
+    }
+    let Some(tick) = tick.filter(|t| *t > Decimal::ZERO) else {
+        return join_px;
+    };
+    let Some(edge_frac) = Decimal::from_f64_retain(target_edge_bp / 10_000.0) else {
+        return join_px;
+    };
+
+    if is_buy {
+        let max_non_cross = first_book.ask_px - tick;
+        if max_non_cross <= first_book.bid_px {
+            return join_px;
+        }
+        let denom = Decimal::ONE + edge_frac;
+        if denom <= Decimal::ZERO {
+            return join_px;
+        }
+        let econ_cap = second_touch_in_first_ccy / denom;
+        let raw = max_non_cross.min(econ_cap).max(first_book.bid_px);
+        let units = (raw / tick).round_dp_with_strategy(0, RoundingStrategy::ToNegativeInfinity);
+        let q = (units * tick).normalize();
+        if q >= first_book.bid_px && q < first_book.ask_px {
+            q
+        } else {
+            join_px
+        }
+    } else {
+        let min_non_cross = first_book.bid_px + tick;
+        if min_non_cross >= first_book.ask_px {
+            return join_px;
+        }
+        let denom = Decimal::ONE - edge_frac;
+        if denom <= Decimal::ZERO {
+            return join_px;
+        }
+        let econ_floor = second_touch_in_first_ccy / denom;
+        let raw = min_non_cross.max(econ_floor).min(first_book.ask_px);
+        let units = (raw / tick).round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity);
+        let q = (units * tick).normalize();
+        if q <= first_book.ask_px && q > first_book.bid_px {
+            q
+        } else {
+            join_px
+        }
+    }
+}

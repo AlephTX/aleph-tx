@@ -1157,6 +1157,7 @@ pub struct BasisCoreEngine {
     last_hedge_bbo: Option<(Decimal, Decimal)>,
     last_eff_slippage_bps: f64,
     last_eff_exit_bp: f64,
+    last_imminent_exit_target_bp: Option<f64>,
     last_exit_imminent_funding: bool,
     last_exit_forces_ioc: bool,
     paired_exit_venue_unfeasible: bool,
@@ -1214,6 +1215,7 @@ impl BasisCoreEngine {
             last_hedge_bbo: None,
             last_eff_slippage_bps,
             last_eff_exit_bp,
+            last_imminent_exit_target_bp: None,
             last_exit_imminent_funding: false,
             last_exit_forces_ioc: false,
             paired_exit_venue_unfeasible: false,
@@ -1279,6 +1281,9 @@ impl BasisCoreEngine {
     }
     pub fn last_eff_exit_bp(&self) -> f64 {
         self.last_eff_exit_bp
+    }
+    pub fn last_imminent_exit_target_bp(&self) -> Option<f64> {
+        self.last_imminent_exit_target_bp
     }
     pub fn last_exit_imminent_funding(&self) -> bool {
         self.last_exit_imminent_funding
@@ -1567,6 +1572,7 @@ impl BasisCoreEngine {
         let refresh_ok = self.dual_refresh_ok(primary_entry_rx, hedge_entry_rx, quotes_ok);
 
         // Priority 1: Paired exit (NEVER blocked by oracle divergence).
+        self.last_imminent_exit_target_bp = None;
         self.last_exit_imminent_funding = false;
         self.last_exit_forces_ioc = false;
         if self.inv_primary.abs() > self.dust_qty {
@@ -1606,8 +1612,7 @@ impl BasisCoreEngine {
                 );
             let eff_exit_bp = imminent_eval.eff_exit_bp;
             self.last_eff_exit_bp = eff_exit_bp;
-            self.last_exit_imminent_funding = imminent_eval.imminent_active;
-            self.last_exit_forces_ioc = imminent_eval.force_ioc;
+            self.last_imminent_exit_target_bp = imminent_eval.imminent_target_bp;
             let forced_residual_exit = !ctx.corrupt_fx_fallback
                 && self.is_forced_paired_exit_for_adl_breach(primary, hedge, eff_slippage_bps);
             if forced_residual_exit && !refresh_ok {
@@ -1684,10 +1689,22 @@ impl BasisCoreEngine {
                     }
                     return BasisCoreAction::Hold { reason };
                 }
+                let imminent_qualified = self.qualify_imminent_funding_exit(
+                    timed_out || forced_residual_exit,
+                    imminent_eval.imminent_target_bp,
+                    close_edge_bp,
+                    direction_primary_buy,
+                    (primary, hedge),
+                    lim,
+                    max_close,
+                );
                 self.in_flight = true;
                 self.counters.exits_emitted += 1;
-                if imminent_eval.imminent_active && !(timed_out || forced_residual_exit) {
-                    self.counters.imminent_funding_exits_emitted += 1;
+                if imminent_qualified {
+                    self.record_imminent_funding_exit(
+                        eff_exit_bp,
+                        imminent_eval.imminent_target_bp,
+                    );
                 }
                 return BasisCoreAction::ExitPairIoc {
                     direction_primary_buy,

@@ -286,6 +286,65 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         self.pending_orders.is_empty() && self.st.resting_leg1.is_empty()
     }
 
+    pub(super) fn imminent_funding_preempts_resting_exit(
+        &self,
+        frame: &BasisReplayFrame,
+        remaining_qty: Decimal,
+    ) -> bool {
+        let fs = &self.cfg.core.funding_settlement;
+        if !fs.enabled || !fs.imminent_exit.enabled || !fs.imminent_exit.force_ioc {
+            return false;
+        }
+        let pos_sign: i8 = if self.inv_primary > self.dust {
+            1
+        } else if self.inv_primary < -self.dust {
+            -1
+        } else {
+            return false;
+        };
+        let now_ms = frame.now_ms;
+        let eff_regime = same_kernel_regime(self.cfg, now_ms, frame.regime);
+        let (eff_band_exit_bp, eff_slippage_bps) = match self.cfg.core.session_bands {
+            Some(bands) if bands.enabled => {
+                let b = bands.active_band(eff_regime);
+                (b.exit_bp, b.slippage_bps)
+            }
+            _ => (self.cfg.core.exit_bp, self.cfg.core.slippage_bps),
+        };
+        let clock = self
+            .decision_feed_override
+            .map_or(frame.funding_clock, |(_, fc)| fc);
+        let p_scale = if self.fx_enabled() {
+            let Some(scales) = self.st.current_eval_fx_scales else {
+                return false;
+            };
+            scales.for_primary_side(pos_sign < 0)
+        } else {
+            Decimal::ONE
+        };
+        let books = self
+            .last_visible_primary
+            .as_ref()
+            .zip(self.last_visible_hedge.as_ref())
+            .and_then(|(p, h)| {
+                self.cfg
+                    .core
+                    .book_problem(now_ms, p, h)
+                    .is_none()
+                    .then_some((p, h, p_scale))
+            });
+        crate::strategy::basis_funding_ranking::should_preempt_resting_passive_exit_for_imminent_funding(
+            fs,
+            clock,
+            now_ms,
+            pos_sign,
+            eff_band_exit_bp,
+            eff_slippage_bps,
+            remaining_qty,
+            books,
+        )
+    }
+
     pub(super) fn record_dispatch_budget(&self, leg: SequentialLeg, now_ms: u64) {
         record_replay_leg_dispatch(self.budget_for_leg(leg), now_ms);
     }
