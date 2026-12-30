@@ -333,7 +333,6 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             configs,
             sym_idx,
             frame: &frame,
-            reserved_before: portfolio_reserved_gross,
             has_shared_budget: shared_hedge_budget.is_some(),
             quota_util_pct,
             sym_reserved_gross: &sym_reserved_gross,

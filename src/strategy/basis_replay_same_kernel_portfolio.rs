@@ -107,7 +107,6 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) configs: &'a [BasisReplayConfig],
     pub(super) sym_idx: usize,
     pub(super) frame: &'a BasisReplayFrame,
-    pub(super) reserved_before: f64,
     pub(super) has_shared_budget: bool,
     pub(super) quota_util_pct: f64,
     pub(super) sym_reserved_gross: &'a [f64],
@@ -361,6 +360,13 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             entry_open_ms: self.engine.core().entry_open_ms(),
             brake_scale,
             regime,
+            passive_primary_leg1: self.cfg.execution_latency.execution_mode
+                == ReplayExecutionMode::SequentialBounded
+                && self.cfg.execution_latency.sequential_first_leg == PairedLeg::Primary
+                && self
+                    .cfg
+                    .track02_extensions
+                    .is_some_and(|e| e.leg1_passive_wait_ms > 0),
         })
     }
 }
@@ -414,6 +420,7 @@ impl<'a> ReplaySession<'a> {
             entry_open_ms: self.runner.engine.entry_open_ms(),
             brake_scale,
             regime,
+            passive_primary_leg1: false,
         })
     }
 }
@@ -441,7 +448,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm
     }
 
-    fn reserved_pending_entry_notional_by_leg(&self) -> (f64, f64) {
+    fn reserved_pending_entry_notional_by_leg_at(&self, pm: f64, hm: f64) -> (f64, f64) {
         let p_scale = self.primary_mtm_scale().to_f64().unwrap_or(1.0);
         let mut primary = 0.0_f64;
         let mut hedge = 0.0_f64;
@@ -461,8 +468,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             let q = ord.qty.to_f64().unwrap_or(0.0);
             let px = ord.limit_price.to_f64().map_or(
                 match ord.leg {
-                    SequentialLeg::Entropy => self.last_pm,
-                    SequentialLeg::Lighter => self.last_hm,
+                    SequentialLeg::Entropy => pm,
+                    SequentialLeg::Lighter => hm,
                 },
                 |raw| match ord.leg {
                     SequentialLeg::Entropy => raw * p_scale,
@@ -474,13 +481,13 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 && let SequentialState::Leg1InFlight(pend) = self.engine.state()
             {
                 let px2 = pend.decision_leg2_px.to_f64().unwrap_or(match ord.leg {
-                    SequentialLeg::Entropy => self.last_hm,
-                    SequentialLeg::Lighter => self.last_pm,
+                    SequentialLeg::Entropy => hm,
+                    SequentialLeg::Lighter => pm,
                 });
                 add_seq(ord.leg.other(), q * px2, &mut primary, &mut hedge);
             }
         }
-        let (rest_p, rest_h) = self.resting_leg1_reserved_notional_by_leg();
+        let (rest_p, rest_h) = self.resting_leg1_reserved_notional_by_leg_at(hm);
         primary += rest_p;
         hedge += rest_h;
         for pc in &self.pending_cancels {
@@ -490,8 +497,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             let q = pc.qty.to_f64().unwrap_or(0.0);
             let px = pc.limit_price.to_f64().map_or(
                 match pc.leg {
-                    PairedLeg::Primary => self.last_pm,
-                    PairedLeg::Hedge => self.last_hm,
+                    PairedLeg::Primary => pm,
+                    PairedLeg::Hedge => hm,
                 },
                 |raw| match pc.leg {
                     PairedLeg::Primary => raw * p_scale,
@@ -507,12 +514,17 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     }
 
     #[inline]
-    pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
-        let (pend_p, pend_h) = self.reserved_pending_entry_notional_by_leg();
+    pub(super) fn current_reserved_notional_by_leg_at(&self, pm: f64, hm: f64) -> (f64, f64) {
+        let (pend_p, pend_h) = self.reserved_pending_entry_notional_by_leg_at(pm, hm);
         (
-            self.inv_primary.abs().to_f64().unwrap_or(0.0) * self.last_pm + pend_p,
-            self.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm + pend_h,
+            self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm + pend_p,
+            self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm + pend_h,
         )
+    }
+
+    #[inline]
+    pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
+        self.current_reserved_notional_by_leg_at(self.last_pm, self.last_hm)
     }
 
     #[inline]
@@ -521,7 +533,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             * self.primary_cost.to_f64().unwrap_or(0.0)
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0)
                 * self.hedge_cost.to_f64().unwrap_or(0.0);
-        let (pend_p, pend_h) = self.reserved_pending_entry_notional_by_leg();
+        let (pend_p, pend_h) =
+            self.reserved_pending_entry_notional_by_leg_at(self.last_pm, self.last_hm);
         filled + pend_p + pend_h
     }
 

@@ -692,10 +692,14 @@ impl<'a> SameKernelSession<'a> {
             self.clock.advance_ns(100_000);
             let cfg = self.cfg;
             let eff_regime = same_kernel_portfolio::same_kernel_regime(cfg, now_ms, frame.regime);
+            let active_reserved_by_leg = self.current_reserved_notional_by_leg_at(pm, hm);
             let gate_fn = portfolio_entry_allow.map(|allow_fn| {
                 move |seq_cand: SequentialPortfolioEntryCand<'_>| {
                     allow_fn(same_kernel_portfolio::make_entry_candidate_from_seq(
-                        cfg, eff_regime, seq_cand,
+                        cfg,
+                        eff_regime,
+                        seq_cand,
+                        active_reserved_by_leg,
                     ))
                 }
             });

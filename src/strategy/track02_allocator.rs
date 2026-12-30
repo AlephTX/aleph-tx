@@ -148,6 +148,12 @@ impl EdgePerQuotaAllocator {
         }
     }
 
+    /// Return the validated, normalized configuration used by this allocator.
+    #[must_use]
+    pub const fn config(&self) -> EdgePerQuotaConfig {
+        self.cfg
+    }
+
     /// Rank and allocate `available_margin_usd` across `candidates` greedily by edge/IMR.
     #[must_use]
     pub fn allocate(

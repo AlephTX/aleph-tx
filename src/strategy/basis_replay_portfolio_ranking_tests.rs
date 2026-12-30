@@ -648,6 +648,7 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
         ReplayCompetitorState::flat(&cfg_lad, 1_050),
         None,
         false,
+        false,
     )
     .unwrap();
     let long_state = ReplayCompetitorState {
@@ -665,6 +666,7 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
         long_state,
         None,
         false,
+        false,
     )
     .unwrap();
     assert!(lad_sc.net_edge_bp + 3.0 < flat_sc.net_edge_bp);
@@ -678,6 +680,7 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
             Some(100.0),
             long_state,
             None,
+            false,
             false,
         )
         .is_none()

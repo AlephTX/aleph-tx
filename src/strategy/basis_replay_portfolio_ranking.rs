@@ -19,7 +19,7 @@ use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::{
     FxScaleTriple, protective_unwind_price, scale_book_prices_sided,
 };
-use crate::strategy::sequential_basis::SequentialPortfolioEntryCand;
+use crate::strategy::sequential_basis::{SequentialLegConstraints, SequentialPortfolioEntryCand};
 use crate::strategy::track02_allocator::{DepthLevel, cap_paired_clip_notional};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -45,11 +45,12 @@ pub(in crate::strategy::basis_replay) struct ReplayCompetitorState {
     pub(in crate::strategy::basis_replay) entry_open_ms: Option<u64>,
     pub(in crate::strategy::basis_replay) brake_scale: f64,
     pub(in crate::strategy::basis_replay) regime: SessionRegime,
+    pub(in crate::strategy::basis_replay) passive_primary_leg1: bool,
 }
 
 impl ReplayCompetitorState {
     #[cfg(test)]
-    pub(super) fn flat(cfg: &BasisReplayConfig, now_ms: u64) -> Self {
+    pub(in crate::strategy::basis_replay) fn flat(cfg: &BasisReplayConfig, now_ms: u64) -> Self {
         let regime = if cfg.use_dynamic_session_regime {
             session_regime_at(now_ms)
         } else {
@@ -66,6 +67,7 @@ impl ReplayCompetitorState {
             entry_open_ms: None,
             brake_scale: 1.0,
             regime,
+            passive_primary_leg1: false,
         }
     }
 }
@@ -115,6 +117,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate_from_seq<'a>(
     cfg: &BasisReplayConfig,
     regime: SessionRegime,
     seq: SequentialPortfolioEntryCand<'a>,
+    active_reserved_by_leg: (f64, f64),
 ) -> PortfolioEntryCandidate<'a> {
     let vwap_net_edge_bp =
         vwap_net_edge_for_regime(cfg, regime, seq.req_edge_bp, seq.vwap_raw_edge_bp);
@@ -134,6 +137,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate_from_seq<'a>(
         passive_primary_limit_px: seq.passive_primary_limit_px,
         primary_book: seq.primary_book,
         hedge_book: seq.hedge_book,
+        active_reserved_by_leg,
     }
 }
 
@@ -152,6 +156,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate<'a>(
     hedge_limit_px: Decimal,
     primary_book: &'a NormalizedLegBook,
     hedge_book: &'a NormalizedLegBook,
+    active_reserved_by_leg: (f64, f64),
 ) -> PortfolioEntryCandidate<'a> {
     let cap_px = BasisLegConstraints::paired_entry_cap_px(
         primary_book,
@@ -192,6 +197,7 @@ pub(in crate::strategy::basis_replay) fn make_entry_candidate<'a>(
         passive_primary_limit_px: None,
         primary_book,
         hedge_book,
+        active_reserved_by_leg,
     }
 }
 
@@ -246,6 +252,7 @@ pub(super) fn score_visible_replay_competitor(
         ReplayCompetitorState::flat(cfg, now_ms),
         None,
         false,
+        false,
     )
 }
 
@@ -270,11 +277,13 @@ pub(super) fn score_visible_replay_competitor_with_fx(
         ReplayCompetitorState::flat(cfg, now_ms),
         fx_scales,
         false,
+        false,
     )
 }
 
 /// Score an eligible sibling replay symbol with its read-only [`ReplayCompetitorState`],
-/// optional sided cross-stablecoin [`FxScaleTriple`], and remaining-headroom downsizing mode.
+/// optional sided cross-stablecoin [`FxScaleTriple`], remaining-headroom downsizing mode,
+/// and conservative two-leg cap-price valuation (`allow_downsizing || has_venue_caps`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_state(
     cfg: &BasisReplayConfig,
@@ -286,6 +295,7 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
     state: ReplayCompetitorState,
     fx_scales: Option<FxScaleTriple>,
     allow_downsizing: bool,
+    use_conservative_cap_px: bool,
 ) -> Option<ReplayCompetitorScore> {
     if now_ms < cfg.window.eval_start_ms
         || now_ms > cfg.window.eval_end_ms
@@ -449,8 +459,30 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
         let Ok(h_lim) = protective_unwind_price(vis_h, !dir_buy, eff_slippage_bps) else {
             continue;
         };
-        let cap_px = if allow_downsizing {
-            BasisLegConstraints::paired_entry_cap_px(&eval_p, vis_h, dir_buy, p_lim, h_lim, None)
+        let (passive_primary_limit_px, extra_px_floor) = if state.passive_primary_leg1 {
+            let leg1_px = if dir_buy {
+                eval_p.bid_px
+            } else {
+                eval_p.ask_px
+            };
+            let leg2_px = SequentialLegConstraints::from_basis_constraints(&cfg.constraints)
+                .ok()
+                .and_then(|c| c.quantize_lighter_price(h_lim, !dir_buy).ok())
+                .unwrap_or(h_lim);
+            (Some(leg1_px), Some(leg1_px.max(leg2_px)))
+        } else {
+            (None, None)
+        };
+        let conservative_cap_px = BasisLegConstraints::paired_entry_cap_px(
+            &eval_p,
+            vis_h,
+            dir_buy,
+            p_lim,
+            h_lim,
+            extra_px_floor,
+        );
+        let size_cap_px = if allow_downsizing {
+            conservative_cap_px
         } else {
             let (p_touch, h_touch) = if dir_buy {
                 (eval_p.ask_px, vis_h.bid_px)
@@ -461,7 +493,7 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
                 .max(p_lim)
                 .max(h_touch.max(h_lim).max(vis_h.mid_px_upper()))
         };
-        let Some(raw_cap_qty) = cap_usd.checked_div(cap_px) else {
+        let Some(raw_cap_qty) = cap_usd.checked_div(size_cap_px) else {
             continue;
         };
         let Ok(cap_qty) = quantize_shared_step_qty(raw_cap_qty, p_step, h_step) else {
@@ -521,9 +553,18 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
         {
             continue;
         }
-        let exec_notional_usd = if allow_downsizing {
+        if let Some(pas_px) = passive_primary_limit_px {
+            let pas_ntl = plan_qty
+                .checked_mul(pas_px)
+                .and_then(|v| v.to_f64())
+                .unwrap_or(0.0);
+            if !pas_ntl.is_finite() || pas_ntl < cfg.constraints.primary_min_order_notional_usd {
+                continue;
+            }
+        }
+        let exec_notional_usd = if use_conservative_cap_px {
             plan_qty
-                .checked_mul(cap_px)
+                .checked_mul(conservative_cap_px)
                 .and_then(|v| v.to_f64())
                 .unwrap_or(0.0)
         } else {
@@ -539,7 +580,13 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
         }
         let min_executable_notional_usd = if allow_downsizing {
             let Some(min_u) = cfg.constraints.min_executable_paired_entry_notional_usd(
-                &eval_p, vis_h, dir_buy, p_lim, h_lim, None, None,
+                &eval_p,
+                vis_h,
+                dir_buy,
+                p_lim,
+                h_lim,
+                extra_px_floor,
+                passive_primary_limit_px,
             ) else {
                 continue;
             };

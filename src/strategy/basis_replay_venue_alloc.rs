@@ -1,0 +1,417 @@
+//! Venue-aware `EdgePerQuotaAllocator` admission for multi-symbol `research-replay`
+//! portfolios (`Pillar 17A + Pillar 17B`), eliminating multi-sibling shared-venue
+//! double-counting while preserving bit-identical legacy allocation when `venue_risk_caps`
+//! is `None`.
+
+use super::venue_caps::{ActiveLegOverride, VenueCapsView, VenueHeadroom};
+use super::*;
+use crate::strategy::track02_allocator::{
+    EdgePerQuotaAllocator, PairOpportunity, QuotaAllocationContext,
+};
+use std::cmp::Ordering;
+
+pub(super) struct ActiveAllocInput {
+    pub(super) net_edge_bp: f64,
+    pub(super) requested_usd: f64,
+    pub(super) min_usd: f64,
+}
+
+#[derive(Clone)]
+struct VenueAllocCandidate {
+    sym_idx: usize,
+    is_active: bool,
+    symbol: String,
+    efficiency: f64,
+    eff_imr: f64,
+    requested_usd: f64,
+    min_usd: f64,
+    existing_symbol_margin_usd: f64,
+}
+
+/// Resolve the active symbol's allocated one-side notional (USD) under `EdgePerQuotaAllocator`.
+///
+/// When `ctx.venue_caps` is `None`, delegates directly to [`EdgePerQuotaAllocator::allocate_with_context`].
+/// When `ctx.venue_caps` is `Some`, enforces cumulative per-venue leverage & margin-utilization
+/// budgets in exact greedy `(efficiency desc, symbol asc)` order so multiple siblings sharing a
+/// constrained venue cannot collectively claim `> 100%` of that venue's cap and starve peers on
+/// unrelated uncapped venues.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_allocator_notional(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+    alloc_cfg: EdgePerQuotaConfig,
+    observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
+    active: ActiveAllocInput,
+    active_override: ActiveLegOverride,
+    port_rem_one_side: Option<f64>,
+    downsizing: bool,
+) -> Option<f64> {
+    let allocator = EdgePerQuotaAllocator::new(alloc_cfg);
+    let norm_cfg = allocator.config();
+    let n = ctx.manifest.entries.len();
+    let gross_cap = ctx.manifest.portfolio_max_gross_notional_usd;
+    let active_gross = active_override.1.0 + active_override.1.1;
+    let sym_gross_at = |i: usize| {
+        if i == active_override.0 {
+            active_gross
+        } else {
+            ctx.sym_reserved_gross[i]
+        }
+    };
+    let sym_existing_margin = |i: usize| {
+        let mult = if ctx.sym_off_hours[i] {
+            norm_cfg.off_hours_imr_multiplier
+        } else {
+            1.0
+        };
+        0.5 * sym_gross_at(i) * ctx.sym_imrs[i] * mult
+    };
+    let used_margin: f64 = (0..n).map(sym_existing_margin).sum();
+    let cap_margin = gross_cap.map_or(ctx.total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
+    let avail_margin = (cap_margin - used_margin).max(0.0);
+    if !avail_margin.is_finite() || avail_margin <= 0.0 {
+        return None;
+    }
+
+    let Some(vc_view) = &ctx.venue_caps else {
+        return resolve_without_venue_caps(
+            ctx,
+            allocator,
+            observed_frames,
+            active,
+            port_rem_one_side,
+            downsizing,
+            avail_margin,
+            cap_margin,
+            &sym_gross_at,
+            &sym_existing_margin,
+        );
+    };
+
+    resolve_with_venue_caps(
+        ctx,
+        norm_cfg,
+        vc_view,
+        observed_frames,
+        active,
+        active_override,
+        port_rem_one_side,
+        downsizing,
+        avail_margin,
+        cap_margin,
+        &sym_gross_at,
+        &sym_existing_margin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_without_venue_caps(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+    allocator: EdgePerQuotaAllocator,
+    observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
+    active: ActiveAllocInput,
+    port_rem_one_side: Option<f64>,
+    downsizing: bool,
+    avail_margin: f64,
+    cap_margin: f64,
+    sym_gross_at: &dyn Fn(usize) -> f64,
+    sym_existing_margin: &dyn Fn(usize) -> f64,
+) -> Option<f64> {
+    let n = ctx.manifest.entries.len();
+    let mut opps = Vec::with_capacity(n);
+    for i in 0..n {
+        if i == ctx.sym_idx {
+            opps.push(PairOpportunity {
+                symbol: ctx.manifest.entries[i].symbol.clone(),
+                net_expected_edge_bps: active.net_edge_bp,
+                requested_notional_usd: active.requested_usd,
+                base_imr_fraction: ctx.sym_imrs[i],
+                is_off_hours: ctx.sym_off_hours[i],
+                actionable: true,
+                expected_api_weight: 1.0,
+                existing_symbol_margin_usd: sym_existing_margin(i),
+                min_executable_notional_usd: active.min_usd,
+            });
+            continue;
+        }
+        let Some((vp, vh)) = observed_frames[i].as_ref() else {
+            continue;
+        };
+        let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
+            continue;
+        };
+        let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
+            &ctx.configs[i],
+            ctx.observed_fx.get(i).copied().flatten(),
+            ctx.frame.now_ms,
+        ) else {
+            continue;
+        };
+        let Some(score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
+            &ctx.configs[i],
+            ctx.frame.now_ms,
+            vp,
+            vh,
+            sym_gross_at(i),
+            port_rem_one_side,
+            comp_state,
+            sibling_fx,
+            downsizing,
+            downsizing,
+        ) else {
+            continue;
+        };
+        opps.push(PairOpportunity {
+            symbol: ctx.manifest.entries[i].symbol.clone(),
+            net_expected_edge_bps: score.net_edge_bp,
+            requested_notional_usd: score.executable_notional_usd,
+            base_imr_fraction: ctx.sym_imrs[i],
+            is_off_hours: ctx.sym_off_hours[i],
+            actionable: true,
+            expected_api_weight: 1.0,
+            existing_symbol_margin_usd: sym_existing_margin(i),
+            min_executable_notional_usd: score.min_executable_notional_usd,
+        });
+    }
+    let allocs = allocator.allocate_with_context(
+        &opps,
+        avail_margin,
+        QuotaAllocationContext {
+            total_margin_budget_usd: Some(cap_margin),
+            api_weight_shadow_price_usd: 0.0,
+        },
+    );
+    let target_sym = &ctx.manifest.entries[ctx.sym_idx].symbol;
+    allocs
+        .iter()
+        .find(|a| &a.symbol == target_sym)
+        .map(|a| a.allocated_notional_usd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_venue_caps(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+    norm_cfg: EdgePerQuotaConfig,
+    vc_view: &VenueCapsView<'_>,
+    observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
+    active: ActiveAllocInput,
+    active_override: ActiveLegOverride,
+    port_rem_one_side: Option<f64>,
+    downsizing: bool,
+    avail_margin: f64,
+    cap_margin: f64,
+    sym_gross_at: &dyn Fn(usize) -> f64,
+    sym_existing_margin: &dyn Fn(usize) -> f64,
+) -> Option<f64> {
+    let n = ctx.manifest.entries.len();
+    let max_symbol_margin = cap_margin * norm_cfg.max_single_symbol_quota_share;
+    let empty_extra = BTreeMap::new();
+    let mut cands = Vec::with_capacity(n);
+
+    let push_cand = |out: &mut Vec<VenueAllocCandidate>,
+                     sym_idx: usize,
+                     is_active: bool,
+                     net_edge: f64,
+                     req_usd: f64,
+                     min_usd: f64| {
+        if !net_edge.is_finite()
+            || !req_usd.is_finite()
+            || !min_usd.is_finite()
+            || req_usd <= 0.0
+            || min_usd < 0.0
+            || min_usd > req_usd + 1e-9
+            || net_edge < norm_cfg.min_net_edge_bps
+        {
+            return;
+        }
+        let mult = if ctx.sym_off_hours[sym_idx] {
+            norm_cfg.off_hours_imr_multiplier
+        } else {
+            1.0
+        };
+        let eff_imr = (ctx.sym_imrs[sym_idx] * mult).max(1e-4);
+        let efficiency = net_edge / eff_imr;
+        if !eff_imr.is_finite() || !efficiency.is_finite() {
+            return;
+        }
+        out.push(VenueAllocCandidate {
+            sym_idx,
+            is_active,
+            symbol: ctx.manifest.entries[sym_idx].symbol.clone(),
+            efficiency,
+            eff_imr,
+            requested_usd: req_usd,
+            min_usd,
+            existing_symbol_margin_usd: sym_existing_margin(sym_idx).max(0.0),
+        });
+    };
+
+    for i in 0..n {
+        if i == ctx.sym_idx {
+            push_cand(
+                &mut cands,
+                i,
+                true,
+                active.net_edge_bp,
+                active.requested_usd,
+                active.min_usd,
+            );
+            continue;
+        }
+        let Some((vp, vh)) = observed_frames[i].as_ref() else {
+            continue;
+        };
+        let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
+            continue;
+        };
+        let mut ext_rem = port_rem_one_side;
+        match vc_view.symbol_headroom_with_extra(i, active_override, &empty_extra, &empty_extra) {
+            VenueHeadroom::Blocked => continue,
+            VenueHeadroom::Capped(v_rem) => {
+                ext_rem = Some(ext_rem.map_or(v_rem, |p| p.min(v_rem)));
+            }
+            VenueHeadroom::Unbounded => {}
+        }
+        let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
+            &ctx.configs[i],
+            ctx.observed_fx.get(i).copied().flatten(),
+            ctx.frame.now_ms,
+        ) else {
+            continue;
+        };
+        let Some(score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
+            &ctx.configs[i],
+            ctx.frame.now_ms,
+            vp,
+            vh,
+            sym_gross_at(i),
+            ext_rem,
+            comp_state,
+            sibling_fx,
+            downsizing,
+            true,
+        ) else {
+            continue;
+        };
+        push_cand(
+            &mut cands,
+            i,
+            false,
+            score.net_edge_bp,
+            score.executable_notional_usd,
+            score.min_executable_notional_usd,
+        );
+    }
+
+    cands.sort_by(|a, b| {
+        b.efficiency
+            .partial_cmp(&a.efficiency)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+
+    let mut remaining_margin = avail_margin;
+    let mut remaining_margin_by_symbol = BTreeMap::<String, f64>::new();
+    let mut extra_venue_notional = BTreeMap::<String, f64>::new();
+    let mut extra_venue_margin = BTreeMap::<String, f64>::new();
+
+    for cand in cands {
+        if remaining_margin <= 1e-9 {
+            break;
+        }
+        let sym_margin = remaining_margin_by_symbol
+            .entry(cand.symbol.clone())
+            .or_insert_with(|| (max_symbol_margin - cand.existing_symbol_margin_usd).max(0.0));
+        if *sym_margin <= 1e-9 {
+            continue;
+        }
+
+        let venue_rem = match vc_view.symbol_headroom_with_extra(
+            cand.sym_idx,
+            active_override,
+            &extra_venue_notional,
+            &extra_venue_margin,
+        ) {
+            VenueHeadroom::Blocked => continue,
+            VenueHeadroom::Unbounded => None,
+            VenueHeadroom::Capped(v_rem) => Some(v_rem),
+        };
+
+        let (eff_req, eff_min) = if let Some(v_rem) = venue_rem {
+            if !downsizing {
+                if cand.requested_usd > v_rem + 1e-6 {
+                    continue;
+                }
+                (cand.requested_usd, cand.min_usd)
+            } else if v_rem + 1e-6 < cand.min_usd {
+                continue;
+            } else if v_rem + 1e-6 < cand.requested_usd {
+                if cand.is_active {
+                    (v_rem, cand.min_usd.min(v_rem))
+                } else {
+                    let Some((vp, vh)) = observed_frames[cand.sym_idx].as_ref() else {
+                        continue;
+                    };
+                    let Some(comp_state) =
+                        ctx.competitor_states.get(cand.sym_idx).copied().flatten()
+                    else {
+                        continue;
+                    };
+                    let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
+                        &ctx.configs[cand.sym_idx],
+                        ctx.observed_fx.get(cand.sym_idx).copied().flatten(),
+                        ctx.frame.now_ms,
+                    ) else {
+                        continue;
+                    };
+                    let ext_rem = Some(port_rem_one_side.map_or(v_rem, |p| p.min(v_rem)));
+                    let Some(re_score) =
+                        same_kernel_portfolio::score_visible_replay_competitor_with_state(
+                            &ctx.configs[cand.sym_idx],
+                            ctx.frame.now_ms,
+                            vp,
+                            vh,
+                            sym_gross_at(cand.sym_idx),
+                            ext_rem,
+                            comp_state,
+                            sibling_fx,
+                            true,
+                            true,
+                        )
+                    else {
+                        continue;
+                    };
+                    (
+                        re_score.executable_notional_usd,
+                        re_score.min_executable_notional_usd,
+                    )
+                }
+            } else {
+                (cand.requested_usd, cand.min_usd)
+            }
+        } else {
+            (cand.requested_usd, cand.min_usd)
+        };
+
+        let desired_margin = eff_req * cand.eff_imr;
+        let alloc_margin = desired_margin.min(*sym_margin).min(remaining_margin);
+        if alloc_margin <= 1e-9 {
+            continue;
+        }
+        let alloc_notional = alloc_margin / cand.eff_imr;
+        if eff_min > 0.0 && alloc_notional + 1e-9 < eff_min {
+            continue;
+        }
+        if cand.is_active {
+            return Some(alloc_notional);
+        }
+        remaining_margin = (remaining_margin - alloc_margin).max(0.0);
+        *sym_margin -= alloc_margin;
+        vc_view.record_virtual_allocation(
+            cand.sym_idx,
+            alloc_notional,
+            &mut extra_venue_notional,
+            &mut extra_venue_margin,
+        );
+    }
+    None
+}

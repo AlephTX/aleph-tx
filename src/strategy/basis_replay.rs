@@ -1508,6 +1508,7 @@ struct PortfolioEntryCandidate<'a> {
     passive_primary_limit_px: Option<Decimal>,
     primary_book: &'a NormalizedLegBook,
     hedge_book: &'a NormalizedLegBook,
+    active_reserved_by_leg: (f64, f64),
 }
 
 #[derive(Clone, Copy)]
@@ -2925,6 +2926,8 @@ impl<'a> ReplayRunner<'a> {
             match self.apply_portfolio_entry_gate(
                 allow_fn,
                 frame,
+                pm,
+                hm,
                 vis_p,
                 vis_h,
                 direction_primary_buy,
@@ -5168,6 +5171,8 @@ mod same_kernel_orders;
 use same_kernel_orders::effective_core_with_roundtrip_fee_gate;
 #[path = "basis_replay_portfolio.rs"]
 mod portfolio;
+#[path = "basis_replay_venue_alloc.rs"]
+mod venue_alloc;
 #[path = "basis_replay_venue_caps.rs"]
 mod venue_caps;
 pub use venue_caps::{ReplayPortfolioVenueCapsConfig, ReplayVenueRiskCap};

@@ -729,9 +729,9 @@ impl same_kernel::SameKernelSession<'_> {
         })
     }
 
-    /// Entry notional still reserved by resting passive Leg 1 orders and their pending hedges,
-    /// split by `(primary_usd, hedge_usd)`.
-    pub(super) fn resting_leg1_reserved_notional_by_leg(&self) -> (f64, f64) {
+    /// Entry notional still reserved by resting passive Leg 1 orders and their pending hedges
+    /// at hedge mid `hm`, split by `(primary_usd, hedge_usd)`.
+    pub(super) fn resting_leg1_reserved_notional_by_leg_at(&self, hm: f64) -> (f64, f64) {
         self.st
             .resting_leg1
             .iter()
@@ -743,9 +743,9 @@ impl same_kernel::SameKernelSession<'_> {
                     .unwrap_or(0.0);
                 let hedge_px = match self.engine.state() {
                     SequentialState::Leg1InFlight(pending) => {
-                        pending.decision_leg2_px.to_f64().unwrap_or(self.last_hm)
+                        pending.decision_leg2_px.to_f64().unwrap_or(hm)
                     }
-                    _ => self.last_hm,
+                    _ => hm,
                 };
                 (
                     p_acc + q * px,

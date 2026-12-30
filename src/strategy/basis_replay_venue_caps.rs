@@ -7,9 +7,9 @@
 
 use super::*;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
-use crate::strategy::track02_allocator::{
-    EdgePerQuotaAllocator, PairOpportunity, QuotaAllocationContext,
-};
+
+/// Live decision-time `(primary_reserved_usd, hedge_reserved_usd)` override for `sym_idx`.
+pub(super) type ActiveLegOverride = (usize, (f64, f64));
 
 /// Per-venue leverage and margin-utilization hard ceiling inside [`ReplayPortfolioVenueCapsConfig`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,11 +199,14 @@ fn effective_venue_imr(
 }
 
 impl VenueCapsView<'_> {
-    fn single_venue_headroom(
+    fn single_venue_headroom_with_extra(
         &self,
         venue: &str,
         sym_idx: usize,
         legs_on_venue: f64,
+        active_override: ActiveLegOverride,
+        extra_notional: &BTreeMap<String, f64>,
+        extra_margin: &BTreeMap<String, f64>,
     ) -> VenueHeadroom {
         let Some(vc) = self.normalized_caps.get(venue) else {
             return if self.fail_closed_unknown_venue {
@@ -212,15 +215,21 @@ impl VenueCapsView<'_> {
                 VenueHeadroom::Unbounded
             };
         };
-        let mut reserved_ntl = 0.0_f64;
-        let mut used_margin = 0.0_f64;
+        let mut reserved_ntl = extra_notional.get(venue).copied().unwrap_or(0.0);
+        let mut used_margin = extra_margin.get(venue).copied().unwrap_or(0.0);
+        let (ov_idx, (ov_p, ov_h)) = active_override;
         for j in 0..self.sym_venues.len() {
+            let (rp, rh) = if j == ov_idx {
+                (ov_p, ov_h)
+            } else {
+                (self.sym_reserved_primary[j], self.sym_reserved_hedge[j])
+            };
             let mut leg_ntl = 0.0_f64;
             if self.sym_venues[j].0 == venue {
-                leg_ntl += self.sym_reserved_primary[j];
+                leg_ntl += rp;
             }
             if self.sym_venues[j].1 == venue {
-                leg_ntl += self.sym_reserved_hedge[j];
+                leg_ntl += rh;
             }
             if leg_ntl > 0.0 {
                 let imr_j = effective_venue_imr(
@@ -263,19 +272,81 @@ impl VenueCapsView<'_> {
         VenueHeadroom::Capped(rem)
     }
 
-    pub(super) fn symbol_headroom(&self, sym_idx: usize) -> VenueHeadroom {
+    pub(super) fn symbol_headroom_with_extra(
+        &self,
+        sym_idx: usize,
+        active_override: ActiveLegOverride,
+        extra_notional: &BTreeMap<String, f64>,
+        extra_margin: &BTreeMap<String, f64>,
+    ) -> VenueHeadroom {
         let (ref p_venue, ref h_venue) = self.sym_venues[sym_idx];
         if p_venue == h_venue {
-            return self.single_venue_headroom(p_venue, sym_idx, 2.0);
+            return self.single_venue_headroom_with_extra(
+                p_venue,
+                sym_idx,
+                2.0,
+                active_override,
+                extra_notional,
+                extra_margin,
+            );
         }
-        let p_head = self.single_venue_headroom(p_venue, sym_idx, 1.0);
-        let h_head = self.single_venue_headroom(h_venue, sym_idx, 1.0);
+        let p_head = self.single_venue_headroom_with_extra(
+            p_venue,
+            sym_idx,
+            1.0,
+            active_override,
+            extra_notional,
+            extra_margin,
+        );
+        let h_head = self.single_venue_headroom_with_extra(
+            h_venue,
+            sym_idx,
+            1.0,
+            active_override,
+            extra_notional,
+            extra_margin,
+        );
         match (p_head, h_head) {
             (VenueHeadroom::Blocked, _) | (_, VenueHeadroom::Blocked) => VenueHeadroom::Blocked,
             (VenueHeadroom::Capped(a), VenueHeadroom::Capped(b)) => VenueHeadroom::Capped(a.min(b)),
             (VenueHeadroom::Capped(a), VenueHeadroom::Unbounded)
             | (VenueHeadroom::Unbounded, VenueHeadroom::Capped(a)) => VenueHeadroom::Capped(a),
             (VenueHeadroom::Unbounded, VenueHeadroom::Unbounded) => VenueHeadroom::Unbounded,
+        }
+    }
+
+    /// Deduct a sibling's allocated one-side notional (2x if `primary_venue == hedge_venue`)
+    /// from virtual per-venue leverage and margin headroom during greedy allocator ranking.
+    pub(super) fn record_virtual_allocation(
+        &self,
+        sym_idx: usize,
+        alloc_one_side_usd: f64,
+        extra_notional: &mut BTreeMap<String, f64>,
+        extra_margin: &mut BTreeMap<String, f64>,
+    ) {
+        if !alloc_one_side_usd.is_finite() || alloc_one_side_usd <= 0.0 {
+            return;
+        }
+        let (ref p_venue, ref h_venue) = self.sym_venues[sym_idx];
+        let mut add_leg = |venue: &str, leg_mult: f64| {
+            let Some(vc) = self.normalized_caps.get(venue) else {
+                return;
+            };
+            let ntl = alloc_one_side_usd * leg_mult;
+            let imr = effective_venue_imr(
+                vc,
+                self.sym_explicit_imrs[sym_idx],
+                self.sym_off_hours[sym_idx],
+                self.alloc_off_mult,
+            );
+            *extra_notional.entry(venue.to_owned()).or_insert(0.0) += ntl;
+            *extra_margin.entry(venue.to_owned()).or_insert(0.0) += ntl * imr;
+        };
+        if p_venue == h_venue {
+            add_leg(p_venue, 2.0);
+        } else {
+            add_leg(p_venue, 1.0);
+            add_leg(h_venue, 1.0);
         }
     }
 }
@@ -294,18 +365,36 @@ pub(super) fn evaluate_portfolio_entry_gate(
     } else {
         cand.candidate_usd
     };
-    if !active_full_usd.is_finite() || active_full_usd <= 0.0 {
+    let (act_p, act_h) = cand.active_reserved_by_leg;
+    if !active_full_usd.is_finite()
+        || active_full_usd <= 0.0
+        || !act_p.is_finite()
+        || act_p < 0.0
+        || !act_h.is_finite()
+        || act_h < 0.0
+    {
+        return PortfolioEntryGateDecision::Block;
+    }
+
+    let active_override: ActiveLegOverride = (ctx.sym_idx, (act_p, act_h));
+    let live_reserved_before: f64 = ctx
+        .sym_reserved_gross
+        .iter()
+        .enumerate()
+        .map(|(i, &g)| if i == ctx.sym_idx { act_p + act_h } else { g })
+        .sum();
+    if !live_reserved_before.is_finite() || live_reserved_before < 0.0 {
         return PortfolioEntryGateDecision::Block;
     }
 
     let mut eff_cap = active_full_usd;
     let mut downsized = false;
     let mut cap_source_is_venue = false;
-    let port_rem_one_side = gross_cap.map(|cap| 0.5 * (cap - ctx.reserved_before).max(0.0));
+    let port_rem_one_side = gross_cap.map(|cap| 0.5 * (cap - live_reserved_before).max(0.0));
 
     if let Some(cap) = gross_cap {
         if !downsizing {
-            if ctx.reserved_before + 2.0 * active_full_usd > cap {
+            if live_reserved_before + 2.0 * active_full_usd > cap {
                 return PortfolioEntryGateDecision::Block;
             }
         } else {
@@ -323,8 +412,14 @@ pub(super) fn evaluate_portfolio_entry_gate(
         }
     }
 
+    let empty_extra = BTreeMap::new();
     if let Some(vc_view) = &ctx.venue_caps {
-        match vc_view.symbol_headroom(ctx.sym_idx) {
+        match vc_view.symbol_headroom_with_extra(
+            ctx.sym_idx,
+            active_override,
+            &empty_extra,
+            &empty_extra,
+        ) {
             VenueHeadroom::Blocked => {
                 ctx.venue_cap_blocked_entries
                     .set(ctx.venue_cap_blocked_entries.get() + 1);
@@ -386,7 +481,7 @@ pub(super) fn evaluate_portfolio_entry_gate(
     if let Some(qp) = ctx.manifest.quota_priority {
         let over_quota = ctx.has_shared_budget && ctx.quota_util_pct > qp.high_water_pct;
         let low_headroom = gross_cap
-            .is_some_and(|cap| (cap - ctx.reserved_before) / cap < qp.notional_reserve_frac);
+            .is_some_and(|cap| (cap - live_reserved_before) / cap < qp.notional_reserve_frac);
         if (over_quota || low_headroom)
             && cand.raw_edge_bp < cand.req_edge_bp + qp.high_water_extra_edge_bps
         {
@@ -438,11 +533,7 @@ pub(super) fn evaluate_portfolio_entry_gate(
                 min_exec.min(active_full_usd),
             )
         } else {
-            (
-                cand.vwap_net_edge_bp,
-                cand.candidate_usd,
-                cand.candidate_usd,
-            )
+            (cand.vwap_net_edge_bp, active_full_usd, active_full_usd)
         };
 
         let Some(active_net_edge) = active_net_edge else {
@@ -451,110 +542,37 @@ pub(super) fn evaluate_portfolio_entry_gate(
             return PortfolioEntryGateDecision::Block;
         };
 
-        let n = ctx.manifest.entries.len();
-        let sym_existing_margin = |i: usize| {
-            let mult = if ctx.sym_off_hours[i] {
-                alloc_cfg.off_hours_imr_multiplier.max(1.0)
-            } else {
-                1.0
-            };
-            0.5 * ctx.sym_reserved_gross[i] * ctx.sym_imrs[i] * mult
-        };
-        let used_margin: f64 = (0..n).map(sym_existing_margin).sum();
-        let cap_margin = gross_cap.map_or(ctx.total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
-        let avail_margin = (cap_margin - used_margin).max(0.0);
-        let mut opps = Vec::with_capacity(n);
-        for i in 0..n {
-            if i == ctx.sym_idx {
-                opps.push(PairOpportunity {
-                    symbol: ctx.manifest.entries[i].symbol.clone(),
-                    net_expected_edge_bps: active_net_edge,
-                    requested_notional_usd: active_req_usd,
-                    base_imr_fraction: ctx.sym_imrs[i],
-                    is_off_hours: ctx.sym_off_hours[i],
-                    actionable: true,
-                    expected_api_weight: 1.0,
-                    existing_symbol_margin_usd: sym_existing_margin(i),
-                    min_executable_notional_usd: active_min_usd,
-                });
-                continue;
-            }
-            let Some((vp, vh)) = observed_frames[i].as_ref() else {
-                continue;
-            };
-            let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
-                continue;
-            };
-            let mut ext_rem = port_rem_one_side;
-            if let Some(vc_view) = &ctx.venue_caps {
-                match vc_view.symbol_headroom(i) {
-                    VenueHeadroom::Blocked => continue,
-                    VenueHeadroom::Capped(v_rem) => {
-                        ext_rem = Some(ext_rem.map_or(v_rem, |p| p.min(v_rem)));
-                    }
-                    VenueHeadroom::Unbounded => {}
-                }
-            }
-            let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
-                &ctx.configs[i],
-                ctx.observed_fx.get(i).copied().flatten(),
-                ctx.frame.now_ms,
-            ) else {
-                continue;
-            };
-            let Some(score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
-                &ctx.configs[i],
-                ctx.frame.now_ms,
-                vp,
-                vh,
-                ctx.sym_reserved_gross[i],
-                ext_rem,
-                comp_state,
-                sibling_fx,
-                downsizing,
-            ) else {
-                continue;
-            };
-            opps.push(PairOpportunity {
-                symbol: ctx.manifest.entries[i].symbol.clone(),
-                net_expected_edge_bps: score.net_edge_bp,
-                requested_notional_usd: score.executable_notional_usd,
-                base_imr_fraction: ctx.sym_imrs[i],
-                is_off_hours: ctx.sym_off_hours[i],
-                actionable: true,
-                expected_api_weight: 1.0,
-                existing_symbol_margin_usd: sym_existing_margin(i),
-                min_executable_notional_usd: score.min_executable_notional_usd,
-            });
-        }
-        let allocs = EdgePerQuotaAllocator::new(*alloc_cfg).allocate_with_context(
-            &opps,
-            avail_margin,
-            QuotaAllocationContext {
-                total_margin_budget_usd: Some(cap_margin),
-                api_weight_shadow_price_usd: 0.0,
+        let Some(allocated_notional_usd) = venue_alloc::resolve_allocator_notional(
+            ctx,
+            *alloc_cfg,
+            observed_frames,
+            venue_alloc::ActiveAllocInput {
+                net_edge_bp: active_net_edge,
+                requested_usd: active_req_usd,
+                min_usd: active_min_usd,
             },
-        );
-        let target_sym = &ctx.manifest.entries[ctx.sym_idx].symbol;
-        let Some(alloc) = allocs.iter().find(|a| &a.symbol == target_sym) else {
+            active_override,
+            port_rem_one_side,
+            downsizing,
+        ) else {
             ctx.allocator_blocked_entries
                 .set(ctx.allocator_blocked_entries.get() + 1);
             return PortfolioEntryGateDecision::Block;
         };
         if !downsizing {
-            if alloc.allocated_notional_usd + 1e-6 < active_req_usd {
+            if allocated_notional_usd + 1e-6 < active_req_usd {
                 ctx.allocator_blocked_entries
                     .set(ctx.allocator_blocked_entries.get() + 1);
                 return PortfolioEntryGateDecision::Block;
             }
         } else {
-            if alloc.allocated_notional_usd + 1e-6 < active_min_usd {
+            if allocated_notional_usd + 1e-6 < active_min_usd {
                 ctx.allocator_blocked_entries
                     .set(ctx.allocator_blocked_entries.get() + 1);
                 return PortfolioEntryGateDecision::Block;
             }
-            if alloc.allocated_notional_usd + 1e-6 < eff_cap {
-                eff_cap = alloc.allocated_notional_usd;
+            if allocated_notional_usd + 1e-6 < eff_cap {
+                eff_cap = allocated_notional_usd;
                 downsized = true;
                 let Some(aq) = sym_cfg.constraints.downsize_paired_entry_qty(
                     cand.qty,
@@ -604,12 +622,73 @@ pub(super) fn evaluate_portfolio_entry_gate(
 }
 
 impl<'a> ReplayRunner<'a> {
+    /// Filled + worst-case in-flight entry & cancel-entry reserved notional at `(pm, hm)`
+    /// split by `(primary, hedge)`.
+    pub(super) fn reserved_notional_by_leg_at(&self, pm: f64, hm: f64) -> (f64, f64) {
+        let p_scale = self.primary_mtm_scale().to_f64().unwrap_or(1.0);
+        let scale_px = |leg: PairedLeg, limit: Decimal| {
+            limit.to_f64().map_or(
+                match leg {
+                    PairedLeg::Primary => pm,
+                    PairedLeg::Hedge => hm,
+                },
+                |raw| match leg {
+                    PairedLeg::Primary => raw * p_scale,
+                    PairedLeg::Hedge => raw,
+                },
+            )
+        };
+        let mut primary = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm;
+        let mut hedge = self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
+        let add_leg = |leg: PairedLeg, ntl: f64, p: &mut f64, h: &mut f64| match leg {
+            PairedLeg::Primary => *p += ntl,
+            PairedLeg::Hedge => *h += ntl,
+        };
+        for pend in &self.pending_legs {
+            if !pend.is_entry {
+                continue;
+            }
+            let q = pend.qty.to_f64().unwrap_or(0.0);
+            add_leg(
+                pend.leg,
+                q * scale_px(pend.leg, pend.limit_price),
+                &mut primary,
+                &mut hedge,
+            );
+            if !pend.is_sequential_leg2
+                && let Some(tpl2) = self.seq_pending_leg2
+                && tpl2.is_entry
+            {
+                add_leg(
+                    tpl2.leg,
+                    q * scale_px(tpl2.leg, tpl2.limit_price),
+                    &mut primary,
+                    &mut hedge,
+                );
+            }
+        }
+        for pc in &self.pending_cancels {
+            if !pc.was_entry {
+                continue;
+            }
+            add_leg(
+                pc.leg,
+                pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price),
+                &mut primary,
+                &mut hedge,
+            );
+        }
+        (primary, hedge)
+    }
+
     /// Evaluate an optional portfolio entry gate and downsize `qty` in place on `AllowCapped`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_portfolio_entry_gate(
         &self,
         allow_fn: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
         frame: &BasisReplayFrame,
+        pm: f64,
+        hm: f64,
         vis_p: &NormalizedLegBook,
         vis_h: &NormalizedLegBook,
         direction_primary_buy: bool,
@@ -632,6 +711,7 @@ impl<'a> ReplayRunner<'a> {
             );
         let eff_regime =
             same_kernel_portfolio::same_kernel_regime(self.cfg, frame.now_ms, frame.regime);
+        let active_reserved_by_leg = self.reserved_notional_by_leg_at(pm, hm);
         let decision = allow_fn(same_kernel_portfolio::make_entry_candidate(
             self.cfg,
             eff_regime,
@@ -645,6 +725,7 @@ impl<'a> ReplayRunner<'a> {
             hedge_limit_px,
             vis_p,
             vis_h,
+            active_reserved_by_leg,
         ));
         match decision {
             PortfolioEntryGateDecision::Allow => Ok(false),
@@ -673,63 +754,15 @@ impl<'a> ReplayRunner<'a> {
 impl<'a> ReplaySession<'a> {
     /// Filled + worst-case in-flight entry & cancel-entry reserved notional split by `(primary, hedge)`.
     pub(super) fn current_reserved_notional_by_leg(&self) -> (f64, f64) {
-        let p_scale = self.runner.primary_mtm_scale().to_f64().unwrap_or(1.0);
-        let scale_px = |leg: PairedLeg, limit: Decimal| {
-            limit.to_f64().map_or(
-                match leg {
-                    PairedLeg::Primary => self.last_pm,
-                    PairedLeg::Hedge => self.last_hm,
-                },
-                |raw| match leg {
-                    PairedLeg::Primary => raw * p_scale,
-                    PairedLeg::Hedge => raw,
-                },
-            )
-        };
-        let mut primary = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * self.last_pm;
-        let mut hedge = self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * self.last_hm;
-        let add_leg = |leg: PairedLeg, ntl: f64, p: &mut f64, h: &mut f64| match leg {
-            PairedLeg::Primary => *p += ntl,
-            PairedLeg::Hedge => *h += ntl,
-        };
-        for pend in &self.runner.pending_legs {
-            if !pend.is_entry {
-                continue;
-            }
-            let q = pend.qty.to_f64().unwrap_or(0.0);
-            add_leg(
-                pend.leg,
-                q * scale_px(pend.leg, pend.limit_price),
-                &mut primary,
-                &mut hedge,
-            );
-            if !pend.is_sequential_leg2
-                && let Some(tpl2) = self.runner.seq_pending_leg2
-                && tpl2.is_entry
-            {
-                add_leg(
-                    tpl2.leg,
-                    q * scale_px(tpl2.leg, tpl2.limit_price),
-                    &mut primary,
-                    &mut hedge,
-                );
-            }
-        }
-        for pc in &self.runner.pending_cancels {
-            if !pc.was_entry {
-                continue;
-            }
-            add_leg(
-                pc.leg,
-                pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price),
-                &mut primary,
-                &mut hedge,
-            );
-        }
-        (primary, hedge)
+        self.runner
+            .reserved_notional_by_leg_at(self.last_pm, self.last_hm)
     }
 }
 
 #[cfg(test)]
 #[path = "basis_replay_venue_caps_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "basis_replay_venue_caps_r2_tests.rs"]
+mod r2_tests;
