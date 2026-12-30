@@ -492,46 +492,56 @@ async fn poll_passive_exit_once_observed<F: VenuePort, S: VenuePort>(
             if cancel_trigger.is_none() {
                 let threshold_bp = state.exit_bp - state.cancel_edge_floor_bps;
                 let limit_common = match state.first_leg {
-                    LegRole::Primary => state.req.limit_price * state.primary_price_scale,
-                    LegRole::Hedge => state.req.limit_price,
-                };
-                if has_fast_book {
-                    if let Some(sec_book) = second_port.try_read_fast_book(now_ms) {
-                        let allow = hedge_book_allows_exit(
-                            &sec_book,
-                            state.first_leg,
-                            state.primary_price_scale,
-                            state.req.is_buy,
-                            limit_common,
-                            threshold_bp,
-                        );
-                        on_second_book(now_ms, sec_book);
-                        if !allow {
-                            cancel_trigger = Some("alo_edge_below_floor");
-                        }
-                    } else {
-                        cancel_trigger = Some("alo_book_stale");
+                    LegRole::Primary => {
+                        state.req.limit_price.checked_mul(state.primary_price_scale)
                     }
-                } else if now_mono >= state.next_rest_book_poll_at {
-                    state.next_rest_book_poll_at =
-                        now_mono + Duration::from_millis(NONBLOCKING_REST_BOOK_POLL_MS);
-                    match second_port.fetch_book(now_ms).await {
-                        Ok(sec_book) => {
+                    LegRole::Hedge => Some(state.req.limit_price),
+                };
+                if let Some(limit_common) = limit_common {
+                    let remaining_qty =
+                        (state.req.qty - state.progress.filled_qty).max(Decimal::ZERO);
+                    if has_fast_book {
+                        if let Some(sec_book) = second_port.try_read_fast_book(now_ms) {
                             let allow = hedge_book_allows_exit(
                                 &sec_book,
                                 state.first_leg,
                                 state.primary_price_scale,
                                 state.req.is_buy,
                                 limit_common,
+                                remaining_qty,
                                 threshold_bp,
                             );
                             on_second_book(now_ms, sec_book);
                             if !allow {
                                 cancel_trigger = Some("alo_edge_below_floor");
                             }
+                        } else {
+                            cancel_trigger = Some("alo_book_stale");
                         }
-                        Err(_) => cancel_trigger = Some("alo_book_fetch_err"),
+                    } else if now_mono >= state.next_rest_book_poll_at {
+                        state.next_rest_book_poll_at =
+                            now_mono + Duration::from_millis(NONBLOCKING_REST_BOOK_POLL_MS);
+                        match second_port.fetch_book(now_ms).await {
+                            Ok(sec_book) => {
+                                let allow = hedge_book_allows_exit(
+                                    &sec_book,
+                                    state.first_leg,
+                                    state.primary_price_scale,
+                                    state.req.is_buy,
+                                    limit_common,
+                                    remaining_qty,
+                                    threshold_bp,
+                                );
+                                on_second_book(now_ms, sec_book);
+                                if !allow {
+                                    cancel_trigger = Some("alo_edge_below_floor");
+                                }
+                            }
+                            Err(_) => cancel_trigger = Some("alo_book_fetch_err"),
+                        }
                     }
+                } else {
+                    cancel_trigger = Some("alo_fx_untrusted");
                 }
             }
 

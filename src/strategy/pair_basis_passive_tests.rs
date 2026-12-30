@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::venue_port::adapters::{SimOrderOutcome, SimVenuePort};
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
+use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 use std::str::FromStr;
 
 #[path = "pair_basis_passive_receipt_tests.rs"]
@@ -507,7 +508,9 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
             .step_live(
                 &VirtualClock::new(t0 + 500),
                 |_, _, ts| {
-                    p.set_book(pb.clone());
+                    if !h.submitted_orders().is_empty() {
+                        p.set_book(pb.clone());
+                    }
                     Some(FxQuote::new(1.0, 1.0, ts))
                 },
                 |_| None,
@@ -614,7 +617,9 @@ async fn passive_supervision_cancel_race_pins_unaccepted_supervised_second_leg_a
             .step_live(
                 &VirtualClock::new(t0 + 500),
                 |_, _, ts| {
-                    h.set_book(hb.clone());
+                    if !p.submitted_orders().is_empty() {
+                        h.set_book(hb.clone());
+                    }
                     Some(FxQuote::new(1.0, 1.0, ts))
                 },
                 |_| None,

@@ -89,7 +89,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     if super::super::leg2_guard::is_leg2_guard_block_reason(&block.reason) {
                         self.metrics.leg2_liquidity_blocks += 1;
                     }
-                    clocks.terminal_status = "entry_blocked";
+                    clocks.terminal_status = if reduce_only {
+                        "exit_blocked"
+                    } else {
+                        "entry_blocked"
+                    };
                     return Ok(PairStepOutcome::Hold {
                         reason: block.reason.clone(),
                     });

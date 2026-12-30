@@ -225,17 +225,10 @@ async fn partial_fill_unverified_unwind_fences_post_fill_clock_across_120_case_m
                             "regressed" => 250,
                             _ => 300,
                         };
-                    let out = c
-                        .step_live(
-                            &clk,
-                            |u, v, t| {
-                                h.set_book(b1.clone());
-                                fx(u, v, t)
-                            },
-                            |_| None,
-                        )
-                        .await
-                        .unwrap();
+                    let h_c = h.clone();
+                    let b1_c = b1.clone();
+                    p.on_next_submit(move || h_c.set_book(b1_c));
+                    let out = c.step_live(&clk, fx, |_| None).await.unwrap();
                     assert!(matches!(
                         out,
                         PairStepOutcome::PairedExecuted {
@@ -565,17 +558,10 @@ async fn fallback_unwind_with_supervised_pin_preserves_exact_source_heal_and_adv
     h.set_book(a);
     let mut bk1 = book(T0 + 450, "100.70", "100.72");
     bk1.source_ms = T0 + 1_100;
-    let out = c
-        .step_live(
-            &clk,
-            |u, v, t| {
-                h.set_book(bk1.clone());
-                fx(u, v, t)
-            },
-            |_| None,
-        )
-        .await
-        .unwrap();
+    let h_c = h.clone();
+    let bk1_c = bk1.clone();
+    p.on_next_submit(move || h_c.set_book(bk1_c));
+    let out = c.step_live(&clk, fx, |_| None).await.unwrap();
     assert!(matches!(
         out,
         PairStepOutcome::PairedExecuted {

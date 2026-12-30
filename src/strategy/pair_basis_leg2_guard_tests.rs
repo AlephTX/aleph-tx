@@ -587,7 +587,7 @@ async fn dry_run_unfeasible_exit_never_halts_or_mutates_exit_state() -> Result<(
             true,
             true,
             None,
-            Decimal::ONE,
+            crate::strategy::pair_basis::FxScaleTriple::PARITY,
             None,
             &p_book,
             &p_book,

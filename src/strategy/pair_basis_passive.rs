@@ -5,7 +5,8 @@
 //! supporting `PostOnly` (e.g., `TradeXYZ <-> Entropy`, `Arcus <-> TradeXYZ`, `BULK <-> TradeXYZ`)
 //! can capture spread + maker fees on normal convergence exits while fast-canceling on live
 //! hedge-leg edge degradation and fail-closing if post-cancel terminal state cannot be verified.
-use super::{PairBasisCoordinator, scale_book_prices};
+use super::PairBasisCoordinator;
+pub(super) use super::exec::entry::hedge_book_allows_exit;
 #[path = "pair_basis_passive_nonblocking.rs"]
 pub mod nonblocking;
 use crate::runtime::venue_port::{
@@ -13,7 +14,6 @@ use crate::runtime::venue_port::{
 };
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::pair_basis::ids::OrderPurpose;
-use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 use anyhow::Result;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::time::Duration;
@@ -26,6 +26,14 @@ const POST_CANCEL_POLL_BACKOFF_MS: [u64; 6] = [0, 50, 100, 200, 300, 400];
 
 pub(super) type SupervisedSecondBook =
     (NormalizedLegBook, super::exec::metrics::LegQuoteOrder, u64);
+
+pub(super) struct PassivePreDispatch<'a> {
+    pub(super) plan: super::exec::entry::ExitDispatchPlan,
+    pub(super) raw_primary: &'a NormalizedLegBook,
+    pub(super) eval_primary: &'a NormalizedLegBook,
+    pub(super) hedge: &'a NormalizedLegBook,
+    pub(super) fx_scales: super::FxScaleTriple,
+}
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     /// Single-pair and portfolio loops supply a deadline. Never drop the write future
@@ -112,14 +120,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         qty: Decimal,
         passive_px: Decimal,
         reduce_only: bool,
-        primary_price_scale: Decimal,
         effective_exit_bp: f64,
         now_ms: u64,
         sample_now: &impl Fn() -> u64,
         mut live_fx_sample: Option<&mut super::exec::entry::Sample<'_>>,
+        pre_dispatch: Option<PassivePreDispatch<'_>>,
         out_primary_price_scale: &mut Decimal,
         out_decision_fx: &mut Option<super::FxQuote>,
     ) -> Result<(VenueOrderResult, Option<SupervisedSecondBook>, u64)> {
+        let mut exit_guard = pre_dispatch.map(|pd| super::exec::entry::ExitGuard {
+            decision_now_ms: now_ms,
+            sample: live_fx_sample.as_deref_mut(),
+            raw_primary: pd.raw_primary,
+            primary: pd.eval_primary,
+            hedge: pd.hedge,
+            decision_fx_scales: pd.fx_scales,
+            plan: pd.plan,
+            out_primary_price_scale: &mut *out_primary_price_scale,
+            out_decision_fx: &mut *out_decision_fx,
+        });
+        let gate = match exit_guard.as_mut() {
+            Some(g) => super::exec::entry::DispatchGate::VoluntaryExit(g),
+            None => super::exec::entry::DispatchGate::None,
+        };
         let initial = self
             .dispatch_leg(
                 first_leg,
@@ -130,9 +153,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 OrderTimeInForce::PostOnly,
                 reduce_only,
                 now_ms,
-                None,
+                gate,
             )
             .await?;
+        let primary_price_scale = *out_primary_price_scale;
         let was_resting = initial.status == VenueOrderStatus::Resting;
         let had_order_id = initial.exchange_order_id.is_some();
         let wait_started = Instant::now();
@@ -501,7 +525,7 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
     };
     let threshold_bp = exit_bp - cancel_edge_floor_bps;
     let mut limit_common = match first_leg {
-        LegRole::Primary => req.limit_price * scale,
+        LegRole::Primary => req.limit_price.checked_mul(scale).unwrap_or(Decimal::ZERO),
         LegRole::Hedge => req.limit_price,
     };
     let started = Instant::now();
@@ -548,7 +572,13 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
             };
             scale = live_scale;
             limit_common = match first_leg {
-                LegRole::Primary => req.limit_price * scale,
+                LegRole::Primary => {
+                    let Some(scaled_limit) = req.limit_price.checked_mul(scale) else {
+                        cancel_reason = "alo_fx_untrusted";
+                        break;
+                    };
+                    scaled_limit
+                }
                 LegRole::Hedge => req.limit_price,
             };
         }
@@ -560,12 +590,14 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                 break;
             };
             let obs_ms = sample_now().max(book_now_ms);
+            let remaining_qty = (req.qty - initial.filled_qty).max(Decimal::ZERO);
             let allow = hedge_book_allows_exit(
                 &book,
                 first_leg,
                 scale,
                 req.is_buy,
                 limit_common,
+                remaining_qty,
                 threshold_bp,
             );
             on_second_book(obs_ms, book);
@@ -626,16 +658,26 @@ async fn supervise_resting_passive_leg1_observed<F: VenuePort, S: VenuePort>(
                             };
                             scale = live_scale;
                             limit_common = match first_leg {
-                                LegRole::Primary => req.limit_price * scale,
+                                LegRole::Primary => {
+                                    let Some(scaled_limit) = req.limit_price.checked_mul(scale)
+                                    else {
+                                        on_second_book(obs_ms, book);
+                                        cancel_reason = "alo_fx_untrusted";
+                                        break;
+                                    };
+                                    scaled_limit
+                                }
                                 LegRole::Hedge => req.limit_price,
                             };
                         }
+                        let remaining_qty = (req.qty - initial.filled_qty).max(Decimal::ZERO);
                         let allow = hedge_book_allows_exit(
                             &book,
                             first_leg,
                             scale,
                             req.is_buy,
                             limit_common,
+                            remaining_qty,
                             threshold_bp,
                         );
                         on_second_book(obs_ms, book);
@@ -690,27 +732,6 @@ async fn poll_opt<F: std::future::Future + Unpin>(opt: &mut Option<F>) -> F::Out
     match opt.as_mut() {
         Some(fut) => fut.await,
         None => std::future::pending().await,
-    }
-}
-
-pub(super) fn hedge_book_allows_exit(
-    raw: &NormalizedLegBook,
-    first_leg: LegRole,
-    scale: Decimal,
-    first_buy: bool,
-    limit_common: Decimal,
-    threshold_bp: f64,
-) -> bool {
-    if raw.bid_px <= Decimal::ZERO || raw.ask_px <= raw.bid_px {
-        return false;
-    }
-    match first_leg {
-        LegRole::Primary => passive_leg1_net_edge_bps(first_buy, limit_common, raw, 0.0)
-            .is_some_and(|edge| edge >= threshold_bp),
-        LegRole::Hedge => scale_book_prices(raw, scale).is_ok_and(|book| {
-            passive_leg1_net_edge_bps(first_buy, limit_common, &book, 0.0)
-                .is_some_and(|edge| edge >= threshold_bp)
-        }),
     }
 }
 

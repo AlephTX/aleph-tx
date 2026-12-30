@@ -122,19 +122,18 @@ async fn reduce_only_exit_leg2_reprices_on_post_leg1_move_without_orphan_unwind(
             LegRole::Primary => book(T0 + 450, "99.92", "99.94"), // Hedge bid dropped -14 bp
             LegRole::Hedge => book(T0 + 450, "100.10", "100.12"), // Primary ask jumped +12 bp
         };
-        let (second_port, second_buy) = match first_leg {
-            LegRole::Primary => (&h, false),
-            LegRole::Hedge => (&p, true),
+        let (first_port, second_port, second_buy) = match first_leg {
+            LegRole::Primary => (&p, &h, false),
+            LegRole::Hedge => (&h, &p, true),
         };
+        let second_c = second_port.clone();
         let moved_clone = moved_second.clone();
+        // Swap second_leg book immediately after Leg-1 submits (simulates move during Leg-1 RTT).
+        first_port.on_next_submit(move || second_c.set_book(moved_clone));
         let out = c
             .step_live(
                 &VirtualClock::new(T0 + 500),
-                |_, _, ts| {
-                    // Swap second_leg book after decision books are read (simulates move during Leg-1 RTT).
-                    second_port.set_book(moved_clone.clone());
-                    Some(FxQuote::new(1.0, 1.0, ts))
-                },
+                |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
                 |_| None,
             )
             .await

@@ -173,13 +173,14 @@ async fn unwind_invalid_source_still_advances_traded_refresh_watermark() {
                     _ => T0 - 20_000,
                 };
                 let before = rec.book_queries();
+                let first_port = if hedge { &p } else { &h };
+                let rec_c = rec.clone();
+                let b_c = b.clone();
+                first_port.on_next_submit(move || rec_c.set_book(b_c));
                 let exit = c
                     .step_live(
                         &VirtualClock::new(T0 + 500),
-                        |_, _, ts| {
-                            rec.set_book(b.clone());
-                            Some(FxQuote::new(1.0, 1.0, ts))
-                        },
+                        |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
                         |_| None,
                     )
                     .await
@@ -331,14 +332,18 @@ async fn unwind_resamples_injected_clock_after_book_fetch() {
                 b.source_ms = T0 + 490;
                 let clock = VirtualClock::new(T0 + 500);
                 let before = rec.book_queries();
+                let first_port = if hedge { &p } else { &h };
+                let clk_c = clock.clone();
+                let rec_c = rec.clone();
+                let b_c = b.clone();
+                first_port.on_next_submit(move || {
+                    clk_c.set_ms(T0 + 500 + lag);
+                    rec_c.set_book(b_c);
+                });
                 let exit = c
                     .step_live(
                         &clock,
-                        |_, _, ts| {
-                            clock.set_ms(T0 + 500 + lag);
-                            rec.set_book(b.clone());
-                            Some(FxQuote::new(1.0, 1.0, ts))
-                        },
+                        |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
                         |_| None,
                     )
                     .await
@@ -599,12 +604,13 @@ async fn unwind_pinned_future_source_cannot_renew_toxicity_or_book_age() {
         rec.push_outcome(SimOrderOutcome::FillFull);
         let mut b = unwind_book_for(hedge, T0 + 500);
         b.source_ms = T0 + 6_000; // future-skewed past 5_000ms at unwind (T0+500)
+        let first_port = if hedge { &p } else { &h };
+        let rec_c = rec.clone();
+        let b_c = b.clone();
+        first_port.on_next_submit(move || rec_c.set_book(b_c));
         c.step_live(
             &VirtualClock::new(T0 + 500),
-            |_, _, ts| {
-                rec.set_book(b.clone());
-                Some(FxQuote::new(1.0, 1.0, ts))
-            },
+            |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
             |_| None,
         )
         .await

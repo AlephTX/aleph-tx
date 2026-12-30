@@ -404,15 +404,11 @@ async fn post_fill_confirmation_clock_fences_prefill_cached_frames_across_all_pa
                         b.receipt_ms = T0 + 450;
                         b.source_ms = T0 + 5_600;
                     }
+                    let h_c = h.clone();
+                    let b_c = b.clone();
+                    p.on_next_submit(move || h_c.set_book(b_c));
                     let exit = c
-                        .step_live(
-                            &clk,
-                            |_, _, ts| {
-                                h.set_book(b.clone());
-                                Some(FxQuote::new(1.0, 1.0, ts))
-                            },
-                            |_| None,
-                        )
+                        .step_live(&clk, |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)), |_| None)
                         .await
                         .unwrap();
                     assert!(matches!(
@@ -526,15 +522,11 @@ async fn post_fill_confirmation_clock_fences_prefill_cached_frames_across_all_pa
             "100.72",
         );
         bk1.source_ms = T0 + if case == "fallback_clock" { 450 } else { 800 };
+        let h_c = h_sim.clone();
+        let bk1_c = bk1.clone();
+        p_sim.on_next_submit(move || h_c.set_book(bk1_c));
         let out = c
-            .step_live(
-                &clk,
-                |_, _, ts| {
-                    h_sim.set_book(bk1.clone());
-                    Some(FxQuote::new(1.0, 1.0, ts))
-                },
-                |_| None,
-            )
+            .step_live(&clk, |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)), |_| None)
             .await
             .unwrap();
         assert!(matches!(

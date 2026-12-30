@@ -344,15 +344,11 @@ async fn r337_p1_4_receipt_future_skew_20_case_matrix_and_core_boundaries() {
                 }
                 let mut b = book(T0 + 450, "99.75", "99.77");
                 b.source_ms = T0 + source;
+                let h_c = h.clone();
+                let b_c = b.clone();
+                p.on_next_submit(move || h_c.set_book(b_c));
                 let o = c
-                    .step_live(
-                        &VirtualClock::new(T0 + 600),
-                        |u, v, t| {
-                            h.set_book(b.clone());
-                            fx_one(u, v, t)
-                        },
-                        |_| None,
-                    )
+                    .step_live(&VirtualClock::new(T0 + 600), fx_one, |_| None)
                     .await
                     .unwrap();
                 assert_eq!(tag(&o), "exit");
@@ -577,15 +573,11 @@ async fn r337_p2_1_leg2_repricing_cap_compliance_slicing_and_stub_prevention() {
                     "below" => book(T0 + 450, "99.58", "99.60"),
                     _ => book(T0 + 400, "99.88", "99.90"),
                 };
+                let h_c = h.clone();
+                let b_c = b.clone();
+                p.on_next_submit(move || h_c.set_book(b_c));
                 let out = c
-                    .step_live(
-                        &VirtualClock::new(T0 + 500),
-                        |u, v, t| {
-                            h.set_book(b.clone());
-                            fx_one(u, v, t)
-                        },
-                        |_| None,
-                    )
+                    .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
                     .await
                     .unwrap();
                 let (second_filled, second_px) = match out {
@@ -626,15 +618,11 @@ async fn r337_p2_1_leg2_repricing_cap_compliance_slicing_and_stub_prevention() {
     p_s.set_book(book(T0 + 400, "100.00", "100.02"));
     h_s.set_book(book(T0 + 400, "99.88", "99.90"));
     let surge_book = book(T0 + 450, "104.98", "105.00");
+    let h_sc = h_s.clone();
+    let surge_c = surge_book.clone();
+    p_s.on_next_submit(move || h_sc.set_book(surge_c));
     let out_s = c_s
-        .step_live(
-            &VirtualClock::new(T0 + 500),
-            |u, v, t| {
-                h_s.set_book(surge_book.clone());
-                fx_one(u, v, t)
-            },
-            |_| None,
-        )
+        .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
         .await
         .unwrap();
     assert_eq!(tag(&out_s), "exit");
@@ -656,15 +644,11 @@ async fn r337_p2_1_leg2_repricing_cap_compliance_slicing_and_stub_prevention() {
     h_u.set_book(book(T0 + 400, "99.88", "99.90"));
     h_u.push_outcome(SimOrderOutcome::FillFull);
     h_u.push_outcome(SimOrderOutcome::UncertainTimeout);
+    let h_uc = h_u.clone();
+    let surge_u = surge_book.clone();
+    p_u.on_next_submit(move || h_uc.set_book(surge_u));
     let out_u = c_u
-        .step_live(
-            &VirtualClock::new(T0 + 500),
-            |u, v, t| {
-                h_u.set_book(surge_book.clone());
-                fx_one(u, v, t)
-            },
-            |_| None,
-        )
+        .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
         .await
         .unwrap();
     assert_eq!(tag(&out_u), "uncertain_halt");
@@ -680,15 +664,11 @@ async fn r337_p2_1_leg2_repricing_cap_compliance_slicing_and_stub_prevention() {
     p_x.set_book(book(T0 + 400, "100.00", "100.02"));
     h_x.set_book(book(T0 + 400, "99.88", "99.90"));
     let extreme = book(T0 + 450, "25000.00", "25000.02");
+    let h_xc = h_x.clone();
+    let extreme_c = extreme.clone();
+    p_x.on_next_submit(move || h_xc.set_book(extreme_c));
     let out_x = c_x
-        .step_live(
-            &VirtualClock::new(T0 + 500),
-            |u, v, t| {
-                h_x.set_book(extreme.clone());
-                fx_one(u, v, t)
-            },
-            |_| None,
-        )
+        .step_live(&VirtualClock::new(T0 + 500), fx_one, |_| None)
         .await
         .unwrap();
     assert_eq!(tag(&out_x), "risk_halt");

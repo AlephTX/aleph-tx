@@ -88,13 +88,14 @@ async fn overlapping_unwind_source_pins_block_repolled_compensations_and_allow_f
                 };
                 b.source_ms = T0 + ahead_source;
                 assert!(b.source_ms > T0 + exit_time + 250);
+                let first_port = if hedge { &p } else { &h };
+                let rec_c = recovery.clone();
+                let b_c = b.clone();
+                first_port.on_next_submit(move || rec_c.set_book(b_c));
                 let out = c
                     .step_live(
                         &VirtualClock::new(T0 + exit_time),
-                        |_, _, ts| {
-                            recovery.set_book(b.clone());
-                            Some(FxQuote::new(1.0, 1.0, ts))
-                        },
+                        |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
                         |_| None,
                     )
                     .await
@@ -681,13 +682,13 @@ async fn pin_capacity_overflow_blocks_new_entries_preserves_exits_and_self_heals
         h.push_outcome(SimOrderOutcome::FillFull);
         let mut b = book(t_ex, "100.01", "100.03");
         b.source_ms = future + i;
+        let h_c = h.clone();
+        let b_c = b.clone();
+        p.on_next_submit(move || h_c.set_book(b_c));
         let ex = c
             .step_live(
                 &VirtualClock::new(t_ex),
-                |_, _, ts| {
-                    h.set_book(b.clone());
-                    Some(FxQuote::new(1.0, 1.0, ts))
-                },
+                |_, _, ts| Some(FxQuote::new(1.0, 1.0, ts)),
                 |_| None,
             )
             .await

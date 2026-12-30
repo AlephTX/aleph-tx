@@ -49,6 +49,16 @@ struct SimRestingOrder {
     settled: Option<VenueOrderResult>,
 }
 
+#[cfg(test)]
+struct SubmitHook(Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for SubmitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SubmitHook(..)")
+    }
+}
+
 #[derive(Debug)]
 struct SimInner {
     book: Option<NormalizedLegBook>,
@@ -64,6 +74,8 @@ struct SimInner {
     recovery: Option<super::super::RecoveryLookup>,
     #[cfg(test)]
     account_scope: String,
+    #[cfg(test)]
+    on_next_submit: Option<SubmitHook>,
     resting: Option<SimRestingOrder>,
     cancel_calls: usize,
     account_queries: usize,
@@ -102,6 +114,8 @@ impl SimVenuePort {
                 recovery: None,
                 #[cfg(test)]
                 account_scope: "synthetic".into(),
+                #[cfg(test)]
+                on_next_submit: None,
                 resting: None,
                 cancel_calls: 0,
                 account_queries: 0,
@@ -144,6 +158,13 @@ impl SimVenuePort {
     #[cfg(test)]
     pub(crate) fn set_recovery_lookup(&self, lookup: super::super::RecoveryLookup) {
         self.inner.lock().recovery = Some(lookup);
+    }
+
+    /// Run a one-shot test hook immediately after the next `submit_order` completes (with lock
+    /// released), enabling realistic post-Leg-1 book/clock mutations during Leg-1 RTT.
+    #[cfg(test)]
+    pub(crate) fn on_next_submit(&self, hook: impl FnOnce() + Send + 'static) {
+        self.inner.lock().on_next_submit = Some(SubmitHook(Box::new(hook)));
     }
     pub fn set_position(&self, qty: Decimal) {
         self.inner.lock().position_qty = qty;
@@ -379,7 +400,7 @@ impl VenuePort for SimVenuePort {
             .map(|b| if req.is_buy { b.ask_px } else { b.bid_px })
             .unwrap_or(req.limit_price);
         let seq = g.submitted.len();
-        match outcome {
+        let result = match outcome {
             SimOrderOutcome::FillFull => {
                 if req.is_buy {
                     g.position_qty += req.qty;
@@ -426,7 +447,7 @@ impl VenuePort for SimVenuePort {
                 avg_fill_price: None,
                 reason: Some(msg),
             }),
-            SimOrderOutcome::SubmitError(msg) => bail!("{msg}"),
+            SimOrderOutcome::SubmitError(msg) => Err(anyhow::anyhow!("{msg}")),
             SimOrderOutcome::UncertainTimeout => Ok(VenueOrderResult {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: None,
@@ -509,7 +530,15 @@ impl VenuePort for SimVenuePort {
                     reason: None,
                 })
             }
+        };
+        #[cfg(test)]
+        let post_submit = g.on_next_submit.take();
+        drop(g);
+        #[cfg(test)]
+        if let Some(hook) = post_submit {
+            (hook.0)();
         }
+        result
     }
 
     async fn cancel_all(&self) -> Result<usize> {

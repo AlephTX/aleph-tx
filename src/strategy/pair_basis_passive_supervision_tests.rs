@@ -120,7 +120,9 @@ async fn passive_supervision_primary_first_updates_valuation_and_jump_across_30_
                     .step_live(
                         &VirtualClock::new(T0 + 500),
                         |_, _, ts| {
-                            h.set_book(b.clone());
+                            if !p.submitted_orders().is_empty() {
+                                h.set_book(b.clone());
+                            }
                             Some(FxQuote::new(1.0, 1.0, ts))
                         },
                         |_| None,
@@ -282,7 +284,9 @@ async fn passive_supervision_example_rklb_blocks_regressed_conflict_and_race_rep
                     .step_live(
                         &VirtualClock::new(T0 + 500),
                         |_, _, ts| {
-                            p.set_book(b.clone());
+                            if !h.submitted_orders().is_empty() {
+                                p.set_book(b.clone());
+                            }
                             Some(FxQuote::new(1.0, 1.0, ts))
                         },
                         |_| None,

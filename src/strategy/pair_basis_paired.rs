@@ -13,8 +13,9 @@ use crate::runtime::venue_port::{
 use crate::strategy::basis_core::NormalizedLegBook;
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::ids::OrderPurpose;
+use crate::strategy::pair_basis::passive::PassivePreDispatch;
 use crate::strategy::pair_basis::passive::nonblocking::{ActivePassiveExit, PendingPassiveExit};
-use crate::strategy::pair_basis::{FxQuote, PairStepOutcome};
+use crate::strategy::pair_basis::{FxQuote, FxScaleTriple, PairStepOutcome};
 use aleph_domain::Clock;
 use anyhow::Result;
 use rust_decimal::Decimal;
@@ -115,7 +116,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         reduce_only: bool,
         timed_out: bool,
         shadow_edges: Option<(f64, f64)>,
-        primary_price_scale: Decimal,
+        fx_scales: FxScaleTriple,
         decision_fx: Option<FxQuote>,
         primary_book: &NormalizedLegBook,
         eval_primary: &NormalizedLegBook,
@@ -127,6 +128,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         mut entry: Option<super::entry::Guard<'_>>,
         live_fx_sample: Option<&mut super::entry::Sample<'_>>,
     ) -> Result<PairStepOutcome> {
+        let primary_price_scale = fx_scales.for_primary_side(direction_primary_buy);
         let first_leg = self.resolved_first_leg();
         let second_leg = first_leg.other();
         let (first_order, second_order) = match first_leg {
@@ -283,7 +285,40 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             clocks,
         };
 
+        let second_wire_px = self
+            .quantize_leg_limit_price(second_leg, second_px, second_buy)
+            .unwrap_or(second_px);
+        let voluntary_exit_plan =
+            (reduce_only && !timed_out).then(|| super::entry::ExitDispatchPlan {
+                first_leg,
+                first_buy,
+                first_wire_px: effective_first_wire_px,
+                second_buy,
+                second_wire_px,
+                qty: effective_qty,
+                direction_primary_buy,
+                use_passive_first_leg,
+                core_exit_bp: self.core.last_eff_exit_bp(),
+                passive_threshold_bp: effective_exit_bp
+                    - self.cfg.passive_exit_cancel_edge_floor_bps,
+            });
+
         if use_passive_first_leg && self.cfg.non_blocking_passive_supervision {
+            let mut exit_guard = voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
+                decision_now_ms: now_ms,
+                sample: live_fx_sample,
+                raw_primary: primary_book,
+                primary: eval_primary,
+                hedge: hedge_book,
+                decision_fx_scales: fx_scales,
+                plan: exit_plan,
+                out_primary_price_scale: &mut finish_ctx.primary_price_scale,
+                out_decision_fx: &mut finish_ctx.decision_fx,
+            });
+            let gate = match exit_guard.as_mut() {
+                Some(g) => super::entry::DispatchGate::VoluntaryExit(g),
+                None => super::entry::DispatchGate::None,
+            };
             let initial_res = self
                 .dispatch_leg(
                     first_leg,
@@ -294,7 +329,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     OrderTimeInForce::PostOnly,
                     reduce_only,
                     now_ms,
-                    None,
+                    gate,
                 )
                 .await;
             if let Ok(ref initial) = initial_res
@@ -322,7 +357,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     req,
                     initial.clone(),
                     first_leg,
-                    primary_price_scale,
+                    finish_ctx.primary_price_scale,
                     self.cfg.passive_exit_wait_ms,
                     effective_exit_bp,
                     self.cfg.passive_exit_cancel_edge_floor_bps,
@@ -352,6 +387,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
 
         let (leg1_res, supervised_second, passive_end_ms) = if use_passive_first_leg {
+            let pre_dispatch = voluntary_exit_plan.map(|plan| PassivePreDispatch {
+                plan,
+                raw_primary: primary_book,
+                eval_primary,
+                hedge: hedge_book,
+                fx_scales,
+            });
             match self
                 .dispatch_passive_leg1_exit(
                     first_leg,
@@ -359,11 +401,11 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     effective_qty,
                     effective_first_wire_px,
                     reduce_only,
-                    primary_price_scale,
                     effective_exit_bp,
                     now_ms,
                     &sample_now,
                     live_fx_sample,
+                    pre_dispatch,
                     &mut finish_ctx.primary_price_scale,
                     &mut finish_ctx.decision_fx,
                 )
@@ -379,9 +421,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 OrderPurpose::Entry
             };
             if let Some(gate) = entry.as_mut() {
-                let second_wire_px = self
-                    .quantize_leg_limit_price(second_leg, second_px, second_buy)
-                    .unwrap_or(second_px);
                 let decision_combined_spread_bps =
                     super::entry::combined_spread_bps(eval_primary, hedge_book).unwrap_or(0.0);
                 let req_edge_bp = shadow_edges.map_or(0.0, |(_, req)| req);
@@ -396,8 +435,30 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     decision_combined_spread_bps,
                 });
             }
-            (
-                self.dispatch_leg(
+            let mut exit_guard = if entry.is_none() {
+                voluntary_exit_plan.map(|exit_plan| super::entry::ExitGuard {
+                    decision_now_ms: now_ms,
+                    sample: live_fx_sample,
+                    raw_primary: primary_book,
+                    primary: eval_primary,
+                    hedge: hedge_book,
+                    decision_fx_scales: fx_scales,
+                    plan: exit_plan,
+                    out_primary_price_scale: &mut finish_ctx.primary_price_scale,
+                    out_decision_fx: &mut finish_ctx.decision_fx,
+                })
+            } else {
+                None
+            };
+            let gate = if let Some(entry_gate) = entry.as_mut() {
+                super::entry::DispatchGate::Entry(entry_gate)
+            } else if let Some(eg) = exit_guard.as_mut() {
+                super::entry::DispatchGate::VoluntaryExit(eg)
+            } else {
+                super::entry::DispatchGate::None
+            };
+            let res = self
+                .dispatch_leg(
                     first_leg,
                     purpose,
                     first_buy,
@@ -406,12 +467,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     OrderTimeInForce::Ioc,
                     reduce_only,
                     now_ms,
-                    entry,
+                    gate,
                 )
-                .await,
-                None,
-                now_ms,
-            )
+                .await;
+            (res, None, now_ms)
         };
         let sample_now = || sample_now().max(passive_end_ms);
         self.finish_paired_after_leg1(finish_ctx, leg1_res, supervised_second, &sample_now)

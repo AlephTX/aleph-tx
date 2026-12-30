@@ -1196,6 +1196,7 @@ pub struct BasisCoreEngine {
     last_primary_bbo: Option<(Decimal, Decimal)>,
     last_hedge_bbo: Option<(Decimal, Decimal)>,
     last_eff_slippage_bps: f64,
+    last_eff_exit_bp: f64,
     paired_exit_venue_unfeasible: bool,
     forced_paired_exit_blocked_since_ms: Option<u64>,
     pub counters: BasisCoreCounters,
@@ -1223,6 +1224,7 @@ impl BasisCoreEngine {
             .map(KalmanBasisFilter::new)
             .transpose()?;
         let last_eff_slippage_bps = config.slippage_bps;
+        let last_eff_exit_bp = config.exit_bp;
         Ok(Self {
             config,
             constraints,
@@ -1249,6 +1251,7 @@ impl BasisCoreEngine {
             last_primary_bbo: None,
             last_hedge_bbo: None,
             last_eff_slippage_bps,
+            last_eff_exit_bp,
             paired_exit_venue_unfeasible: false,
             forced_paired_exit_blocked_since_ms: None,
             counters: BasisCoreCounters::default(),
@@ -1309,6 +1312,9 @@ impl BasisCoreEngine {
     }
     pub fn in_flight(&self) -> bool {
         self.in_flight
+    }
+    pub fn last_eff_exit_bp(&self) -> f64 {
+        self.last_eff_exit_bp
     }
     /// Release an un-dispatched `in_flight` flag without advancing `last_trade_*_rx_ms`.
     pub fn clear_undispatched_in_flight(&mut self) {
@@ -1618,6 +1624,7 @@ impl BasisCoreEngine {
                     pos_sign,
                 );
             let eff_exit_bp = eff_band_exit_bp + funding_exit_adj_bp;
+            self.last_eff_exit_bp = eff_exit_bp;
             let forced_residual_exit = !ctx.corrupt_fx_fallback
                 && self.is_forced_paired_exit_for_adl_breach(primary, hedge, eff_slippage_bps);
             if forced_residual_exit && !refresh_ok {

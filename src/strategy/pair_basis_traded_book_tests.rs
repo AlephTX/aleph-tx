@@ -690,15 +690,11 @@ async fn pin_overflow_keeps_out_of_range_hedge_jump_samples_across_10_case_matri
                 h.push_outcome(SimOrderOutcome::FillFull);
                 let mut b = book(t_ex, "100.01", "100.03");
                 b.source_ms = future + i;
+                let h_c = h.clone();
+                let b_c = b.clone();
+                p.on_next_submit(move || h_c.set_book(b_c));
                 let ex = c
-                    .step_live(
-                        &VirtualClock::new(t_ex),
-                        |_, _, ts| {
-                            h.set_book(b.clone());
-                            Some(FxQuote::new(1.0, 1.0, ts))
-                        },
-                        |_| None,
-                    )
+                    .step_live(&VirtualClock::new(t_ex), fx, |_| None)
                     .await
                     .unwrap();
                 assert!(matches!(

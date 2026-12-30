@@ -97,8 +97,9 @@ fn mid_price_f64(book: &NormalizedLegBook) -> Option<f64> {
     (b.is_finite() && a.is_finite() && m.is_finite() && m > 0.0 && a > b).then_some(m)
 }
 
-enum FastBookObservation {
+pub(super) enum FastBookObservation {
     Unchanged,
+    FeedStale,
     SameSourceConflict,
     Newer(NormalizedLegBook),
 }
@@ -113,7 +114,7 @@ enum FastBookObservation {
 /// - Same `source_ms` with conflicting prices/depth returns
 ///   [`FastBookObservation::SameSourceConflict`] so `Guard::check` fails closed identically to
 ///   quote-order admission.
-fn observe_fast_book(
+pub(super) fn observe_fast_book(
     port: &dyn VenuePort,
     decision_book: &NormalizedLegBook,
     now_ms: u64,
@@ -122,7 +123,7 @@ fn observe_fast_book(
         return FastBookObservation::Unchanged;
     }
     let Some(cand) = port.try_read_fast_book(now_ms) else {
-        return FastBookObservation::Unchanged;
+        return FastBookObservation::FeedStale;
     };
     if cand.receipt_ms < decision_book.receipt_ms {
         return FastBookObservation::Unchanged;
@@ -497,14 +498,14 @@ impl Guard<'_> {
 
         // Zero-blocking opportunistic fast-book (SHM) pre-dispatch revalidation.
         let newer_raw_primary = match observe_fast_book(primary_port, self.raw_primary, now_ms) {
-            FastBookObservation::Unchanged => None,
+            FastBookObservation::Unchanged | FastBookObservation::FeedStale => None,
             FastBookObservation::SameSourceConflict => {
                 return Err(deny("primary_book_same_ms_conflict"));
             }
             FastBookObservation::Newer(book) => Some(book),
         };
         let newer_hedge = match observe_fast_book(hedge_port, self.hedge, now_ms) {
-            FastBookObservation::Unchanged => None,
+            FastBookObservation::Unchanged | FastBookObservation::FeedStale => None,
             FastBookObservation::SameSourceConflict => {
                 return Err(deny("hedge_book_same_ms_conflict"));
             }

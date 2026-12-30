@@ -506,7 +506,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     reduce_only,
                     slice_dispatch_ms,
                     true,
-                    None,
+                    super::entry::DispatchGate::None,
                 )
                 .await;
             let post_ms = sample_now().max(slice_dispatch_ms);

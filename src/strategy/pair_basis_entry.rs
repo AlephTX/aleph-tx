@@ -1,5 +1,7 @@
 //! Read-only revalidation of a new pair's first order and open-leg book fetch helpers.
 
+#[path = "pair_basis_exit_guard.rs"]
+mod exit_guard;
 #[path = "pair_basis_entry_guard.rs"]
 mod guard;
 
@@ -10,6 +12,8 @@ use crate::strategy::tail_risk::PairedLeg;
 use aleph_domain::{Clock, JournalNs};
 use aleph_exec::journal::ExecutionJournalRecord as Record;
 
+pub(in crate::strategy::pair_basis) use exit_guard::hedge_book_allows_exit;
+pub(in super::super) use exit_guard::{DispatchGate, ExitDispatchPlan, ExitGuard};
 pub(in crate::strategy::pair_basis) use guard::Sample;
 pub(crate) use guard::SlotValuation;
 pub(in super::super) use guard::{Blocked, EntryDispatchPlan, Guard, Inputs, combined_spread_bps};
@@ -557,7 +561,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         tif: OrderTimeInForce,
         reduce_only: bool,
         now_ms: u64,
-        entry: Option<Guard<'_>>,
+        gate: DispatchGate<'_, '_, '_, '_>,
     ) -> Result<VenueOrderResult> {
         let urgent = !matches!(purpose, OrderPurpose::Hedge);
         self.dispatch_leg_with_urgency(
@@ -570,7 +574,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             reduce_only,
             now_ms,
             urgent,
-            entry,
+            gate,
         )
         .await
     }
@@ -587,12 +591,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         reduce_only: bool,
         now_ms: u64,
         urgent: bool,
-        mut entry: Option<Guard<'_>>,
+        mut gate: DispatchGate<'_, '_, '_, '_>,
     ) -> Result<VenueOrderResult> {
         ensure!(
-            matches!(purpose, OrderPurpose::Entry) == entry.is_some(),
+            matches!(purpose, OrderPurpose::Entry) == matches!(gate, DispatchGate::Entry(_)),
             "entry guard mismatch"
         );
+        if matches!(gate, DispatchGate::VoluntaryExit(_)) {
+            ensure!(
+                matches!(purpose, OrderPurpose::Exit | OrderPurpose::PassiveExit) && reduce_only,
+                "voluntary exit guard mismatch"
+            );
+        }
         let client_order_id = self.allocate_id(leg, purpose)?;
         let req = VenueOrderReq {
             client_order_id,
@@ -617,17 +627,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 return append(&record);
             }
             let mut check = || {
-                if let Some(gate) = entry.as_mut() {
-                    gate.check(
-                        &self.cfg,
-                        &self.core,
-                        &self.leg2_jump_tracker,
-                        &self.audit,
-                        self.daily_loss.risk_scale(),
-                        self.entry_cooldown_until_ms,
-                        &self.primary,
-                        &self.hedge,
-                    )?;
+                match &mut gate {
+                    DispatchGate::None => {}
+                    DispatchGate::Entry(entry_gate) => {
+                        entry_gate.check(
+                            &self.cfg,
+                            &self.core,
+                            &self.leg2_jump_tracker,
+                            &self.audit,
+                            self.daily_loss.risk_scale(),
+                            self.entry_cooldown_until_ms,
+                            &self.primary,
+                            &self.hedge,
+                        )?;
+                    }
+                    DispatchGate::VoluntaryExit(exit_gate) => {
+                        exit_gate.check(
+                            &self.cfg,
+                            &self.core,
+                            &self.audit,
+                            &self.primary,
+                            &self.hedge,
+                        )?;
+                    }
                 }
                 if matches!(purpose, OrderPurpose::PassiveExit | OrderPurpose::Entry)
                     && self

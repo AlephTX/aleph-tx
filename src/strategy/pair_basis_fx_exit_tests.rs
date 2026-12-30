@@ -360,12 +360,12 @@ async fn sided_bid_ask_fx_blocks_phantom_mid_exit_and_supervises_resting_passive
         p.push_outcome(SimOrderOutcome::RestUntilCanceled {
             fill_on_cancel_ratio: Decimal::ZERO,
         });
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let pre_orders = p.submitted_orders().len();
         let out = coord
             .step_live(
                 &VirtualClock::new(t1),
                 |_, _, _| {
-                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    if p.submitted_orders().len() == pre_orders {
                         Some(FxQuote::new(1.0, 1.0, t1))
                     } else {
                         next_fx
@@ -620,13 +620,14 @@ async fn passive_exit_refreshes_live_fx_on_canceling_and_blocking_fill_settlemen
         p.set_fast_terminal_push(true);
         p.push_outcome(SimOrderOutcome::RestThenFill { after_polls: 0 });
         h.push_outcome(SimOrderOutcome::FillFull);
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let pre_orders = p.submitted_orders().len();
         let settled = coord
             .step_live(
                 &VirtualClock::new(t1),
                 |_, _, _| {
-                    // Call 0: decision tick (healthy 1.0). Call >= 1 (post-fill settlement check): None!
-                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // Healthy FX through decision & pre-dispatch ExitGuard; drops to None after
+                    // Leg-1 PostOnly rests and before post-fill settlement check!
+                    if p.submitted_orders().len() == pre_orders {
                         Some(FxQuote::new(1.0, 1.0, t1))
                     } else {
                         None
