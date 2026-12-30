@@ -463,8 +463,8 @@ where
             coords[idx].observe_pre_step_funding_settlements(now_ms, &mut fx_provider);
             let siblings =
                 SiblingBudgetSnapshot::capture_with_mode(&coords, idx, p_venue, h_venue, per_leg);
-            let venue_ded = telemetry.venue_equity_deductions_for_pair(&coords, p_venue, h_venue);
-            let eff_portfolio_equity = telemetry.effective_equity_usd(&coords);
+            let gate_budget =
+                telemetry.capture_active_slot_gate_budget(&mut coords, idx, p_venue, h_venue);
             let mut last_eff_clip = clip;
             let cooled = |ts| {
                 telemetry.venue_in_cooldown(p_venue, ts) || telemetry.venue_in_cooldown(h_venue, ts)
@@ -488,9 +488,10 @@ where
                     Some("pending_position_confirmation")
                 } else if siblings.confirmed_unplanned_residual {
                     Some("sibling_unplanned_residual")
-                } else if portfolio_daily_loss
-                    .would_breach(eff_portfolio_equity, utc_day_from_ms(ts))
-                {
+                } else if portfolio_daily_loss.would_breach(
+                    gate_budget.live_effective_equity_usd(slot_val),
+                    utc_day_from_ms(ts),
+                ) {
                     Some("portfolio_daily_loss_halt")
                 } else {
                     None
@@ -513,7 +514,7 @@ where
                     min_entry_usd,
                     (p_venue, h_venue),
                     (0.0, 0.0),
-                    venue_ded,
+                    gate_budget.live_venue_deductions(slot_val),
                     caps,
                     policy,
                     Some(eff_imr),

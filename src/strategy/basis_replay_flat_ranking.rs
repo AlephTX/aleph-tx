@@ -112,6 +112,47 @@ pub(super) fn flat_rank_score(mode: ReplayFlatRankingMode, adj_edge_bp: f64, eff
     }
 }
 
+/// Causal sibling lease & reference-oracle admission check matching `BasisCoreEngine` (`P1-3`),
+/// preventing delayed-feed or same-batch siblings with diverged/missing oracles or dropped leases
+/// from phantom-blocking executable peers.
+fn sibling_lease_and_oracle_ok(
+    cfg: &BasisReplayConfig,
+    vp: &NormalizedLegBook,
+    fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
+    lease_ok: bool,
+    oracle_px: Option<Decimal>,
+) -> bool {
+    if !lease_ok {
+        return false;
+    }
+    if cfg.core.multi_oracle.is_some() {
+        return true;
+    }
+    match oracle_px {
+        Some(o_px) => {
+            let pair_ref = if let Some(scales) = fx_scales {
+                let Ok(scaled) = crate::strategy::pair_basis::scale_book_prices_sided(vp, scales)
+                else {
+                    return false;
+                };
+                (scaled.bid_px + scaled.ask_px) * Decimal::new(5, 1)
+            } else {
+                (vp.bid_px + vp.ask_px) * Decimal::new(5, 1)
+            };
+            matches!(
+                crate::strategy::venue_guards::evaluate_reference_oracle_divergence_bps(
+                    pair_ref,
+                    o_px,
+                    cfg.core.max_oracle_divergence_bps,
+                ),
+                Ok((_, crate::strategy::tail_risk::TailRiskAction::Normal))
+            )
+        }
+        None if cfg.core.require_reference_oracle_for_entry => false,
+        None => true,
+    }
+}
+
 /// Strictly causal visible books at `frame.now_ms` for a symbol in the current same-timestamp
 /// batch (never exposing `frame` legs whose configured feed delay is `> 0`).
 pub(super) fn causal_batch_visible_books(
@@ -158,6 +199,8 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
     observed_books: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
     observed_fx: &[Option<crate::strategy::pair_basis::FxQuote>],
     observed_funding_clock: &[Option<FundingClockSample>],
+    observed_primary_lease_ok: &[bool],
+    observed_reference_oracle_px: &[Option<Decimal>],
     vc_view: Option<&VenueCapsView<'_>>,
     mode: ReplayFlatRankingMode,
 ) {
@@ -210,6 +253,18 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
                     batch_ms,
                 )
                 .ok()?;
+                if !sibling_lease_and_oracle_ok(
+                    &configs[sym_idx],
+                    vp,
+                    sibling_fx,
+                    observed_primary_lease_ok
+                        .get(sym_idx)
+                        .copied()
+                        .unwrap_or(true),
+                    observed_reference_oracle_px.get(sym_idx).copied().flatten(),
+                ) {
+                    return None;
+                }
                 let score = same_kernel_portfolio::score_visible_replay_competitor_with_state(
                     &configs[sym_idx],
                     batch_ms,
@@ -552,6 +607,18 @@ fn resolve_flat_ranked_notional(
         ) else {
             continue;
         };
+        if !sibling_lease_and_oracle_ok(
+            &ctx.configs[i],
+            vp,
+            sibling_fx,
+            ctx.observed_primary_lease_ok
+                .get(i)
+                .copied()
+                .unwrap_or(true),
+            ctx.observed_reference_oracle_px.get(i).copied().flatten(),
+        ) {
+            continue;
+        }
         let Some(score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
             &ctx.configs[i],
             ctx.frame.now_ms,

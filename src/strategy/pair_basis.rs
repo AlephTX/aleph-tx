@@ -582,6 +582,10 @@ pub struct PairBasisMetrics {
     /// Highest authoritative account reconciliation watermark observed per leg (`[Primary, Hedge]`).
     #[serde(skip)]
     pub(crate) last_reconciled_obs_ms: [u64; 2],
+    /// Latest portfolio telemetry venue observation watermarks `[primary_obs_ms, hedge_obs_ms]`
+    /// synchronized right before stepping a portfolio slot (`P1-2`).
+    #[serde(skip)]
+    pub(crate) portfolio_venue_obs_ms: [u64; 2],
     /// Unpaired recent funding settlement `(settle_ms, signed_inv, cash_usd)` per leg for
     /// within-`funding_settlement_sync_tol_ms` hedged pairing across adjacent ticks.
     #[serde(skip)]

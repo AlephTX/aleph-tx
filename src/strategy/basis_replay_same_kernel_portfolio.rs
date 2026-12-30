@@ -131,6 +131,8 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
     pub(super) observed_funding_clock:
         &'a [Option<crate::strategy::basis_core::FundingClockSample>],
+    pub(super) observed_primary_lease_ok: &'a [bool],
+    pub(super) observed_reference_oracle_px: &'a [Option<Decimal>],
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
     pub(super) flat_ranking_blocked_entries: &'a Cell<u64>,
     pub(super) venue_caps: Option<venue_caps::VenueCapsView<'a>>,

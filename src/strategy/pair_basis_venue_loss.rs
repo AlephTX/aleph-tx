@@ -441,22 +441,71 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
     }
 
-    /// Sync per-leg cost basis and (in single-pair mode) prune reconciled per-leg intra-window
-    /// realized losses / unpriced reserves after venue account reconciliation.
-    pub(crate) fn sync_reconciled_accounts_intra_state(
+    /// Sync per-leg cost basis and atomically commit reconciled equity & intra-window loss
+    /// pruning behind a strict dual-authoritative monotonic `observed_at_ms` fence (`P1-1`).
+    ///
+    /// In single-pair mode (`!self.portfolio_managed_daily_loss`), `last_reconciled_equity_usd`
+    /// and per-leg intra-window loss pruning update ONLY together when BOTH legs are authoritative,
+    /// finite, positive-sum, timestamped (`> 0`), and non-regressing (`>= last_reconciled_obs_ms`).
+    pub(crate) fn commit_reconciled_accounts_equity_and_intra_state(
         &mut self,
         p_acct: &crate::runtime::venue_port::VenueAccountState,
         h_acct: &crate::runtime::venue_port::VenueAccountState,
+        post_now: u64,
     ) {
         self.sync_leg_cost_basis_after_reconcile(p_acct.position_qty, h_acct.position_qty);
+        let total_eq = p_acct.equity_usd + h_acct.equity_usd;
+        let dual_auth_positive = p_acct.is_authoritative
+            && h_acct.is_authoritative
+            && p_acct.equity_usd.is_finite()
+            && h_acct.equity_usd.is_finite()
+            && total_eq.is_finite()
+            && total_eq > 0.0;
+        let p_prev = self.metrics.last_reconciled_obs_ms[0];
+        let h_prev = self.metrics.last_reconciled_obs_ms[1];
         if !self.portfolio_managed_daily_loss {
-            if p_acct.is_authoritative {
+            let monotonic_ts = p_acct.observed_at_ms > 0
+                && h_acct.observed_at_ms > 0
+                && p_acct.observed_at_ms >= p_prev
+                && h_acct.observed_at_ms >= h_prev;
+            if dual_auth_positive && monotonic_ts {
+                self.metrics.last_reconciled_equity_usd = total_eq;
                 self.clear_reconciled_leg_intra_state(LegRole::Primary, p_acct.observed_at_ms);
-            }
-            if h_acct.is_authoritative {
                 self.clear_reconciled_leg_intra_state(LegRole::Hedge, h_acct.observed_at_ms);
+                let need_ms = self.metrics.last_unpriced_reserve_ms;
+                if p_acct.observed_at_ms >= need_ms && h_acct.observed_at_ms >= need_ms {
+                    self.clear_intra_window_unpriced_reserve(
+                        post_now
+                            .max(p_acct.observed_at_ms)
+                            .max(h_acct.observed_at_ms),
+                    );
+                }
             }
+        } else if dual_auth_positive
+            && (p_prev == 0 || p_acct.observed_at_ms >= p_prev)
+            && (h_prev == 0 || h_acct.observed_at_ms >= h_prev)
+        {
+            self.metrics.last_reconciled_equity_usd = total_eq;
         }
+    }
+
+    /// Synchronize the portfolio telemetry's latest authoritative venue observation watermarks
+    /// before stepping a slot so `slot_valuation()` computes same-tick deduction deltas at the
+    /// exact same watermarks captured by `entry_gate` (`P1-2`).
+    pub(crate) fn set_portfolio_venue_obs_ms(&mut self, p_obs: u64, h_obs: u64) {
+        self.metrics.portfolio_venue_obs_ms = [p_obs, h_obs];
+    }
+
+    /// Snapshot this slot's current `(primary_venue_ded, hedge_venue_ded, portfolio_ded)` at
+    /// `(p_obs, h_obs)` for zero-borrow intra-tick deduction delta propagation (`P1-2`).
+    pub(crate) fn slot_deduction_snapshot(&self, p_obs: u64, h_obs: u64) -> (f64, f64, f64) {
+        let p_venue = self.cfg.primary.venue.as_str();
+        let h_venue = self.cfg.hedge.venue.as_str();
+        let p_ded = self.unreconciled_venue_equity_deduction_usd(p_venue, p_obs);
+        let h_ded = self.unreconciled_venue_equity_deduction_usd(h_venue, h_obs);
+        let port_ded = self.metrics.intra_window_unpriced_reserve_usd
+            + self.unreconciled_slot_realized_loss_usd(p_obs, h_obs);
+        (p_ded, h_ded, port_ded)
     }
 
     /// Un-reconciled isolated-venue equity deduction (loss-only realized outflows + unpriced

@@ -696,3 +696,7 @@ mod funding_ranking_tests;
 #[cfg(test)]
 #[path = "basis_replay_flat_ranking_tests.rs"]
 mod flat_ranking_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_flat_ranking_r2_tests.rs"]
+mod flat_ranking_r2_tests;

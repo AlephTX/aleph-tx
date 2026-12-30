@@ -700,10 +700,7 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
         primary_venue_open: 0.0,
         hedge_venue_open: 0.0,
     };
-    let flat_slot = SlotValuation {
-        open_notional_usd: 0.0,
-        valid_window: Some((0, u64::MAX)),
-    };
+    let flat_slot = SlotValuation::new(0.0, Some((0, u64::MAX)));
     let tight = PortfolioRiskCaps {
         portfolio_max_notional_usd: 500.0,
         max_venue_margin_util: 0.50,

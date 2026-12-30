@@ -13,6 +13,21 @@ use crate::strategy::basis_core::{BasisCoreEngine, NormalizedLegBook};
 pub(crate) struct SlotValuation {
     pub(crate) open_notional_usd: f64,
     pub(crate) valid_window: Option<(u64, u64)>,
+    /// Current per-slot `(primary_venue_ded, hedge_venue_ded, portfolio_ded)` evaluated at the
+    /// active venue observation watermarks so deferred intra-tick funding settlements booked
+    /// inside `evaluate_tick` are immediately visible to `entry_gate` on the same tick (`P1-2`).
+    pub(crate) slot_deductions: (f64, f64, f64),
+}
+
+impl SlotValuation {
+    #[cfg(test)]
+    pub(crate) const fn new(open_notional_usd: f64, valid_window: Option<(u64, u64)>) -> Self {
+        Self {
+            open_notional_usd,
+            valid_window,
+            slot_deductions: (0.0, 0.0, 0.0),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

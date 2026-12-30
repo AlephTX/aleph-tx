@@ -177,7 +177,90 @@ pub(in crate::runtime::pair_basis_portfolio) fn slot_effective_imr(
     )
 }
 
+/// Zero-borrow per-slot gate budget snapshot combining pre-step portfolio totals with live
+/// intra-tick deduction deltas delivered via `SlotValuation::slot_deductions` (`P1-2`).
+#[derive(Clone, Copy)]
+pub(in crate::runtime::pair_basis_portfolio) struct ActiveSlotGateBudget {
+    base_venue_ded: (f64, f64),
+    total_equity_usd: f64,
+    base_port_ded: f64,
+    pre_slot_ded: (f64, f64, f64),
+}
+
+impl ActiveSlotGateBudget {
+    fn combine(base: f64, pre: f64, cur: f64) -> f64 {
+        if !base.is_finite() || !pre.is_finite() || !cur.is_finite() {
+            f64::INFINITY
+        } else {
+            (base + (cur - pre)).max(0.0)
+        }
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn live_venue_deductions(
+        &self,
+        slot_val: crate::strategy::pair_basis::SlotValuation,
+    ) -> (f64, f64) {
+        (
+            Self::combine(
+                self.base_venue_ded.0,
+                self.pre_slot_ded.0,
+                slot_val.slot_deductions.0,
+            ),
+            Self::combine(
+                self.base_venue_ded.1,
+                self.pre_slot_ded.1,
+                slot_val.slot_deductions.1,
+            ),
+        )
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn live_effective_equity_usd(
+        &self,
+        slot_val: crate::strategy::pair_basis::SlotValuation,
+    ) -> f64 {
+        let port_ded = Self::combine(
+            self.base_port_ded,
+            self.pre_slot_ded.2,
+            slot_val.slot_deductions.2,
+        );
+        effective_equity_after_reserve(self.total_equity_usd, port_ded)
+    }
+}
+
 impl PortfolioTelemetry {
+    /// Synchronize `coords[idx]` with this telemetry's authoritative venue observation watermarks
+    /// and snapshot pre-step deductions so deferred intra-tick funding losses are visible inside
+    /// `entry_gate` on the exact same tick (`P1-2`).
+    pub(in crate::runtime::pair_basis_portfolio) fn capture_active_slot_gate_budget<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coords: &mut [PairBasisCoordinator<P, H>],
+        idx: usize,
+        p_venue: &'static str,
+        h_venue: &'static str,
+    ) -> ActiveSlotGateBudget {
+        let p_obs = self
+            .venue_account_observed_ms
+            .get(p_venue)
+            .copied()
+            .unwrap_or(0);
+        let h_obs = self
+            .venue_account_observed_ms
+            .get(h_venue)
+            .copied()
+            .unwrap_or(0);
+        coords[idx].set_portfolio_venue_obs_ms(p_obs, h_obs);
+        let pre_slot_ded = coords[idx].slot_deduction_snapshot(p_obs, h_obs);
+        ActiveSlotGateBudget {
+            base_venue_ded: self.venue_equity_deductions_for_pair(coords, p_venue, h_venue),
+            total_equity_usd: self.total_equity_usd(),
+            base_port_ded: self.portfolio_equity_deduction_usd(coords),
+            pre_slot_ded,
+        }
+    }
+
     /// Total un-reconciled intra-window realized losses and conservative unpriced reserves
     /// attributed across all portfolio slots to `venue` (active until `venue` delivers an
     /// authoritative account snapshot with `observed_at_ms >= last_*_ms`).
@@ -493,6 +576,7 @@ impl PortfolioTelemetry {
             .sum()
     }
 
+    #[cfg(test)]
     pub(in crate::runtime::pair_basis_portfolio) fn effective_equity_usd<
         P: VenuePort,
         H: VenuePort,

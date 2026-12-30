@@ -525,10 +525,7 @@ async fn m16b_p2_1_ieee754_one_microdollar_slack_on_min_entry_and_capped_sizing(
         pending_position_confirmation: false,
         confirmed_unplanned_residual: false,
     };
-    let slot_val = crate::strategy::pair_basis::SlotValuation {
-        open_notional_usd: 0.0,
-        valid_window: Some((T0, T0 + 1_000)),
-    };
+    let slot_val = crate::strategy::pair_basis::SlotValuation::new(0.0, Some((T0, T0 + 1_000)));
     let dec_slack = tel.resolve_entry_budget_with_extra_margin(
         siblings,
         slot_val,

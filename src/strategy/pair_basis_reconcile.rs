@@ -745,7 +745,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.pending_reconcile_verification = false;
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);
-        self.sync_reconciled_accounts_intra_state(&p_acct, &h_acct);
+        self.commit_reconciled_accounts_equity_and_intra_state(&p_acct, &h_acct, post_now);
         if !self.has_open_position() {
             self.route
                 .end_deferral(post_now, &self.cfg.pair_id, "reconciled_flat");
@@ -757,28 +757,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 "pair_basis_imbalance_verification");
         }
         let total_eq = p_acct.equity_usd + h_acct.equity_usd;
-        if p_acct.is_authoritative
-            && h_acct.is_authoritative
-            && p_acct.equity_usd.is_finite()
-            && h_acct.equity_usd.is_finite()
-            && total_eq.is_finite()
-            && total_eq > 0.0
-        {
-            self.metrics.last_reconciled_equity_usd = total_eq;
-            let need_ms = self.metrics.last_unpriced_reserve_ms;
-            if !self.portfolio_managed_daily_loss
-                && p_acct.observed_at_ms > 0
-                && p_acct.observed_at_ms >= need_ms
-                && h_acct.observed_at_ms > 0
-                && h_acct.observed_at_ms >= need_ms
-            {
-                self.clear_intra_window_unpriced_reserve(
-                    post_now
-                        .max(p_acct.observed_at_ms)
-                        .max(h_acct.observed_at_ms),
-                );
-            }
-        }
         if !self.portfolio_managed_daily_loss
             && let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now))
         {

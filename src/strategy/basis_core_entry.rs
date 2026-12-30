@@ -2,6 +2,15 @@ use super::{BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, NormalizedLeg
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
+impl BasisCoreEngine {
+    /// Returns `true` iff an entry direction is currently arming persistence (`persist_ms > 0`
+    /// or `session_bands.active_band(regime).persist_ms > 0`).
+    #[must_use]
+    pub fn is_entry_persistence_armed(&self) -> bool {
+        self.armed_dir.is_some()
+    }
+}
+
 struct LegBookErrors {
     invalid_book: &'static str,
     invalid_receipt_time: &'static str,

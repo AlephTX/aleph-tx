@@ -28,6 +28,9 @@ impl<'a, K: PortfolioKernel<'a>> PortfolioKernel<'a> for EmptyTolerantKernel<'a,
     fn is_open_or_active(&self) -> bool {
         self.inner.is_open_or_active()
     }
+    fn is_entry_persistence_armed(&self) -> bool {
+        self.inner.is_entry_persistence_armed()
+    }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.inner.visible_books(at)
     }

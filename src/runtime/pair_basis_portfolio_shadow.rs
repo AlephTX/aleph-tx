@@ -460,7 +460,7 @@ where
         coords[idx].observe_pre_step_funding_settlements(slot_now, fx_provider);
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
-        let venue_ded = telemetry.venue_equity_deductions_for_pair(coords, p_venue, h_venue);
+        let gate_budget = telemetry.capture_active_slot_gate_budget(coords, idx, p_venue, h_venue);
         siblings.agg_notional += virtual_agg_one_side_usd;
         siblings.primary_venue_open += virtual_venue_open.get(p_venue).copied().unwrap_or(0.0);
         siblings.hedge_venue_open += virtual_venue_open.get(h_venue).copied().unwrap_or(0.0);
@@ -468,7 +468,6 @@ where
             virtual_venue_margin.get(p_venue).copied().unwrap_or(0.0),
             virtual_venue_margin.get(h_venue).copied().unwrap_or(0.0),
         );
-        let eff_portfolio_equity = telemetry.effective_equity_usd(coords);
         let before_fx_blocks = coords[idx].metrics().fx_blocks;
         let mut observed_fx: Option<(u64, Option<FxQuote>)> = None;
         let mut last_budget_block: Option<&'static str> = None;
@@ -482,7 +481,10 @@ where
                 D::Block("pending_position_confirmation")
             } else if siblings.confirmed_unplanned_residual {
                 D::Block("sibling_unplanned_residual")
-            } else if daily_loss.would_breach(eff_portfolio_equity, utc_day_from_ms(ts)) {
+            } else if daily_loss.would_breach(
+                gate_budget.live_effective_equity_usd(slot_val),
+                utc_day_from_ms(ts),
+            ) {
                 D::Block("portfolio_daily_loss_halt")
             } else {
                 let eff_imr = slot_effective_imr_raw(
@@ -500,7 +502,7 @@ where
                     min_entry_usd,
                     (p_venue, h_venue),
                     extra_margin,
-                    venue_ded,
+                    gate_budget.live_venue_deductions(slot_val),
                     caps,
                     policy,
                     Some(eff_imr),
@@ -767,3 +769,7 @@ mod m19_r2_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m20_tests.rs"]
 mod m20_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m20_r2_tests.rs"]
+mod m20_r2_tests;

@@ -32,6 +32,7 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn bursts(&mut self) -> &mut VecDeque<SyntheticRateLimitBurst>;
     fn refuse(&mut self, burst: SyntheticRateLimitBurst);
     fn is_open_or_active(&self) -> bool;
+    fn is_entry_persistence_armed(&self) -> bool;
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)>;
     fn competitor_state(
         &self,
@@ -74,6 +75,9 @@ impl<'a> PortfolioKernel<'a> for ReplaySession<'a> {
             || self.runner.exit_cycle.active
             || !self.runner.inv_primary.is_zero()
             || !self.runner.inv_hedge.is_zero()
+    }
+    fn is_entry_persistence_armed(&self) -> bool {
+        self.runner.engine.is_entry_persistence_armed()
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
@@ -136,6 +140,9 @@ impl<'a> PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
             || !self.pending_cancels.is_empty()
             || !self.inv_primary.is_zero()
             || !self.inv_hedge.is_zero()
+    }
+    fn is_entry_persistence_armed(&self) -> bool {
+        self.engine.core().is_entry_persistence_armed()
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
@@ -250,6 +257,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut observed_fx: Vec<Option<crate::strategy::pair_basis::FxQuote>> = vec![None; n];
     let mut observed_funding_clock: Vec<Option<crate::strategy::basis_core::FundingClockSample>> =
         vec![None; n];
+    let mut observed_primary_lease_ok: Vec<bool> = vec![true; n];
+    let mut observed_reference_oracle_px: Vec<Option<Decimal>> = vec![None; n];
     let mut allocator_state = manifest
         .track02_allocator
         .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
@@ -321,6 +330,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             sym_last_regime[sym_idx] = Some(frame.regime);
             observed_fx[sym_idx] = frame.fx_quote;
             observed_funding_clock[sym_idx] = frame.funding_clock;
+            observed_primary_lease_ok[sym_idx] = frame.primary_lease_ok;
+            observed_reference_oracle_px[sym_idx] = frame.reference_oracle_px;
             sym_off_hours[sym_idx] =
                 eff_regime_for(sym_idx, sym_last_regime[sym_idx]) != SessionRegime::UsRth;
         }
@@ -388,6 +399,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                     &flat_observed_books,
                     &observed_fx,
                     &observed_funding_clock,
+                    &observed_primary_lease_ok,
+                    &observed_reference_oracle_px,
                     vc_view.as_ref(),
                     mode,
                 );
@@ -497,6 +510,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 competitor_states: &competitor_states,
                 observed_fx: &observed_fx,
                 observed_funding_clock: &observed_funding_clock,
+                observed_primary_lease_ok: &observed_primary_lease_ok,
+                observed_reference_oracle_px: &observed_reference_oracle_px,
                 allocator_blocked_entries: &allocator_blocked_entries,
                 flat_ranking_blocked_entries: &flat_ranking_blocked_entries,
                 venue_caps: venue_caps_view,
@@ -568,7 +583,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 flat_observed_books[sym_idx] = sessions[sym_idx].visible_books(frame.now_ms);
                 sym_last_declined_books[sym_idx] = if pre_flat_eligible
                     && !gate_blocked.get()
-                    && configs[sym_idx].core.persist_ms == 0
+                    && !sessions[sym_idx].is_entry_persistence_armed()
                     && !sessions[sym_idx].is_open_or_active()
                     && m.gross == 0.0
                     && new_reserved == 0.0
@@ -605,6 +620,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         &flat_observed_books,
                         &observed_fx,
                         &observed_funding_clock,
+                        &observed_primary_lease_ok,
+                        &observed_reference_oracle_px,
                         vc_view.as_ref(),
                         mode,
                     );

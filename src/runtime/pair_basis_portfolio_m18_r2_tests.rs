@@ -170,10 +170,7 @@ async fn m18_r2_p1_1_margin_efficiency_same_venue_2x_notional_prevents_leverage_
         primary_venue_open: 0.0,
         hedge_venue_open: 0.0,
     };
-    let flat_slot = SlotValuation {
-        open_notional_usd: 0.0,
-        valid_window: Some((0, u64::MAX)),
-    };
+    let flat_slot = SlotValuation::new(0.0, Some((0, u64::MAX)));
     // 1. Flat same-venue slot (clip=$80, equity=$100, lev=1.0 -> $50 one-side = $100 two-leg gross):
     match tele_unit.resolve_entry_budget_with_policy(
         empty_sib,
@@ -191,10 +188,7 @@ async fn m18_r2_p1_1_margin_efficiency_same_venue_2x_notional_prevents_leverage_
         other => panic!("expected AllowCapped(50.0), got {other:?}"),
     }
     // 2. Half-open same-venue ladder add ($25 one-side = $50 two-leg gross -> $25 one-side left, NOT $37.5):
-    let active_open_25 = SlotValuation {
-        open_notional_usd: 25.0,
-        valid_window: Some((0, u64::MAX)),
-    };
+    let active_open_25 = SlotValuation::new(25.0, Some((0, u64::MAX)));
     match tele_unit.resolve_entry_budget_with_policy(
         empty_sib,
         active_open_25,
@@ -211,10 +205,7 @@ async fn m18_r2_p1_1_margin_efficiency_same_venue_2x_notional_prevents_leverage_
         other => panic!("expected AllowCapped(25.0), got {other:?}"),
     }
     // 3. Full-open same-venue ladder add ($50 one-side = $100 two-leg gross -> MUST block, NOT $25!):
-    let active_open_50 = SlotValuation {
-        open_notional_usd: 50.0,
-        valid_window: Some((0, u64::MAX)),
-    };
+    let active_open_50 = SlotValuation::new(50.0, Some((0, u64::MAX)));
     assert_eq!(
         tele_unit.resolve_entry_budget_with_policy(
             empty_sib,
@@ -545,10 +536,7 @@ fn m18_r2_p1_2_margin_exit_clamped_to_per_slot_window_booking_across_rth_offhour
         primary_venue_open: 0.0,
         hedge_venue_open: 0.0,
     };
-    let flat_slot = SlotValuation {
-        open_notional_usd: 0.0,
-        valid_window: Some((0, u64::MAX)),
-    };
+    let flat_slot = SlotValuation::new(0.0, Some((0, u64::MAX)));
     // Remaining margin headroom = $30 - $15 (slot_b) = $15 -> at eff_imr=0.20 => AllowCapped($75.0)!
     match tele.resolve_entry_budget_with_policy(
         empty_sib,

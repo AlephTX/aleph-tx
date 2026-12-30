@@ -341,9 +341,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     }
 
     pub(crate) fn slot_valuation(&self) -> entry::SlotValuation {
+        let [p_obs, h_obs] = if self.portfolio_managed_daily_loss {
+            self.metrics.portfolio_venue_obs_ms
+        } else {
+            self.metrics.last_reconciled_obs_ms
+        };
         entry::SlotValuation {
             open_notional_usd: self.open_notional_usd(),
             valid_window: self.open_valuation_valid_window(),
+            slot_deductions: self.slot_deduction_snapshot(p_obs, h_obs),
         }
     }
 
