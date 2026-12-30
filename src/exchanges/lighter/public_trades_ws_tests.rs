@@ -511,3 +511,125 @@ async fn top_level_error_binary_invalid_utf8_cross_market_dedup_and_stale_timeou
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn stop_mid_close_quietly_exits_worker_cleanly_without_repoll_panic() {
+    // 1. Deterministic check: a sink whose poll_close stays Pending forever exits Stopped
+    //    when stop_rx resolves, and run_worker exits cleanly if stop_tx is already dropped.
+    struct PendingCloseSink;
+    impl futures::Sink<Message> for PendingCloseSink {
+        type Error = ();
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let _ = stop_tx.send(());
+    let mut pending_sink = PendingCloseSink;
+    assert!(matches!(
+        close_and_exit(&mut pending_sink, &mut stop_rx, Duration::from_secs(1)).await,
+        ConnectionExit::Stopped
+    ));
+    let (dropped_tx, closed_rx) = oneshot::channel::<()>();
+    drop(dropped_tx);
+    let closed_cfg = LighterPublicTradeStreamConfig::for_domain(
+        LighterDomain::RobinhoodMainnet,
+        Some("ws://127.0.0.1:1/stream"),
+        vec![11],
+    )
+    .unwrap();
+    let subscribed = closed_cfg.validate().unwrap();
+    run_worker(
+        closed_cfg,
+        subscribed,
+        Arc::new(TradeEventQueue::new(16)),
+        closed_rx,
+    )
+    .await;
+
+    // 2. End-to-end: peer sends malformed JSON (entering close_and_exit) and stalls close ack;
+    //    stopping during close_and_exit must terminate the worker thread cleanly with Ok(()).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/stream", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        let _ = ws.next().await;
+        ws.send(Message::Text("{malformed-json".into()))
+            .await
+            .unwrap();
+        // Hold socket open without replying to Close so client sits in close_and_exit.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let cfg = LighterPublicTradeStreamConfig::for_domain(
+        LighterDomain::RobinhoodMainnet,
+        Some(&url),
+        vec![11],
+    )
+    .unwrap();
+    let mut stream = LighterPublicTradeStream::spawn(cfg).unwrap();
+
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        stream.drain_into(&mut events);
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                LighterPublicTradeEvent::StreamBarrier {
+                    reason: TradeStreamBarrierReason::ProtocolError,
+                    ..
+                }
+            )
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LighterPublicTradeEvent::StreamBarrier {
+                reason: TradeStreamBarrierReason::ProtocolError,
+                ..
+            }
+        )),
+        "expected ProtocolError barrier before stop: {events:?}"
+    );
+    let t_stop = std::time::Instant::now();
+    if let Some(tx) = stream.stop_tx.take() {
+        let _ = tx.send(());
+    }
+    let join_res = stream.worker.take().unwrap().join();
+    assert!(
+        join_res.is_ok(),
+        "worker thread must exit cleanly without oneshot re-poll panic: {join_res:?}"
+    );
+    assert!(
+        t_stop.elapsed() < Duration::from_millis(500),
+        "worker thread must abort close_and_exit promptly on stop"
+    );
+    srv.abort();
+}

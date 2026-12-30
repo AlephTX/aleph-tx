@@ -375,14 +375,22 @@ where
     }
 }
 
-async fn close_quietly<S, E>(sink: &mut S, stop_rx: &mut oneshot::Receiver<()>)
+/// Attempt a bounded WebSocket close raced with shutdown. Returns [`ConnectionExit::Stopped`]
+/// whenever `stop_rx` completes so callers never re-poll a completed `oneshot::Receiver`.
+async fn close_and_exit<S, E>(
+    sink: &mut S,
+    stop_rx: &mut oneshot::Receiver<()>,
+    healthy_for: Duration,
+) -> ConnectionExit
 where
     S: futures::Sink<Message, Error = E> + Unpin,
 {
     tokio::select! {
         biased;
-        _ = &mut *stop_rx => {}
-        _ = tokio::time::timeout(DEFAULT_CLOSE_TIMEOUT, sink.close()) => {}
+        _ = &mut *stop_rx => ConnectionExit::Stopped,
+        _ = tokio::time::timeout(DEFAULT_CLOSE_TIMEOUT, sink.close()) => {
+            ConnectionExit::Restart { healthy_for }
+        }
     }
 }
 
@@ -395,7 +403,7 @@ async fn run_worker(
     let mut backoff = cfg.reconnect_backoff.clone();
     let mut dedup = TradeDedup::new(MAX_SEEN_TRADE_IDS);
     loop {
-        if stop_rx.try_recv().is_ok() {
+        if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return;
         }
         match run_single_connection(&cfg, &subscribed, &queue, &mut dedup, &mut stop_rx).await {
@@ -486,8 +494,7 @@ async fn run_single_connection(
             }
             _ = tokio::time::sleep_until(sub_deadline), if !ready_emitted => {
                 emit_barrier(queue, TradeStreamBarrierReason::SubscriptionTimeout);
-                close_quietly(&mut sink, stop_rx).await;
-                return ConnectionExit::Restart { healthy_for };
+                return close_and_exit(&mut sink, stop_rx, healthy_for).await;
             }
             _ = tokio::time::sleep_until(stale_deadline) => {
                 // Emit barrier immediately and drop the half-open socket without waiting for close.
@@ -528,8 +535,7 @@ async fn run_single_connection(
                     Some(Ok(Message::Binary(bytes))) => {
                         let Ok(text) = std::str::from_utf8(&bytes) else {
                             emit_barrier(queue, TradeStreamBarrierReason::ProtocolError);
-                            close_quietly(&mut sink, stop_rx).await;
-                            return ConnectionExit::Restart { healthy_for };
+                            return close_and_exit(&mut sink, stop_rx, healthy_for).await;
                         };
                         let res = handle_payload(
                             text,
@@ -623,10 +629,7 @@ where
                     observed_at_ms: rx_ms,
                 }) == PushOutcome::Lagged
                 {
-                    close_quietly(sink, stop_rx).await;
-                    return Some(ConnectionExit::Restart {
-                        healthy_for: Duration::ZERO,
-                    });
+                    return Some(close_and_exit(sink, stop_rx, Duration::ZERO).await);
                 }
             }
             if *ready_emitted {
@@ -634,10 +637,7 @@ where
                     if queue.push_event(LighterPublicTradeEvent::TradePrint(p))
                         == PushOutcome::Lagged
                     {
-                        close_quietly(sink, stop_rx).await;
-                        return Some(ConnectionExit::Restart {
-                            healthy_for: Duration::ZERO,
-                        });
+                        return Some(close_and_exit(sink, stop_rx, Duration::ZERO).await);
                     }
                 }
             }
@@ -645,8 +645,7 @@ where
         }
         Err(_) => {
             emit_barrier(queue, TradeStreamBarrierReason::ProtocolError);
-            close_quietly(sink, stop_rx).await;
-            Some(ConnectionExit::Restart { healthy_for })
+            Some(close_and_exit(sink, stop_rx, healthy_for).await)
         }
     }
 }
