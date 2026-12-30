@@ -37,10 +37,31 @@ pub(in super::super::super) struct EntryDispatchPlan {
     pub(in super::super::super) decision_combined_spread_bps: f64,
 }
 
+/// Portfolio/runner entry gate decision evaluated at decision time and re-checked pre-dispatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EntryGateDecision {
+    /// Entry allowed up to the slot's configured `clip_usd`.
+    Allow,
+    /// Entry allowed with a per-tick one-side USD clip ceiling `< cfg.clip_usd`.
+    AllowCapped(f64),
+    /// Entry blocked with diagnostic reason (never blocks P0 emergency reduces or P1 exits).
+    Block(&'static str),
+}
+
+impl EntryGateDecision {
+    #[must_use]
+    pub(crate) fn block_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Block(reason) => Some(reason),
+            Self::Allow | Self::AllowCapped(_) => None,
+        }
+    }
+}
+
 pub(in crate::strategy::pair_basis) type Sample<'a> =
     dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
 pub(in super::super::super) type BlockCheck<'a> =
-    dyn FnMut(u64, SlotValuation) -> Option<&'static str> + Send + 'a;
+    dyn FnMut(u64, SlotValuation) -> EntryGateDecision + Send + 'a;
 
 pub(in super::super::super) struct Guard<'a> {
     pub(in super::super) decision: Inputs,
@@ -413,8 +434,20 @@ impl Guard<'_> {
         let Some(plan) = self.dispatch_plan else {
             return Err(deny("missing_entry_dispatch_plan"));
         };
-        if let Some(reason) = (self.check_blocked)(now_ms, self.slot_valuation) {
-            return Err(deny(reason));
+        match (self.check_blocked)(now_ms, self.slot_valuation) {
+            EntryGateDecision::Allow => {}
+            EntryGateDecision::Block(reason) => return Err(deny(reason)),
+            EntryGateDecision::AllowCapped(cap_usd) => {
+                let est_ntl = plan.qty.to_f64().unwrap_or(f64::INFINITY)
+                    * self.hedge.mid_px_upper().to_f64().unwrap_or(f64::INFINITY);
+                if !cap_usd.is_finite()
+                    || cap_usd <= 0.0
+                    || !est_ntl.is_finite()
+                    || est_ntl > cap_usd + 1e-6
+                {
+                    return Err(deny("portfolio_notional_cap"));
+                }
+            }
         }
         if now_ms < self.decision.now_ms || current.regime != self.decision.regime {
             return Err(deny("entry_clock_or_session_changed"));

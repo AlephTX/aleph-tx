@@ -33,13 +33,15 @@ fn mk_book(ts: u64, bid: &str, ask: &str) -> NormalizedLegBook {
     }
 }
 
-fn mk_slot(
+#[allow(clippy::too_many_arguments)]
+fn mk_slot_with_min(
     pair_id: &str,
     p_venue: VenueKind,
     p_mkt: &str,
     h_venue: VenueKind,
     h_mkt: &str,
     clip_usd: f64,
+    min_notional_usd: f64,
     today: i32,
 ) -> (
     PairBasisCoordinator<SimVenuePort, SimVenuePort>,
@@ -49,13 +51,13 @@ fn mk_slot(
     let mut primary = test_spec(p_venue, p_mkt);
     primary.step_size = dec("0.01");
     primary.min_order_size = dec("0.01");
-    primary.min_order_notional_usd = 5.0;
+    primary.min_order_notional_usd = min_notional_usd;
     primary.settlement_currency = Some("USDC".to_owned());
     primary.taker_fee_bps = 1.0;
     let mut hedge = test_spec(h_venue, h_mkt);
     hedge.step_size = dec("0.01");
     hedge.min_order_size = dec("0.01");
-    hedge.min_order_notional_usd = 5.0;
+    hedge.min_order_notional_usd = min_notional_usd;
     hedge.settlement_currency = Some("USDC".to_owned());
     hedge.taker_fee_bps = 1.0;
     let mut cfg = test_cfg(pair_id, primary.clone(), hedge.clone());
@@ -88,6 +90,24 @@ fn mk_slot(
     (coord, p, h)
 }
 
+fn mk_slot(
+    pair_id: &str,
+    p_venue: VenueKind,
+    p_mkt: &str,
+    h_venue: VenueKind,
+    h_mkt: &str,
+    clip_usd: f64,
+    today: i32,
+) -> (
+    PairBasisCoordinator<SimVenuePort, SimVenuePort>,
+    SimVenuePort,
+    SimVenuePort,
+) {
+    mk_slot_with_min(
+        pair_id, p_venue, p_mkt, h_venue, h_mkt, clip_usd, 5.0, today,
+    )
+}
+
 fn acct(eq: f64, avail: f64, ts: u64) -> VenueAccountState {
     VenueAccountState {
         equity_usd: eq,
@@ -107,13 +127,14 @@ fn fx_none(_: &str, _: &str, _: u64) -> Option<FxQuote> {
 async fn shadow_tick_ranks_executable_smaller_clip_ahead_of_over_cap_peer_under_two_leg_gross() {
     let today = utc_day_from_ms(T0);
     let clock = VirtualClock::new(T0);
-    let (c0, p0, h0) = mk_slot(
+    let (c0, p0, h0) = mk_slot_with_min(
         "big_clip",
         VenueKind::TradeXyz,
         "xyz:NVDA",
         VenueKind::Entropy,
         "io:NVDA",
         60.0,
+        55.0,
         today,
     );
     let (c1, p1, h1) = mk_slot(
@@ -256,8 +277,8 @@ async fn shadow_tick_enforces_venue_leverage_margin_util_cooldown_and_retry_back
         max_venue_leverage: 2.0,
     };
     let mut telemetry = PortfolioTelemetry::new_shadow(&coords, caps, T0);
-    // 1. Tight leverage on Bulk: $20 * 2x = $40 < $50 clip => Slot 0 deprioritized & blocked.
-    telemetry.record_venue_account(VenueKind::Bulk.as_str(), &acct(20.0, 20.0, T0));
+    // 1. Tight leverage on Bulk: $2 * 2x = $4 < $5 min_order_notional => Slot 0 deprioritized & blocked.
+    telemetry.record_venue_account(VenueKind::Bulk.as_str(), &acct(2.0, 2.0, T0));
     telemetry.record_venue_account(VenueKind::Entropy.as_str(), &acct(500.0, 500.0, T0));
     telemetry.record_venue_account(VenueKind::TradeXyz.as_str(), &acct(500.0, 500.0, T0));
     let daily_loss = DailyLossGuard::open(None, 0.05, telemetry.total_equity_usd(), today).unwrap();
@@ -513,13 +534,14 @@ async fn shadow_tick_enforces_unpriced_reserve_daily_loss_and_incomplete_cash_la
 async fn shadow_tick_respects_open_headroom_confirmed_residual_priority_and_report_rollup() {
     let today = utc_day_from_ms(T0);
     let clock = VirtualClock::new(T0);
-    let (c0, p0, h0) = mk_slot(
+    let (c0, p0, h0) = mk_slot_with_min(
         "flat_big",
         VenueKind::TradeXyz,
         "xyz:NVDA",
         VenueKind::Entropy,
         "io:NVDA",
         30.0,
+        25.0,
         today,
     );
     let (c1, p1, h1) = mk_slot(

@@ -282,7 +282,7 @@ pub fn replay(
                 "unwitnessed or premature payment"
             );
         }
-        let frame = perp_frame_to_basis_frame(&raw, i, &mut cursor, conv, ["USDC"; 2])?
+        let frame = perp_frame_to_basis_frame(&raw, i, &mut cursor, conv, ["USDC"; 2], None)?
             .context("WP2 paired book unavailable")?;
         let visible = delayed_inputs.push_and_advance(t, capture_strategy_inputs(&raw, &frame));
         s.entry_inputs_fresh = visible.is_some_and(|inp| inputs_ready_at(t, &inp));

@@ -409,44 +409,48 @@ async fn leg2_liquidity_guard_downsized_slot_executes_safe_qty_and_blocks_stale_
 
 #[tokio::test]
 async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breached_slots() {
-    let mk_venue_slot =
-        |pair_id: &str, pv: VenueKind, hv: VenueKind, clip_usd: f64, p_ask: &str| {
-            let mut p_spec = mk_spec(pv, &format!("{pair_id}-P"), "USDC");
-            let mut h_spec = mk_spec(hv, &format!("{pair_id}-H"), "USDC");
-            p_spec.min_order_size = dec("0.01");
-            h_spec.min_order_size = dec("0.01");
-            p_spec.min_order_notional_usd = 5.0;
-            h_spec.min_order_notional_usd = 5.0;
-            let mut cfg = test_cfg(pair_id, p_spec.clone(), h_spec.clone());
-            cfg.entry_bp = 5.0;
-            cfg.exit_bp = 0.0;
-            cfg.max_entry_bp = 100.0;
-            cfg.clip_usd = clip_usd;
-            cfg.max_order_usd = clip_usd;
-            cfg.max_notional_usd = 200.0;
-            cfg.max_total_notional_usd = 200.0;
-            cfg.slippage_bps = 15.0;
-            cfg.primary.taker_fee_bps = 1.0;
-            cfg.hedge.taker_fee_bps = 1.0;
-            cfg.toxicity_guard.enabled = false;
-            cfg.leg2_liquidity_guard.enabled = false;
-            let p_port = SimVenuePort::new(p_spec, 100.0).unwrap();
-            let h_port = SimVenuePort::new(h_spec, 100.0).unwrap();
-            p_port.set_book(l2_book(T0, &[("99.70", "50")], &[(p_ask, "50")]));
-            h_port.set_book(l2_book(T0, &[("100.00", "50")], &[("100.05", "50")]));
-            p_port.set_fast_book_max_age_ms(Some(5_000));
-            h_port.set_fast_book_max_age_ms(Some(5_000));
-            let coord = PairBasisCoordinator::new(
-                cfg,
-                p_port.clone(),
-                h_port.clone(),
-                200.0,
-                utc_day_from_ms(T0),
-                None,
-            )
-            .unwrap();
-            (coord, p_port, h_port)
-        };
+    let mk_venue_slot = |pair_id: &str,
+                         pv: VenueKind,
+                         hv: VenueKind,
+                         clip_usd: f64,
+                         min_notional: f64,
+                         p_ask: &str| {
+        let mut p_spec = mk_spec(pv, &format!("{pair_id}-P"), "USDC");
+        let mut h_spec = mk_spec(hv, &format!("{pair_id}-H"), "USDC");
+        p_spec.min_order_size = dec("0.01");
+        h_spec.min_order_size = dec("0.01");
+        p_spec.min_order_notional_usd = min_notional;
+        h_spec.min_order_notional_usd = min_notional;
+        let mut cfg = test_cfg(pair_id, p_spec.clone(), h_spec.clone());
+        cfg.entry_bp = 5.0;
+        cfg.exit_bp = 0.0;
+        cfg.max_entry_bp = 100.0;
+        cfg.clip_usd = clip_usd;
+        cfg.max_order_usd = clip_usd;
+        cfg.max_notional_usd = 200.0;
+        cfg.max_total_notional_usd = 200.0;
+        cfg.slippage_bps = 15.0;
+        cfg.primary.taker_fee_bps = 1.0;
+        cfg.hedge.taker_fee_bps = 1.0;
+        cfg.toxicity_guard.enabled = false;
+        cfg.leg2_liquidity_guard.enabled = false;
+        let p_port = SimVenuePort::new(p_spec, 100.0).unwrap();
+        let h_port = SimVenuePort::new(h_spec, 100.0).unwrap();
+        p_port.set_book(l2_book(T0, &[("99.70", "50")], &[(p_ask, "50")]));
+        h_port.set_book(l2_book(T0, &[("100.00", "50")], &[("100.05", "50")]));
+        p_port.set_fast_book_max_age_ms(Some(5_000));
+        h_port.set_fast_book_max_age_ms(Some(5_000));
+        let coord = PairBasisCoordinator::new(
+            cfg,
+            p_port.clone(),
+            h_port.clone(),
+            200.0,
+            utc_day_from_ms(T0),
+            None,
+        )
+        .unwrap();
+        (coord, p_port, h_port)
+    };
 
     // Slot 0: open sibling holding $30 notional (0.30 @ $100) with fresh valuation at T0.
     let (mut s0, p0, h0) = mk_venue_slot(
@@ -454,6 +458,7 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         VenueKind::TradeXyz,
         VenueKind::Hyperliquid,
         20.0,
+        5.0,
         "99.90",
     );
     p0.set_position(dec("0.30"));
@@ -466,13 +471,14 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         .await
         .unwrap();
 
-    // Slot 1: flat, high edge (+20 bp) but clip_usd = $20 exceeds $10 remaining headroom under
-    // portfolio_max_notional_usd = $80 TwoLegGross (($30 + $20)*2 = $100 > $80).
+    // Slot 1: flat, high edge (+20 bp) but min_order_notional = $15 exceeds $11 remaining headroom
+    // under portfolio_max_notional_usd = $82 TwoLegGross (($30 + $15)*2 = $90 > $82).
     let (s1, _, _) = mk_venue_slot(
         "big-clip-blocked",
         VenueKind::TradeXyz,
         VenueKind::Entropy,
         20.0,
+        15.0,
         "99.80",
     );
     // Slot 2: flat, lower edge (+12 bp) with clip_usd = $10 fitting exact remaining headroom (($30 + $10)*2 = $80).
@@ -481,6 +487,7 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         VenueKind::TradeXyz,
         VenueKind::Entropy,
         10.0,
+        5.0,
         "99.88",
     );
 
@@ -560,6 +567,7 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         VenueKind::TradeXyz,
         VenueKind::Entropy,
         10.0,
+        5.0,
         "99.80",
     );
     let (s_lo, _, _) = mk_venue_slot(
@@ -567,6 +575,7 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         VenueKind::TradeXyz,
         VenueKind::Entropy,
         10.0,
+        5.0,
         "99.88",
     );
     s_hi.seed_unpriced_reserve_for_test(0.50, T0);
@@ -635,6 +644,7 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         VenueKind::TradeXyz,
         VenueKind::Entropy,
         10.0,
+        5.0,
         "99.80",
     );
     let (s_clean, _, _) = mk_venue_slot(
@@ -642,6 +652,7 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         VenueKind::TradeXyz,
         VenueKind::Entropy,
         10.0,
+        5.0,
         "99.88",
     );
     s_pend.set_pending_position_confirmation_for_test(true);

@@ -1,0 +1,475 @@
+//! Cross-stablecoin sided-FX tape plumbing, decision normalization, native limit unscaling,
+//! and settlement-FX accounting for `research-replay` (`SameKernelSession`, legacy
+//! `ReplaySession`, and multi-symbol portfolio `EdgePerQuotaAllocator` gating).
+
+use super::*;
+use crate::strategy::pair_basis::{
+    FxQuote, FxScaleTriple, resolve_fx_with_bounds, scale_book_prices_sided,
+};
+use crate::strategy::sequential_basis::SequentialLeg;
+
+const DEFAULT_REPLAY_MAX_FX_AGE_MS: u64 = 10_000;
+const DEFAULT_REPLAY_MAX_DEPEG_BPS: f64 = 15.0;
+const MAX_TRUSTED_DEPEG_BPS: f64 = 5_000.0;
+
+/// Opt-in cross-stablecoin FX policy for `research-replay` (`USDT` vs `USDC`/`USDH`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReplayCrossStablecoinFxConfig {
+    pub enabled: bool,
+    /// Maximum allowed age of `FxQuote.observed_at_ms` relative to `now_ms` (`ms`, default `10_000`).
+    pub max_fx_age_ms: u64,
+    /// Maximum allowed absolute stablecoin depeg (bps) before blocking new entries (default `15.0`).
+    pub max_depeg_bps: f64,
+}
+
+impl Default for ReplayCrossStablecoinFxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_fx_age_ms: DEFAULT_REPLAY_MAX_FX_AGE_MS,
+            max_depeg_bps: DEFAULT_REPLAY_MAX_DEPEG_BPS,
+        }
+    }
+}
+
+impl ReplayCrossStablecoinFxConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        ensure!(
+            self.max_fx_age_ms > 0,
+            "cross_stablecoin_fx.max_fx_age_ms must be > 0 when enabled"
+        );
+        ensure!(
+            self.max_depeg_bps.is_finite()
+                && self.max_depeg_bps >= 0.0
+                && self.max_depeg_bps <= MAX_TRUSTED_DEPEG_BPS,
+            "cross_stablecoin_fx.max_depeg_bps must be finite and in [0, {MAX_TRUSTED_DEPEG_BPS}]"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ReplayFxResolution {
+    pub(super) scales: FxScaleTriple,
+    pub(super) entry_block_reason: Option<&'static str>,
+    pub(super) block_voluntary_exit: bool,
+    pub(super) corrupt_fx_fallback: bool,
+    pub(super) parity_fallback: bool,
+}
+
+impl ReplayFxResolution {
+    pub(super) const fn same_currency() -> Self {
+        Self {
+            scales: FxScaleTriple::PARITY,
+            entry_block_reason: None,
+            block_voluntary_exit: false,
+            corrupt_fx_fallback: false,
+            parity_fallback: false,
+        }
+    }
+}
+
+/// Resolve frame-time cross-stablecoin FX using live [`resolve_fx_with_bounds`].
+pub(super) fn resolve_frame_fx(
+    cfg: &BasisReplayConfig,
+    fx_quote: Option<FxQuote>,
+    now_ms: u64,
+) -> ReplayFxResolution {
+    let Some(fx_cfg) = cfg.cross_stablecoin_fx.filter(|c| c.enabled) else {
+        return ReplayFxResolution::same_currency();
+    };
+    match resolve_fx_with_bounds(
+        true,
+        fx_quote,
+        now_ms,
+        cfg.core.max_venue_clock_skew_ms,
+        fx_cfg.max_fx_age_ms,
+        fx_cfg.max_depeg_bps,
+    ) {
+        Ok(res) => ReplayFxResolution {
+            scales: res.scales,
+            entry_block_reason: (res.parity_fallback || res.entry_block_reason.is_some())
+                .then_some("cross_stablecoin_fx_blocked"),
+            block_voluntary_exit: res.parity_fallback,
+            corrupt_fx_fallback: false,
+            parity_fallback: res.parity_fallback,
+        },
+        Err(_) => ReplayFxResolution {
+            scales: FxScaleTriple::PARITY,
+            entry_block_reason: Some("cross_stablecoin_fx_blocked"),
+            block_voluntary_exit: true,
+            corrupt_fx_fallback: true,
+            parity_fallback: true,
+        },
+    }
+}
+
+/// Scale primary book prices by sided `FxScaleTriple`, failing closed to `corrupt_fx_fallback`.
+pub(super) fn scale_replay_primary_book(
+    vis_p: &NormalizedLegBook,
+    res: &mut ReplayFxResolution,
+) -> NormalizedLegBook {
+    if res.scales == FxScaleTriple::PARITY {
+        return vis_p.clone();
+    }
+    match scale_book_prices_sided(vis_p, res.scales) {
+        Ok(scaled) => scaled,
+        Err(_) => {
+            res.scales = FxScaleTriple::PARITY;
+            res.entry_block_reason = Some("cross_stablecoin_fx_blocked");
+            res.block_voluntary_exit = true;
+            res.corrupt_fx_fallback = true;
+            res.parity_fallback = true;
+            vis_p.clone()
+        }
+    }
+}
+
+/// Unscale a hedge-normalized primary limit price back to native primary settlement currency.
+pub(super) fn unscale_replay_primary_limit(
+    raw_p: &NormalizedLegBook,
+    limit_price: Decimal,
+    scale: Decimal,
+    is_reduce_only: bool,
+) -> Option<Decimal> {
+    if limit_price <= Decimal::ZERO || scale <= Decimal::ZERO {
+        return None;
+    }
+    if scale == Decimal::ONE {
+        return Some(limit_price);
+    }
+    let native = limit_price.checked_div(scale)?;
+    if native <= Decimal::ZERO || native.checked_mul(scale).is_none() {
+        return None;
+    }
+    if !is_reduce_only && (raw_p.bid_px <= Decimal::ZERO || raw_p.ask_px <= raw_p.bid_px) {
+        return None;
+    }
+    Some(native)
+}
+
+/// Resolve a sibling competitor's sided FX scales for `evaluate_portfolio_entry_gate`.
+/// Returns `Ok(None)` when disabled, `Ok(Some(scales))` when healthy, and `Err(())` when blocked.
+pub(super) fn resolve_sibling_fx_scales(
+    cfg: &BasisReplayConfig,
+    fx_quote: Option<FxQuote>,
+    now_ms: u64,
+) -> std::result::Result<Option<FxScaleTriple>, ()> {
+    if !cfg.cross_stablecoin_fx.is_some_and(|c| c.enabled) {
+        return Ok(None);
+    }
+    let res = resolve_frame_fx(cfg, fx_quote, now_ms);
+    if res.parity_fallback || res.corrupt_fx_fallback || res.entry_block_reason.is_some() {
+        Err(())
+    } else {
+        Ok(Some(res.scales))
+    }
+}
+
+/// Parse one NDJSON tape line into `(PerpFrame, Option<FxQuote>)` while preserving `PerpFrame`'s
+/// strict `#[serde(deny_unknown_fields)]` validation on all remaining keys.
+pub(super) fn parse_ndjson_perp_line(trimmed: &str) -> Result<(PerpFrame, Option<FxQuote>)> {
+    let mut val: serde_json::Value = serde_json::from_str(trimmed)?;
+    let fx_quote = if let Some(obj) = val.as_object_mut() {
+        obj.remove("fx_quote")
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value::<FxQuote>)
+            .transpose()?
+    } else {
+        None
+    };
+    let perp: PerpFrame = serde_json::from_value(val)?;
+    Ok((perp, fx_quote))
+}
+
+/// Load a `.json` `PaperScenario`/array, `.ndjson` tape, or stdin (`-`) NDJSON stream,
+/// preserving optional per-frame `"fx_quote"` while retaining strict `PerpFrame` validation.
+pub(super) fn load_json_perp_frames_with_fx(
+    path: &Path,
+) -> Result<Vec<(PerpFrame, Option<FxQuote>)>> {
+    let is_stdin = path == Path::new("-");
+    if !is_stdin
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("read JSON tape '{}'", path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse JSON tape '{}'", path.display()))?;
+        let items = if let Some(arr) = val.as_array() {
+            arr
+        } else if let Some(arr) = val.get("frames").and_then(|v| v.as_array()) {
+            arr
+        } else {
+            let frames = load_perp_frames_from_path(path)?;
+            return Ok(frames.into_iter().map(|f| (f, None)).collect());
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let mut obj_val = item.clone();
+            let fx_quote = if let Some(obj) = obj_val.as_object_mut() {
+                obj.remove("fx_quote")
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::from_value::<FxQuote>)
+                    .transpose()
+                    .with_context(|| format!("frame {idx}: invalid fx_quote"))?
+            } else {
+                None
+            };
+            let frame: PerpFrame = serde_json::from_value(obj_val)
+                .with_context(|| format!("frame {idx}: invalid PerpFrame"))?;
+            out.push((frame, fx_quote));
+        }
+        return Ok(out);
+    }
+
+    let mut reader: Box<dyn BufRead> = if is_stdin {
+        Box::new(BufReader::new(std::io::stdin().lock()))
+    } else {
+        let file =
+            File::open(path).with_context(|| format!("open NDJSON tape '{}'", path.display()))?;
+        Box::new(BufReader::new(file))
+    };
+    let mut line = String::new();
+    let mut line_no = 0_usize;
+    let mut seen_non_empty = false;
+    let mut out = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .with_context(|| format!("read line {} of '{}'", line_no + 1, path.display()))?;
+        if bytes == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_first_non_empty = !seen_non_empty;
+        seen_non_empty = true;
+        if is_first_non_empty
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && val.get("pair").is_some()
+            && val.get("legs").is_none()
+        {
+            continue;
+        }
+        let parsed = parse_ndjson_perp_line(trimmed).with_context(|| {
+            format!("parse PerpFrame on line {line_no} of '{}'", path.display())
+        })?;
+        out.push(parsed);
+    }
+    ensure!(
+        !out.is_empty(),
+        "NDJSON tape '{}' contains zero frames",
+        path.display()
+    );
+    Ok(out)
+}
+
+pub(super) fn effective_valuation_fx(
+    cfg: &BasisReplayConfig,
+    cur: &ReplayFxResolution,
+    last_valid: Option<FxScaleTriple>,
+) -> FxScaleTriple {
+    if !cfg.cross_stablecoin_fx.is_some_and(|c| c.enabled) {
+        FxScaleTriple::PARITY
+    } else if !cur.parity_fallback && !cur.corrupt_fx_fallback {
+        cur.scales
+    } else {
+        last_valid.unwrap_or(FxScaleTriple::PARITY)
+    }
+}
+
+impl same_kernel::SameKernelSession<'_> {
+    pub(super) fn fx_enabled(&self) -> bool {
+        self.cfg.cross_stablecoin_fx.is_some_and(|c| c.enabled)
+    }
+
+    pub(super) fn observe_frame_fx(&mut self, frame: &BasisReplayFrame) -> ReplayFxResolution {
+        let res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
+        if self.fx_enabled() && !res.parity_fallback && !res.corrupt_fx_fallback {
+            self.st.last_valid_fx_scales = Some(res.scales);
+        }
+        self.st.current_eval_fx_scales = Some(res.scales);
+        self.st.current_fx_entry_blocked = res.entry_block_reason.is_some();
+        self.st.current_fx_voluntary_exit_blocked = res.block_voluntary_exit;
+        self.st.current_valuation_fx_scales = Some(effective_valuation_fx(
+            self.cfg,
+            &res,
+            self.st.last_valid_fx_scales,
+        ));
+        res
+    }
+
+    pub(super) fn primary_mtm_scale(&self) -> Decimal {
+        if self.fx_enabled() {
+            self.st
+                .current_valuation_fx_scales
+                .unwrap_or(FxScaleTriple::PARITY)
+                .mid
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    pub(super) fn order_settle_scale(
+        &self,
+        leg: SequentialLeg,
+        frame: &BasisReplayFrame,
+        is_buy: bool,
+    ) -> Decimal {
+        if matches!(leg, SequentialLeg::Entropy) {
+            self.primary_fill_settle_scale(frame, is_buy)
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    pub(super) fn primary_fill_settle_scale(
+        &self,
+        frame: &BasisReplayFrame,
+        is_buy: bool,
+    ) -> Decimal {
+        if !self.fx_enabled() {
+            return Decimal::ONE;
+        }
+        let res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
+        effective_valuation_fx(self.cfg, &res, self.st.last_valid_fx_scales)
+            .for_primary_side(is_buy)
+    }
+
+    pub(super) fn eval_primary_book(
+        &mut self,
+        raw_p: &NormalizedLegBook,
+        res: &mut ReplayFxResolution,
+    ) -> NormalizedLegBook {
+        let scaled = scale_replay_primary_book(raw_p, res);
+        self.st.current_eval_fx_scales = Some(res.scales);
+        scaled
+    }
+
+    pub(super) fn eval_last_visible_primary_for_terminal(
+        &mut self,
+        frame: &BasisReplayFrame,
+    ) -> NormalizedLegBook {
+        let raw_vis = self
+            .last_visible_primary
+            .as_ref()
+            .unwrap_or(&frame.primary)
+            .clone();
+        if !self.fx_enabled() {
+            return raw_vis;
+        }
+        let mut res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
+        let scaled = scale_replay_primary_book(&raw_vis, &mut res);
+        self.st.current_eval_fx_scales = Some(res.scales);
+        scaled
+    }
+
+    pub(super) fn unscale_submit_req_if_primary(
+        &mut self,
+        req: &mut SameKernelSubmitReq,
+        frame: &BasisReplayFrame,
+    ) -> bool {
+        if !self.fx_enabled() {
+            return true;
+        }
+        let cur_eval = self
+            .st
+            .current_eval_fx_scales
+            .unwrap_or(FxScaleTriple::PARITY);
+        if req.leg != SequentialLeg::Entropy
+            || matches!(req.kind, SameKernelOrderKind::Flatten { .. })
+        {
+            return true;
+        }
+        let s = if req.time_in_force.is_post_only() {
+            // Post-only Buy rests on `eval_p.bid_px` (scaled by `sell_primary`);
+            // post-only Sell rests on `eval_p.ask_px` (scaled by `buy_primary`).
+            cur_eval.for_primary_side(!req.is_buy)
+        } else {
+            cur_eval.for_primary_side(req.is_buy)
+        };
+        let Some(native) =
+            unscale_replay_primary_limit(&frame.primary, req.limit_price, s, req.reduce_only)
+        else {
+            return false;
+        };
+        req.limit_price = native;
+        true
+    }
+}
+
+impl ReplayRunner<'_> {
+    pub(super) fn fx_enabled(&self) -> bool {
+        self.cfg.cross_stablecoin_fx.is_some_and(|c| c.enabled)
+    }
+
+    pub(super) fn observe_frame_fx(&mut self, frame: &BasisReplayFrame) -> ReplayFxResolution {
+        let res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
+        if self.fx_enabled() && !res.parity_fallback && !res.corrupt_fx_fallback {
+            self.last_valid_fx_scales = Some(res.scales);
+        }
+        self.current_eval_fx_scales = res.scales;
+        self.current_valuation_fx_scales =
+            effective_valuation_fx(self.cfg, &res, self.last_valid_fx_scales);
+        res
+    }
+
+    pub(super) fn eval_primary_book(
+        &mut self,
+        raw_p: &NormalizedLegBook,
+        res: &mut ReplayFxResolution,
+    ) -> NormalizedLegBook {
+        let scaled = scale_replay_primary_book(raw_p, res);
+        self.current_eval_fx_scales = res.scales;
+        scaled
+    }
+
+    pub(super) fn primary_mtm_scale(&self) -> Decimal {
+        if self.fx_enabled() {
+            self.current_valuation_fx_scales.mid
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    pub(super) fn primary_fill_settle_scale(
+        &self,
+        frame: &BasisReplayFrame,
+        is_buy: bool,
+    ) -> Decimal {
+        if !self.fx_enabled() {
+            return Decimal::ONE;
+        }
+        let res = resolve_frame_fx(self.cfg, frame.fx_quote, frame.now_ms);
+        effective_valuation_fx(self.cfg, &res, self.last_valid_fx_scales).for_primary_side(is_buy)
+    }
+
+    pub(super) fn unscale_primary_action_limit(
+        &self,
+        raw_p: &NormalizedLegBook,
+        is_buy: bool,
+        limit_price: Decimal,
+        is_reduce_only: bool,
+    ) -> Option<Decimal> {
+        if !self.fx_enabled() {
+            return Some(limit_price);
+        }
+        let s = self.current_eval_fx_scales.for_primary_side(is_buy);
+        unscale_replay_primary_limit(raw_p, limit_price, s, is_reduce_only)
+    }
+}
+
+#[cfg(test)]
+#[path = "basis_replay_fx_tests.rs"]
+mod fx_tests;

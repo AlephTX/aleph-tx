@@ -129,6 +129,11 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 continue;
             }
             let before_control = self.episode_control();
+            let settle_scale = if pc.leg == PairedLeg::Primary {
+                self.primary_fill_settle_scale(frame, pc.is_buy)
+            } else {
+                Decimal::ONE
+            };
             let (raw_book, step_size, fee_bps, leg_pos, leg_cost) = match pc.leg {
                 PairedLeg::Primary => (
                     &frame.primary,
@@ -156,6 +161,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                     qty: pc.qty,
                     limit_price: pc.limit_price,
                     reduce_only: pc.reduce_only,
+                    settle_scale,
                 },
                 leg_pos,
                 leg_cost,
@@ -378,9 +384,9 @@ pub(super) fn load_and_filter_basis_frames(
     cfg: &BasisReplayConfig,
     fallback_currencies: &[String; 2],
 ) -> Result<Vec<BasisReplayFrame>> {
-    let perp_frames = load_perp_frames_from_path(tape_path)?;
+    let perp_frames = replay_fx::load_json_perp_frames_with_fx(tape_path)?;
     let ccy = extract_tape_currencies_with_fallback(tape_path, fallback_currencies);
-    convert_perp_frames(
+    frame_cursor::convert_perp_frames_with_fx(
         &perp_frames,
         PerpFrameConvertCfg {
             primary_leg: 0,

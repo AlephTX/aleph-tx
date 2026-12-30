@@ -459,61 +459,71 @@ where
                 continue;
             }
             tick_ran_any_slot = true;
-            let clip = coords[idx].config().clip_usd;
             let cfg = coords[idx].config();
+            let clip = cfg.clip_usd;
+            let min_entry_usd = cfg
+                .primary
+                .min_order_notional_usd
+                .max(cfg.hedge.min_order_notional_usd);
             let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
             let siblings = SiblingBudgetSnapshot::capture(&coords, idx, p_venue, h_venue);
             let eff_portfolio_equity = telemetry.effective_equity_usd(&coords);
-            // Sibling positions and account snapshots cannot change while this slot
-            // has the loop. Fold the active slot's post-book valuation into each gate check.
+            let mut last_eff_clip = clip;
             let cooled = |ts| {
                 telemetry.venue_in_cooldown(p_venue, ts) || telemetry.venue_in_cooldown(h_venue, ts)
             };
-            let blocked = |ts, slot_val| {
-                if shutdown.is_triggered() {
-                    return Some("shutdown_signal");
-                }
-                if drain.is_triggered() {
-                    return Some("drain_signal");
-                }
-                if opts
+            let gate = |ts, slot_val| {
+                use crate::strategy::pair_basis::EntryGateDecision as D;
+                let pre = if shutdown.is_triggered() {
+                    Some("shutdown_signal")
+                } else if drain.is_triggered() {
+                    Some("drain_signal")
+                } else if opts
                     .max_duration_secs
                     .is_some_and(|s| started.elapsed() >= Duration::from_secs(s))
                 {
-                    return Some("max_duration_elapsed");
+                    Some("max_duration_elapsed")
+                } else if cooled(ts) {
+                    Some("venue_cooldown")
+                } else if sweep_active {
+                    Some("reconcile_sweep_in_progress")
+                } else if siblings.pending_position_confirmation {
+                    Some("pending_position_confirmation")
+                } else if siblings.confirmed_unplanned_residual {
+                    Some("sibling_unplanned_residual")
+                } else if portfolio_daily_loss
+                    .would_breach(eff_portfolio_equity, utc_day_from_ms(ts))
+                {
+                    Some("portfolio_daily_loss_halt")
+                } else {
+                    None
+                };
+                if let Some(reason) = pre {
+                    return D::Block(reason);
                 }
-                if cooled(ts) {
-                    return Some("venue_cooldown");
-                }
-                if sweep_active {
-                    return Some("reconcile_sweep_in_progress");
-                }
-                if siblings.pending_position_confirmation {
-                    return Some("pending_position_confirmation");
-                }
-                if siblings.confirmed_unplanned_residual {
-                    return Some("sibling_unplanned_residual");
-                }
-                if portfolio_daily_loss.would_breach(eff_portfolio_equity, utc_day_from_ms(ts)) {
-                    return Some("portfolio_daily_loss_halt");
-                }
-                telemetry.entry_budget_block(
+                let dec = telemetry.resolve_entry_budget_with_extra_margin(
                     siblings,
                     slot_val,
                     ts,
                     clip,
+                    min_entry_usd,
                     (p_venue, h_venue),
+                    (0.0, 0.0),
                     caps,
                     policy.notional_cap_basis,
-                )
+                );
+                if let D::AllowCapped(c) = dec {
+                    last_eff_clip = c;
+                }
+                dec
             };
             coords[idx].set_passive_reconcile_at(Some(due.into()));
             let step = coords[idx]
-                .step_live_with_valuation_and_daily_loss(
+                .step_live_with_entry_gate(
                     &SystemClock,
                     &mut fx_provider,
                     Some(&portfolio_daily_loss),
-                    blocked,
+                    gate,
                 )
                 .await;
             let truncated = coords[idx].finish_passive_checkpoint();
@@ -536,7 +546,7 @@ where
                             let ntl = px
                                 .and_then(|p| (qty.abs() * p).to_f64())
                                 .filter(|v| v.is_finite() && *v > 0.0)
-                                .unwrap_or(clip);
+                                .unwrap_or(last_eff_clip);
                             ntl / lev
                         };
                         let m1 = leg_margin(*first_filled, *first_avg_px);

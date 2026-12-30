@@ -185,6 +185,80 @@ impl BasisCoreConfig {
 }
 
 impl BasisCoreEngine {
+    /// Downsize an emitted `EnterPairIoc` action in place to fit within `external_cap_usd`
+    /// using the exact same price bounds, shared-grid LCM quantization, and venue minimums.
+    /// Returns `false` (fail-closed) when `external_cap_usd` is non-finite/non-positive or
+    /// the downsized lot falls below dust / venue minimum size or notional constraints.
+    pub(crate) fn downsize_enter_action(
+        &self,
+        action: &mut super::BasisCoreAction,
+        primary: &NormalizedLegBook,
+        hedge: &NormalizedLegBook,
+        hedge_valuation_floor_px: Option<Decimal>,
+        external_cap_usd: f64,
+    ) -> bool {
+        let super::BasisCoreAction::EnterPairIoc {
+            direction_primary_buy,
+            qty,
+            primary_limit_px,
+            hedge_limit_px,
+            ..
+        } = action
+        else {
+            return true;
+        };
+        if !external_cap_usd.is_finite() || external_cap_usd <= 0.0 || *qty <= Decimal::ZERO {
+            return false;
+        }
+        let p_touch = if *direction_primary_buy {
+            primary.ask_px
+        } else {
+            primary.bid_px
+        };
+        let h_touch = if *direction_primary_buy {
+            hedge.bid_px
+        } else {
+            hedge.ask_px
+        };
+        let p_bound = p_touch.max(*primary_limit_px);
+        let h_floor = hedge
+            .mid_px_upper()
+            .max(hedge_valuation_floor_px.unwrap_or_default());
+        let h_bound = h_touch.max(*hedge_limit_px).max(h_floor);
+        let cap_px = p_bound.max(h_bound);
+        if cap_px <= Decimal::ZERO {
+            return false;
+        }
+        let Some(cap_dec) = super::decimal_from_f64(external_cap_usd) else {
+            return false;
+        };
+        let raw_qty = (*qty).min(cap_dec / cap_px);
+        let next_qty = if raw_qty > Decimal::ZERO {
+            super::quantize_shared_step_qty(
+                raw_qty,
+                self.constraints.primary_step_size,
+                self.constraints.hedge_step_size,
+            )
+            .unwrap_or(Decimal::ZERO)
+        } else {
+            Decimal::ZERO
+        };
+        if next_qty <= self.dust_qty
+            || next_qty < self.constraints.primary_min_order_size
+            || next_qty < self.constraints.hedge_min_order_size
+            || !self.entry_qty_ok(
+                next_qty,
+                (primary, hedge),
+                *direction_primary_buy,
+                (*primary_limit_px, *hedge_limit_px),
+            )
+        {
+            return false;
+        }
+        *qty = next_qty;
+        true
+    }
+
     /// Read-only post-trade dual-book refresh readiness check for ordered quotes.
     #[must_use]
     pub fn entry_refresh_ready(&self, primary_rx_ms: u64, hedge_rx_ms: u64) -> bool {

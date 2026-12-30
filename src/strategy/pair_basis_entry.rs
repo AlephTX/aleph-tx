@@ -17,11 +17,11 @@ pub(in crate::strategy::pair_basis) use exit_guard::{
     classify_pair_plan_reason, hedge_book_allows_exit, passive_exit_plan_allows,
 };
 pub(in crate::strategy::pair_basis) use guard::Sample;
-pub(crate) use guard::SlotValuation;
 pub(in super::super) use guard::{
     Blocked, EntryDispatchPlan, FastBookObservation, Guard, Inputs, combined_spread_bps,
     observe_fast_book,
 };
+pub(crate) use guard::{EntryGateDecision, SlotValuation};
 
 pub(super) enum BookFetchOutcome {
     Both(NormalizedLegBook, NormalizedLegBook, u64, u64),
@@ -579,6 +579,54 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     ) -> Result<PairStepOutcome> {
         self.step_live_with_valuation_and_daily_loss(clock, fx, None, blocked)
             .await
+    }
+
+    pub(crate) async fn step_live_with_valuation_and_daily_loss(
+        &mut self,
+        clock: &impl Clock,
+        fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+        external_daily_loss: Option<&DailyLossGuard>,
+        mut blocked: impl FnMut(u64, SlotValuation) -> Option<&'static str> + Send,
+    ) -> Result<PairStepOutcome> {
+        self.step_live_with_entry_gate(
+            clock,
+            fx,
+            external_daily_loss,
+            move |ts, val| match blocked(ts, val) {
+                Some(reason) => EntryGateDecision::Block(reason),
+                None => EntryGateDecision::Allow,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn step_live_with_entry_gate(
+        &mut self,
+        clock: &impl Clock,
+        mut fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
+        external_daily_loss: Option<&DailyLossGuard>,
+        mut gate: impl FnMut(u64, SlotValuation) -> EntryGateDecision + Send,
+    ) -> Result<PairStepOutcome> {
+        let is_eq = route::is_equity_pair(&self.cfg);
+        self.step_sampled(
+            clock,
+            true,
+            external_daily_loss,
+            &mut |audit| {
+                let now_ms = clock.now_unix_ms();
+                Inputs {
+                    now_ms,
+                    regime: route::regime_for(now_ms, is_eq),
+                    fx: if audit.requires_cross_stablecoin_peg {
+                        fx(&audit.primary_settlement, &audit.hedge_settlement, now_ms)
+                    } else {
+                        None
+                    },
+                }
+            },
+            &mut gate,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]

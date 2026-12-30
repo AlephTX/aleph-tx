@@ -22,6 +22,7 @@ fn frame(now_ms: u64, p_bid: &str, p_ask: &str) -> BasisReplayFrame {
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 

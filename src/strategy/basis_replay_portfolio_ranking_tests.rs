@@ -55,6 +55,7 @@ fn mk_frame(now_ms: u64, primary: NormalizedLegBook, hedge: NormalizedLegBook) -
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn base_replay_cfg(clip_usd: f64, min_size: &str, min_notional: f64) -> BasisRep
         },
         track02_extensions: None,
         slow_band: None,
+        cross_stablecoin_fx: None,
     }
 }
 

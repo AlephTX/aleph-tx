@@ -16,8 +16,8 @@ use crate::strategy::basis_core::{
     NormalizedLegBook, plan_arb, quantize_shared_step_qty, shared_step_lcm,
 };
 use crate::strategy::pair_basis::{
-    FxQuote, PairBasisCoordinator, effective_equity_after_reserve, protective_unwind_price,
-    scale_book_prices_sided,
+    EntryGateDecision, FxQuote, PairBasisCoordinator, effective_equity_after_reserve,
+    protective_unwind_price, scale_book_prices_sided,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -36,60 +36,114 @@ pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRankingBudget<'a> {
 }
 
 impl PortfolioTelemetry {
-    pub(in crate::runtime::pair_basis_portfolio) fn venue_leverage_headroom_usd(
+    fn venue_leverage_headroom_checked(
         &self,
         venue: &'static str,
         venue_open_notional_usd: f64,
+        extra_margin_usd: f64,
+        max_venue_margin_util: f64,
         max_venue_leverage: f64,
-    ) -> f64 {
-        let Some(&(equity, _)) = self.venue_accounts.get(venue) else {
-            return 0.0;
-        };
+    ) -> Option<f64> {
+        let &(equity, avail) = self.venue_accounts.get(venue)?;
         if !equity.is_finite()
             || equity <= 0.0
+            || !avail.is_finite()
+            || !extra_margin_usd.is_finite()
             || !venue_open_notional_usd.is_finite()
+            || venue_open_notional_usd < 0.0
+            || !max_venue_margin_util.is_finite()
             || !max_venue_leverage.is_finite()
+            || max_venue_leverage <= 0.0
         {
-            return 0.0;
+            return None;
         }
-        (equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+        let intra = self
+            .venue_intra_margin_consumed
+            .get(venue)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0)
+            + extra_margin_usd.max(0.0);
+        let eff_avail = (avail - intra).max(0.0);
+        let util = ((equity - eff_avail).max(0.0)) / equity;
+        if util >= max_venue_margin_util {
+            return None;
+        }
+        let rem = (equity * max_venue_leverage - venue_open_notional_usd).max(0.0);
+        rem.is_finite().then_some(rem)
     }
 
+    /// Resolve per-tick portfolio & per-venue entry budget with remaining-headroom clip downsizing.
+    ///
+    /// Caps the entry clip ceiling to remaining portfolio notional and per-venue leverage headroom
+    /// whenever that headroom is `< clip_usd` yet `>= min_entry_usd`, failing closed with the
+    /// exact diagnostic reason when below `min_entry_usd`, stale, or margin-utilization capped.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::pair_basis_portfolio) fn entry_budget_block_with_extra_margin(
+    pub(in crate::runtime::pair_basis_portfolio) fn resolve_entry_budget_with_extra_margin(
         &self,
         siblings: SiblingBudgetSnapshot,
         slot: crate::strategy::pair_basis::SlotValuation,
         ts: u64,
-        clip: f64,
+        clip_usd: f64,
+        min_entry_usd: f64,
         venues: (&'static str, &'static str),
         extra_venue_margin_usd: (f64, f64),
         caps: PortfolioRiskCaps,
         notional_cap_basis: PortfolioNotionalCapBasis,
-    ) -> Option<&'static str> {
-        let (window, total, p, h) = siblings.with_slot(slot);
-        let allowed = |venue, open, extra_margin| {
-            self.venue_allows_entry_with_extra_margin(
-                venue,
-                open,
-                clip,
-                extra_margin,
-                caps.max_venue_margin_util,
-                caps.max_venue_leverage,
-            )
+    ) -> EntryGateDecision {
+        let (window, total_open, p_open, h_open) = siblings.with_slot(slot);
+        if ts == 0 || !window.is_some_and(|(lo, hi)| ts >= lo && ts <= hi) {
+            return EntryGateDecision::Block("stale_open_position_valuation");
+        }
+        if !total_open.is_finite()
+            || total_open < 0.0
+            || !caps.portfolio_max_notional_usd.is_finite()
+            || caps.portfolio_max_notional_usd <= 0.0
+            || !clip_usd.is_finite()
+            || clip_usd <= 0.0
+            || !min_entry_usd.is_finite()
+            || min_entry_usd < 0.0
+        {
+            return EntryGateDecision::Block("portfolio_notional_cap");
+        }
+        let scale = match notional_cap_basis {
+            PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
+            PortfolioNotionalCapBasis::TwoLegGross => 2.0,
         };
-        super::portfolio_notional_entry_block_reason_with_basis(
-            window,
-            ts,
-            total,
-            clip,
-            caps.portfolio_max_notional_usd,
-            allowed(venues.0, p, extra_venue_margin_usd.0),
-            allowed(venues.1, h, extra_venue_margin_usd.1),
-            notional_cap_basis,
-        )
+        let port_rem = (caps.portfolio_max_notional_usd / scale - total_open).max(0.0);
+        if !port_rem.is_finite() || port_rem <= 1e-9 || port_rem < min_entry_usd {
+            return EntryGateDecision::Block("portfolio_notional_cap");
+        }
+        let Some(p_rem) = self.venue_leverage_headroom_checked(
+            venues.0,
+            p_open,
+            extra_venue_margin_usd.0,
+            caps.max_venue_margin_util,
+            caps.max_venue_leverage,
+        ) else {
+            return EntryGateDecision::Block("portfolio_notional_cap");
+        };
+        let Some(h_rem) = self.venue_leverage_headroom_checked(
+            venues.1,
+            h_open,
+            extra_venue_margin_usd.1,
+            caps.max_venue_margin_util,
+            caps.max_venue_leverage,
+        ) else {
+            return EntryGateDecision::Block("portfolio_notional_cap");
+        };
+        if p_rem <= 1e-9 || p_rem < min_entry_usd || h_rem <= 1e-9 || h_rem < min_entry_usd {
+            return EntryGateDecision::Block("portfolio_notional_cap");
+        }
+        let eff_clip = clip_usd.min(port_rem).min(p_rem).min(h_rem);
+        if eff_clip + 1e-6 >= clip_usd {
+            EntryGateDecision::Allow
+        } else {
+            EntryGateDecision::AllowCapped(eff_clip)
+        }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime::pair_basis_portfolio) fn venue_allows_entry_with_extra_margin(
         &self,
         venue: &'static str,
@@ -633,38 +687,25 @@ where
             return None;
         }
         let slot_val = coord.slot_valuation();
-        if b.telemetry
-            .entry_budget_block(
-                siblings,
-                slot_val,
-                now_ms,
-                cfg.clip_usd,
-                (p_venue, h_venue),
-                b.caps,
-                b.notional_cap_basis,
-            )
-            .is_some()
-        {
-            return None;
+        let min_entry_usd = cfg
+            .primary
+            .min_order_notional_usd
+            .max(cfg.hedge.min_order_notional_usd);
+        match b.telemetry.resolve_entry_budget_with_extra_margin(
+            siblings,
+            slot_val,
+            now_ms,
+            cfg.clip_usd,
+            min_entry_usd,
+            (p_venue, h_venue),
+            (0.0, 0.0),
+            b.caps,
+            b.notional_cap_basis,
+        ) {
+            EntryGateDecision::Block(_) => return None,
+            EntryGateDecision::Allow => Some(cfg.clip_usd),
+            EntryGateDecision::AllowCapped(cap) => Some(cap),
         }
-        let (_, total_open, p_open, h_open) = siblings.with_slot(slot_val);
-        let scale = match b.notional_cap_basis {
-            PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
-            PortfolioNotionalCapBasis::TwoLegGross => 2.0,
-        };
-        let port_rem = (b.caps.portfolio_max_notional_usd / scale - total_open).max(0.0);
-        let p_rem =
-            b.telemetry
-                .venue_leverage_headroom_usd(p_venue, p_open, b.caps.max_venue_leverage);
-        let h_rem =
-            b.telemetry
-                .venue_leverage_headroom_usd(h_venue, h_open, b.caps.max_venue_leverage);
-        let min_rem = port_rem.min(p_rem).min(h_rem);
-        Some(if min_rem > 0.0 {
-            min_rem + 1e-6
-        } else {
-            min_rem
-        })
     } else {
         None
     };

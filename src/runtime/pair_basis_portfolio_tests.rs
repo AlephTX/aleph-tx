@@ -555,8 +555,8 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
             (c, p, h)
         };
 
-    // Entropy ($20 * 1.5x = $30) allows slot 0 ($20) and blocks slot 1 ($40 > $30),
-    // while Arcus ($100) <-> TradeXYZ ($50 * 1.5x = $75) slot 2 STILL opens ($40 <= $75)!
+    // Entropy ($20 * 1.4x = $28) allows slot 0 ($20; rem $8 < $10 min) and blocks slot 1,
+    // while Arcus ($100) <-> TradeXYZ ($50 * 1.4x = $70) slot 2 STILL opens ($20 + $40 = $60 <= $70)!
     let s0 = mk_slot(
         "xyz_io_mu",
         VenueKind::TradeXyz,
@@ -607,7 +607,7 @@ async fn per_venue_leverage_cap_isolates_small_venue_without_blocking_other_venu
         PortfolioRiskCaps {
             portfolio_max_notional_usd: 100.0,
             max_venue_margin_util: 0.70,
-            max_venue_leverage: 1.5,
+            max_venue_leverage: 1.4,
         },
         vec![s0, s1, s2],
         &opts,

@@ -527,7 +527,30 @@ impl same_kernel::SameKernelSession<'_> {
         else {
             return Some(CancelCause::HedgeUnavailable);
         };
-        match passive_leg1_net_edge_bps(order.is_buy, order.limit_price, hedge, fee_bps) {
+        if self.fx_enabled() {
+            let fx_blocked = if is_entry {
+                self.st.current_fx_entry_blocked
+            } else {
+                self.st.current_fx_voluntary_exit_blocked
+            };
+            if fx_blocked {
+                return Some(CancelCause::HedgeUnavailable);
+            }
+        }
+        let eval_limit = if self.fx_enabled() {
+            let s = self
+                .st
+                .current_eval_fx_scales
+                .unwrap_or(crate::strategy::pair_basis::FxScaleTriple::PARITY)
+                .for_primary_side(order.is_buy);
+            match order.limit_price.checked_mul(s) {
+                Some(px) => px,
+                None => return Some(CancelCause::HedgeUnavailable),
+            }
+        } else {
+            order.limit_price
+        };
+        match passive_leg1_net_edge_bps(order.is_buy, eval_limit, hedge, fee_bps) {
             Some(edge) => (edge < threshold_bp).then_some(CancelCause::EdgeFloor),
             None => Some(CancelCause::HedgeUnavailable),
         }
@@ -544,6 +567,11 @@ impl same_kernel::SameKernelSession<'_> {
         let ord = &rest.order;
         let raw = &frame.primary;
         let prev_fees = self.ledger.fees_usd;
+        let settle_scale = self.primary_fill_settle_scale(frame, ord.is_buy);
+        let exec_px = ord
+            .limit_price
+            .checked_mul(settle_scale)
+            .context("passive primary settlement FX overflow")?;
         fill_leg_at_touch(
             &mut self.inv_primary,
             &mut self.primary_cost,
@@ -551,7 +579,7 @@ impl same_kernel::SameKernelSession<'_> {
             LegTouchFill {
                 is_buy: ord.is_buy,
                 qty: q,
-                exec_px: ord.limit_price,
+                exec_px,
                 fee_bps: maker_bps,
                 count_traded_notional: true,
             },
@@ -574,8 +602,8 @@ impl same_kernel::SameKernelSession<'_> {
                 .observe_entry_carry(frame.funding_clock, ord.is_buy);
         }
         rest.filled += q;
-        let notional = (q * ord.limit_price).to_f64().unwrap_or(0.0);
-        let mid = ((raw.bid_px + raw.ask_px) * Decimal::new(5, 1) - ord.limit_price) * q;
+        let notional = (q * exec_px).to_f64().unwrap_or(0.0);
+        let mid = ((raw.bid_px + raw.ask_px) * Decimal::new(5, 1) * settle_scale - exec_px) * q;
         let markout = mid.to_f64().unwrap_or(0.0) * if ord.is_buy { 1.0 } else { -1.0 };
         let in_cancel_window = rest.cancel.is_some_and(|c| raw.source_ms >= c.requested_ms);
         let cancel_window = rest.cancel.filter(|_| in_cancel_window).map(|c| {
@@ -590,7 +618,7 @@ impl same_kernel::SameKernelSession<'_> {
             use super::same_kernel_episodes::{EntryLiquidity, OpeningFill};
             self.record_episode_fill(OpeningFill {
                 qty: q,
-                price: ord.limit_price,
+                price: exec_px,
                 fee_usd,
                 venue_ms: raw.source_ms,
                 observed_ms: frame.now_ms,
@@ -633,7 +661,9 @@ impl same_kernel::SameKernelSession<'_> {
         }
         let unfilled = rest.order.qty - rest.filled;
         if unfilled > Decimal::ZERO {
-            let missed = (unfilled * rest.order.limit_price).to_f64().unwrap_or(0.0);
+            let missed = (unfilled * rest.order.limit_price * self.primary_mtm_scale())
+                .to_f64()
+                .unwrap_or(0.0);
             let stats = self.passive_stats();
             stats.missed_fill_notional_usd += missed;
             if rest.filled.is_zero() {
@@ -670,26 +700,30 @@ impl same_kernel::SameKernelSession<'_> {
     ) -> Result<SequentialAction> {
         self.clock.advance_ns(100_000);
         let mono_ns = self.clock.now_monotonic_ns().0;
-        let vis_primary = self.last_visible_primary.as_ref().unwrap_or(&frame.primary);
+        let vis_primary = self.eval_last_visible_primary_for_terminal(frame);
         let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);
+        let avg_fill_px = if filled > Decimal::ZERO {
+            order
+                .limit_price
+                .checked_mul(self.primary_fill_settle_scale(frame, order.is_buy))
+                .context("passive leg1 terminal FX overflow")?
+        } else {
+            Decimal::ZERO
+        };
         self.engine.on_leg1_terminal(SequentialLegTerminalInput {
             now_ms: frame.now_ms,
             mono_ns,
             client_id: &order.client_id,
             venue_order_id: Some(&order.gw_order_id),
             filled_qty: filled,
-            avg_fill_px: if filled > Decimal::ZERO {
-                order.limit_price
-            } else {
-                Decimal::ZERO
-            },
+            avg_fill_px,
             fee_usd,
             status_label: if filled > Decimal::ZERO {
                 "filled"
             } else {
                 "canceled"
             },
-            entropy_book: vis_primary,
+            entropy_book: &vis_primary,
             lighter_book: vis_hedge,
             daily_loss: &self.daily_loss,
         })
@@ -703,7 +737,9 @@ impl same_kernel::SameKernelSession<'_> {
             .filter(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: true }))
             .map(|r| {
                 let q = (r.order.qty - r.filled).to_f64().unwrap_or(0.0);
-                let px = r.order.limit_price.to_f64().unwrap_or(0.0);
+                let px = (r.order.limit_price * self.primary_mtm_scale())
+                    .to_f64()
+                    .unwrap_or(0.0);
                 let hedge_px = match self.engine.state() {
                     SequentialState::Leg1InFlight(pending) => {
                         pending.decision_leg2_px.to_f64().unwrap_or(self.last_hm)

@@ -18,9 +18,13 @@ impl same_kernel::SameKernelSession<'_> {
 
     pub(super) fn submit_and_dispatch(
         &mut self,
-        req: SameKernelSubmitReq,
+        mut req: SameKernelSubmitReq,
         frame: &BasisReplayFrame,
     ) -> Result<Option<SequentialAction>> {
+        if !self.unscale_submit_req_if_primary(&mut req, frame) {
+            self.st.needs_reconcile = true;
+            return Ok(None);
+        }
         self.start_episode(frame.now_ms, &req);
         let delay = self.effective_delay_ms(req.leg);
         let (gw, market_id) = match req.leg {

@@ -398,6 +398,10 @@ where
         }
         let cfg = coords[idx].config();
         let clip = cfg.clip_usd;
+        let min_entry_usd = cfg
+            .primary
+            .min_order_notional_usd
+            .max(cfg.hedge.min_order_notional_usd);
         let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
         let mut siblings = SiblingBudgetSnapshot::capture(coords, idx, p_venue, h_venue);
         siblings.agg_notional += virtual_agg_one_side_usd;
@@ -411,36 +415,38 @@ where
         let before_fx_blocks = coords[idx].metrics().fx_blocks;
         let mut observed_fx: Option<(u64, Option<FxQuote>)> = None;
         let mut last_budget_block: Option<&'static str> = None;
-        let blocked = |ts, slot_val| {
-            let reason = if telemetry.venue_in_cooldown(p_venue, ts)
+        let gate = |ts, slot_val| {
+            use crate::strategy::pair_basis::EntryGateDecision as D;
+            let dec = if telemetry.venue_in_cooldown(p_venue, ts)
                 || telemetry.venue_in_cooldown(h_venue, ts)
             {
-                Some("venue_cooldown")
+                D::Block("venue_cooldown")
             } else if siblings.pending_position_confirmation {
-                Some("pending_position_confirmation")
+                D::Block("pending_position_confirmation")
             } else if siblings.confirmed_unplanned_residual {
-                Some("sibling_unplanned_residual")
+                D::Block("sibling_unplanned_residual")
             } else if daily_loss.would_breach(eff_portfolio_equity, utc_day_from_ms(ts)) {
-                Some("portfolio_daily_loss_halt")
+                D::Block("portfolio_daily_loss_halt")
             } else {
-                telemetry.entry_budget_block_with_extra_margin(
+                telemetry.resolve_entry_budget_with_extra_margin(
                     siblings,
                     slot_val,
                     ts,
                     clip,
+                    min_entry_usd,
                     (p_venue, h_venue),
                     extra_margin,
                     caps,
                     notional_cap_basis,
                 )
             };
-            if reason.is_some() {
-                last_budget_block = reason;
+            if let Some(reason) = dec.block_reason() {
+                last_budget_block = Some(reason);
             }
-            reason
+            dec
         };
         let outcome = coords[idx]
-            .step_live_with_valuation_and_daily_loss(
+            .step_live_with_entry_gate(
                 clock,
                 |p_ccy, h_ccy, decision_ms| {
                     let quote = fx_provider(p_ccy, h_ccy, decision_ms);
@@ -448,7 +454,7 @@ where
                     quote
                 },
                 None,
-                blocked,
+                gate,
             )
             .await?;
         if let PairStepOutcome::ShadowSignal {
@@ -628,3 +634,7 @@ mod m14_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_shadow_m15_tests.rs"]
 mod m15_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m16_tests.rs"]
+mod m16_tests;

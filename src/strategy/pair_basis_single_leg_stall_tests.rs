@@ -27,7 +27,7 @@ impl PairBasisCoordinator<SimVenuePort, SimVenuePort> {
             false,
             None,
             &mut |_| Inputs { now_ms, regime, fx },
-            &mut |_, _| None,
+            &mut |_, _| EntryGateDecision::Allow,
         )
         .await
     }

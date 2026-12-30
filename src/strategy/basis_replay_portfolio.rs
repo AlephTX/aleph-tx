@@ -204,6 +204,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let mut max_portfolio_drawdown_usd = 0.0_f64;
     let mut sym_off_hours: Vec<bool> = vec![false; n];
     let mut sym_last_regime: Vec<Option<SessionRegime>> = vec![None; n];
+    let mut observed_fx: Vec<Option<crate::strategy::pair_basis::FxQuote>> = vec![None; n];
     let mut allocator_state = manifest
         .track02_allocator
         .map(|cfg| (cfg, vec![None::<(NormalizedLegBook, NormalizedLegBook)>; n]));
@@ -220,6 +221,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             .take()
             .expect("heap entry implies frame present");
         sym_last_regime[sym_idx] = Some(frame.regime);
+        observed_fx[sym_idx] = frame.fx_quote;
         let eff_regime_for = |i: usize, last_reg: Option<SessionRegime>| {
             if configs[i].use_dynamic_session_regime {
                 session_regime_at(frame.now_ms)
@@ -305,6 +307,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             total_capital_usd,
             allocator_state: &allocator_state,
             competitor_states: &competitor_states,
+            observed_fx: &observed_fx,
             allocator_blocked_entries: &allocator_blocked_entries,
         };
         sessions[sym_idx].advance(&frame, &|cand| {
@@ -471,6 +474,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         }
     }
 
@@ -562,6 +566,7 @@ mod tests {
             },
             track02_extensions: None,
             slow_band: None,
+            cross_stablecoin_fx: None,
         }
     }
 

@@ -399,47 +399,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 regime,
                 fx: fx_quote,
             },
-            &mut |_, _| (!allow_new_entry).then_some("portfolio_notional_cap"),
-        )
-        .await
-    }
-
-    pub(crate) async fn step_live_with_valuation_and_daily_loss(
-        &mut self,
-        clock: &impl Clock,
-        mut fx: impl FnMut(&str, &str, u64) -> Option<FxQuote> + Send,
-        external_daily_loss: Option<&DailyLossGuard>,
-        mut blocked: impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send,
-    ) -> Result<PairStepOutcome> {
-        let is_eq = route::is_equity_pair(&self.cfg);
-        self.step_sampled(
-            clock,
-            true,
-            external_daily_loss,
-            &mut |audit| {
-                let now_ms = clock.now_unix_ms();
-                entry::Inputs {
-                    now_ms,
-                    regime: route::regime_for(now_ms, is_eq),
-                    fx: if audit.requires_cross_stablecoin_peg {
-                        fx(&audit.primary_settlement, &audit.hedge_settlement, now_ms)
-                    } else {
-                        None
-                    },
+            &mut |_, _| {
+                if allow_new_entry {
+                    entry::EntryGateDecision::Allow
+                } else {
+                    entry::EntryGateDecision::Block("portfolio_notional_cap")
                 }
             },
-            &mut blocked,
         )
         .await
     }
 
-    async fn step_sampled(
+    pub(super) async fn step_sampled(
         &mut self,
         clock: &impl Clock,
         live_calendar: bool,
         external_daily_loss: Option<&DailyLossGuard>,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
-        check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
+        check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> entry::EntryGateDecision + Send),
     ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
         self.route.begin(self.seq_counter + 1, live_calendar);
@@ -462,7 +439,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         clock: &impl Clock,
         external_daily_loss: Option<&DailyLossGuard>,
         sample: &mut (impl FnMut(&PairCapabilityAudit) -> entry::Inputs + Send),
-        check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> Option<&'static str> + Send),
+        check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> entry::EntryGateDecision + Send),
     ) -> Result<PairStepOutcome> {
         if self.halted {
             return Ok(PairStepOutcome::HaltedRisk {
@@ -513,7 +490,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             fx_entry_blocked_reason.is_none(),
             &mut self.metrics,
         );
-        let slot_valuation = self.slot_valuation();
         let fx_block_reason = fx_entry_blocked_reason
             .as_ref()
             .map(|_| FX_ENTRY_HOLD_REASON);
@@ -537,7 +513,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.core.set_exit_bp(effective_exit_bp);
         let floor_px =
             metrics::hedge_valuation_floor_px(&hedge_book, self.book_order.last_mid.mid_px);
-        let action = self.core.on_books_with_context(
+        let mut action = self.core.on_books_with_context(
             BasisCoreBooksInput {
                 now_ms,
                 primary: &eval_primary,
@@ -565,6 +541,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             },
         );
 
+        let slot_valuation = self.slot_valuation();
         if matches!(
             action,
             BasisCoreAction::EnterPairIoc { .. }
@@ -572,11 +549,30 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     reason: FX_ENTRY_HOLD_REASON
                 }
         ) {
-            if let Some(reason) = check_blocked(now_ms, slot_valuation) {
-                self.core.clear_undispatched_in_flight();
-                return Ok(PairStepOutcome::Hold {
-                    reason: reason.to_owned(),
-                });
+            match check_blocked(now_ms, slot_valuation) {
+                entry::EntryGateDecision::Block(reason) => {
+                    self.core.clear_undispatched_in_flight();
+                    return Ok(PairStepOutcome::Hold {
+                        reason: reason.to_owned(),
+                    });
+                }
+                entry::EntryGateDecision::AllowCapped(cap_usd) => {
+                    if matches!(action, BasisCoreAction::EnterPairIoc { .. })
+                        && !self.core.downsize_enter_action(
+                            &mut action,
+                            &eval_primary,
+                            &hedge_book,
+                            floor_px,
+                            cap_usd,
+                        )
+                    {
+                        self.core.clear_undispatched_in_flight();
+                        return Ok(PairStepOutcome::Hold {
+                            reason: "portfolio_notional_cap".to_owned(),
+                        });
+                    }
+                }
+                entry::EntryGateDecision::Allow => {}
             }
             if now_ms < self.entry_cooldown_until_ms {
                 self.core.clear_undispatched_in_flight();

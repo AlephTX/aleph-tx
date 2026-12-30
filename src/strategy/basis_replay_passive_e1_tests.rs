@@ -35,6 +35,7 @@ fn frame_with_primary(
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 
@@ -329,6 +330,7 @@ fn frame_two_leg(
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 

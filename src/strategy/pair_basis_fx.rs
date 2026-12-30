@@ -252,7 +252,7 @@ impl FxQuote {
     }
 }
 
-pub(super) fn resolve_fx_with_bounds(
+pub(crate) fn resolve_fx_with_bounds(
     requires_peg: bool,
     fx_quote: Option<FxQuote>,
     now_ms: u64,

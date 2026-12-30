@@ -259,6 +259,7 @@ pub(crate) fn portfolio_notional_entry_block_reason(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn portfolio_notional_entry_block_reason_with_basis(
     open_valuation_window: Option<(u64, u64)>,
@@ -482,29 +483,6 @@ impl PortfolioTelemetry {
             wait = wait.min(Duration::from_millis(retry.saturating_sub(now_ms)));
         }
         now.checked_add(wait).unwrap_or(now)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn entry_budget_block(
-        &self,
-        siblings: SiblingBudgetSnapshot,
-        slot: crate::strategy::pair_basis::SlotValuation,
-        ts: u64,
-        clip: f64,
-        venues: (&'static str, &'static str),
-        caps: super::PortfolioRiskCaps,
-        notional_cap_basis: super::config::PortfolioNotionalCapBasis,
-    ) -> Option<&'static str> {
-        self.entry_budget_block_with_extra_margin(
-            siblings,
-            slot,
-            ts,
-            clip,
-            venues,
-            (0.0, 0.0),
-            caps,
-            notional_cap_basis,
-        )
     }
 
     pub(super) fn any_slot_uncooled<P: VenuePort, H: VenuePort>(

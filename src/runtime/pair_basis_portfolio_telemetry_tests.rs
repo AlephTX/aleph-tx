@@ -672,7 +672,7 @@ async fn portfolio_loop_two_leg_gross_policy_blocks_second_slot_when_gross_cap_e
         let rep = run_guarded_portfolio_loop_with_policy(
             "gross_cap_e2e",
             PortfolioRiskCaps {
-                portfolio_max_notional_usd: 50.0,
+                portfolio_max_notional_usd: 48.0,
                 max_venue_margin_util: 0.95,
                 max_venue_leverage: 10.0,
             },
@@ -694,9 +694,9 @@ async fn portfolio_loop_two_leg_gross_policy_blocks_second_slot_when_gross_cap_e
             .sum::<u64>()
     };
 
-    // With $50 cap and two $20 clips:
-    // - LegacyOneSide: 20 + 20 = 40 <= 50 -> BOTH slots enter (2 entries).
-    // - TwoLegGross:   2 * 20 = 40 <= 50 (slot 1 enters), 2 * (20 + 20) = 80 > 50 (slot 2 blocked -> 1 entry).
+    // With $48 cap, $10 min_order_notional_usd, and two $20 clips:
+    // - LegacyOneSide: 20 + 20 = 40 <= 48 (rem $8 < $10 min) -> BOTH slots enter once (2 entries).
+    // - TwoLegGross:   2 * 20 = 40 <= 48 (rem $4 < $10 min) -> slot 1 enters, slot 2 blocked (1 entry).
     assert_eq!(
         run_with_basis(PortfolioNotionalCapBasis::LegacyOneSide).await,
         2

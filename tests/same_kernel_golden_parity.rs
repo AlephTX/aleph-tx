@@ -62,6 +62,7 @@ fn frame_l1(
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 
@@ -123,6 +124,7 @@ fn base_cfg(window: ReplayWindowSpec) -> BasisReplayConfig {
         },
         track02_extensions: None,
         slow_band: None,
+        cross_stablecoin_fx: None,
     }
 }
 
@@ -218,51 +220,50 @@ fn multi_window_warmup_eval_drain_and_l2_depletion_golden_parity() {
             None,
         ),
         // Eval window [2000, 5000]: thin top ask (0.30) + L2 ask (0.70 @ 100.02) partial/multi-level VWAP
-        BasisReplayFrame {
-            now_ms: 2_000,
-            primary: l2_book(
-                2_000,
-                &[("99.99", "1.0")],
-                &[("100.00", "0.30"), ("100.02", "2.0")],
-            ),
-            hedge: l2_book(
-                2_000,
-                &[("100.18", "2.0"), ("100.16", "2.0")],
-                &[("100.20", "2.0")],
-            ),
-            reference_oracle_px: Some(dec("100.00")),
-            regime: session_regime_at(2_000),
-            primary_lease_ok: true,
-            adl_shock: None,
-            funding_clock: None,
-            hedge_rtt_ms: None,
-            realized_vol_bps_per_sqrt_s: None,
-            leg_settlements: Default::default(),
-        },
         // Unchanged books at 2200 (depleted top ask -> starts persist) and 2350 -> second clip enters!
         BasisReplayFrame {
-            now_ms: 2_200,
             primary: l2_book(
-                2_200,
+                2_000,
                 &[("99.99", "1.0")],
                 &[("100.00", "0.30"), ("100.02", "2.0")],
             ),
             hedge: l2_book(
-                2_200,
+                2_000,
                 &[("100.18", "2.0"), ("100.16", "2.0")],
                 &[("100.20", "2.0")],
             ),
-            reference_oracle_px: Some(dec("100.00")),
-            regime: session_regime_at(2_200),
-            primary_lease_ok: true,
-            adl_shock: None,
-            funding_clock: None,
-            hedge_rtt_ms: None,
-            realized_vol_bps_per_sqrt_s: None,
-            leg_settlements: Default::default(),
+            ..frame_l1(
+                2_000,
+                "99.99",
+                "100.00",
+                "100.18",
+                "100.20",
+                Some("100.00"),
+                None,
+            )
         },
         BasisReplayFrame {
-            now_ms: 2_350,
+            primary: l2_book(
+                2_200,
+                &[("99.99", "1.0")],
+                &[("100.00", "0.30"), ("100.02", "2.0")],
+            ),
+            hedge: l2_book(
+                2_200,
+                &[("100.18", "2.0"), ("100.16", "2.0")],
+                &[("100.20", "2.0")],
+            ),
+            ..frame_l1(
+                2_200,
+                "99.99",
+                "100.00",
+                "100.18",
+                "100.20",
+                Some("100.00"),
+                None,
+            )
+        },
+        BasisReplayFrame {
             primary: l2_book(
                 2_350,
                 &[("99.99", "1.0")],
@@ -273,14 +274,15 @@ fn multi_window_warmup_eval_drain_and_l2_depletion_golden_parity() {
                 &[("100.18", "2.0"), ("100.16", "2.0")],
                 &[("100.20", "2.0")],
             ),
-            reference_oracle_px: Some(dec("100.00")),
-            regime: session_regime_at(2_350),
-            primary_lease_ok: true,
-            adl_shock: None,
-            funding_clock: None,
-            hedge_rtt_ms: None,
-            realized_vol_bps_per_sqrt_s: None,
-            leg_settlements: Default::default(),
+            ..frame_l1(
+                2_350,
+                "99.99",
+                "100.00",
+                "100.18",
+                "100.20",
+                Some("100.00"),
+                None,
+            )
         },
         // Exit in eval window (closes Entry 1).
         frame_l1(

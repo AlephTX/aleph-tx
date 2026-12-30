@@ -70,6 +70,7 @@ pub struct BasisReplayFrame {
     pub hedge_rtt_ms: Option<f64>,
     pub realized_vol_bps_per_sqrt_s: Option<f64>,
     pub leg_settlements: [Vec<funding::LegSettledFunding>; 2],
+    pub fx_quote: Option<crate::strategy::pair_basis::FxQuote>,
 }
 
 fn default_tape_session_regime() -> SessionRegime {
@@ -451,6 +452,8 @@ pub struct BasisReplayConfig {
     pub track02_extensions: Option<Track02ExtensionsConfig>,
     #[serde(default)]
     pub slow_band: Option<SlowBandConfig>,
+    #[serde(default)]
+    pub cross_stablecoin_fx: Option<ReplayCrossStablecoinFxConfig>,
 }
 
 impl BasisReplayConfig {
@@ -459,6 +462,9 @@ impl BasisReplayConfig {
         self.constraints.validate()?;
         self.window.validate()?;
         self.execution_latency.validate()?;
+        if let Some(fx) = &self.cross_stablecoin_fx {
+            fx.validate()?;
+        }
         ensure!(
             self.initial_capital_usd.is_finite() && self.initial_capital_usd > 0.0,
             "initial_capital_usd must be finite and > 0"
@@ -568,15 +574,22 @@ pub struct BasisReplayReport {
     /// True only if all held intervals had a known funding clock and all exposed slots reconciled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_evidence_complete: Option<bool>,
+    #[serde(default)]
+    pub fx_blocked_entries: u64,
 }
 
 #[path = "basis_replay_frame_cursor.rs"]
 mod frame_cursor;
 #[path = "basis_replay_funding.rs"]
 mod funding;
-use frame_cursor::PerpFrameCursor;
+#[path = "basis_replay_fx.rs"]
+mod replay_fx;
+use frame_cursor::{
+    PerpFrameConvertCfg, PerpFrameCursor, convert_perp_frames, perp_frame_to_basis_frame,
+};
 pub use funding::{FundingTimelineAttribution, LegSettledFunding};
 use funding::{FundingTimelineTracker, LegTouchFill, ReplayCashLedger, fill_leg_at_touch};
+pub use replay_fx::ReplayCrossStablecoinFxConfig;
 
 fn reducible_qty(inv: Decimal, is_buy: bool) -> Decimal {
     if (is_buy && inv < Decimal::ZERO) || (!is_buy && inv > Decimal::ZERO) {
@@ -1239,6 +1252,7 @@ struct BookExecParams {
     qty: Decimal,
     limit_price: Decimal,
     reduce_only: bool,
+    settle_scale: Decimal,
 }
 
 fn execute_single_leg_at_book(
@@ -1255,6 +1269,7 @@ fn execute_single_leg_at_book(
         qty,
         limit_price,
         reduce_only,
+        settle_scale,
     } = p;
     let exec_px = if is_buy { book.ask_px } else { book.bid_px };
     let marketable = if is_buy {
@@ -1276,6 +1291,9 @@ fn execute_single_leg_at_book(
     if exec_qty > Decimal::ZERO
         && let Some(exec_vwap) = book.vwap_within_limit(is_buy, limit_price, exec_qty)
     {
+        let settled_vwap = exec_vwap
+            .checked_mul(settle_scale)
+            .context("settlement FX overflow")?;
         fill_leg_at_touch(
             leg_pos,
             leg_cost_basis,
@@ -1283,12 +1301,12 @@ fn execute_single_leg_at_book(
             LegTouchFill {
                 is_buy,
                 qty: exec_qty,
-                exec_px: exec_vwap,
+                exec_px: settled_vwap,
                 fee_bps,
                 count_traded_notional: true,
             },
         )?;
-        return Ok((exec_qty, exec_vwap));
+        return Ok((exec_qty, settled_vwap));
     }
     Ok((Decimal::ZERO, Decimal::ZERO))
 }
@@ -1424,27 +1442,40 @@ fn pending_cancel_notional_usd(
     pending_legs: &[PendingLegExecution],
     pm: f64,
     hm: f64,
+    primary_scale: f64,
 ) -> f64 {
     let mut total = 0.0_f64;
     for pc in pending_cancels {
         let q = pc.qty.to_f64().unwrap_or(0.0);
-        let px = pc
-            .limit_price
-            .to_f64()
-            .unwrap_or(if pc.leg == PairedLeg::Primary { pm } else { hm });
+        let px = pc.limit_price.to_f64().map_or(
+            if pc.leg == PairedLeg::Primary { pm } else { hm },
+            |raw| {
+                if pc.leg == PairedLeg::Primary {
+                    raw * primary_scale
+                } else {
+                    raw
+                }
+            },
+        );
         total += q * px;
     }
     for pend in pending_legs {
         if pend.is_entry {
             let q = pend.qty.to_f64().unwrap_or(0.0);
-            let px = pend
-                .limit_price
-                .to_f64()
-                .unwrap_or(if pend.leg == PairedLeg::Primary {
+            let px = pend.limit_price.to_f64().map_or(
+                if pend.leg == PairedLeg::Primary {
                     pm
                 } else {
                     hm
-                });
+                },
+                |raw| {
+                    if pend.leg == PairedLeg::Primary {
+                        raw * primary_scale
+                    } else {
+                        raw
+                    }
+                },
+            );
             total += q * px;
         }
     }
@@ -1549,6 +1580,10 @@ struct ReplayRunner<'a> {
     track02_hybrid_hedge_plans: u64,
     track02_carry_holds: u64,
     track02_carry_urgent_flattens: u64,
+    last_valid_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
+    current_eval_fx_scales: crate::strategy::pair_basis::FxScaleTriple,
+    current_valuation_fx_scales: crate::strategy::pair_basis::FxScaleTriple,
+    fx_blocked_entries: u64,
 }
 
 impl<'a> ReplayRunner<'a> {
@@ -1661,6 +1696,10 @@ impl<'a> ReplayRunner<'a> {
             track02_hybrid_hedge_plans: 0,
             track02_carry_holds: 0,
             track02_carry_urgent_flattens: 0,
+            last_valid_fx_scales: None,
+            current_eval_fx_scales: crate::strategy::pair_basis::FxScaleTriple::PARITY,
+            current_valuation_fx_scales: crate::strategy::pair_basis::FxScaleTriple::PARITY,
+            fx_blocked_entries: 0,
         })
     }
 
@@ -1730,6 +1769,10 @@ impl<'a> ReplayRunner<'a> {
             PairedLeg::Hedge => &frame.hedge,
         };
         let (step_size, fee_bps, _) = self.leg_params(leg);
+        let settle_scale = match leg {
+            PairedLeg::Primary => self.primary_fill_settle_scale(frame, is_buy),
+            PairedLeg::Hedge => Decimal::ONE,
+        };
         let (leg_pos, leg_cost) = match leg {
             PairedLeg::Primary => (&mut self.inv_primary, &mut self.primary_cost),
             PairedLeg::Hedge => (&mut self.inv_hedge, &mut self.hedge_cost),
@@ -1745,6 +1788,7 @@ impl<'a> ReplayRunner<'a> {
                 qty,
                 limit_price,
                 reduce_only,
+                settle_scale,
             },
             leg_pos,
             leg_cost,
@@ -1961,6 +2005,7 @@ impl<'a> ReplayRunner<'a> {
     }
 
     fn process_adl_shock(&mut self, frame: &BasisReplayFrame, idx: usize) -> Result<()> {
+        let primary_settle_scale = self.primary_mtm_scale();
         if apply_adl_shock_on_legs(
             frame,
             idx,
@@ -1972,6 +2017,7 @@ impl<'a> ReplayRunner<'a> {
                 inv_hedge: &mut self.inv_hedge,
                 hedge_cost: &mut self.hedge_cost,
                 ledger: &mut self.ledger,
+                primary_settle_scale,
             },
         )? {
             self.needs_reconcile = true;
@@ -2369,6 +2415,7 @@ impl<'a> ReplayRunner<'a> {
         now_ms: u64,
         visible_p: &NormalizedLegBook,
         visible_h: &NormalizedLegBook,
+        fx_blocked: bool,
     ) {
         let cancel_delay = self.cfg.execution_latency.cancel_delay_ms;
         if cancel_delay == 0
@@ -2377,26 +2424,29 @@ impl<'a> ReplayRunner<'a> {
         {
             return;
         }
-        let Ok(pb) = visible_p.bid_px.to_f64().context("pb") else {
-            return;
-        };
-        let Ok(pa) = visible_p.ask_px.to_f64().context("pa") else {
-            return;
-        };
-        let Ok(hb) = visible_h.bid_px.to_f64().context("hb") else {
-            return;
-        };
-        let Ok(ha) = visible_h.ask_px.to_f64().context("ha") else {
-            return;
-        };
-        if pa <= 0.0 || ha <= 0.0 {
-            return;
-        }
-        let req_bp = self.engine.config().entry_bp + self.engine.config().total_roundtrip_fee_bps();
-        let edge_pos_bp = (hb / pa - 1.0) * 1e4;
-        let edge_neg_bp = (pb / ha - 1.0) * 1e4;
-        if edge_pos_bp >= req_bp || edge_neg_bp >= req_bp {
-            return;
+        if !fx_blocked {
+            let Ok(pb) = visible_p.bid_px.to_f64().context("pb") else {
+                return;
+            };
+            let Ok(pa) = visible_p.ask_px.to_f64().context("pa") else {
+                return;
+            };
+            let Ok(hb) = visible_h.bid_px.to_f64().context("hb") else {
+                return;
+            };
+            let Ok(ha) = visible_h.ask_px.to_f64().context("ha") else {
+                return;
+            };
+            if pa <= 0.0 || ha <= 0.0 {
+                return;
+            }
+            let req_bp =
+                self.engine.config().entry_bp + self.engine.config().total_roundtrip_fee_bps();
+            let edge_pos_bp = (hb / pa - 1.0) * 1e4;
+            let edge_neg_bp = (pb / ha - 1.0) * 1e4;
+            if edge_pos_bp >= req_bp || edge_neg_bp >= req_bp {
+                return;
+            }
         }
 
         let drained = std::mem::take(&mut self.pending_legs);
@@ -2491,6 +2541,15 @@ impl<'a> ReplayRunner<'a> {
             }
         } else {
             (primary_limit_px, hedge_limit_px)
+        };
+        let Some(primary_limit_px) = self.unscale_primary_action_limit(
+            &frame.primary,
+            direction_primary_buy,
+            primary_limit_px,
+            true,
+        ) else {
+            self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+            return Ok(());
         };
 
         self.exit_cycle = ActiveExitCycle {
@@ -2631,6 +2690,11 @@ impl<'a> ReplayRunner<'a> {
                                 ),
                             )
                         {
+                            let p_settle =
+                                self.primary_fill_settle_scale(frame, direction_primary_buy);
+                            let p_exec_px = p_vwap
+                                .checked_mul(p_settle)
+                                .context("primary exit settlement FX overflow")?;
                             fill_leg_at_touch(
                                 &mut self.inv_primary,
                                 &mut self.primary_cost,
@@ -2638,7 +2702,7 @@ impl<'a> ReplayRunner<'a> {
                                 LegTouchFill {
                                     is_buy: direction_primary_buy,
                                     qty: close_q,
-                                    exec_px: p_vwap,
+                                    exec_px: p_exec_px,
                                     fee_bps: self.cfg.primary_taker_fee_bps,
                                     count_traded_notional: true,
                                 },
@@ -2825,8 +2889,13 @@ impl<'a> ReplayRunner<'a> {
                 .to_f64()
                 .unwrap_or(f64::MAX)
                 * pm.max(hm);
-            let inflight_usd =
-                pending_cancel_notional_usd(&self.pending_cancels, &self.pending_legs, pm, hm);
+            let inflight_usd = pending_cancel_notional_usd(
+                &self.pending_cancels,
+                &self.pending_legs,
+                pm,
+                hm,
+                self.primary_mtm_scale().to_f64().unwrap_or(1.0),
+            );
             if unclosed_residual_usd + inflight_usd + candidate_usd > cap {
                 self.residual_reserve_blocked_entries += 1;
                 self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
@@ -2857,6 +2926,16 @@ impl<'a> ReplayRunner<'a> {
                 return Ok(false);
             }
         }
+
+        let Some(primary_limit_px) = self.unscale_primary_action_limit(
+            &frame.primary,
+            direction_primary_buy,
+            primary_limit_px,
+            false,
+        ) else {
+            self.reconcile_if_idle(vis_p_rx_ms, vis_h_rx_ms, now_ms);
+            return Ok(false);
+        };
 
         let budget_allowed = now_ms >= self.synthetic_rate_limit_until_ms[0]
             && now_ms >= self.synthetic_rate_limit_until_ms[1]
@@ -3023,6 +3102,11 @@ impl<'a> ReplayRunner<'a> {
                                 ),
                             )
                         {
+                            let p_settle =
+                                self.primary_fill_settle_scale(frame, direction_primary_buy);
+                            let p_exec_px = p_vwap
+                                .checked_mul(p_settle)
+                                .context("primary entry settlement FX overflow")?;
                             let p_fees_before = self.ledger.fees_usd;
                             fill_leg_at_touch(
                                 &mut self.inv_primary,
@@ -3031,7 +3115,7 @@ impl<'a> ReplayRunner<'a> {
                                 LegTouchFill {
                                     is_buy: direction_primary_buy,
                                     qty: fill_q,
-                                    exec_px: p_vwap,
+                                    exec_px: p_exec_px,
                                     fee_bps: self.cfg.primary_taker_fee_bps,
                                     count_traded_notional: true,
                                 },
@@ -3273,38 +3357,38 @@ impl<'a> ReplaySession<'a> {
     /// Filled gross notional plus worst-case in-flight entry and un-acked cancel-entry notional.
     #[inline]
     fn current_reserved_gross_notional_usd(&self) -> f64 {
+        let p_scale = self.runner.primary_mtm_scale().to_f64().unwrap_or(1.0);
+        let scale_px = |leg: PairedLeg, limit: Decimal| {
+            limit.to_f64().map_or(
+                match leg {
+                    PairedLeg::Primary => self.last_pm,
+                    PairedLeg::Hedge => self.last_hm,
+                },
+                |raw| match leg {
+                    PairedLeg::Primary => raw * p_scale,
+                    PairedLeg::Hedge => raw,
+                },
+            )
+        };
         let mut total = self.current_gross_notional_usd();
         for pend in &self.runner.pending_legs {
             if !pend.is_entry {
                 continue;
             }
             let q = pend.qty.to_f64().unwrap_or(0.0);
-            let px = pend.limit_price.to_f64().unwrap_or(match pend.leg {
-                PairedLeg::Primary => self.last_pm,
-                PairedLeg::Hedge => self.last_hm,
-            });
-            total += q * px;
+            total += q * scale_px(pend.leg, pend.limit_price);
             if !pend.is_sequential_leg2
                 && let Some(tpl2) = self.runner.seq_pending_leg2
                 && tpl2.is_entry
             {
-                let px2 = tpl2.limit_price.to_f64().unwrap_or(match tpl2.leg {
-                    PairedLeg::Primary => self.last_pm,
-                    PairedLeg::Hedge => self.last_hm,
-                });
-                total += q * px2;
+                total += q * scale_px(tpl2.leg, tpl2.limit_price);
             }
         }
         for pc in &self.runner.pending_cancels {
             if !pc.was_entry {
                 continue;
             }
-            let q = pc.qty.to_f64().unwrap_or(0.0);
-            let px = pc.limit_price.to_f64().unwrap_or(match pc.leg {
-                PairedLeg::Primary => self.last_pm,
-                PairedLeg::Hedge => self.last_hm,
-            });
-            total += q * px;
+            total += pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price);
         }
         total
     }
@@ -3313,6 +3397,19 @@ impl<'a> ReplaySession<'a> {
     /// plus worst-case in-flight entry and un-acked cancel-entry notional (MTM-drift-invariant).
     #[inline]
     fn current_entry_reserved_gross_notional_usd(&self) -> f64 {
+        let p_scale = self.runner.primary_mtm_scale().to_f64().unwrap_or(1.0);
+        let scale_px = |leg: PairedLeg, limit: Decimal| {
+            limit.to_f64().map_or(
+                match leg {
+                    PairedLeg::Primary => self.last_pm,
+                    PairedLeg::Hedge => self.last_hm,
+                },
+                |raw| match leg {
+                    PairedLeg::Primary => raw * p_scale,
+                    PairedLeg::Hedge => raw,
+                },
+            )
+        };
         let mut total = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0)
             * self.runner.primary_cost.to_f64().unwrap_or(0.0)
             + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0)
@@ -3322,32 +3419,19 @@ impl<'a> ReplaySession<'a> {
                 continue;
             }
             let q = pend.qty.to_f64().unwrap_or(0.0);
-            let px = pend.limit_price.to_f64().unwrap_or(match pend.leg {
-                PairedLeg::Primary => self.last_pm,
-                PairedLeg::Hedge => self.last_hm,
-            });
-            total += q * px;
+            total += q * scale_px(pend.leg, pend.limit_price);
             if !pend.is_sequential_leg2
                 && let Some(tpl2) = self.runner.seq_pending_leg2
                 && tpl2.is_entry
             {
-                let px2 = tpl2.limit_price.to_f64().unwrap_or(match tpl2.leg {
-                    PairedLeg::Primary => self.last_pm,
-                    PairedLeg::Hedge => self.last_hm,
-                });
-                total += q * px2;
+                total += q * scale_px(tpl2.leg, tpl2.limit_price);
             }
         }
         for pc in &self.runner.pending_cancels {
             if !pc.was_entry {
                 continue;
             }
-            let q = pc.qty.to_f64().unwrap_or(0.0);
-            let px = pc.limit_price.to_f64().unwrap_or(match pc.leg {
-                PairedLeg::Primary => self.last_pm,
-                PairedLeg::Hedge => self.last_hm,
-            });
-            total += q * px;
+            total += pc.qty.to_f64().unwrap_or(0.0) * scale_px(pc.leg, pc.limit_price);
         }
         total
     }
@@ -3410,12 +3494,13 @@ impl<'a> ReplaySession<'a> {
             "frame {idx}: primary and hedge books must have positive non-crossed top prices"
         );
 
-        let pm = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1))
-            .to_f64()
-            .context("primary mid overflow")?;
-        let hm = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1))
-            .to_f64()
-            .context("hedge mid overflow")?;
+        let mut fx_res = self.runner.observe_frame_fx(frame);
+        let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px)
+            * Decimal::new(5, 1)
+            * self.runner.primary_mtm_scale();
+        let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
+        let pm = p_mid_dec.to_f64().context("primary mid overflow")?;
+        let hm = h_mid_dec.to_f64().context("hedge mid overflow")?;
 
         let fed_p = self
             .runner
@@ -3435,20 +3520,22 @@ impl<'a> ReplaySession<'a> {
         self.runner.process_orphan_unwind(frame)?;
 
         if let (Some(vp), Some(vh)) = (&fed_p, &fed_h) {
-            self.runner
-                .maybe_cancel_stale_inflight_entry(now_ms, vp, vh);
+            let mut cancel_fx = fx_res;
+            let eval_vp = replay_fx::scale_replay_primary_book(vp, &mut cancel_fx);
+            self.runner.maybe_cancel_stale_inflight_entry(
+                now_ms,
+                &eval_vp,
+                vh,
+                cancel_fx.entry_block_reason.is_some(),
+            );
         }
 
         let gross_ntl = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.peak_gross_notional_usd = self.peak_gross_notional_usd.max(gross_ntl);
 
-        let mtm_unrealized_p = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1)
-            - self.runner.primary_cost)
-            * self.runner.inv_primary;
-        let mtm_unrealized_h = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1)
-            - self.runner.hedge_cost)
-            * self.runner.inv_hedge;
+        let mtm_unrealized_p = (p_mid_dec - self.runner.primary_cost) * self.runner.inv_primary;
+        let mtm_unrealized_h = (h_mid_dec - self.runner.hedge_cost) * self.runner.inv_hedge;
         let eq_delta = self.runner.ledger.realized_pnl_usd - self.runner.ledger.fees_usd
             + mtm_unrealized_p.to_f64().unwrap_or(0.0)
             + mtm_unrealized_h.to_f64().unwrap_or(0.0);
@@ -3518,10 +3605,11 @@ impl<'a> ReplaySession<'a> {
             }
 
             let prev_oracle_blocks = self.runner.engine.counters.oracle_blocked_entries;
+            let eval_p = self.runner.eval_primary_book(&vis_p, &mut fx_res);
             let action = self.runner.engine.on_books_with_context(
                 crate::strategy::basis_core::BasisCoreBooksInput {
                     now_ms,
-                    primary: &vis_p,
+                    primary: &eval_p,
                     hedge: &vis_h,
                     daily_loss: &self.runner.daily_loss,
                     primary_lease_ok: frame.primary_lease_ok,
@@ -3533,6 +3621,9 @@ impl<'a> ReplaySession<'a> {
                     reference_oracles: None,
                     hedge_rtt_ms: frame.hedge_rtt_ms,
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
+                    entry_block_reason: fx_res.entry_block_reason,
+                    corrupt_fx_fallback: fx_res.corrupt_fx_fallback,
+                    block_voluntary_exit: fx_res.block_voluntary_exit,
                     ..BasisMarketContext::default()
                 },
             );
@@ -3550,7 +3641,7 @@ impl<'a> ReplaySession<'a> {
                     self.runner.inv_primary,
                     self.runner.inv_hedge,
                     frame.funding_clock,
-                    &vis_p,
+                    &eval_p,
                     &vis_h,
                     now_ms,
                     self.runner.position_opened_ms,
@@ -3571,7 +3662,11 @@ impl<'a> ReplaySession<'a> {
             };
 
             match action {
-                BasisCoreAction::Hold { .. } => {}
+                BasisCoreAction::Hold { reason } => {
+                    if reason == "cross_stablecoin_fx_blocked" {
+                        self.runner.fx_blocked_entries += 1;
+                    }
+                }
                 BasisCoreAction::HaltAndFlatten { .. } => {
                     self.runner.adl_halt_count += 1;
                     let halt_slip = self.cfg.core.slippage_bps.max(
@@ -3602,41 +3697,50 @@ impl<'a> ReplaySession<'a> {
                     limit_price,
                     reduce_only,
                 } => {
-                    if !reduce_only {
-                        self.runner.non_reduce_only_residual_orders += 1;
-                    }
-                    record_replay_leg_dispatch(self.runner.primary_budget.as_ref(), now_ms);
-                    self.runner.last_cancel_or_order_ms = Some(now_ms);
-                    let delay = self.runner.effective_order_delay_ms(PairedLeg::Primary);
-                    if delay == 0 {
-                        let (filled, _, _) = self.runner.execute_leg_on_frame(
-                            PairedLeg::Primary,
-                            frame,
-                            is_buy,
-                            qty,
-                            limit_price,
-                            reduce_only,
-                        )?;
-                        if filled > Decimal::ZERO && reduce_only {
-                            self.runner.primary_adl_reduce_only_fills += 1;
+                    if let Some(limit_price) = self.runner.unscale_primary_action_limit(
+                        &frame.primary,
+                        is_buy,
+                        limit_price,
+                        reduce_only,
+                    ) {
+                        if !reduce_only {
+                            self.runner.non_reduce_only_residual_orders += 1;
                         }
-                        self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
+                        record_replay_leg_dispatch(self.runner.primary_budget.as_ref(), now_ms);
+                        self.runner.last_cancel_or_order_ms = Some(now_ms);
+                        let delay = self.runner.effective_order_delay_ms(PairedLeg::Primary);
+                        if delay == 0 {
+                            let (filled, _, _) = self.runner.execute_leg_on_frame(
+                                PairedLeg::Primary,
+                                frame,
+                                is_buy,
+                                qty,
+                                limit_price,
+                                reduce_only,
+                            )?;
+                            if filled > Decimal::ZERO && reduce_only {
+                                self.runner.primary_adl_reduce_only_fills += 1;
+                            }
+                            self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
+                        } else {
+                            self.runner.pending_legs.push(PendingLegExecution {
+                                leg: PairedLeg::Primary,
+                                exec_at_ms: now_ms.saturating_add(delay),
+                                is_buy,
+                                qty,
+                                limit_price,
+                                reduce_only,
+                                is_entry: false,
+                                is_exit: false,
+                                is_primary_adl_ro: reduce_only,
+                                is_hedge_residual: false,
+                                is_orphan_unwind: false,
+                                is_sequential_leg2: false,
+                                is_drain_flatten: false,
+                            });
+                        }
                     } else {
-                        self.runner.pending_legs.push(PendingLegExecution {
-                            leg: PairedLeg::Primary,
-                            exec_at_ms: now_ms.saturating_add(delay),
-                            is_buy,
-                            qty,
-                            limit_price,
-                            reduce_only,
-                            is_entry: false,
-                            is_exit: false,
-                            is_primary_adl_ro: reduce_only,
-                            is_hedge_residual: false,
-                            is_orphan_unwind: false,
-                            is_sequential_leg2: false,
-                            is_drain_flatten: false,
-                        });
+                        self.runner.reconcile_if_idle(vis_p_rx, vis_h_rx, now_ms);
                     }
                 }
                 BasisCoreAction::EmergencyReduceHedge {
@@ -3708,7 +3812,7 @@ impl<'a> ReplaySession<'a> {
                             vis_p_rx_ms: vis_p_rx,
                             vis_h_rx_ms: vis_h_rx,
                             funding_clock: frame.funding_clock,
-                            vis_p: &vis_p,
+                            vis_p: &eval_p,
                             vis_h: &vis_h,
                         },
                     )?;
@@ -3737,7 +3841,7 @@ impl<'a> ReplaySession<'a> {
                             req_edge_bp,
                             vis_p_rx_ms: vis_p_rx,
                             vis_h_rx_ms: vis_h_rx,
-                            vis_p: &vis_p,
+                            vis_p: &eval_p,
                             vis_h: &vis_h,
                         },
                         portfolio_entry_allow,
@@ -3758,12 +3862,8 @@ impl<'a> ReplaySession<'a> {
         let post_gross_ntl = self.runner.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.runner.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.peak_gross_notional_usd = self.peak_gross_notional_usd.max(post_gross_ntl);
-        let post_mtm_p = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1)
-            - self.runner.primary_cost)
-            * self.runner.inv_primary;
-        let post_mtm_h = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1)
-            - self.runner.hedge_cost)
-            * self.runner.inv_hedge;
+        let post_mtm_p = (p_mid_dec - self.runner.primary_cost) * self.runner.inv_primary;
+        let post_mtm_h = (h_mid_dec - self.runner.hedge_cost) * self.runner.inv_hedge;
         self.last_pm = pm;
         self.last_hm = hm;
         self.last_mid_eq_delta_usd = self.runner.ledger.realized_pnl_usd
@@ -3834,6 +3934,8 @@ impl<'a> ReplaySession<'a> {
                     && self.runner.inv_primary.is_zero()
                     && self.runner.inv_hedge.is_zero(),
             ),
+            fx_blocked_entries: self.runner.fx_blocked_entries,
+            primary_terminal_fx: self.runner.current_valuation_fx_scales,
         })?;
         Ok((report, portfolio_blocked))
     }
@@ -3886,6 +3988,8 @@ struct FinalizeReportInput<'a> {
     track02_carry_urgent_flattens: u64,
     funding_attribution: Option<FundingTimelineAttribution>,
     funding_evidence_complete: Option<bool>,
+    fx_blocked_entries: u64,
+    primary_terminal_fx: crate::strategy::pair_basis::FxScaleTriple,
 }
 
 fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplayReport> {
@@ -3930,11 +4034,18 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
             .map(|d| d.materialized_book(leg, raw_book, false))
             .unwrap_or_else(|| raw_book.clone());
         let inv_abs = inv.abs();
-        let (close_px, avail_sz, close_sign) = if inv > Decimal::ZERO {
+        let (raw_close_px, avail_sz, close_sign) = if inv > Decimal::ZERO {
             (eff_book.bid_px, eff_book.bid_sz, Decimal::ONE)
         } else {
             (eff_book.ask_px, eff_book.ask_sz, -Decimal::ONE)
         };
+        let close_scale = if leg == PairedLeg::Primary {
+            inp.primary_terminal_fx
+                .for_primary_side(inv < Decimal::ZERO)
+        } else {
+            Decimal::ONE
+        };
+        let close_px = raw_close_px * close_scale;
         let closable = avail_sz + inp.dust >= inv_abs;
         let gross = (inv_abs * (close_px - avg_cost) * close_sign)
             .to_f64()
@@ -4015,6 +4126,7 @@ fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<BasisReplay
         track02_carry_urgent_flattens: inp.track02_carry_urgent_flattens,
         funding_attribution: inp.funding_attribution,
         funding_evidence_complete: inp.funding_evidence_complete,
+        fx_blocked_entries: inp.fx_blocked_entries,
     })
 }
 
@@ -4030,121 +4142,6 @@ pub fn run_continuous_basis_replay(
         let _ = session.step_frame(frame, None)?;
     }
     Ok(session.finalize()?.0)
-}
-
-fn perp_book_to_leg_book(
-    now_ms: u64,
-    book: &crate::strategy::relative_value::Book,
-    base_per_contract: Decimal,
-) -> Option<NormalizedLegBook> {
-    let receipt_ms = book.receipt_ms.unwrap_or(book.timestamp_ms);
-    if !book.tradable
-        || book.timestamp_ms == 0
-        || !(book.timestamp_ms..=now_ms).contains(&receipt_ms)
-    {
-        return None;
-    }
-    let mut bids = Vec::with_capacity(book.bids.len());
-    for lvl in &book.bids {
-        let sz = lvl.contracts * base_per_contract;
-        if lvl.price > Decimal::ZERO && sz > Decimal::ZERO {
-            bids.push((lvl.price, sz));
-        }
-    }
-    let mut asks = Vec::with_capacity(book.asks.len());
-    for lvl in &book.asks {
-        let sz = lvl.contracts * base_per_contract;
-        if lvl.price > Decimal::ZERO && sz > Decimal::ZERO {
-            asks.push((lvl.price, sz));
-        }
-    }
-    let (bid_px, bid_sz) = *bids.first()?;
-    let (ask_px, ask_sz) = *asks.first()?;
-    if ask_px <= bid_px {
-        return None;
-    }
-    Some(NormalizedLegBook {
-        source_ms: book.timestamp_ms,
-        receipt_ms,
-        bid_px,
-        bid_sz,
-        ask_px,
-        ask_sz,
-        bids,
-        asks,
-    })
-}
-
-#[derive(Clone, Copy)]
-struct PerpFrameConvertCfg {
-    primary_leg: usize,
-    primary_base_per_contract: Decimal,
-    hedge_base_per_contract: Decimal,
-    default_regime: SessionRegime,
-    use_dynamic_session_regime: bool,
-}
-
-fn perp_frame_to_basis_frame(
-    frame: &PerpFrame,
-    idx: usize,
-    cursor: &mut PerpFrameCursor,
-    cfg: PerpFrameConvertCfg,
-    leg_currencies: [&str; 2],
-) -> Result<Option<BasisReplayFrame>> {
-    let PerpFrameConvertCfg {
-        primary_leg,
-        primary_base_per_contract,
-        hedge_base_per_contract,
-        default_regime,
-        use_dynamic_session_regime,
-    } = cfg;
-    let hedge_leg = 1 - primary_leg;
-    if !cursor.observe(frame, idx, primary_leg, leg_currencies)? {
-        return Ok(None);
-    }
-    let Some(primary) = perp_book_to_leg_book(
-        frame.now_ms,
-        &frame.legs[primary_leg].book,
-        primary_base_per_contract,
-    ) else {
-        return Ok(None);
-    };
-    let Some(hedge) = perp_book_to_leg_book(
-        frame.now_ms,
-        &frame.legs[hedge_leg].book,
-        hedge_base_per_contract,
-    ) else {
-        return Ok(None);
-    };
-    let oracle_px = [
-        frame.reference,
-        frame.legs[hedge_leg].oracle,
-        frame.legs[primary_leg].oracle,
-    ]
-    .into_iter()
-    .find_map(|o| {
-        (o.timestamp_ms > 0 && o.timestamp_ms <= frame.now_ms && o.price > Decimal::ZERO)
-            .then_some(o.price)
-    });
-    let funding_clock = same_kernel_helpers::build_funding_clock_sample(frame, primary_leg);
-    let regime = if use_dynamic_session_regime {
-        crate::strategy::basis_core::session_regime_at(frame.now_ms)
-    } else {
-        default_regime
-    };
-    Ok(Some(BasisReplayFrame {
-        now_ms: frame.now_ms,
-        primary,
-        hedge,
-        reference_oracle_px: oracle_px,
-        regime,
-        primary_lease_ok: true,
-        adl_shock: None,
-        funding_clock,
-        hedge_rtt_ms: None,
-        realized_vol_bps_per_sqrt_s: None,
-        leg_settlements: cursor.take_settlements(),
-    }))
 }
 
 /// Convert compiled `PerpFrame` snapshots into paired `BasisReplayFrame`s for `BasisCoreEngine`.
@@ -4173,27 +4170,6 @@ pub fn basis_frames_from_perp_frames(
         PerpFrameCursor::new(0, u64::MAX),
         ["UNKNOWN"; 2],
     )
-}
-
-fn convert_perp_frames(
-    frames: &[PerpFrame],
-    conv_cfg: PerpFrameConvertCfg,
-    mut cursor: PerpFrameCursor,
-    currencies: [&str; 2],
-) -> Result<Vec<BasisReplayFrame>> {
-    let mut out = Vec::with_capacity(frames.len());
-    for (idx, frame) in frames.iter().enumerate() {
-        if let Some(bf) = perp_frame_to_basis_frame(frame, idx, &mut cursor, conv_cfg, currencies)?
-        {
-            out.push(bf);
-        }
-    }
-    cursor.require_delivered()?;
-    ensure!(
-        !out.is_empty(),
-        "no tradable paired basis frames converted from perp frames"
-    );
-    Ok(out)
 }
 
 fn load_basis_tape_inputs(
@@ -4514,13 +4490,14 @@ impl BasisTapeStream {
                     );
                     continue;
                 }
-                let perp_frame: PerpFrame = serde_json::from_str(trimmed).with_context(|| {
-                    format!(
-                        "parse PerpFrame on line {} of '{}'",
-                        *line_no,
-                        path.display()
-                    )
-                })?;
+                let (perp_frame, fx_quote) = replay_fx::parse_ndjson_perp_line(trimmed)
+                    .with_context(|| {
+                        format!(
+                            "parse PerpFrame on line {} of '{}'",
+                            *line_no,
+                            path.display()
+                        )
+                    })?;
                 let idx = *frame_idx;
                 *frame_idx += 1;
                 if let Some(bf) = perp_frame_to_basis_frame(
@@ -4535,6 +4512,7 @@ impl BasisTapeStream {
                         use_dynamic_session_regime: *use_dynamic_session_regime,
                     },
                     same_kernel_helpers::str_pair_refs(leg_settlement_currencies),
+                    fx_quote,
                 )? {
                     *yielded += 1;
                     return Ok(Some(bf));
@@ -4781,6 +4759,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         });
     }
 
@@ -4851,6 +4830,7 @@ pub fn run_basis_benchmark() -> Result<BasisBenchmarkReport> {
         execution_latency: Default::default(),
         track02_extensions: None,
         slow_band: None,
+        cross_stablecoin_fx: None,
     };
     let shielded_cfg = BasisReplayConfig {
         core: base_core,
@@ -5042,6 +5022,7 @@ struct AdlLegState<'a> {
     inv_hedge: &'a mut Decimal,
     hedge_cost: &'a mut Decimal,
     ledger: &'a mut ReplayCashLedger,
+    primary_settle_scale: Decimal,
 }
 
 fn apply_adl_shock_on_legs(
@@ -5059,18 +5040,20 @@ fn apply_adl_shock_on_legs(
         "frame {idx}: ADL cut_fraction must be in (0, 1]"
     );
     let frac = decimal_from_f64(shock.cut_fraction).context("non-finite ADL cut_fraction")?;
-    let (pos, cost, step, book) = match shock.leg {
+    let (pos, cost, step, book, scale) = match shock.leg {
         PairedLeg::Primary => (
             &mut *st.inv_primary,
             &mut *st.primary_cost,
             constraints.primary_step_size,
             &frame.primary,
+            st.primary_settle_scale,
         ),
         PairedLeg::Hedge => (
             &mut *st.inv_hedge,
             &mut *st.hedge_cost,
             constraints.hedge_step_size,
             &frame.hedge,
+            Decimal::ONE,
         ),
     };
     if pos.abs() > dust {
@@ -5083,7 +5066,7 @@ fn apply_adl_shock_on_legs(
                 LegTouchFill {
                     is_buy: *pos < Decimal::ZERO,
                     qty: cut,
-                    exec_px: (book.bid_px + book.ask_px) * Decimal::new(5, 1),
+                    exec_px: (book.bid_px + book.ask_px) * Decimal::new(5, 1) * scale,
                     fee_bps: 0.0,
                     count_traded_notional: false,
                 },
@@ -5161,6 +5144,12 @@ struct SameKernelStats {
     needs_reconcile: bool,
     resting_leg1: Vec<same_kernel_passive::RestingLeg1>,
     passive_leg1: Option<same_kernel_passive::PassiveLeg1Attribution>,
+    last_valid_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
+    current_eval_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
+    current_valuation_fx_scales: Option<crate::strategy::pair_basis::FxScaleTriple>,
+    current_fx_entry_blocked: bool,
+    current_fx_voluntary_exit_blocked: bool,
+    fx_blocked_entries: u64,
 }
 
 #[path = "basis_replay_decision_clock.rs"]
@@ -5362,6 +5351,7 @@ fn parity_frame(
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     })
 }
 
@@ -5427,6 +5417,7 @@ fn parity_base_config(start_ms: u64, end_ms: u64) -> BasisReplayConfig {
         },
         track02_extensions: None,
         slow_band: None,
+        cross_stablecoin_fx: None,
     }
 }
 
@@ -5624,6 +5615,7 @@ mod tests {
             execution_latency: Default::default(),
             track02_extensions: None,
             slow_band: None,
+            cross_stablecoin_fx: None,
         };
         let make_frame = |now_ms: u64, adl_shock: Option<AdlShockEvent>| BasisReplayFrame {
             now_ms,
@@ -5653,6 +5645,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
 
         // Gapped endpoints spanning 10h MUST report `is_full_10h_continuous == false`.
@@ -5719,6 +5712,7 @@ mod tests {
             execution_latency: Default::default(),
             track02_extensions: None,
             slow_band: None,
+            cross_stablecoin_fx: None,
         };
 
         // Strong >10 bp dislocation inside warmup window (now_ms < eval_start_ms) must NOT open.
@@ -5750,6 +5744,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         let rep = run_continuous_basis_replay(&cfg, &[warmup_frame]).unwrap();
         assert_eq!(rep.warmup_ticks, 1);
@@ -5797,6 +5792,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         assert!(run_continuous_basis_replay(&cfg, &[crossed]).is_err());
 
@@ -6021,6 +6017,7 @@ mod tests {
             execution_latency: Default::default(),
             track02_extensions: None,
             slow_band: None,
+            cross_stablecoin_fx: None,
         };
 
         // Entry frame (t=2_000): primary L1=100.00 (0.4), L2=100.05 (0.6, +14.99 bp >= 10 bp) => 1.0 VWAP = 100.03.
@@ -6087,6 +6084,7 @@ mod tests {
                 hedge_rtt_ms: None,
                 realized_vol_bps_per_sqrt_s: None,
                 leg_settlements: Default::default(),
+                fx_quote: None,
             },
             BasisReplayFrame {
                 now_ms: 3_000,
@@ -6100,6 +6098,7 @@ mod tests {
                 hedge_rtt_ms: None,
                 realized_vol_bps_per_sqrt_s: None,
                 leg_settlements: Default::default(),
+                fx_quote: None,
             },
         ];
 
@@ -6146,6 +6145,7 @@ mod tests {
             execution_latency: ReplayExecutionLatencyConfig::default(),
             track02_extensions: None,
             slow_band: None,
+            cross_stablecoin_fx: None,
         }
     }
 
@@ -6185,6 +6185,7 @@ mod tests {
             hedge_rtt_ms,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         }
     }
 
@@ -6415,6 +6416,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         let frames = vec![
             mk_thin(2_000, "1.0"),
@@ -6661,6 +6663,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         let mut h_unwind = h_partial;
         h_unwind.source_ms = 2_150;
@@ -6685,6 +6688,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         let mut cfg_partial = latency_test_base_config();
         cfg_partial.execution_latency.hedge_order_delay_ms = 20;
@@ -6739,6 +6743,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         let mut f_exit_miss = f_exit_start.clone();
         f_exit_miss.now_ms = 3_020;
@@ -6848,6 +6853,7 @@ mod tests {
             hedge_rtt_ms: None,
             realized_vol_bps_per_sqrt_s: None,
             leg_settlements: Default::default(),
+            fx_quote: None,
         };
         f2_adl.adl_shock = Some(AdlShockEvent {
             leg: PairedLeg::Hedge,

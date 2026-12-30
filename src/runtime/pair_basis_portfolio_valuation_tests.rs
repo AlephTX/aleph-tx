@@ -69,11 +69,11 @@ async fn cross_slot_valuation_refreshes_on_primary_book_error_and_enforces_portf
     }
 
     let cases = [
-        ("control", Scenario::Control, 41.0, 100.0, 100.0, false),
+        ("control", Scenario::Control, 31.0, 100.0, 100.0, false),
         (
             "stale_primary",
             Scenario::StalePrimary,
-            41.0,
+            31.0,
             100.0,
             100.0,
             false,
@@ -81,7 +81,7 @@ async fn cross_slot_valuation_refreshes_on_primary_book_error_and_enforces_portf
         (
             "missing_primary_portfolio_cap",
             Scenario::MissingPrimaryPortfolioCap,
-            41.0,
+            31.0,
             100.0,
             100.0,
             false,
@@ -90,7 +90,7 @@ async fn cross_slot_valuation_refreshes_on_primary_book_error_and_enforces_portf
             "missing_primary_primary_venue_cap",
             Scenario::MissingPrimaryPrimaryVenueCapOnly,
             100.0,
-            41.0,
+            31.0,
             200.0,
             false,
         ),
@@ -99,7 +99,7 @@ async fn cross_slot_valuation_refreshes_on_primary_book_error_and_enforces_portf
             Scenario::MissingPrimaryHedgeVenueCapOnly,
             100.0,
             200.0,
-            41.0,
+            31.0,
             false,
         ),
         (
@@ -523,7 +523,7 @@ async fn regressed_or_same_ms_lower_hedge_quote_never_undervalues_open_slot() {
 
         let rep = run_guarded_portfolio_loop_with_caps(
             label,
-            PortfolioRiskCaps::from_max_notional(38.0),
+            PortfolioRiskCaps::from_max_notional(29.0),
             vec![(c0, p0.clone(), h0.clone()), (c1, p1.clone(), h1.clone())],
             &opts,
             stop,

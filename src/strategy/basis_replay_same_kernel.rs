@@ -156,6 +156,7 @@ impl<'a> SameKernelSession<'a> {
             return self.arrive_passive_leg1(frame, order);
         }
         let now_ms = frame.now_ms;
+        let settle_scale = self.order_settle_scale(order.leg, frame, order.is_buy);
         let (filled, avg_px, fee_usd, realized_usd, remaining_qty, fill_venue_ms) = {
             let (paired, raw_book, step_size, fee_bps, leg_pos, leg_cost, gw, market_id) =
                 match order.leg {
@@ -200,6 +201,7 @@ impl<'a> SameKernelSession<'a> {
                         qty: order.qty,
                         limit_price: order.limit_price,
                         reduce_only: order.reduce_only,
+                        settle_scale,
                     },
                     leg_pos,
                     leg_cost,
@@ -245,7 +247,7 @@ impl<'a> SameKernelSession<'a> {
         {
             self.record_ioc_entry_fill(&order, fill_venue_ms, now_ms, filled, avg_px, fee_usd);
         }
-        let vis_primary = self.last_visible_primary.as_ref().unwrap_or(&frame.primary);
+        let vis_primary = self.eval_last_visible_primary_for_terminal(frame);
         let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);
         let term_inp = SequentialLegTerminalInput {
             now_ms,
@@ -256,7 +258,7 @@ impl<'a> SameKernelSession<'a> {
             avg_fill_px: avg_px,
             fee_usd,
             status_label: status,
-            entropy_book: vis_primary,
+            entropy_book: &vis_primary,
             lighter_book: vis_hedge,
             daily_loss: &self.daily_loss,
         };
@@ -355,6 +357,8 @@ impl<'a> SameKernelSession<'a> {
                         self.st.rate_limit_already_blocked_tick = true;
                     } else if reason == "portfolio_notional_blocked" {
                         self.st.portfolio_notional_blocked_entries += 1;
+                    } else if reason == "cross_stablecoin_fx_blocked" {
+                        self.st.fx_blocked_entries += 1;
                     }
                     break;
                 }
@@ -530,12 +534,13 @@ impl<'a> SameKernelSession<'a> {
                 && frame.hedge.ask_px > frame.hedge.bid_px,
             "frame {idx}: invalid top prices"
         );
-        let pm = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1))
-            .to_f64()
-            .context("primary mid overflow")?;
-        let hm = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1))
-            .to_f64()
-            .context("hedge mid overflow")?;
+        let mut fx_res = self.observe_frame_fx(frame);
+        let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px)
+            * Decimal::new(5, 1)
+            * self.primary_mtm_scale();
+        let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
+        let pm = p_mid_dec.to_f64().context("primary mid overflow")?;
+        let hm = h_mid_dec.to_f64().context("hedge mid overflow")?;
         // Settle funding strictly on pre-action inventory at each settlement timestamp before fills.
         self.funding_tracker.on_frame_pre_action(
             now_ms,
@@ -567,6 +572,7 @@ impl<'a> SameKernelSession<'a> {
             );
             self.last_visible_hedge = Some(v);
         }
+        let adl_p_scale = self.primary_mtm_scale();
         if apply_adl_shock_on_legs(
             frame,
             idx,
@@ -578,6 +584,7 @@ impl<'a> SameKernelSession<'a> {
                 inv_hedge: &mut self.inv_hedge,
                 hedge_cost: &mut self.hedge_cost,
                 ledger: &mut self.ledger,
+                primary_settle_scale: adl_p_scale,
             },
         )? {
             self.st.needs_reconcile = true;
@@ -607,12 +614,8 @@ impl<'a> SameKernelSession<'a> {
         let gross_ntl = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.st.peak_gross_notional_usd = self.st.peak_gross_notional_usd.max(gross_ntl);
-        let mtm_p = ((frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1)
-            - self.primary_cost)
-            * self.inv_primary;
-        let mtm_h = ((frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1)
-            - self.hedge_cost)
-            * self.inv_hedge;
+        let mtm_p = (p_mid_dec - self.primary_cost) * self.inv_primary;
+        let mtm_h = (h_mid_dec - self.hedge_cost) * self.inv_hedge;
         let equity_usd = self.cfg.initial_capital_usd + self.ledger.realized_pnl_usd
             - self.ledger.fees_usd
             + self.funding_tracker.realized_funding_net_usd()
@@ -702,11 +705,12 @@ impl<'a> SameKernelSession<'a> {
             let (decision_oracle_px, decision_funding_clock) = self
                 .decision_feed_override
                 .unwrap_or((frame.reference_oracle_px, frame.funding_clock));
+            let eval_p = self.eval_primary_book(&vis_p, &mut fx_res);
             let act = self.engine.on_books_with_portfolio_gate(
                 SequentialBooksInput {
                     now_ms,
                     mono_ns: self.clock.now_monotonic_ns().0,
-                    entropy_book: &vis_p,
+                    entropy_book: &eval_p,
                     lighter_book: &vis_h,
                     daily_loss: &self.daily_loss,
                     reference_oracle_px: decision_oracle_px,
@@ -717,6 +721,9 @@ impl<'a> SameKernelSession<'a> {
                     realized_vol_bps_per_sqrt_s: frame.realized_vol_bps_per_sqrt_s,
                     session_regime_override: (!self.cfg.use_dynamic_session_regime)
                         .then_some(frame.regime),
+                    entry_block_reason: fx_res.entry_block_reason,
+                    corrupt_fx_fallback: fx_res.corrupt_fx_fallback,
+                    block_voluntary_exit: fx_res.block_voluntary_exit,
                     ..BasisMarketContext::default()
                 },
                 gate,
@@ -757,8 +764,6 @@ impl<'a> SameKernelSession<'a> {
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;
         self.st.peak_gross_notional_usd = self.st.peak_gross_notional_usd.max(post_ntl);
         self.observe_cycle_notional(post_ntl);
-        let p_mid_dec = (frame.primary.bid_px + frame.primary.ask_px) * Decimal::new(5, 1);
-        let h_mid_dec = (frame.hedge.bid_px + frame.hedge.ask_px) * Decimal::new(5, 1);
         self.last_pm = pm;
         self.last_hm = hm;
         self.funding_tracker

@@ -56,6 +56,7 @@ fn frame(
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 
@@ -117,6 +118,7 @@ fn base_cfg(window: ReplayWindowSpec) -> BasisReplayConfig {
         },
         track02_extensions: None,
         slow_band: None,
+        cross_stablecoin_fx: None,
     }
 }
 

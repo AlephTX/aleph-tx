@@ -35,6 +35,7 @@ pub(super) fn mk_frame(
         hedge_rtt_ms: None,
         realized_vol_bps_per_sqrt_s: None,
         leg_settlements: Default::default(),
+        fx_quote: None,
     }
 }
 
@@ -100,6 +101,7 @@ pub(super) fn base_same_kernel_cfg(start_ms: u64, end_ms: u64) -> BasisReplayCon
         },
         track02_extensions: None,
         slow_band: None,
+        cross_stablecoin_fx: None,
     }
 }
 
@@ -784,16 +786,14 @@ fn track02_sequential_ioc_single_shot_parity_and_mixed_portfolio_rejection() {
     });
     let m_path = dir.join("mixed.json");
     std::fs::write(&m_path, serde_json::to_string(&mixed_manifest).unwrap()).unwrap();
-
     let err = run_portfolio_basis_manifest_file(&m_path)
         .unwrap_err()
         .to_string();
     assert!(
         err.contains("mixed execution_mode portfolio manifests"),
-        "default entry must reject mixed modes cleanly: {err}"
+        "{err}"
     );
-    let leg_rep = run_portfolio_basis_manifest_file_legacy(&m_path)
-        .expect("--legacy-replay explicit opt-in must still run");
+    let leg_rep = run_portfolio_basis_manifest_file_legacy(&m_path).unwrap();
     assert_eq!(leg_rep.symbol_count, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

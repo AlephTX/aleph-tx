@@ -103,6 +103,7 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) total_capital_usd: f64,
     pub(super) allocator_state: &'a Option<PortfolioAllocatorState>,
     pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
+    pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
 }
 
@@ -166,6 +167,13 @@ pub(super) fn evaluate_portfolio_entry_gate(
             let Some(comp_state) = ctx.competitor_states.get(i).copied().flatten() else {
                 continue;
             };
+            let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
+                &ctx.configs[i],
+                ctx.observed_fx.get(i).copied().flatten(),
+                ctx.frame.now_ms,
+            ) else {
+                continue;
+            };
             let Some(score) = portfolio_ranking::score_visible_replay_competitor_with_state(
                 &ctx.configs[i],
                 ctx.frame.now_ms,
@@ -174,7 +182,7 @@ pub(super) fn evaluate_portfolio_entry_gate(
                 ctx.sym_reserved_gross[i],
                 port_rem_one_side,
                 comp_state,
-                None,
+                sibling_fx,
             ) else {
                 continue;
             };
@@ -517,6 +525,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     }
 
     fn reserved_pending_entry_notional_usd(&self) -> f64 {
+        let p_scale = self.primary_mtm_scale().to_f64().unwrap_or(1.0);
         let mut total = 0.0;
         for ord in &self.pending_orders {
             let is_entry = matches!(
@@ -528,10 +537,16 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 continue;
             }
             let q = ord.qty.to_f64().unwrap_or(0.0);
-            let px = ord.limit_price.to_f64().unwrap_or(match ord.leg {
-                SequentialLeg::Entropy => self.last_pm,
-                SequentialLeg::Lighter => self.last_hm,
-            });
+            let px = ord.limit_price.to_f64().map_or(
+                match ord.leg {
+                    SequentialLeg::Entropy => self.last_pm,
+                    SequentialLeg::Lighter => self.last_hm,
+                },
+                |raw| match ord.leg {
+                    SequentialLeg::Entropy => raw * p_scale,
+                    SequentialLeg::Lighter => raw,
+                },
+            );
             total += q * px;
             if matches!(ord.kind, SameKernelOrderKind::Leg1 { is_entry: true })
                 && let SequentialState::Leg1InFlight(pend) = self.engine.state()
@@ -549,10 +564,16 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 continue;
             }
             let q = pc.qty.to_f64().unwrap_or(0.0);
-            let px = pc.limit_price.to_f64().unwrap_or(match pc.leg {
-                PairedLeg::Primary => self.last_pm,
-                PairedLeg::Hedge => self.last_hm,
-            });
+            let px = pc.limit_price.to_f64().map_or(
+                match pc.leg {
+                    PairedLeg::Primary => self.last_pm,
+                    PairedLeg::Hedge => self.last_hm,
+                },
+                |raw| match pc.leg {
+                    PairedLeg::Primary => raw * p_scale,
+                    PairedLeg::Hedge => raw,
+                },
+            );
             total += q * px;
         }
         total
@@ -658,6 +679,11 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             funding_attribution: self
                 .funding_tracker
                 .finalize(self.ledger.realized_pnl_usd - self.ledger.fees_usd),
+            fx_blocked_entries: self.st.fx_blocked_entries,
+            primary_terminal_fx: self
+                .st
+                .current_valuation_fx_scales
+                .unwrap_or(crate::strategy::pair_basis::FxScaleTriple::PARITY),
         })?;
         rep.episode_ledger = self.finalize_episode_ledger(terminal_drain_verified);
         rep.cycle_ledger = self.finalize_cycle_ledger(terminal_drain_verified);

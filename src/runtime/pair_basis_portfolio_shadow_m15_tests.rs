@@ -32,13 +32,15 @@ fn mk_book(ts: u64, bid: &str, ask: &str, sz: &str) -> NormalizedLegBook {
     }
 }
 
-fn mk_slot(
+#[allow(clippy::too_many_arguments)]
+fn mk_slot_with_min(
     pair_id: &str,
     p_venue: VenueKind,
     p_mkt: &str,
     h_venue: VenueKind,
     h_mkt: &str,
     clip_usd: f64,
+    min_notional_usd: f64,
     today: i32,
 ) -> (
     PairBasisCoordinator<SimVenuePort, SimVenuePort>,
@@ -48,13 +50,13 @@ fn mk_slot(
     let mut primary = test_spec(p_venue, p_mkt);
     primary.step_size = dec("0.01");
     primary.min_order_size = dec("0.01");
-    primary.min_order_notional_usd = 5.0;
+    primary.min_order_notional_usd = min_notional_usd;
     primary.settlement_currency = Some("USDC".to_owned());
     primary.taker_fee_bps = 1.0;
     let mut hedge = test_spec(h_venue, h_mkt);
     hedge.step_size = dec("0.01");
     hedge.min_order_size = dec("0.01");
-    hedge.min_order_notional_usd = 5.0;
+    hedge.min_order_notional_usd = min_notional_usd;
     hedge.settlement_currency = Some("USDC".to_owned());
     hedge.taker_fee_bps = 1.0;
     let mut cfg = test_cfg(pair_id, primary.clone(), hedge.clone());
@@ -84,6 +86,24 @@ fn mk_slot(
     )
     .unwrap();
     (coord, p, h)
+}
+
+fn mk_slot(
+    pair_id: &str,
+    p_venue: VenueKind,
+    p_mkt: &str,
+    h_venue: VenueKind,
+    h_mkt: &str,
+    clip_usd: f64,
+    today: i32,
+) -> (
+    PairBasisCoordinator<SimVenuePort, SimVenuePort>,
+    SimVenuePort,
+    SimVenuePort,
+) {
+    mk_slot_with_min(
+        pair_id, p_venue, p_mkt, h_venue, h_mkt, clip_usd, 5.0, today,
+    )
 }
 
 fn acct(eq: f64, avail: f64, ts: u64) -> VenueAccountState {
@@ -117,13 +137,16 @@ async fn shadow_tick_deduplicates_correlated_spike_against_two_leg_gross_headroo
         40.0,
         today,
     );
-    let (c1, p1, h1) = mk_slot(
+    // Slot 1 has min_order_notional = $15 (> $10 remaining after Slot 0's $40), so it cannot
+    // downsize below its venue minimum and MUST yield to Slot 2 ($10, min $5).
+    let (c1, p1, h1) = mk_slot_with_min(
         "spike_b",
         VenueKind::TradeXyz,
         "xyz:AAPL",
         VenueKind::Entropy,
         "io:AAPL",
         40.0,
+        15.0,
         today,
     );
     let (c2, p2, h2) = mk_slot(

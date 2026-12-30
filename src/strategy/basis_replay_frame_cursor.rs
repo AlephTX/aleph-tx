@@ -56,6 +56,167 @@ impl PerpFrameCursor {
     }
 }
 
+fn perp_book_to_leg_book(
+    now_ms: u64,
+    book: &crate::strategy::relative_value::Book,
+    base_per_contract: Decimal,
+) -> Option<NormalizedLegBook> {
+    let receipt_ms = book.receipt_ms.unwrap_or(book.timestamp_ms);
+    if !book.tradable
+        || book.timestamp_ms == 0
+        || !(book.timestamp_ms..=now_ms).contains(&receipt_ms)
+    {
+        return None;
+    }
+    let mut bids = Vec::with_capacity(book.bids.len());
+    for lvl in &book.bids {
+        let sz = lvl.contracts * base_per_contract;
+        if lvl.price > Decimal::ZERO && sz > Decimal::ZERO {
+            bids.push((lvl.price, sz));
+        }
+    }
+    let mut asks = Vec::with_capacity(book.asks.len());
+    for lvl in &book.asks {
+        let sz = lvl.contracts * base_per_contract;
+        if lvl.price > Decimal::ZERO && sz > Decimal::ZERO {
+            asks.push((lvl.price, sz));
+        }
+    }
+    let (bid_px, bid_sz) = *bids.first()?;
+    let (ask_px, ask_sz) = *asks.first()?;
+    if ask_px <= bid_px {
+        return None;
+    }
+    Some(NormalizedLegBook {
+        source_ms: book.timestamp_ms,
+        receipt_ms,
+        bid_px,
+        bid_sz,
+        ask_px,
+        ask_sz,
+        bids,
+        asks,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PerpFrameConvertCfg {
+    pub(super) primary_leg: usize,
+    pub(super) primary_base_per_contract: Decimal,
+    pub(super) hedge_base_per_contract: Decimal,
+    pub(super) default_regime: SessionRegime,
+    pub(super) use_dynamic_session_regime: bool,
+}
+
+pub(super) fn perp_frame_to_basis_frame(
+    frame: &PerpFrame,
+    idx: usize,
+    cursor: &mut PerpFrameCursor,
+    cfg: PerpFrameConvertCfg,
+    leg_currencies: [&str; 2],
+    fx_quote: Option<crate::strategy::pair_basis::FxQuote>,
+) -> Result<Option<BasisReplayFrame>> {
+    let PerpFrameConvertCfg {
+        primary_leg,
+        primary_base_per_contract,
+        hedge_base_per_contract,
+        default_regime,
+        use_dynamic_session_regime,
+    } = cfg;
+    let hedge_leg = 1 - primary_leg;
+    if !cursor.observe(frame, idx, primary_leg, leg_currencies)? {
+        return Ok(None);
+    }
+    let Some(primary) = perp_book_to_leg_book(
+        frame.now_ms,
+        &frame.legs[primary_leg].book,
+        primary_base_per_contract,
+    ) else {
+        return Ok(None);
+    };
+    let Some(hedge) = perp_book_to_leg_book(
+        frame.now_ms,
+        &frame.legs[hedge_leg].book,
+        hedge_base_per_contract,
+    ) else {
+        return Ok(None);
+    };
+    let oracle_px = [
+        frame.reference,
+        frame.legs[hedge_leg].oracle,
+        frame.legs[primary_leg].oracle,
+    ]
+    .into_iter()
+    .find_map(|o| {
+        (o.timestamp_ms > 0 && o.timestamp_ms <= frame.now_ms && o.price > Decimal::ZERO)
+            .then_some(o.price)
+    });
+    let funding_clock = same_kernel_helpers::build_funding_clock_sample(frame, primary_leg);
+    let regime = if use_dynamic_session_regime {
+        crate::strategy::basis_core::session_regime_at(frame.now_ms)
+    } else {
+        default_regime
+    };
+    Ok(Some(BasisReplayFrame {
+        now_ms: frame.now_ms,
+        primary,
+        hedge,
+        reference_oracle_px: oracle_px,
+        regime,
+        primary_lease_ok: true,
+        adl_shock: None,
+        funding_clock,
+        hedge_rtt_ms: None,
+        realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: cursor.take_settlements(),
+        fx_quote,
+    }))
+}
+
+pub(super) fn convert_perp_frames(
+    frames: &[PerpFrame],
+    conv_cfg: PerpFrameConvertCfg,
+    mut cursor: PerpFrameCursor,
+    currencies: [&str; 2],
+) -> Result<Vec<BasisReplayFrame>> {
+    let mut out = Vec::with_capacity(frames.len());
+    for (idx, frame) in frames.iter().enumerate() {
+        if let Some(bf) =
+            perp_frame_to_basis_frame(frame, idx, &mut cursor, conv_cfg, currencies, None)?
+        {
+            out.push(bf);
+        }
+    }
+    cursor.require_delivered()?;
+    ensure!(
+        !out.is_empty(),
+        "no tradable paired basis frames converted from perp frames"
+    );
+    Ok(out)
+}
+
+pub(super) fn convert_perp_frames_with_fx(
+    frames: &[(PerpFrame, Option<crate::strategy::pair_basis::FxQuote>)],
+    conv_cfg: PerpFrameConvertCfg,
+    mut cursor: PerpFrameCursor,
+    currencies: [&str; 2],
+) -> Result<Vec<BasisReplayFrame>> {
+    let mut out = Vec::with_capacity(frames.len());
+    for (idx, (frame, fx_quote)) in frames.iter().enumerate() {
+        if let Some(bf) =
+            perp_frame_to_basis_frame(frame, idx, &mut cursor, conv_cfg, currencies, *fx_quote)?
+        {
+            out.push(bf);
+        }
+    }
+    cursor.require_delivered()?;
+    ensure!(
+        !out.is_empty(),
+        "no tradable paired basis frames converted from perp frames"
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
