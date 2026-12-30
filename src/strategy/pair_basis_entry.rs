@@ -617,7 +617,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 if let Some(gate) = entry.as_mut() {
                     gate.check(
                         &self.cfg,
-                        self.core.config(),
+                        &self.core,
+                        &self.leg2_jump_tracker,
                         &self.audit,
                         self.daily_loss.risk_scale(),
                         self.entry_cooldown_until_ms,

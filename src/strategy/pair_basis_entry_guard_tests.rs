@@ -516,6 +516,31 @@ async fn pre_dispatch_fast_book_fx_oracle_older_snapshot_immunity_and_exit_exemp
     }
 }
 
+async fn step_at(
+    coord: &mut PairBasisCoordinator<SimVenuePort, SimVenuePort>,
+    t_dec: u64,
+    t_pre: u64,
+    on_pre: impl FnOnce() + Send,
+) -> PairStepOutcome {
+    let clk_val = Arc::new(AtomicU64::new(t_dec));
+    let clk = StepClock(Arc::clone(&clk_val));
+    let mut on_pre = Some(on_pre);
+    coord
+        .step_live(
+            &clk,
+            |_, _, _| None,
+            move |_| {
+                clk_val.store(t_pre, Ordering::SeqCst);
+                if let Some(f) = on_pre.take() {
+                    f();
+                }
+                None
+            },
+        )
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn pre_dispatch_fast_book_blocks_same_ms_conflict_stub_l1_and_cumulative_jump() {
     let t0 = 1_797_436_800_000_u64;
@@ -523,28 +548,16 @@ async fn pre_dispatch_fast_book_blocks_same_ms_conflict_stub_l1_and_cumulative_j
     // 1. Same-source conflicting fast book (same source_ms, bumped receipt_ms, mutated BBO)
     //    must fail closed with hedge_book_same_ms_conflict even if the mutated quote looks wider.
     {
-        let (mut coord, p, h) = make_fast_pair(|c| {
-            c.first_leg_override = Some(LegRole::Primary);
-        });
+        let (mut coord, p, h) = make_fast_pair(|c| c.first_leg_override = Some(LegRole::Primary));
         p.set_book(mk_book(t0, "99.98", "100.00", "50"));
         h.set_book(mk_book(t0, "100.20", "100.22", "50"));
-        let clk_val = Arc::new(AtomicU64::new(t0));
-        let clk = StepClock(Arc::clone(&clk_val));
-        let (h_mut, bumped) = (h.clone(), Arc::clone(&clk_val));
-        let out = coord
-            .step_live(
-                &clk,
-                |_, _, _| None,
-                move |_| {
-                    bumped.store(t0 + 15, Ordering::SeqCst);
-                    let mut conflicted = mk_book(t0, "100.25", "100.27", "50");
-                    conflicted.receipt_ms = t0 + 15;
-                    h_mut.set_book(conflicted);
-                    None
-                },
-            )
-            .await
-            .unwrap();
+        let h_mut = h.clone();
+        let out = step_at(&mut coord, t0, t0 + 15, move || {
+            let mut conflicted = mk_book(t0, "100.25", "100.27", "50");
+            conflicted.receipt_ms = t0 + 15;
+            h_mut.set_book(conflicted);
+        })
+        .await;
         assert!(
             matches!(out, PairStepOutcome::Hold { ref reason } if reason == "hedge_book_same_ms_conflict"),
             "expected hedge_book_same_ms_conflict, got {out:?}"
@@ -552,42 +565,27 @@ async fn pre_dispatch_fast_book_blocks_same_ms_conflict_stub_l1_and_cumulative_j
         assert!(p.submitted_orders().is_empty());
     }
 
-    // 2. Same-source identical heartbeat duplicate (same source_ms, bumped receipt_ms, identical
-    //    content) must be treated as unchanged and allow the valid entry to proceed.
+    // 2. Same-source identical heartbeat duplicate must remain unchanged and allow valid entry.
     {
-        let (mut coord, p, h) = make_fast_pair(|c| {
-            c.first_leg_override = Some(LegRole::Primary);
-        });
+        let (mut coord, p, h) = make_fast_pair(|c| c.first_leg_override = Some(LegRole::Primary));
         p.set_book(mk_book(t0, "99.98", "100.00", "50"));
         h.set_book(mk_book(t0, "100.20", "100.22", "50"));
         p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
         h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
-        let clk_val = Arc::new(AtomicU64::new(t0));
-        let clk = StepClock(Arc::clone(&clk_val));
-        let (h_mut, bumped) = (h.clone(), Arc::clone(&clk_val));
-        let out = coord
-            .step_live(
-                &clk,
-                |_, _, _| None,
-                move |_| {
-                    bumped.store(t0 + 15, Ordering::SeqCst);
-                    let mut dup = mk_book(t0, "100.20", "100.22", "50");
-                    dup.receipt_ms = t0 + 15;
-                    h_mut.set_book(dup);
-                    None
-                },
-            )
-            .await
-            .unwrap();
+        let h_mut = h.clone();
+        let out = step_at(&mut coord, t0, t0 + 15, move || {
+            let mut dup = mk_book(t0, "100.20", "100.22", "50");
+            dup.receipt_ms = t0 + 15;
+            h_mut.set_book(dup);
+        })
+        .await;
         assert!(
             matches!(out, PairStepOutcome::PairedExecuted { kind: "enter", .. }),
             "same-source identical duplicate should remain unchanged and execute: {out:?}"
         );
     }
 
-    // 3. Stub L1 + negative-EV L2: Leg-1 top ask stays marketable (+20bp) with tiny 0.02 stub while
-    //    L2 ask jumps to 100.12 (+8bp < 15bp req_edge_bp) -> plan_arb catches multi-level depth
-    //    collapse with pre_dispatch_thin_entry_book and submits zero orders.
+    // 3. Stub L1 + negative-EV L2: plan_arb catches multi-level depth collapse before wire send.
     {
         let (mut coord, p, h) = make_fast_pair(|c| {
             c.first_leg_override = Some(LegRole::Primary);
@@ -604,25 +602,15 @@ async fn pre_dispatch_fast_book_blocks_same_ms_conflict_stub_l1_and_cumulative_j
             &[("100.20", "50"), ("100.19", "50")],
             &[("100.22", "50"), ("100.23", "50")],
         ));
-        let clk_val = Arc::new(AtomicU64::new(t0));
-        let clk = StepClock(Arc::clone(&clk_val));
-        let (p_mut, bumped) = (p.clone(), Arc::clone(&clk_val));
-        let out = coord
-            .step_live(
-                &clk,
-                |_, _, _| None,
-                move |_| {
-                    bumped.store(t0 + 20, Ordering::SeqCst);
-                    p_mut.set_book(mk_l2_book(
-                        t0 + 20,
-                        &[("99.98", "50"), ("99.97", "50")],
-                        &[("100.00", "0.02"), ("100.12", "50")],
-                    ));
-                    None
-                },
-            )
-            .await
-            .unwrap();
+        let p_mut = p.clone();
+        let out = step_at(&mut coord, t0, t0 + 20, move || {
+            p_mut.set_book(mk_l2_book(
+                t0 + 20,
+                &[("99.98", "50"), ("99.97", "50")],
+                &[("100.00", "0.02"), ("100.12", "50")],
+            ));
+        })
+        .await;
         assert!(
             matches!(out, PairStepOutcome::Hold { ref reason } if reason == "pre_dispatch_thin_entry_book"),
             "stub L1 backed by negative-EV L2 must fail closed via plan_arb: {out:?}"
@@ -630,10 +618,7 @@ async fn pre_dispatch_fast_book_blocks_same_ms_conflict_stub_l1_and_cumulative_j
         assert!(p.submitted_orders().is_empty());
     }
 
-    // 4. Cumulative multi-tick + pre-dispatch jump: Tick 1 seeds hedge mid 100.00 (no entry),
-    //    Tick 2 moves hedge mid +7bp to 100.07 (< 10bp single step, triggers entry), then
-    //    pre-dispatch SHM nudges another +5bp to 100.12 (< 10bp delta vs decision, but +12bp
-    //    cumulative inside jump_window_ms) -> blocked with toxicity_hedge_jump_velocity!
+    // 4. Cumulative multi-tick + pre-dispatch jump inside jump_window_ms.
     {
         let (mut coord, p, h) = make_fast_pair(|c| {
             c.first_leg_override = Some(LegRole::Primary);
@@ -642,36 +627,135 @@ async fn pre_dispatch_fast_book_blocks_same_ms_conflict_stub_l1_and_cumulative_j
             c.toxicity_guard.jump_window_ms = 3_000;
             c.toxicity_guard.max_hedge_abs_move_bps = 10.0;
         });
-        let clk_val = Arc::new(AtomicU64::new(t0));
-        let clk = StepClock(Arc::clone(&clk_val));
         p.set_book(mk_book(t0, "99.90", "99.92", "50"));
         h.set_book(mk_book(t0, "99.99", "100.01", "50"));
-        let seed = coord
-            .step_live(&clk, |_, _, _| None, |_| None)
-            .await
-            .unwrap();
-        assert!(matches!(seed, PairStepOutcome::Hold { .. }));
-
+        assert!(matches!(
+            step_at(&mut coord, t0, t0, || {}).await,
+            PairStepOutcome::Hold { .. }
+        ));
         let t1 = t0 + 100;
-        clk_val.store(t1, Ordering::SeqCst);
         p.set_book(mk_book(t1, "99.80", "99.82", "50"));
         h.set_book(mk_book(t1, "100.06", "100.08", "50"));
-        let (h_mut, bumped) = (h.clone(), Arc::clone(&clk_val));
-        let out = coord
-            .step_live(
-                &clk,
-                |_, _, _| None,
-                move |_| {
-                    bumped.store(t1 + 20, Ordering::SeqCst);
-                    h_mut.set_book(mk_book(t1 + 20, "100.11", "100.13", "50"));
-                    None
-                },
-            )
-            .await
-            .unwrap();
+        let h_mut = h.clone();
+        let out = step_at(&mut coord, t1, t1 + 20, move || {
+            h_mut.set_book(mk_book(t1 + 20, "100.11", "100.13", "50"));
+        })
+        .await;
         assert!(
             matches!(out, PairStepOutcome::Hold { ref reason } if reason == "toxicity_hedge_jump_velocity"),
             "cumulative window + pre-dispatch jump must block via toxicity_hedge_jump_velocity: {out:?}"
+        );
+        assert!(p.submitted_orders().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pre_dispatch_fast_book_handles_window_extremum_eviction_and_untimestamped_reads() {
+    let base = 1_797_436_800_000_u64;
+
+    // 1. Carbon R3 P1-1 exact counterexample: oldest extremum at t+1_010 (100.00) ages out across
+    //    now_ms = t+4_020 (W=3_000 -> cutoff t+1_020), while intermediate sample at t+2_000 (100.02)
+    //    remains in-window (+10.99bp > 10bp) -> MUST block BOTH toxicity & Leg-2!
+    for check_leg2 in [false, true] {
+        let (mut coord, p, h) = make_fast_pair(|c| {
+            c.first_leg_override = Some(LegRole::Primary);
+            c.entry_bp = 12.0;
+            if check_leg2 {
+                c.leg2_liquidity_guard.enabled = true;
+                c.leg2_liquidity_guard.jump_window_ms = 3_000;
+                c.leg2_liquidity_guard.max_leg2_abs_move_bps = 10.0;
+            } else {
+                c.toxicity_guard.enabled = true;
+                c.toxicity_guard.jump_window_ms = 3_000;
+                c.toxicity_guard.max_hedge_abs_move_bps = 10.0;
+            }
+        });
+        p.set_book(mk_book(base + 1_010, "99.92", "99.94", "50"));
+        h.set_book(mk_book(base + 1_010, "99.99", "100.01", "50"));
+        assert!(matches!(
+            step_at(&mut coord, base + 1_010, base + 1_010, || {}).await,
+            PairStepOutcome::Hold { .. }
+        ));
+        p.set_book(mk_book(base + 2_000, "99.94", "99.96", "50"));
+        h.set_book(mk_book(base + 2_000, "100.01", "100.03", "50"));
+        assert!(matches!(
+            step_at(&mut coord, base + 2_000, base + 2_000, || {}).await,
+            PairStepOutcome::Hold { .. }
+        ));
+        p.set_book(mk_book(base + 4_000, "99.80", "99.82", "50"));
+        h.set_book(mk_book(base + 4_000, "100.07", "100.09", "50"));
+        let h_mut = h.clone();
+        let out = step_at(&mut coord, base + 4_000, base + 4_020, move || {
+            h_mut.set_book(mk_book(base + 4_020, "100.12", "100.14", "50"));
+        })
+        .await;
+        let expected = if check_leg2 {
+            "leg2_jump_velocity"
+        } else {
+            "toxicity_hedge_jump_velocity"
+        };
+        assert!(
+            matches!(out, PairStepOutcome::Hold { ref reason } if reason == expected),
+            "evicted oldest extremum must fall back to surviving in-window sample ({expected}): {out:?}"
+        );
+        assert!(p.submitted_orders().is_empty());
+    }
+
+    // 2. Carbon R3 P1-2: Un-timestamped (source_ms == 0) fast-book read with bumped receipt_ms
+    //    never false-rejects Leg-2 on identical content and never masks oracle divergence.
+    {
+        let (mut coord, p, h) = make_fast_pair(|c| {
+            c.first_leg_override = Some(LegRole::Primary);
+            c.leg2_liquidity_guard.enabled = true;
+            c.leg2_liquidity_guard.max_leg2_book_age_ms = 1_000;
+        });
+        p.set_book(mk_book(base, "99.98", "100.00", "50"));
+        h.set_book(mk_book(base, "100.20", "100.22", "50"));
+        p.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        h.push_outcome(SimOrderOutcome::FillRatio(Decimal::ONE));
+        let h_mut = h.clone();
+        let out = step_at(&mut coord, base, base + 20, move || {
+            let mut unts = mk_book(base, "100.20", "100.22", "50");
+            unts.source_ms = 0;
+            unts.receipt_ms = base + 20;
+            h_mut.set_book(unts);
+        })
+        .await;
+        assert!(
+            matches!(out, PairStepOutcome::PairedExecuted { kind: "enter", .. }),
+            "un-timestamped duplicate heartbeat must not false-reject Leg-2: {out:?}"
+        );
+    }
+    {
+        let (mut coord, p, h) = make_fast_pair(|c| {
+            c.first_leg_override = Some(LegRole::Primary);
+            c.market_meta.max_oracle_divergence_bps = 25.0;
+        });
+        p.set_book(mk_book(base, "99.98", "100.00", "50"));
+        h.set_book(mk_book(base, "100.20", "100.22", "50"));
+        h.set_oracle_sample(Some(ReferenceOracleSample {
+            source_id: "hl_xyz".into(),
+            price: dec("100.10"),
+            source_ms: base - 20,
+            receipt_ms: base - 20,
+        }));
+        let h_mut = h.clone();
+        let out = step_at(&mut coord, base, base + 20, move || {
+            h_mut.set_oracle_sample(Some(ReferenceOracleSample {
+                source_id: "hl_xyz".into(),
+                price: dec("100.60"),
+                source_ms: base + 15,
+                receipt_ms: base + 15,
+            }));
+            let mut unts = mk_book(base, "100.55", "100.57", "50");
+            unts.source_ms = 0;
+            unts.receipt_ms = base + 20;
+            h_mut.set_book(unts);
+        })
+        .await;
+        assert!(
+            matches!(out, PairStepOutcome::Hold { ref reason } if reason == "oracle_divergence_reduce_only"),
+            "un-timestamped read must not mask oracle divergence on source-timestamped book: {out:?}"
         );
         assert!(p.submitted_orders().is_empty());
     }

@@ -2,10 +2,11 @@
 //!
 //! Never re-run the strategy or apply entry admission to hedges, exits, or emergency reductions.
 
+use super::super::super::leg2_guard::Leg2MidJumpTracker;
 use super::super::super::market_meta::{EntryMarketMetaDecision, revalidate_entry_market_meta};
 use super::super::*;
 use crate::runtime::venue_port::VenuePort;
-use crate::strategy::basis_core::{BasisCoreConfig, NormalizedLegBook};
+use crate::strategy::basis_core::{BasisCoreEngine, NormalizedLegBook};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SlotValuation {
@@ -33,8 +34,6 @@ pub(in super::super::super) struct EntryDispatchPlan {
     pub(in super::super::super) qty: Decimal,
     pub(in super::super::super) req_edge_bp: f64,
     pub(in super::super::super) decision_combined_spread_bps: f64,
-    pub(in super::super::super) hedge_jump_extrema: Option<((u64, f64), (u64, f64))>,
-    pub(in super::super::super) leg2_jump_extrema: Option<((u64, f64), (u64, f64))>,
 }
 
 pub(in super::super::super) type Sample<'a> = dyn FnMut(&PairCapabilityAudit) -> Inputs + Send + 'a;
@@ -105,8 +104,9 @@ enum FastBookObservation {
 ///
 /// - Older `receipt_ms` or `source_ms` snapshots return [`FastBookObservation::Unchanged`] so
 ///   lagging SHM feeds never override fresher REST/WS decision books or deterministic replay.
-/// - Same `source_ms` with identical content returns [`FastBookObservation::Unchanged`] so feeder
-///   heartbeat duplicates never spoof receipt freshness.
+/// - Un-timestamped (`source_ms == 0`) reads never override a source-timestamped decision book.
+/// - Identical content returns [`FastBookObservation::Unchanged`] so feeder heartbeat duplicates
+///   never spoof freshness or trigger false rejections.
 /// - Same `source_ms` with conflicting prices/depth returns
 ///   [`FastBookObservation::SameSourceConflict`] so `Guard::check` fails closed identically to
 ///   quote-order admission.
@@ -124,14 +124,10 @@ fn observe_fast_book(
     if cand.receipt_ms < decision_book.receipt_ms {
         return FastBookObservation::Unchanged;
     }
-    if decision_book.source_ms > 0 && cand.source_ms > 0 && cand.source_ms < decision_book.source_ms
-    {
+    if decision_book.source_ms > 0 && cand.source_ms == 0 {
         return FastBookObservation::Unchanged;
     }
-    if decision_book.source_ms > 0
-        && cand.source_ms == 0
-        && cand.receipt_ms == decision_book.receipt_ms
-    {
+    if decision_book.source_ms > 0 && cand.source_ms < decision_book.source_ms {
         return FastBookObservation::Unchanged;
     }
     let same_content = cand.bid_px == decision_book.bid_px
@@ -140,21 +136,13 @@ fn observe_fast_book(
         && cand.ask_sz == decision_book.ask_sz
         && cand.bids == decision_book.bids
         && cand.asks == decision_book.asks;
+    if same_content {
+        return FastBookObservation::Unchanged;
+    }
     if decision_book.source_ms > 0 && cand.source_ms == decision_book.source_ms {
-        return if same_content {
-            FastBookObservation::Unchanged
-        } else {
-            FastBookObservation::SameSourceConflict
-        };
+        return FastBookObservation::SameSourceConflict;
     }
-    if cand.source_ms > decision_book.source_ms
-        || cand.receipt_ms > decision_book.receipt_ms
-        || !same_content
-    {
-        FastBookObservation::Newer(cand)
-    } else {
-        FastBookObservation::Unchanged
-    }
+    FastBookObservation::Newer(cand)
 }
 
 fn jump_exceeds_bps(
@@ -193,12 +181,13 @@ fn jump_exceeds_bps(
 #[allow(clippy::too_many_arguments)]
 fn revalidate_newer_fast_books(
     cfg: &PairBasisConfig,
-    core: &BasisCoreConfig,
+    core_engine: &BasisCoreEngine,
+    leg2_jump_tracker: &Leg2MidJumpTracker,
     regime: SessionRegime,
     decision_now_ms: u64,
     now_ms: u64,
     market_meta: EntryMarketMetaDecision,
-    plan: Option<EntryDispatchPlan>,
+    plan: EntryDispatchPlan,
     decision_raw_primary: &NormalizedLegBook,
     decision_hedge: &NormalizedLegBook,
     eff_raw_primary: &NormalizedLegBook,
@@ -207,6 +196,7 @@ fn revalidate_newer_fast_books(
     primary_newer: bool,
     hedge_newer: bool,
 ) -> Option<&'static str> {
+    let core = core_engine.config();
     let Some(fresh_spread_bps) = combined_spread_bps(eff_eval_primary, eff_hedge) else {
         return Some("invalid_prices");
     };
@@ -235,7 +225,7 @@ fn revalidate_newer_fast_books(
                 decision_now_ms,
                 limits.jump_window_ms,
                 limits.max_hedge_abs_move_bps,
-                plan.and_then(|p| p.hedge_jump_extrema),
+                core_engine.hedge_mid_window_extrema(now_ms),
                 mid_price_f64(decision_hedge),
                 mid_price_f64(eff_hedge),
             )
@@ -243,8 +233,6 @@ fn revalidate_newer_fast_books(
             return Some("toxicity_hedge_jump_velocity");
         }
     }
-
-    let plan = plan?;
 
     let (eff_first_raw, eff_second_raw, decision_second_raw, second_newer) = match plan.first_leg {
         LegRole::Primary => (eff_raw_primary, eff_hedge, decision_hedge, hedge_newer),
@@ -271,7 +259,7 @@ fn revalidate_newer_fast_books(
             decision_now_ms,
             cfg.leg2_liquidity_guard.jump_window_ms,
             cfg.leg2_liquidity_guard.max_leg2_abs_move_bps,
-            plan.leg2_jump_extrema,
+            leg2_jump_tracker.window_extrema(now_ms, cfg.leg2_liquidity_guard.jump_window_ms),
             mid_price_f64(decision_second_raw),
             mid_price_f64(eff_second_raw),
         ) {
@@ -402,18 +390,23 @@ impl Guard<'_> {
     pub(super) fn check(
         &mut self,
         cfg: &PairBasisConfig,
-        core: &BasisCoreConfig,
+        core_engine: &BasisCoreEngine,
+        leg2_jump_tracker: &Leg2MidJumpTracker,
         audit: &PairCapabilityAudit,
         risk_scale: f64,
         cooldown_until_ms: u64,
         primary_port: &dyn VenuePort,
         hedge_port: &dyn VenuePort,
     ) -> Result<(), Blocked> {
+        let core = core_engine.config();
         let current = (self.sample)(audit);
         let now_ms = current.now_ms;
         let deny = |reason: &str| Blocked {
             reason: reason.to_owned(),
             now_ms,
+        };
+        let Some(plan) = self.dispatch_plan else {
+            return Err(deny("missing_entry_dispatch_plan"));
         };
         if let Some(reason) = (self.check_blocked)(now_ms, self.slot_valuation) {
             return Err(deny(reason));
@@ -545,12 +538,13 @@ impl Guard<'_> {
         if (primary_newer || hedge_newer)
             && let Some(reason) = revalidate_newer_fast_books(
                 cfg,
-                core,
+                core_engine,
+                leg2_jump_tracker,
                 self.decision.regime,
                 self.decision.now_ms,
                 now_ms,
                 self.market_meta,
-                self.dispatch_plan,
+                plan,
                 self.raw_primary,
                 self.hedge,
                 eff_raw_primary,

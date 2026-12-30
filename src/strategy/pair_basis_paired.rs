@@ -381,13 +381,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 let decision_combined_spread_bps =
                     super::entry::combined_spread_bps(eval_primary, hedge_book).unwrap_or(0.0);
                 let req_edge_bp = shadow_edges.map_or(0.0, |(_, req)| req);
-                let hedge_jump_extrema = self.core.hedge_mid_window_extrema(now_ms);
-                let leg2_jump_extrema = if self.cfg.leg2_liquidity_guard.enabled {
-                    self.leg2_jump_tracker
-                        .window_extrema(now_ms, self.cfg.leg2_liquidity_guard.jump_window_ms)
-                } else {
-                    None
-                };
                 gate.set_dispatch_plan(super::entry::EntryDispatchPlan {
                     first_leg,
                     first_buy,
@@ -397,8 +390,6 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     qty: effective_qty,
                     req_edge_bp,
                     decision_combined_spread_bps,
-                    hedge_jump_extrema,
-                    leg2_jump_extrema,
                 });
             }
             (
