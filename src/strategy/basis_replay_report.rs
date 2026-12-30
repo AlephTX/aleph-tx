@@ -90,6 +90,8 @@ pub struct BasisReplayReport {
     pub imminent_funding_passive_preempts: u64,
     #[serde(default)]
     pub cap_rotation_exits_emitted: u64,
+    #[serde(default)]
+    pub cap_rotation_passive_preempts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_attribution: Option<funding::FundingTimelineAttribution>,
     /// True only if all held intervals had a known funding clock and all exposed slots reconciled.
@@ -147,6 +149,7 @@ pub(super) struct FinalizeReportInput<'a> {
     pub(super) imminent_funding_exits_emitted: u64,
     pub(super) imminent_funding_passive_preempts: u64,
     pub(super) cap_rotation_exits_emitted: u64,
+    pub(super) cap_rotation_passive_preempts: u64,
     pub(super) funding_attribution: Option<FundingTimelineAttribution>,
     pub(super) funding_evidence_complete: Option<bool>,
     pub(super) fx_blocked_entries: u64,
@@ -288,6 +291,7 @@ pub(super) fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<
         imminent_funding_exits_emitted: inp.imminent_funding_exits_emitted,
         imminent_funding_passive_preempts: inp.imminent_funding_passive_preempts,
         cap_rotation_exits_emitted: inp.cap_rotation_exits_emitted,
+        cap_rotation_passive_preempts: inp.cap_rotation_passive_preempts,
         funding_attribution: inp.funding_attribution,
         funding_evidence_complete: inp.funding_evidence_complete,
         fx_blocked_entries: inp.fx_blocked_entries,

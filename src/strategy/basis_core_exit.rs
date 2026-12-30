@@ -281,6 +281,7 @@ impl BasisCoreEngine {
         vis: (Decimal, Decimal),
         eff_slippage_bps: f64,
         voluntary_exit_bp: Option<f64>,
+        rot_max_qty: Option<Decimal>,
     ) -> Decimal {
         let (p_vis, h_vis) = vis;
         let (p_touch, h_touch) = if direction_primary_buy {
@@ -301,13 +302,16 @@ impl BasisCoreEngine {
             .max(h_touch);
         let pair_close_abs = self.inv_primary.abs().min(self.inv_hedge.abs());
         let inv_and_vis = pair_close_abs.min(p_vis).min(h_vis);
-        let cap_qty = self
+        let mut cap_qty = self
             .config
             .leg_capacity(p_cap_px, self.inv_primary, direction_primary_buy, true)
             .min(
                 self.config
                     .leg_capacity(h_cap_px, self.inv_hedge, !direction_primary_buy, true),
             );
+        if let Some(q) = rot_max_qty.filter(|q| *q > Decimal::ZERO) {
+            cap_qty = cap_qty.min(q);
+        }
         let raw_close = inv_and_vis.min(cap_qty);
         if raw_close <= Decimal::ZERO {
             return Decimal::ZERO;

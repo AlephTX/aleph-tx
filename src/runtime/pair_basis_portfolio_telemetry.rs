@@ -752,6 +752,7 @@ impl PortfolioTelemetry {
             imminent_funding_exits = sum_u64(|m| m.imminent_funding_exits_emitted),
             imminent_funding_passive_preempts = sum_u64(|m| m.imminent_funding_passive_preempts),
             cap_rotation_exits = sum_u64(|m| m.cap_rotation_exits_emitted),
+            cap_rotation_passive_preempts = sum_u64(|m| m.cap_rotation_passive_preempts),
             total_est_fees_usd = (est_fees * 10_000.0).round() / 10_000.0,
             incomplete_cash_cycles = sum_u64(|m| m.incomplete_cash_cycles),
             unpriced_loss_reserve_usd = (unpriced_reserve * 10_000.0).round() / 10_000.0,

@@ -196,6 +196,7 @@ fn rot_cfg() -> CapRotationConfig {
         max_incumbent_carry_bps: None,
         cooldown_ms: 30_000,
         force_ioc: true,
+        ..Default::default()
     }
 }
 

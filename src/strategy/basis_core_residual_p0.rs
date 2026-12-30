@@ -124,6 +124,7 @@ impl BasisCoreEngine {
             (depth, depth),
             eff_slippage_bps,
             None,
+            None,
         );
         self.validate_exit_qty(
             qty,

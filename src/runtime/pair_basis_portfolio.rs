@@ -492,8 +492,9 @@ where
             coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
             let rot_ov = rot_plan
                 .filter(|d| d.incumbent_slot_idx == idx)
-                .map(|d| (d.target_exit_bp, d.force_ioc));
+                .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
             let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
+            let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
             coords[idx].set_rotation_exit_override(rot_ov);
             coords[idx].set_passive_reconcile_at(Some(due.into()));
             let step = coords[idx]
@@ -505,28 +506,20 @@ where
                 )
                 .await;
             coords[idx].set_rotation_exit_override(None);
+            rotation_state.record_step_rotation_outcome(
+                idx,
+                rot_plan,
+                &coords[idx],
+                step.as_ref().ok(),
+                before_rot_emitted,
+                before_rot_preempts,
+                SystemClock.now_unix_ms(),
+                policy.cap_rotation.cooldown_ms,
+            );
             let truncated = coords[idx].finish_passive_checkpoint();
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
             let should_rerank = match step {
                 Ok(outcome) => {
-                    if let Some(dec) = rot_plan.filter(|d| d.incumbent_slot_idx == idx)
-                        && coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted
-                        && (matches!(
-                            outcome,
-                            PairStepOutcome::PairedExecuted { kind: "exit", .. }
-                                | PairStepOutcome::ShadowSignal {
-                                    action_kind: "exit_pair_ioc",
-                                    ..
-                                }
-                        ) || coords[idx].has_active_passive_exit())
-                    {
-                        rotation_state.record_rotation_for_challenger(
-                            idx,
-                            dec.challenger_slot_idx,
-                            SystemClock.now_unix_ms(),
-                            policy.cap_rotation.cooldown_ms,
-                        );
-                    }
                     telemetry.record_step_outcome(&coords[idx], &outcome);
                     telemetry.record_paired_outcome_margin(
                         &outcome,

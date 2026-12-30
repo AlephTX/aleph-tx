@@ -215,6 +215,7 @@ async fn m22_live_saturated_portfolio_cap_rotates_stagnant_incumbent_and_funds_c
             max_incumbent_carry_bps: None,
             cooldown_ms: 30_000,
             force_ioc: true,
+            ..Default::default()
         },
         ..PortfolioLoopPolicy::default()
     };
@@ -284,7 +285,7 @@ async fn m22_live_saturated_portfolio_cap_rotates_stagnant_incumbent_and_funds_c
     assert!(dec.target_exit_bp <= -7.5 && dec.target_exit_bp >= -8.5);
 
     // Execute Slot 0 rotation unwind -> emits cap_rotation_exits_emitted == 1 & flattens!
-    coords[0].set_rotation_exit_override(Some((dec.target_exit_bp, dec.force_ioc)));
+    coords[0].set_rotation_exit_override(Some(dec.to_exit_override()));
     let exit0 = coords[0]
         .step(t_rot, None, SessionRegime::UsRth)
         .await
@@ -449,6 +450,7 @@ async fn m22_live_shared_venue_cap_protects_unrelated_incumbent_and_rotates_shar
             max_incumbent_carry_bps: None,
             cooldown_ms: 30_000,
             force_ioc: true,
+            ..Default::default()
         },
         ..PortfolioLoopPolicy::default()
     };
@@ -538,7 +540,13 @@ async fn m22_live_rotation_respects_fx_untrusted_exit_guard_and_surfaces_p22b_me
         .set_book(flat_book(t1, "99.99", "100.01", "10"));
     c_fx.hedge_port()
         .set_book(flat_book(t1, "99.98", "100.00", "10"));
-    c_fx.set_rotation_exit_override(Some((-5.0, true)));
+    c_fx.set_rotation_exit_override(Some(
+        crate::strategy::basis_rotation::RotationExitOverride {
+            target_exit_bp: -5.0,
+            force_ioc: true,
+            max_close_qty: None,
+        },
+    ));
     let hold_fx = c_fx.step(t1, None, SessionRegime::UsRth).await.unwrap();
     c_fx.set_rotation_exit_override(None);
     assert!(

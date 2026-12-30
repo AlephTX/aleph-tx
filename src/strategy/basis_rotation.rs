@@ -10,12 +10,18 @@
 //! Zero network I/O, zero `.unwrap()`/`.expect()`, and 100% bit-identical to legacy behavior
 //! whenever `CapRotationConfig::enabled` is `false` (default).
 
-use crate::strategy::basis_core::NormalizedLegBook;
-use crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps;
+use crate::strategy::basis_core::{
+    BasisLegConstraints, NormalizedLegBook, exit_sizing::l2::pair_crossing_vwap_edge_bps,
+    shared_step_lcm,
+};
 use anyhow::{Result, ensure};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 fn default_true() -> bool {
     true
@@ -71,6 +77,16 @@ pub struct CapRotationConfig {
     /// trust revalidation.
     #[serde(default = "default_true")]
     pub force_ioc: bool,
+    /// When `true` (default `false`), allow multi-clip incumbents (`open_notional_usd > clip_usd`)
+    /// to unwind only the minimal stub-safe tranche needed to unlock the challenger instead of
+    /// flattening the entire position.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_partial_tranche: bool,
+    /// When `true` (default `false`), allow cap rotation to cancel-and-IOC preempt a balanced
+    /// incumbent currently resting in a voluntary passive exit once it clears `min_hold_dwell_ms`
+    /// and `target_exit_bp` (requires `force_ioc = true`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preempt_resting_passive_exit: bool,
 }
 
 impl Default for CapRotationConfig {
@@ -83,6 +99,8 @@ impl Default for CapRotationConfig {
             max_incumbent_carry_bps: None,
             cooldown_ms: default_cooldown_ms(),
             force_ioc: default_true(),
+            allow_partial_tranche: false,
+            preempt_resting_passive_exit: false,
         }
     }
 }
@@ -122,9 +140,118 @@ impl CapRotationConfig {
                 self.min_net_rotation_gain_bps > 0.0,
                 "cap_rotation.min_net_rotation_gain_bps must be > 0 when enabled"
             );
+            if self.preempt_resting_passive_exit {
+                ensure!(
+                    self.force_ioc,
+                    "cap_rotation.preempt_resting_passive_exit requires force_ioc = true"
+                );
+            }
         }
         Ok(())
     }
+}
+
+/// Voluntary exit override propagated from portfolio rotation controllers into `BasisCoreEngine`
+/// and passive-exit preemption guards (`Milestone 22A + 23A + 23B`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotationExitOverride {
+    pub target_exit_bp: f64,
+    pub force_ioc: bool,
+    /// Optional partial-tranche cap (`Some(qty)`) for multi-clip incumbents (`Pillar 23A`).
+    /// Ignored on `timed_out`, `forced_residual_exit`, natural convergence, and imminent-funding exits.
+    pub max_close_qty: Option<Decimal>,
+}
+
+/// Quantization and stub-safety bounds for partial-tranche incumbent ladder rotation (`Pillar 23A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RotationIncumbentPartialSpec {
+    pub(crate) close_qty: Decimal,
+    pub(crate) shared_step: Decimal,
+    pub(crate) min_partial_qty: Decimal,
+    pub(crate) min_remaining_qty: Decimal,
+    pub(crate) dust_qty: Decimal,
+}
+
+/// Build stub-safe partial-tranche quantization bounds from leg constraints and normalized books.
+#[must_use]
+pub(crate) fn build_incumbent_partial_spec(
+    constraints: &BasisLegConstraints,
+    close_qty: Decimal,
+    dust_qty: Decimal,
+    eval_primary: &NormalizedLegBook,
+    hedge: &NormalizedLegBook,
+    pos_sign: i8,
+) -> Option<RotationIncumbentPartialSpec> {
+    if pos_sign == 0 || close_qty <= dust_qty {
+        return None;
+    }
+    let shared_step =
+        shared_step_lcm(constraints.primary_step_size, constraints.hedge_step_size).ok()?;
+    if shared_step <= Decimal::ZERO {
+        return None;
+    }
+    let (p_touch, h_touch) = if pos_sign < 0 {
+        (eval_primary.ask_px, hedge.bid_px)
+    } else {
+        (eval_primary.bid_px, hedge.ask_px)
+    };
+    let p_px = eval_primary.bid_px.min(p_touch).to_f64()?;
+    let h_px = hedge.bid_px.min(h_touch).to_f64()?;
+    if !(p_px.is_finite() && h_px.is_finite() && p_px > 0.0 && h_px > 0.0) {
+        return None;
+    }
+    let ntl_min_qty = |min_usd: f64, px: f64| -> Decimal {
+        if !min_usd.is_finite() || min_usd <= 0.0 {
+            return Decimal::ZERO;
+        }
+        Decimal::from_f64_retain(min_usd / px)
+            .map_or(Decimal::MAX, |raw| ceil_to_shared_step(raw, shared_step))
+    };
+    let p_min_partial = constraints.primary_min_order_size.max(ntl_min_qty(
+        constraints.primary_min_order_notional_usd,
+        p_px,
+    ));
+    let h_min_partial = constraints
+        .hedge_min_order_size
+        .max(ntl_min_qty(constraints.hedge_min_order_notional_usd, h_px));
+    let min_partial_qty = ceil_to_shared_step(p_min_partial.max(h_min_partial), shared_step);
+    let p_rem_size = if constraints.primary_full_close_min_size_exempt {
+        constraints.primary_step_size
+    } else {
+        constraints.primary_min_order_size
+    };
+    let h_rem_size = if constraints.hedge_full_close_min_size_exempt {
+        constraints.hedge_step_size
+    } else {
+        constraints.hedge_min_order_size
+    };
+    let min_remaining_qty = ceil_to_shared_step(
+        p_rem_size
+            .max(h_rem_size)
+            .max(ntl_min_qty(
+                constraints.primary_min_order_notional_usd,
+                p_px,
+            ))
+            .max(ntl_min_qty(constraints.hedge_min_order_notional_usd, h_px)),
+        shared_step,
+    );
+    Some(RotationIncumbentPartialSpec {
+        close_qty,
+        shared_step,
+        min_partial_qty,
+        min_remaining_qty,
+        dust_qty,
+    })
+}
+
+fn ceil_to_shared_step(raw_qty: Decimal, shared_step: Decimal) -> Decimal {
+    if raw_qty <= Decimal::ZERO || shared_step <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let units = (raw_qty / shared_step)
+        .round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity)
+        .max(Decimal::ONE);
+    (units * shared_step).normalize()
 }
 
 /// Snapshot of an eligible balanced open incumbent evaluated for opportunity-cost rotation.
@@ -143,6 +270,8 @@ pub(crate) struct RotationIncumbentCandidate {
     pub(crate) close_l2_vwap_edge_bp: f64,
     /// Signed expected funding carry (`bps`) for holding this incumbent's direction (`pos_sign`).
     pub(crate) incumbent_carry_bps: f64,
+    /// Optional partial-tranche bounds (`Some` when `allow_partial_tranche == true`).
+    pub(crate) partial: Option<RotationIncumbentPartialSpec>,
 }
 
 /// Snapshot of a currently cap-blocked actionable flat challenger evaluated for rotation.
@@ -170,6 +299,20 @@ pub(crate) struct RotationDecision {
     pub(crate) target_exit_bp: f64,
     pub(crate) net_rotation_gain_bps: f64,
     pub(crate) force_ioc: bool,
+    /// Optional partial-tranche cap (`Some(qty)`) when `allow_partial_tranche` selects a strict
+    /// subset of the incumbent's open quantity; `None` for full unwind.
+    pub(crate) max_close_qty: Option<Decimal>,
+}
+
+impl RotationDecision {
+    #[must_use]
+    pub(crate) fn to_exit_override(self) -> RotationExitOverride {
+        RotationExitOverride {
+            target_exit_bp: self.target_exit_bp,
+            force_ioc: self.force_ioc,
+            max_close_qty: self.max_close_qty,
+        }
+    }
 }
 
 /// Compute executable `(close_l1_edge_bp, close_l2_vwap_edge_bp)` for closing a balanced paired
@@ -236,11 +379,8 @@ pub(crate) fn evaluate_incumbent_close_edges(
 }
 
 /// Select at most ONE `(incumbent, challenger)` opportunity-cost rotation maximizing size-adjusted
-/// `net_rotation_gain_bps`.
-///
-/// `post_close_unlocked_cap(inc_slot_idx, chal_slot_idx)` must return `Some(unlocked_one_side_usd)`
-/// **only** when `chal` is currently cap-blocked and releasing `inc`'s portfolio + venue exposure
-/// makes `chal` admissible for at least `chal.min_executable_notional_usd`.
+/// `net_rotation_gain_bps` (full-unwind wrapper preserving M22 unit-test signature).
+#[cfg(test)]
 pub(crate) fn select_cap_rotation<F>(
     cfg: &CapRotationConfig,
     now_ms: u64,
@@ -251,6 +391,38 @@ pub(crate) fn select_cap_rotation<F>(
 ) -> Option<RotationDecision>
 where
     F: FnMut(usize, usize) -> Option<f64>,
+{
+    select_cap_rotation_with_tranches(
+        cfg,
+        now_ms,
+        last_rotation_ms,
+        incumbents,
+        challengers,
+        |inc_idx, chal_idx, _| post_close_unlocked_cap(inc_idx, chal_idx),
+        |_, _| None,
+    )
+}
+
+/// Select at most ONE `(incumbent, challenger)` opportunity-cost rotation maximizing size-adjusted
+/// `net_rotation_gain_bps`, supporting optional stub-safe partial-tranche unwinding (`Pillar 23A`).
+///
+/// - `post_close_unlocked_cap(inc_slot_idx, chal_slot_idx, release_frac)` returns
+///   `Some(unlocked_one_side_usd)` when releasing `release_frac` (`in (0, 1]`) of `inc`'s
+///   portfolio notional + per-venue open/margin + allocator margin makes `chal` admissible.
+/// - `eval_partial_close_edges(inc_slot_idx, tranche_qty)` returns executable
+///   `(close_l1_edge_bp, close_l2_vwap_edge_bp)` for unwinding `tranche_qty` on `inc`.
+pub(crate) fn select_cap_rotation_with_tranches<F, E>(
+    cfg: &CapRotationConfig,
+    now_ms: u64,
+    last_rotation_ms: Option<u64>,
+    incumbents: &[RotationIncumbentCandidate],
+    challengers: &[RotationChallengerCandidate],
+    mut post_close_unlocked_cap: F,
+    mut eval_partial_close_edges: E,
+) -> Option<RotationDecision>
+where
+    F: FnMut(usize, usize, f64) -> Option<f64>,
+    E: FnMut(usize, Decimal) -> Option<(f64, f64)>,
 {
     if !cfg.enabled
         || incumbents.is_empty()
@@ -279,10 +451,11 @@ where
         {
             continue;
         }
-        // Hard spread-blowout protection on BOTH L1 touch and L2 VWAP.
-        if inc.close_l1_edge_bp < cfg.exit_edge_floor_bps
-            || inc.close_l2_vwap_edge_bp < cfg.exit_edge_floor_bps
-        {
+        // Hard L1 spread-blowout protection; L2 floor checked per full/partial tranche below.
+        if inc.close_l1_edge_bp < cfg.exit_edge_floor_bps {
+            continue;
+        }
+        if !cfg.allow_partial_tranche && inc.close_l2_vwap_edge_bp < cfg.exit_edge_floor_bps {
             continue;
         }
         // Never rotate an incumbent that is already exiting naturally at both L1 and L2.
@@ -295,11 +468,6 @@ where
             .max_incumbent_carry_bps
             .is_some_and(|cap| inc.incumbent_carry_bps > cap)
         {
-            continue;
-        }
-        let inc_sacrifice_bps = (inc.eff_voluntary_exit_bp - inc.close_l2_vwap_edge_bp).max(0.0)
-            + inc.incumbent_carry_bps;
-        if !inc_sacrifice_bps.is_finite() {
             continue;
         }
 
@@ -315,16 +483,16 @@ where
             {
                 continue;
             }
-            let Some(unlocked_cap_usd) = post_close_unlocked_cap(inc.slot_idx, chal.slot_idx)
+            let Some(full_unlocked_usd) = post_close_unlocked_cap(inc.slot_idx, chal.slot_idx, 1.0)
             else {
                 continue;
             };
-            if !unlocked_cap_usd.is_finite()
-                || unlocked_cap_usd + 1e-6 < chal.min_executable_notional_usd
+            if !full_unlocked_usd.is_finite()
+                || full_unlocked_usd + 1e-6 < chal.min_executable_notional_usd
             {
                 continue;
             }
-            let chal_ntl_usd = chal.requested_notional_usd.min(unlocked_cap_usd);
+            let chal_ntl_usd = chal.requested_notional_usd.min(full_unlocked_usd);
             if chal_ntl_usd <= 0.0 {
                 continue;
             }
@@ -332,9 +500,96 @@ where
             if !chal_rt_edge_bp.is_finite() || chal_rt_edge_bp <= 0.0 {
                 continue;
             }
-            // Capital-weighted scaling capped at 1.0 prevents destroying a large incumbent to
-            // fund a tiny challenger whose USD gain cannot cover the incumbent's USD exit cost.
-            let scale_ratio = (chal_ntl_usd / inc.open_notional_usd).min(1.0);
+
+            let mut tranche_usd = inc.open_notional_usd;
+            let mut max_close_qty: Option<Decimal> = None;
+            let mut eff_l1 = inc.close_l1_edge_bp;
+            let mut eff_l2 = inc.close_l2_vwap_edge_bp;
+
+            if cfg.allow_partial_tranche
+                && let Some(ps) = inc.partial
+                && ps.close_qty > ps.min_partial_qty
+                && ps.shared_step > Decimal::ZERO
+            {
+                let total_units = (ps.close_qty / ps.shared_step)
+                    .round_dp_with_strategy(0, RoundingStrategy::ToNegativeInfinity)
+                    .to_u64()
+                    .unwrap_or(0);
+                let min_partial_units = (ps.min_partial_qty / ps.shared_step)
+                    .round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity)
+                    .to_u64()
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                let min_rem_units = (ps.min_remaining_qty / ps.shared_step)
+                    .round_dp_with_strategy(0, RoundingStrategy::ToPositiveInfinity)
+                    .to_u64()
+                    .unwrap_or(u64::MAX);
+                let min_dust_units = (ps.dust_qty / ps.shared_step)
+                    .round_dp_with_strategy(0, RoundingStrategy::ToNegativeInfinity)
+                    .to_u64()
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                let keep_min_units = min_rem_units.max(min_dust_units);
+                if total_units > keep_min_units {
+                    let max_partial_units = total_units - keep_min_units;
+                    if min_partial_units <= max_partial_units {
+                        let mut lo = min_partial_units;
+                        let mut hi = max_partial_units;
+                        let mut found: Option<(Decimal, f64)> = None;
+                        while lo <= hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let qty = (Decimal::from(mid) * ps.shared_step).normalize();
+                            let rem = (ps.close_qty - qty).max(Decimal::ZERO);
+                            if qty < ps.close_qty
+                                && qty >= ps.min_partial_qty
+                                && rem > ps.dust_qty
+                                && rem >= ps.min_remaining_qty
+                                && let Some(frac) = (qty / ps.close_qty).to_f64()
+                                && frac.is_finite()
+                                && frac > 0.0
+                                && frac < 1.0
+                                && post_close_unlocked_cap(inc.slot_idx, chal.slot_idx, frac)
+                                    .is_some_and(|u| u.is_finite() && u + 1e-6 >= chal_ntl_usd)
+                            {
+                                found = Some((qty, frac));
+                                if mid == min_partial_units {
+                                    break;
+                                }
+                                hi = mid - 1;
+                            } else {
+                                lo = mid + 1;
+                            }
+                        }
+                        if let Some((snapped, actual_frac)) = found
+                            && let Some((p_l1, p_l2)) =
+                                eval_partial_close_edges(inc.slot_idx, snapped)
+                            && p_l1.is_finite()
+                            && p_l2.is_finite()
+                        {
+                            tranche_usd = inc.open_notional_usd * actual_frac;
+                            max_close_qty = Some(snapped);
+                            eff_l1 = p_l1;
+                            eff_l2 = p_l2;
+                        }
+                    }
+                }
+            }
+
+            if eff_l1 < cfg.exit_edge_floor_bps || eff_l2 < cfg.exit_edge_floor_bps {
+                continue;
+            }
+            if eff_l1 >= inc.eff_voluntary_exit_bp && eff_l2 >= inc.eff_voluntary_exit_bp {
+                continue;
+            }
+            let inc_sacrifice_bps =
+                (inc.eff_voluntary_exit_bp - eff_l2).max(0.0) + inc.incumbent_carry_bps;
+            if !inc_sacrifice_bps.is_finite() {
+                continue;
+            }
+
+            // Capital-weighted scaling capped at 1.0 over the unwound tranche prevents destroying
+            // a large tranche to fund a tiny challenger whose USD gain cannot cover exit cost.
+            let scale_ratio = (chal_ntl_usd / tranche_usd).min(1.0);
             let chal_effective_bps = chal_rt_edge_bp * scale_ratio;
             let net_gain_bps = chal_effective_bps - inc_sacrifice_bps;
             if !net_gain_bps.is_finite() || net_gain_bps < cfg.min_net_rotation_gain_bps {
@@ -344,10 +599,7 @@ where
                 chal_effective_bps - inc.incumbent_carry_bps - cfg.min_net_rotation_gain_bps;
             let target_exit_bp =
                 (inc.eff_voluntary_exit_bp - headroom_bp).max(cfg.exit_edge_floor_bps);
-            if !target_exit_bp.is_finite()
-                || inc.close_l1_edge_bp < target_exit_bp
-                || inc.close_l2_vwap_edge_bp < target_exit_bp
-            {
+            if !target_exit_bp.is_finite() || eff_l1 < target_exit_bp || eff_l2 < target_exit_bp {
                 continue;
             }
             let dec = RotationDecision {
@@ -356,6 +608,7 @@ where
                 target_exit_bp,
                 net_rotation_gain_bps: net_gain_bps,
                 force_ioc: cfg.force_ioc,
+                max_close_qty,
             };
             let key = (net_gain_bps, chal_rt_edge_bp, inc.slot_idx, chal.slot_idx);
             let better = best.as_ref().is_none_or(|(cur_key, _)| {

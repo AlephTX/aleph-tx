@@ -16,15 +16,17 @@ use crate::strategy::basis_funding_ranking::{
     evaluate_imminent_adverse_funding_exit, funding_carry_adjustment_bps,
 };
 use crate::strategy::basis_rotation::{
-    RotationChallengerCandidate, RotationDecision, RotationIncumbentCandidate,
-    evaluate_incumbent_close_edges, select_cap_rotation,
+    RotationChallengerCandidate, RotationDecision, RotationExitOverride,
+    RotationIncumbentCandidate, build_incumbent_partial_spec, evaluate_incumbent_close_edges,
+    select_cap_rotation_with_tranches,
 };
 use crate::strategy::pair_basis::scale_book_prices_sided;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 use crate::strategy::track02_allocator::EdgePerQuotaAllocator;
 pub(super) use priority::{
-    apply_fifo_challenger_headroom_reservation, build_fifo_challenger_competitors,
-    preallocate_priority_challenger_without_venue_caps, sort_fifo_batch,
+    ReplayRotationTracker, apply_fifo_challenger_headroom_reservation,
+    build_fifo_challenger_competitors, preallocate_priority_challenger_without_venue_caps,
+    sort_fifo_batch,
 };
 
 impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
@@ -57,7 +59,7 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)
     }
-    fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>) {
+    fn set_rotation_exit_override(&mut self, ov: Option<RotationExitOverride>) {
         self.runner.pending_rotation_exit_override = ov;
     }
     fn cap_rotation_exits_emitted(&self) -> u64 {
@@ -69,6 +71,7 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
         vis_p: &NormalizedLegBook,
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
+        _allow_resting_passive: bool,
     ) -> Option<ReplayIncumbentState> {
         ReplaySession::open_incumbent_snapshot(self, now_ms, vis_p, vis_h, regime)
     }
@@ -94,6 +97,7 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
         let (equity_primary, equity_hedge) = self.current_mid_equity_delta_by_leg();
         portfolio::Metrics {
             gross: self.current_gross_notional_usd(),
+            abs_inv: self.runner.inv_primary.abs() + self.runner.inv_hedge.abs(),
             reserved_primary,
             reserved_hedge,
             entry_reserved: self.current_entry_reserved_gross_notional_usd(),
@@ -181,10 +185,22 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         vis_p: &NormalizedLegBook,
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
+        allow_resting_passive: bool,
     ) -> Option<ReplayIncumbentState> {
+        let resting_passive_ok = allow_resting_passive
+            && self.pending_orders.is_empty()
+            && self.st.resting_leg1.len() == 1
+            && matches!(
+                self.st.resting_leg1[0].order.kind,
+                SameKernelOrderKind::Leg1 { is_entry: false }
+            )
+            && self.st.resting_leg1[0].admitted
+            && self.st.resting_leg1[0].cancel.is_none()
+            && self.st.resting_leg1[0].filled.is_zero();
+        let orders_ok = self.no_open_orders() || resting_passive_ok;
         if now_ms < self.cfg.window.eval_start_ms
             || now_ms > self.cfg.window.eval_end_ms
-            || !self.no_open_orders()
+            || !orders_ok
             || !self.pending_cancels.is_empty()
             || self.inv_primary.abs() <= self.dust
             || (self.inv_primary + self.inv_hedge).abs() > self.dust
@@ -195,7 +211,8 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         {
             return None;
         }
-        if self.cfg.execution_latency.cancel_delay_ms > 0
+        if !resting_passive_ok
+            && self.cfg.execution_latency.cancel_delay_ms > 0
             && self.last_cancel_or_order_ms.is_some_and(|t| {
                 now_ms < t.saturating_add(self.cfg.execution_latency.cancel_delay_ms)
             })
@@ -227,6 +244,14 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     }
 }
 
+struct ReplayIncumbentMeta {
+    sym_idx: usize,
+    eval_p: NormalizedLegBook,
+    vh: NormalizedLegBook,
+    pos_sign: i8,
+    eff_slippage_bps: f64,
+}
+
 struct ReplayChallengerMeta {
     sym_idx: usize,
     requested_usd: f64,
@@ -244,7 +269,7 @@ fn challenger_headroom_usd(
     total_capital_usd: f64,
     vc_view: Option<&VenueCapsView<'_>>,
     chal_idx: usize,
-    exclude_inc_idx: Option<usize>,
+    exclude_inc: Option<(usize, f64)>,
 ) -> Option<f64> {
     let gross_cap = manifest.portfolio_max_gross_notional_usd;
     let alloc_norm = manifest
@@ -263,12 +288,11 @@ fn challenger_headroom_usd(
         true
     };
 
-    let sym_gross_eff = |i: usize| {
-        if exclude_inc_idx == Some(i) {
-            0.0
-        } else {
-            sym_reserved_gross[i]
+    let sym_gross_eff = |i: usize| match exclude_inc {
+        Some((inc, frac)) if inc == i => {
+            sym_reserved_gross[i] * (1.0 - frac.clamp(0.0, 1.0)).max(0.0)
         }
+        _ => sym_reserved_gross[i],
     };
     let total_reserved: f64 = (0..sym_reserved_gross.len()).map(sym_gross_eff).sum();
     if let Some(cap) = gross_cap {
@@ -280,12 +304,18 @@ fn challenger_headroom_usd(
 
     if let Some(vc) = vc_view {
         let empty = BTreeMap::new();
-        let ov = match exclude_inc_idx {
-            Some(inc) => ActiveSymbolOverride {
-                sym_idx: inc,
-                reserved_by_leg: (0.0, 0.0),
-                eq_delta_by_leg: (vc.sym_eq_delta_primary[inc], vc.sym_eq_delta_hedge[inc]),
-            },
+        let ov = match exclude_inc {
+            Some((inc, frac)) => {
+                let keep = (1.0 - frac.clamp(0.0, 1.0)).max(0.0);
+                ActiveSymbolOverride {
+                    sym_idx: inc,
+                    reserved_by_leg: (
+                        vc.sym_reserved_primary[inc] * keep,
+                        vc.sym_reserved_hedge[inc] * keep,
+                    ),
+                    eq_delta_by_leg: (vc.sym_eq_delta_primary[inc], vc.sym_eq_delta_hedge[inc]),
+                }
+            }
             None => ActiveSymbolOverride {
                 sym_idx: chal_idx,
                 reserved_by_leg: (
@@ -410,13 +440,19 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
     };
 
     let mut incumbents = Vec::new();
+    let mut inc_meta = Vec::new();
     for &(sym_idx, _) in batch {
         let Some((vp, vh)) = observed_books.get(sym_idx).and_then(|o| o.as_ref()) else {
             continue;
         };
         let eff_reg = eff_regime_for(sym_idx);
-        let Some(snap) = sessions[sym_idx].open_incumbent_snapshot(batch_ms, vp, vh, eff_reg)
-        else {
+        let Some(snap) = sessions[sym_idx].open_incumbent_snapshot(
+            batch_ms,
+            vp,
+            vh,
+            eff_reg,
+            rot_cfg.preempt_resting_passive_exit,
+        ) else {
             continue;
         };
         if batch_ms < snap.entry_open_ms
@@ -508,6 +544,19 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
         } else {
             0.0
         };
+        let partial = rot_cfg
+            .allow_partial_tranche
+            .then(|| {
+                build_incumbent_partial_spec(
+                    &cfg.constraints,
+                    close_qty,
+                    snap.dust,
+                    &eval_p,
+                    vh,
+                    pos_sign,
+                )
+            })
+            .flatten();
         incumbents.push(RotationIncumbentCandidate {
             slot_idx: sym_idx,
             open_notional_usd: snap.open_notional_usd,
@@ -516,6 +565,14 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             close_l1_edge_bp,
             close_l2_vwap_edge_bp,
             incumbent_carry_bps,
+            partial,
+        });
+        inc_meta.push(ReplayIncumbentMeta {
+            sym_idx,
+            eval_p,
+            vh: vh.clone(),
+            pos_sign,
+            eff_slippage_bps,
         });
     }
     if incumbents.is_empty() {
@@ -634,13 +691,13 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
         return None;
     }
 
-    select_cap_rotation(
+    select_cap_rotation_with_tranches(
         &rot_cfg,
         batch_ms,
         last_rotation_ms,
         &incumbents,
         &challengers,
-        |inc_idx, chal_idx| {
+        |inc_idx, chal_idx, release_frac| {
             let meta = chal_meta.iter().find(|m| m.sym_idx == chal_idx)?;
             let post_rem = challenger_headroom_usd(
                 manifest,
@@ -650,7 +707,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
                 total_capital_usd,
                 vc_view,
                 chal_idx,
-                Some(inc_idx),
+                Some((inc_idx, release_frac)),
             )?;
             if !post_rem.is_finite() || post_rem + 1e-6 < meta.min_req_usd {
                 return None;
@@ -678,6 +735,16 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             } else {
                 Some(meta.requested_usd.min(post_rem))
             }
+        },
+        |inc_idx, tranche_qty| {
+            let inc = inc_meta.iter().find(|m| m.sym_idx == inc_idx)?;
+            evaluate_incumbent_close_edges(
+                &inc.eval_p,
+                &inc.vh,
+                inc.pos_sign,
+                tranche_qty,
+                inc.eff_slippage_bps,
+            )
         },
     )
 }

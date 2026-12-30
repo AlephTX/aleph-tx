@@ -1514,7 +1514,7 @@ struct ReplayRunner<'a> {
     current_eval_fx_scales: crate::strategy::pair_basis::FxScaleTriple,
     current_valuation_fx_scales: crate::strategy::pair_basis::FxScaleTriple,
     fx_blocked_entries: u64,
-    pending_rotation_exit_override: Option<(f64, bool)>,
+    pending_rotation_exit_override: Option<crate::strategy::basis_rotation::RotationExitOverride>,
 }
 
 impl<'a> ReplayRunner<'a> {
@@ -3856,6 +3856,7 @@ impl<'a> ReplaySession<'a> {
                 .imminent_funding_exits_emitted,
             imminent_funding_passive_preempts: 0,
             cap_rotation_exits_emitted: self.runner.engine.counters.cap_rotation_exits_emitted,
+            cap_rotation_passive_preempts: 0,
             funding_attribution: None,
             funding_evidence_complete: Some(
                 self.runner.ledger.traded_notional_usd == 0.0
@@ -4923,6 +4924,7 @@ struct SameKernelStats {
     current_fx_voluntary_exit_blocked: bool,
     fx_blocked_entries: u64,
     imminent_funding_passive_preempts: u64,
+    cap_rotation_passive_preempts: u64,
 }
 
 #[path = "basis_replay_decision_clock.rs"]

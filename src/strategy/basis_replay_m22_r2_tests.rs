@@ -150,6 +150,7 @@ fn rot_cfg(cooldown_ms: u64) -> CapRotationConfig {
         max_incumbent_carry_bps: None,
         cooldown_ms,
         force_ioc: true,
+        ..Default::default()
     }
 }
 

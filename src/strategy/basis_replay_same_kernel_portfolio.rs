@@ -88,6 +88,8 @@ pub struct PortfolioBasisReplayReport {
     pub total_imminent_funding_passive_preempts: u64,
     #[serde(default)]
     pub total_cap_rotation_exits_emitted: u64,
+    #[serde(default)]
+    pub total_cap_rotation_passive_preempts: u64,
     /// Minimum mid-MTM effective equity observed per configured venue when
     /// `venue_risk_caps.dynamic_venue_equity` is `true` (empty/omitted otherwise).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -185,6 +187,7 @@ pub(super) fn finalize_portfolio_report(
     let mut total_imminent_funding_exits_emitted = 0_u64;
     let mut total_imminent_funding_passive_preempts = 0_u64;
     let mut total_cap_rotation_exits_emitted = 0_u64;
+    let mut total_cap_rotation_passive_preempts = 0_u64;
     let mut total_toxicity_blocked_entries = 0_u64;
     let mut unhedged_terminal_residual_symbols = 0_usize;
     let mut portfolio_realized_pnl_usd = 0.0_f64;
@@ -213,6 +216,7 @@ pub(super) fn finalize_portfolio_report(
         total_imminent_funding_exits_emitted += rep.imminent_funding_exits_emitted;
         total_imminent_funding_passive_preempts += rep.imminent_funding_passive_preempts;
         total_cap_rotation_exits_emitted += rep.cap_rotation_exits_emitted;
+        total_cap_rotation_passive_preempts += rep.cap_rotation_passive_preempts;
         total_toxicity_blocked_entries += rep.toxicity_blocked_entries;
         if (rep.terminal_inv_primary + rep.terminal_inv_hedge).abs() > 1e-9 {
             unhedged_terminal_residual_symbols += 1;
@@ -285,6 +289,7 @@ pub(super) fn finalize_portfolio_report(
         total_imminent_funding_exits_emitted,
         total_imminent_funding_passive_preempts,
         total_cap_rotation_exits_emitted,
+        total_cap_rotation_passive_preempts,
         min_venue_equity_usd,
         terminal_venue_equity_usd,
         symbols: symbol_results,
@@ -303,63 +308,29 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         self.pending_orders.is_empty() && self.st.resting_leg1.is_empty()
     }
 
-    pub(super) fn imminent_funding_preempts_resting_exit(
-        &self,
-        frame: &BasisReplayFrame,
-        remaining_qty: Decimal,
-    ) -> bool {
-        let fs = &self.cfg.core.funding_settlement;
-        if !fs.enabled || !fs.imminent_exit.enabled || !fs.imminent_exit.force_ioc {
-            return false;
-        }
-        let pos_sign: i8 = if self.inv_primary > self.dust {
-            1
-        } else if self.inv_primary < -self.dust {
-            -1
-        } else {
-            return false;
-        };
-        let now_ms = frame.now_ms;
-        let eff_regime = same_kernel_regime(self.cfg, now_ms, frame.regime);
-        let (eff_band_exit_bp, eff_slippage_bps) = match self.cfg.core.session_bands {
-            Some(bands) if bands.enabled => {
-                let b = bands.active_band(eff_regime);
-                (b.exit_bp, b.slippage_bps)
-            }
-            _ => (self.cfg.core.exit_bp, self.cfg.core.slippage_bps),
-        };
-        let clock = self
-            .decision_feed_override
-            .map_or(frame.funding_clock, |(_, fc)| fc);
-        let p_scale = if self.fx_enabled() {
-            let Some(scales) = self.st.current_eval_fx_scales else {
-                return false;
-            };
-            scales.for_primary_side(pos_sign < 0)
-        } else {
-            Decimal::ONE
-        };
-        let books = self
-            .last_visible_primary
-            .as_ref()
-            .zip(self.last_visible_hedge.as_ref())
-            .and_then(|(p, h)| {
-                self.cfg
-                    .core
-                    .book_problem(now_ms, p, h)
-                    .is_none()
-                    .then_some((p, h, p_scale))
-            });
-        crate::strategy::basis_funding_ranking::should_preempt_resting_passive_exit_for_imminent_funding(
-            fs,
-            clock,
-            now_ms,
-            pos_sign,
-            eff_band_exit_bp,
-            eff_slippage_bps,
-            remaining_qty,
-            books,
-        )
+    /// Entry notional still reserved by resting passive Leg 1 orders and their pending hedges
+    /// at hedge mid `hm`, split by `(primary_usd, hedge_usd)`.
+    pub(super) fn resting_leg1_reserved_notional_by_leg_at(&self, hm: f64) -> (f64, f64) {
+        self.st
+            .resting_leg1
+            .iter()
+            .filter(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: true }))
+            .fold((0.0_f64, 0.0_f64), |(p_acc, h_acc), r| {
+                let q = (r.order.qty - r.filled).to_f64().unwrap_or(0.0);
+                let px = (r.order.limit_price * self.primary_mtm_scale())
+                    .to_f64()
+                    .unwrap_or(0.0);
+                let hedge_px = match self.engine.state() {
+                    SequentialState::Leg1InFlight(pending) => {
+                        pending.decision_leg2_px.to_f64().unwrap_or(hm)
+                    }
+                    _ => hm,
+                };
+                (
+                    p_acc + q * px,
+                    h_acc + r.order.qty.to_f64().unwrap_or(0.0) * hedge_px,
+                )
+            })
     }
 
     pub(super) fn record_dispatch_budget(&self, leg: SequentialLeg, now_ms: u64) {
@@ -751,6 +722,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
                 .imminent_funding_exits_emitted,
             imminent_funding_passive_preempts: self.st.imminent_funding_passive_preempts,
             cap_rotation_exits_emitted: self.engine.core().counters.cap_rotation_exits_emitted,
+            cap_rotation_passive_preempts: self.st.cap_rotation_passive_preempts,
             funding_evidence_complete: Some(self.funding_tracker.evidence_complete()),
             funding_attribution: self
                 .funding_tracker

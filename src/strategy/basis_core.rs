@@ -868,7 +868,7 @@ pub struct BasisMarketContext<'a> {
     /// True on 1:1 FX parity fallback: blocks voluntary exits while keeping P0/timeout/forced exits.
     pub block_voluntary_exit: bool,
     /// Opt-in saturated-cap opportunity-cost rotation override `(target_exit_bp, force_ioc)`.
-    pub rotation_exit_override: Option<(f64, bool)>,
+    pub rotation_exit_override: Option<crate::strategy::basis_rotation::RotationExitOverride>,
 }
 
 /// Venue-agnostic cross-venue basis arbitrage configuration.
@@ -1607,9 +1607,9 @@ impl BasisCoreEngine {
                 );
             let rot_ov = ctx
                 .rotation_exit_override
-                .filter(|&(t, _)| t.is_finite() && net_residual.abs() <= self.dust_qty);
-            let eff_exit_bp = rot_ov.map_or(imminent_eval.eff_exit_bp, |(t, _)| {
-                imminent_eval.eff_exit_bp.min(t)
+                .filter(|ov| ov.target_exit_bp.is_finite() && net_residual.abs() <= self.dust_qty);
+            let eff_exit_bp = rot_ov.map_or(imminent_eval.eff_exit_bp, |ov| {
+                imminent_eval.eff_exit_bp.min(ov.target_exit_bp)
             });
             self.last_eff_exit_bp = eff_exit_bp;
             self.last_imminent_exit_target_bp = imminent_eval.imminent_target_bp;
@@ -1667,6 +1667,13 @@ impl BasisCoreEngine {
                 let p_vis =
                     primary.visible_size_within_limit(direction_primary_buy, primary_limit_px);
                 let h_vis = hedge.visible_size_within_limit(!direction_primary_buy, hedge_limit_px);
+                let rot_max_qty = rot_ov.and_then(|ov| {
+                    (!timed_out
+                        && !forced_residual_exit
+                        && close_edge_bp < imminent_eval.eff_exit_bp)
+                        .then_some(ov.max_close_qty)
+                        .flatten()
+                });
                 let max_close = self.size_paired_exit_qty(
                     direction_primary_buy,
                     primary,
@@ -1676,6 +1683,7 @@ impl BasisCoreEngine {
                     (p_vis, h_vis),
                     eff_slippage_bps,
                     (!(timed_out || forced_residual_exit)).then_some(eff_exit_bp),
+                    rot_max_qty,
                 );
                 let lim = (primary_limit_px, hedge_limit_px);
                 if let Err(reason) =

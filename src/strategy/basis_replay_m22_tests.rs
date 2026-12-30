@@ -376,6 +376,7 @@ fn m22_replay_dual_kernel_saturated_gross_cap_rotation_and_disabled_bit_identica
             max_incumbent_carry_bps: None,
             cooldown_ms: 30_000,
             force_ioc: true,
+            ..Default::default()
         };
         manifest_off.validate().unwrap();
         manifest_on.validate().unwrap();
@@ -580,6 +581,7 @@ fn m22_replay_dual_kernel_venue_cap_and_allocator_rotation_plus_p22b_report_coun
         max_incumbent_carry_bps: None,
         cooldown_ms: 30_000,
         force_ioc: true,
+        ..Default::default()
     };
 
     let cfgs = vec![cfg_unrel, cfg_shared, cfg_chal];

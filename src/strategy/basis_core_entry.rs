@@ -515,7 +515,7 @@ impl BasisCoreEngine {
         eff_exit_bp: f64,
         pre_rotation_exit_bp: f64,
         imminent_target_bp: Option<f64>,
-        rotation_override: Option<(f64, bool)>,
+        rotation_override: Option<crate::strategy::basis_rotation::RotationExitOverride>,
         close_edge_bp: f64,
         direction_primary_buy: bool,
         books: (&NormalizedLegBook, &NormalizedLegBook),
@@ -543,14 +543,16 @@ impl BasisCoreEngine {
             self.counters.imminent_funding_exits_emitted += 1;
             return;
         }
-        if let Some((rot_bp, force_ioc)) = rotation_override {
+        if let Some(ov) = rotation_override {
             let naturally_exiting = close_edge_bp >= pre_rotation_exit_bp
                 && vwap_bp.is_some_and(|v| v >= pre_rotation_exit_bp);
-            if !naturally_exiting && close_edge_bp >= rot_bp && vwap_bp.is_some_and(|v| v >= rot_bp)
+            if !naturally_exiting
+                && close_edge_bp >= ov.target_exit_bp
+                && vwap_bp.is_some_and(|v| v >= ov.target_exit_bp)
             {
-                self.last_eff_exit_bp = eff_exit_bp.max(rot_bp);
+                self.last_eff_exit_bp = eff_exit_bp.max(ov.target_exit_bp);
                 self.last_exit_cap_rotation = true;
-                self.last_exit_forces_ioc = force_ioc;
+                self.last_exit_forces_ioc = ov.force_ioc;
                 self.counters.cap_rotation_exits_emitted += 1;
             }
         }
@@ -781,7 +783,6 @@ mod tests {
     fn mid_px_upper_handles_extreme_decimal_without_overflow_panic() {
         let normal = sample_book(10_000);
         assert_eq!(normal.mid_px_upper(), Decimal::new(10001, 2));
-
         let huge_bid = Decimal::from_i128_with_scale(45_100_000_000_000_000_000_000_000_000, 0);
         let huge_ask = Decimal::from_i128_with_scale(45_101_000_000_000_000_000_000_000_000, 0);
         assert!(huge_bid.checked_add(huge_ask).is_none());

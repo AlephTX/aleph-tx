@@ -505,8 +505,21 @@ pub(in crate::strategy::pair_basis) fn ports_imminent_passive_preempt<
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
-    pub(crate) fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>) {
+    pub(crate) fn set_rotation_exit_override(
+        &mut self,
+        ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    ) {
         self.pending_rotation_exit_override = ov;
+    }
+
+    pub(crate) fn has_resting_passive_exit_for_rotation(&self) -> bool {
+        self.active_passive_exit.as_deref().is_some_and(|p| {
+            matches!(
+                p.active.phase,
+                super::super::super::passive::nonblocking::PassiveExitPhase::Resting
+            ) && !p.preempted_for_imminent_funding
+                && p.preempted_for_cap_rotation.is_none()
+        })
     }
 
     pub(in crate::strategy::pair_basis) fn core_voluntary_force_ioc_reason(
@@ -572,6 +585,69 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             return Some("alo_imminent_funding_ioc");
         }
         None
+    }
+
+    pub(in crate::strategy::pair_basis) fn maybe_preempt_resting_passive_for_cap_rotation(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        let ov = self
+            .pending_rotation_exit_override
+            .filter(|o| o.force_ioc)?;
+        let inv_p = self.core.inv_primary();
+        let inv_h = self.core.inv_hedge();
+        let dust = self.cfg.primary.step_size.min(self.cfg.hedge.step_size) * Decimal::new(5, 1);
+        if inv_p.abs() <= dust || (inv_p + inv_h).abs() > dust {
+            return None;
+        }
+        let pos_sign: i8 = if inv_p > Decimal::ZERO { 1 } else { -1 };
+        let close_qty = crate::strategy::basis_core::quantize_shared_step_qty(
+            inv_p.abs().min(inv_h.abs()),
+            self.cfg.primary.step_size,
+            self.cfg.hedge.step_size,
+        )
+        .ok()?;
+        let check_qty = ov.max_close_qty.map_or(close_qty, |q| close_qty.min(q));
+        if check_qty <= dust {
+            return None;
+        }
+        let cross_peg = self.audit().requires_cross_stablecoin_peg;
+        let core_cfg = self.core.config();
+        let slip_bps = self.cfg.slippage_bps;
+        let pending = self.active_passive_exit.as_mut()?;
+        if !matches!(
+            pending.active.phase,
+            super::super::super::passive::nonblocking::PassiveExitPhase::Resting
+        ) || pending.preempted_for_cap_rotation.is_some()
+        {
+            return None;
+        }
+        if cross_peg && pending.finish_ctx.decision_fx.is_none() {
+            return None;
+        }
+        let p_book = self.primary.try_read_local_book_nonblocking(now_ms)?;
+        let h_book = self.hedge.try_read_local_book_nonblocking(now_ms)?;
+        if core_cfg.book_problem(now_ms, &p_book, &h_book).is_some() {
+            return None;
+        }
+        let eval_p = if cross_peg || pending.active.primary_price_scale != Decimal::ONE {
+            let scaled = scale_book_prices(&p_book, pending.active.primary_price_scale).ok()?;
+            if core_cfg.book_problem(now_ms, &scaled, &h_book).is_some() {
+                return None;
+            }
+            scaled
+        } else {
+            p_book
+        };
+        let (l1_bp, l2_bp) = crate::strategy::basis_rotation::evaluate_incumbent_close_edges(
+            &eval_p, &h_book, pos_sign, check_qty, slip_bps,
+        )?;
+        if l1_bp < ov.target_exit_bp || l2_bp < ov.target_exit_bp {
+            return None;
+        }
+        pending.preempted_for_cap_rotation = Some(ov);
+        self.metrics.cap_rotation_passive_preempts += 1;
+        Some("alo_cap_rotation_ioc")
     }
 }
 

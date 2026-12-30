@@ -552,6 +552,8 @@ pub struct PairBasisMetrics {
     pub imminent_funding_passive_preempts: u64,
     #[serde(default)]
     pub cap_rotation_exits_emitted: u64,
+    #[serde(default)]
+    pub cap_rotation_passive_preempts: u64,
     /// Subtotal of priceable fills on completed paired steps, excluding unknowns.
     pub total_est_fees_usd: f64,
     pub incomplete_cash_cycles: u64,

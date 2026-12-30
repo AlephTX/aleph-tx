@@ -5,6 +5,7 @@ use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 
 pub(super) struct Metrics {
     pub(super) gross: f64,
+    pub(super) abs_inv: Decimal,
     pub(super) reserved_primary: f64,
     pub(super) reserved_hedge: f64,
     pub(super) entry_reserved: f64,
@@ -36,15 +37,28 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn has_in_flight_exit(&self) -> bool {
         false
     }
+    fn has_resting_passive_exit(&self) -> bool {
+        false
+    }
+    fn has_latched_passive_rotation(&self) -> bool {
+        false
+    }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)>;
-    fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>);
+    fn set_rotation_exit_override(
+        &mut self,
+        ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    );
     fn cap_rotation_exits_emitted(&self) -> u64;
+    fn cap_rotation_passive_preempts(&self) -> u64 {
+        0
+    }
     fn open_incumbent_snapshot(
         &self,
         now_ms: u64,
         vis_p: &NormalizedLegBook,
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
+        allow_resting_passive: bool,
     ) -> Option<rotation::ReplayIncumbentState>;
     fn competitor_state(
         &self,
@@ -65,98 +79,6 @@ pub(super) trait PortfolioKernel<'a>: Sized {
         BasisReplayReport,
         same_kernel_portfolio::PortfolioSymbolFinishStats,
     )>;
-}
-
-impl<'a> PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
-    fn open(
-        cfg: &'a BasisReplayConfig,
-        shared: Option<SharedBudgetHandle>,
-        index: usize,
-    ) -> Result<Self> {
-        Self::new_with_budgets(cfg, shared, index)
-    }
-    fn bursts(&mut self) -> &mut VecDeque<SyntheticRateLimitBurst> {
-        &mut self.pending_bursts
-    }
-    fn refuse(&mut self, burst: SyntheticRateLimitBurst) {
-        self.trigger_rate_limit(burst);
-    }
-    fn is_open_or_active(&self) -> bool {
-        !self.no_open_orders()
-            || !self.pending_cancels.is_empty()
-            || !self.inv_primary.is_zero()
-            || !self.inv_hedge.is_zero()
-    }
-    fn is_entry_persistence_armed(&self) -> bool {
-        self.engine.core().is_entry_persistence_armed()
-    }
-    fn has_in_flight_exit(&self) -> bool {
-        self.pending_orders.iter().any(|o| {
-            matches!(
-                o.kind,
-                SameKernelOrderKind::Leg1 { is_entry: false }
-                    | SameKernelOrderKind::Leg2 { is_exit: true, .. }
-            )
-        }) || self
-            .st
-            .resting_leg1
-            .iter()
-            .any(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: false }))
-    }
-    fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
-        self.delayed_books_at(at)
-    }
-    fn set_rotation_exit_override(&mut self, ov: Option<(f64, bool)>) {
-        self.pending_rotation_exit_override = ov;
-    }
-    fn cap_rotation_exits_emitted(&self) -> u64 {
-        self.engine.core().counters.cap_rotation_exits_emitted
-    }
-    fn open_incumbent_snapshot(
-        &self,
-        now_ms: u64,
-        vis_p: &NormalizedLegBook,
-        vis_h: &NormalizedLegBook,
-        regime: SessionRegime,
-    ) -> Option<rotation::ReplayIncumbentState> {
-        same_kernel::SameKernelSession::open_incumbent_snapshot(self, now_ms, vis_p, vis_h, regime)
-    }
-    fn competitor_state(
-        &self,
-        now_ms: u64,
-        vis_p: &NormalizedLegBook,
-        vis_h: &NormalizedLegBook,
-        regime: SessionRegime,
-    ) -> Option<same_kernel_portfolio::ReplayCompetitorState> {
-        same_kernel::SameKernelSession::competitor_state(self, now_ms, vis_p, vis_h, regime)
-    }
-    fn advance(
-        &mut self,
-        frame: &BasisReplayFrame,
-        gate: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
-    ) -> Result<()> {
-        self.step_frame_with_gate(frame, Some(gate))
-    }
-    fn metrics(&self) -> Metrics {
-        let (reserved_primary, reserved_hedge) = self.current_reserved_notional_by_leg();
-        let (equity_primary, equity_hedge) = self.current_mid_equity_delta_by_leg();
-        Metrics {
-            gross: self.current_gross_notional_usd(),
-            reserved_primary,
-            reserved_hedge,
-            entry_reserved: self.current_entry_reserved_gross_notional_usd(),
-            equity_primary,
-            equity_hedge,
-        }
-    }
-    fn finish(
-        self,
-    ) -> Result<(
-        BasisReplayReport,
-        same_kernel_portfolio::PortfolioSymbolFinishStats,
-    )> {
-        self.finalize_with_portfolio_stats()
-    }
 }
 
 pub(super) fn run<'a, K: PortfolioKernel<'a>>(
@@ -210,6 +132,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     scheduled.sort_by_key(|(burst, _)| burst.trigger_at_ms);
     let mut scheduled = scheduled.into_iter().peekable();
     let mut sym_gross = vec![0.0_f64; n];
+    let mut sym_abs_inv = vec![Decimal::ZERO; n];
     let mut sym_reserved_gross = vec![0.0_f64; n];
     let mut sym_reserved_primary = vec![0.0_f64; n];
     let mut sym_reserved_hedge = vec![0.0_f64; n];
@@ -256,9 +179,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         } else {
             Vec::new()
         };
-    let mut last_rotation_ms: Option<u64> = None;
-    let mut sym_rotation_reentry_until_ms: Vec<u64> = vec![0; n];
-    let mut active_rotation_challenger: Option<(usize, usize, u64)> = None;
+    let mut rot_tracker = rotation::ReplayRotationTracker::new(n);
     let venue_caps_rt = venue_caps::VenueCapsRuntime::new(manifest, configs);
     let mut min_venue_equity_usd = venue_caps_rt.as_ref().map_or_else(
         BTreeMap::new,
@@ -341,12 +262,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             }
         }
 
-        if let Some((_, chal_i, until_ms)) = active_rotation_challenger
-            && (batch_ms >= until_ms || sessions[chal_i].is_open_or_active())
-        {
-            active_rotation_challenger = None;
-        }
-        let batch_active_chal = active_rotation_challenger.map(|(_, c, _)| c);
+        let batch_active_chal = rot_tracker.batch_active_challenger(batch_ms, &sessions);
 
         if track_batch_books {
             if flat_mode.is_some() {
@@ -394,7 +310,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         &observed_funding_clock,
                         &observed_primary_lease_ok,
                         &observed_reference_oracle_px,
-                        &sym_rotation_reentry_until_ms,
+                        &rot_tracker.reentry_until_ms,
                         batch_active_chal,
                         vc.as_ref(),
                         mode,
@@ -405,8 +321,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             }
         }
 
-        let batch_rot_plan = cap_rot
-            .enabled
+        let batch_rot_plan = (cap_rot.enabled && rot_tracker.can_plan_batch(&sessions))
             .then(|| {
                 let vc = venue_caps_rt.as_ref().map(|rt| {
                     rt.view(
@@ -422,8 +337,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         manifest,
                         configs,
                         batch_ms,
-                        last_rotation_ms,
-                        sym_rotation_reentry_until_ms: &sym_rotation_reentry_until_ms,
+                        last_rotation_ms: rot_tracker.last_rotation_ms,
+                        sym_rotation_reentry_until_ms: &rot_tracker.reentry_until_ms,
                         sym_reserved_gross: &sym_reserved_gross,
                         sym_off_hours: &sym_off_hours,
                         sym_imrs: &sym_imrs,
@@ -454,9 +369,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                     }
                 }
             }
-            let active_chal = active_rotation_challenger.and_then(|(_, c, u)| {
-                (frame.now_ms < u && !sessions[c].is_open_or_active()).then_some(c)
-            });
+            let active_chal = rot_tracker.active_challenger_for_step(frame.now_ms, &sessions);
 
             let quota_util_pct = if manifest.quota_priority.is_some() {
                 shared_hedge_budget
@@ -575,7 +488,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 observed_books: &flat_observed_books,
                 batch_stepped: &batch_stepped,
                 sym_last_declined_books: &sym_last_declined_books,
-                sym_rotation_reentry_until_ms: &sym_rotation_reentry_until_ms,
+                sym_rotation_reentry_until_ms: &rot_tracker.reentry_until_ms,
                 active_rotation_challenger: active_chal,
                 competitor_states: &competitor_states,
                 observed_fx: &observed_fx,
@@ -589,9 +502,10 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             };
             let rot_ov = batch_rot_plan
                 .filter(|d| d.incumbent_slot_idx == sym_idx)
-                .map(|d| (d.target_exit_bp, d.force_ioc));
+                .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
             let before_rot_emitted = sessions[sym_idx].cap_rotation_exits_emitted();
-            let prev_gross = sym_gross[sym_idx];
+            let before_rot_preempts = sessions[sym_idx].cap_rotation_passive_preempts();
+            let prev_abs_inv = sym_abs_inv[sym_idx];
             sessions[sym_idx].set_rotation_exit_override(rot_ov);
             let adv_res = sessions[sym_idx].advance(&frame, &|cand| {
                 let d = same_kernel_portfolio::evaluate_portfolio_entry_gate(&gate_ctx, cand);
@@ -604,26 +518,18 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             adv_res?;
 
             let m = sessions[sym_idx].metrics();
-            let rot_dispatched = if let Some(dec) =
-                batch_rot_plan.filter(|d| d.incumbent_slot_idx == sym_idx)
-                && sessions[sym_idx].cap_rotation_exits_emitted() > before_rot_emitted
-                && (m.gross + 1e-6 < prev_gross || sessions[sym_idx].has_in_flight_exit())
-            {
-                let until = frame.now_ms.saturating_add(cap_rot.cooldown_ms);
-                last_rotation_ms = Some(frame.now_ms);
-                sym_rotation_reentry_until_ms[sym_idx] =
-                    sym_rotation_reentry_until_ms[sym_idx].max(until);
-                active_rotation_challenger = Some((sym_idx, dec.challenger_slot_idx, until));
-                true
-            } else {
-                false
-            };
-            if let Some((inc_i, chal_i, _)) = active_rotation_challenger
-                && sym_idx == chal_i
-                && !sessions[inc_i].is_open_or_active()
-            {
-                active_rotation_challenger = None;
-            }
+            let rot_dispatched = rot_tracker.on_symbol_stepped(
+                sym_idx,
+                frame.now_ms,
+                cap_rot.cooldown_ms,
+                batch_rot_plan,
+                &sessions,
+                before_rot_emitted,
+                before_rot_preempts,
+                prev_abs_inv,
+                m.abs_inv,
+            );
+            sym_abs_inv[sym_idx] = m.abs_inv;
             let prev_res_p = sym_reserved_primary[sym_idx];
             let prev_res_h = sym_reserved_hedge[sym_idx];
             let prev_eq_p = sym_eq_delta_primary[sym_idx];
@@ -694,9 +600,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 } else {
                     None
                 };
-                let cur_chal = active_rotation_challenger.and_then(|(_, c, u)| {
-                    (batch_ms < u && !sessions[c].is_open_or_active()).then_some(c)
-                });
+                let cur_chal = rot_tracker.active_challenger_for_step(batch_ms, &sessions);
                 if let Some(mode) = flat_mode {
                     let changed = rot_dispatched
                         || (m.reserved_primary - prev_res_p).abs() > 1e-6
@@ -727,7 +631,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                             &observed_funding_clock,
                             &observed_primary_lease_ok,
                             &observed_reference_oracle_px,
-                            &sym_rotation_reentry_until_ms,
+                            &rot_tracker.reentry_until_ms,
                             cur_chal,
                             vc.as_ref(),
                             mode,

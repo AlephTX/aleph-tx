@@ -459,8 +459,9 @@ where
         coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
         let rot_ov = rot_plan
             .filter(|d| d.incumbent_slot_idx == idx)
-            .map(|d| (d.target_exit_bp, d.force_ioc));
+            .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
         let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
+        let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
         coords[idx].set_rotation_exit_override(rot_ov);
         let outcome_res = coords[idx]
             .step_live_with_entry_gate(
@@ -475,24 +476,17 @@ where
             )
             .await;
         coords[idx].set_rotation_exit_override(None);
+        rotation_state.record_step_rotation_outcome(
+            idx,
+            rot_plan,
+            &coords[idx],
+            outcome_res.as_ref().ok(),
+            before_rot_emitted,
+            before_rot_preempts,
+            slot_now,
+            policy.cap_rotation.cooldown_ms,
+        );
         let outcome = outcome_res?;
-        if let Some(dec) = rot_plan.filter(|d| d.incumbent_slot_idx == idx)
-            && coords[idx].metrics().cap_rotation_exits_emitted > before_rot_emitted
-            && (matches!(
-                outcome,
-                PairStepOutcome::ShadowSignal {
-                    action_kind: "exit_pair_ioc",
-                    ..
-                } | PairStepOutcome::PairedExecuted { kind: "exit", .. }
-            ) || coords[idx].has_active_passive_exit())
-        {
-            rotation_state.record_rotation_for_challenger(
-                idx,
-                dec.challenger_slot_idx,
-                slot_now,
-                policy.cap_rotation.cooldown_ms,
-            );
-        }
         let mut mutated_virtual = false;
         match outcome {
             PairStepOutcome::ShadowSignal {
@@ -777,3 +771,7 @@ mod m22_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m22_r2_tests.rs"]
 mod m22_r2_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m23_tests.rs"]
+mod m23_tests;

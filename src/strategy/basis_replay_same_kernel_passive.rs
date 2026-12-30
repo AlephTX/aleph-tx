@@ -16,7 +16,7 @@
 //! discard the request, and accepted orders retain its original venue cancel boundary.
 use super::*;
 use crate::strategy::sequential_basis::{
-    SequentialAction, SequentialLeg, SequentialLegTerminalInput, SequentialState,
+    SequentialAction, SequentialLeg, SequentialLegTerminalInput,
 };
 use crate::strategy::track02_allocator::passive_leg1_net_edge_bps;
 
@@ -83,8 +83,8 @@ pub(super) struct RestingLeg1 {
     pub(super) order: SameKernelPendingOrder,
     arrived_ms: u64,
     rest_until_ms: u64,
-    cancel: Option<PassiveCancel>,
-    filled: Decimal,
+    pub(super) cancel: Option<PassiveCancel>,
+    pub(super) filled: Decimal,
     fees_usd: f64,
     last_depth_consumed_snapshot: Option<(u64, u64)>,
     last_fill_local_ms: Option<u64>,
@@ -92,7 +92,7 @@ pub(super) struct RestingLeg1 {
     pending_partial_cancel_at_ms: Option<u64>,
     terminal_notify_at_ms: Option<u64>,
     terminal_latched: bool,
-    admitted: bool,
+    pub(super) admitted: bool,
     arrival_frame_cross: bool,
     /// Whether the newest book with `source_ms <= arrived_ms` would cross the limit.
     pre_arrival_cross: bool,
@@ -123,11 +123,12 @@ enum CancelCause {
     HedgeUnavailable,
     Drain,
     ImminentFunding,
+    CapRotation(crate::strategy::basis_rotation::RotationExitOverride),
     PartialFill,
 }
 
 #[derive(Clone, Copy)]
-struct PassiveCancel {
+pub(super) struct PassiveCancel {
     requested_ms: u64,
     effective_ms: u64,
     cause: CancelCause,
@@ -493,6 +494,11 @@ impl same_kernel::SameKernelSession<'_> {
                 self.passive_stats().drain_cancels += 1;
                 self.st.imminent_funding_passive_preempts += 1;
             }
+            CancelCause::CapRotation(ov) => {
+                self.passive_stats().drain_cancels += 1;
+                self.st.cap_rotation_passive_preempts += 1;
+                self.latched_passive_rotation_override = Some(ov);
+            }
             CancelCause::EdgeFloor => self.passive_stats().edge_floor_cancels += 1,
             CancelCause::HedgeUnavailable => self.passive_stats().unavailable_hedge_cancels += 1,
             CancelCause::PartialFill => self.passive_stats().partial_fill_cancels += 1,
@@ -524,6 +530,13 @@ impl same_kernel::SameKernelSession<'_> {
             && self.imminent_funding_preempts_resting_exit(frame, rest.order.qty - rest.filled)
         {
             return Some(CancelCause::ImminentFunding);
+        }
+        if !is_entry
+            && !self.st.current_fx_voluntary_exit_blocked
+            && let Some(ov) = self.pending_rotation_exit_override.filter(|o| o.force_ioc)
+            && self.cap_rotation_preempts_resting_exit(frame, ov)
+        {
+            return Some(CancelCause::CapRotation(ov));
         }
         let (threshold_bp, fee_bps) = self
             .engine
@@ -687,6 +700,7 @@ impl same_kernel::SameKernelSession<'_> {
                 SameKernelOrderKind::Leg1 { is_entry: false }
             )
         {
+            self.latched_passive_rotation_override = None;
             self.passive_stats().exits_passive_maker += 1;
         }
         self.leg1_terminal(frame, &rest.order, rest.filled, rest.fees_usd)
@@ -737,31 +751,6 @@ impl same_kernel::SameKernelSession<'_> {
             lighter_book: vis_hedge,
             daily_loss: &self.daily_loss,
         })
-    }
-
-    /// Entry notional still reserved by resting passive Leg 1 orders and their pending hedges
-    /// at hedge mid `hm`, split by `(primary_usd, hedge_usd)`.
-    pub(super) fn resting_leg1_reserved_notional_by_leg_at(&self, hm: f64) -> (f64, f64) {
-        self.st
-            .resting_leg1
-            .iter()
-            .filter(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: true }))
-            .fold((0.0_f64, 0.0_f64), |(p_acc, h_acc), r| {
-                let q = (r.order.qty - r.filled).to_f64().unwrap_or(0.0);
-                let px = (r.order.limit_price * self.primary_mtm_scale())
-                    .to_f64()
-                    .unwrap_or(0.0);
-                let hedge_px = match self.engine.state() {
-                    SequentialState::Leg1InFlight(pending) => {
-                        pending.decision_leg2_px.to_f64().unwrap_or(hm)
-                    }
-                    _ => hm,
-                };
-                (
-                    p_acc + q * px,
-                    h_acc + r.order.qty.to_f64().unwrap_or(0.0) * hedge_px,
-                )
-            })
     }
 }
 

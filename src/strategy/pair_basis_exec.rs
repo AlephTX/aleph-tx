@@ -32,6 +32,8 @@ use crate::runtime::venue_port::{
 use crate::strategy::basis_core::{
     BasisCoreAction, BasisCoreBooksInput, BasisCoreEngine, BasisMarketContext,
 };
+use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
+use crate::strategy::basis_rotation::RotationExitOverride;
 use crate::strategy::kalman_basis::SessionRegime;
 use aleph_domain::Clock;
 use aleph_exec::journal::ExecutionJournal;
@@ -69,9 +71,8 @@ pub struct PairBasisCoordinator<P: VenuePort, H: VenuePort> {
     pub(super) book_order: metrics::BookOrderState,
     pub(super) leg2_jump_tracker: super::leg2_guard::Leg2MidJumpTracker,
     pub(super) arrival_latency: super::leg2_guard::ArrivalLatencyEwma,
-    pub(super) funding_carry_ranking:
-        crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
-    pub(super) pending_rotation_exit_override: Option<(f64, bool)>,
+    pub(super) funding_carry_ranking: FundingCarryRankingConfig,
+    pub(super) pending_rotation_exit_override: Option<RotationExitOverride>,
     pub(super) metrics: PairBasisMetrics,
 }
 
@@ -435,7 +436,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .evaluate_tick(clock, external_daily_loss, sample, check_blocked)
             .await;
         if let Ok(PairStepOutcome::Hold { ref reason }) = out
-            && reason == "alo_imminent_funding_ioc"
+            && (reason == "alo_imminent_funding_ioc" || reason == "alo_cap_rotation_ioc")
             && !self.halted
             && self.active_passive_exit.is_none()
             && self.has_open_position()

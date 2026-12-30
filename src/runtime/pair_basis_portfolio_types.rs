@@ -80,6 +80,8 @@ pub struct PortfolioShadowReport {
     pub total_imminent_funding_passive_preempts: u64,
     #[serde(default)]
     pub total_cap_rotation_exits_emitted: u64,
+    #[serde(default)]
+    pub total_cap_rotation_passive_preempts: u64,
     pub total_fx_blocks: u64,
     pub fx_block_reasons: BTreeMap<String, u64>,
     pub total_budget_blocks: u64,
@@ -100,6 +102,7 @@ pub(crate) fn build_portfolio_shadow_report(
     let mut total_imminent_funding_exits_emitted = 0_u64;
     let mut total_imminent_funding_passive_preempts = 0_u64;
     let mut total_cap_rotation_exits_emitted = 0_u64;
+    let mut total_cap_rotation_passive_preempts = 0_u64;
     let mut total_valid_observations = 0_u64;
     let mut total_fx_blocks = 0_u64;
     let mut total_fx_block_reasons = BTreeMap::<String, u64>::new();
@@ -112,6 +115,7 @@ pub(crate) fn build_portfolio_shadow_report(
         total_imminent_funding_exits_emitted += slot.metrics.imminent_funding_exits_emitted;
         total_imminent_funding_passive_preempts += slot.metrics.imminent_funding_passive_preempts;
         total_cap_rotation_exits_emitted += slot.metrics.cap_rotation_exits_emitted;
+        total_cap_rotation_passive_preempts += slot.metrics.cap_rotation_passive_preempts;
         total_valid_observations += slot.metrics.valid_observations;
         total_fx_blocks += slot.metrics.fx_blocks;
         for (reason, count) in &slot.fx_block_reasons {
@@ -145,6 +149,7 @@ pub(crate) fn build_portfolio_shadow_report(
         total_imminent_funding_exits_emitted,
         total_imminent_funding_passive_preempts,
         total_cap_rotation_exits_emitted,
+        total_cap_rotation_passive_preempts,
         total_fx_blocks,
         fx_block_reasons: total_fx_block_reasons,
         total_budget_blocks,
@@ -205,4 +210,96 @@ impl PortfolioRiskCaps {
             max_venue_leverage: 100.0,
         }
     }
+}
+
+/// Give `chal_idx` first right of refusal ahead of all other flat slots in `slice` while
+/// preserving Tier-1 priority for open positions, active passive exits, and confirmed residuals.
+pub(in crate::runtime::pair_basis_portfolio) fn promote_challenger_after_open_slots<
+    P: crate::runtime::venue_port::VenuePort,
+    H: crate::runtime::venue_port::VenuePort,
+>(
+    slice: &mut [usize],
+    coords: &[crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
+    chal_idx: Option<usize>,
+) {
+    let Some(chal) = chal_idx else {
+        return;
+    };
+    if coords
+        .get(chal)
+        .is_none_or(|c| c.has_open_position() || c.has_active_passive_exit())
+    {
+        return;
+    }
+    let Some(chal_pos) = slice.iter().position(|&s| s == chal) else {
+        return;
+    };
+    let Some(first_flat) = slice.iter().position(|&s| {
+        let c = &coords[s];
+        !c.has_open_position()
+            && !c.has_active_passive_exit()
+            && c.confirmed_unplanned_residual_since_ms().is_none()
+    }) else {
+        return;
+    };
+    if chal_pos > first_flat {
+        slice[first_flat..=chal_pos].rotate_right(1);
+    }
+}
+
+/// Apply virtual notional, venue-open, and booked intra-window margin releases when a `dry_run`
+/// shadow sweep emits `ShadowSignal { action_kind: "exit_pair_ioc", .. }` (`P1-1`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::pair_basis_portfolio) fn apply_shadow_virtual_exit_release<
+    P: crate::runtime::venue_port::VenuePort,
+    H: crate::runtime::venue_port::VenuePort,
+>(
+    coord: &crate::strategy::pair_basis::PairBasisCoordinator<P, H>,
+    telemetry: &super::telemetry::PortfolioTelemetry,
+    qty: Option<rust_decimal::Decimal>,
+    p_venue: &'static str,
+    h_venue: &'static str,
+    per_leg: bool,
+    virtual_agg_one_side_usd: &mut f64,
+    virtual_venue_open: &mut BTreeMap<&'static str, f64>,
+    virtual_venue_margin: &mut BTreeMap<&'static str, f64>,
+) -> bool {
+    use rust_decimal::Decimal;
+    use rust_decimal::prelude::ToPrimitive;
+    let open_ntl = coord.open_notional_usd();
+    let inv_abs = coord
+        .core()
+        .inv_primary()
+        .abs()
+        .max(coord.core().inv_hedge().abs());
+    if !open_ntl.is_finite() || open_ntl <= 0.0 || inv_abs <= Decimal::ZERO {
+        return false;
+    }
+    let cfg = coord.config();
+    let dust = cfg.primary.step_size.min(cfg.hedge.step_size) * Decimal::new(5, 1);
+    let frac = match qty {
+        Some(q) if q > Decimal::ZERO && (inv_abs - q).abs() <= dust => 1.0,
+        Some(q) if q > Decimal::ZERO => (q / inv_abs).to_f64().unwrap_or(1.0).clamp(0.0, 1.0),
+        _ => return false,
+    };
+    let released_ntl = open_ntl * frac;
+    if !released_ntl.is_finite() || released_ntl <= 0.0 {
+        return false;
+    }
+    *virtual_agg_one_side_usd -= released_ntl;
+    *virtual_venue_open.entry(p_venue).or_insert(0.0) -= released_ntl;
+    if per_leg || h_venue != p_venue {
+        *virtual_venue_open.entry(h_venue).or_insert(0.0) -= released_ntl;
+    }
+    let rel_p = telemetry.slot_booked_intra_margin(&cfg.pair_id, p_venue) * frac;
+    if rel_p.is_finite() && rel_p > 0.0 {
+        *virtual_venue_margin.entry(p_venue).or_insert(0.0) -= rel_p;
+    }
+    if h_venue != p_venue {
+        let rel_h = telemetry.slot_booked_intra_margin(&cfg.pair_id, h_venue) * frac;
+        if rel_h.is_finite() && rel_h > 0.0 {
+            *virtual_venue_margin.entry(h_venue).or_insert(0.0) -= rel_h;
+        }
+    }
+    true
 }

@@ -388,6 +388,12 @@ impl same_kernel::SameKernelSession<'_> {
                 reason: "orphan_fx_scale_overflow",
             };
         };
+        let latched_rot = self.latched_passive_rotation_override.take();
+        let rot_ov = if frame.now_ms <= self.cfg.window.eval_end_ms {
+            self.pending_rotation_exit_override.or(latched_rot)
+        } else {
+            None
+        };
         self.engine.on_books_with_portfolio_gate(
             SequentialBooksInput {
                 now_ms: frame.now_ms,
@@ -406,7 +412,7 @@ impl same_kernel::SameKernelSession<'_> {
                 entry_block_reason: fx_res.entry_block_reason,
                 corrupt_fx_fallback: fx_res.corrupt_fx_fallback,
                 block_voluntary_exit: fx_res.block_voluntary_exit,
-                rotation_exit_override: self.pending_rotation_exit_override,
+                rotation_exit_override: rot_ov,
                 ..BasisMarketContext::default()
             },
             gate,

@@ -76,6 +76,8 @@ struct SimInner {
     account_scope: String,
     #[cfg(test)]
     on_next_submit: Option<SubmitHook>,
+    #[cfg(test)]
+    cancel_polls_remaining: usize,
     resting: Option<SimRestingOrder>,
     cancel_calls: usize,
     account_queries: usize,
@@ -116,6 +118,8 @@ impl SimVenuePort {
                 account_scope: "synthetic".into(),
                 #[cfg(test)]
                 on_next_submit: None,
+                #[cfg(test)]
+                cancel_polls_remaining: 0,
                 resting: None,
                 cancel_calls: 0,
                 account_queries: 0,
@@ -165,6 +169,10 @@ impl SimVenuePort {
     #[cfg(test)]
     pub(crate) fn on_next_submit(&self, hook: impl FnOnce() + Send + 'static) {
         self.inner.lock().on_next_submit = Some(SubmitHook(Box::new(hook)));
+    }
+    #[cfg(test)]
+    pub(crate) fn set_cancel_settle_delay_polls(&self, polls: usize) {
+        self.inner.lock().cancel_polls_remaining = polls;
     }
     pub fn set_position(&self, qty: Decimal) {
         self.inner.lock().position_qty = qty;
@@ -262,6 +270,11 @@ impl SimVenuePort {
         }
         if r.canceled {
             if r.uncertain_after_cancel {
+                return None;
+            }
+            #[cfg(test)]
+            if g.cancel_polls_remaining > 0 {
+                g.cancel_polls_remaining -= 1;
                 return None;
             }
             let filled = (r.qty * r.fill_on_cancel_ratio)

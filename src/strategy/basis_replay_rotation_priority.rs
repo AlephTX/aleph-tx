@@ -330,3 +330,365 @@ impl<'a> ReplaySession<'a> {
             .reserved_notional_by_leg_at(self.last_pm, self.last_hm)
     }
 }
+
+/// Stateful per-replay rotation cooldown, priority-challenger, and resting passive preempt tracker.
+pub(in crate::strategy::basis_replay) struct ReplayRotationTracker {
+    pub(in crate::strategy::basis_replay) last_rotation_ms: Option<u64>,
+    pub(in crate::strategy::basis_replay) reentry_until_ms: Vec<u64>,
+    active_challenger: Option<(usize, usize, u64)>,
+    pending_passive_preempt: Option<(usize, usize)>,
+}
+
+impl ReplayRotationTracker {
+    pub(in crate::strategy::basis_replay) fn new(n: usize) -> Self {
+        Self {
+            last_rotation_ms: None,
+            reentry_until_ms: vec![0_u64; n],
+            active_challenger: None,
+            pending_passive_preempt: None,
+        }
+    }
+
+    pub(in crate::strategy::basis_replay) fn batch_active_challenger<
+        'a,
+        K: portfolio::PortfolioKernel<'a>,
+    >(
+        &mut self,
+        batch_ms: u64,
+        sessions: &[K],
+    ) -> Option<usize> {
+        if let Some((_, chal_i, until_ms)) = self.active_challenger
+            && (batch_ms >= until_ms || sessions[chal_i].is_open_or_active())
+        {
+            self.active_challenger = None;
+        }
+        self.active_challenger.map(|(_, c, _)| c)
+    }
+
+    pub(in crate::strategy::basis_replay) fn can_plan_batch<
+        'a,
+        K: portfolio::PortfolioKernel<'a>,
+    >(
+        &self,
+        sessions: &[K],
+    ) -> bool {
+        !self.pending_passive_preempt.is_some_and(|(inc, _)| {
+            sessions[inc].has_resting_passive_exit() || sessions[inc].has_latched_passive_rotation()
+        })
+    }
+
+    pub(in crate::strategy::basis_replay) fn active_challenger_for_step<
+        'a,
+        K: portfolio::PortfolioKernel<'a>,
+    >(
+        &self,
+        now_ms: u64,
+        sessions: &[K],
+    ) -> Option<usize> {
+        self.active_challenger
+            .and_then(|(_, c, u)| (now_ms < u && !sessions[c].is_open_or_active()).then_some(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::strategy::basis_replay) fn on_symbol_stepped<
+        'a,
+        K: portfolio::PortfolioKernel<'a>,
+    >(
+        &mut self,
+        sym_idx: usize,
+        now_ms: u64,
+        cooldown_ms: u64,
+        batch_rot_plan: Option<crate::strategy::basis_rotation::RotationDecision>,
+        sessions: &[K],
+        before_rot_emitted: u64,
+        before_rot_preempts: u64,
+        prev_abs_inv: Decimal,
+        new_abs_inv: Decimal,
+    ) -> bool {
+        let mut rot_dispatched = false;
+        let inv_reduced = new_abs_inv < prev_abs_inv;
+        let arm = |this: &mut Self, inc: usize, chal: usize| {
+            let until = now_ms.saturating_add(cooldown_ms);
+            this.last_rotation_ms = Some(now_ms);
+            this.reentry_until_ms[inc] = this.reentry_until_ms[inc].max(until);
+            this.active_challenger = Some((inc, chal, until));
+        };
+        if let Some((inc, chal)) = self.pending_passive_preempt
+            && sym_idx == inc
+            && !sessions[inc].has_resting_passive_exit()
+            && !sessions[inc].has_latched_passive_rotation()
+        {
+            self.pending_passive_preempt = None;
+            if sessions[inc].cap_rotation_exits_emitted() > before_rot_emitted
+                || inv_reduced
+                || sessions[inc].has_in_flight_exit()
+            {
+                arm(self, inc, chal);
+                rot_dispatched = true;
+            }
+        } else if let Some(dec) = batch_rot_plan.filter(|d| d.incumbent_slot_idx == sym_idx) {
+            let emitted = sessions[sym_idx].cap_rotation_exits_emitted() > before_rot_emitted;
+            let preempted = sessions[sym_idx].cap_rotation_passive_preempts() > before_rot_preempts;
+            if emitted && (inv_reduced || sessions[sym_idx].has_in_flight_exit()) {
+                self.pending_passive_preempt = None;
+                arm(self, sym_idx, dec.challenger_slot_idx);
+                rot_dispatched = true;
+            } else if preempted {
+                if sessions[sym_idx].has_resting_passive_exit()
+                    || sessions[sym_idx].has_latched_passive_rotation()
+                {
+                    self.pending_passive_preempt = Some((sym_idx, dec.challenger_slot_idx));
+                } else if inv_reduced || sessions[sym_idx].has_in_flight_exit() {
+                    self.pending_passive_preempt = None;
+                    arm(self, sym_idx, dec.challenger_slot_idx);
+                    rot_dispatched = true;
+                }
+            }
+        }
+        if let Some((inc_i, chal_i, _)) = self.active_challenger
+            && sym_idx == chal_i
+            && !sessions[inc_i].has_in_flight_exit()
+        {
+            self.active_challenger = None;
+        }
+        rot_dispatched
+    }
+}
+
+impl<'a> same_kernel::SameKernelSession<'a> {
+    pub(in crate::strategy::basis_replay) fn imminent_funding_preempts_resting_exit(
+        &self,
+        frame: &BasisReplayFrame,
+        remaining_qty: Decimal,
+    ) -> bool {
+        let fs = &self.cfg.core.funding_settlement;
+        if !fs.enabled || !fs.imminent_exit.enabled || !fs.imminent_exit.force_ioc {
+            return false;
+        }
+        let pos_sign: i8 = if self.inv_primary > self.dust {
+            1
+        } else if self.inv_primary < -self.dust {
+            -1
+        } else {
+            return false;
+        };
+        let now_ms = frame.now_ms;
+        let eff_regime = same_kernel_portfolio::same_kernel_regime(self.cfg, now_ms, frame.regime);
+        let (eff_band_exit_bp, eff_slippage_bps) = match self.cfg.core.session_bands {
+            Some(bands) if bands.enabled => {
+                let b = bands.active_band(eff_regime);
+                (b.exit_bp, b.slippage_bps)
+            }
+            _ => (self.cfg.core.exit_bp, self.cfg.core.slippage_bps),
+        };
+        let clock = self
+            .decision_feed_override
+            .map_or(frame.funding_clock, |(_, fc)| fc);
+        let p_scale = if self.fx_enabled() {
+            let Some(scales) = self.st.current_eval_fx_scales else {
+                return false;
+            };
+            scales.for_primary_side(pos_sign < 0)
+        } else {
+            Decimal::ONE
+        };
+        let books = self
+            .last_visible_primary
+            .as_ref()
+            .zip(self.last_visible_hedge.as_ref())
+            .and_then(|(p, h)| {
+                self.cfg
+                    .core
+                    .book_problem(now_ms, p, h)
+                    .is_none()
+                    .then_some((p, h, p_scale))
+            });
+        crate::strategy::basis_funding_ranking::should_preempt_resting_passive_exit_for_imminent_funding(
+            fs,
+            clock,
+            now_ms,
+            pos_sign,
+            eff_band_exit_bp,
+            eff_slippage_bps,
+            remaining_qty,
+            books,
+        )
+    }
+
+    pub(in crate::strategy::basis_replay) fn cap_rotation_preempts_resting_exit(
+        &self,
+        frame: &BasisReplayFrame,
+        ov: crate::strategy::basis_rotation::RotationExitOverride,
+    ) -> bool {
+        if !ov.force_ioc
+            || self.inv_primary.abs() <= self.dust
+            || (self.inv_primary + self.inv_hedge).abs() > self.dust
+        {
+            return false;
+        }
+        let pos_sign: i8 = if self.inv_primary > self.dust { 1 } else { -1 };
+        let Ok(full_close_qty) = quantize_shared_step_qty(
+            self.inv_primary.abs().min(self.inv_hedge.abs()),
+            self.cfg.constraints.primary_step_size,
+            self.cfg.constraints.hedge_step_size,
+        ) else {
+            return false;
+        };
+        let check_qty = ov
+            .max_close_qty
+            .map_or(full_close_qty, |q| full_close_qty.min(q));
+        if check_qty <= self.dust {
+            return false;
+        }
+        let now_ms = frame.now_ms;
+        let eff_regime = same_kernel_portfolio::same_kernel_regime(self.cfg, now_ms, frame.regime);
+        let eff_slippage_bps = match self.cfg.core.session_bands {
+            Some(bands) if bands.enabled => bands.active_band(eff_regime).slippage_bps,
+            _ => self.cfg.core.slippage_bps,
+        };
+        let (Some(p), Some(h)) = (
+            self.last_visible_primary.as_ref(),
+            self.last_visible_hedge.as_ref(),
+        ) else {
+            return false;
+        };
+        if self.cfg.core.book_problem(now_ms, p, h).is_some() {
+            return false;
+        }
+        let eval_p = if self.fx_enabled() {
+            let Some(scales) = self.st.current_eval_fx_scales else {
+                return false;
+            };
+            let Ok(scaled) = crate::strategy::pair_basis::scale_book_prices_sided(p, scales) else {
+                return false;
+            };
+            if self.cfg.core.book_problem(now_ms, &scaled, h).is_some() {
+                return false;
+            }
+            scaled
+        } else {
+            p.clone()
+        };
+        crate::strategy::basis_rotation::evaluate_incumbent_close_edges(
+            &eval_p,
+            h,
+            pos_sign,
+            check_qty,
+            eff_slippage_bps,
+        )
+        .is_some_and(|(l1, l2)| l1 >= ov.target_exit_bp && l2 >= ov.target_exit_bp)
+    }
+}
+
+impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
+    fn open(
+        cfg: &'a BasisReplayConfig,
+        shared: Option<SharedBudgetHandle>,
+        index: usize,
+    ) -> Result<Self> {
+        Self::new_with_budgets(cfg, shared, index)
+    }
+    fn bursts(&mut self) -> &mut VecDeque<SyntheticRateLimitBurst> {
+        &mut self.pending_bursts
+    }
+    fn refuse(&mut self, burst: SyntheticRateLimitBurst) {
+        self.trigger_rate_limit(burst);
+    }
+    fn is_open_or_active(&self) -> bool {
+        !self.no_open_orders()
+            || !self.pending_cancels.is_empty()
+            || !self.inv_primary.is_zero()
+            || !self.inv_hedge.is_zero()
+    }
+    fn is_entry_persistence_armed(&self) -> bool {
+        self.engine.core().is_entry_persistence_armed()
+    }
+    fn has_in_flight_exit(&self) -> bool {
+        self.pending_orders.iter().any(|o| {
+            matches!(
+                o.kind,
+                SameKernelOrderKind::Leg1 { is_entry: false }
+                    | SameKernelOrderKind::Leg2 { is_exit: true, .. }
+            )
+        }) || self.has_resting_passive_exit()
+            || self.has_latched_passive_rotation()
+    }
+    fn has_resting_passive_exit(&self) -> bool {
+        self.st
+            .resting_leg1
+            .iter()
+            .any(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: false }))
+    }
+    fn has_latched_passive_rotation(&self) -> bool {
+        self.latched_passive_rotation_override.is_some()
+    }
+    fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
+        self.delayed_books_at(at)
+    }
+    fn set_rotation_exit_override(
+        &mut self,
+        ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    ) {
+        self.pending_rotation_exit_override = ov;
+    }
+    fn cap_rotation_exits_emitted(&self) -> u64 {
+        self.engine.core().counters.cap_rotation_exits_emitted
+    }
+    fn cap_rotation_passive_preempts(&self) -> u64 {
+        self.st.cap_rotation_passive_preempts
+    }
+    fn open_incumbent_snapshot(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+        allow_resting_passive: bool,
+    ) -> Option<rotation::ReplayIncumbentState> {
+        same_kernel::SameKernelSession::open_incumbent_snapshot(
+            self,
+            now_ms,
+            vis_p,
+            vis_h,
+            regime,
+            allow_resting_passive,
+        )
+    }
+    fn competitor_state(
+        &self,
+        now_ms: u64,
+        vis_p: &NormalizedLegBook,
+        vis_h: &NormalizedLegBook,
+        regime: SessionRegime,
+    ) -> Option<same_kernel_portfolio::ReplayCompetitorState> {
+        same_kernel::SameKernelSession::competitor_state(self, now_ms, vis_p, vis_h, regime)
+    }
+    fn advance(
+        &mut self,
+        frame: &BasisReplayFrame,
+        gate: &dyn Fn(PortfolioEntryCandidate<'_>) -> PortfolioEntryGateDecision,
+    ) -> Result<()> {
+        self.step_frame_with_gate(frame, Some(gate))
+    }
+    fn metrics(&self) -> portfolio::Metrics {
+        let (reserved_primary, reserved_hedge) = self.current_reserved_notional_by_leg();
+        let (equity_primary, equity_hedge) = self.current_mid_equity_delta_by_leg();
+        portfolio::Metrics {
+            gross: self.current_gross_notional_usd(),
+            abs_inv: self.inv_primary.abs() + self.inv_hedge.abs(),
+            reserved_primary,
+            reserved_hedge,
+            entry_reserved: self.current_entry_reserved_gross_notional_usd(),
+            equity_primary,
+            equity_hedge,
+        }
+    }
+    fn finish(
+        self,
+    ) -> Result<(
+        BasisReplayReport,
+        same_kernel_portfolio::PortfolioSymbolFinishStats,
+    )> {
+        self.finalize_with_portfolio_stats()
+    }
+}

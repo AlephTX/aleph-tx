@@ -159,6 +159,8 @@ pub(in crate::strategy::pair_basis) struct PendingPassiveExit {
     pub(in crate::strategy::pair_basis) last_supervised: Option<SupervisedSecondBook>,
     pub(in crate::strategy::pair_basis) route_candidate: Option<RouteCandidate>,
     pub(in crate::strategy::pair_basis) preempted_for_imminent_funding: bool,
+    pub(in crate::strategy::pair_basis) preempted_for_cap_rotation:
+        Option<crate::strategy::basis_rotation::RotationExitOverride>,
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
@@ -252,6 +254,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         }
         if force_reason.is_none() {
             force_reason = self.maybe_preempt_resting_passive_for_imminent_funding(now_ms_fn());
+        }
+        if force_reason.is_none() {
+            force_reason = self.maybe_preempt_resting_passive_for_cap_rotation(now_ms_fn());
         }
         self.step_active_passive_exit_inner(
             &now_ms_fn,
@@ -406,6 +411,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     pending.finish_ctx.decision_fx = None;
                 }
                 let preempted = pending.preempted_for_imminent_funding;
+                let preempted_rot = pending.preempted_for_cap_rotation;
                 let out = self
                     .finish_paired_after_leg1(
                         pending.finish_ctx,
@@ -421,6 +427,15 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 if preempted && matches!(out, PairStepOutcome::Hold { .. }) {
                     return Ok(PairStepOutcome::Hold {
                         reason: "alo_imminent_funding_ioc".to_owned(),
+                    });
+                }
+                if force_cancel_reason != Some("alo_shutdown_drain")
+                    && let Some(rot_ov) = preempted_rot
+                    && matches!(out, PairStepOutcome::Hold { .. })
+                {
+                    self.pending_rotation_exit_override = Some(rot_ov);
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "alo_cap_rotation_ioc".to_owned(),
                     });
                 }
                 Ok(out)
