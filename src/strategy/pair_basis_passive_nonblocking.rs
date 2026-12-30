@@ -159,8 +159,7 @@ pub(in crate::strategy::pair_basis) struct PendingPassiveExit {
     pub(in crate::strategy::pair_basis) last_supervised: Option<SupervisedSecondBook>,
     pub(in crate::strategy::pair_basis) route_candidate: Option<RouteCandidate>,
     pub(in crate::strategy::pair_basis) preempted_for_imminent_funding: bool,
-    pub(in crate::strategy::pair_basis) preempted_for_cap_rotation:
-        Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    pub(in crate::strategy::pair_basis) preempted_for_cap_rotation: bool,
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
@@ -430,10 +429,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     });
                 }
                 if force_cancel_reason != Some("alo_shutdown_drain")
-                    && let Some(rot_ov) = preempted_rot
+                    && preempted_rot
                     && matches!(out, PairStepOutcome::Hold { .. })
                 {
-                    self.pending_rotation_exit_override = Some(rot_ov);
                     return Ok(PairStepOutcome::Hold {
                         reason: "alo_cap_rotation_ioc".to_owned(),
                     });

@@ -50,9 +50,16 @@ impl<'a, K: PortfolioKernel<'a>> PortfolioKernel<'a> for EmptyTolerantKernel<'a,
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
         allow_resting_passive: bool,
+        revalidate_canceling: bool,
     ) -> Option<rotation::ReplayIncumbentState> {
-        self.inner
-            .open_incumbent_snapshot(now_ms, vis_p, vis_h, regime, allow_resting_passive)
+        self.inner.open_incumbent_snapshot(
+            now_ms,
+            vis_p,
+            vis_h,
+            regime,
+            allow_resting_passive,
+            revalidate_canceling,
+        )
     }
     fn competitor_state(
         &self,

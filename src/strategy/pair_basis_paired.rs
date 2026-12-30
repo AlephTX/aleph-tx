@@ -401,7 +401,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     last_supervised: None,
                     route_candidate: self.route.candidate.clone(),
                     preempted_for_imminent_funding: false,
-                    preempted_for_cap_rotation: None,
+                    preempted_for_cap_rotation: false,
                 }));
                 return Ok(PairStepOutcome::Hold {
                     reason: "passive_exit_resting".to_owned(),

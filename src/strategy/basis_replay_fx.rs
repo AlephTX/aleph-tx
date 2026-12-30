@@ -383,12 +383,12 @@ impl same_kernel::SameKernelSession<'_> {
         fx_res: &mut ReplayFxResolution,
         gate: SequentialEntryGate<'_>,
     ) -> SequentialAction {
+        let latched_rot = self.latched_passive_rotation_override.take();
         let Some(eval_p) = self.eval_primary_book(vis_p, fx_res) else {
             return SequentialAction::Hold {
                 reason: "orphan_fx_scale_overflow",
             };
         };
-        let latched_rot = self.latched_passive_rotation_override.take();
         let rot_ov = if frame.now_ms <= self.cfg.window.eval_end_ms {
             self.pending_rotation_exit_override.or(latched_rot)
         } else {

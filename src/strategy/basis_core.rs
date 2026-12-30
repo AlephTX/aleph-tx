@@ -1667,24 +1667,19 @@ impl BasisCoreEngine {
                 let p_vis =
                     primary.visible_size_within_limit(direction_primary_buy, primary_limit_px);
                 let h_vis = hedge.visible_size_within_limit(!direction_primary_buy, hedge_limit_px);
-                let rot_max_qty = rot_ov.and_then(|ov| {
-                    (!timed_out
-                        && !forced_residual_exit
-                        && close_edge_bp < imminent_eval.eff_exit_bp)
-                        .then_some(ov.max_close_qty)
-                        .flatten()
-                });
-                let max_close = self.size_paired_exit_qty(
+                let (max_close, used_exit_bp) = self.size_exit_for_voluntary_override(
+                    timed_out || forced_residual_exit,
                     direction_primary_buy,
-                    primary,
-                    hedge,
-                    primary_limit_px,
-                    hedge_limit_px,
+                    (primary, hedge),
+                    (primary_limit_px, hedge_limit_px),
                     (p_vis, h_vis),
                     eff_slippage_bps,
-                    (!(timed_out || forced_residual_exit)).then_some(eff_exit_bp),
-                    rot_max_qty,
+                    close_edge_bp,
+                    eff_exit_bp,
+                    imminent_eval.eff_exit_bp,
+                    rot_ov,
                 );
+                self.last_eff_exit_bp = used_exit_bp;
                 let lim = (primary_limit_px, hedge_limit_px);
                 if let Err(reason) =
                     self.validate_exit_qty(max_close, (primary, hedge), direction_primary_buy, lim)
@@ -1701,7 +1696,7 @@ impl BasisCoreEngine {
                 self.counters.exits_emitted += 1;
                 self.record_voluntary_exit_override_flags(
                     timed_out || forced_residual_exit,
-                    eff_exit_bp,
+                    used_exit_bp,
                     imminent_eval.eff_exit_bp,
                     imminent_eval.imminent_target_bp,
                     rot_ov,

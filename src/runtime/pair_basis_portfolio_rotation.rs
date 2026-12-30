@@ -2,13 +2,13 @@
 //! (`Milestone 22A`) plus shared portfolio sleep/passive-wake utilities.
 
 pub(in crate::runtime::pair_basis_portfolio) use super::super::types::{
-    apply_shadow_virtual_exit_release, promote_challenger_after_open_slots,
+    apply_shadow_virtual_exit_release, next_passive_wake_at, promote_challenger_after_open_slots,
+    sleep_interruptible,
 };
 use super::budget::{slot_effective_imr, uses_per_leg_venue_open};
 use super::ranking::{book_l2_order_valid, estimate_fast_net_entry_edge_bp_with_policy};
-use super::{PortfolioTelemetry, SiblingBudgetSnapshot};
+use super::{PortfolioTelemetry, SiblingBudgetSnapshot, VirtualSweepOverlay};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
-use crate::runtime::app_harness::ShutdownLatch;
 use crate::runtime::pair_basis_portfolio::config::{
     PortfolioFlatRankingMode, PortfolioNotionalCapBasis,
 };
@@ -28,31 +28,6 @@ use crate::strategy::pair_basis::{
     effective_equity_after_reserve, scale_book_prices_sided,
 };
 use rust_decimal::Decimal;
-use std::time::{Duration, Instant};
-
-/// Bound total sleep by a monotonic checkpoint even if individual timers wake late.
-pub(in crate::runtime::pair_basis_portfolio) async fn sleep_interruptible(
-    shutdown: &ShutdownLatch,
-    duration: Duration,
-) {
-    let start = tokio::time::Instant::now();
-    while !shutdown.is_triggered() {
-        let rem = duration.saturating_sub(start.elapsed());
-        if rem.is_zero() {
-            break;
-        }
-        tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
-    }
-}
-
-pub(in crate::runtime::pair_basis_portfolio) fn next_passive_wake_at<P: VenuePort, H: VenuePort>(
-    coords: &[PairBasisCoordinator<P, H>],
-) -> Option<Instant> {
-    coords
-        .iter()
-        .filter_map(PairBasisCoordinator::next_passive_wake_at)
-        .min()
-}
 
 /// Stateful per-portfolio rotation cooldown & rotated-incumbent re-entry churn guard.
 pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRotationState {
@@ -83,6 +58,7 @@ struct ChallengerMeta {
     eff_imr: f64,
     siblings: SiblingBudgetSnapshot,
     slot_val: crate::strategy::pair_basis::SlotValuation,
+    extra_margin: (f64, f64),
     venue_deductions: (f64, f64),
 }
 
@@ -205,6 +181,19 @@ impl PortfolioRotationState {
         }
     }
 
+    pub(in crate::runtime::pair_basis_portfolio) fn take_pending_passive_preempt(
+        &mut self,
+        idx: usize,
+    ) -> Option<usize> {
+        match self.pending_passive_preempt {
+            Some((inc, chal)) if inc == idx => {
+                self.pending_passive_preempt = None;
+                Some(chal)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::runtime::pair_basis_portfolio) fn on_slot_stepped<P: VenuePort, H: VenuePort>(
         &mut self,
         idx: usize,
@@ -230,6 +219,37 @@ impl PortfolioRotationState {
         caps: PortfolioRiskCaps,
         policy: PortfolioLoopPolicy,
         slot_retry_after_ms: &[u64],
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) -> Option<RotationDecision>
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    {
+        self.plan_tick_with_overlay(
+            coords,
+            telemetry,
+            daily_loss,
+            caps,
+            policy,
+            slot_retry_after_ms,
+            None,
+            now_ms,
+            fx_provider,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn plan_tick_with_overlay<P, H, F>(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        virtual_overlay: Option<VirtualSweepOverlay<'_>>,
         now_ms: u64,
         fx_provider: &mut F,
     ) -> Option<RotationDecision>
@@ -468,8 +488,26 @@ impl PortfolioRotationState {
             {
                 continue;
             }
-            let siblings =
+            let mut siblings =
                 SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
+            let mut extra_margin = (0.0_f64, 0.0_f64);
+            if let Some(ov) = virtual_overlay {
+                siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
+                if let Some(vo) = ov.venue_open {
+                    siblings.primary_venue_open = (siblings.primary_venue_open
+                        + vo.get(p_venue).copied().unwrap_or(0.0))
+                    .max(0.0);
+                    siblings.hedge_venue_open = (siblings.hedge_venue_open
+                        + vo.get(h_venue).copied().unwrap_or(0.0))
+                    .max(0.0);
+                }
+                if let Some(vm) = ov.venue_margin {
+                    extra_margin = (
+                        vm.get(p_venue).copied().unwrap_or(0.0),
+                        vm.get(h_venue).copied().unwrap_or(0.0),
+                    );
+                }
+            }
             let slot_val = coord.slot_valuation();
             let min_entry_usd = cfg
                 .primary
@@ -490,7 +528,7 @@ impl PortfolioRotationState {
                 cfg.clip_usd,
                 min_entry_usd,
                 (p_venue, h_venue),
-                (0.0, 0.0),
+                extra_margin,
                 venue_deductions,
                 caps,
                 policy,
@@ -509,6 +547,7 @@ impl PortfolioRotationState {
                 eff_imr,
                 siblings,
                 slot_val,
+                extra_margin,
                 venue_deductions,
             };
             let max_unlocked = inc_meta
@@ -579,48 +618,6 @@ impl PortfolioRotationState {
 }
 
 impl PortfolioTelemetry {
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::pair_basis_portfolio) fn maybe_rerank_live_tail_with_rotation<
-        P: VenuePort,
-        H: VenuePort,
-        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
-    >(
-        &self,
-        pass: &super::SlotPass,
-        tail: &mut [usize],
-        coords: &[PairBasisCoordinator<P, H>],
-        idx: usize,
-        before_sib: super::SlotSiblingState,
-        should_rerank: bool,
-        daily_loss: &DailyLossGuard,
-        caps: PortfolioRiskCaps,
-        policy: PortfolioLoopPolicy,
-        slot_retry_after_ms: &[u64],
-        rotation_reentry_until_ms: &[u64],
-        priority_challenger: Option<usize>,
-        now_ms: u64,
-        fx_provider: &mut F,
-    ) {
-        if tail.is_empty() {
-            return;
-        }
-        if should_rerank
-            || super::SlotSiblingState::capture(&coords[idx]).changed_since(before_sib, now_ms)
-        {
-            let mut nb = self.ranking_budget_with_policy(
-                coords,
-                daily_loss,
-                caps,
-                policy,
-                slot_retry_after_ms,
-                None,
-            );
-            nb.rotation_reentry_until_ms = Some(rotation_reentry_until_ms);
-            pass.rerank_tail_with_budget(tail, coords, now_ms, fx_provider, Some(nb));
-        }
-        promote_challenger_after_open_slots(tail, coords, priority_challenger);
-    }
-
     pub(in crate::runtime::pair_basis_portfolio) fn slot_booked_intra_margin(
         &self,
         pair_id: &str,
@@ -668,7 +665,7 @@ impl PortfolioTelemetry {
             .copied()
             .unwrap_or(0.0)
             .max(0.0);
-        let eff_intra = (cur_intra - released_margin_usd.max(0.0)).max(0.0);
+        let eff_intra = (cur_intra - released_margin_usd).max(0.0);
         let eff_avail = (avail - venue_equity_deduction_usd - eff_intra).max(0.0);
         let used_margin = (eff_equity - eff_avail).max(0.0);
         let util = used_margin / eff_equity;
@@ -753,8 +750,10 @@ impl PortfolioTelemetry {
                 Some((chal.eff_imr, legs))
             }
         };
-        let rel_p = self.slot_booked_intra_margin(&inc.pair_id, chal.p_venue) * f;
-        let rel_h = self.slot_booked_intra_margin(&inc.pair_id, chal.h_venue) * f;
+        let rel_p =
+            self.slot_booked_intra_margin(&inc.pair_id, chal.p_venue) * f - chal.extra_margin.0;
+        let rel_h =
+            self.slot_booked_intra_margin(&inc.pair_id, chal.h_venue) * f - chal.extra_margin.1;
         let p_rem = self.venue_headroom_with_released_margin(
             chal.p_venue,
             p_open,

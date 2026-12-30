@@ -353,7 +353,7 @@ where
     let any_confirmed_residual = coords
         .iter()
         .any(|c| c.confirmed_unplanned_residual_since_ms().is_some());
-    let rot_plan = if !any_confirmed_residual {
+    let mut rot_plan = if !any_confirmed_residual {
         rotation_state.plan_tick(
             coords,
             telemetry,
@@ -367,6 +367,7 @@ where
     } else {
         None
     };
+    let mut sweep_mutated_for_rot = false;
     let mut virtual_agg_one_side_usd = 0.0_f64;
     let mut virtual_venue_open = BTreeMap::<&'static str, f64>::new();
     let mut virtual_venue_margin = BTreeMap::<&'static str, f64>::new();
@@ -412,6 +413,11 @@ where
         let before_fx_blocks = coords[idx].metrics().fx_blocks;
         let mut observed_fx: Option<(u64, Option<FxQuote>)> = None;
         let mut last_budget_block: Option<&'static str> = None;
+        let slot_reentry_until = rotation_state
+            .reentry_blocked_until_ms()
+            .get(idx)
+            .copied()
+            .unwrap_or(0);
         let gate = |ts, slot_val| {
             use crate::strategy::pair_basis::EntryGateDecision as D;
             let dec = if telemetry.venue_in_cooldown(p_venue, ts)
@@ -422,7 +428,7 @@ where
                 D::Block("pending_position_confirmation")
             } else if siblings.confirmed_unplanned_residual {
                 D::Block("sibling_unplanned_residual")
-            } else if rotation_state.is_reentry_blocked(idx, ts) {
+            } else if ts < slot_reentry_until {
                 D::Block("cap_rotation_cooldown")
             } else if daily_loss.would_breach(
                 gate_budget.live_effective_equity_usd(slot_val),
@@ -456,37 +462,38 @@ where
             }
             dec
         };
-        coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
-        let rot_ov = rot_plan
-            .filter(|d| d.incumbent_slot_idx == idx)
-            .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
-        let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
-        let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
-        coords[idx].set_rotation_exit_override(rot_ov);
-        let outcome_res = coords[idx]
-            .step_live_with_entry_gate(
+        let ov = VirtualSweepOverlay {
+            agg_one_side_usd: virtual_agg_one_side_usd,
+            venue_open: Some(&virtual_venue_open),
+            venue_margin: Some(&virtual_venue_margin),
+        };
+        let rot_ctx = super::types::RotationStepCtx {
+            telemetry,
+            daily_loss,
+            external_daily_loss: None,
+            caps,
+            policy,
+            slot_retry_after_ms,
+            virtual_overlay: Some(ov),
+        };
+        let mut step_fx = |p_ccy: &str, h_ccy: &str, decision_ms: u64| {
+            let quote = fx_provider(p_ccy, h_ccy, decision_ms);
+            observed_fx = Some((decision_ms, quote));
+            quote
+        };
+        let outcome = rot_ctx
+            .step_slot_with_rotation(
+                idx,
+                &mut sweep_mutated_for_rot,
+                &mut rot_plan,
+                coords,
+                rotation_state,
                 clock,
-                |p_ccy, h_ccy, decision_ms| {
-                    let quote = fx_provider(p_ccy, h_ccy, decision_ms);
-                    observed_fx = Some((decision_ms, quote));
-                    quote
-                },
                 None,
+                &mut step_fx,
                 gate,
             )
-            .await;
-        coords[idx].set_rotation_exit_override(None);
-        rotation_state.record_step_rotation_outcome(
-            idx,
-            rot_plan,
-            &coords[idx],
-            outcome_res.as_ref().ok(),
-            before_rot_emitted,
-            before_rot_preempts,
-            slot_now,
-            policy.cap_rotation.cooldown_ms,
-        );
-        let outcome = outcome_res?;
+            .await?;
         let mut mutated_virtual = false;
         match outcome {
             PairStepOutcome::ShadowSignal {
@@ -575,6 +582,7 @@ where
             if mutated_virtual
                 || SlotSiblingState::capture(&coords[idx]).changed_since(before_sib, rr_ms)
             {
+                sweep_mutated_for_rot = true;
                 let overlay = VirtualSweepOverlay {
                     agg_one_side_usd: virtual_agg_one_side_usd,
                     venue_open: Some(&virtual_venue_open),
@@ -775,3 +783,7 @@ mod m22_r2_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m23_tests.rs"]
 mod m23_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m23_r2_tests.rs"]
+mod m23_r2_tests;

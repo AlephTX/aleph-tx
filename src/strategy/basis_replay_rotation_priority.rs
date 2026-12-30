@@ -377,6 +377,24 @@ impl ReplayRotationTracker {
         })
     }
 
+    pub(in crate::strategy::basis_replay) fn is_pending_passive_preempt_target(
+        &self,
+        sym_idx: usize,
+    ) -> bool {
+        self.pending_passive_preempt
+            .is_some_and(|(inc, _)| inc == sym_idx)
+    }
+
+    pub(in crate::strategy::basis_replay) fn update_pending_passive_preempt_challenger(
+        &mut self,
+        inc: usize,
+        chal: usize,
+    ) {
+        if self.pending_passive_preempt.is_some_and(|(i, _)| i == inc) {
+            self.pending_passive_preempt = Some((inc, chal));
+        }
+    }
+
     pub(in crate::strategy::basis_replay) fn active_challenger_for_step<
         'a,
         K: portfolio::PortfolioKernel<'a>,
@@ -631,6 +649,12 @@ impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     ) {
         self.pending_rotation_exit_override = ov;
     }
+    fn set_latched_passive_rotation_override(
+        &mut self,
+        ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    ) {
+        self.latched_passive_rotation_override = ov;
+    }
     fn cap_rotation_exits_emitted(&self) -> u64 {
         self.engine.core().counters.cap_rotation_exits_emitted
     }
@@ -644,6 +668,7 @@ impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
         allow_resting_passive: bool,
+        revalidate_canceling: bool,
     ) -> Option<rotation::ReplayIncumbentState> {
         same_kernel::SameKernelSession::open_incumbent_snapshot(
             self,
@@ -652,6 +677,7 @@ impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
             vis_h,
             regime,
             allow_resting_passive,
+            revalidate_canceling,
         )
     }
     fn competitor_state(

@@ -41,6 +41,72 @@ fn ceil_step_for_notional(
 }
 
 impl BasisCoreEngine {
+    /// Size a paired exit while keeping mandatory (`timed_out` / `forced_residual_exit`), natural
+    /// convergence, and imminent-funding exits 100% unclipped, and capping rotation-subsidized
+    /// partial-tranche depth strictly at `max_close_qty` (`Milestone 23A`, Round 6 `[P1-1]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn size_exit_for_voluntary_override(
+        &self,
+        mandatory_exit: bool,
+        direction_primary_buy: bool,
+        books: (&NormalizedLegBook, &NormalizedLegBook),
+        limits: (Decimal, Decimal),
+        vis: (Decimal, Decimal),
+        eff_slippage_bps: f64,
+        close_edge_bp: f64,
+        eff_exit_bp: f64,
+        pre_rotation_exit_bp: f64,
+        rot_ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    ) -> (Decimal, f64) {
+        if !mandatory_exit
+            && eff_exit_bp < pre_rotation_exit_bp
+            && let Some(q_rot) = rot_ov.and_then(|o| o.max_close_qty)
+        {
+            let natural_qty = if close_edge_bp >= pre_rotation_exit_bp {
+                self.size_paired_exit_qty(
+                    direction_primary_buy,
+                    books.0,
+                    books.1,
+                    limits.0,
+                    limits.1,
+                    vis,
+                    eff_slippage_bps,
+                    Some(pre_rotation_exit_bp),
+                    None,
+                )
+            } else {
+                Decimal::ZERO
+            };
+            let rot_qty = self.size_paired_exit_qty(
+                direction_primary_buy,
+                books.0,
+                books.1,
+                limits.0,
+                limits.1,
+                vis,
+                eff_slippage_bps,
+                Some(eff_exit_bp),
+                Some(q_rot),
+            );
+            if natural_qty >= rot_qty {
+                return (natural_qty, pre_rotation_exit_bp);
+            }
+            return (rot_qty, eff_exit_bp);
+        }
+        let qty = self.size_paired_exit_qty(
+            direction_primary_buy,
+            books.0,
+            books.1,
+            limits.0,
+            limits.1,
+            vis,
+            eff_slippage_bps,
+            (!mandatory_exit).then_some(eff_exit_bp),
+            None,
+        );
+        (qty, eff_exit_bp)
+    }
+
     /// Slippage cap used for emergency single-leg residual unwinds and matching feasibility checks.
     ///
     /// Honors `exit_reprice_slippage_bps` (configured from `orphan_unwind_slippage_bps`) when set so

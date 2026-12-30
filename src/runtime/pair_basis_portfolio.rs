@@ -360,7 +360,7 @@ where
         );
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
-        let rot_plan = if !draining && !sweep_active && !any_confirmed_residual {
+        let mut rot_plan = if !draining && !sweep_active && !any_confirmed_residual {
             rotation_state.plan_tick(
                 &coords,
                 &telemetry,
@@ -374,6 +374,7 @@ where
         } else {
             None
         };
+        let mut sweep_mutated_for_rot = false;
         let mut tick_ran_any_slot = false;
         let mut tick_had_err = false;
         let mut tick_systemic_err = false;
@@ -432,6 +433,11 @@ where
             let cooled = |ts| {
                 telemetry.venue_in_cooldown(p_venue, ts) || telemetry.venue_in_cooldown(h_venue, ts)
             };
+            let slot_reentry_until = rotation_state
+                .reentry_blocked_until_ms()
+                .get(idx)
+                .copied()
+                .unwrap_or(0);
             let gate = |ts, slot_val| {
                 use crate::strategy::pair_basis::EntryGateDecision as D;
                 let pre = if shutdown.is_triggered() {
@@ -451,7 +457,7 @@ where
                     Some("pending_position_confirmation")
                 } else if siblings.confirmed_unplanned_residual {
                     Some("sibling_unplanned_residual")
-                } else if rotation_state.is_reentry_blocked(idx, ts) {
+                } else if ts < slot_reentry_until {
                     Some("cap_rotation_cooldown")
                 } else if portfolio_daily_loss.would_breach(
                     gate_budget.live_effective_equity_usd(slot_val),
@@ -489,33 +495,28 @@ where
                 }
                 dec
             };
-            coords[idx].set_funding_carry_ranking(policy.funding_carry_ranking);
-            let rot_ov = rot_plan
-                .filter(|d| d.incumbent_slot_idx == idx)
-                .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
-            let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
-            let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
-            coords[idx].set_rotation_exit_override(rot_ov);
-            coords[idx].set_passive_reconcile_at(Some(due.into()));
-            let step = coords[idx]
-                .step_live_with_entry_gate(
+            let rot_ctx = types::RotationStepCtx {
+                telemetry: &telemetry,
+                daily_loss: &portfolio_daily_loss,
+                external_daily_loss: Some(&portfolio_daily_loss),
+                caps,
+                policy,
+                slot_retry_after_ms: &slot_retry_after_ms,
+                virtual_overlay: None,
+            };
+            let step = rot_ctx
+                .step_slot_with_rotation(
+                    idx,
+                    &mut sweep_mutated_for_rot,
+                    &mut rot_plan,
+                    &mut coords,
+                    &mut rotation_state,
                     &SystemClock,
+                    Some(due.into()),
                     &mut fx_provider,
-                    Some(&portfolio_daily_loss),
                     gate,
                 )
                 .await;
-            coords[idx].set_rotation_exit_override(None);
-            rotation_state.record_step_rotation_outcome(
-                idx,
-                rot_plan,
-                &coords[idx],
-                step.as_ref().ok(),
-                before_rot_emitted,
-                before_rot_preempts,
-                SystemClock.now_unix_ms(),
-                policy.cap_rotation.cooldown_ms,
-            );
             let truncated = coords[idx].finish_passive_checkpoint();
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
             let should_rerank = match step {
@@ -597,6 +598,12 @@ where
                 }
             };
             let rr_ms = SystemClock.now_unix_ms();
+            if should_rerank
+                || telemetry::SlotSiblingState::capture(&coords[idx])
+                    .changed_since(before_sib, rr_ms)
+            {
+                sweep_mutated_for_rot = true;
+            }
             rotation_state.on_slot_stepped(idx, &coords, false);
             telemetry.maybe_rerank_live_tail_with_rotation(
                 &pass,

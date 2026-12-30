@@ -616,3 +616,177 @@ fn m23_p23b_same_kernel_resting_passive_exit_preemption_0ms_and_50ms_and_serde()
     assert_eq!(parsed.total_cap_rotation_passive_preempts, 0);
     assert_eq!(parsed.symbols[0].report.cap_rotation_passive_preempts, 0);
 }
+
+#[test]
+fn m23_r2_p1_1_and_p1_2_dust_l1_partial_cap_and_delayed_preempt_revalidation() {
+    let t0 = 1_700_000_000_000_u64;
+    let window = ReplayWindowSpec {
+        warmup_start_ms: t0,
+        eval_start_ms: t0 + 1_000,
+        eval_end_ms: t0 + 60_000,
+        drain_end_ms: t0 + 65_000,
+    };
+
+    // 1. [P1-1] Dual-kernel exact Carbon High counterexample:
+    //    SYM_A holds +3.0 ($600 gross); Primary bids = [(100.03, 0.05), (99.99, 20.0)] (dust L1 >= exit_bp 2.0,
+    //    L2 -1.0 < 2.0), Hedge asks = [(100.00, 20.0)]. SYM_B quotes +10 bp for $100 (1.0 unit).
+    //    Must unwind ONLY 1.0 unit (keeping 2.0 open!), NEVER full 3.0!
+    let cfg_a = sym_cfg(window, 100.0, 300.0, 0, 0);
+    let cfg_b = sym_cfg(window, 100.0, 100.0, 0, 0);
+    let mut fa = vec![mk_frame(
+        t0,
+        ("99.99", "20"),
+        ("100.00", "20"),
+        ("100.00", "20"),
+        ("100.01", "20"),
+    )];
+    let mut fb = fa.clone();
+    for step_i in 0..3_u64 {
+        let ts = t0 + 1_000 + step_i * 1_000;
+        fa.push(mk_frame(
+            ts,
+            ("99.78", "20"),
+            ("99.80", "20"),
+            ("99.98", "20"),
+            ("100.00", "20"),
+        ));
+        fb.push(mk_frame(
+            ts,
+            ("99.99", "20"),
+            ("100.00", "20"),
+            ("99.99", "20"),
+            ("100.01", "20"),
+        ));
+    }
+    let t_rot = t0 + 12_000;
+    let dust_l1_frame = BasisReplayFrame {
+        now_ms: t_rot,
+        primary: NormalizedLegBook {
+            source_ms: t_rot,
+            receipt_ms: t_rot,
+            bid_px: dec("100.03"),
+            bid_sz: dec("0.05"),
+            ask_px: dec("100.05"),
+            ask_sz: dec("20"),
+            bids: vec![(dec("100.03"), dec("0.05")), (dec("99.99"), dec("20"))],
+            asks: vec![(dec("100.05"), dec("20"))],
+        },
+        hedge: book(t_rot, ("99.98", "20"), ("100.00", "20")),
+        reference_oracle_px: None,
+        regime: SessionRegime::UsRth,
+        primary_lease_ok: true,
+        adl_shock: None,
+        funding_clock: None,
+        hedge_rtt_ms: None,
+        realized_vol_bps_per_sqrt_s: None,
+        leg_settlements: Default::default(),
+        fx_quote: None,
+    };
+    fa.push(dust_l1_frame);
+    // SYM_B quotes +10 bp (99.88 ask vs 99.98 bid): full unwind diluted to 10/3 - 2.93 = +0.4 < 5.0,
+    // partial 1.0 tranche = 10 - 2.8 = +7.2 >= 5.0!
+    fb.push(mk_frame(
+        t_rot,
+        ("99.86", "20"),
+        ("99.88", "20"),
+        ("99.98", "20"),
+        ("100.00", "20"),
+    ));
+    let manifest_p1 = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(601.0),
+        flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+        cap_rotation: CapRotationConfig {
+            enabled: true,
+            min_hold_dwell_ms: 5_000,
+            min_net_rotation_gain_bps: 5.0,
+            exit_edge_floor_bps: -10.0,
+            cooldown_ms: 30_000,
+            force_ioc: true,
+            allow_partial_tranche: true,
+            ..Default::default()
+        },
+        entries: vec![sym_spec("SYM_A"), sym_spec("SYM_B")],
+        ..Default::default()
+    };
+    let cfgs_p1 = vec![cfg_a, cfg_b];
+    for (lbl, rep) in [
+        (
+            "legacy",
+            run_portfolio_basis_replay(&manifest_p1, &cfgs_p1, vec![fa.clone(), fb.clone()])
+                .unwrap(),
+        ),
+        (
+            "same_kernel",
+            run_same_kernel_portfolio_basis_replay(&manifest_p1, &cfgs_p1, vec![fa, fb]).unwrap(),
+        ),
+    ] {
+        assert_eq!(rep.total_cap_rotation_exits_emitted, 1, "{lbl}");
+        assert!(
+            (rep.symbols[0].report.terminal_inv_primary - 2.0).abs() < 1e-6,
+            "{lbl}: dust L1 touch >= exit_bp must keep 2.0 clips open, got {}",
+            rep.symbols[0].report.terminal_inv_primary
+        );
+        assert_eq!(rep.symbols[1].report.entries_filled, 1, "{lbl}");
+    }
+
+    // 2. [P1-2] SameKernel delayed passive preempt revalidation when challenger vanishes before settle:
+    //    SYM_A rests passive exit, preempt cancel fires at T0, challenger SYM_B drops to 0 bp at T1
+    //    when cancel settles -> SYM_A MUST NOT cross IOC at -1 bp loss and MUST NOT arm cooldown_ms!
+    let mut cfg_p = sym_cfg(window, 100.0, 100.0, 0, 50);
+    cfg_p.core.exit_bp = 2.0;
+    cfg_p.execution_latency.execution_mode = ReplayExecutionMode::SequentialBounded;
+    cfg_p.track02_extensions = Some(Track02ExtensionsConfig {
+        leg1_passive_exit_wait_ms: 15_000,
+        leg1_early_passive_exit_bp: Some(-2.0),
+        ..Default::default()
+    });
+    let cfg_c = sym_cfg(window, 100.0, 100.0, 0, 50);
+    let fa_v: Vec<_> = [
+        (t0, "99.99", "100.00", "100.00", "100.01"),
+        (t0 + 1_000, "99.78", "99.80", "99.98", "100.00"),
+        (t0 + 4_000, "99.99", "100.01", "99.98", "100.00"),
+        (t0 + 7_000, "99.99", "100.01", "99.98", "100.00"),
+        (t0 + 7_060, "99.99", "100.01", "99.98", "100.00"),
+        (t0 + 7_500, "99.99", "100.01", "99.98", "100.00"),
+    ]
+    .into_iter()
+    .map(|(ts, pb, pa, hb, ha)| mk_frame(ts, (pb, "20"), (pa, "20"), (hb, "20"), (ha, "20")))
+    .collect();
+    let fb_v: Vec<_> = [
+        (t0, "99.99", "100.00", "100.00", "100.01"),
+        (t0 + 1_000, "99.99", "100.00", "99.99", "100.01"),
+        (t0 + 4_000, "99.99", "100.00", "99.99", "100.01"),
+        (t0 + 7_000, "99.78", "99.80", "99.98", "100.00"), // spikes -> triggers preempt cancel
+        (t0 + 7_060, "99.99", "100.00", "99.99", "100.01"), // vanishes right when cancel settles!
+        (t0 + 7_500, "99.99", "100.00", "99.99", "100.01"),
+    ]
+    .into_iter()
+    .map(|(ts, pb, pa, hb, ha)| mk_frame(ts, (pb, "20"), (pa, "20"), (hb, "20"), (ha, "20")))
+    .collect();
+    let manifest_v = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(200.0),
+        flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+        cap_rotation: CapRotationConfig {
+            enabled: true,
+            min_hold_dwell_ms: 5_000,
+            min_net_rotation_gain_bps: 5.0,
+            exit_edge_floor_bps: -10.0,
+            cooldown_ms: 60_000,
+            force_ioc: true,
+            preempt_resting_passive_exit: true,
+            ..Default::default()
+        },
+        entries: vec![sym_spec("SYM_A"), sym_spec("SYM_B")],
+        ..Default::default()
+    };
+    let rep_v =
+        run_same_kernel_portfolio_basis_replay(&manifest_v, &[cfg_p, cfg_c], vec![fa_v, fb_v])
+            .unwrap();
+    assert_eq!(rep_v.total_cap_rotation_passive_preempts, 1);
+    assert_eq!(
+        rep_v.total_cap_rotation_exits_emitted, 0,
+        "vanished challenger at cancel settle must NOT fire stale IOC exit"
+    );
+    assert_eq!(rep_v.symbols[0].report.exits_filled, 0);
+    assert!((rep_v.symbols[0].report.terminal_inv_primary - 1.0).abs() < 1e-6);
+}

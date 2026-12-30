@@ -72,6 +72,7 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
         _allow_resting_passive: bool,
+        _revalidate_canceling: bool,
     ) -> Option<ReplayIncumbentState> {
         ReplaySession::open_incumbent_snapshot(self, now_ms, vis_p, vis_h, regime)
     }
@@ -186,17 +187,19 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
         allow_resting_passive: bool,
+        revalidate_canceling: bool,
     ) -> Option<ReplayIncumbentState> {
-        let resting_passive_ok = allow_resting_passive
-            && self.pending_orders.is_empty()
+        let single_resting_exit = self.pending_orders.is_empty()
             && self.st.resting_leg1.len() == 1
             && matches!(
                 self.st.resting_leg1[0].order.kind,
                 SameKernelOrderKind::Leg1 { is_entry: false }
             )
             && self.st.resting_leg1[0].admitted
-            && self.st.resting_leg1[0].cancel.is_none()
             && self.st.resting_leg1[0].filled.is_zero();
+        let resting_passive_ok = single_resting_exit
+            && ((allow_resting_passive && self.st.resting_leg1[0].cancel.is_none())
+                || (revalidate_canceling && self.st.resting_leg1[0].cancel.is_some()));
         let orders_ok = self.no_open_orders() || resting_passive_ok;
         if now_ms < self.cfg.window.eval_start_ms
             || now_ms > self.cfg.window.eval_end_ms
@@ -212,6 +215,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             return None;
         }
         if !resting_passive_ok
+            && !revalidate_canceling
             && self.cfg.execution_latency.cancel_delay_ms > 0
             && self.last_cancel_or_order_ms.is_some_and(|t| {
                 now_ms < t.saturating_add(self.cfg.execution_latency.cancel_delay_ms)
@@ -387,14 +391,15 @@ pub(super) struct ReplayRotationInputs<'a> {
     pub(super) observed_reference_oracle_px: &'a [Option<Decimal>],
     pub(super) vc_view: Option<&'a VenueCapsView<'a>>,
     pub(super) total_capital_usd: f64,
+    pub(super) revalidate_canceling_slot: Option<usize>,
 }
 
-/// Evaluate whether any open balanced incumbent present in `batch` should proactively rotate out
-/// at `batch_ms` to unlock a currently cap-blocked actionable flat sibling.
+/// Evaluate whether any open balanced incumbent in `incumbent_indices` should proactively rotate
+/// out at `batch_ms` to unlock a currently cap-blocked actionable flat sibling.
 pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
     inp: ReplayRotationInputs<'_>,
     sessions: &[K],
-    batch: &[(usize, BasisReplayFrame)],
+    incumbent_indices: &[usize],
 ) -> Option<RotationDecision> {
     let ReplayRotationInputs {
         manifest,
@@ -414,6 +419,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
         observed_reference_oracle_px,
         vc_view,
         total_capital_usd,
+        revalidate_canceling_slot,
     } = inp;
     let rot_cfg = manifest.cap_rotation;
     if !rot_cfg.enabled || configs.len() < 2 {
@@ -441,7 +447,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
 
     let mut incumbents = Vec::new();
     let mut inc_meta = Vec::new();
-    for &(sym_idx, _) in batch {
+    for &sym_idx in incumbent_indices {
         let Some((vp, vh)) = observed_books.get(sym_idx).and_then(|o| o.as_ref()) else {
             continue;
         };
@@ -452,6 +458,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             vh,
             eff_reg,
             rot_cfg.preempt_resting_passive_exit,
+            revalidate_canceling_slot == Some(sym_idx),
         ) else {
             continue;
         };

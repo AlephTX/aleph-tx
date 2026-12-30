@@ -435,15 +435,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let mut out = self
             .evaluate_tick(clock, external_daily_loss, sample, check_blocked)
             .await;
-        if let Ok(PairStepOutcome::Hold { ref reason }) = out
-            && (reason == "alo_imminent_funding_ioc" || reason == "alo_cap_rotation_ioc")
-            && !self.halted
-            && self.active_passive_exit.is_none()
-            && self.has_open_position()
-        {
+        if let Some(clear_rot) = self.should_retry_after_passive_preempt(&out) {
             out = self
                 .evaluate_tick(clock, external_daily_loss, sample, check_blocked)
                 .await;
+            if clear_rot {
+                self.pending_rotation_exit_override = None;
+            }
         }
         if self.halted || !self.has_open_position() {
             self.route.end_deferral(

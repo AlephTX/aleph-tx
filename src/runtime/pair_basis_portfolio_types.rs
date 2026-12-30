@@ -303,3 +303,251 @@ pub(in crate::runtime::pair_basis_portfolio) fn apply_shadow_virtual_exit_releas
     }
     true
 }
+
+/// Bound total sleep by a monotonic checkpoint even if individual timers wake late.
+pub(in crate::runtime::pair_basis_portfolio) async fn sleep_interruptible(
+    shutdown: &crate::runtime::app_harness::ShutdownLatch,
+    duration: std::time::Duration,
+) {
+    let start = tokio::time::Instant::now();
+    while !shutdown.is_triggered() {
+        let rem = duration.saturating_sub(start.elapsed());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::time::sleep(rem.min(std::time::Duration::from_millis(50))).await;
+    }
+}
+
+pub(in crate::runtime::pair_basis_portfolio) fn next_passive_wake_at<
+    P: crate::runtime::venue_port::VenuePort,
+    H: crate::runtime::venue_port::VenuePort,
+>(
+    coords: &[crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
+) -> Option<std::time::Instant> {
+    coords
+        .iter()
+        .filter_map(crate::strategy::pair_basis::PairBasisCoordinator::next_passive_wake_at)
+        .min()
+}
+
+/// Borrowed portfolio rotation context shared by live and shadow slot sweeps (`P1-2`).
+pub(in crate::runtime::pair_basis_portfolio) struct RotationStepCtx<'a> {
+    pub(in crate::runtime::pair_basis_portfolio) telemetry:
+        &'a super::telemetry::PortfolioTelemetry,
+    pub(in crate::runtime::pair_basis_portfolio) daily_loss: &'a crate::daily_loss::DailyLossGuard,
+    pub(in crate::runtime::pair_basis_portfolio) external_daily_loss:
+        Option<&'a crate::daily_loss::DailyLossGuard>,
+    pub(in crate::runtime::pair_basis_portfolio) caps: PortfolioRiskCaps,
+    pub(in crate::runtime::pair_basis_portfolio) policy: PortfolioLoopPolicy,
+    pub(in crate::runtime::pair_basis_portfolio) slot_retry_after_ms: &'a [u64],
+    pub(in crate::runtime::pair_basis_portfolio) virtual_overlay:
+        Option<super::telemetry::VirtualSweepOverlay<'a>>,
+}
+
+impl RotationStepCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) async fn step_slot_with_rotation<
+        P: crate::runtime::venue_port::VenuePort,
+        H: crate::runtime::venue_port::VenuePort,
+        C: aleph_domain::Clock,
+        F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote> + Send,
+        G: FnMut(
+                u64,
+                crate::strategy::pair_basis::SlotValuation,
+            ) -> crate::strategy::pair_basis::EntryGateDecision
+            + Send,
+    >(
+        &self,
+        idx: usize,
+        dirty: &mut bool,
+        rot_plan: &mut Option<crate::strategy::basis_rotation::RotationDecision>,
+        coords: &mut [crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
+        rotation_state: &mut super::telemetry::PortfolioRotationState,
+        clock: &C,
+        passive_reconcile_at: Option<tokio::time::Instant>,
+        fx_provider: &mut F,
+        gate: G,
+    ) -> anyhow::Result<crate::strategy::pair_basis::PairStepOutcome> {
+        coords[idx].set_funding_carry_ranking(self.policy.funding_carry_ranking);
+        let now_ms = clock.now_unix_ms();
+        self.refresh_plan_if_dirty(
+            idx,
+            dirty,
+            rot_plan,
+            coords,
+            rotation_state,
+            now_ms,
+            fx_provider,
+        );
+        let rot_ov = rot_plan
+            .filter(|d| d.incumbent_slot_idx == idx)
+            .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
+        let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
+        let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
+        coords[idx].set_rotation_exit_override(rot_ov);
+        if let Some(due) = passive_reconcile_at {
+            coords[idx].set_passive_reconcile_at(Some(due));
+        }
+        let mut step = coords[idx]
+            .step_live_with_entry_gate(clock, &mut *fx_provider, self.external_daily_loss, gate)
+            .await;
+        coords[idx].set_rotation_exit_override(None);
+        let mut step_rot_plan = *rot_plan;
+        self.revalidate_passive_preempt(
+            idx,
+            coords,
+            rotation_state,
+            clock,
+            fx_provider,
+            &mut step,
+            &mut step_rot_plan,
+        )
+        .await;
+        rotation_state.record_step_rotation_outcome(
+            idx,
+            step_rot_plan,
+            &coords[idx],
+            step.as_ref().ok(),
+            before_rot_emitted,
+            before_rot_preempts,
+            clock.now_unix_ms(),
+            self.policy.cap_rotation.cooldown_ms,
+        );
+        step
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn refresh_plan_if_dirty<
+        P: crate::runtime::venue_port::VenuePort,
+        H: crate::runtime::venue_port::VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote>,
+    >(
+        &self,
+        idx: usize,
+        dirty: &mut bool,
+        rot_plan: &mut Option<crate::strategy::basis_rotation::RotationDecision>,
+        coords: &[crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
+        rotation_state: &super::telemetry::PortfolioRotationState,
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) {
+        if *dirty && rot_plan.is_some_and(|d| d.incumbent_slot_idx == idx) {
+            *rot_plan = rotation_state.plan_tick_with_overlay(
+                coords,
+                self.telemetry,
+                self.daily_loss,
+                self.caps,
+                self.policy,
+                self.slot_retry_after_ms,
+                self.virtual_overlay,
+                now_ms,
+                fx_provider,
+            );
+            *dirty = false;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) async fn revalidate_passive_preempt<
+        P: crate::runtime::venue_port::VenuePort,
+        H: crate::runtime::venue_port::VenuePort,
+        C: aleph_domain::Clock,
+        F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote> + Send,
+    >(
+        &self,
+        idx: usize,
+        coords: &mut [crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
+        rotation_state: &mut super::telemetry::PortfolioRotationState,
+        clock: &C,
+        fx_provider: &mut F,
+        step: &mut anyhow::Result<crate::strategy::pair_basis::PairStepOutcome>,
+        step_rot_plan: &mut Option<crate::strategy::basis_rotation::RotationDecision>,
+    ) {
+        if matches!(
+            step,
+            Ok(crate::strategy::pair_basis::PairStepOutcome::Hold { reason })
+                if reason == "alo_cap_rotation_ioc"
+        ) && rotation_state.take_pending_passive_preempt(idx).is_some()
+            && !coords[idx].has_active_passive_exit()
+            && !coords[idx].is_halted()
+        {
+            let re_ms = clock.now_unix_ms();
+            if let Some(fresh_dec) = rotation_state
+                .plan_tick_with_overlay(
+                    coords,
+                    self.telemetry,
+                    self.daily_loss,
+                    self.caps,
+                    self.policy,
+                    self.slot_retry_after_ms,
+                    self.virtual_overlay,
+                    re_ms,
+                    fx_provider,
+                )
+                .filter(|d| d.incumbent_slot_idx == idx)
+            {
+                coords[idx].set_rotation_exit_override(Some(fresh_dec.to_exit_override()));
+                *step = coords[idx]
+                    .step_live_with_entry_gate(
+                        clock,
+                        fx_provider,
+                        self.external_daily_loss,
+                        |_, _| {
+                            crate::strategy::pair_basis::EntryGateDecision::Block(
+                                "cap_rotation_preempt_exit_only",
+                            )
+                        },
+                    )
+                    .await;
+                coords[idx].set_rotation_exit_override(None);
+                *step_rot_plan = Some(fresh_dec);
+            }
+        }
+    }
+}
+
+impl super::telemetry::PortfolioTelemetry {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn maybe_rerank_live_tail_with_rotation<
+        P: crate::runtime::venue_port::VenuePort,
+        H: crate::runtime::venue_port::VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<crate::strategy::pair_basis::FxQuote>,
+    >(
+        &self,
+        pass: &super::telemetry::SlotPass,
+        tail: &mut [usize],
+        coords: &[crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
+        idx: usize,
+        before_sib: super::telemetry::SlotSiblingState,
+        should_rerank: bool,
+        daily_loss: &crate::daily_loss::DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        rotation_reentry_until_ms: &[u64],
+        priority_challenger: Option<usize>,
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) {
+        if tail.is_empty() {
+            return;
+        }
+        if should_rerank
+            || super::telemetry::SlotSiblingState::capture(&coords[idx])
+                .changed_since(before_sib, now_ms)
+        {
+            let mut nb = self.ranking_budget_with_policy(
+                coords,
+                daily_loss,
+                caps,
+                policy,
+                slot_retry_after_ms,
+                None,
+            );
+            nb.rotation_reentry_until_ms = Some(rotation_reentry_until_ms);
+            pass.rerank_tail_with_budget(tail, coords, now_ms, fx_provider, Some(nb));
+        }
+        promote_challenger_after_open_slots(tail, coords, priority_challenger);
+    }
+}

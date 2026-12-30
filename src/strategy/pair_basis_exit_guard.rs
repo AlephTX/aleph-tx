@@ -518,8 +518,28 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 p.active.phase,
                 super::super::super::passive::nonblocking::PassiveExitPhase::Resting
             ) && !p.preempted_for_imminent_funding
-                && p.preempted_for_cap_rotation.is_none()
+                && !p.preempted_for_cap_rotation
         })
+    }
+
+    pub(in crate::strategy::pair_basis) fn should_retry_after_passive_preempt(
+        &self,
+        out: &Result<PairStepOutcome>,
+    ) -> Option<bool> {
+        let Ok(PairStepOutcome::Hold { reason }) = out else {
+            return None;
+        };
+        if self.halted || self.active_passive_exit.is_some() || !self.has_open_position() {
+            return None;
+        }
+        if reason == "alo_imminent_funding_ioc" {
+            Some(false)
+        } else if reason == "alo_cap_rotation_ioc" && self.pending_rotation_exit_override.is_some()
+        {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     pub(in crate::strategy::pair_basis) fn core_voluntary_force_ioc_reason(
@@ -618,7 +638,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if !matches!(
             pending.active.phase,
             super::super::super::passive::nonblocking::PassiveExitPhase::Resting
-        ) || pending.preempted_for_cap_rotation.is_some()
+        ) || pending.preempted_for_cap_rotation
         {
             return None;
         }
@@ -645,7 +665,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if l1_bp < ov.target_exit_bp || l2_bp < ov.target_exit_bp {
             return None;
         }
-        pending.preempted_for_cap_rotation = Some(ov);
+        pending.preempted_for_cap_rotation = true;
         self.metrics.cap_rotation_passive_preempts += 1;
         Some("alo_cap_rotation_ioc")
     }

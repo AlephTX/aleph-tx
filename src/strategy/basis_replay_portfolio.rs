@@ -48,6 +48,11 @@ pub(super) trait PortfolioKernel<'a>: Sized {
         &mut self,
         ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
     );
+    fn set_latched_passive_rotation_override(
+        &mut self,
+        _ov: Option<crate::strategy::basis_rotation::RotationExitOverride>,
+    ) {
+    }
     fn cap_rotation_exits_emitted(&self) -> u64;
     fn cap_rotation_passive_preempts(&self) -> u64 {
         0
@@ -59,6 +64,7 @@ pub(super) trait PortfolioKernel<'a>: Sized {
         vis_h: &NormalizedLegBook,
         regime: SessionRegime,
         allow_resting_passive: bool,
+        revalidate_canceling: bool,
     ) -> Option<rotation::ReplayIncumbentState>;
     fn competitor_state(
         &self,
@@ -321,7 +327,12 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
             }
         }
 
-        let batch_rot_plan = (cap_rot.enabled && rot_tracker.can_plan_batch(&sessions))
+        let batch_indices: Vec<usize> = if cap_rot.enabled {
+            batch.iter().map(|&(i, _)| i).collect()
+        } else {
+            Vec::new()
+        };
+        let mut batch_rot_plan = (cap_rot.enabled && rot_tracker.can_plan_batch(&sessions))
             .then(|| {
                 let vc = venue_caps_rt.as_ref().map(|rt| {
                     rt.view(
@@ -351,12 +362,14 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         observed_reference_oracle_px: &observed_reference_oracle_px,
                         vc_view: vc.as_ref(),
                         total_capital_usd,
+                        revalidate_canceling_slot: None,
                     },
                     &sessions,
-                    &batch,
+                    &batch_indices,
                 )
             })
             .flatten();
+        let mut batch_inv_reduced = false;
 
         while let Some((sym_idx, frame)) = batch.pop() {
             if !track_batch_books && let Some((_, observed_books)) = &mut allocator_state {
@@ -463,6 +476,62 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 false
             };
 
+            if cap_rot.enabled {
+                let reval_passive = rot_tracker.is_pending_passive_preempt_target(sym_idx);
+                let refresh_plan = batch_inv_reduced
+                    && batch_rot_plan.is_some_and(|d| d.incumbent_slot_idx == sym_idx);
+                if reval_passive || refresh_plan {
+                    let vc = venue_caps_rt.as_ref().map(|rt| {
+                        rt.view(
+                            &sym_reserved_primary,
+                            &sym_reserved_hedge,
+                            &sym_eq_delta_primary,
+                            &sym_eq_delta_hedge,
+                            &sym_off_hours,
+                        )
+                    });
+                    let fresh = rotation::select_replay_cap_rotation(
+                        rotation::ReplayRotationInputs {
+                            manifest,
+                            configs,
+                            batch_ms: frame.now_ms,
+                            last_rotation_ms: rot_tracker.last_rotation_ms,
+                            sym_rotation_reentry_until_ms: &rot_tracker.reentry_until_ms,
+                            sym_reserved_gross: &sym_reserved_gross,
+                            sym_off_hours: &sym_off_hours,
+                            sym_imrs: &sym_imrs,
+                            sym_last_regime: &sym_last_regime,
+                            observed_books: &flat_observed_books,
+                            sym_last_declined_books: &sym_last_declined_books,
+                            observed_fx: &observed_fx,
+                            observed_funding_clock: &observed_funding_clock,
+                            observed_primary_lease_ok: &observed_primary_lease_ok,
+                            observed_reference_oracle_px: &observed_reference_oracle_px,
+                            vc_view: vc.as_ref(),
+                            total_capital_usd,
+                            revalidate_canceling_slot: reval_passive.then_some(sym_idx),
+                        },
+                        &sessions,
+                        &[sym_idx],
+                    )
+                    .filter(|d| d.incumbent_slot_idx == sym_idx);
+                    if reval_passive {
+                        if let Some(d) = fresh {
+                            sessions[sym_idx]
+                                .set_latched_passive_rotation_override(Some(d.to_exit_override()));
+                            rot_tracker.update_pending_passive_preempt_challenger(
+                                sym_idx,
+                                d.challenger_slot_idx,
+                            );
+                        } else {
+                            sessions[sym_idx].set_latched_passive_rotation_override(None);
+                        }
+                    } else {
+                        batch_rot_plan = fresh;
+                    }
+                }
+            }
+
             let gate_blocked = Cell::new(false);
             let venue_caps_view = venue_caps_rt.as_ref().map(|rt| {
                 rt.view(
@@ -530,6 +599,9 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 m.abs_inv,
             );
             sym_abs_inv[sym_idx] = m.abs_inv;
+            if m.abs_inv < prev_abs_inv {
+                batch_inv_reduced = true;
+            }
             let prev_res_p = sym_reserved_primary[sym_idx];
             let prev_res_h = sym_reserved_hedge[sym_idx];
             let prev_eq_p = sym_eq_delta_primary[sym_idx];
