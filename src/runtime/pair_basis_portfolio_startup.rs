@@ -565,6 +565,7 @@ pub async fn run_portfolio_live_canary(
         super::PortfolioLoopPolicy {
             notional_cap_basis: cfg.notional_cap_basis,
             flat_ranking_mode: cfg.flat_ranking_mode,
+            funding_carry_ranking: cfg.funding_carry_ranking,
         },
         connected,
         &opts,

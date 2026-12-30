@@ -16,6 +16,9 @@ use crate::strategy::basis_core::exit_sizing::l2::pair_crossing_vwap_edge_bps;
 use crate::strategy::basis_core::{
     NormalizedLegBook, plan_arb, quantize_shared_step_qty, shared_step_lcm,
 };
+use crate::strategy::basis_funding_ranking::{
+    FundingCarryRankingConfig, apply_funding_carry_to_edge, funding_direction_blackout_blocked,
+};
 use crate::strategy::pair_basis::{
     EntryGateDecision, FxQuote, PairBasisCoordinator, effective_equity_after_reserve,
     protective_unwind_price, scale_book_prices_sided,
@@ -99,11 +102,33 @@ where
     estimate_fast_net_entry_edge_bp_with_headroom(coord, now_ms, fx_provider, None)
 }
 
+#[cfg(test)]
 pub(super) fn estimate_fast_net_entry_edge_bp_with_headroom<P, H, F>(
     coord: &PairBasisCoordinator<P, H>,
     now_ms: u64,
     fx_provider: &mut F,
     headroom_cap_usd: Option<f64>,
+) -> Option<FastEntryScore>
+where
+    P: VenuePort,
+    H: VenuePort,
+    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+{
+    estimate_fast_net_entry_edge_bp_with_policy(
+        coord,
+        now_ms,
+        fx_provider,
+        headroom_cap_usd,
+        FundingCarryRankingConfig::default(),
+    )
+}
+
+pub(super) fn estimate_fast_net_entry_edge_bp_with_policy<P, H, F>(
+    coord: &PairBasisCoordinator<P, H>,
+    now_ms: u64,
+    fx_provider: &mut F,
+    headroom_cap_usd: Option<f64>,
+    funding_carry_ranking: FundingCarryRankingConfig,
 ) -> Option<FastEntryScore>
 where
     P: VenuePort,
@@ -123,6 +148,18 @@ where
         return None;
     }
     let cfg = coord.config();
+    let funding_clock =
+        if cfg.market_meta.funding_settlement.enabled || funding_carry_ranking.enabled {
+            coord.venue_funding_sample(now_ms)
+        } else {
+            None
+        };
+    if cfg.market_meta.funding_settlement.enabled
+        && cfg.market_meta.require_fresh_funding_for_entry
+        && funding_clock.is_none()
+    {
+        return None;
+    }
     let audit = coord.audit();
     let eval_p = if audit.requires_cross_stablecoin_peg {
         let fx = fx_provider(&audit.primary_settlement, &audit.hedge_settlement, now_ms);
@@ -190,6 +227,14 @@ where
 
     let mut best: Option<FastEntryScore> = None;
     for dir_buy in [true, false] {
+        if funding_direction_blackout_blocked(
+            &cfg.market_meta.funding_settlement,
+            funding_clock,
+            now_ms,
+            dir_buy,
+        ) {
+            continue;
+        }
         let raw_l1 = if dir_buy {
             ((h_bid - p_ask) / p_ask) * 10_000.0
         } else {
@@ -299,10 +344,18 @@ where
             && vwap_raw >= req_edge_bp
         {
             let net_edge_bp = vwap_raw - rt_fee_bps - spread_surcharge;
-            if net_edge_bp.is_finite() {
+            let (adj_edge_bp, carry_ok) = apply_funding_carry_to_edge(
+                &funding_carry_ranking,
+                net_edge_bp,
+                funding_clock,
+                now_ms,
+                dir_buy,
+                24.0,
+            );
+            if adj_edge_bp.is_finite() {
                 dir_score = Some(FastEntryScore {
-                    actionable: true,
-                    net_edge_bp,
+                    actionable: carry_ok,
+                    net_edge_bp: adj_edge_bp,
                 });
             }
         }
@@ -335,10 +388,18 @@ where
                 && vwap_raw <= cfg.max_entry_bp
             {
                 let net_edge_bp = vwap_raw - rt_fee_bps - spread_surcharge;
-                if net_edge_bp.is_finite() {
+                let (adj_edge_bp, _) = apply_funding_carry_to_edge(
+                    &funding_carry_ranking,
+                    net_edge_bp,
+                    funding_clock,
+                    now_ms,
+                    dir_buy,
+                    24.0,
+                );
+                if adj_edge_bp.is_finite() {
                     dir_score = Some(FastEntryScore {
                         actionable: false,
-                        net_edge_bp,
+                        net_edge_bp: adj_edge_bp,
                     });
                 }
             }
@@ -456,7 +517,7 @@ where
         return None;
     }
     let cfg = coord.config();
-    let (headroom_cap_usd, rank_mode, eff_imr) = if let Some(b) = budget {
+    let (headroom_cap_usd, rank_mode, eff_imr, carry_cfg) = if let Some(b) = budget {
         if portfolio_loss_blocked || b.slot_retry_after_ms.get(idx).copied().unwrap_or(0) > now_ms {
             return None;
         }
@@ -469,6 +530,9 @@ where
         let per_leg = uses_per_leg_venue_open(b.flat_ranking_mode);
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
+        let venue_deductions = b
+            .telemetry
+            .venue_equity_deductions_for_pair(coords, p_venue, h_venue);
         let extra_margin = if let Some(ov) = b.virtual_overlay {
             siblings.agg_notional += ov.agg_one_side_usd;
             siblings.primary_venue_open += ov
@@ -503,8 +567,9 @@ where
         let policy = PortfolioLoopPolicy {
             notional_cap_basis: b.notional_cap_basis,
             flat_ranking_mode: b.flat_ranking_mode,
+            funding_carry_ranking: b.funding_carry_ranking,
         };
-        let cap = match b.telemetry.resolve_entry_budget_with_policy(
+        let cap = match b.telemetry.resolve_entry_budget_with_policy_and_deductions(
             siblings,
             slot_val,
             now_ms,
@@ -512,6 +577,7 @@ where
             min_entry_usd,
             (p_venue, h_venue),
             extra_margin,
+            venue_deductions,
             b.caps,
             policy,
             Some(eff_imr),
@@ -520,15 +586,21 @@ where
             EntryGateDecision::Allow => Some(cfg.clip_usd),
             EntryGateDecision::AllowCapped(c) => Some(c + 1e-6),
         };
-        (cap, b.flat_ranking_mode, eff_imr)
+        (cap, b.flat_ranking_mode, eff_imr, b.funding_carry_ranking)
     } else {
-        (None, PortfolioFlatRankingMode::NetEdgeBps, 0.20)
+        (
+            None,
+            PortfolioFlatRankingMode::NetEdgeBps,
+            0.20,
+            FundingCarryRankingConfig::default(),
+        )
     };
-    let s = estimate_fast_net_entry_edge_bp_with_headroom(
+    let s = estimate_fast_net_entry_edge_bp_with_policy(
         coord,
         now_ms,
         fx_provider,
         headroom_cap_usd,
+        carry_cfg,
     )?;
     let rank_score = match rank_mode {
         PortfolioFlatRankingMode::NetEdgeBps => s.net_edge_bp,

@@ -4347,6 +4347,10 @@ pub struct PortfolioReplayManifest {
     /// Optional opt-in per-venue leverage & margin-utilization risk caps (default `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub venue_risk_caps: Option<ReplayPortfolioVenueCapsConfig>,
+    /// Opt-in funding-carry-adjusted `EdgePerQuotaAllocator` scoring & imminent settlement guard
+    /// (default disabled for bit-identical legacy replay).
+    #[serde(default)]
+    pub funding_carry_ranking: crate::strategy::basis_funding_ranking::FundingCarryRankingConfig,
     pub entries: Vec<PortfolioSymbolSpec>,
 }
 
@@ -4383,6 +4387,7 @@ impl PortfolioReplayManifest {
         if let Some(vc) = &self.venue_risk_caps {
             vc.validate()?;
         }
+        self.funding_carry_ranking.validate()?;
         if let Some(m) = self.min_m_cum_trials {
             ensure!(m > 0, "min_m_cum_trials must be > 0");
         }

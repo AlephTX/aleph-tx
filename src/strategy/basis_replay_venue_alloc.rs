@@ -156,6 +156,8 @@ fn resolve_without_venue_caps(
             port_rem_one_side,
             comp_state,
             sibling_fx,
+            ctx.observed_funding_clock.get(i).copied().flatten(),
+            ctx.manifest.funding_carry_ranking,
             downsizing,
             downsizing,
         ) else {
@@ -288,6 +290,8 @@ fn resolve_with_venue_caps(
             ext_rem,
             comp_state,
             sibling_fx,
+            ctx.observed_funding_clock.get(i).copied().flatten(),
+            ctx.manifest.funding_carry_ranking,
             downsizing,
             true,
         ) else {
@@ -375,6 +379,11 @@ fn resolve_with_venue_caps(
                             ext_rem,
                             comp_state,
                             sibling_fx,
+                            ctx.observed_funding_clock
+                                .get(cand.sym_idx)
+                                .copied()
+                                .flatten(),
+                            ctx.manifest.funding_carry_ranking,
                             true,
                             true,
                         )

@@ -745,6 +745,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         self.pending_reconcile_verification = false;
         self.core
             .reconcile_positions(p_acct.position_qty, h_acct.position_qty, 0, 0, post_now);
+        self.sync_reconciled_accounts_intra_state(&p_acct, &h_acct);
         if !self.has_open_position() {
             self.route
                 .end_deferral(post_now, &self.cfg.pair_id, "reconciled_flat");

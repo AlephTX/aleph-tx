@@ -12,8 +12,11 @@ use crate::strategy::basis_core::exit_sizing::l2::{
     book_l2_order_valid, pair_crossing_vwap_edge_bps,
 };
 use crate::strategy::basis_core::{
-    BasisCoreConfig, BasisLegConstraints, NormalizedLegBook, plan_arb, quantize_shared_step_qty,
-    session_regime_at,
+    BasisCoreConfig, BasisLegConstraints, FundingClockSample, NormalizedLegBook, plan_arb,
+    quantize_shared_step_qty, session_regime_at,
+};
+use crate::strategy::basis_funding_ranking::{
+    FundingCarryRankingConfig, apply_funding_carry_to_edge, funding_direction_blackout_blocked,
 };
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::{
@@ -255,6 +258,8 @@ pub(super) fn score_visible_replay_competitor(
         port_remaining_one_side_usd,
         ReplayCompetitorState::flat(cfg, now_ms),
         None,
+        None,
+        FundingCarryRankingConfig::default(),
         false,
         false,
     )
@@ -280,13 +285,16 @@ pub(super) fn score_visible_replay_competitor_with_fx(
         port_remaining_one_side_usd,
         ReplayCompetitorState::flat(cfg, now_ms),
         fx_scales,
+        None,
+        FundingCarryRankingConfig::default(),
         false,
         false,
     )
 }
 
 /// Score an eligible sibling replay symbol with its read-only [`ReplayCompetitorState`],
-/// optional sided cross-stablecoin [`FxScaleTriple`], remaining-headroom downsizing mode,
+/// optional sided cross-stablecoin [`FxScaleTriple`], causal [`FundingClockSample`],
+/// optional [`FundingCarryRankingConfig`], remaining-headroom downsizing mode,
 /// and conservative two-leg cap-price valuation (`allow_downsizing || has_venue_caps`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_state(
@@ -298,6 +306,8 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
     port_remaining_one_side_usd: Option<f64>,
     state: ReplayCompetitorState,
     fx_scales: Option<FxScaleTriple>,
+    sibling_funding_clock: Option<FundingClockSample>,
+    carry_ranking: FundingCarryRankingConfig,
     allow_downsizing: bool,
     use_conservative_cap_px: bool,
 ) -> Option<ReplayCompetitorScore> {
@@ -443,12 +453,23 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
     let p_step = cfg.constraints.primary_step_size;
     let h_step = cfg.constraints.hedge_step_size;
 
+    let periods_per_day = cfg
+        .track02_extensions
+        .map_or(24.0, |e| e.effective_funding_periods_per_day());
     let mut best: Option<ReplayCompetitorScore> = None;
     for &dir in &allowed_dirs {
         if dir == 0 {
             continue;
         }
         let dir_buy = dir > 0;
+        if funding_direction_blackout_blocked(
+            &effective_core.funding_settlement,
+            sibling_funding_clock,
+            now_ms,
+            dir_buy,
+        ) {
+            continue;
+        }
         let raw_l1 = if dir_buy {
             ((h_bid - p_ask) / p_ask) * 10_000.0
         } else {
@@ -607,11 +628,19 @@ pub(in crate::strategy::basis_replay) fn score_visible_replay_competitor_with_st
             continue;
         }
         let net_edge_bp = (vwap_raw - req_edge_bp + eff_entry_bp).max(0.0);
-        if !net_edge_bp.is_finite() {
+        let (adj_edge_bp, carry_ok) = apply_funding_carry_to_edge(
+            &carry_ranking,
+            net_edge_bp,
+            sibling_funding_clock,
+            now_ms,
+            dir_buy,
+            periods_per_day,
+        );
+        if !carry_ok || !adj_edge_bp.is_finite() {
             continue;
         }
         let cand = ReplayCompetitorScore {
-            net_edge_bp,
+            net_edge_bp: adj_edge_bp,
             executable_notional_usd: exec_notional_usd,
             min_executable_notional_usd,
         };

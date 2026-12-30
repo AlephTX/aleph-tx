@@ -376,6 +376,10 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
         self.metrics.unpriced_loss_reserve_usd = snap.unpriced_loss_reserve_usd;
         self.metrics.intra_window_unpriced_reserve_usd = snap.intra_window_unpriced_reserve_usd;
         self.metrics.last_unpriced_reserve_ms = snap.last_unpriced_reserve_ms;
+        self.book_scalar_unpriced_reserve_both_legs(
+            snap.intra_window_unpriced_reserve_usd,
+            snap.last_unpriced_reserve_ms,
+        );
         self.cash_guard = Some(store);
         Ok(())
     }
@@ -431,6 +435,10 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
                 self.metrics.intra_window_unpriced_reserve_usd =
                     rolled.intra_window_unpriced_reserve_usd;
                 self.metrics.last_unpriced_reserve_ms = rolled.last_unpriced_reserve_ms;
+                if rolled.intra_window_unpriced_reserve_usd == 0.0 {
+                    self.metrics.intra_window_unpriced_reserve_by_leg_usd = [0.0, 0.0];
+                    self.metrics.last_unpriced_reserve_ms_by_leg = [0, 0];
+                }
             }
             Ok(None) => {}
             Err(err) => {
@@ -475,6 +483,8 @@ impl<P: crate::runtime::venue_port::VenuePort, H: crate::runtime::venue_port::Ve
             return;
         }
         self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+        self.metrics.intra_window_unpriced_reserve_by_leg_usd = [0.0, 0.0];
+        self.metrics.last_unpriced_reserve_ms_by_leg = [0, 0];
         let clear_carried = self
             .cash_guard
             .as_ref()

@@ -2,6 +2,7 @@
 
 use crate::runtime::venue_port::{LegRole, PairCapabilityAudit, VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::BasisToxicityGuardConfig;
+use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
 use crate::strategy::pair_basis::{
     Leg2LiquidityGuardOverride, PairBasisConfig, PassiveExitFeeScaledIocConfig,
 };
@@ -163,6 +164,9 @@ pub struct PairPortfolioConfig {
     /// Optional flat-slot ranking objective (`net_edge_bps` default, or `margin_efficiency`).
     #[serde(default)]
     pub flat_ranking_mode: PortfolioFlatRankingMode,
+    /// Optional funding-carry-adjusted flat-slot ranking & imminent settlement demotion (default disabled).
+    #[serde(default)]
+    pub funding_carry_ranking: FundingCarryRankingConfig,
     /// Optional inverse-volatility + stressed-correlation risk cap plan that strictly tightens
     /// per-slot `clip_usd` / `max_notional_usd` caps at startup via [`crate::strategy::portfolio_risk::allocate_basis_portfolio_caps`].
     #[serde(default)]
@@ -214,6 +218,7 @@ impl PairPortfolioConfig {
             "max_venue_leverage must be finite and > 0"
         );
         self.flat_ranking_mode.validate()?;
+        self.funding_carry_ranking.validate()?;
         ensure!(
             !self.pairs.is_empty(),
             "portfolio must define at least 1 pair"

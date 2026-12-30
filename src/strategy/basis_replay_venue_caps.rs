@@ -647,13 +647,30 @@ pub(super) fn evaluate_portfolio_entry_gate(
                 .set(ctx.allocator_blocked_entries.get() + 1);
             return PortfolioEntryGateDecision::Block;
         };
+        let active_ppd = sym_cfg
+            .track02_extensions
+            .map_or(24.0, |e| e.effective_funding_periods_per_day());
+        let (adj_active_edge, active_carry_ok) =
+            crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
+                &ctx.manifest.funding_carry_ranking,
+                active_net_edge,
+                ctx.frame.funding_clock,
+                ctx.frame.now_ms,
+                cand.direction_primary_buy,
+                active_ppd,
+            );
+        if !active_carry_ok || !adj_active_edge.is_finite() {
+            ctx.allocator_blocked_entries
+                .set(ctx.allocator_blocked_entries.get() + 1);
+            return PortfolioEntryGateDecision::Block;
+        }
 
         let Some(allocated_notional_usd) = venue_alloc::resolve_allocator_notional(
             ctx,
             *alloc_cfg,
             observed_frames,
             venue_alloc::ActiveAllocInput {
-                net_edge_bp: active_net_edge,
+                net_edge_bp: adj_active_edge,
                 requested_usd: active_req_usd,
                 min_usd: active_min_usd,
             },
@@ -710,7 +727,18 @@ pub(super) fn evaluate_portfolio_entry_gate(
                     cand.req_edge_bp,
                     vwap_raw,
                 )
-                .is_some_and(|net| net >= alloc_cfg.min_net_edge_bps);
+                .is_some_and(|net| {
+                    let (adj, carry_ok) =
+                        crate::strategy::basis_funding_ranking::apply_funding_carry_to_edge(
+                            &ctx.manifest.funding_carry_ranking,
+                            net,
+                            ctx.frame.funding_clock,
+                            ctx.frame.now_ms,
+                            cand.direction_primary_buy,
+                            active_ppd,
+                        );
+                    carry_ok && adj >= alloc_cfg.min_net_edge_bps
+                });
                 if !ok_edge {
                     ctx.allocator_blocked_entries
                         .set(ctx.allocator_blocked_entries.get() + 1);
@@ -738,3 +766,7 @@ mod r2_tests;
 #[cfg(test)]
 #[path = "basis_replay_venue_equity_tests.rs"]
 mod equity_tests;
+
+#[cfg(test)]
+#[path = "basis_replay_funding_ranking_tests.rs"]
+mod funding_ranking_tests;

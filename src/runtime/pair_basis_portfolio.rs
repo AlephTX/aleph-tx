@@ -462,6 +462,7 @@ where
             let per_leg = telemetry::uses_per_leg_venue_open(policy.flat_ranking_mode);
             let siblings =
                 SiblingBudgetSnapshot::capture_with_mode(&coords, idx, p_venue, h_venue, per_leg);
+            let venue_ded = telemetry.venue_equity_deductions_for_pair(&coords, p_venue, h_venue);
             let before_sib = telemetry::SlotSiblingState::capture(&coords[idx]);
             let eff_portfolio_equity = telemetry.effective_equity_usd(&coords);
             let mut last_eff_clip = clip;
@@ -504,7 +505,7 @@ where
                     policy.flat_ranking_mode,
                     ts,
                 );
-                let dec = telemetry.resolve_entry_budget_with_policy(
+                let dec = telemetry.resolve_entry_budget_with_policy_and_deductions(
                     siblings,
                     slot_val,
                     ts,
@@ -512,6 +513,7 @@ where
                     min_entry_usd,
                     (p_venue, h_venue),
                     (0.0, 0.0),
+                    venue_ded,
                     caps,
                     policy,
                     Some(eff_imr),

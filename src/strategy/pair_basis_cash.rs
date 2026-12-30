@@ -2,6 +2,8 @@
 //! its own VWAP. Neither the order limit nor a quote stands in for a fill.
 #[path = "pair_basis_cash_state.rs"]
 pub(super) mod cash_state;
+#[path = "pair_basis_venue_loss.rs"]
+mod venue_loss;
 
 use super::{PairBasisCoordinator, metrics};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
@@ -277,6 +279,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
     pub(crate) fn seed_unpriced_reserve_for_test(&mut self, reserve_usd: f64, done_ms: u64) {
         self.note_new_day_unpriced_booking(done_ms);
         self.book_unpriced_loss_reserve(reserve_usd, done_ms);
+        self.book_scalar_unpriced_reserve_both_legs(reserve_usd, done_ms);
         self.persist_cash_guard(utc_day_from_ms(done_ms));
     }
 
@@ -423,6 +426,9 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let est_fee = fee(notional((filled, avg_px), fx_usd), taker_bp);
         if let Some(fee_usd) = est_fee.and_then(|v| v.to_f64()).filter(|v| v.is_finite()) {
             self.metrics.total_est_fees_usd += fee_usd;
+            self.record_priced_leg_fill_loss(
+                leg, is_buy, filled, avg_px, fx_usd, taker_bp, done_ms,
+            );
         } else {
             self.note_new_day_unpriced_booking(done_ms);
             self.metrics.incomplete_cash_cycles += 1;
@@ -432,7 +438,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Some(fallback_px),
                 taker_bp,
             );
-            self.book_unpriced_loss_reserve(reserve, done_ms);
+            self.book_leg_unpriced_loss_reserve(leg, reserve, done_ms);
             self.persist_cash_guard(utc_day_from_ms(done_ms));
         }
         tracing::debug!(
@@ -681,6 +687,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         };
         let estimate = estimate_cycle(&self.cfg, fills, requires_peg, effective_fx);
         self.metrics.total_est_fees_usd += estimate.priced_fees_usd;
+        self.record_paired_leg_losses(fills, requires_peg, effective_fx, done_ms);
         if estimate.cash.est_net_cash_usd.is_none() {
             self.note_new_day_unpriced_booking(done_ms);
             self.metrics.incomplete_cash_cycles += 1;
@@ -689,35 +696,46 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 LegRole::Hedge => (self.cfg.hedge.taker_fee_bps, self.cfg.primary.taker_fee_bps),
             };
             let fx_missing = requires_peg && effective_fx.is_none();
-            let mut reserve = 0.0_f64;
+            let mut by_leg = [0.0_f64; 2];
             let legs = [
-                (fills.first.0, fills.first.1, fallback_px.first, first_taker),
                 (
+                    fills.first_leg,
+                    fills.first.0,
+                    fills.first.1,
+                    fallback_px.first,
+                    first_taker,
+                ),
+                (
+                    fills.first_leg.other(),
                     fills.second.0,
                     fills.second.1,
                     fallback_px.second,
                     second_taker,
                 ),
                 (
+                    fills.first_leg,
                     fills.entry_unwound,
                     fills.unwind_avg_px,
                     fallback_px.unwind,
                     first_taker,
                 ),
             ];
-            for (q, px, fb, bp) in legs {
+            for (leg, q, px, fb, bp) in legs {
                 if q > Decimal::ZERO && (fx_missing || px.is_none()) {
-                    reserve += self.conservative_unpriced_leg_reserve_usd(q, px, fb, bp);
+                    by_leg[usize::from(leg == LegRole::Hedge)] +=
+                        self.conservative_unpriced_leg_reserve_usd(q, px, fb, bp);
                 }
             }
-            if reserve == 0.0 {
-                for (q, px, fb, bp) in legs {
+            if by_leg[0] == 0.0 && by_leg[1] == 0.0 {
+                for (leg, q, px, fb, bp) in legs {
                     if q > Decimal::ZERO {
-                        reserve += self.conservative_unpriced_leg_reserve_usd(q, px, fb, bp);
+                        by_leg[usize::from(leg == LegRole::Hedge)] +=
+                            self.conservative_unpriced_leg_reserve_usd(q, px, fb, bp);
                     }
                 }
             }
-            self.book_unpriced_loss_reserve(reserve, done_ms);
+            self.book_leg_unpriced_loss_reserve(LegRole::Primary, by_leg[0], done_ms);
+            self.book_leg_unpriced_loss_reserve(LegRole::Hedge, by_leg[1], done_ms);
             self.persist_cash_guard(utc_day_from_ms(done_ms));
         }
         PairStepOutcome::PairedExecuted {

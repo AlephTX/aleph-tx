@@ -149,6 +149,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
         min_m_cum_trials: None,
         allow_remaining_headroom_downsizing: false,
         venue_risk_caps: None,
+        funding_carry_ranking: Default::default(),
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "DEEP_A".into(),
@@ -647,6 +648,8 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
         Some(100.0),
         ReplayCompetitorState::flat(&cfg_lad, 1_050),
         None,
+        None,
+        Default::default(),
         false,
         false,
     )
@@ -665,6 +668,8 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
         Some(100.0),
         long_state,
         None,
+        None,
+        Default::default(),
         false,
         false,
     )
@@ -680,6 +685,8 @@ fn m15_r2_exiting_warmup_and_cooldown_siblings_never_starve_flat_candidate_in_bo
             Some(100.0),
             long_state,
             None,
+            None,
+            Default::default(),
             false,
             false,
         )

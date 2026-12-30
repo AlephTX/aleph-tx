@@ -557,6 +557,22 @@ pub struct PairBasisMetrics {
     /// Latest fill completion timestamp (ms) that booked into `intra_window_unpriced_reserve_usd`.
     #[serde(skip)]
     pub(crate) last_unpriced_reserve_ms: u64,
+    /// Per-leg (`[Primary, Hedge]`) intra-window unpriced loss reserves awaiting venue reconcile.
+    #[serde(skip)]
+    pub(crate) intra_window_unpriced_reserve_by_leg_usd: [f64; 2],
+    /// Latest fill completion timestamp (ms) per leg for `intra_window_unpriced_reserve_by_leg_usd`.
+    #[serde(skip)]
+    pub(crate) last_unpriced_reserve_ms_by_leg: [u64; 2],
+    /// Per-leg (`[Primary, Hedge]`) monotonic loss-only realized cash outflows (fees + realized
+    /// close/unwind losses) awaiting venue reconcile.
+    #[serde(skip)]
+    pub(crate) intra_window_realized_loss_by_leg_usd: [f64; 2],
+    /// Latest fill completion timestamp (ms) per leg for `intra_window_realized_loss_by_leg_usd`.
+    #[serde(skip)]
+    pub(crate) last_realized_loss_ms_by_leg: [u64; 2],
+    /// Lightweight per-leg `(signed_qty, avg_entry_usd)` cost basis for intra-window close losses.
+    #[serde(skip)]
+    pub(crate) leg_open_pos_cost_usd: [(Decimal, f64); 2],
     /// Last authoritative combined equity observed on startup or venue reconcile.
     #[serde(skip)]
     pub(crate) last_reconciled_equity_usd: f64,

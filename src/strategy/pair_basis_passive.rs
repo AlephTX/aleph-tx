@@ -99,7 +99,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         )
     }
 
-    pub(super) fn venue_funding_sample(
+    pub(crate) fn venue_funding_sample(
         &self,
         now_ms: u64,
     ) -> Option<crate::strategy::basis_core::FundingClockSample> {

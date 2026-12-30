@@ -1,7 +1,7 @@
 //! Read-only single-pair and multi-symbol SHM/REST shadow sweeps sharing the live FX rules.
 
 #[cfg(test)]
-use super::config::{PortfolioFlatRankingMode, PortfolioNotionalCapBasis};
+use super::config::PortfolioNotionalCapBasis;
 use super::telemetry::{
     PortfolioTelemetry, SiblingBudgetSnapshot, SlotPass, SlotSiblingState, VirtualSweepOverlay,
     slot_effective_imr, slot_effective_imr_raw, uses_per_leg_venue_open,
@@ -381,7 +381,7 @@ where
         caps,
         PortfolioLoopPolicy {
             notional_cap_basis,
-            flat_ranking_mode: PortfolioFlatRankingMode::NetEdgeBps,
+            ..PortfolioLoopPolicy::default()
         },
         slot_retry_after_ms,
         clock,
@@ -456,6 +456,7 @@ where
         let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
+        let venue_ded = telemetry.venue_equity_deductions_for_pair(coords, p_venue, h_venue);
         let before_sib = SlotSiblingState::capture(&coords[idx]);
         siblings.agg_notional += virtual_agg_one_side_usd;
         siblings.primary_venue_open += virtual_venue_open.get(p_venue).copied().unwrap_or(0.0);
@@ -488,7 +489,7 @@ where
                     policy.flat_ranking_mode,
                     ts,
                 );
-                telemetry.resolve_entry_budget_with_policy(
+                telemetry.resolve_entry_budget_with_policy_and_deductions(
                     siblings,
                     slot_val,
                     ts,
@@ -496,6 +497,7 @@ where
                     min_entry_usd,
                     (p_venue, h_venue),
                     extra_margin,
+                    venue_ded,
                     caps,
                     policy,
                     Some(eff_imr),
@@ -668,6 +670,7 @@ pub async fn run_portfolio_shadow_with_options(
     let policy = PortfolioLoopPolicy {
         notional_cap_basis: cfg.notional_cap_basis,
         flat_ranking_mode: cfg.flat_ranking_mode,
+        funding_carry_ranking: cfg.funding_carry_ranking,
     };
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs);
     while Instant::now() < deadline {
@@ -746,3 +749,7 @@ mod m18_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m18_r2_tests.rs"]
 mod m18_r2_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m19_tests.rs"]
+mod m19_tests;

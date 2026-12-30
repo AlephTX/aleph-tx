@@ -652,10 +652,10 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
     let (retry, pass) = (vec![0_u64; 4], SlotPass::new(4));
     let dl = DailyLossGuard::open(None, 0.50, 2_000.0, today).expect("dl");
     let me_pol = PortfolioLoopPolicy {
-        notional_cap_basis: PortfolioNotionalCapBasis::LegacyOneSide,
         flat_ranking_mode: PortfolioFlatRankingMode::MarginEfficiency {
             default_off_hours_imr_multiplier: 2.0,
         },
+        ..PortfolioLoopPolicy::default()
     };
     let mut fx = |_: &str, _: &str, _: u64| None;
 
@@ -723,57 +723,53 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
             Some(0.20),
         )
     };
-    assert_eq!(
-        eval(
-            &tele_cap,
-            ("trade_xyz", "entropy"),
-            PortfolioLoopPolicy::default()
-        ),
-        EntryGateDecision::Allow
+    let (xy, xx, def_pol) = (
+        ("trade_xyz", "entropy"),
+        ("trade_xyz", "trade_xyz"),
+        PortfolioLoopPolicy::default(),
     );
+    assert_eq!(eval(&tele_cap, xy, def_pol), EntryGateDecision::Allow);
     assert_eq!(
-        eval(&tele_cap, ("trade_xyz", "entropy"), me_pol),
+        eval(&tele_cap, xy, me_pol),
         EntryGateDecision::AllowCapped(50.0)
     );
     assert_eq!(
-        eval(&tele_cap, ("trade_xyz", "trade_xyz"), me_pol),
+        eval(&tele_cap, xx, me_pol),
         EntryGateDecision::AllowCapped(25.0)
     );
     set_acct(&mut tele_cap, "trade_xyz", 100.0, 51.0); // $1 margin left -> $5 < $10 min
     assert_eq!(
-        eval(&tele_cap, ("trade_xyz", "entropy"), me_pol),
+        eval(&tele_cap, xy, me_pol),
         EntryGateDecision::Block("portfolio_notional_cap")
     );
 
     // Config validation & serde roundtrip:
-    assert!(
-        PortfolioFlatRankingMode::MarginEfficiency {
-            default_off_hours_imr_multiplier: 0.9
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        PortfolioFlatRankingMode::MarginEfficiency {
-            default_off_hours_imr_multiplier: f64::NAN
-        }
-        .validate()
-        .is_err()
-    );
-    let mut bad = c_btc.clone();
-    bad.base_imr_fraction = Some(0.0);
-    assert!(bad.validate().is_err());
-    bad.base_imr_fraction = Some(1.5);
-    assert!(bad.validate().is_err());
-    bad.base_imr_fraction = Some(0.15);
-    bad.off_hours_imr_multiplier = Some(0.5);
-    assert!(bad.validate().is_err());
+    for m in [0.9, f64::NAN] {
+        assert!(
+            PortfolioFlatRankingMode::MarginEfficiency {
+                default_off_hours_imr_multiplier: m
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for (imr, mult) in [
+        (Some(0.0), None),
+        (Some(1.5), None),
+        (Some(0.15), Some(0.5)),
+    ] {
+        let mut bad = c_btc.clone();
+        bad.base_imr_fraction = imr;
+        bad.off_hours_imr_multiplier = mult;
+        assert!(bad.validate().is_err());
+    }
 
     let pcfg = PairPortfolioConfig {
         portfolio_id: "m18_val".to_owned(),
         portfolio_max_notional_usd: 100.0,
         notional_cap_basis: PortfolioNotionalCapBasis::TwoLegGross,
         flat_ranking_mode: me_pol.flat_ranking_mode,
+        funding_carry_ranking: Default::default(),
         risk_cap_plan: None,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,
@@ -789,8 +785,13 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
         }],
     };
     let exp = pcfg.expand_and_validate().expect("valid portfolio");
-    assert_eq!(exp[0].0.base_imr_fraction, Some(0.15));
-    assert_eq!(exp[0].0.off_hours_imr_multiplier, Some(1.25));
+    assert_eq!(
+        (
+            exp[0].0.base_imr_fraction,
+            exp[0].0.off_hours_imr_multiplier
+        ),
+        (Some(0.15), Some(1.25))
+    );
     let json = serde_json::to_string(&pcfg.flat_ranking_mode).expect("ser");
     assert_eq!(
         serde_json::from_str::<PortfolioFlatRankingMode>(&json).expect("de"),

@@ -124,6 +124,8 @@ pub(super) struct PortfolioGateContext<'a> {
     pub(super) allocator_state: &'a Option<PortfolioAllocatorState>,
     pub(super) competitor_states: &'a [Option<ReplayCompetitorState>],
     pub(super) observed_fx: &'a [Option<crate::strategy::pair_basis::FxQuote>],
+    pub(super) observed_funding_clock:
+        &'a [Option<crate::strategy::basis_core::FundingClockSample>],
     pub(super) allocator_blocked_entries: &'a Cell<u64>,
     pub(super) venue_caps: Option<venue_caps::VenueCapsView<'a>>,
     pub(super) venue_cap_blocked_entries: &'a Cell<u64>,

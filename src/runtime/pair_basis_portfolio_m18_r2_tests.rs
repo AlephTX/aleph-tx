@@ -153,10 +153,10 @@ async fn m18_r2_p1_1_margin_efficiency_same_venue_2x_notional_prevents_leverage_
         max_venue_leverage: 1.0,
     };
     let me_pol = PortfolioLoopPolicy {
-        notional_cap_basis: PortfolioNotionalCapBasis::LegacyOneSide,
         flat_ranking_mode: PortfolioFlatRankingMode::MarginEfficiency {
             default_off_hours_imr_multiplier: 1.5,
         },
+        ..PortfolioLoopPolicy::default()
     };
     let mut tele_unit = PortfolioTelemetry::from_env("m18_p1_1", now_ms);
     set_acct(&mut tele_unit, "trade_xyz", 100.0, 100.0, now_ms);
@@ -454,8 +454,8 @@ fn m18_r2_p1_2_margin_exit_clamped_to_per_slot_window_booking_across_rth_offhour
         default_off_hours_imr_multiplier: 2.0,
     };
     let me_pol = PortfolioLoopPolicy {
-        notional_cap_basis: PortfolioNotionalCapBasis::LegacyOneSide,
         flat_ranking_mode: me_mode,
+        ..PortfolioLoopPolicy::default()
     };
     let mut cfg_a = mk_cfg(
         "slot_a",

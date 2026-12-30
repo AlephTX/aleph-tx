@@ -1,6 +1,7 @@
 //! Public report and risk-cap policy types for [`super::run_guarded_portfolio_loop_with_policy`].
 
 use super::config::{PortfolioFlatRankingMode, PortfolioNotionalCapBasis};
+use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
 use crate::strategy::pair_basis::PairBasisMetrics;
 use serde::Serialize;
 
@@ -41,6 +42,7 @@ pub struct PortfolioRiskCaps {
 pub struct PortfolioLoopPolicy {
     pub notional_cap_basis: PortfolioNotionalCapBasis,
     pub flat_ranking_mode: PortfolioFlatRankingMode,
+    pub funding_carry_ranking: FundingCarryRankingConfig,
 }
 
 impl PortfolioRiskCaps {

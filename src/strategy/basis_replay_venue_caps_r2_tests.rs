@@ -457,6 +457,8 @@ fn m17_r2_p2_1_binary_venue_cap_mid_bound_and_passive_alo_sibling_floor_symmetry
             Some(50.10),
             state_sell,
             None,
+            None,
+            Default::default(),
             false,
             true,
         )
@@ -487,6 +489,8 @@ fn m17_r2_p2_1_binary_venue_cap_mid_bound_and_passive_alo_sibling_floor_symmetry
         Some(50.0),
         state_pas,
         None,
+        None,
+        Default::default(),
         true,
         true,
     )
@@ -507,6 +511,8 @@ fn m17_r2_p2_1_binary_venue_cap_mid_bound_and_passive_alo_sibling_floor_symmetry
             Some(15.0),
             state_pas,
             None,
+            None,
+            Default::default(),
             true,
             true,
         )

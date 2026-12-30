@@ -7,8 +7,9 @@ use crate::runtime::pair_basis_portfolio::config::{
     PortfolioFlatRankingMode, PortfolioNotionalCapBasis,
 };
 use crate::runtime::pair_basis_portfolio::{PortfolioLoopPolicy, PortfolioRiskCaps};
-use crate::runtime::venue_port::VenuePort;
+use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_core::session_regime_at;
+use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
 use crate::strategy::kalman_basis::SessionRegime;
 use crate::strategy::pair_basis::{
     EntryGateDecision, PairBasisConfig, PairBasisCoordinator, effective_equity_after_reserve,
@@ -24,6 +25,7 @@ use std::collections::BTreeMap;
 pub(in crate::runtime::pair_basis_portfolio) struct SlotSiblingState {
     val_window: Option<(u64, u64)>,
     open_notional_usd: f64,
+    intra_equity_deduction_usd: f64,
     pending_confirm: bool,
     confirmed_residual: bool,
 }
@@ -35,6 +37,7 @@ impl SlotSiblingState {
         Self {
             val_window: c.open_valuation_valid_window(),
             open_notional_usd: c.open_notional_usd(),
+            intra_equity_deduction_usd: c.total_intra_equity_deduction_usd(),
             pending_confirm: c.has_pending_position_confirmation(),
             confirmed_residual: c.confirmed_unplanned_residual_since_ms().is_some(),
         }
@@ -48,8 +51,14 @@ impl SlotSiblingState {
         let fresh = |w: Option<(u64, u64)>| {
             w.is_some_and(|(lo, hi)| now_ms > 0 && now_ms >= lo && now_ms <= hi)
         };
+        let ded_changed = self.intra_equity_deduction_usd.is_finite()
+            != before.intra_equity_deduction_usd.is_finite()
+            || (self.intra_equity_deduction_usd.is_finite()
+                && (self.intra_equity_deduction_usd - before.intra_equity_deduction_usd).abs()
+                    > 1e-6);
         fresh(self.val_window) != fresh(before.val_window)
             || (self.open_notional_usd - before.open_notional_usd).abs() > 1e-6
+            || ded_changed
             || self.pending_confirm != before.pending_confirm
             || self.confirmed_residual != before.confirmed_residual
     }
@@ -82,6 +91,7 @@ pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRankingBudget<'a> {
     pub(in crate::runtime::pair_basis_portfolio) caps: PortfolioRiskCaps,
     pub(in crate::runtime::pair_basis_portfolio) notional_cap_basis: PortfolioNotionalCapBasis,
     pub(in crate::runtime::pair_basis_portfolio) flat_ranking_mode: PortfolioFlatRankingMode,
+    pub(in crate::runtime::pair_basis_portfolio) funding_carry_ranking: FundingCarryRankingConfig,
     pub(in crate::runtime::pair_basis_portfolio) slot_retry_after_ms: &'a [u64],
     pub(in crate::runtime::pair_basis_portfolio) portfolio_unpriced_reserve_usd: f64,
     pub(in crate::runtime::pair_basis_portfolio) virtual_overlay: Option<VirtualSweepOverlay<'a>>,
@@ -105,7 +115,8 @@ pub(in crate::runtime::pair_basis_portfolio) fn validate_caps_and_policy(
         caps.max_venue_leverage.is_finite() && caps.max_venue_leverage > 0.0,
         "max_venue_leverage must be finite and > 0"
     );
-    policy.flat_ranking_mode.validate()
+    policy.flat_ranking_mode.validate()?;
+    policy.funding_carry_ranking.validate()
 }
 
 /// Effective per-slot initial margin ratio from copied config fields (zero borrow across `gate`).
@@ -153,11 +164,53 @@ pub(in crate::runtime::pair_basis_portfolio) fn slot_effective_imr(
 }
 
 impl PortfolioTelemetry {
+    /// Total un-reconciled intra-window realized losses and conservative unpriced reserves
+    /// attributed across all portfolio slots to `venue` (active until `venue` delivers an
+    /// authoritative account snapshot with `observed_at_ms >= last_*_ms`).
+    pub(in crate::runtime::pair_basis_portfolio) fn venue_intra_equity_deduction_usd<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        venue: &'static str,
+    ) -> f64 {
+        let obs_ms = self
+            .venue_account_observed_ms
+            .get(venue)
+            .copied()
+            .unwrap_or(0);
+        coords
+            .iter()
+            .map(|c| c.unreconciled_venue_equity_deduction_usd(venue, obs_ms))
+            .sum()
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn venue_equity_deductions_for_pair<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        p_venue: &'static str,
+        h_venue: &'static str,
+    ) -> (f64, f64) {
+        let p = self.venue_intra_equity_deduction_usd(coords, p_venue);
+        let h = if h_venue == p_venue {
+            p
+        } else {
+            self.venue_intra_equity_deduction_usd(coords, h_venue)
+        };
+        (p, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn venue_leverage_headroom_checked(
         &self,
         venue: &'static str,
         venue_open_notional_usd: f64,
         extra_margin_usd: f64,
+        venue_equity_deduction_usd: f64,
         max_venue_margin_util: f64,
         max_venue_leverage: f64,
         margin_cap_imr: Option<(f64, f64)>,
@@ -167,12 +220,18 @@ impl PortfolioTelemetry {
             || equity <= 0.0
             || !avail.is_finite()
             || !extra_margin_usd.is_finite()
+            || !venue_equity_deduction_usd.is_finite()
+            || venue_equity_deduction_usd < 0.0
             || !venue_open_notional_usd.is_finite()
             || venue_open_notional_usd < 0.0
             || !max_venue_margin_util.is_finite()
             || !max_venue_leverage.is_finite()
             || max_venue_leverage <= 0.0
         {
+            return None;
+        }
+        let eff_equity = (equity - venue_equity_deduction_usd).max(0.0);
+        if eff_equity <= 0.0 {
             return None;
         }
         let intra = self
@@ -182,9 +241,9 @@ impl PortfolioTelemetry {
             .unwrap_or(0.0)
             .max(0.0)
             + extra_margin_usd.max(0.0);
-        let eff_avail = (avail - intra).max(0.0);
-        let used_margin = (equity - eff_avail).max(0.0);
-        let util = used_margin / equity;
+        let eff_avail = (avail - venue_equity_deduction_usd - intra).max(0.0);
+        let used_margin = (eff_equity - eff_avail).max(0.0);
+        let util = used_margin / eff_equity;
         if util >= max_venue_margin_util {
             return None;
         }
@@ -196,18 +255,20 @@ impl PortfolioTelemetry {
             {
                 return None;
             }
-            let rem_lev =
-                (equity * max_venue_leverage - venue_open_notional_usd).max(0.0) / legs_on_venue;
-            let rem_mgn =
-                (equity * max_venue_margin_util - used_margin).max(0.0) / (legs_on_venue * eff_imr);
+            let rem_lev = (eff_equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+                / legs_on_venue;
+            let rem_mgn = (eff_equity * max_venue_margin_util - used_margin).max(0.0)
+                / (legs_on_venue * eff_imr);
             rem_lev.min(rem_mgn)
         } else {
-            (equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+            (eff_equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
         };
         rem.is_finite().then_some(rem)
     }
 
-    /// Resolve per-tick portfolio & per-venue entry budget with remaining-headroom clip downsizing.
+    /// Resolve per-tick portfolio & per-venue entry budget with remaining-headroom downsizing
+    /// and zero intra-window per-venue loss/reserve deductions (legacy test compatibility).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::pair_basis_portfolio) fn resolve_entry_budget_with_policy(
         &self,
@@ -218,6 +279,38 @@ impl PortfolioTelemetry {
         min_entry_usd: f64,
         venues: (&'static str, &'static str),
         extra_venue_margin_usd: (f64, f64),
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_eff_imr: Option<f64>,
+    ) -> EntryGateDecision {
+        self.resolve_entry_budget_with_policy_and_deductions(
+            siblings,
+            slot,
+            ts,
+            clip_usd,
+            min_entry_usd,
+            venues,
+            extra_venue_margin_usd,
+            (0.0, 0.0),
+            caps,
+            policy,
+            slot_eff_imr,
+        )
+    }
+
+    /// Resolve per-tick portfolio & per-venue entry budget with remaining-headroom clip
+    /// downsizing and per-venue intra-window realized-loss / unpriced-reserve deductions.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn resolve_entry_budget_with_policy_and_deductions(
+        &self,
+        siblings: SiblingBudgetSnapshot,
+        slot: crate::strategy::pair_basis::SlotValuation,
+        ts: u64,
+        clip_usd: f64,
+        min_entry_usd: f64,
+        venues: (&'static str, &'static str),
+        extra_venue_margin_usd: (f64, f64),
+        venue_equity_deductions_usd: (f64, f64),
         caps: PortfolioRiskCaps,
         policy: PortfolioLoopPolicy,
         slot_eff_imr: Option<f64>,
@@ -260,6 +353,7 @@ impl PortfolioTelemetry {
             venues.0,
             p_open,
             extra_venue_margin_usd.0,
+            venue_equity_deductions_usd.0,
             caps.max_venue_margin_util,
             caps.max_venue_leverage,
             margin_cap,
@@ -270,6 +364,7 @@ impl PortfolioTelemetry {
             venues.1,
             h_open,
             extra_venue_margin_usd.1,
+            venue_equity_deductions_usd.1,
             caps.max_venue_margin_util,
             caps.max_venue_leverage,
             margin_cap,
@@ -316,7 +411,7 @@ impl PortfolioTelemetry {
             caps,
             PortfolioLoopPolicy {
                 notional_cap_basis,
-                flat_ranking_mode: PortfolioFlatRankingMode::NetEdgeBps,
+                ..PortfolioLoopPolicy::default()
             },
             None,
         )
@@ -357,6 +452,33 @@ impl PortfolioTelemetry {
         venue_open_notional_usd + clip_usd <= equity * max_venue_leverage + 1e-6
     }
 
+    pub(in crate::runtime::pair_basis_portfolio) fn portfolio_equity_deduction_usd<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+    ) -> f64 {
+        coords
+            .iter()
+            .map(|c| {
+                let cfg = c.config();
+                let p_obs = self
+                    .venue_account_observed_ms
+                    .get(cfg.primary.venue.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                let h_obs = self
+                    .venue_account_observed_ms
+                    .get(cfg.hedge.venue.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                c.intra_window_unpriced_reserve_usd()
+                    + c.unreconciled_slot_realized_loss_usd(p_obs, h_obs)
+            })
+            .sum()
+    }
+
     pub(in crate::runtime::pair_basis_portfolio) fn effective_equity_usd<
         P: VenuePort,
         H: VenuePort,
@@ -364,11 +486,10 @@ impl PortfolioTelemetry {
         &self,
         coords: &[PairBasisCoordinator<P, H>],
     ) -> f64 {
-        let reserve: f64 = coords
-            .iter()
-            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
-            .sum();
-        effective_equity_after_reserve(self.total_equity_usd(), reserve)
+        effective_equity_after_reserve(
+            self.total_equity_usd(),
+            self.portfolio_equity_deduction_usd(coords),
+        )
     }
 
     pub(in crate::runtime::pair_basis_portfolio) fn ranking_budget_with_policy<
@@ -384,16 +505,14 @@ impl PortfolioTelemetry {
         slot_retry_after_ms: &'a [u64],
         virtual_overlay: Option<VirtualSweepOverlay<'a>>,
     ) -> PortfolioRankingBudget<'a> {
-        let portfolio_unpriced_reserve_usd = coords
-            .iter()
-            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
-            .sum();
+        let portfolio_unpriced_reserve_usd = self.portfolio_equity_deduction_usd(coords);
         PortfolioRankingBudget {
             telemetry: self,
             daily_loss,
             caps,
             notional_cap_basis: policy.notional_cap_basis,
             flat_ranking_mode: policy.flat_ranking_mode,
+            funding_carry_ranking: policy.funding_carry_ranking,
             slot_retry_after_ms,
             portfolio_unpriced_reserve_usd,
             virtual_overlay,
@@ -419,7 +538,7 @@ impl PortfolioTelemetry {
             caps,
             PortfolioLoopPolicy {
                 notional_cap_basis,
-                flat_ranking_mode: PortfolioFlatRankingMode::NetEdgeBps,
+                ..PortfolioLoopPolicy::default()
             },
             slot_retry_after_ms,
             None,
@@ -436,21 +555,25 @@ impl PortfolioTelemetry {
         &self,
         coord: &mut PairBasisCoordinator<P, H>,
     ) {
+        let cfg = coord.config();
+        let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+        if let Some(&p_obs) = self.venue_account_observed_ms.get(p_venue) {
+            coord.clear_reconciled_leg_intra_state(LegRole::Primary, p_obs);
+        }
+        if let Some(&h_obs) = self.venue_account_observed_ms.get(h_venue) {
+            coord.clear_reconciled_leg_intra_state(LegRole::Hedge, h_obs);
+        }
         if coord.intra_window_unpriced_reserve_usd() == 0.0 {
             return;
         }
         let need_ms = coord.last_unpriced_reserve_ms();
-        let cfg = coord.config();
         let fresh_obs = |venue: &'static str| {
             self.venue_account_observed_ms
                 .get(venue)
                 .copied()
                 .filter(|&obs| obs > 0 && obs >= need_ms)
         };
-        if let (Some(p_obs), Some(h_obs)) = (
-            fresh_obs(cfg.primary.venue.as_str()),
-            fresh_obs(cfg.hedge.venue.as_str()),
-        ) {
+        if let (Some(p_obs), Some(h_obs)) = (fresh_obs(p_venue), fresh_obs(h_venue)) {
             coord.clear_intra_window_unpriced_reserve(p_obs.max(h_obs));
         }
     }

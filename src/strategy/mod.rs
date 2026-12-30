@@ -1,6 +1,7 @@
 pub mod arcus_rh_turnover;
 pub mod arcus_xyz_basis;
 pub mod basis_core;
+pub mod basis_funding_ranking;
 pub mod basis_maker_hedge;
 pub mod basis_replay;
 pub mod cross_sectional;

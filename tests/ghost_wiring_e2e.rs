@@ -626,6 +626,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
         min_m_cum_trials: None,
         allow_remaining_headroom_downsizing: false,
         venue_risk_caps: None,
+        funding_carry_ranking: Default::default(),
         entries: vec![
             PortfolioSymbolSpec {
                 symbol: "HIGH_EFF".into(),
