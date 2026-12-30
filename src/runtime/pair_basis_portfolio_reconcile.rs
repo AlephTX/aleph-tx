@@ -671,6 +671,7 @@ impl ReconcileSweepState {
                     let slot_now = sample_now();
                     telemetry.record_venue_account(pv, &p_acct);
                     telemetry.record_venue_account(hv, &h_acct);
+                    telemetry.maybe_clear_slot_unpriced_reserve(&mut coords[cur]);
                     telemetry.record_venue_healthy(pv, slot_now);
                     telemetry.record_venue_healthy(hv, slot_now);
                     if coords[cur]
@@ -714,6 +715,8 @@ impl ReconcileSweepState {
                 }
             }
         }
+
+        telemetry.clear_reconciled_unpriced_reserves(coords);
 
         // A sibling failure can occur before or after a slot's first read.
         // Its cooldown may expire during a yield, but the interrupted sweep

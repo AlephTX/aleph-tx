@@ -756,13 +756,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 "pair_basis_imbalance_verification");
         }
         let total_eq = p_acct.equity_usd + h_acct.equity_usd;
-        if p_acct.equity_usd.is_finite()
+        if p_acct.is_authoritative
+            && h_acct.is_authoritative
+            && p_acct.equity_usd.is_finite()
             && h_acct.equity_usd.is_finite()
             && total_eq.is_finite()
             && total_eq > 0.0
         {
             self.metrics.last_reconciled_equity_usd = total_eq;
-            self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+            if !self.portfolio_managed_daily_loss {
+                self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+            }
         }
         if !self.portfolio_managed_daily_loss
             && let Err(err) = self.daily_loss.check(total_eq, utc_day_from_ms(post_now))

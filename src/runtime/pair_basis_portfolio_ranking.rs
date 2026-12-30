@@ -35,6 +35,105 @@ pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRankingBudget<'a> {
     pub(in crate::runtime::pair_basis_portfolio) portfolio_unpriced_reserve_usd: f64,
 }
 
+impl PortfolioTelemetry {
+    pub(in crate::runtime::pair_basis_portfolio) fn venue_leverage_headroom_usd(
+        &self,
+        venue: &'static str,
+        venue_open_notional_usd: f64,
+        max_venue_leverage: f64,
+    ) -> f64 {
+        let Some(&(equity, _)) = self.venue_accounts.get(venue) else {
+            return 0.0;
+        };
+        if !equity.is_finite()
+            || equity <= 0.0
+            || !venue_open_notional_usd.is_finite()
+            || !max_venue_leverage.is_finite()
+        {
+            return 0.0;
+        }
+        (equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn effective_equity_usd<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+    ) -> f64 {
+        let reserve: f64 = coords
+            .iter()
+            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
+            .sum();
+        effective_equity_after_reserve(self.total_equity_usd(), reserve)
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn ranking_budget<
+        'a,
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &'a self,
+        coords: &[PairBasisCoordinator<P, H>],
+        daily_loss: &'a DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        notional_cap_basis: PortfolioNotionalCapBasis,
+        slot_retry_after_ms: &'a [u64],
+    ) -> PortfolioRankingBudget<'a> {
+        let portfolio_unpriced_reserve_usd = coords
+            .iter()
+            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
+            .sum();
+        PortfolioRankingBudget {
+            telemetry: self,
+            daily_loss,
+            caps,
+            notional_cap_basis,
+            slot_retry_after_ms,
+            portfolio_unpriced_reserve_usd,
+        }
+    }
+
+    /// Clear a portfolio-managed slot's intra-window unpriced loss reserve ONLY once
+    /// `PortfolioTelemetry` holds authoritative finite positive equity snapshots for BOTH
+    /// venues at `observed_at_ms >= coord.last_unpriced_reserve_ms()`.
+    pub(in crate::runtime::pair_basis_portfolio) fn maybe_clear_slot_unpriced_reserve<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coord: &mut PairBasisCoordinator<P, H>,
+    ) {
+        if coord.intra_window_unpriced_reserve_usd() == 0.0 {
+            return;
+        }
+        let need_ms = coord.last_unpriced_reserve_ms();
+        let cfg = coord.config();
+        let fresh = |venue: &'static str| {
+            self.venue_account_observed_ms
+                .get(venue)
+                .copied()
+                .is_some_and(|obs| obs > 0 && obs >= need_ms)
+        };
+        if fresh(cfg.primary.venue.as_str()) && fresh(cfg.hedge.venue.as_str()) {
+            coord.clear_intra_window_unpriced_reserve();
+        }
+    }
+
+    pub(in crate::runtime::pair_basis_portfolio) fn clear_reconciled_unpriced_reserves<
+        P: VenuePort,
+        H: VenuePort,
+    >(
+        &self,
+        coords: &mut [PairBasisCoordinator<P, H>],
+    ) {
+        for coord in coords {
+            self.maybe_clear_slot_unpriced_reserve(coord);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FastEntryScore {
     /// True iff `plan_arb` yields an executable clip clearing `entry_bp` + fees + venue minimums.
@@ -438,9 +537,10 @@ where
     F: FnMut(&str, &str, u64) -> Option<FxQuote>,
 {
     if coord.is_halted()
+        || coord.has_pending_position_confirmation()
         || coord.entry_cooldown_active(now_ms)
         || coord
-            .incomplete_cash_or_reserve_entry_block(now_ms, budget.map(|b| b.daily_loss))
+            .incomplete_cash_or_reserve_entry_block(now_ms, None)
             .is_some()
     {
         return None;

@@ -534,6 +534,9 @@ pub struct PairBasisMetrics {
     /// Active conservative loss reserve accumulated since the last authoritative equity reconcile.
     #[serde(skip)]
     pub(crate) intra_window_unpriced_reserve_usd: f64,
+    /// Latest fill completion timestamp (ms) that booked into `intra_window_unpriced_reserve_usd`.
+    #[serde(skip)]
+    pub(crate) last_unpriced_reserve_ms: u64,
     /// Last authoritative combined equity observed on startup or venue reconcile.
     #[serde(skip)]
     pub(crate) last_reconciled_equity_usd: f64,

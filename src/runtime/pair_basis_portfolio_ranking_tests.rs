@@ -552,4 +552,103 @@ async fn portfolio_ranking_budget_demotes_over_headroom_cooled_and_reserve_breac
         prioritize_slot_indices_with_budget(&coords, T0, &mut no_fx, Some(b_breach)),
         vec![0, 1, 2]
     );
+
+    // 4. [P1-2]: Non-portfolio-managed 2-venue slot ($200 equity) with small $0.50 reserve must NOT
+    //    be compared against 3-venue portfolio DailyLossGuard ($300 baseline -> $285 floor)!
+    let (mut s_hi, _, _) = mk_venue_slot(
+        "two-venue-hi",
+        VenueKind::TradeXyz,
+        VenueKind::Entropy,
+        10.0,
+        "99.80",
+    );
+    let (s_lo, _, _) = mk_venue_slot(
+        "two-venue-lo",
+        VenueKind::TradeXyz,
+        VenueKind::Entropy,
+        10.0,
+        "99.88",
+    );
+    s_hi.seed_unpriced_reserve_for_test(0.50, T0);
+    let coords_p12 = [s_lo, s_hi];
+    let retry2 = [0_u64; 2];
+    let b_p12 = tel.ranking_budget(
+        &coords_p12,
+        &dl,
+        generous_caps,
+        PortfolioNotionalCapBasis::TwoLegGross,
+        &retry2,
+    );
+    assert_eq!(
+        prioritize_slot_indices_with_budget(&coords_p12, T0, &mut no_fx, Some(b_p12)),
+        vec![1, 0],
+        "small $0.50 reserve on 2-venue slot must not falsely trip 3-venue portfolio DailyLossGuard"
+    );
+
+    // 5. [P1-1]: Portfolio-managed slot MUST NOT clear intra_window_unpriced_reserve_usd on internal
+    //    reconcile_from_venues; clears ONLY after PortfolioTelemetry records authoritative finite
+    //    positive snapshots for BOTH venues at observed_at_ms >= last_unpriced_reserve_ms!
+    let mut p_spec = mk_spec(VenueKind::TradeXyz, "P11-P", "USDC");
+    let mut h_spec = mk_spec(VenueKind::Hyperliquid, "P11-H", "USDC");
+    p_spec.min_order_size = dec("0.01");
+    h_spec.min_order_size = dec("0.01");
+    p_spec.min_order_notional_usd = 5.0;
+    h_spec.min_order_notional_usd = 5.0;
+    let p11_cfg = test_cfg("p11-slot", p_spec.clone(), h_spec.clone());
+    let p11_p = SimVenuePort::new(p_spec, 100.0).unwrap();
+    let p11_h = SimVenuePort::new(h_spec, 100.0).unwrap();
+    let mut p11_coord = PairBasisCoordinator::new_for_portfolio(
+        p11_cfg,
+        p11_p,
+        p11_h,
+        200.0,
+        utc_day_from_ms(T0),
+        None,
+        crate::strategy::pair_basis::OrderIdentityScope::portfolio("p11-test"),
+    )
+    .unwrap();
+    p11_coord.seed_unpriced_reserve_for_test(20.0, T0 + 50);
+    p11_coord.reconcile_from_venues(T0 + 100).await.unwrap();
+    assert_eq!(p11_coord.intra_window_unpriced_reserve_usd(), 20.0);
+    tel.maybe_clear_slot_unpriced_reserve(&mut p11_coord);
+    assert_eq!(p11_coord.intra_window_unpriced_reserve_usd(), 20.0);
+    let acct_fresh = VenueAccountState {
+        observed_at_ms: T0 + 100,
+        ..acct
+    };
+    let acct_non_auth = VenueAccountState {
+        observed_at_ms: T0 + 100,
+        is_authoritative: false,
+        ..acct
+    };
+    tel.record_venue_account("trade_xyz", &acct_fresh);
+    tel.record_venue_account("hyperliquid", &acct_non_auth);
+    tel.maybe_clear_slot_unpriced_reserve(&mut p11_coord);
+    assert_eq!(p11_coord.intra_window_unpriced_reserve_usd(), 20.0);
+    tel.record_venue_account("hyperliquid", &acct_fresh);
+    tel.maybe_clear_slot_unpriced_reserve(&mut p11_coord);
+    assert_eq!(p11_coord.intra_window_unpriced_reserve_usd(), 0.0);
+
+    // 6. [P2-1]: Flat slot with pending_position_confirmation == true MUST be demoted behind clean peer.
+    let (mut s_pend, _, _) = mk_venue_slot(
+        "flat-pending",
+        VenueKind::TradeXyz,
+        VenueKind::Entropy,
+        10.0,
+        "99.80",
+    );
+    let (s_clean, _, _) = mk_venue_slot(
+        "flat-clean",
+        VenueKind::TradeXyz,
+        VenueKind::Entropy,
+        10.0,
+        "99.88",
+    );
+    s_pend.set_pending_position_confirmation_for_test(true);
+    let coords_p21 = [s_pend, s_clean];
+    assert_eq!(
+        prioritize_slot_indices(&coords_p21, T0, &mut no_fx),
+        vec![1, 0],
+        "flat slot with pending_position_confirmation must be demoted behind clean lower-edge peer"
+    );
 }

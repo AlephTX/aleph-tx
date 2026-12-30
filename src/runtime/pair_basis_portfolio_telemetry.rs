@@ -290,6 +290,7 @@ pub(super) struct PortfolioTelemetry {
     sink: Option<TelemetrySink>,
     pending_session: Option<consumption::PortfolioSession>,
     venue_accounts: BTreeMap<&'static str, (f64, f64)>,
+    venue_account_observed_ms: BTreeMap<&'static str, u64>,
     venue_intra_margin_consumed: BTreeMap<&'static str, f64>,
     venue_cooldowns: BTreeMap<&'static str, (u32, u64)>,
     session_start_equity: f64,
@@ -344,6 +345,7 @@ impl PortfolioTelemetry {
             sink,
             pending_session: None,
             venue_accounts: BTreeMap::new(),
+            venue_account_observed_ms: BTreeMap::new(),
             venue_intra_margin_consumed: BTreeMap::new(),
             venue_cooldowns: BTreeMap::new(),
             session_start_equity: 0.0,
@@ -492,6 +494,12 @@ impl PortfolioTelemetry {
             self.venue_accounts
                 .insert(venue, (acct.equity_usd, acct.available_margin_usd));
             self.venue_intra_margin_consumed.insert(venue, 0.0);
+            if acct.is_authoritative && acct.equity_usd > 0.0 && acct.observed_at_ms > 0 {
+                self.venue_account_observed_ms
+                    .entry(venue)
+                    .and_modify(|prev| *prev = (*prev).max(acct.observed_at_ms))
+                    .or_insert(acct.observed_at_ms);
+            }
         }
     }
 
@@ -529,61 +537,6 @@ impl PortfolioTelemetry {
 
     pub(super) fn total_available_margin_usd(&self) -> f64 {
         self.venue_accounts.values().map(|(_, avail)| *avail).sum()
-    }
-
-    pub(super) fn venue_leverage_headroom_usd(
-        &self,
-        venue: &'static str,
-        venue_open_notional_usd: f64,
-        max_venue_leverage: f64,
-    ) -> f64 {
-        let Some(&(equity, _)) = self.venue_accounts.get(venue) else {
-            return 0.0;
-        };
-        if !equity.is_finite()
-            || equity <= 0.0
-            || !venue_open_notional_usd.is_finite()
-            || !max_venue_leverage.is_finite()
-        {
-            return 0.0;
-        }
-        (equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
-    }
-
-    pub(super) fn effective_equity_usd<P: VenuePort, H: VenuePort>(
-        &self,
-        coords: &[PairBasisCoordinator<P, H>],
-    ) -> f64 {
-        let reserve: f64 = coords
-            .iter()
-            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
-            .sum();
-        crate::strategy::pair_basis::effective_equity_after_reserve(
-            self.total_equity_usd(),
-            reserve,
-        )
-    }
-
-    pub(super) fn ranking_budget<'a, P: VenuePort, H: VenuePort>(
-        &'a self,
-        coords: &[PairBasisCoordinator<P, H>],
-        daily_loss: &'a crate::daily_loss::DailyLossGuard,
-        caps: super::PortfolioRiskCaps,
-        notional_cap_basis: super::config::PortfolioNotionalCapBasis,
-        slot_retry_after_ms: &'a [u64],
-    ) -> PortfolioRankingBudget<'a> {
-        let portfolio_unpriced_reserve_usd = coords
-            .iter()
-            .map(PairBasisCoordinator::intra_window_unpriced_reserve_usd)
-            .sum();
-        PortfolioRankingBudget {
-            telemetry: self,
-            daily_loss,
-            caps,
-            notional_cap_basis,
-            slot_retry_after_ms,
-            portfolio_unpriced_reserve_usd,
-        }
     }
 
     /// Exchange-agnostic per-venue entry admission gate enforcing both margin utilization and

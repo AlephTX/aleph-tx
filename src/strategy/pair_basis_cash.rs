@@ -207,9 +207,27 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     f64::INFINITY
                 }
             }
-            _ => self.cfg.max_order_usd.max(self.cfg.clip_usd),
+            _ => {
+                let fb = self
+                    .cfg
+                    .max_notional_usd
+                    .max(self.cfg.max_order_usd)
+                    .max(self.cfg.clip_usd);
+                if fb.is_finite() && fb > 0.0 {
+                    fb
+                } else {
+                    f64::INFINITY
+                }
+            }
         };
         let requires_peg = self.audit.requires_cross_stablecoin_peg;
+        if !taker_fee_bps.is_finite()
+            || !self.cfg.orphan_unwind_slippage_bps.is_finite()
+            || !self.cfg.slippage_bps.is_finite()
+            || (requires_peg && !self.cfg.cross_stablecoin_max_depeg_bps.is_finite())
+        {
+            return f64::INFINITY;
+        }
         let fx_upper = if requires_peg {
             1.0 + super::super::fx::MAX_TRUSTED_STABLECOIN_DEPEG_BPS / 10_000.0
         } else {
@@ -219,7 +237,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             .cfg
             .orphan_unwind_slippage_bps
             .max(self.cfg.slippage_bps)
-            .max(0.0);
+            .max(super::MIN_FLATTEN_SLIPPAGE_BPS);
         let depeg_bps = if requires_peg {
             self.cfg.cross_stablecoin_max_depeg_bps.max(0.0)
         } else {
@@ -227,17 +245,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         };
         let worst_bps = taker_fee_bps.max(0.0) + slip_bps + depeg_bps;
         let res = base_notional * fx_upper * (worst_bps / 10_000.0);
-        if res.is_finite() && res >= 0.0 {
+        if res.is_finite() && res > 0.0 {
             res
         } else {
             f64::INFINITY
         }
     }
 
-    fn book_unpriced_loss_reserve(&mut self, reserve_usd: f64) {
+    fn book_unpriced_loss_reserve(&mut self, reserve_usd: f64, done_ms: u64) {
         if reserve_usd == 0.0 {
             return;
         }
+        self.metrics.last_unpriced_reserve_ms = self.metrics.last_unpriced_reserve_ms.max(done_ms);
         if reserve_usd.is_finite() && reserve_usd > 0.0 {
             self.metrics.unpriced_loss_reserve_usd += reserve_usd;
             self.metrics.intra_window_unpriced_reserve_usd += reserve_usd;
@@ -245,6 +264,24 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             self.metrics.unpriced_loss_reserve_usd = f64::INFINITY;
             self.metrics.intra_window_unpriced_reserve_usd = f64::INFINITY;
         }
+    }
+
+    pub(crate) fn last_unpriced_reserve_ms(&self) -> u64 {
+        self.metrics.last_unpriced_reserve_ms
+    }
+
+    pub(crate) fn clear_intra_window_unpriced_reserve(&mut self) {
+        self.metrics.intra_window_unpriced_reserve_usd = 0.0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_unpriced_reserve_for_test(&mut self, reserve_usd: f64, done_ms: u64) {
+        self.book_unpriced_loss_reserve(reserve_usd, done_ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_position_confirmation_for_test(&mut self, pending: bool) {
+        self.pending_position_confirmation = pending;
     }
 
     pub(crate) fn incomplete_cash_entry_blocked(&self) -> bool {
@@ -361,7 +398,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 Some(fallback_px),
                 taker_bp,
             );
-            self.book_unpriced_loss_reserve(reserve);
+            self.book_unpriced_loss_reserve(reserve, done_ms);
         }
         tracing::debug!(
             pair_id = %self.cfg.pair_id,
@@ -644,7 +681,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 }
             }
-            self.book_unpriced_loss_reserve(reserve);
+            self.book_unpriced_loss_reserve(reserve, done_ms);
         }
         PairStepOutcome::PairedExecuted {
             kind: report.kind,

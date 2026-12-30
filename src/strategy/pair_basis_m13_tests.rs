@@ -363,3 +363,47 @@ fn effective_equity_after_reserve_and_non_finite_inputs_fail_closed() {
         assert!(dl.would_breach(eff, utc_day_from_ms(T0)));
     }
 }
+
+#[test]
+fn zero_fee_zero_slippage_nan_rate_and_missing_ref_px_reserve_never_under_reserves() {
+    // [P1-3]: same-currency 0 bp fee + 0 bp slippage MUST still reserve via MIN_FLATTEN_SLIPPAGE_BPS.
+    let mut cfg = m13_cfg("USDC", "USDC", 0, 0.05);
+    cfg.primary.taker_fee_bps = 0.0;
+    cfg.hedge.taker_fee_bps = 0.0;
+    cfg.slippage_bps = 1.0;
+    cfg.orphan_unwind_slippage_bps = 1.0;
+    cfg.clip_usd = 100.0;
+    cfg.max_order_usd = 100.0;
+    cfg.max_notional_usd = 1_000.0;
+    cfg.max_total_notional_usd = 1_000.0;
+    let p_sim = SimVenuePort::new(cfg.primary.clone(), 500.0).unwrap();
+    let h_sim = SimVenuePort::new(cfg.hedge.clone(), 500.0).unwrap();
+    let mut coord =
+        PairBasisCoordinator::new(cfg, p_sim, h_sim, 1_000.0, utc_day_from_ms(T0), None).unwrap();
+    coord.cfg.slippage_bps = 0.0;
+    coord.cfg.orphan_unwind_slippage_bps = 0.0;
+
+    // 10.0 @ $100 = $1,000 notional -> floored at MIN_FLATTEN_SLIPPAGE_BPS (> 0, NEVER $0.00!).
+    let res_zero_cfg =
+        coord.conservative_unpriced_leg_reserve_usd(dec("10"), None, Some(dec("100")), 0.0);
+    let expected_floor = 1_000.0 * (super::super::MIN_FLATTEN_SLIPPAGE_BPS / 10_000.0);
+    assert!(
+        res_zero_cfg >= expected_floor - 1e-12 && res_zero_cfg > 0.0,
+        "zero-fee/zero-slippage positive fill must reserve >= {expected_floor}, got {res_zero_cfg}"
+    );
+
+    // Missing ref_px fallback must size against max_notional_usd ($1,000), NOT max_order_usd ($100).
+    let res_missing_px = coord.conservative_unpriced_leg_reserve_usd(dec("10"), None, None, 0.0);
+    assert!(
+        (res_missing_px - expected_floor).abs() < 1e-9,
+        "missing ref_px must fall back to max_notional_usd ($1,000 -> {expected_floor}), got {res_missing_px}"
+    );
+
+    // Non-finite taker_fee_bps must fail closed to INFINITY (never collapsed by .max(0.0)).
+    let res_nan =
+        coord.conservative_unpriced_leg_reserve_usd(dec("1"), None, Some(dec("100")), f64::NAN);
+    assert!(
+        res_nan.is_infinite(),
+        "NaN rate must return INFINITY, got {res_nan}"
+    );
+}
