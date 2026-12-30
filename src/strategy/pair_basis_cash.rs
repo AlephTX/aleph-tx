@@ -229,6 +229,40 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         );
     }
 
+    /// Read-only pre-dispatch Leg-2 entry guard check (RTH open blackout, mid-jump velocity, and
+    /// Leg-2 staleness) matching `pair_basis_route::plan_pair_dispatch` for portfolio ranking parity.
+    pub(crate) fn leg2_guard_entry_block_reason(
+        &self,
+        now_ms: u64,
+        second_book: &NormalizedLegBook,
+    ) -> Option<&'static str> {
+        let guard = self.cfg.leg2_liquidity_guard;
+        if !guard.enabled {
+            return None;
+        }
+        let is_equity_pair = self.cfg.primary.asset_class.eq_ignore_ascii_case("equity")
+            || self.cfg.hedge.asset_class.eq_ignore_ascii_case("equity");
+        if is_equity_pair
+            && super::super::leg2_guard::is_in_rth_open_blackout(now_ms, guard.rth_open_blackout_ms)
+        {
+            return Some("rth_open_blackout");
+        }
+        if self.leg2_jump_tracker.exceeds_bps(
+            now_ms,
+            guard.jump_window_ms,
+            guard.max_leg2_abs_move_bps,
+        ) {
+            return Some("leg2_jump_velocity");
+        }
+        super::super::leg2_guard::leg2_entry_staleness_block(
+            &guard,
+            now_ms,
+            second_book.receipt_ms,
+            second_book.source_ms,
+            self.cfg.max_venue_clock_skew_ms,
+        )
+    }
+
     pub(super) fn single_reduce_fx_scale(
         &self,
         leg: LegRole,

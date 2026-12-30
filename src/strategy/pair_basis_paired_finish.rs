@@ -169,6 +169,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         latest_ms,
                         sample_now,
                         supervised_second.as_ref(),
+                        &primary_book,
+                        second_px,
                         &mut primary_price_scale,
                         &mut decision_fx,
                         live_fx_sample.as_deref_mut(),

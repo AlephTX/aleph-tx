@@ -196,6 +196,12 @@ where
                 LegRole::Primary => (&eval_p, dir_buy, p_lim),
                 LegRole::Hedge => (&h_book, !dir_buy, h_lim),
             };
+            if coord
+                .leg2_guard_entry_block_reason(now_ms, sec_book)
+                .is_some()
+            {
+                continue;
+            }
             let sec_levels = if sec_buy {
                 sec_book.asks.len()
             } else {

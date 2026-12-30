@@ -748,6 +748,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 self.route
                     .end_deferral(now_ms, &self.cfg.pair_id, "exit_signal");
                 self.metrics.signals_exit += 1;
+                let unscale_fb = eval_scale != action_scale;
+                let (exit_scales, exit_eval) = if unscale_fb {
+                    (FxScaleTriple::PARITY, &raw_primary)
+                } else {
+                    (fx_scales, &eval_primary)
+                };
+                let exit_fx =
+                    fx_quote.filter(|_| !fx_parity_fallback && !corrupt_fx_fallback && !unscale_fb);
                 let out = self
                     .execute_paired_order(
                         "exit",
@@ -758,10 +766,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         true,
                         timed_out,
                         None,
-                        fx_scales,
-                        fx_quote.filter(|_| !fx_parity_fallback && !corrupt_fx_fallback),
+                        exit_scales,
+                        exit_fx,
                         &raw_primary,
-                        &eval_primary,
+                        exit_eval,
                         &hedge_book,
                         admission,
                         now_ms,

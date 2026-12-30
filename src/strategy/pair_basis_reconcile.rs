@@ -210,6 +210,8 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         latest_ms: u64,
         sample_now: &impl Fn() -> u64,
         supervised_second: Option<&(NormalizedLegBook, super::metrics::LegQuoteOrder, u64)>,
+        fallback_primary_book: &NormalizedLegBook,
+        fallback_second_px: Decimal,
         primary_price_scale: &mut Decimal,
         decision_fx: &mut Option<FxQuote>,
         live_fx_sample: Option<&mut super::entry::Sample<'_>>,
@@ -242,15 +244,22 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     } else {
                         None
                     };
-                    let scale_safe = second_leg != LegRole::Primary
-                        || cand_book.is_none_or(|b| {
-                            scale_book_prices(b, sided).is_ok_and(|scaled| {
-                                self.core
-                                    .config()
-                                    .primary_book_problem(rep.dispatch_ms, &scaled)
-                                    .is_none()
-                            })
+                    let scale_safe = if second_leg == LegRole::Primary {
+                        let check_book = cand_book.unwrap_or(fallback_primary_book);
+                        let eff_px = rep.repriced_px.unwrap_or(fallback_second_px);
+                        let book_ok = scale_book_prices(check_book, sided).is_ok_and(|scaled| {
+                            scaled.bid_px > Decimal::ZERO && scaled.ask_px > scaled.bid_px
                         });
+                        let px_ok = eff_px.checked_mul(sided).is_some_and(|p| p > Decimal::ZERO)
+                            && self
+                                .quantize_leg_limit_price(LegRole::Primary, eff_px, second_buy)
+                                .is_none_or(|w| {
+                                    w.checked_mul(sided).is_some_and(|p| p > Decimal::ZERO)
+                                });
+                        book_ok && px_ok
+                    } else {
+                        true
+                    };
                     if scale_safe && sided > Decimal::ZERO {
                         *primary_price_scale = sided;
                         *decision_fx = cand_fx;

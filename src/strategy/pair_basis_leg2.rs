@@ -654,44 +654,52 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 dispatch_elapsed_us=start.elapsed().as_micros() as u64,
                 "pair_basis_residual_dispatch_timing");
         }
-        let record_fill =
-            |this: &mut Self, filled: Decimal, avg_px: Option<Decimal>, post_ms: u64| {
-                let delta = if is_buy { filled } else { -filled };
-                let (p_inv, h_inv) = match leg {
-                    LegRole::Primary => (this.core.inv_primary() + delta, this.core.inv_hedge()),
-                    LegRole::Hedge => (this.core.inv_primary(), this.core.inv_hedge() + delta),
-                };
-                let other_rx =
-                    other_receipt_ms.map_or(0, |rx| metrics::bounded_receipt_ms(rx, now_ms));
-                let traded_rx = metrics::bounded_receipt_ms(traded_book.receipt_ms, now_ms);
-                let (mut p_rx, mut h_rx) = match leg {
-                    LegRole::Primary => (traded_rx, other_rx),
-                    LegRole::Hedge => (other_rx, traded_rx),
-                };
-                if filled > Decimal::ZERO {
-                    this.book_order.record_traded_book(
-                        leg,
-                        traded_book,
-                        traded_order,
-                        now_ms,
-                        &mut p_rx,
-                        &mut h_rx,
-                    );
-                    this.book_order.constrain_hedge_valuation_from_fill(
-                        this.core.config(),
-                        leg,
-                        traded_book,
-                        traded_order,
-                        now_ms,
-                        post_ms,
-                        avg_px,
-                    );
-                }
-                let p_rx = p_rx.max(this.book_order.primary_quote.max_receipt_ms);
-                let h_rx = h_rx.max(this.book_order.hedge_quote.max_receipt_ms);
-                this.core
-                    .reconcile_positions(p_inv, h_inv, p_rx, h_rx, post_ms);
+        let record_fill = |this: &mut Self,
+                           fx: &mut super::cash::SingleReduceFx<'_, '_>,
+                           filled: Decimal,
+                           avg_px: Option<Decimal>,
+                           post_ms: u64| {
+            let delta = if is_buy { filled } else { -filled };
+            let (p_inv, h_inv) = match leg {
+                LegRole::Primary => (this.core.inv_primary() + delta, this.core.inv_hedge()),
+                LegRole::Hedge => (this.core.inv_primary(), this.core.inv_hedge() + delta),
             };
+            let other_rx = other_receipt_ms.map_or(0, |rx| metrics::bounded_receipt_ms(rx, now_ms));
+            let traded_rx = metrics::bounded_receipt_ms(traded_book.receipt_ms, now_ms);
+            let (mut p_rx, mut h_rx) = match leg {
+                LegRole::Primary => (traded_rx, other_rx),
+                LegRole::Hedge => (other_rx, traded_rx),
+            };
+            if filled > Decimal::ZERO {
+                this.book_order.record_traded_book(
+                    leg,
+                    traded_book,
+                    traded_order,
+                    now_ms,
+                    &mut p_rx,
+                    &mut h_rx,
+                );
+                this.book_order.constrain_hedge_valuation_from_fill(
+                    this.core.config(),
+                    leg,
+                    traded_book,
+                    traded_order,
+                    now_ms,
+                    post_ms,
+                    avg_px,
+                );
+            }
+            let p_rx = p_rx.max(this.book_order.primary_quote.max_receipt_ms);
+            let h_rx = h_rx.max(this.book_order.hedge_quote.max_receipt_ms);
+            this.core
+                .reconcile_positions(p_inv, h_inv, p_rx, h_rx, post_ms);
+            if filled > Decimal::ZERO {
+                let (d_fx, s_fx) = (fx.decision_fx, fx.sample.as_deref_mut());
+                this.record_single_reduce_settlement_fx(
+                    leg, is_buy, filled, avg_px, d_fx, post_ms, s_fx,
+                );
+            }
+        };
         match out {
             Ok(CappedDispatchOutcome::Done {
                 filled,
@@ -709,11 +717,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         post_ms = sample_now().max(post_ms);
                     }
                 }
-                record_fill(self, filled, avg_px, post_ms);
-                let (d_fx, s_fx) = (fx.decision_fx, fx.sample.as_deref_mut());
-                self.record_single_reduce_settlement_fx(
-                    leg, is_buy, filled, avg_px, d_fx, post_ms, s_fx,
-                );
+                record_fill(self, &mut fx, filled, avg_px, post_ms);
                 Ok(PairStepOutcome::SingleLegReduced { leg, filled })
             }
             Ok(CappedDispatchOutcome::HaltedUncertain {
@@ -724,7 +728,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 post_ms,
             }) => {
                 if filled > Decimal::ZERO {
-                    record_fill(self, filled, avg_px, post_ms);
+                    record_fill(self, &mut fx, filled, avg_px, post_ms);
                 } else {
                     self.clear_in_flight_no_fill(post_ms);
                 }
@@ -743,7 +747,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 post_ms,
             }) => {
                 if filled > Decimal::ZERO {
-                    record_fill(self, filled, avg_px, post_ms);
+                    record_fill(self, &mut fx, filled, avg_px, post_ms);
                 } else {
                     self.core.clear_undispatched_in_flight();
                 }
@@ -755,17 +759,13 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     return Ok(PairStepOutcome::HaltedRisk { reason: adl_reason });
                 }
                 if filled > Decimal::ZERO {
-                    let (d_fx, s_fx) = (fx.decision_fx, fx.sample.as_deref_mut());
-                    self.record_single_reduce_settlement_fx(
-                        leg, is_buy, filled, avg_px, d_fx, post_ms, s_fx,
-                    );
                     return Ok(PairStepOutcome::SingleLegReduced { leg, filled });
                 }
                 Ok(PairStepOutcome::Hold { reason })
             }
             Err((err, filled, avg_px, post_ms)) => {
                 if filled > Decimal::ZERO {
-                    record_fill(self, filled, avg_px, post_ms);
+                    record_fill(self, &mut fx, filled, avg_px, post_ms);
                 } else {
                     self.clear_in_flight_no_fill(post_ms);
                 }

@@ -4,8 +4,9 @@ use crate::runtime::pair_basis_portfolio::telemetry::prioritize_slot_indices;
 use crate::runtime::venue_port::adapters::SimVenuePort;
 use crate::runtime::venue_port::{VenueKind, VenueMarketSpec};
 use crate::strategy::basis_core::NormalizedLegBook;
-use crate::strategy::pair_basis::PairBasisConfig;
-use crate::strategy::pair_basis::test_support::{dec, test_cfg, test_spec};
+use crate::strategy::pair_basis::test_support::{dec, fx_one, test_cfg, test_spec};
+use crate::strategy::pair_basis::{PairBasisConfig, PairStepOutcome};
+use aleph_domain::VirtualClock;
 
 const T0: u64 = 1_798_000_000_000;
 
@@ -336,4 +337,68 @@ fn actionable_slot_beats_higher_edge_non_actionable_slot() {
     assert!(sc1.actionable);
     assert!(sc0.net_edge_bp > sc1.net_edge_bp);
     assert_eq!(prioritize_slot_indices(&coords, T0, &mut no_fx), vec![1, 0]);
+}
+
+#[tokio::test]
+async fn leg2_liquidity_guard_downsized_slot_executes_safe_qty_and_blocks_stale_leg2() {
+    // Reproduces [P1-1] boundary: clip_usd = 100 (cap 1.00), Hedge visible = 1.20, ratio = 3.0
+    // => safe_qty = 0.40 >= min_order_size (0.25). Both ranking AND step_live (via
+    // pair_basis_route::plan_pair_dispatch) downsize to 0.40 and execute cleanly!
+    let mut s0 = mk_slot(
+        "downsized-leg2",
+        "USDC",
+        "USDC",
+        5.0,
+        l2_book(T0, &[("99.75", "50")], &[("99.80", "50")]),
+        l2_book(T0, &[("100.00", "1.20")], &[("100.05", "50")]),
+        |c| {
+            c.leg2_liquidity_guard.enabled = true;
+            c.leg2_liquidity_guard.min_coverage_ratio = 3.0;
+            c.leg2_liquidity_guard.l1_only_min_coverage_ratio = 3.0;
+            c.leg2_liquidity_guard.require_l2_depth = false;
+        },
+    );
+    let mut no_fx = |_: &str, _: &str, _: u64| None;
+    let sc0 = estimate_fast_net_entry_edge_bp(&s0, T0, &mut no_fx).expect("downsized score");
+    assert!(sc0.actionable, "0.40 safe_qty clears mins and hurdle");
+    let clock = VirtualClock::new(T0);
+    let out = s0.step_live(&clock, fx_one, |_| None).await.expect("step");
+    assert!(
+        matches!(
+            out,
+            PairStepOutcome::PairedExecuted {
+                kind: "enter",
+                first_filled,
+                second_filled,
+                orphan_unwound,
+                residual,
+                ..
+            } if first_filled == dec("0.40")
+                && second_filled == dec("0.40")
+                && orphan_unwound.is_zero()
+                && residual.is_zero()
+        ),
+        "step_live must downsize to safe_qty = 0.40 via plan_pair_dispatch, got {out:?}"
+    );
+
+    // Stale Leg-2 book (> max_leg2_book_age_ms) must be rejected by leg2_guard_entry_block_reason.
+    let stale_leg2 = mk_slot(
+        "stale-leg2",
+        "USDC",
+        "USDC",
+        5.0,
+        l2_book(T0 + 1_000, &[("99.75", "50")], &[("99.80", "50")]),
+        l2_book(T0, &[("100.00", "50")], &[("100.05", "50")]),
+        |c| {
+            c.leg2_liquidity_guard.enabled = true;
+            c.leg2_liquidity_guard.min_coverage_ratio = 3.0;
+            c.leg2_liquidity_guard.l1_only_min_coverage_ratio = 3.0;
+            c.leg2_liquidity_guard.require_l2_depth = false;
+            c.leg2_liquidity_guard.max_leg2_book_age_ms = 500;
+        },
+    );
+    assert_eq!(
+        estimate_fast_net_entry_edge_bp(&stale_leg2, T0 + 1_000, &mut no_fx),
+        None
+    );
 }
