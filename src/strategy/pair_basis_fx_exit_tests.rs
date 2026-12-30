@@ -382,3 +382,274 @@ async fn sided_bid_ask_fx_blocks_phantom_mid_exit_and_supervises_resting_passive
         assert!(p.position() > Decimal::ZERO && h.position() < Decimal::ZERO);
     }
 }
+
+#[tokio::test]
+async fn implausible_depeg_fx_blocks_voluntary_exits_and_never_aborts_mandatory_timeout() {
+    let t0 = 1_797_436_800_000_u64;
+
+    // 1. Carbon R5 P1-1: Extreme/implausible FX prints (1e28, 1e-28, 10.0, 0.01) on a balanced
+    //    open position MUST degrade to parity_fallback (blocking voluntary exits without
+    //    Decimal overflow or DailyLossGuard poisoning) while keeping mandatory timeout exit alive!
+    for (label, short_primary, bad_fx) in [
+        (
+            "huge_primary_1e28",
+            false,
+            FxQuote::new(1e28, 1.0, t0 + 200),
+        ),
+        (
+            "tiny_hedge_1e_28",
+            false,
+            FxQuote::new(1.0, 1e-28, t0 + 200),
+        ),
+        (
+            "decimal_shift_10x_long_p",
+            false,
+            FxQuote::new(10.0, 1.0, t0 + 200),
+        ),
+        (
+            "decimal_shift_0_01x_short_p",
+            true,
+            FxQuote::new(0.01, 1.0, t0 + 200),
+        ),
+    ] {
+        let (mut coord, p, h) = make_cross_pair(|c| {
+            c.max_hold_ms = 60_000;
+            c.exit_bp = 0.0;
+        });
+        if short_primary {
+            p.set_book(mk_book(t0, "100.20", "100.22"));
+            h.set_book(mk_book(t0, "99.98", "100.00"));
+        } else {
+            p.set_book(mk_book(t0, "99.98", "100.00"));
+            h.set_book(mk_book(t0, "100.20", "100.22"));
+        }
+        assert!(
+            matches!(
+                coord
+                    .step(t0, Some(FxQuote::new(1.0, 1.0, t0)), SessionRegime::UsRth)
+                    .await
+                    .unwrap(),
+                PairStepOutcome::PairedExecuted { kind: "enter", .. }
+            ),
+            "{label}: entry must succeed"
+        );
+        let orders_after_entry = p.submitted_orders().len() + h.submitted_orders().len();
+
+        // Voluntary tick with implausible FX (books at -22bp true edge, +3bp on 1:1): MUST HOLD!
+        let t1 = t0 + 200;
+        if short_primary {
+            p.set_book(mk_book(t1, "100.18", "100.20"));
+            h.set_book(mk_book(t1, "100.23", "100.25"));
+        } else {
+            p.set_book(mk_book(t1, "100.23", "100.25"));
+            h.set_book(mk_book(t1, "100.18", "100.20"));
+        }
+        let held = coord
+            .step(t1, Some(bad_fx), SessionRegime::UsRth)
+            .await
+            .unwrap();
+        assert!(
+            matches!(held, PairStepOutcome::Hold { ref reason } if reason == "voluntary_exit_fx_untrusted"),
+            "{label}: implausible FX must block voluntary exit, got {held:?}"
+        );
+        assert_eq!(
+            p.submitted_orders().len() + h.submitted_orders().len(),
+            orders_after_entry,
+            "{label}: zero voluntary orders allowed"
+        );
+
+        // Mandatory timeout at t0 + max_hold_ms with the SAME implausible FX: MUST NOT Err/overflow,
+        // MUST execute flat on 1:1 fallback with `realized_edge_bps == None` & `fx_basis == "missing"`!
+        let t_out = t0 + 60_000;
+        let mut bad_fx_out = bad_fx;
+        bad_fx_out.observed_at_ms = t_out;
+        if short_primary {
+            p.set_book(mk_book(t_out, "100.18", "100.20"));
+            h.set_book(mk_book(t_out, "100.23", "100.25"));
+        } else {
+            p.set_book(mk_book(t_out, "100.23", "100.25"));
+            h.set_book(mk_book(t_out, "100.18", "100.20"));
+        }
+        let timed = coord
+            .step(t_out, Some(bad_fx_out), SessionRegime::UsRth)
+            .await
+            .unwrap();
+        match timed {
+            PairStepOutcome::PairedExecuted {
+                kind: "exit",
+                realized_edge_bps,
+                cash,
+                ..
+            } => {
+                assert_eq!(realized_edge_bps, None, "{label}");
+                assert_eq!(cash.fx_basis, "missing", "{label}");
+            }
+            other => panic!("{label}: mandatory timeout exit must execute cleanly: {other:?}"),
+        }
+        assert!(p.position().is_zero() && h.position().is_zero(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn passive_exit_refreshes_live_fx_on_canceling_and_blocking_fill_settlement() {
+    let t0 = 1_797_436_800_000_u64;
+
+    // 1. Carbon R5 P1-2 (Non-blocking `Canceling` phase): passive exit rests on healthy FX=1.0,
+    //    transitions into `Canceling` via `alo_edge_below_floor`, and confirms a cancel-race fill
+    //    on a later tick when live FX has dropped to `None` (Case A -> missing) OR depegged to
+    //    `0.9850` (Case B -> live depeg edge).
+    for (label, settle_fx, expect_missing) in [
+        ("nb_canceling_fx_drop", None, true),
+        (
+            "nb_canceling_fx_depeg",
+            Some(FxQuote::new(0.9850, 1.0, t0 + 600)),
+            false,
+        ),
+    ] {
+        let (mut coord, p, h) = make_cross_pair(|c| {
+            c.passive_exit_wait_ms = 5_000;
+            c.passive_exit_cancel_edge_floor_bps = 2.0;
+            c.non_blocking_passive_supervision = true;
+            c.exit_bp = 0.0;
+        });
+        p.set_book(mk_book(t0, "99.98", "100.00"));
+        h.set_book(mk_book(t0, "100.20", "100.22"));
+        assert!(matches!(
+            coord
+                .step(t0, Some(FxQuote::new(1.0, 1.0, t0)), SessionRegime::UsRth)
+                .await
+                .unwrap(),
+            PairStepOutcome::PairedExecuted { kind: "enter", .. }
+        ));
+
+        // Submit resting PostOnly exit at t1 with RestThenFill { after_polls: 1 }:
+        // Tick 2 triggers Canceling (poll #1 returns Resting -> StillActive in Canceling),
+        // Tick 3 settles the cancel-race fill (poll #2 returns Filled) under `settle_fx`!
+        let t1 = t0 + 500;
+        p.set_book(mk_book(t1, "100.05", "100.08"));
+        h.set_book(mk_book(t1, "99.98", "100.00"));
+        h.set_fast_book_max_age_ms(Some(5_000));
+        p.push_outcome(SimOrderOutcome::RestThenFill { after_polls: 1 });
+        h.push_outcome(SimOrderOutcome::FillFull);
+        let resting = coord
+            .step_live(
+                &VirtualClock::new(t1),
+                |_, _, _| Some(FxQuote::new(1.0, 1.0, t1)),
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resting, PairStepOutcome::Hold { ref reason } if reason == "passive_exit_resting"),
+            "{label}: {resting:?}"
+        );
+
+        // Tick 2: Hedge ask jumps to 100.50 -> enters Canceling while FX is still 1.0; first urgent
+        // terminal poll still reports Resting -> remains active in `PassiveExitPhase::Canceling`.
+        let t2 = t0 + 550;
+        h.set_book(mk_book(t2, "100.48", "100.50"));
+        let canceling = coord
+            .step_live(
+                &VirtualClock::new(t2),
+                |_, _, _| Some(FxQuote::new(1.0, 1.0, t2)),
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(canceling, PairStepOutcome::Hold { ref reason } if reason == "passive_exit_resting"),
+            "{label}: expected StillActive in Canceling phase, got {canceling:?}"
+        );
+        assert!(coord.has_active_passive_exit(), "{label}");
+
+        // Tick 3: Advance past 20ms fast wake so Canceling polls urgent terminal (poll #2 -> Filled)
+        // under `settle_fx` (None or depegged 0.9850)!
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let t3 = t0 + 600;
+        let settled = coord
+            .step_live(&VirtualClock::new(t3), |_, _, _| settle_fx, |_| None)
+            .await
+            .unwrap();
+        match settled {
+            PairStepOutcome::PairedExecuted {
+                kind: "exit",
+                realized_edge_bps,
+                cash,
+                ..
+            } => {
+                if expect_missing {
+                    assert_eq!(realized_edge_bps, None, "{label}");
+                    assert_eq!(cash.fx_basis, "missing", "{label}");
+                } else {
+                    let edge = realized_edge_bps.expect("depeg live FX settles realized edge");
+                    assert!(
+                        edge < -100.0,
+                        "{label}: expected ~-150bp live depeg edge (not stale 1.0), got {edge}"
+                    );
+                    assert_eq!(cash.fx_basis, "decision_quote", "{label}");
+                }
+            }
+            other => panic!("{label}: expected cancel-race PairedExecuted exit, got {other:?}"),
+        }
+    }
+
+    // 2. Carbon R5 P1-2 (Blocking supervision poll-fill): passive exit rests on FX=1.0, fills on
+    //    terminal poll while live FX drops to `None` -> post-settlement `check_live_fx(end_ms)`
+    //    clears stale `decision_fx` so settlement reports `realized_edge_bps == None` & `"missing"`.
+    {
+        let (mut coord, p, h) = make_cross_pair(|c| {
+            c.passive_exit_wait_ms = 5_000;
+            c.passive_exit_cancel_edge_floor_bps = 2.0;
+            c.non_blocking_passive_supervision = false;
+            c.exit_bp = 0.0;
+        });
+        p.set_book(mk_book(t0, "99.98", "100.00"));
+        h.set_book(mk_book(t0, "100.20", "100.22"));
+        assert!(matches!(
+            coord
+                .step(t0, Some(FxQuote::new(1.0, 1.0, t0)), SessionRegime::UsRth)
+                .await
+                .unwrap(),
+            PairStepOutcome::PairedExecuted { kind: "enter", .. }
+        ));
+
+        let t1 = t0 + 500;
+        p.set_book(mk_book(t1, "100.05", "100.08"));
+        h.set_book(mk_book(t1, "99.98", "100.00"));
+        h.set_fast_book_max_age_ms(Some(5_000));
+        p.set_fast_terminal_push(true);
+        p.push_outcome(SimOrderOutcome::RestThenFill { after_polls: 0 });
+        h.push_outcome(SimOrderOutcome::FillFull);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let settled = coord
+            .step_live(
+                &VirtualClock::new(t1),
+                |_, _, _| {
+                    // Call 0: decision tick (healthy 1.0). Call >= 1 (post-fill settlement check): None!
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Some(FxQuote::new(1.0, 1.0, t1))
+                    } else {
+                        None
+                    }
+                },
+                |_| None,
+            )
+            .await
+            .unwrap();
+        match settled {
+            PairStepOutcome::PairedExecuted {
+                kind: "exit",
+                realized_edge_bps,
+                cash,
+                ..
+            } => {
+                assert_eq!(
+                    realized_edge_bps, None,
+                    "blocking poll-fill after FX drop must not settle with stale decision_fx"
+                );
+                assert_eq!(cash.fx_basis, "missing");
+            }
+            other => panic!("expected blocking passive PairedExecuted exit, got {other:?}"),
+        }
+    }
+}

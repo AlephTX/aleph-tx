@@ -224,22 +224,26 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         let audit = self.audit().clone();
         if audit.requires_cross_stablecoin_peg
             && let Some(pending) = self.active_passive_exit.as_mut()
-            && matches!(pending.active.phase, PassiveExitPhase::Resting)
         {
             let live = sample(&audit);
             let fx_now = live.now_ms.max(now_ms_fn());
+            let is_resting = matches!(pending.active.phase, PassiveExitPhase::Resting);
             match self.cfg.resolve_fx(true, live.fx, fx_now) {
                 Ok(fx) if !fx.parity_fallback => {
                     let primary_is_buy =
                         (pending.active.first_leg == LegRole::Primary) == pending.active.req.is_buy;
                     let sided = fx.for_primary_side(primary_is_buy);
-                    pending.active.primary_price_scale = sided;
+                    if is_resting {
+                        pending.active.primary_price_scale = sided;
+                    }
                     pending.finish_ctx.primary_price_scale = sided;
                     pending.finish_ctx.decision_fx = live.fx;
                 }
                 _ => {
                     pending.finish_ctx.decision_fx = None;
-                    force_reason = force_reason.or(Some("alo_fx_untrusted"));
+                    if is_resting {
+                        force_reason = force_reason.or(Some("alo_fx_untrusted"));
+                    }
                 }
             }
         }
@@ -378,6 +382,16 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 }
                 self.route.candidate = pending.route_candidate;
                 let finish_now = || sample_now().max(passive_end_ms);
+                if self.audit().requires_cross_stablecoin_peg
+                    && pending.finish_ctx.decision_fx.is_some()
+                    && !matches!(
+                        self.cfg
+                            .resolve_fx(true, pending.finish_ctx.decision_fx, passive_end_ms),
+                        Ok(fx) if !fx.parity_fallback
+                    )
+                {
+                    pending.finish_ctx.decision_fx = None;
+                }
                 let out = self
                     .finish_paired_after_leg1(
                         pending.finish_ctx,

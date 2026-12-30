@@ -211,6 +211,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if let Some((_, _, obs_ms)) = last_supervised {
             passive_end_ms = passive_end_ms.max(obs_ms);
         }
+        if audit.requires_cross_stablecoin_peg && was_resting && settled.filled_qty > Decimal::ZERO
+        {
+            let _ = check_live_fx(passive_end_ms);
+        }
         // If the first order ID arrived while supervising, retain it for recovery
         // even without a terminal. result_record writes an unresolved acceptance.
         let terminal = !matches!(

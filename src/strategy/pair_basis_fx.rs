@@ -6,6 +6,11 @@ use anyhow::{Context, Result, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+/// Hard plausibility ceiling (bps from `$1.00`, i.e., USD prices inside `[0.50, 1.50]`) beyond
+/// which a stablecoin FX print is treated as corrupt/untrusted (`parity_fallback = true`) rather
+/// than a real depeg, preventing `Decimal` scaling overflows and phantom exits / PnL corruption.
+pub const MAX_TRUSTED_STABLECOIN_DEPEG_BPS: f64 = 5_000.0;
+
 /// Sided cross-stablecoin FX multipliers converting primary prices into hedge quote currency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FxScaleTriple {
@@ -291,7 +296,7 @@ pub(super) fn resolve_fx_with_bounds(
         return Ok(ResolvedFx::parity_fallback("invalid_cross_stablecoin_fx"));
     }
     let depeg = fx.max_depeg_bps();
-    if !depeg.is_finite() {
+    if !depeg.is_finite() || depeg > MAX_TRUSTED_STABLECOIN_DEPEG_BPS {
         return Ok(ResolvedFx::parity_fallback("invalid_cross_stablecoin_fx"));
     }
     let entry_block_reason =
