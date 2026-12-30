@@ -196,6 +196,78 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         })
     }
 
+    /// Post-Leg-1 `reduce_only` Leg-2 repricing with live sided-FX refresh and overflow-safe
+    /// parity fallback (matching [`Self::resolve_entry_leg2_fast_repricing`] FX parity while
+    /// NEVER blocking mandatory risk exits when FX is missing, stale, or overflows).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::strategy::pair_basis) async fn resolve_reduce_only_leg2_repricing_with_fx(
+        &mut self,
+        first_leg: LegRole,
+        first_buy: bool,
+        second_leg: LegRole,
+        second_buy: bool,
+        post_leg1_ms: u64,
+        latest_ms: u64,
+        sample_now: &impl Fn() -> u64,
+        supervised_second: Option<&(NormalizedLegBook, super::metrics::LegQuoteOrder, u64)>,
+        primary_price_scale: &mut Decimal,
+        decision_fx: &mut Option<FxQuote>,
+        live_fx_sample: Option<&mut super::entry::Sample<'_>>,
+    ) -> Result<ReduceOnlyLeg2Repricing> {
+        let rep = self
+            .resolve_reduce_only_leg2_repricing(
+                second_leg,
+                second_buy,
+                post_leg1_ms,
+                latest_ms,
+                sample_now,
+                supervised_second,
+            )
+            .await?;
+        if self.audit.requires_cross_stablecoin_peg {
+            let primary_is_buy = (first_leg == LegRole::Primary) == first_buy;
+            let (cand_fx, fx_now) = if let Some(sample_fn) = live_fx_sample {
+                let live = sample_fn(&self.audit);
+                (live.fx, live.now_ms.max(rep.dispatch_ms))
+            } else {
+                (*decision_fx, rep.dispatch_ms)
+            };
+            match self.cfg.resolve_fx(true, cand_fx, fx_now) {
+                Ok(resolved) if !resolved.parity_fallback => {
+                    let sided = resolved.for_primary_side(primary_is_buy);
+                    let cand_book = if rep.live_admitted {
+                        rep.live_book.as_ref()
+                    } else if rep.sup_admitted {
+                        supervised_second.map(|(b, _, _)| b)
+                    } else {
+                        None
+                    };
+                    let scale_safe = second_leg != LegRole::Primary
+                        || cand_book.is_none_or(|b| {
+                            scale_book_prices(b, sided).is_ok_and(|scaled| {
+                                self.core
+                                    .config()
+                                    .primary_book_problem(rep.dispatch_ms, &scaled)
+                                    .is_none()
+                            })
+                        });
+                    if scale_safe && sided > Decimal::ZERO {
+                        *primary_price_scale = sided;
+                        *decision_fx = cand_fx;
+                    } else {
+                        *primary_price_scale = Decimal::ONE;
+                        *decision_fx = None;
+                    }
+                }
+                _ => {
+                    *primary_price_scale = Decimal::ONE;
+                    *decision_fx = None;
+                }
+            }
+        }
+        Ok(rep)
+    }
+
     /// Zero-I/O post-Leg-1 opportunistic SHM fast-book pricing for Attempt #1 of an entry Leg-2
     /// IOC dispatch. Never triggers REST, accepts only strictly monotonic causal books
     /// (`FastBookObservation::Newer` + full admission-before-pricing + FX-scaling safety),

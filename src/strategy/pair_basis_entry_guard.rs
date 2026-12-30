@@ -487,12 +487,14 @@ impl Guard<'_> {
             if current.fx != self.decision.fx {
                 return Err(deny("entry_fx_changed"));
             }
-            if let Some(reason) = cfg
-                .resolve_fx_scale(true, current.fx, now_ms)
-                .map_err(|_| deny("invalid_cross_stablecoin_fx"))?
-                .1
-            {
+            let resolved = cfg
+                .resolve_fx(true, current.fx, now_ms)
+                .map_err(|_| deny("invalid_cross_stablecoin_fx"))?;
+            if let Some(reason) = resolved.entry_block_reason {
                 return Err(deny(&reason));
+            }
+            if resolved.parity_fallback {
+                return Err(deny("invalid_cross_stablecoin_fx"));
             }
         }
 

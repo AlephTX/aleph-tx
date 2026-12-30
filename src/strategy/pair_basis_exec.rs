@@ -608,43 +608,32 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 qty,
                 limit_price,
                 ..
-            } => {
-                let other_rx = (admission.hedge_order != metrics::LegQuoteOrder::InvalidBook)
-                    .then_some(hedge_book.receipt_ms);
-                let s = fx_scales.for_primary_side(is_buy);
-                self.execute_single_reduce(
-                    LegRole::Primary,
-                    is_buy,
-                    qty,
-                    limit_price / s,
-                    s,
-                    &raw_primary,
-                    admission.primary_order,
-                    other_rx,
-                    now_ms,
-                    clock,
-                )
-                .await
             }
-            BasisCoreAction::EmergencyReduceHedge {
+            | BasisCoreAction::EmergencyReduceHedge {
                 is_buy,
                 qty,
                 limit_price,
                 ..
             } => {
-                let other_rx = (admission.primary_order != metrics::LegQuoteOrder::InvalidBook)
-                    .then_some(raw_primary.receipt_ms);
-                self.execute_single_reduce(
-                    LegRole::Hedge,
+                let leg = if matches!(action, BasisCoreAction::EmergencyReducePrimary { .. }) {
+                    LegRole::Primary
+                } else {
+                    LegRole::Hedge
+                };
+                self.dispatch_emergency_reduce_action(
+                    leg,
                     is_buy,
                     qty,
                     limit_price,
-                    Decimal::ONE,
+                    fx_scales,
+                    fx_quote,
+                    fx_parity_fallback || corrupt_fx_fallback,
+                    &raw_primary,
                     &hedge_book,
-                    admission.hedge_order,
-                    other_rx,
+                    admission,
                     now_ms,
                     clock,
+                    sample,
                 )
                 .await
             }
@@ -657,9 +646,21 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 req_edge_bp,
                 ..
             } => {
+                let action_scale = fx_scales.for_primary_side(direction_primary_buy);
+                let Some((native_p_lim, _)) = self.unscale_primary_limit_checked(
+                    &raw_primary,
+                    direction_primary_buy,
+                    primary_limit_px,
+                    action_scale,
+                    false,
+                ) else {
+                    self.core.clear_undispatched_in_flight();
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "invalid_primary_fx_unscale".to_owned(),
+                    });
+                };
                 self.metrics.signals_enter += 1;
                 let second_leg = self.resolved_first_leg().other();
-                let action_scale = fx_scales.for_primary_side(direction_primary_buy);
                 let had_oracle_at_decision = oracle_inputs.reference_oracle_px.is_some()
                     || !oracle_inputs.reference_oracles.is_empty();
                 let entry_guard = (!self.cfg.dry_run).then_some(entry::Guard {
@@ -686,7 +687,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "enter",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px / action_scale,
+                        native_p_lim,
                         hedge_limit_px,
                         false,
                         false,
@@ -717,41 +718,32 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 timed_out,
             } => {
                 let action_scale = fx_scales.for_primary_side(direction_primary_buy);
-                let hold_ms = self
-                    .core
-                    .entry_open_ms()
-                    .map_or(0, |open_ms| now_ms.saturating_sub(open_ms));
-                let hard_timeout_cap_ms = self.cfg.max_hold_ms.saturating_mul(2);
-                if timed_out
-                    && !self.core.is_emergency_adl_delta_breach()
-                    && hold_ms < hard_timeout_cap_ms
-                    && let Some(min_timeout_edge_bp) = self.cfg.timeout_exit_min_edge_bp
-                {
-                    let first_leg = self.resolved_first_leg();
-                    let first_buy = match first_leg {
-                        LegRole::Primary => direction_primary_buy,
-                        LegRole::Hedge => !direction_primary_buy,
-                    };
-                    let l2_edge_bp = metrics::l2_crossing_exit_edge_bps(metrics::PassiveExitEval {
-                        first_leg,
-                        first_buy,
-                        reduce_only: true,
-                        timed_out: true,
-                        qty,
-                        primary_book: &raw_primary,
-                        hedge_book: &hedge_book,
-                        primary_limit_px: primary_limit_px / action_scale,
-                        hedge_limit_px,
-                        primary_price_scale: action_scale,
+                let Some((native_p_lim, eval_scale)) = self.unscale_primary_limit_checked(
+                    &raw_primary,
+                    direction_primary_buy,
+                    primary_limit_px,
+                    action_scale,
+                    timed_out,
+                ) else {
+                    self.clear_in_flight_no_fill(now_ms);
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "invalid_primary_fx_unscale".to_owned(),
                     });
-                    if l2_edge_bp.is_none_or(|edge| edge < min_timeout_edge_bp) {
-                        self.clear_in_flight_no_fill(now_ms);
-                        self.metrics.timeout_exit_deferrals += 1;
-                        self.route.note_deferral(now_ms, hold_ms, &self.cfg.pair_id);
-                        return Ok(PairStepOutcome::Hold {
-                            reason: "timeout_exit_spread_too_wide".to_owned(),
-                        });
-                    }
+                };
+                if self.should_defer_timeout_exit(
+                    direction_primary_buy,
+                    qty,
+                    native_p_lim,
+                    hedge_limit_px,
+                    eval_scale,
+                    timed_out,
+                    &raw_primary,
+                    &hedge_book,
+                    now_ms,
+                ) {
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "timeout_exit_spread_too_wide".to_owned(),
+                    });
                 }
                 self.route
                     .end_deferral(now_ms, &self.cfg.pair_id, "exit_signal");
@@ -761,7 +753,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         "exit",
                         direction_primary_buy,
                         qty,
-                        primary_limit_px / action_scale,
+                        native_p_lim,
                         hedge_limit_px,
                         true,
                         timed_out,

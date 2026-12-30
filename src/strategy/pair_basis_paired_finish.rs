@@ -60,7 +60,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
             reduce_only,
             use_passive_first_leg,
             mut primary_price_scale,
-            decision_fx,
+            mut decision_fx,
             primary_book,
             hedge_book,
             first_book,
@@ -160,13 +160,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if hedge_qty > Decimal::ZERO {
             let leg2_px = if reduce_only {
                 let rep = match self
-                    .resolve_reduce_only_leg2_repricing(
+                    .resolve_reduce_only_leg2_repricing_with_fx(
+                        first_leg,
+                        first_buy,
                         second_leg,
                         second_buy,
                         post_leg1_ms,
                         latest_ms,
                         sample_now,
                         supervised_second.as_ref(),
+                        &mut primary_price_scale,
+                        &mut decision_fx,
+                        live_fx_sample.as_deref_mut(),
                     )
                     .await
                 {

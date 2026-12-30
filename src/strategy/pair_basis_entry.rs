@@ -128,12 +128,29 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     ..
                 } => {
                     let s = fx_scales.for_primary_side(is_buy);
+                    let Some((native_px, eff_s)) = self.unscale_primary_limit_checked(
+                        &raw_primary,
+                        is_buy,
+                        limit_price,
+                        s,
+                        true,
+                    ) else {
+                        self.core.clear_undispatched_in_flight();
+                        return Ok(BookFetchOutcome::Early(PairStepOutcome::Hold {
+                            reason: "invalid_primary_fx_unscale".to_owned(),
+                        }));
+                    };
+                    let fx_arg = super::cash::SingleReduceFx {
+                        primary_price_scale: eff_s,
+                        decision_fx: decision.fx.filter(|_| !resolved_fx.parity_fallback),
+                        sample: Some(sample),
+                    };
                     self.execute_single_reduce(
                         LegRole::Primary,
                         is_buy,
                         qty,
-                        limit_price / s,
-                        s,
+                        native_px,
+                        fx_arg,
                         &raw_primary,
                         p_order,
                         None,
@@ -165,6 +182,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         &mut self,
         hedge_book: NormalizedLegBook,
         clock: &impl Clock,
+        sample: &mut (impl FnMut(&PairCapabilityAudit) -> Inputs + Send),
         floor_ms: u64,
         fallback_reason: Option<String>,
     ) -> Result<BookFetchOutcome> {
@@ -194,12 +212,17 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     limit_price,
                     ..
                 } => {
+                    let fx_arg = super::cash::SingleReduceFx {
+                        primary_price_scale: Decimal::ONE,
+                        decision_fx: None,
+                        sample: Some(sample),
+                    };
                     self.execute_single_reduce(
                         LegRole::Hedge,
                         is_buy,
                         qty,
                         limit_price,
-                        Decimal::ONE,
+                        fx_arg,
                         &hedge_book,
                         h_order,
                         None,
@@ -396,8 +419,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         match fetch_within_sla(self.hedge.fetch_book(fetch_ms), timeout_ms).await {
                             Ok(Ok(hedge_book)) => {
                                 let post_ms = sample_now();
-                                self.rescue_single_leg_hedge(hedge_book, clock, post_ms, None)
-                                    .await
+                                self.rescue_single_leg_hedge(
+                                    hedge_book, clock, sample, post_ms, None,
+                                )
+                                .await
                             }
                             Ok(Err(h_err)) => {
                                 self.core.reset_persist();
@@ -499,6 +524,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                         .rescue_single_leg_hedge(
                             hedge_book,
                             clock,
+                            sample,
                             h_now,
                             Some(format!("primary_book_error:{p_err}")),
                         )

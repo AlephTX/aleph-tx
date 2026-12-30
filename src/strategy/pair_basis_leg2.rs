@@ -579,13 +579,14 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         is_buy: bool,
         qty: Decimal,
         limit_price: Decimal,
-        primary_price_scale: Decimal,
+        mut fx: super::cash::SingleReduceFx<'_, '_>,
         traded_book: &NormalizedLegBook,
         traded_order: metrics::LegQuoteOrder,
         other_receipt_ms: Option<u64>,
         now_ms: u64,
         clock: &impl Clock,
     ) -> Result<PairStepOutcome> {
+        let primary_price_scale = self.single_reduce_fx_scale(leg, &fx);
         if self.cfg.dry_run {
             self.clear_in_flight_no_fill(now_ms);
             return Ok(PairStepOutcome::ShadowSignal {
@@ -698,7 +699,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                 mut post_ms,
                 slices,
             }) => {
-                if leg == LegRole::Hedge && filled > Decimal::ZERO && avg_px.is_none() {
+                if filled > Decimal::ZERO && avg_px.is_none() {
                     let d = if is_buy { filled } else { -filled };
                     if (self.core.inv_primary() + self.core.inv_hedge() + d).abs() <= self.dust_qty
                     {
@@ -709,6 +710,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     }
                 }
                 record_fill(self, filled, avg_px, post_ms);
+                let (d_fx, s_fx) = (fx.decision_fx, fx.sample.as_deref_mut());
+                self.record_single_reduce_settlement_fx(
+                    leg, is_buy, filled, avg_px, d_fx, post_ms, s_fx,
+                );
                 Ok(PairStepOutcome::SingleLegReduced { leg, filled })
             }
             Ok(CappedDispatchOutcome::HaltedUncertain {
@@ -750,6 +755,10 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
                     return Ok(PairStepOutcome::HaltedRisk { reason: adl_reason });
                 }
                 if filled > Decimal::ZERO {
+                    let (d_fx, s_fx) = (fx.decision_fx, fx.sample.as_deref_mut());
+                    self.record_single_reduce_settlement_fx(
+                        leg, is_buy, filled, avg_px, d_fx, post_ms, s_fx,
+                    );
                     return Ok(PairStepOutcome::SingleLegReduced { leg, filled });
                 }
                 Ok(PairStepOutcome::Hold { reason })

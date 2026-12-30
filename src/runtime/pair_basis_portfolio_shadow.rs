@@ -185,8 +185,8 @@ async fn step_shadow_coordinator<P: VenuePort, H: VenuePort, C: Clock>(
     if let Some((decision_ms, fx)) = observed_fx {
         *last_fx_block_reason = coord
             .config()
-            .resolve_fx_scale(coord.audit().requires_cross_stablecoin_peg, fx, decision_ms)?
-            .1;
+            .resolve_fx(coord.audit().requires_cross_stablecoin_peg, fx, decision_ms)?
+            .entry_block_reason;
     } else if !coord.audit().requires_cross_stablecoin_peg {
         *last_fx_block_reason = None;
     }

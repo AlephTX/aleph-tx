@@ -85,7 +85,7 @@ impl ResolvedFx {
     }
 }
 
-pub(in crate::strategy) fn scale_book_prices_sided(
+pub(crate) fn scale_book_prices_sided(
     book: &NormalizedLegBook,
     scales: FxScaleTriple,
 ) -> Result<NormalizedLegBook> {

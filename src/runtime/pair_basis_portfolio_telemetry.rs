@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 mod cash;
 #[path = "pair_basis_quote_consumption.rs"]
 mod consumption;
+#[path = "pair_basis_portfolio_ranking.rs"]
+mod ranking;
 
 const TELEMETRY_TARGET: &str = module_path!();
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
@@ -37,78 +39,6 @@ pub(super) async fn sleep_interruptible(shutdown: &ShutdownLatch, duration: Dura
         }
         tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
     }
-}
-
-/// Zero-network estimate of a flat slot's instantaneous **net** entry edge (bps, after 4-leg
-/// roundtrip taker fees and cross-stablecoin FX normalization) from local SHM/fast books.
-///
-/// Returns `None` when either leg lacks a fresh fast book, cross-stablecoin FX is unavailable or
-/// depegged, or the raw spread exceeds `max_entry_bp` (outlier spikes must not preempt valid slots).
-fn estimate_fast_net_entry_edge_bp<P, H, F>(
-    coord: &PairBasisCoordinator<P, H>,
-    now_ms: u64,
-    fx_provider: &mut F,
-) -> Option<f64>
-where
-    P: VenuePort,
-    H: VenuePort,
-    F: FnMut(&str, &str, u64) -> Option<FxQuote>,
-{
-    let p_book = coord.primary_port().try_read_fast_book(now_ms)?;
-    let h_book = coord.hedge_port().try_read_fast_book(now_ms)?;
-    if coord
-        .core()
-        .config()
-        .book_problem(now_ms, &p_book, &h_book)
-        .is_some()
-    {
-        return None;
-    }
-    let cfg = coord.config();
-    let audit = coord.audit();
-    let scale = if audit.requires_cross_stablecoin_peg {
-        let fx = fx_provider(&audit.primary_settlement, &audit.hedge_settlement, now_ms);
-        let (scale_d, block_reason) = cfg.resolve_fx_scale(true, fx, now_ms).ok()?;
-        if block_reason.is_some() {
-            return None;
-        }
-        scale_d.to_f64()?
-    } else {
-        1.0
-    };
-    let p_bid = p_book.bid_px.to_f64()? * scale;
-    let p_ask = p_book.ask_px.to_f64()? * scale;
-    let h_bid = h_book.bid_px.to_f64()?;
-    let h_ask = h_book.ask_px.to_f64()?;
-    if !(p_bid.is_finite()
-        && p_ask.is_finite()
-        && h_bid.is_finite()
-        && h_ask.is_finite()
-        && p_bid > 0.0
-        && p_ask > 0.0
-        && h_bid > 0.0
-        && h_ask > 0.0)
-    {
-        return None;
-    }
-    let long_p_short_h = ((h_bid - p_ask) / p_ask) * 10_000.0;
-    let short_p_long_h = ((p_bid - h_ask) / h_ask) * 10_000.0;
-    let best_raw = long_p_short_h.max(short_p_long_h);
-    if !best_raw.is_finite() || best_raw > cfg.max_entry_bp {
-        return None;
-    }
-    let spread_bps = (((p_ask - p_bid).max(0.0) / (0.5 * (p_bid + p_ask)))
-        + ((h_ask - h_bid).max(0.0) / (0.5 * (h_bid + h_ask))))
-        * 10_000.0;
-    if cfg.toxicity_guard.enabled
-        && cfg.toxicity_guard.max_entry_combined_spread_bps > 0.0
-        && spread_bps > cfg.toxicity_guard.max_entry_combined_spread_bps
-    {
-        return None;
-    }
-    let rt_fee_bps = 2.0 * (cfg.primary.taker_fee_bps + cfg.hedge.taker_fee_bps);
-    let net_bp = best_raw - rt_fee_bps - cfg.spread_cost_entry_coeff.max(0.0) * spread_bps;
-    net_bp.is_finite().then_some(net_bp)
 }
 
 /// Preserve progress through account sweeps. An interrupted slot gets
@@ -196,27 +126,30 @@ where
     H: VenuePort,
     F: FnMut(&str, &str, u64) -> Option<FxQuote>,
 {
-    let mut keys: Vec<(u8, u64, f64, usize)> = Vec::with_capacity(coords.len());
+    let mut keys: Vec<(u8, u64, bool, f64, usize)> = Vec::with_capacity(coords.len());
     for (idx, coord) in coords.iter().enumerate() {
         if let Some(since_ms) = coord.confirmed_unplanned_residual_since_ms() {
-            keys.push((3, since_ms, f64::INFINITY, idx));
+            keys.push((3, since_ms, true, f64::INFINITY, idx));
         } else if coord.has_active_passive_exit() {
-            keys.push((2, u64::MAX, f64::INFINITY, idx));
+            keys.push((2, u64::MAX, true, f64::INFINITY, idx));
         } else if coord.has_open_position() {
-            keys.push((1, u64::MAX, f64::INFINITY, idx));
+            keys.push((1, u64::MAX, true, f64::INFINITY, idx));
         } else {
-            let net_edge_bp = estimate_fast_net_entry_edge_bp(coord, now_ms, fx_provider)
-                .unwrap_or(f64::NEG_INFINITY);
-            keys.push((0, u64::MAX, net_edge_bp, idx));
+            let score = ranking::estimate_fast_net_entry_edge_bp(coord, now_ms, fx_provider);
+            let (actionable, net_edge_bp) = score.map_or((false, f64::NEG_INFINITY), |s| {
+                (s.actionable, s.net_edge_bp)
+            });
+            keys.push((0, u64::MAX, actionable, net_edge_bp, idx));
         }
     }
     keys.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.total_cmp(&a.2))
-            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.total_cmp(&a.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
-    keys.into_iter().map(|(_, _, _, idx)| idx).collect()
+    keys.into_iter().map(|(_, _, _, _, idx)| idx).collect()
 }
 
 /// Sibling-only (excluding `slot_idx`) notional and valuation-window snapshot so the active slot

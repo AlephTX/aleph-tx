@@ -19,8 +19,9 @@ pub(crate) use exec::{
     MIN_FLATTEN_SLIPPAGE_BPS, ReconcileReadError, ShutdownBudget, SweepFences,
     fresh_monotonic_fence,
 };
+pub(super) use fx::scale_book_prices;
+pub(crate) use fx::scale_book_prices_sided;
 pub use fx::{FxQuote, FxScaleTriple, ResolvedFx};
-pub(super) use fx::{scale_book_prices, scale_book_prices_sided};
 #[path = "pair_basis_ids.rs"]
 pub(crate) mod ids;
 #[path = "pair_basis_leg2_guard.rs"]

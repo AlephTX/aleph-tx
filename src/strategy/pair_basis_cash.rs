@@ -2,7 +2,13 @@
 //! its own VWAP. Neither the order limit nor a quote stands in for a fill.
 use super::{PairBasisCoordinator, metrics};
 use crate::runtime::venue_port::{LegRole, VenuePort};
-use crate::strategy::pair_basis::{FxQuote, PairBasisConfig, PairCycleCash, PairStepOutcome};
+use crate::strategy::basis_core::NormalizedLegBook;
+use crate::strategy::pair_basis::{
+    FxQuote, FxScaleTriple, PairBasisConfig, PairCycleCash, PairStepOutcome,
+    protective_unwind_price,
+};
+use aleph_domain::Clock;
+use anyhow::Result;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 
@@ -16,6 +22,12 @@ pub(super) struct CycleFills {
     pub second: (Decimal, Option<Decimal>),
     pub entry_unwound: Decimal,
     pub unwind_avg_px: Option<Decimal>,
+}
+
+pub(super) struct SingleReduceFx<'a, 'b> {
+    pub(super) primary_price_scale: Decimal,
+    pub(super) decision_fx: Option<FxQuote>,
+    pub(super) sample: Option<&'a mut super::entry::Sample<'b>>,
 }
 
 pub(super) struct CycleReport {
@@ -118,6 +130,237 @@ fn estimate_cycle(
 }
 
 impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
+    /// Checked conversion of an FX-scaled Primary evaluation limit back into Primary's native
+    /// quote currency. On overflow or non-positive scale/result:
+    /// - `mandatory == true` (Priority 0 single-leg reductions & `timed_out` exits) falls back
+    ///   safely to native [`protective_unwind_price`] at `1:1` parity scale without panicking.
+    /// - `mandatory == false` (entries & voluntary exits) fails closed (`None`).
+    pub(super) fn unscale_primary_limit_checked(
+        &self,
+        raw_primary: &NormalizedLegBook,
+        is_buy: bool,
+        eval_limit_px: Decimal,
+        scale: Decimal,
+        mandatory: bool,
+    ) -> Option<(Decimal, Decimal)> {
+        if scale > Decimal::ZERO
+            && let Some(native) = eval_limit_px.checked_div(scale)
+            && native > Decimal::ZERO
+        {
+            return Some((native, scale));
+        }
+        if !mandatory {
+            return None;
+        }
+        let fallback = protective_unwind_price(raw_primary, is_buy, self.cfg.slippage_bps)
+            .ok()
+            .filter(|px| *px > Decimal::ZERO)
+            .or_else(|| {
+                let touch = if is_buy {
+                    raw_primary.ask_px
+                } else {
+                    raw_primary.bid_px
+                };
+                (touch > Decimal::ZERO).then_some(touch)
+            })?;
+        Some((fallback, Decimal::ONE))
+    }
+
+    /// Revalidate live cross-stablecoin FX at final `done_ms` after a Priority 0
+    /// [`PairStepOutcome::SingleLegReduced`] fill/backfill, maintaining accounting parity with
+    /// [`Self::report_paired_cash`] (`total_est_fees_usd` / `incomplete_cash_cycles`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_single_reduce_settlement_fx(
+        &mut self,
+        leg: LegRole,
+        is_buy: bool,
+        filled: Decimal,
+        avg_px: Option<Decimal>,
+        decision_fx: Option<FxQuote>,
+        done_ms: u64,
+        live_fx_sample: Option<&mut super::entry::Sample<'_>>,
+    ) {
+        if filled <= Decimal::ZERO {
+            return;
+        }
+        let requires_peg = self.audit.requires_cross_stablecoin_peg;
+        let (fx_usd, fx_basis) = if requires_peg {
+            let (_, settlement_fx) = self.resolve_settlement_fx_at(
+                leg,
+                is_buy,
+                Decimal::ONE,
+                decision_fx,
+                done_ms,
+                live_fx_sample,
+            );
+            let usd = settlement_fx.and_then(|fx| {
+                let raw = match leg {
+                    LegRole::Primary => fx.primary_usd,
+                    LegRole::Hedge => fx.hedge_usd,
+                };
+                Decimal::from_f64(raw).filter(|d| *d > Decimal::ZERO)
+            });
+            let basis = if usd.is_some() {
+                "decision_quote"
+            } else {
+                "missing"
+            };
+            (usd, basis)
+        } else {
+            (Some(Decimal::ONE), "same_settlement_at_par")
+        };
+        let taker_bp = match leg {
+            LegRole::Primary => self.cfg.primary.taker_fee_bps,
+            LegRole::Hedge => self.cfg.hedge.taker_fee_bps,
+        };
+        let est_fee = fee(notional((filled, avg_px), fx_usd), taker_bp);
+        if let Some(fee_usd) = est_fee.and_then(|v| v.to_f64()).filter(|v| v.is_finite()) {
+            self.metrics.total_est_fees_usd += fee_usd;
+        } else {
+            self.metrics.incomplete_cash_cycles += 1;
+        }
+        tracing::debug!(
+            pair_id = %self.cfg.pair_id,
+            leg = leg.as_str(),
+            fx_basis,
+            filled = %filled,
+            est_fee_usd = ?est_fee,
+            "pair_basis_single_reduce_settlement"
+        );
+    }
+
+    pub(super) fn single_reduce_fx_scale(
+        &self,
+        leg: LegRole,
+        fx: &SingleReduceFx<'_, '_>,
+    ) -> Decimal {
+        if leg == LegRole::Primary
+            && self.audit.requires_cross_stablecoin_peg
+            && fx.primary_price_scale > Decimal::ZERO
+        {
+            fx.primary_price_scale
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dispatch_emergency_reduce_action(
+        &mut self,
+        leg: LegRole,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        fx_scales: FxScaleTriple,
+        fx_quote: Option<FxQuote>,
+        fx_untrusted: bool,
+        raw_primary: &NormalizedLegBook,
+        hedge_book: &NormalizedLegBook,
+        admission: metrics::BookAdmission,
+        now_ms: u64,
+        clock: &impl Clock,
+        sample: &mut super::entry::Sample<'_>,
+    ) -> Result<PairStepOutcome> {
+        let (native_px, eff_s, traded_book, traded_order, other_rx) = match leg {
+            LegRole::Primary => {
+                let other_rx = (admission.hedge_order != metrics::LegQuoteOrder::InvalidBook)
+                    .then_some(hedge_book.receipt_ms);
+                let s = fx_scales.for_primary_side(is_buy);
+                let Some((px, eff)) =
+                    self.unscale_primary_limit_checked(raw_primary, is_buy, limit_price, s, true)
+                else {
+                    self.core.clear_undispatched_in_flight();
+                    return Ok(PairStepOutcome::Hold {
+                        reason: "invalid_primary_fx_unscale".to_owned(),
+                    });
+                };
+                (px, eff, raw_primary, admission.primary_order, other_rx)
+            }
+            LegRole::Hedge => {
+                let other_rx = (admission.primary_order != metrics::LegQuoteOrder::InvalidBook)
+                    .then_some(raw_primary.receipt_ms);
+                (
+                    limit_price,
+                    Decimal::ONE,
+                    hedge_book,
+                    admission.hedge_order,
+                    other_rx,
+                )
+            }
+        };
+        let fx = SingleReduceFx {
+            primary_price_scale: eff_s,
+            decision_fx: fx_quote.filter(|_| !fx_untrusted),
+            sample: Some(sample),
+        };
+        self.execute_single_reduce(
+            leg,
+            is_buy,
+            qty,
+            native_px,
+            fx,
+            traded_book,
+            traded_order,
+            other_rx,
+            now_ms,
+            clock,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn should_defer_timeout_exit(
+        &mut self,
+        direction_primary_buy: bool,
+        qty: Decimal,
+        native_p_lim: Decimal,
+        hedge_limit_px: Decimal,
+        eval_scale: Decimal,
+        timed_out: bool,
+        raw_primary: &NormalizedLegBook,
+        hedge_book: &NormalizedLegBook,
+        now_ms: u64,
+    ) -> bool {
+        let hold_ms = self
+            .core
+            .entry_open_ms()
+            .map_or(0, |open_ms| now_ms.saturating_sub(open_ms));
+        let hard_timeout_cap_ms = self.cfg.max_hold_ms.saturating_mul(2);
+        if !(timed_out
+            && !self.core.is_emergency_adl_delta_breach()
+            && hold_ms < hard_timeout_cap_ms)
+        {
+            return false;
+        }
+        let Some(min_timeout_edge_bp) = self.cfg.timeout_exit_min_edge_bp else {
+            return false;
+        };
+        let first_leg = self.resolved_first_leg();
+        let first_buy = match first_leg {
+            LegRole::Primary => direction_primary_buy,
+            LegRole::Hedge => !direction_primary_buy,
+        };
+        let l2_edge_bp = metrics::l2_crossing_exit_edge_bps(metrics::PassiveExitEval {
+            first_leg,
+            first_buy,
+            reduce_only: true,
+            timed_out: true,
+            qty,
+            primary_book: raw_primary,
+            hedge_book,
+            primary_limit_px: native_p_lim,
+            hedge_limit_px,
+            primary_price_scale: eval_scale,
+        });
+        if l2_edge_bp.is_none_or(|edge| edge < min_timeout_edge_bp) {
+            self.clear_in_flight_no_fill(now_ms);
+            self.metrics.timeout_exit_deferrals += 1;
+            self.route.note_deferral(now_ms, hold_ms, &self.cfg.pair_id);
+            return true;
+        }
+        false
+    }
+
     /// Revalidate cross-stablecoin FX at final cycle completion (`done_ms`) after any multi-slice
     /// Leg-2 retries, orphan unwinds, or VWAP backfill. Refreshes from `live_fx_sample` when
     /// available and degrades stale, missing, future-skewed, or corrupt (`> 5_000 bp`) quotes
@@ -212,3 +455,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
 #[cfg(test)]
 #[path = "pair_basis_cash_tests.rs"]
 mod cash_tests;
+
+#[cfg(test)]
+#[path = "pair_basis_leg2_m12_tests.rs"]
+mod m12_tests;
