@@ -1,6 +1,8 @@
 //! Live & shadow saturated-cap open-position opportunity-cost rotation controller
 //! (`Milestone 22A`) plus shared portfolio sleep/passive-wake utilities.
 
+#[path = "pair_basis_portfolio_rotation_reval.rs"]
+mod reval;
 #[path = "pair_basis_portfolio_rotation_state.rs"]
 mod state;
 pub(in crate::runtime::pair_basis_portfolio) use state::PortfolioRotationState;
@@ -13,9 +15,6 @@ use super::budget::{slot_effective_imr, uses_per_leg_venue_open};
 use super::ranking::{book_l2_order_valid, estimate_fast_net_entry_edge_bp_with_policy};
 use super::{PortfolioTelemetry, SiblingBudgetSnapshot, VirtualSweepOverlay};
 use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
-use crate::runtime::pair_basis_portfolio::config::{
-    PortfolioFlatRankingMode, PortfolioNotionalCapBasis,
-};
 use crate::runtime::pair_basis_portfolio::{PortfolioLoopPolicy, PortfolioRiskCaps};
 use crate::runtime::venue_port::VenuePort;
 use crate::strategy::basis_core::{NormalizedLegBook, quantize_shared_step_qty};
@@ -166,8 +165,48 @@ impl PortfolioRotationState {
         H: VenuePort,
         F: FnMut(&str, &str, u64) -> Option<FxQuote>,
     {
+        self.plan_tick_plan_with_overlay_and_allowed(
+            coords,
+            telemetry,
+            daily_loss,
+            caps,
+            policy,
+            slot_retry_after_ms,
+            virtual_overlay,
+            None,
+            now_ms,
+            fx_provider,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn plan_tick_plan_with_overlay_and_allowed<
+        P,
+        H,
+        F,
+    >(
+        &self,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        virtual_overlay: Option<VirtualSweepOverlay<'_>>,
+        allowed_incumbents: Option<&[usize]>,
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) -> Option<RotationPlan>
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    {
         let rot_cfg = policy.cap_rotation;
         if !rot_cfg.enabled || coords.len() < 2 {
+            return None;
+        }
+        if !self.pending_passive_rotations.is_empty() {
             return None;
         }
         if let Some(prev) = self.last_rotation_ms
@@ -199,6 +238,9 @@ impl PortfolioRotationState {
         let mut incumbents = Vec::new();
         let mut inc_meta = Vec::new();
         for (idx, coord) in coords.iter().enumerate() {
+            if allowed_incumbents.is_some_and(|allowed| !allowed.contains(&idx)) {
+                continue;
+            }
             let resting_passive = coord.has_active_passive_exit();
             if !coord.has_open_position()
                 || coord.is_halted()
@@ -595,168 +637,5 @@ impl PortfolioRotationState {
                 )
             },
         )
-    }
-}
-
-impl PortfolioTelemetry {
-    pub(in crate::runtime::pair_basis_portfolio) fn slot_booked_intra_margin(
-        &self,
-        pair_id: &str,
-        venue: &'static str,
-    ) -> f64 {
-        self.slot_intra_margin_consumed
-            .get(&(pair_id.to_owned(), venue))
-            .copied()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn venue_headroom_with_released_margin(
-        &self,
-        venue: &'static str,
-        venue_open_notional_usd: f64,
-        released_margin_usd: f64,
-        venue_equity_deduction_usd: f64,
-        max_venue_margin_util: f64,
-        max_venue_leverage: f64,
-        margin_cap_imr: Option<(f64, f64)>,
-    ) -> Option<f64> {
-        let &(equity, avail) = self.venue_accounts.get(venue)?;
-        if !equity.is_finite()
-            || equity <= 0.0
-            || !avail.is_finite()
-            || !venue_equity_deduction_usd.is_finite()
-            || venue_equity_deduction_usd < 0.0
-            || !venue_open_notional_usd.is_finite()
-            || venue_open_notional_usd < 0.0
-            || !max_venue_margin_util.is_finite()
-            || !max_venue_leverage.is_finite()
-            || max_venue_leverage <= 0.0
-        {
-            return None;
-        }
-        let eff_equity = (equity - venue_equity_deduction_usd).max(0.0);
-        if eff_equity <= 0.0 {
-            return None;
-        }
-        let cur_intra = self
-            .venue_intra_margin_consumed
-            .get(venue)
-            .copied()
-            .unwrap_or(0.0)
-            .max(0.0);
-        let eff_intra = (cur_intra - released_margin_usd).max(0.0);
-        let eff_avail = (avail - venue_equity_deduction_usd - eff_intra).max(0.0);
-        let used_margin = (eff_equity - eff_avail).max(0.0);
-        let util = used_margin / eff_equity;
-        if util >= max_venue_margin_util {
-            return None;
-        }
-        let rem = if let Some((eff_imr, legs_on_venue)) = margin_cap_imr {
-            if !eff_imr.is_finite()
-                || eff_imr <= 0.0
-                || !legs_on_venue.is_finite()
-                || legs_on_venue <= 0.0
-            {
-                return None;
-            }
-            let rem_lev = (eff_equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
-                / legs_on_venue;
-            let rem_mgn = (eff_equity * max_venue_margin_util - used_margin).max(0.0)
-                / (legs_on_venue * eff_imr);
-            rem_lev.min(rem_mgn)
-        } else {
-            (eff_equity * max_venue_leverage - venue_open_notional_usd).max(0.0)
-        };
-        rem.is_finite().then_some(rem)
-    }
-
-    pub(super) fn unlocked_cap_for_releases(
-        &self,
-        releases: &[(IncumbentReleaseRef<'_>, f64)],
-        chal: &ChallengerMeta,
-        now_ms: u64,
-        caps: PortfolioRiskCaps,
-        policy: PortfolioLoopPolicy,
-    ) -> Option<f64> {
-        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
-        let mut adj_sib = chal.siblings;
-        let mut rel_margin_p = 0.0_f64;
-        let mut rel_margin_h = 0.0_f64;
-        for &(inc, release_frac) in releases {
-            let f = release_frac.clamp(0.0, 1.0);
-            let rel_ntl = inc.open_notional_usd * f;
-            adj_sib.agg_notional = (adj_sib.agg_notional - rel_ntl).max(0.0);
-            if per_leg {
-                if inc.p_venue == chal.p_venue {
-                    adj_sib.primary_venue_open = (adj_sib.primary_venue_open - rel_ntl).max(0.0);
-                }
-                if inc.h_venue == chal.p_venue {
-                    adj_sib.primary_venue_open = (adj_sib.primary_venue_open - rel_ntl).max(0.0);
-                }
-                if inc.p_venue == chal.h_venue {
-                    adj_sib.hedge_venue_open = (adj_sib.hedge_venue_open - rel_ntl).max(0.0);
-                }
-                if inc.h_venue == chal.h_venue {
-                    adj_sib.hedge_venue_open = (adj_sib.hedge_venue_open - rel_ntl).max(0.0);
-                }
-            } else {
-                if inc.p_venue == chal.p_venue || inc.h_venue == chal.p_venue {
-                    adj_sib.primary_venue_open = (adj_sib.primary_venue_open - rel_ntl).max(0.0);
-                }
-                if inc.p_venue == chal.h_venue || inc.h_venue == chal.h_venue {
-                    adj_sib.hedge_venue_open = (adj_sib.hedge_venue_open - rel_ntl).max(0.0);
-                }
-            }
-            rel_margin_p += self.slot_booked_intra_margin(inc.pair_id, chal.p_venue) * f;
-            rel_margin_h += self.slot_booked_intra_margin(inc.pair_id, chal.h_venue) * f;
-        }
-        let (window, total_open, p_open, h_open) =
-            adj_sib.with_slot_mode(chal.slot_val, per_leg && chal.p_venue == chal.h_venue);
-        if now_ms == 0 || !window.is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi) {
-            return None;
-        }
-        let scale = match policy.notional_cap_basis {
-            PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
-            PortfolioNotionalCapBasis::TwoLegGross => 2.0,
-        };
-        let port_rem = (caps.portfolio_max_notional_usd / scale - total_open).max(0.0);
-        if !port_rem.is_finite() || port_rem <= 1e-9 || port_rem + 1e-6 < chal.min_entry_usd {
-            return None;
-        }
-        let margin_cap = match policy.flat_ranking_mode {
-            PortfolioFlatRankingMode::NetEdgeBps => None,
-            PortfolioFlatRankingMode::MarginEfficiency { .. } => {
-                let legs = if chal.p_venue == chal.h_venue {
-                    2.0
-                } else {
-                    1.0
-                };
-                Some((chal.eff_imr, legs))
-            }
-        };
-        let rel_p = rel_margin_p - chal.extra_margin.0;
-        let rel_h = rel_margin_h - chal.extra_margin.1;
-        let p_rem = self.venue_headroom_with_released_margin(
-            chal.p_venue,
-            p_open,
-            rel_p,
-            chal.venue_deductions.0,
-            caps.max_venue_margin_util,
-            caps.max_venue_leverage,
-            margin_cap,
-        )?;
-        let h_rem = self.venue_headroom_with_released_margin(
-            chal.h_venue,
-            h_open,
-            rel_h,
-            chal.venue_deductions.1,
-            caps.max_venue_margin_util,
-            caps.max_venue_leverage,
-            margin_cap,
-        )?;
-        let cap = chal.clip_usd.min(port_rem).min(p_rem).min(h_rem);
-        (cap.is_finite() && cap > 1e-9 && cap + 1e-6 >= chal.min_entry_usd).then_some(cap)
     }
 }

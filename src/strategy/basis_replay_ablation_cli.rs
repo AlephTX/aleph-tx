@@ -110,12 +110,33 @@ fn parse_ablation_cli_args(args: &[String]) -> Result<AblationCliArgs> {
 }
 
 fn write_artifact_file(path: &Path, content: &str, label: &str) -> Result<()> {
+    ensure!(
+        !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink()),
+        "refusing to write {label} through symlink '{}'",
+        path.display()
+    );
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("create parent dir for {label} '{}'", path.display()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .with_context(|| format!("canonicalize {label} parent '{}'", parent.display()))?;
+        validate_unsealed_path(label, &canon_parent)?;
+        if let Some(leaf) = path.file_name() {
+            validate_unsealed_path(label, &canon_parent.join(leaf))?;
+        }
     }
+    validate_unsealed_path(label, path)?;
+    ensure!(
+        !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink()),
+        "refusing to write {label} through symlink '{}'",
+        path.display()
+    );
     fs::write(path, content).with_context(|| format!("write {label} '{}'", path.display()))
 }
 

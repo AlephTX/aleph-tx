@@ -484,6 +484,7 @@ where
         let outcome = rot_ctx
             .step_slot_with_rotation(
                 idx,
+                &order[pos..],
                 &mut sweep_mutated_for_rot,
                 &mut rot_plan,
                 coords,

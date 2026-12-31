@@ -498,13 +498,11 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         p.contains_incumbent(sym_idx) && (p.first_leg_fired || batch_inv_reduced)
                     });
                 if needs_check {
-                    let prior = batch_rot_plan
-                        .as_ref()
-                        .filter(|p| p.first_leg_fired)
-                        .and_then(|p| p.leg_for_slot(sym_idx))
-                        .map_or_else(Vec::new, |leg| {
-                            rot_tracker.prior_in_flight_releases_for(leg.challenger_slot_idx)
-                        });
+                    let remaining_incumbents: Vec<usize> = std::iter::once(sym_idx)
+                        .chain(batch.iter().map(|&(i, _)| i))
+                        .collect();
+                    let prior =
+                        rot_tracker.prior_in_flight_for_plan(batch_rot_plan.as_ref(), sym_idx);
                     let vc = venue_caps_rt.as_ref().map(|rt| {
                         rt.view(
                             &sym_reserved_primary,
@@ -516,6 +514,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                     });
                     if let Some(passive_dec) = rotation::revalidate_symbol_rotation_plan(
                         sym_idx,
+                        &remaining_incumbents,
                         batch_inv_reduced,
                         reval_passive,
                         rotation::ReplayRotationInputs {

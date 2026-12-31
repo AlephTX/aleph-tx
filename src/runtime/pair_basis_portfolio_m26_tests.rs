@@ -438,6 +438,7 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         let _ = rot_ctx
             .step_slot_with_rotation(
                 0,
+                &[0, 1, 2],
                 &mut dirty,
                 &mut rot_plan,
                 &mut coords,
@@ -465,6 +466,7 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         let _ = rot_ctx
             .step_slot_with_rotation(
                 1,
+                &[1, 2],
                 &mut dirty,
                 &mut rot_plan,
                 &mut coords,
@@ -486,6 +488,7 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         let out_c = rot_ctx
             .step_slot_with_rotation(
                 2,
+                &[2],
                 &mut dirty,
                 &mut rot_plan,
                 &mut coords,
@@ -507,3 +510,6 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         assert!(attr.realized_net_rotation_gain_bps < 0.0);
     }
 }
+
+#[path = "pair_basis_portfolio_m26_r2_tests.rs"]
+mod r2;

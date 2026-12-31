@@ -177,9 +177,44 @@ pub fn validate_unsealed_identifier(kind: &str, text: &str) -> Result<()> {
 }
 
 pub(super) fn validate_unsealed_path(kind: &str, path: &Path) -> Result<()> {
+    validate_unsealed_path_depth(kind, path, 0)
+}
+
+fn validate_unsealed_path_depth(kind: &str, path: &Path, depth: usize) -> Result<()> {
+    ensure!(
+        depth <= 16,
+        "symlink nesting depth exceeded for {kind} '{}'",
+        path.display()
+    );
     let raw = path.to_string_lossy();
     if !raw.trim().is_empty() {
         validate_unsealed_identifier(kind, &raw)?;
+    }
+    // Inspect symlink ancestors (including dangling leaf symlinks where `exists() == false`) so
+    // a symlink pointing into an unmaterialized sealed holdout path cannot bypass the guard.
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(anc)
+            && meta.file_type().is_symlink()
+        {
+            let link_target = fs::read_link(anc)
+                .with_context(|| format!("read_link {kind} '{}'", anc.display()))?;
+            let resolved_target = if link_target.is_absolute() {
+                link_target
+            } else {
+                anc.parent()
+                    .map_or_else(|| link_target.clone(), |p| p.join(&link_target))
+            };
+            validate_unsealed_path_depth(kind, &resolved_target, depth + 1)?;
+            if let Ok(rel) = path.strip_prefix(anc)
+                && !rel.as_os_str().is_empty()
+            {
+                let combined = resolved_target.join(rel);
+                validate_unsealed_path_depth(kind, &combined, depth + 1)?;
+            }
+        }
     }
     // Canonicalize the path itself if materialized, or the nearest existing ancestor so symlinks
     // pointing into sealed holdout directories cannot bypass the guard on unmaterialized targets.

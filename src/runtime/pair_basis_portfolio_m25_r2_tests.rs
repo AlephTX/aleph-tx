@@ -118,6 +118,7 @@ async fn m25_r2_p1_1_reconcile_due_preserves_active_capture_and_priority_until_d
     let _ = rot_ctx
         .step_slot_with_rotation(
             0,
+            &[0, 1],
             &mut dirty,
             &mut rot_plan,
             &mut coords,

@@ -285,11 +285,13 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
 /// Pre-step passive-preempt, second-leg, and dirty-batch rotation plan revalidation for
 /// `sym_idx` inside [`portfolio::run`]. Returns `Some(fresh_dec)` when `reval_passive`
 /// updated a latched passive-preempt target so the caller can update `rot_tracker`.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
     'a,
     K: portfolio::PortfolioKernel<'a>,
 >(
     sym_idx: usize,
+    remaining_incumbents: &[usize],
     batch_inv_reduced: bool,
     reval_passive: bool,
     rot_inp: ReplayRotationInputs<'_>,
@@ -314,9 +316,16 @@ pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
     if !(reval_passive || refresh_plan) {
         return None;
     }
-    let fresh = select_replay_cap_rotation_plan(rot_inp, sessions, &[sym_idx]);
+    let scope = if reval_passive {
+        std::slice::from_ref(&sym_idx)
+    } else {
+        remaining_incumbents
+    };
+    let fresh = select_replay_cap_rotation_plan(rot_inp, sessions, scope);
     if reval_passive {
-        let dec = fresh.and_then(|p| p.leg_for_slot(sym_idx));
+        let dec = fresh
+            .filter(|p| !p.is_pair())
+            .and_then(|p| p.leg_for_slot(sym_idx));
         sessions[sym_idx]
             .set_latched_passive_rotation_override(dec.map(RotationDecision::to_exit_override));
         Some(dec)

@@ -376,6 +376,7 @@ impl RotationStepCtx<'_> {
     >(
         &self,
         idx: usize,
+        remaining_slots: &[usize],
         dirty: &mut bool,
         rot_plan: &mut Option<crate::strategy::basis_rotation::RotationPlan>,
         coords: &mut [crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
@@ -410,6 +411,7 @@ impl RotationStepCtx<'_> {
         } else {
             self.refresh_plan_if_dirty(
                 idx,
+                remaining_slots,
                 dirty,
                 rot_plan,
                 coords,
@@ -519,6 +521,7 @@ impl RotationStepCtx<'_> {
     >(
         &self,
         idx: usize,
+        remaining_slots: &[usize],
         dirty: &mut bool,
         rot_plan: &mut Option<crate::strategy::basis_rotation::RotationPlan>,
         coords: &[crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
@@ -531,7 +534,7 @@ impl RotationStepCtx<'_> {
                 .as_ref()
                 .is_some_and(|p| !p.first_leg_fired && p.contains_incumbent(idx))
         {
-            *rot_plan = rotation_state.plan_tick_plan_with_overlay(
+            *rot_plan = rotation_state.plan_tick_plan_with_overlay_and_allowed(
                 coords,
                 self.telemetry,
                 self.daily_loss,
@@ -539,6 +542,7 @@ impl RotationStepCtx<'_> {
                 self.policy,
                 self.slot_retry_after_ms,
                 self.virtual_overlay,
+                Some(remaining_slots),
                 now_ms,
                 fx_provider,
             );
@@ -572,7 +576,7 @@ impl RotationStepCtx<'_> {
         {
             let re_ms = clock.now_unix_ms();
             if let Some(fresh_dec) = rotation_state
-                .plan_tick_plan_with_overlay(
+                .plan_tick_plan_with_overlay_and_allowed(
                     coords,
                     self.telemetry,
                     self.daily_loss,
@@ -580,9 +584,11 @@ impl RotationStepCtx<'_> {
                     self.policy,
                     self.slot_retry_after_ms,
                     self.virtual_overlay,
+                    Some(&[idx]),
                     re_ms,
                     fx_provider,
                 )
+                .filter(|p| !p.is_pair())
                 .and_then(|p| p.leg_for_slot(idx))
             {
                 coords[idx].set_rotation_exit_override(Some(fresh_dec.to_exit_override()));

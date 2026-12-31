@@ -640,3 +640,6 @@ fn m26_b_ten_arm_ablation_extended_parity_and_cli_runner_artifacts_and_sealed_gu
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "basis_replay_m26_r2_tests.rs"]
+mod r2;
