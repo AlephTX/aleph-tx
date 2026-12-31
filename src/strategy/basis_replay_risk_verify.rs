@@ -15,6 +15,7 @@ use super::promotion::PromotionVerdict;
 use super::risk_export::{
     VerifiedRiskCapPatch, export_verified_risk_cap_patch, plans_match, verify_risk_cap_patch_digest,
 };
+use super::stability::sanitize_md_cell;
 use super::walkforward::load_manifest_and_configs;
 use super::*;
 use crate::strategy::portfolio_risk_apply::{
@@ -59,6 +60,12 @@ pub struct RiskCapDryRunPreview {
     /// Permanently `false` (strictly offline read-only preview; never mutates configs or deploys).
     pub live_applied: bool,
     pub manifest_symbol_count: usize,
+    /// Pre-clamp `manifest.portfolio_max_gross_notional_usd` when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_portfolio_max_gross_notional_usd: Option<f64>,
+    /// Unclamped portfolio cap proposed by the patch (`latest` or `conservative`).
+    pub patch_portfolio_cap_usd: f64,
+    /// Effective tighten-only portfolio cap (`min(pre_portfolio_max_gross_notional_usd, patch_portfolio_cap_usd)`).
     pub portfolio_cap_usd: f64,
     pub binding_summary: RiskCapBindingSummary,
     pub per_symbol_diffs: Vec<SymbolRiskCapDiff>,
@@ -88,6 +95,31 @@ pub struct RiskCapPatchVerificationReport {
     pub dry_run_preview: Option<RiskCapDryRunPreview>,
 }
 
+fn validate_canonical_output_path(label: &str, out_path: &Path) -> Result<()> {
+    validate_unsealed_path(label, out_path)?;
+    if let Ok(meta) = fs::symlink_metadata(out_path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing symlinked {label} '{}'",
+            out_path.display()
+        );
+    }
+    let mut ancestor = out_path.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if fs::symlink_metadata(dir).is_ok() {
+            let canon = fs::canonicalize(dir)
+                .with_context(|| format!("canonicalize {label} ancestor '{}'", dir.display()))?;
+            validate_unsealed_path(&format!("{label}_canonical_parent"), &canon)?;
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    Ok(())
+}
+
 impl RiskCapPatchVerificationReport {
     /// Render a concise Markdown operator review summary (permanently stamped `live_authorized: false`).
     #[must_use]
@@ -102,20 +134,33 @@ impl RiskCapPatchVerificationReport {
             "| Live Authorized | `{}` (offline review only) |",
             self.live_authorized
         );
-        let _ = writeln!(out, "| Promotion Status | `{}` |", self.promotion_status);
-        let _ = writeln!(out, "| Source Cohort | `{}` |", self.source_cohort_label);
+        let _ = writeln!(
+            out,
+            "| Promotion Status | `{}` |",
+            sanitize_md_cell(&self.promotion_status)
+        );
+        let _ = writeln!(
+            out,
+            "| Source Cohort | `{}` |",
+            sanitize_md_cell(&self.source_cohort_label)
+        );
         let _ = writeln!(
             out,
             "| Evaluated Target Arm | `{}` |",
-            self.evaluated_target_arm
+            sanitize_md_cell(&self.evaluated_target_arm)
         );
         if let Some(arm) = &self.verified_calibrated_arm {
-            let _ = writeln!(out, "| Verified Calibrated Arm | `{arm}` |");
+            let _ = writeln!(
+                out,
+                "| Verified Calibrated Arm | `{}` |",
+                sanitize_md_cell(arm)
+            );
         }
         let _ = writeln!(
             out,
             "| Latest Window | `{}` ({} windows) |",
-            self.latest_window_label, self.window_count
+            sanitize_md_cell(&self.latest_window_label),
+            self.window_count
         );
         let _ = writeln!(
             out,
@@ -127,37 +172,49 @@ impl RiskCapPatchVerificationReport {
             "| Spec Inputs Reverified | `{}` |",
             self.spec_inputs_reverified
         );
-        let _ = writeln!(out, "| Patch SHA-256 | `{}` |", self.patch_sha256);
+        let _ = writeln!(
+            out,
+            "| Patch SHA-256 | `{}` |",
+            sanitize_md_cell(&self.patch_sha256)
+        );
         let _ = writeln!(
             out,
             "| Source Dossier SHA-256 | `{}` |",
-            self.source_dossier_sha256
+            sanitize_md_cell(&self.source_dossier_sha256)
         );
         if let Some(prev) = &self.dry_run_preview {
             let mode_s = match prev.mode {
                 RiskCapPreviewMode::LatestWindowPlan => "latest_window_plan",
                 RiskCapPreviewMode::ConservativeEnvelope => "conservative_envelope",
             };
+            let pre_port_s = prev
+                .pre_portfolio_max_gross_notional_usd
+                .map_or_else(|| "unbounded".to_owned(), |v| format!("{v:.2}"));
             let _ = writeln!(
                 out,
-                "\n## Read-Only Dry-Run Clamping Preview (`{mode_s}`, `live_applied=false`)\n"
+                "\n## Read-Only Dry-Run Clamping Preview (`{mode_s}`, `live_applied=false`, PortfolioCap: `{pre_port_s}` -> `{:.2}`)\n",
+                prev.portfolio_cap_usd
             );
             let _ = writeln!(
                 out,
-                "| Symbol | VenuePair | CapKey | MaxNtl(\\$) Pre -> Post | Clip(\\$) Pre -> Post | NtlRed(%) | ClipRed(%) |"
+                "| Symbol | VenuePair | CapKey | EffMaxNtl(\\$) Pre -> Post | EffClip(\\$) Pre -> Post | NtlRed(%) | ClipRed(%) |"
             );
             let _ = writeln!(out, "| --- | --- | --- | --- | --- | ---: | ---: |");
             for d in &prev.per_symbol_diffs {
+                let pre_ntl = d.pre_max_notional_usd.max(d.pre_max_total_notional_usd);
+                let post_ntl = d.post_max_notional_usd.max(d.post_max_total_notional_usd);
+                let pre_clip = d.pre_clip_usd.max(d.pre_max_order_usd);
+                let post_clip = d.post_clip_usd.max(d.post_max_order_usd);
                 let _ = writeln!(
                     out,
                     "| `{}` | `{}` | `{}` | {:.2} -> {:.2} | {:.2} -> {:.2} | {:.1}% | {:.1}% |",
-                    d.symbol,
-                    d.venue_pair,
-                    d.matched_cap_key,
-                    d.pre_max_notional_usd,
-                    d.post_max_notional_usd,
-                    d.pre_clip_usd,
-                    d.post_clip_usd,
+                    sanitize_md_cell(&d.symbol),
+                    sanitize_md_cell(&d.venue_pair),
+                    sanitize_md_cell(&d.matched_cap_key),
+                    pre_ntl,
+                    post_ntl,
+                    pre_clip,
+                    post_clip,
                     d.notional_reduction_pct,
                     d.clip_reduction_pct,
                 );
@@ -287,6 +344,45 @@ pub fn preview_risk_cap_patch_on_manifest_file(
         "preview_manifest '{}' exceeds maximum allowed size ({byte_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
         manifest_path.display()
     );
+    let manifest_canon = fs::canonicalize(manifest_path).with_context(|| {
+        format!(
+            "canonicalize preview_manifest '{}'",
+            manifest_path.display()
+        )
+    })?;
+    validate_unsealed_path("preview_manifest_canonical", &manifest_canon)?;
+
+    // Pre-screen every nested config_path and tape_path for symlinks, size caps, and canonical
+    // sealed-holdout resolution BEFORE load_manifest_and_configs opens any nested file.
+    let raw_manifest = fs::read_to_string(manifest_path)
+        .with_context(|| format!("read preview_manifest '{}'", manifest_path.display()))?;
+    let pre_manifest: PortfolioReplayManifest = serde_json::from_str(&raw_manifest)
+        .with_context(|| format!("parse preview_manifest '{}'", manifest_path.display()))?;
+    pre_manifest.validate()?;
+    let base_dir = manifest_path.parent();
+    for entry in &pre_manifest.entries {
+        let cfg_p = resolve_manifest_path(base_dir, &entry.config_path);
+        validate_unsealed_path("preview_config", &cfg_p)?;
+        let cfg_len = reject_symlink_and_check_regular_file(&cfg_p, "preview_config")?;
+        ensure!(
+            cfg_len <= MAX_DOSSIER_JSON_BYTES,
+            "preview_config '{}' exceeds maximum allowed size ({cfg_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
+            cfg_p.display()
+        );
+        let cfg_canon = fs::canonicalize(&cfg_p)
+            .with_context(|| format!("canonicalize preview_config '{}'", cfg_p.display()))?;
+        validate_unsealed_path("preview_config_canonical", &cfg_canon)?;
+
+        let tape_p = resolve_manifest_path(base_dir, &entry.tape_path);
+        validate_unsealed_path("preview_tape", &tape_p)?;
+        if fs::symlink_metadata(&tape_p).is_ok() || entry.tape_sha256.is_some() {
+            let _ = reject_symlink_and_check_regular_file(&tape_p, "preview_tape")?;
+            let tape_canon = fs::canonicalize(&tape_p)
+                .with_context(|| format!("canonicalize preview_tape '{}'", tape_p.display()))?;
+            validate_unsealed_path("preview_tape_canonical", &tape_canon)?;
+        }
+    }
+
     let (manifest, configs) = load_manifest_and_configs(&patch.source_cohort_label, manifest_path)?;
     let keys: Vec<RiskCapSlotMatchKey<'_>> = manifest
         .entries
@@ -357,6 +453,8 @@ pub fn preview_risk_cap_patch_on_manifest_file(
     {
         let pre_ntl = pre.max_notional_usd.max(pre.max_total_notional_usd);
         let post_ntl = post.max_notional_usd.max(post.max_total_notional_usd);
+        let pre_clip = pre.clip_usd.max(pre.max_order_usd);
+        let post_clip = post.clip_usd.max(post.max_order_usd);
         per_symbol_diffs.push(SymbolRiskCapDiff {
             symbol: entry.symbol.clone(),
             venue_pair: entry.venue_pair.clone(),
@@ -370,7 +468,7 @@ pub fn preview_risk_cap_patch_on_manifest_file(
             pre_max_order_usd: pre.max_order_usd,
             post_max_order_usd: post.max_order_usd,
             notional_reduction_pct: reduction_pct(pre_ntl, post_ntl),
-            clip_reduction_pct: reduction_pct(pre.clip_usd, post.clip_usd),
+            clip_reduction_pct: reduction_pct(pre_clip, post_clip),
         });
     }
     per_symbol_diffs.sort_by(|a, b| {
@@ -379,11 +477,17 @@ pub fn preview_risk_cap_patch_on_manifest_file(
             .then_with(|| a.venue_pair.cmp(&b.venue_pair))
     });
 
+    let pre_portfolio_cap = manifest.portfolio_max_gross_notional_usd;
+    let effective_portfolio_cap =
+        pre_portfolio_cap.map_or(portfolio_cap_usd, |pre| pre.min(portfolio_cap_usd));
+
     Ok(RiskCapDryRunPreview {
         mode,
         live_applied: false,
         manifest_symbol_count: manifest.entries.len(),
-        portfolio_cap_usd,
+        pre_portfolio_max_gross_notional_usd: pre_portfolio_cap,
+        patch_portfolio_cap_usd: portfolio_cap_usd,
+        portfolio_cap_usd: effective_portfolio_cap,
         binding_summary,
         per_symbol_diffs,
     })
@@ -572,7 +676,7 @@ pub fn run_portfolio_verify_risk_caps_cli_args(args: &[String]) -> Result<serde_
     let parsed = parse_verify_risk_caps_cli_args(args)?;
     validate_unsealed_path("patch_json", &parsed.patch_json)?;
     if let Some(md) = &parsed.markdown_out {
-        validate_unsealed_path("markdown_out", md)?;
+        validate_canonical_output_path("markdown_out", md)?;
     }
     let byte_len = reject_symlink_and_check_regular_file(&parsed.patch_json, "patch_json")?;
     ensure!(
@@ -580,6 +684,9 @@ pub fn run_portfolio_verify_risk_caps_cli_args(args: &[String]) -> Result<serde_
         "patch_json '{}' exceeds maximum allowed size ({byte_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
         parsed.patch_json.display()
     );
+    let patch_canon = fs::canonicalize(&parsed.patch_json)
+        .with_context(|| format!("canonicalize patch_json '{}'", parsed.patch_json.display()))?;
+    validate_unsealed_path("patch_json_canonical", &patch_canon)?;
     let raw = fs::read_to_string(&parsed.patch_json)
         .with_context(|| format!("read patch_json '{}'", parsed.patch_json.display()))?;
     let patch: VerifiedRiskCapPatch = serde_json::from_str(&raw).with_context(|| {

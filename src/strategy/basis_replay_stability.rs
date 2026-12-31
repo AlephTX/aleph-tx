@@ -117,20 +117,27 @@ pub fn compute_arm_stability_audit(
         let y_mean = eqs.iter().sum::<f64>() / kf;
         let mut s_xx = 0.0_f64;
         let mut s_xy = 0.0_f64;
+        let mut s_yy = 0.0_f64;
+        let mut max_abs_y = 0.0_f64;
         for (i, &y) in eqs.iter().enumerate() {
             let dx = (i as f64) - x_mean;
+            let dy = y - y_mean;
             s_xx += dx * dx;
-            s_xy += dx * (y - y_mean);
+            s_xy += dx * dy;
+            s_yy += dy * dy;
+            max_abs_y = max_abs_y.max(y.abs());
         }
-        if s_xx.is_finite() && s_xx > 0.0 && s_xy.is_finite() {
+        if s_xx.is_finite() && s_xx > 0.0 && s_xy.is_finite() && s_yy.is_finite() {
             let slope = s_xy / s_xx;
-            let intercept = y_mean - slope * x_mean;
             let mut sse = 0.0_f64;
             for (i, &y) in eqs.iter().enumerate() {
-                let resid = y - (intercept + slope * (i as f64));
+                let resid = (y - y_mean) - slope * ((i as f64) - x_mean);
                 sse += resid * resid;
             }
-            let t_stat = if sse.is_finite() && sse > MIN_OLS_SSE_EPS {
+            let sse_floor = MIN_OLS_SSE_EPS
+                .max(1e-20 * s_yy)
+                .max(1e-22 * kf * max_abs_y * max_abs_y);
+            let t_stat = if sse.is_finite() && sse > sse_floor {
                 let se_slope = ((sse / ((k - 2) as f64)) / s_xx).sqrt();
                 if se_slope.is_finite() && se_slope > 0.0 {
                     let t = slope / se_slope;
@@ -267,6 +274,18 @@ pub(super) fn stability_audits_match(
     }
 }
 
+pub(super) fn sanitize_md_cell(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || c == '|' || c == '`' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Render a compact Markdown section summarizing chronological half-split drift, OLS slope,
 /// losing streaks, and ending underwater depth across arms.
 pub(super) fn summary_markdown(arms: &[ArmPromotionAudit]) -> String {
@@ -297,7 +316,7 @@ pub(super) fn summary_markdown(arms: &[ArmPromotionAudit]) -> String {
             let _ = writeln!(
                 out,
                 "| `{}` | {:+.4} | {:+.4} | {} | {} | {} | {} | {} | {:.4} |",
-                arm.name,
+                sanitize_md_cell(&arm.name),
                 st.early_half_equity_usd,
                 st.late_half_equity_usd,
                 ratio_s,

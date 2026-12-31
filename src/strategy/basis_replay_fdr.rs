@@ -261,7 +261,7 @@ pub(super) fn summary_markdown(arms: &[ArmPromotionAudit]) -> String {
             let _ = writeln!(
                 out,
                 "| `{}` | {} | {} | {} | {} | {} | {} |",
-                arm.name,
+                super::stability::sanitize_md_cell(&arm.name),
                 fmt_p(f.student_t_p),
                 fmt_p(f.mertens_z_p),
                 fmt_p(f.raw_one_sided_p),

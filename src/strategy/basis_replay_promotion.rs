@@ -376,13 +376,13 @@ impl WalkForwardPromotionAudit {
             let _ = writeln!(
                 out,
                 "| `{}` | {} | {} | {} | {} | {} | {} |",
-                arm.name,
+                super::stability::sanitize_md_cell(&arm.name),
                 arm.verdict.as_str(),
                 sr_str,
                 dsr_str,
                 beat_str,
                 ci_str,
-                notes,
+                super::stability::sanitize_md_cell(&notes),
             );
         }
         if let Some(pbo) = &self.pbo_audit {
