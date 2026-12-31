@@ -464,6 +464,32 @@ pub(super) fn regime_audits_match(a: Option<&ArmRegimeAudit>, b: Option<&ArmRegi
     }
 }
 
+fn validate_partition_win_rate(cnt: usize, win_rate: f64, cum_eq: f64, label: &str) -> Result<()> {
+    let cf = cnt as f64;
+    let pos = (win_rate * cf).round();
+    ensure!(
+        win_rate.is_finite()
+            && (0.0..=1.0).contains(&win_rate)
+            && pos.is_finite()
+            && pos >= 0.0
+            && pos <= cf
+            && f64_close(win_rate, pos / cf),
+        "regime audit {label} win_rate ({win_rate}) is not an integer multiple of 1/{cnt}"
+    );
+    if pos == 0.0 {
+        ensure!(
+            cum_eq <= 0.0,
+            "regime audit {label} win_rate=0 contradicts positive cum_equity_usd ({cum_eq})"
+        );
+    } else if pos == cf {
+        ensure!(
+            cum_eq > 0.0,
+            "regime audit {label} win_rate=1 contradicts non-positive cum_equity_usd ({cum_eq})"
+        );
+    }
+    Ok(())
+}
+
 /// Validate domain, partition separation, and dominance consistency on a serialized
 /// [`ArmRegimeAudit`].
 pub(super) fn validate_regime_audit_invariants(
@@ -532,13 +558,21 @@ pub(super) fn validate_regime_audit_invariants(
             && f64_close(
                 r.min_regime_cum_equity_usd,
                 r.quiet_cum_equity_usd.min(r.active_cum_equity_usd)
-            )
-            && r.quiet_win_rate.is_finite()
-            && (0.0..=1.0).contains(&r.quiet_win_rate)
-            && r.active_win_rate.is_finite()
-            && (0.0..=1.0).contains(&r.active_win_rate),
-        "stratified regime audit means, min_regime_cum_equity_usd, or win rates are inconsistent"
+            ),
+        "stratified regime audit means or min_regime_cum_equity_usd are inconsistent"
     );
+    validate_partition_win_rate(
+        r.quiet_window_count,
+        r.quiet_win_rate,
+        r.quiet_cum_equity_usd,
+        "quiet",
+    )?;
+    validate_partition_win_rate(
+        r.active_window_count,
+        r.active_win_rate,
+        r.active_cum_equity_usd,
+        "active",
+    )?;
     let expected_dom =
         compute_regime_dominance_share(r.quiet_cum_equity_usd, r.active_cum_equity_usd);
     ensure!(

@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub use verify::verify_promotion_ledger_digest;
 use verify::{
-    LedgerGateInputs, compute_cross_cohort_overlaps, compute_entry_chain_sha256,
-    compute_non_decreasing_trials, evaluate_ledger_gates,
+    ChainEntryInput, LedgerGateInputs, compute_entry_chain_sha256, compute_non_decreasing_trials,
+    compute_window_overlaps, evaluate_ledger_gates,
 };
 
 /// Schema version tag embedded in every serialized [`PromotionLedgerReport`].
@@ -316,14 +316,19 @@ pub fn audit_verified_dossiers_ledger(
             dossier.cohort_label
         );
 
-        let (chain_bytes, chain_hex) = compute_entry_chain_sha256(
-            &prev_chain,
-            idx,
-            &dossier.cohort_label,
-            &dossier.dossier_sha256,
-            &dossier.inputs_bundle_sha256,
-            dossier.effective_trials_count,
-        );
+        let (chain_bytes, chain_hex) = compute_entry_chain_sha256(&ChainEntryInput {
+            prev_chain: &prev_chain,
+            cohort_index: idx,
+            cohort_label: &dossier.cohort_label,
+            dossier_sha256: &dossier.dossier_sha256,
+            inputs_bundle_sha256: &dossier.inputs_bundle_sha256,
+            evaluated_target_arm: &dossier.evaluated_target_arm,
+            joint_verdict: dossier.joint_verdict,
+            effective_trials_count: dossier.effective_trials_count,
+            m_cum_trials_applied: dossier.m_cum_trials_applied,
+            earliest_eval_start_ms: earliest_eval,
+            latest_drain_end_ms: latest_drain,
+        });
         prev_chain = chain_bytes;
 
         match dossier.joint_verdict {
@@ -371,8 +376,7 @@ pub fn audit_verified_dossiers_ledger(
     let all_cohorts_parity_passed = entries
         .iter()
         .all(|e| e.all_scenarios_parity_passed && e.all_scenarios_conservation_passed);
-    let (overlapping_window_pairs, duplicate_window_labels) =
-        compute_cross_cohort_overlaps(&entries);
+    let (overlapping_window_pairs, duplicate_window_labels) = compute_window_overlaps(&entries);
     let non_decreasing_trials = compute_non_decreasing_trials(&entries);
     let head_chain_sha256 = entries
         .last()

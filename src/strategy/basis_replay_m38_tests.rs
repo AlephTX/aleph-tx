@@ -489,7 +489,8 @@ fn m38_b_multi_cohort_promotion_ledger_cli_overlaps_trials_chain_and_forgery_gua
         "expected overlapping_or_duplicate_windows, got: {err_ov}"
     );
 
-    // 3. Trial-budget amnesia (10 -> 5) MUST fail --require-non-decreasing-trials!
+    // 3. Trial-budget amnesia (10 -> 5) AND reverse-chronological evasion ([cohort_AM, cohort_A])
+    //    MUST both fail --require-non-decreasing-trials!
     let err_am = run_portfolio_audit_ledger_cli_args(&[
         "--require-non-decreasing-trials".into(),
         dp_a.to_string_lossy().into_owned(),
@@ -500,6 +501,17 @@ fn m38_b_multi_cohort_promotion_ledger_cli_overlaps_trials_chain_and_forgery_gua
     assert!(
         err_am.contains("trial_budget_regressed_across_cohorts"),
         "expected trial_budget_regressed_across_cohorts, got: {err_am}"
+    );
+    let err_rev = run_portfolio_audit_ledger_cli_args(&[
+        "--require-non-decreasing-trials".into(),
+        dp_am.to_string_lossy().into_owned(),
+        dp_a.to_string_lossy().into_owned(),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_rev.contains("trial_budget_regressed_across_cohorts"),
+        "reverse-chronological cohort order must fail --require-non-decreasing-trials, got: {err_rev}"
     );
 
     // 4. Duplicate replayed dossier MUST fail unconditionally!

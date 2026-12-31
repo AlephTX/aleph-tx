@@ -330,6 +330,31 @@ pub fn verify_bundle_audit_digest(report: &OfflinePromotionBundleAuditReport) ->
     }
     if let Some(rg) = &report.target_arm_regime {
         validate_regime_audit_invariants(rg, report.window_count)?;
+        if rg.regime_stratified
+            && let Some(ef) = &report.target_arm_efficiency
+        {
+            let regime_net_eq = rg.quiet_cum_equity_usd + rg.active_cum_equity_usd;
+            let eff_net_eq = ef.gross_winning_windows_usd - ef.gross_losing_windows_usd;
+            let eq_scale = ef
+                .gross_winning_windows_usd
+                .abs()
+                .max(ef.gross_losing_windows_usd.abs())
+                .max(rg.quiet_cum_equity_usd.abs())
+                .max(rg.active_cum_equity_usd.abs());
+            let eq_tol = 1e-9_f64.max(1e-9 * eq_scale);
+            ensure!(
+                (regime_net_eq - eff_net_eq).abs() <= eq_tol,
+                "bundle audit target_arm_regime net equity ({regime_net_eq}) contradicts target_arm_efficiency ({eff_net_eq})"
+            );
+            let regime_pos_rate = (rg.quiet_win_rate * (rg.quiet_window_count as f64)
+                + rg.active_win_rate * (rg.active_window_count as f64))
+                / (report.window_count as f64);
+            ensure!(
+                f64_close(regime_pos_rate, ef.positive_window_rate),
+                "bundle audit target_arm_regime positive window rate ({regime_pos_rate}) contradicts target_arm_efficiency ({})",
+                ef.positive_window_rate
+            );
+        }
     }
     let expected_ready = report.joint_verdict == PromotionVerdict::Retain
         && report.baseline_verdict == PromotionVerdict::Retain

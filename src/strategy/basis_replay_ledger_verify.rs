@@ -3,7 +3,7 @@
 //! (`Milestone 38B`).
 
 use super::super::ablation::guard::validate_unsealed_identifier;
-use super::super::dossier::{hex_lower, validate_optional_sha256_hex};
+use super::super::dossier::hex_lower;
 use super::super::promotion::PromotionVerdict;
 use super::super::stability::sanitize_md_cell;
 use super::{
@@ -21,39 +21,82 @@ fn f64_close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
 }
 
+fn validate_canonical_lower_sha256(field: &str, value: &str) -> Result<()> {
+    ensure!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{field} must be a canonical 64-character lowercase hex SHA-256 digest"
+    );
+    Ok(())
+}
+
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }
 
-/// Deterministically advance the tamper-evident SHA-256 chain for one ledger cohort entry.
-pub(super) fn compute_entry_chain_sha256(
-    prev_chain: &[u8; 32],
-    cohort_index: usize,
-    cohort_label: &str,
-    dossier_sha256: &str,
-    inputs_bundle_sha256: &str,
-    effective_trials_count: u64,
-) -> ([u8; 32], String) {
+pub(super) struct ChainEntryInput<'a> {
+    pub prev_chain: &'a [u8; 32],
+    pub cohort_index: usize,
+    pub cohort_label: &'a str,
+    pub dossier_sha256: &'a str,
+    pub inputs_bundle_sha256: &'a str,
+    pub evaluated_target_arm: &'a str,
+    pub joint_verdict: PromotionVerdict,
+    pub effective_trials_count: u64,
+    pub m_cum_trials_applied: Option<u64>,
+    pub earliest_eval_start_ms: u64,
+    pub latest_drain_end_ms: u64,
+}
+
+/// Deterministically advance the tamper-evident SHA-256 chain for one ledger cohort entry,
+/// binding cohort identity, provenance digests, target arm, verdict, trial counters, and
+/// chronological span envelope.
+pub(super) fn compute_entry_chain_sha256(inp: &ChainEntryInput<'_>) -> ([u8; 32], String) {
     let mut hasher = Sha256::new();
     hasher.update(LEDGER_CHAIN_DOMAIN);
-    hasher.update(prev_chain);
-    hasher.update((cohort_index as u64).to_be_bytes());
-    update_len_prefixed(&mut hasher, cohort_label.as_bytes());
-    update_len_prefixed(&mut hasher, dossier_sha256.as_bytes());
-    update_len_prefixed(&mut hasher, inputs_bundle_sha256.as_bytes());
-    hasher.update(effective_trials_count.to_be_bytes());
+    hasher.update(inp.prev_chain);
+    hasher.update((inp.cohort_index as u64).to_be_bytes());
+    update_len_prefixed(&mut hasher, inp.cohort_label.as_bytes());
+    update_len_prefixed(&mut hasher, inp.dossier_sha256.as_bytes());
+    update_len_prefixed(&mut hasher, inp.inputs_bundle_sha256.as_bytes());
+    update_len_prefixed(&mut hasher, inp.evaluated_target_arm.as_bytes());
+    update_len_prefixed(&mut hasher, inp.joint_verdict.as_str().as_bytes());
+    hasher.update(inp.effective_trials_count.to_be_bytes());
+    match inp.m_cum_trials_applied {
+        None => hasher.update([0_u8]),
+        Some(m) => {
+            hasher.update([1_u8]);
+            hasher.update(m.to_be_bytes());
+        }
+    }
+    hasher.update(inp.earliest_eval_start_ms.to_be_bytes());
+    hasher.update(inp.latest_drain_end_ms.to_be_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 32];
     bytes.copy_from_slice(&digest);
     (bytes, hex_lower(&bytes))
 }
 
-/// Count cross-cohort evaluation/drain timestamp overlaps (`eval_start < other.drain_end &&
-/// other.eval_start < drain_end`) and cross-cohort duplicate case-insensitive window labels.
-pub(super) fn compute_cross_cohort_overlaps(entries: &[PromotionLedgerEntry]) -> (usize, usize) {
+/// Count both intra-cohort and cross-cohort `[eval_start_ms, drain_end_ms)` timestamp overlaps
+/// (`eval_start < other.drain_end && other.eval_start < drain_end`) plus cross-cohort duplicate
+/// case-insensitive window labels.
+pub(super) fn compute_window_overlaps(entries: &[PromotionLedgerEntry]) -> (usize, usize) {
     let mut overlap_pairs = 0_usize;
     let mut dup_labels = 0_usize;
+    for e in entries {
+        for a in 0..e.window_spans.len() {
+            for b in (a + 1)..e.window_spans.len() {
+                let wa = &e.window_spans[a];
+                let wb = &e.window_spans[b];
+                if wa.eval_start_ms < wb.drain_end_ms && wb.eval_start_ms < wa.drain_end_ms {
+                    overlap_pairs += 1;
+                }
+            }
+        }
+    }
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {
             for wa in &entries[i].window_spans {
@@ -75,21 +118,27 @@ pub(super) fn compute_cross_cohort_overlaps(entries: &[PromotionLedgerEntry]) ->
     (overlap_pairs, dup_labels)
 }
 
-/// Returns `true` iff sequential cohorts keep non-decreasing `effective_trials_count` AND never
-/// drop or decrease an already-established `m_cum_trials_applied`.
+/// Returns `true` iff sequential cohorts progress chronologically (`earliest_eval_start_ms` and
+/// `latest_drain_end_ms` non-decreasing), keep non-decreasing `effective_trials_count`, and
+/// carry an explicit cumulative trial budget `m_cum_trials_applied >= prev.effective_trials_count`
+/// on every subsequent cohort (`idx >= 1`).
 pub(super) fn compute_non_decreasing_trials(entries: &[PromotionLedgerEntry]) -> bool {
-    let mut max_m_applied: Option<u64> = None;
-    for (idx, e) in entries.iter().enumerate() {
-        if idx > 0 && e.effective_trials_count < entries[idx - 1].effective_trials_count {
+    for idx in 1..entries.len() {
+        let prev = &entries[idx - 1];
+        let cur = &entries[idx];
+        if cur.earliest_eval_start_ms < prev.earliest_eval_start_ms
+            || cur.latest_drain_end_ms < prev.latest_drain_end_ms
+        {
             return false;
         }
-        if let Some(prev_m) = max_m_applied {
-            match e.m_cum_trials_applied {
-                Some(cur_m) if cur_m >= prev_m => max_m_applied = Some(cur_m),
-                _ => return false,
-            }
-        } else if let Some(cur_m) = e.m_cum_trials_applied {
-            max_m_applied = Some(cur_m);
+        if cur.effective_trials_count < prev.effective_trials_count {
+            return false;
+        }
+        if !cur
+            .m_cum_trials_applied
+            .is_some_and(|cur_m| cur_m >= prev.effective_trials_count)
+        {
+            return false;
         }
     }
     true
@@ -202,8 +251,8 @@ pub fn verify_promotion_ledger_digest(report: &PromotionLedgerReport) -> Result<
         report.cohort_count,
         report.entries.len()
     );
-    validate_optional_sha256_hex("ledger.head_chain_sha256", Some(&report.head_chain_sha256))?;
-    validate_optional_sha256_hex("ledger.ledger_sha256", Some(&report.ledger_sha256))?;
+    validate_canonical_lower_sha256("ledger.head_chain_sha256", &report.head_chain_sha256)?;
+    validate_canonical_lower_sha256("ledger.ledger_sha256", &report.ledger_sha256)?;
 
     let mut seen_cohorts = BTreeSet::new();
     let mut seen_dossier_shas = BTreeSet::new();
@@ -229,12 +278,12 @@ pub fn verify_promotion_ledger_digest(report: &PromotionLedgerReport) -> Result<
         );
         validate_unsealed_identifier("ledger.entry.cohort_label", &e.cohort_label)?;
         validate_unsealed_identifier("ledger.entry.evaluated_target_arm", &e.evaluated_target_arm)?;
-        validate_optional_sha256_hex("ledger.entry.dossier_sha256", Some(&e.dossier_sha256))?;
-        validate_optional_sha256_hex(
+        validate_canonical_lower_sha256("ledger.entry.dossier_sha256", &e.dossier_sha256)?;
+        validate_canonical_lower_sha256(
             "ledger.entry.inputs_bundle_sha256",
-            Some(&e.inputs_bundle_sha256),
+            &e.inputs_bundle_sha256,
         )?;
-        validate_optional_sha256_hex("ledger.entry.chain_sha256", Some(&e.chain_sha256))?;
+        validate_canonical_lower_sha256("ledger.entry.chain_sha256", &e.chain_sha256)?;
         ensure!(
             seen_cohorts.insert(e.cohort_label.trim().to_ascii_uppercase()),
             "duplicate cohort_label '{}' in promotion ledger",
@@ -264,13 +313,21 @@ pub fn verify_promotion_ledger_digest(report: &PromotionLedgerReport) -> Result<
                 e.effective_trials_count
             );
         }
+        let eq_tol = 1e-9_f64.max(1e-9 * e.baseline_cum_equity_usd.abs());
         ensure!(
             e.baseline_cum_equity_usd.is_finite()
                 && e.baseline_stitched_drawdown_usd.is_finite()
                 && e.baseline_stitched_drawdown_usd >= 0.0
-                && e.worst_stress_cum_equity_usd.is_finite(),
-            "ledger entry[{idx}] contains non-finite equity or invalid drawdown"
+                && e.worst_stress_cum_equity_usd.is_finite()
+                && e.worst_stress_cum_equity_usd <= e.baseline_cum_equity_usd + eq_tol,
+            "ledger entry[{idx}] contains non-finite equity, invalid drawdown, or worst_stress_cum_equity_usd > baseline_cum_equity_usd"
         );
+        if e.scenario_count == 1 {
+            ensure!(
+                f64_close(e.worst_stress_cum_equity_usd, e.baseline_cum_equity_usd),
+                "ledger entry[{idx}] scenario_count==1 requires worst_stress_cum_equity_usd == baseline_cum_equity_usd"
+            );
+        }
         let expected_joint = if !e.all_scenarios_parity_passed
             || !e.all_scenarios_conservation_passed
             || !e.stress_survived_all
@@ -318,14 +375,19 @@ pub fn verify_promotion_ledger_digest(report: &PromotionLedgerReport) -> Result<
             "ledger entry[{idx}] earliest/latest span envelope inconsistent with window_spans"
         );
 
-        let (chain_bytes, expected_chain) = compute_entry_chain_sha256(
-            &prev_chain,
-            idx,
-            &e.cohort_label,
-            &e.dossier_sha256,
-            &e.inputs_bundle_sha256,
-            e.effective_trials_count,
-        );
+        let (chain_bytes, expected_chain) = compute_entry_chain_sha256(&ChainEntryInput {
+            prev_chain: &prev_chain,
+            cohort_index: idx,
+            cohort_label: &e.cohort_label,
+            dossier_sha256: &e.dossier_sha256,
+            inputs_bundle_sha256: &e.inputs_bundle_sha256,
+            evaluated_target_arm: &e.evaluated_target_arm,
+            joint_verdict: e.joint_verdict,
+            effective_trials_count: e.effective_trials_count,
+            m_cum_trials_applied: e.m_cum_trials_applied,
+            earliest_eval_start_ms: e.earliest_eval_start_ms,
+            latest_drain_end_ms: e.latest_drain_end_ms,
+        });
         ensure!(
             e.chain_sha256 == expected_chain,
             "ledger entry[{idx}] chain_sha256 mismatch"
@@ -348,7 +410,7 @@ pub fn verify_promotion_ledger_digest(report: &PromotionLedgerReport) -> Result<
         .entries
         .iter()
         .all(|e| e.all_scenarios_parity_passed && e.all_scenarios_conservation_passed);
-    let (expected_overlaps, expected_dup_labels) = compute_cross_cohort_overlaps(&report.entries);
+    let (expected_overlaps, expected_dup_labels) = compute_window_overlaps(&report.entries);
     let expected_monotonic = compute_non_decreasing_trials(&report.entries);
 
     ensure!(
