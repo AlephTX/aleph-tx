@@ -6,6 +6,7 @@ use super::super::ablation::ParityTolerance;
 use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
+use super::super::io::{take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact};
 use super::super::promotion::WalkForwardPromotionOverrides;
 use super::super::*;
 use super::{WalkForwardReport, run_walkforward_from_spec_file_with_promotion_overrides};
@@ -121,53 +122,32 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
     let mut idx = 0;
 
     while idx < args.len() {
+        if take_opt_string_flag(
+            &mut cohort,
+            "--cohort",
+            "a label",
+            args,
+            &mut idx,
+            WALKFORWARD_CLI_USAGE,
+            false,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            WALKFORWARD_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            WALKFORWARD_CLI_USAGE,
+        )? || promotion_overrides.try_parse_cli_arg(args, &mut idx, WALKFORWARD_CLI_USAGE)?
+        {
+            continue;
+        }
         let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--cohort=") {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            cohort = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--cohort" {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--cohort requires a label; {WALKFORWARD_CLI_USAGE}"))?;
-            cohort = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--markdown-out=") {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--markdown-out" {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--markdown-out requires a path; {WALKFORWARD_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--json-out=") {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--json-out" {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--json-out requires a path; {WALKFORWARD_CLI_USAGE}"))?;
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, WALKFORWARD_CLI_USAGE)? {
-            // Consumed shared promotion-gate override flag.
-        } else if arg == "--strict-parity" {
+        if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
         } else if arg == "--include-pair-rotation" {
@@ -246,9 +226,7 @@ pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json:
         effective_mcum_trials(env_trials, max_min_trials),
     );
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&out_json)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &out_json, "json_out")?;
     }
     if let Some(md_path) = &parsed.markdown_out {
         let md = format!(

@@ -11,11 +11,12 @@ use aleph_tx::shm_reader::{
     ShmReader,
 };
 use aleph_tx::strategy::basis_core::{
-    BasisCoreBooksInput, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
-    NormalizedLegBook, session_regime_at,
+    BasisCoreBooksInput, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
+    LatencyBudgetConfig, NormalizedLegBook, session_regime_at,
 };
 use aleph_tx::strategy::basis_replay::{BookDepletionMode, BookDepletionState};
 use aleph_tx::strategy::defense_fsm::DefenseState;
+use aleph_tx::strategy::kalman_basis::KalmanBasisConfig;
 use aleph_tx::strategy::passive_internalize::{
     AssetRegime, HftTenDofConfig, Hip3GrowthModeGuard, InternalizeTickInput, MarketPairSpec,
     PassiveInternalizeController, ProjectedExposureTracker, SettlementDomain,
@@ -545,46 +546,7 @@ fn queue_priority_mm_zero_alloc_hotpath() {
     );
 }
 
-#[test]
-fn basis_core_and_session_regime_zero_alloc_hotpath() {
-    let cfg = BasisCoreConfig {
-        primary_venue_id: "entropy".into(),
-        hedge_venue_id: "lighter".into(),
-        entry_bp: 8.0,
-        exit_bp: 2.0,
-        max_entry_bp: 80.0,
-        persist_ms: 500,
-        post_trade_refresh_lock: false,
-        clip_usd: 100.0,
-        max_notional_usd: 250.0,
-        max_order_usd: 250.0,
-        max_total_notional_usd: 250.0,
-        ladder_floor_frac: 0.25,
-        ladder_scale_bps: 0.0,
-        ladder_convex_power: 1.0,
-        max_hold_ms: 86_400_000,
-        max_primary_book_age_ms: 5_000,
-        max_hedge_book_age_ms: 5_000,
-        max_venue_clock_skew_ms: 5_000,
-        slippage_bps: 15.0,
-        max_oracle_divergence_bps: 50.0,
-        require_reference_oracle_for_entry: false,
-        residual_policy: Default::default(),
-        adl_delta_breaker: Default::default(),
-        kalman_basis: None,
-        funding_settlement: Default::default(),
-        multi_oracle: None,
-        latency_budget: Default::default(),
-        spread_cost_entry_coeff: 0.0,
-        primary_entry_fee_bps: 0.0,
-        primary_exit_fee_bps: 0.0,
-        hedge_entry_fee_bps: 0.0,
-        hedge_exit_fee_bps: 0.0,
-        fee_rebate_bps: 0.0,
-        take_fraction: 1.0,
-        session_bands: None,
-        toxicity_guard: Default::default(),
-    };
+fn sample_basis_books(now_ms: u64) -> (BasisLegConstraints, NormalizedLegBook, NormalizedLegBook) {
     let constraints = BasisLegConstraints {
         primary_step_size: Decimal::new(1, 2),
         primary_min_order_size: Decimal::new(1, 2),
@@ -595,28 +557,91 @@ fn basis_core_and_session_regime_zero_alloc_hotpath() {
         hedge_min_order_notional_usd: 10.0,
         hedge_full_close_min_size_exempt: false,
     };
-    let mut engine = BasisCoreEngine::new(cfg, constraints).expect("valid BasisCoreEngine");
-    let base_ms: u64 = 1_774_272_600_000; // 2026-03-23 13:30:00 UTC (US RTH EDT)
-    let daily_loss =
-        DailyLossGuard::open(None, 0.10, 500.0, utc_day_from_ms(base_ms)).expect("daily_loss");
-    let mut primary = NormalizedLegBook::from_l1(
-        base_ms,
-        base_ms,
+    let primary = NormalizedLegBook::from_l1(
+        now_ms,
+        now_ms,
         Decimal::new(9995, 2),
         Decimal::from(50),
         Decimal::new(9997, 2),
         Decimal::from(50),
     )
     .expect("primary l1");
-    let mut hedge = NormalizedLegBook::from_l1(
-        base_ms,
-        base_ms,
+    let hedge = NormalizedLegBook::from_l1(
+        now_ms,
+        now_ms,
         Decimal::new(10000, 2),
         Decimal::from(50),
         Decimal::new(10002, 2),
         Decimal::from(50),
     )
     .expect("hedge l1");
+    (constraints, primary, hedge)
+}
+
+#[inline]
+fn bump_l1(book: &mut NormalizedLegBook, now_ms: u64, bid: Decimal, ask: Decimal) {
+    book.source_ms = now_ms;
+    book.receipt_ms = now_ms;
+    book.bid_px = bid;
+    book.ask_px = ask;
+    book.bids[0].0 = bid;
+    book.asks[0].0 = ask;
+}
+
+#[inline]
+fn bump_l1_pair(
+    primary: &mut NormalizedLegBook,
+    hedge: &mut NormalizedLegBook,
+    now_ms: u64,
+    offset: Decimal,
+) {
+    bump_l1(
+        primary,
+        now_ms,
+        Decimal::new(9995, 2) + offset,
+        Decimal::new(9997, 2) + offset,
+    );
+    bump_l1(
+        hedge,
+        now_ms,
+        Decimal::new(10000, 2) + offset,
+        Decimal::new(10002, 2) + offset,
+    );
+}
+
+#[inline]
+fn basis_ctx(rtt_ms: f64) -> BasisMarketContext<'static> {
+    BasisMarketContext {
+        hedge_rtt_ms: Some(rtt_ms),
+        realized_vol_bps_per_sqrt_s: Some(1.2),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn basis_core_and_session_regime_zero_alloc_hotpath() {
+    let base_ms: u64 = 1_774_272_600_000; // 2026-03-23 13:30:00 UTC (US RTH EDT)
+    let (constraints, mut primary, mut hedge) = sample_basis_books(base_ms);
+    let mut cfg = EntropyLighterConfig {
+        require_reference_oracle_for_entry: false,
+        kalman_basis: Some(KalmanBasisConfig::default()),
+        latency_budget: LatencyBudgetConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        entry_bp: 8.0,
+        exit_bp: 2.0,
+        max_entry_bp: 80.0,
+        persist_ms: 500,
+        post_trade_refresh_lock: false,
+        slippage_bps: 15.0,
+        ..Default::default()
+    }
+    .to_basis_core_config();
+    cfg.session_bands = None;
+    let mut engine = BasisCoreEngine::new(cfg, constraints).expect("valid BasisCoreEngine");
+    let daily_loss =
+        DailyLossGuard::open(None, 0.10, 500.0, utc_day_from_ms(base_ms)).expect("daily_loss");
 
     // Warm up internal ring buffers on tick 0.
     let _ = engine.on_books_with_context(
@@ -629,25 +654,18 @@ fn basis_core_and_session_regime_zero_alloc_hotpath() {
             reference_oracle_px: None,
             regime: session_regime_at(base_ms),
         },
-        BasisMarketContext::default(),
+        basis_ctx(18.0),
     );
 
     let counter = ScopedThreadAllocCounter::enter();
     for step in 1_u64..=10_000 {
         let now_ms = base_ms + step * 50;
-        let offset = Decimal::new((step % 5) as i64, 3);
-        primary.source_ms = now_ms;
-        primary.receipt_ms = now_ms;
-        primary.bid_px = Decimal::new(9995, 2) + offset;
-        primary.ask_px = Decimal::new(9997, 2) + offset;
-        primary.bids[0].0 = primary.bid_px;
-        primary.asks[0].0 = primary.ask_px;
-        hedge.source_ms = now_ms;
-        hedge.receipt_ms = now_ms;
-        hedge.bid_px = Decimal::new(10000, 2) + offset;
-        hedge.ask_px = Decimal::new(10002, 2) + offset;
-        hedge.bids[0].0 = hedge.bid_px;
-        hedge.asks[0].0 = hedge.ask_px;
+        bump_l1_pair(
+            &mut primary,
+            &mut hedge,
+            now_ms,
+            Decimal::new((step % 5) as i64, 3),
+        );
         let regime = session_regime_at(now_ms);
         let action = engine.on_books_with_context(
             BasisCoreBooksInput {
@@ -659,7 +677,7 @@ fn basis_core_and_session_regime_zero_alloc_hotpath() {
                 reference_oracle_px: None,
                 regime,
             },
-            BasisMarketContext::default(),
+            basis_ctx(15.0 + (step % 7) as f64),
         );
         black_box((regime, action));
     }
@@ -667,26 +685,23 @@ fn basis_core_and_session_regime_zero_alloc_hotpath() {
     drop(counter);
     assert_eq!(
         allocs, 0,
-        "expected 0 heap allocations in 10,000 BasisCoreEngine + session_regime_at steady-state ticks, got {allocs}"
+        "expected 0 heap allocations in 10,000 BasisCoreEngine + LatencyBudget + Kalman ticks, got {allocs}"
     );
 }
 
 #[test]
 fn sequential_basis_and_sparse_depletion_zero_alloc_hotpath() {
-    let constraints = BasisLegConstraints {
-        primary_step_size: Decimal::new(1, 2),
-        primary_min_order_size: Decimal::new(1, 2),
-        primary_min_order_notional_usd: 10.0,
-        primary_full_close_min_size_exempt: false,
-        hedge_step_size: Decimal::new(1, 2),
-        hedge_min_order_size: Decimal::new(1, 2),
-        hedge_min_order_notional_usd: 10.0,
-        hedge_full_close_min_size_exempt: false,
-    };
+    let base_ms: u64 = 1_774_272_600_000;
+    let (constraints, mut primary, mut hedge) = sample_basis_books(base_ms);
     let sq_cfg = EntropyLighterConfig {
         require_reference_oracle_for_entry: false,
-        slow_band_enabled: false,
-        entry_bp: 8.0,
+        slow_band_enabled: true,
+        kalman_basis: Some(KalmanBasisConfig::default()),
+        latency_budget: LatencyBudgetConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        entry_bp: 12.0,
         persist_ms: 500,
         ..Default::default()
     };
@@ -694,27 +709,7 @@ fn sequential_basis_and_sparse_depletion_zero_alloc_hotpath() {
     let mut seq =
         SequentialBasisEngine::with_basis_constraints(sq_cfg, sq_constraints, constraints, 1, 1)
             .expect("valid SequentialBasisEngine");
-
-    let base_ms: u64 = 1_774_272_600_000;
     let daily_loss = DailyLossGuard::open(None, 0.10, 500.0, utc_day_from_ms(base_ms)).unwrap();
-    let mut primary = NormalizedLegBook::from_l1(
-        base_ms,
-        base_ms,
-        Decimal::new(9995, 2),
-        Decimal::from(50),
-        Decimal::new(9997, 2),
-        Decimal::from(50),
-    )
-    .unwrap();
-    let mut hedge = NormalizedLegBook::from_l1(
-        base_ms,
-        base_ms,
-        Decimal::new(10000, 2),
-        Decimal::from(50),
-        Decimal::new(10002, 2),
-        Decimal::from(50),
-    )
-    .unwrap();
 
     // Exercise a depletion fill-then-refresh cycle during warmup so steady state starts clean.
     let mut dep = BookDepletionState::with_mode(BookDepletionMode::LegacyExactMatch);
@@ -725,47 +720,59 @@ fn sequential_basis_and_sparse_depletion_zero_alloc_hotpath() {
     dep.sync_frame(&refreshed, &hedge);
     assert!(dep.primary.is_clean() && dep.hedge.is_clean());
 
-    let _ = seq.on_books_with_context(
-        SequentialBooksInput {
-            now_ms: base_ms,
-            mono_ns: 1_000_000,
-            entropy_book: &primary,
-            lighter_book: &hedge,
-            daily_loss: &daily_loss,
-            reference_oracle_px: None,
-        },
-        BasisMarketContext::default(),
-    );
+    // Warm up SlowBandTracker (65 minutes) with positive-AR(1) triangle wave so OU + Leung-Li are live.
+    const TRI_WAVE: [i64; 12] = [0, 1, 2, 3, 2, 1, 0, -1, -2, -3, -2, -1];
+    for m in 0_u64..65 {
+        let now_ms = base_ms + m * 60_000;
+        let wave = Decimal::new(TRI_WAVE[(m as usize) % TRI_WAVE.len()], 2);
+        bump_l1(
+            &mut primary,
+            now_ms,
+            Decimal::new(9995, 2),
+            Decimal::new(9997, 2),
+        );
+        bump_l1(
+            &mut hedge,
+            now_ms,
+            Decimal::new(10000, 2) + wave,
+            Decimal::new(10002, 2) + wave,
+        );
+        let _ = seq.on_books_with_context(
+            SequentialBooksInput {
+                now_ms,
+                mono_ns: 1_000_000 + m * 60_000_000_000,
+                entropy_book: &primary,
+                lighter_book: &hedge,
+                daily_loss: &daily_loss,
+                reference_oracle_px: None,
+            },
+            basis_ctx(18.0 + (m % 5) as f64),
+        );
+    }
 
+    let steady_base_ms = base_ms + 65 * 60_000;
     let counter = ScopedThreadAllocCounter::enter();
     for step in 1_u64..=10_000 {
-        let now_ms = base_ms + step * 50;
-        let offset = Decimal::new((step % 5) as i64, 3);
-        primary.source_ms = now_ms;
-        primary.receipt_ms = now_ms;
-        primary.bid_px = Decimal::new(9995, 2) + offset;
-        primary.ask_px = Decimal::new(9997, 2) + offset;
-        primary.bids[0].0 = primary.bid_px;
-        primary.asks[0].0 = primary.ask_px;
-        hedge.source_ms = now_ms;
-        hedge.receipt_ms = now_ms;
-        hedge.bid_px = Decimal::new(10000, 2) + offset;
-        hedge.ask_px = Decimal::new(10002, 2) + offset;
-        hedge.bids[0].0 = hedge.bid_px;
-        hedge.asks[0].0 = hedge.ask_px;
+        let now_ms = steady_base_ms + step * 500;
+        bump_l1_pair(
+            &mut primary,
+            &mut hedge,
+            now_ms,
+            Decimal::new((step % 5) as i64, 3),
+        );
         dep.sync_frame(&primary, &hedge);
         let vis_p = dep.materialized_book_cow(PairedLeg::Primary, &primary, true);
         let vis_h = dep.materialized_book_cow(PairedLeg::Hedge, &hedge, true);
         let action = seq.on_books_with_context(
             SequentialBooksInput {
                 now_ms,
-                mono_ns: 1_000_000 + step * 50_000_000,
+                mono_ns: 4_000_000_000_000 + step * 500_000_000,
                 entropy_book: &vis_p,
                 lighter_book: &vis_h,
                 daily_loss: &daily_loss,
                 reference_oracle_px: None,
             },
-            BasisMarketContext::default(),
+            basis_ctx(16.0 + (step % 7) as f64),
         );
         black_box(action);
     }
@@ -773,6 +780,6 @@ fn sequential_basis_and_sparse_depletion_zero_alloc_hotpath() {
     drop(counter);
     assert_eq!(
         allocs, 0,
-        "expected 0 heap allocations in 10,000 SequentialBasisEngine + BookDepletionState steady-state ticks, got {allocs}"
+        "expected 0 heap allocations in 10,000 SequentialBasisEngine + SlowBand + LatencyBudget + Depletion ticks, got {allocs}"
     );
 }

@@ -625,38 +625,56 @@ impl LatencyBudgetConfig {
     }
 }
 
+const MAX_RTT_TRACKER_SAMPLES: usize = 1024;
+
 #[derive(Debug, Clone)]
-struct RollingRttTracker {
+pub(crate) struct RollingRttTracker {
     cap: usize,
     samples: VecDeque<f64>,
+    scratch: Vec<f64>,
+    cached_p95: Option<f64>,
 }
 
 impl RollingRttTracker {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.clamp(1, MAX_RTT_TRACKER_SAMPLES);
         Self {
-            cap: cap.max(1),
-            samples: VecDeque::with_capacity(cap.min(256)),
+            cap,
+            samples: VecDeque::with_capacity(cap),
+            scratch: vec![0.0_f64; cap],
+            cached_p95: None,
         }
     }
 
-    fn push(&mut self, rtt_ms: f64) {
-        if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+    fn disabled() -> Self {
+        Self {
+            cap: 0,
+            samples: VecDeque::new(),
+            scratch: Vec::new(),
+            cached_p95: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, rtt_ms: f64) {
+        if self.cap == 0 || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
             return;
         }
         if self.samples.len() == self.cap {
             self.samples.pop_front();
         }
         self.samples.push_back(rtt_ms);
+        let n = self.samples.len();
+        let (a, b) = self.samples.as_slices();
+        self.scratch[..a.len()].copy_from_slice(a);
+        self.scratch[a.len()..n].copy_from_slice(b);
+        let idx = ((n * 95).saturating_sub(1)) / 100;
+        let (_, &mut val, _) = self.scratch[..n].select_nth_unstable_by(idx, f64::total_cmp);
+        self.cached_p95 = Some(val);
     }
 
-    fn p95_ms(&self) -> Option<f64> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        let mut sorted: Vec<f64> = self.samples.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        let idx = ((sorted.len() * 95).saturating_sub(1)) / 100;
-        sorted.get(idx).copied()
+    #[inline]
+    pub(crate) fn p95_ms(&self) -> Option<f64> {
+        self.cached_p95
     }
 }
 
@@ -1140,7 +1158,11 @@ impl BasisCoreEngine {
     pub fn new(config: BasisCoreConfig, constraints: BasisLegConstraints) -> Result<Self> {
         config.validate()?;
         constraints.validate()?;
-        let rtt_cap = config.latency_budget.window_samples;
+        let rtt_tracker = if config.latency_budget.enabled {
+            RollingRttTracker::new(config.latency_budget.window_samples)
+        } else {
+            RollingRttTracker::disabled()
+        };
         let kalman = config
             .kalman_basis
             .map(KalmanBasisFilter::new)
@@ -1167,7 +1189,7 @@ impl BasisCoreEngine {
             kalman,
             last_kalman_snapshot: None,
             last_kalman_obs: None,
-            rtt_tracker: RollingRttTracker::new(rtt_cap),
+            rtt_tracker,
             hedge_mid_history: VecDeque::with_capacity(64),
             exit_reprice_slippage_bps: None,
             last_primary_bbo: None,

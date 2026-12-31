@@ -4,7 +4,7 @@
 use crate::strategy::kalman_basis::SessionRegime;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 /// Session bandwidth regime for slow-band mean reversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -241,27 +241,26 @@ struct MinuteSample {
 pub struct SlowBandTracker {
     cfg: SlowBandConfig,
     samples: VecDeque<MinuteSample>,
-    regime_abs_devs: BTreeMap<SlowBandRegime, VecDeque<f64>>,
+    scratch: Vec<f64>,
     midline_bps: f64,
     last_refresh_ms: Option<i64>,
     cached_ou: Option<OuParameters>,
     cached_leung_li: Option<LeungLiThresholds>,
-    cached_bandwidths: BTreeMap<SlowBandRegime, f64>,
+    cached_bandwidths: [f64; 3],
 }
 
 impl SlowBandTracker {
     pub fn new(cfg: SlowBandConfig) -> Self {
-        let mut cached_bandwidths = BTreeMap::new();
-        cached_bandwidths.insert(SlowBandRegime::UsRth, cfg.rth_fallback_band_bps);
-        cached_bandwidths.insert(
-            SlowBandRegime::AfterHours,
+        let cap = cfg.window_minutes.min(4_096);
+        let cached_bandwidths = [
+            cfg.rth_fallback_band_bps,
             cfg.after_hours_fallback_band_bps,
-        );
-        cached_bandwidths.insert(SlowBandRegime::Closed, cfg.closed_fallback_band_bps);
+            cfg.closed_fallback_band_bps,
+        ];
         Self {
             cfg,
-            samples: VecDeque::new(),
-            regime_abs_devs: BTreeMap::new(),
+            samples: VecDeque::with_capacity(cap),
+            scratch: Vec::with_capacity(cap),
             midline_bps: 0.0,
             last_refresh_ms: None,
             cached_ou: None,
@@ -278,11 +277,9 @@ impl SlowBandTracker {
         self.midline_bps
     }
 
+    #[inline]
     pub fn bandwidth_for(&self, regime: SlowBandRegime) -> f64 {
-        self.cached_bandwidths
-            .get(&regime)
-            .copied()
-            .unwrap_or_else(|| self.fallback_band(regime))
+        self.cached_bandwidths[regime as usize]
     }
 
     pub fn cached_ou(&self) -> Option<OuParameters> {
@@ -309,32 +306,26 @@ impl SlowBandTracker {
         }
         let minute_bucket = now_ms.div_euclid(60_000);
         let regime = SlowBandRegime::from(session_regime);
-        if let Some(last) = self.samples.back_mut() {
-            if minute_bucket == last.minute_bucket {
-                last.basis_bps = basis_bps;
-                last.regime = regime;
-            } else if minute_bucket > last.minute_bucket {
-                self.samples.push_back(MinuteSample {
-                    minute_bucket,
-                    basis_bps,
-                    regime,
-                });
-            }
-        } else {
-            self.samples.push_back(MinuteSample {
+        if self.cfg.window_minutes > 0 {
+            let sample = MinuteSample {
                 minute_bucket,
                 basis_bps,
                 regime,
-            });
-        }
-        while self.samples.len() > self.cfg.window_minutes {
-            self.samples.pop_front();
-        }
-        let abs_dev = (basis_bps - self.midline_bps).abs();
-        let dev_queue = self.regime_abs_devs.entry(regime).or_default();
-        dev_queue.push_back(abs_dev);
-        while dev_queue.len() > self.cfg.window_minutes {
-            dev_queue.pop_front();
+            };
+            if let Some(last) = self.samples.back_mut() {
+                if minute_bucket == last.minute_bucket {
+                    *last = sample;
+                } else if minute_bucket > last.minute_bucket {
+                    if self.samples.len() == self.cfg.window_minutes {
+                        self.samples.pop_front();
+                    }
+                    self.samples.push_back(sample);
+                }
+            } else {
+                self.samples.push_back(sample);
+            }
+        } else {
+            self.samples.clear();
         }
 
         let should_refresh = match self.last_refresh_ms {
@@ -347,14 +338,16 @@ impl SlowBandTracker {
     }
 
     /// Force an immediate refresh of the rolling median midline, regime bandwidths,
-    /// OU parameters, and Leung-Li joint solver.
+    /// OU parameters, and Leung-Li joint solver without per-refresh heap churn.
     pub fn refresh_models(&mut self, now_ms: i64) {
         self.last_refresh_ms = Some(now_ms);
         if self.samples.is_empty() {
             return;
         }
-        let mut vals: Vec<f64> = self.samples.iter().map(|s| s.basis_bps).collect();
-        let candidate_mid = median_in_place(&mut vals);
+        self.scratch.clear();
+        self.scratch
+            .extend(self.samples.iter().map(|s| s.basis_bps));
+        let candidate_mid = median_in_place(&mut self.scratch);
         if (candidate_mid - self.midline_bps).abs() >= self.cfg.midline_deadband_bps
             || self.samples.len() <= 1
         {
@@ -366,24 +359,26 @@ impl SlowBandTracker {
             SlowBandRegime::AfterHours,
             SlowBandRegime::Closed,
         ] {
-            let empirical = self
-                .samples
-                .iter()
-                .filter(|s| s.regime == regime)
-                .map(|s| (s.basis_bps - self.midline_bps).abs())
-                .collect::<Vec<_>>();
-            let band = if empirical.len() >= self.cfg.min_regime_samples {
-                let mut sorted = empirical;
-                quantile_in_place(&mut sorted, self.cfg.regime_bandwidth_quantile)
+            self.scratch.clear();
+            self.scratch.extend(
+                self.samples
+                    .iter()
+                    .filter(|s| s.regime == regime)
+                    .map(|s| (s.basis_bps - self.midline_bps).abs()),
+            );
+            let band = if self.scratch.len() >= self.cfg.min_regime_samples {
+                quantile_in_place(&mut self.scratch, self.cfg.regime_bandwidth_quantile)
                     .max(self.cfg.midline_deadband_bps)
             } else {
                 self.fallback_band(regime)
             };
-            self.cached_bandwidths.insert(regime, band);
+            self.cached_bandwidths[regime as usize] = band;
         }
 
-        let series: Vec<f64> = self.samples.iter().map(|s| s.basis_bps).collect();
-        self.cached_ou = estimate_ou_ar1(&series);
+        self.scratch.clear();
+        self.scratch
+            .extend(self.samples.iter().map(|s| s.basis_bps));
+        self.cached_ou = estimate_ou_ar1(&self.scratch);
         self.cached_leung_li = self.cached_ou.and_then(|ou| {
             if ou.kappa_per_min > 0.0 && ou.sigma_eq_bps > 0.0 {
                 let sigma_ou = ou.sigma_eq_bps * (2.0 * ou.kappa_per_min).sqrt();
@@ -399,6 +394,88 @@ impl SlowBandTracker {
         });
     }
 
+    #[inline]
+    fn evaluate_core(
+        &self,
+        now_ms: i64,
+        current_basis_bps: f64,
+        session_regime: SessionRegime,
+        corp_action: Option<&CorporateActionGuard>,
+        mtm_stop: Option<&MtmEquityStopLoss>,
+    ) -> (SlowBandRegime, f64, Option<f64>, bool, bool, &'static str) {
+        let regime = SlowBandRegime::from(session_regime);
+        let bandwidth_bps = self.bandwidth_for(regime);
+        let s_score = self.cached_ou.and_then(|ou| {
+            (ou.sigma_eq_bps > 1e-6)
+                .then_some((current_basis_bps - self.midline_bps) / ou.sigma_eq_bps)
+        });
+        let (allows_open, force_flat, code) = if mtm_stop.is_some_and(|s| s.breached) {
+            (false, true, "mtm_equity_stop_loss")
+        } else if let Some(guard) = corp_action
+            && guard.force_flat(now_ms)
+        {
+            (false, true, "corporate_action_force_flat")
+        } else if let Some(guard) = corp_action
+            && !guard.allows_open(now_ms)
+        {
+            (false, false, "corporate_action_open_halted")
+        } else if self.samples.len() < self.cfg.min_samples {
+            (false, false, "slow_band_warmup_exit_only")
+        } else if let Some(ou) = self.cached_ou {
+            if ou.kappa_per_min < self.cfg.min_kappa_per_min
+                || ou.half_life_minutes > self.cfg.max_half_life_minutes
+            {
+                (false, false, "ou_kappa_too_slow")
+            } else {
+                let abs_s = s_score.map(f64::abs).unwrap_or(0.0);
+                let dev = (current_basis_bps - self.midline_bps).abs();
+                let entry_band = self
+                    .cached_leung_li
+                    .map(|ll| bandwidth_bps.max(ll.entry_offset_bps))
+                    .unwrap_or(bandwidth_bps);
+                let ok = abs_s >= self.cfg.s_score_entry_min && dev >= entry_band;
+                let reason = if ok {
+                    "slow_band_entry_ready"
+                } else if abs_s < self.cfg.s_score_entry_min {
+                    "ou_s_score_below_entry"
+                } else {
+                    "within_regime_bandwidth"
+                };
+                (ok, false, reason)
+            }
+        } else {
+            (false, false, "ou_not_stationary")
+        };
+        (
+            regime,
+            bandwidth_bps,
+            s_score,
+            allows_open,
+            force_flat,
+            code,
+        )
+    }
+
+    /// Zero-allocation hot-path entry gate matching [`Self::evaluate`]'s `allows_open` bit-for-bit.
+    #[inline]
+    pub fn allows_open_fast(
+        &self,
+        now_ms: i64,
+        current_basis_bps: f64,
+        session_regime: SessionRegime,
+        corp_action: Option<&CorporateActionGuard>,
+        mtm_stop: Option<&MtmEquityStopLoss>,
+    ) -> bool {
+        self.evaluate_core(
+            now_ms,
+            current_basis_bps,
+            session_regime,
+            corp_action,
+            mtm_stop,
+        )
+        .3
+    }
+
     /// Evaluate slow-band mean reversion gating at `now_ms`.
     pub fn evaluate(
         &self,
@@ -408,136 +485,33 @@ impl SlowBandTracker {
         corp_action: Option<&CorporateActionGuard>,
         mtm_stop: Option<&MtmEquityStopLoss>,
     ) -> SlowBandDecision {
-        let regime = SlowBandRegime::from(session_regime);
-        let bandwidth_bps = self.bandwidth_for(regime);
-        let s_score = self.cached_ou.and_then(|ou| {
-            (ou.sigma_eq_bps > 1e-6)
-                .then_some((current_basis_bps - self.midline_bps) / ou.sigma_eq_bps)
-        });
-
-        if let Some(stop) = mtm_stop
-            && stop.breached
-        {
-            return SlowBandDecision {
-                sample_count: self.samples.len(),
-                midline_bps: self.midline_bps,
-                regime,
-                bandwidth_bps,
-                s_score,
-                ou: self.cached_ou,
-                leung_li: self.cached_leung_li,
-                allows_open: false,
-                force_flat: true,
-                reason: stop
-                    .breach_reason
-                    .clone()
-                    .unwrap_or_else(|| "mtm_equity_stop_loss".to_string()),
-            };
-        }
-
-        if let Some(guard) = corp_action {
-            if guard.force_flat(now_ms) {
-                return SlowBandDecision {
-                    sample_count: self.samples.len(),
-                    midline_bps: self.midline_bps,
-                    regime,
-                    bandwidth_bps,
-                    s_score,
-                    ou: self.cached_ou,
-                    leung_li: self.cached_leung_li,
-                    allows_open: false,
-                    force_flat: true,
-                    reason: format!("corporate_action_force_flat:{}", guard.symbol),
-                };
+        let (regime, bandwidth_bps, s_score, allows_open, force_flat, code) = self.evaluate_core(
+            now_ms,
+            current_basis_bps,
+            session_regime,
+            corp_action,
+            mtm_stop,
+        );
+        let reason = match code {
+            "mtm_equity_stop_loss" => mtm_stop
+                .and_then(|s| s.breach_reason.clone())
+                .unwrap_or_else(|| code.to_owned()),
+            "corporate_action_force_flat" | "corporate_action_open_halted" => {
+                corp_action.map_or_else(|| code.to_owned(), |g| format!("{code}:{}", g.symbol))
             }
-            if !guard.allows_open(now_ms) {
-                return SlowBandDecision {
-                    sample_count: self.samples.len(),
-                    midline_bps: self.midline_bps,
-                    regime,
-                    bandwidth_bps,
-                    s_score,
-                    ou: self.cached_ou,
-                    leung_li: self.cached_leung_li,
-                    allows_open: false,
-                    force_flat: false,
-                    reason: format!("corporate_action_open_halted:{}", guard.symbol),
-                };
-            }
-        }
-
-        if self.samples.len() < self.cfg.min_samples {
-            return SlowBandDecision {
-                sample_count: self.samples.len(),
-                midline_bps: self.midline_bps,
-                regime,
-                bandwidth_bps,
-                s_score,
-                ou: self.cached_ou,
-                leung_li: self.cached_leung_li,
-                allows_open: false,
-                force_flat: false,
-                reason: "slow_band_warmup_exit_only".to_string(),
-            };
-        }
-
-        let Some(ou) = self.cached_ou else {
-            return SlowBandDecision {
-                sample_count: self.samples.len(),
-                midline_bps: self.midline_bps,
-                regime,
-                bandwidth_bps,
-                s_score,
-                ou: None,
-                leung_li: self.cached_leung_li,
-                allows_open: false,
-                force_flat: false,
-                reason: "ou_not_stationary".to_string(),
-            };
+            _ => code.to_owned(),
         };
-        if ou.kappa_per_min < self.cfg.min_kappa_per_min
-            || ou.half_life_minutes > self.cfg.max_half_life_minutes
-        {
-            return SlowBandDecision {
-                sample_count: self.samples.len(),
-                midline_bps: self.midline_bps,
-                regime,
-                bandwidth_bps,
-                s_score,
-                ou: Some(ou),
-                leung_li: self.cached_leung_li,
-                allows_open: false,
-                force_flat: false,
-                reason: "ou_kappa_too_slow".to_string(),
-            };
-        }
-
-        let abs_s = s_score.map(f64::abs).unwrap_or(0.0);
-        let dev = (current_basis_bps - self.midline_bps).abs();
-        let entry_band = self
-            .cached_leung_li
-            .map(|ll| bandwidth_bps.max(ll.entry_offset_bps))
-            .unwrap_or(bandwidth_bps);
-        let allows_open = abs_s >= self.cfg.s_score_entry_min && dev >= entry_band;
-        let reason = if allows_open {
-            "slow_band_entry_ready"
-        } else if abs_s < self.cfg.s_score_entry_min {
-            "ou_s_score_below_entry"
-        } else {
-            "within_regime_bandwidth"
-        };
-
         SlowBandDecision {
             sample_count: self.samples.len(),
             midline_bps: self.midline_bps,
             regime,
             bandwidth_bps,
             s_score,
-            ou: Some(ou),
+            ou: self.cached_ou,
             leung_li: self.cached_leung_li,
             allows_open,
-            force_flat: false,
-            reason: reason.to_string(),
+            force_flat,
+            reason,
         }
     }
 }
@@ -705,17 +679,28 @@ fn median_in_place(values: &mut [f64]) -> f64 {
     quantile_in_place(values, 0.5)
 }
 
-fn quantile_in_place(values: &mut [f64], q: f64) -> f64 {
+pub(crate) fn quantile_in_place(values: &mut [f64], q: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.total_cmp(b));
+    if q.is_nan() {
+        return f64::NAN;
+    }
     let clamped = q.clamp(0.0, 1.0);
     let idx = clamped * (values.len() - 1) as f64;
     let lo = idx.floor() as usize;
     let hi = idx.ceil() as usize;
+    let (_, &mut lo_val, right) = values.select_nth_unstable_by(lo, f64::total_cmp);
+    if hi == lo {
+        return lo_val;
+    }
+    let hi_val = right
+        .iter()
+        .copied()
+        .min_by(f64::total_cmp)
+        .unwrap_or(lo_val);
     let frac = idx - lo as f64;
-    values[lo] * (1.0 - frac) + values[hi] * frac
+    lo_val * (1.0 - frac) + hi_val * frac
 }
 
 #[cfg(test)]

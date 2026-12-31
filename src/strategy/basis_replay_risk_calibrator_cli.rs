@@ -2,8 +2,9 @@
 //! (`Milestone 28A`). Strictly offline, fail-closed against sealed holdouts
 //! (`W22`, `W28`, `W41–W46`) across cohort labels, manifests, and `--json-out` artifact paths.
 
-use super::super::ablation::guard::{
-    validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
+use super::super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
+use super::super::io::{
+    take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact,
 };
 use super::super::*;
 use super::{
@@ -18,53 +19,6 @@ struct CalibrateCliArgs {
     manifest: PathBuf,
     json_out: Option<PathBuf>,
     config: BasisPortfolioRiskCalibrationConfig,
-}
-
-fn parse_flag_value<'a>(
-    args: &'a [String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<Option<&'a str>> {
-    let arg = args[*idx].as_str();
-    if let Some(raw) = arg.strip_prefix(&format!("{flag}=")) {
-        *idx += 1;
-        return Ok(Some(raw));
-    }
-    if arg == flag {
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a value; {CALIBRATE_CLI_USAGE}"))?;
-        *idx += 2;
-        return Ok(Some(raw.as_str()));
-    }
-    Ok(None)
-}
-
-fn parse_f64_flag(slot: &mut Option<f64>, raw: &str, flag: &str) -> Result<()> {
-    ensure!(slot.is_none(), "duplicate {flag} flag");
-    let v: f64 = raw
-        .parse()
-        .with_context(|| format!("invalid {flag} value '{raw}'; {CALIBRATE_CLI_USAGE}"))?;
-    *slot = Some(v);
-    Ok(())
-}
-
-fn parse_u64_flag(slot: &mut Option<u64>, raw: &str, flag: &str) -> Result<()> {
-    ensure!(slot.is_none(), "duplicate {flag} flag");
-    let v: u64 = raw
-        .parse()
-        .with_context(|| format!("invalid {flag} value '{raw}'; {CALIBRATE_CLI_USAGE}"))?;
-    *slot = Some(v);
-    Ok(())
-}
-
-fn parse_usize_flag(slot: &mut Option<usize>, raw: &str, flag: &str) -> Result<()> {
-    ensure!(slot.is_none(), "duplicate {flag} flag");
-    let v: usize = raw
-        .parse()
-        .with_context(|| format!("invalid {flag} value '{raw}'; {CALIBRATE_CLI_USAGE}"))?;
-    *slot = Some(v);
-    Ok(())
 }
 
 fn parse_calibrate_cli_args(args: &[String]) -> Result<CalibrateCliArgs> {
@@ -83,45 +37,98 @@ fn parse_calibrate_cli_args(args: &[String]) -> Result<CalibrateCliArgs> {
     let mut idx = 0;
 
     while idx < args.len() {
-        if let Some(raw) = parse_flag_value(args, &mut idx, "--cohort")? {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            cohort = Some(raw.to_owned());
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--total-cap-usd")? {
-            parse_f64_flag(&mut total_cap_usd, raw, "--total-cap-usd")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--min-symbol-cap-usd")? {
-            parse_f64_flag(&mut min_symbol_cap_usd, raw, "--min-symbol-cap-usd")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--max-symbol-cap-usd")? {
-            parse_f64_flag(&mut max_symbol_cap_usd, raw, "--max-symbol-cap-usd")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--clip-fraction")? {
-            parse_f64_flag(&mut clip_fraction, raw, "--clip-fraction")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--stress-rho-floor")? {
-            parse_f64_flag(&mut stress_rho_floor, raw, "--stress-rho-floor")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--bucket-ms")? {
-            parse_u64_flag(&mut bucket_ms, raw, "--bucket-ms")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--min-samples")? {
-            parse_usize_flag(&mut min_samples, raw, "--min-samples")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--min-sigma-bps")? {
-            parse_f64_flag(&mut min_sigma_bps, raw, "--min-sigma-bps")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--calibration-end-ms")? {
-            parse_u64_flag(&mut calibration_end_ms, raw, "--calibration-end-ms")?;
-        } else if let Some(raw) = parse_flag_value(args, &mut idx, "--json-out")? {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-        } else {
-            let arg = args[idx].as_str();
-            if arg.starts_with('-') {
-                anyhow::bail!(
-                    "unknown basis-portfolio-calibrate-risk flag '{arg}'; {CALIBRATE_CLI_USAGE}"
-                );
-            }
-            ensure!(
-                manifest.is_none(),
-                "unexpected extra positional argument '{arg}'; {CALIBRATE_CLI_USAGE}"
-            );
-            manifest = Some(PathBuf::from(arg));
-            idx += 1;
+        if take_opt_string_flag(
+            &mut cohort,
+            "--cohort",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+            false,
+        )? || take_opt_parsed_flag(
+            &mut total_cap_usd,
+            "--total-cap-usd",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut min_symbol_cap_usd,
+            "--min-symbol-cap-usd",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut max_symbol_cap_usd,
+            "--max-symbol-cap-usd",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut clip_fraction,
+            "--clip-fraction",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut stress_rho_floor,
+            "--stress-rho-floor",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut bucket_ms,
+            "--bucket-ms",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut min_samples,
+            "--min-samples",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut min_sigma_bps,
+            "--min-sigma-bps",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut calibration_end_ms,
+            "--calibration-end-ms",
+            "a value",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            CALIBRATE_CLI_USAGE,
+        )? {
+            continue;
         }
+        let arg = args[idx].as_str();
+        if arg.starts_with('-') {
+            anyhow::bail!(
+                "unknown basis-portfolio-calibrate-risk flag '{arg}'; {CALIBRATE_CLI_USAGE}"
+            );
+        }
+        ensure!(
+            manifest.is_none(),
+            "unexpected extra positional argument '{arg}'; {CALIBRATE_CLI_USAGE}"
+        );
+        manifest = Some(PathBuf::from(arg));
+        idx += 1;
     }
 
     let defaults = BasisPortfolioRiskCalibrationConfig::default();
@@ -171,9 +178,7 @@ pub fn run_portfolio_calibrate_risk_cli_args(args: &[String]) -> Result<serde_js
     )?;
     let out_json = serde_json::to_value(&report)?;
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&out_json)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &out_json, "json_out")?;
     }
     Ok(out_json)
 }

@@ -2,8 +2,8 @@
 //! (`Milestone 34B`). Strictly offline, fail-closed on non-`RETAIN` dossiers (unless
 //! `--allow-non-retain`), tampered digests, symlinked files, and sealed holdout paths.
 
-use super::super::ablation::guard::write_artifact_file;
 use super::super::dossier::{load_and_verify_dossier_with_options, validate_optional_sha256_hex};
+use super::super::io::{take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact};
 use super::super::*;
 use super::export_verified_risk_cap_patch;
 
@@ -29,84 +29,39 @@ fn parse_export_risk_caps_cli_args(args: &[String]) -> Result<ExportRiskCapsCliA
     let mut idx = 0;
 
     while idx < args.len() {
+        if take_opt_string_flag(
+            &mut expected_dossier_sha256,
+            "--expected-dossier-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            EXPORT_RISK_CAPS_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut expected_inputs_sha256,
+            "--expected-inputs-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            EXPORT_RISK_CAPS_CLI_USAGE,
+            false,
+        )? || take_opt_path_flag(
+            &mut verify_spec_inputs,
+            "--verify-spec-inputs",
+            args,
+            &mut idx,
+            EXPORT_RISK_CAPS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut out,
+            "--out",
+            args,
+            &mut idx,
+            EXPORT_RISK_CAPS_CLI_USAGE,
+        )? {
+            continue;
+        }
         let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--expected-dossier-sha256=") {
-            ensure!(
-                expected_dossier_sha256.is_none(),
-                "duplicate --expected-dossier-sha256 flag"
-            );
-            expected_dossier_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-dossier-sha256" {
-            ensure!(
-                expected_dossier_sha256.is_none(),
-                "duplicate --expected-dossier-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-dossier-sha256 requires a hex64 digest; {EXPORT_RISK_CAPS_CLI_USAGE}"
-                )
-            })?;
-            expected_dossier_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--expected-inputs-sha256=") {
-            ensure!(
-                expected_inputs_sha256.is_none(),
-                "duplicate --expected-inputs-sha256 flag"
-            );
-            expected_inputs_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-inputs-sha256" {
-            ensure!(
-                expected_inputs_sha256.is_none(),
-                "duplicate --expected-inputs-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-inputs-sha256 requires a hex64 digest; {EXPORT_RISK_CAPS_CLI_USAGE}"
-                )
-            })?;
-            expected_inputs_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--verify-spec-inputs=") {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--verify-spec-inputs" {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--verify-spec-inputs requires a path; {EXPORT_RISK_CAPS_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--out=") {
-            ensure!(out.is_none(), "duplicate --out flag");
-            ensure!(!raw.trim().is_empty(), "--out path cannot be empty");
-            out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--out" {
-            ensure!(out.is_none(), "duplicate --out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--out requires a path; {EXPORT_RISK_CAPS_CLI_USAGE}"))?;
-            ensure!(!raw.trim().is_empty(), "--out path cannot be empty");
-            out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if arg == "--allow-non-retain" {
+        if arg == "--allow-non-retain" {
             allow_non_retain = true;
             idx += 1;
         } else if arg.starts_with('-') {
@@ -161,9 +116,7 @@ pub fn run_portfolio_export_risk_caps_cli_args(args: &[String]) -> Result<serde_
         export_verified_risk_cap_patch(&dossier, spec_inputs_reverified, parsed.allow_non_retain)?;
     let out_json = serde_json::to_value(&patch)?;
     if let Some(out_path) = &parsed.out {
-        let mut pretty = serde_json::to_string_pretty(&patch)?;
-        pretty.push('\n');
-        write_artifact_file(out_path, &pretty, "out")?;
+        write_pretty_json_artifact(out_path, &patch, "out")?;
     }
     Ok(out_json)
 }

@@ -2525,8 +2525,7 @@ impl SequentialBasisEngine {
             self.slow_band.observe(now_i64, raw_mid_basis_bps, regime);
             let corp = self.corp_action.as_ref();
             self.slow_band
-                .evaluate(now_i64, raw_mid_basis_bps, regime, corp, None)
-                .allows_open
+                .allows_open_fast(now_i64, raw_mid_basis_bps, regime, corp, None)
         };
         let mut open_block_reason: Option<&'static str> = None;
         if let RuntimeEntropyMarketStatus::ReduceOnly { .. } = &self.entropy_policy {

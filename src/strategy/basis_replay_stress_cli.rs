@@ -10,6 +10,7 @@ use super::super::ablation::guard::{
 use super::super::elasticity::{
     StressElasticityPolicy, summary_markdown as elasticity_summary_markdown,
 };
+use super::super::io::{take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact};
 use super::super::promotion::WalkForwardPromotionOverrides;
 use super::super::*;
 use super::{WalkForwardStressReport, run_walkforward_stress_from_spec_file_with_elasticity};
@@ -107,55 +108,33 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
     let mut idx = 0;
 
     while idx < args.len() {
-        let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--cohort=") {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            cohort = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--cohort" {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--cohort requires a label; {STRESS_CLI_USAGE}"))?;
-            cohort = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--markdown-out=") {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--markdown-out" {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--markdown-out requires a path; {STRESS_CLI_USAGE}"))?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--json-out=") {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--json-out" {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--json-out requires a path; {STRESS_CLI_USAGE}"))?;
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, STRESS_CLI_USAGE)?
+        if take_opt_string_flag(
+            &mut cohort,
+            "--cohort",
+            "a label",
+            args,
+            &mut idx,
+            STRESS_CLI_USAGE,
+            false,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            STRESS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            STRESS_CLI_USAGE,
+        )? || promotion_overrides.try_parse_cli_arg(args, &mut idx, STRESS_CLI_USAGE)?
             || elasticity_overrides.try_parse_cli_arg(args, &mut idx, STRESS_CLI_USAGE)?
         {
-            // Consumed shared promotion-gate or stress-elasticity override flag.
-        } else if arg == "--strict-parity" {
+            continue;
+        }
+        let arg = args[idx].as_str();
+        if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
         } else if arg == "--require-survival" {
@@ -247,9 +226,7 @@ pub fn run_portfolio_stress_cli_args(args: &[String]) -> Result<serde_json::Valu
         effective_mcum_trials(env_trials, max_min_trials),
     );
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&out_json)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &out_json, "json_out")?;
     }
     if let Some(md_path) = &parsed.markdown_out {
         let md = format!(

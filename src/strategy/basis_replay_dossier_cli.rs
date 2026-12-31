@@ -8,6 +8,7 @@ use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
 use super::super::elasticity::StressElasticityPolicy;
+use super::super::io::{take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact};
 use super::super::promotion::{PromotionVerdict, WalkForwardPromotionOverrides};
 use super::super::stress::WalkForwardStressSpec;
 use super::super::*;
@@ -51,55 +52,33 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
     let mut idx = 0;
 
     while idx < args.len() {
-        let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--cohort=") {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            cohort = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--cohort" {
-            ensure!(cohort.is_none(), "duplicate --cohort flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--cohort requires a label; {DOSSIER_CLI_USAGE}"))?;
-            cohort = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--markdown-out=") {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--markdown-out" {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--markdown-out requires a path; {DOSSIER_CLI_USAGE}"))?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--json-out=") {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--json-out" {
-            ensure!(json_out.is_none(), "duplicate --json-out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--json-out requires a path; {DOSSIER_CLI_USAGE}"))?;
-            ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
-            json_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, DOSSIER_CLI_USAGE)?
+        if take_opt_string_flag(
+            &mut cohort,
+            "--cohort",
+            "a label",
+            args,
+            &mut idx,
+            DOSSIER_CLI_USAGE,
+            false,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            DOSSIER_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            DOSSIER_CLI_USAGE,
+        )? || promotion_overrides.try_parse_cli_arg(args, &mut idx, DOSSIER_CLI_USAGE)?
             || elasticity_overrides.try_parse_cli_arg(args, &mut idx, DOSSIER_CLI_USAGE)?
         {
-            // Consumed shared promotion-gate or stress-elasticity override flag.
-        } else if arg == "--strict-parity" {
+            continue;
+        }
+        let arg = args[idx].as_str();
+        if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
         } else if arg == "--require-retain" {
@@ -185,9 +164,7 @@ pub fn run_portfolio_dossier_cli_args(args: &[String]) -> Result<serde_json::Val
 
     let out_json = serde_json::to_value(&dossier)?;
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&dossier)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &dossier, "json_out")?;
     }
     if let Some(md_path) = &parsed.markdown_out {
         let md = format!(
@@ -218,71 +195,33 @@ fn parse_verify_dossier_cli_args(args: &[String]) -> Result<VerifyDossierCliArgs
     let mut idx = 0;
 
     while idx < args.len() {
+        if take_opt_string_flag(
+            &mut expected_dossier_sha256,
+            "--expected-dossier-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            VERIFY_DOSSIER_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut expected_inputs_sha256,
+            "--expected-inputs-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            VERIFY_DOSSIER_CLI_USAGE,
+            false,
+        )? || take_opt_path_flag(
+            &mut verify_spec_inputs,
+            "--verify-spec-inputs",
+            args,
+            &mut idx,
+            VERIFY_DOSSIER_CLI_USAGE,
+        )? {
+            continue;
+        }
         let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--expected-dossier-sha256=") {
-            ensure!(
-                expected_dossier_sha256.is_none(),
-                "duplicate --expected-dossier-sha256 flag"
-            );
-            expected_dossier_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-dossier-sha256" {
-            ensure!(
-                expected_dossier_sha256.is_none(),
-                "duplicate --expected-dossier-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-dossier-sha256 requires a hex64 digest; {VERIFY_DOSSIER_CLI_USAGE}"
-                )
-            })?;
-            expected_dossier_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--expected-inputs-sha256=") {
-            ensure!(
-                expected_inputs_sha256.is_none(),
-                "duplicate --expected-inputs-sha256 flag"
-            );
-            expected_inputs_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-inputs-sha256" {
-            ensure!(
-                expected_inputs_sha256.is_none(),
-                "duplicate --expected-inputs-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-inputs-sha256 requires a hex64 digest; {VERIFY_DOSSIER_CLI_USAGE}"
-                )
-            })?;
-            expected_inputs_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--verify-spec-inputs=") {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--verify-spec-inputs" {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--verify-spec-inputs requires a path; {VERIFY_DOSSIER_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if arg == "--require-retain" {
+        if arg == "--require-retain" {
             require_retain = true;
             idx += 1;
         } else if arg.starts_with('-') {
