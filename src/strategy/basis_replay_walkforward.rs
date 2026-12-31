@@ -16,7 +16,8 @@ use super::ablation::{
     default_m19_m26_ablation_arms, run_ablation_matrix_from_manifest_file,
 };
 use super::promotion::{
-    WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
+    WalkForwardPromotionAudit, WalkForwardPromotionOverrides, WalkForwardPromotionPolicy,
+    evaluate_walkforward_promotion,
 };
 use super::risk_calibrator::{
     BasisPortfolioRiskCalibrationConfig, BasisPortfolioRiskCalibrationReport,
@@ -32,7 +33,6 @@ use crate::strategy::portfolio_risk_apply::{
 };
 pub use cli::run_portfolio_walkforward_cli_args;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
 fn default_true() -> bool {
     true
@@ -191,93 +191,7 @@ pub struct WalkForwardReport {
     pub windows: Vec<WalkForwardWindowReport>,
 }
 
-impl WalkForwardReport {
-    /// Render a compact Markdown report containing both the per-window causal calibration audit
-    /// and the cross-window aggregated arm scorecard.
-    #[must_use]
-    pub fn summary_markdown(&self) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "## Per-Window Causal Calibration Audit\n");
-        let _ = writeln!(
-            out,
-            "| Window | Syms | CalibEnd(ms) | AlphaPSD | StressX | Tightened | Reduc(%) | Parity |"
-        );
-        let _ = writeln!(
-            out,
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
-        );
-        for w in &self.windows {
-            let bind = &w.risk_cap_binding;
-            let reduc_pct = if bind.static_sum_max_notional_usd > 0.0 {
-                ((1.0 - bind.effective_sum_max_notional_usd / bind.static_sum_max_notional_usd)
-                    * 100.0)
-                    .clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            let _ = writeln!(
-                out,
-                "| `{}` | {} | {} | {:.4} | {:.2}x | {}/{} | {:.1}% | {} |",
-                w.window_label,
-                w.calibration.symbol_count,
-                w.calibration.calibration_end_ms,
-                w.calibration.psd_shrinkage_alpha,
-                w.calibration.plan.vol_stress_multiplier,
-                bind.tightened_notional_symbols,
-                bind.total_symbols,
-                reduc_pct,
-                if w.ablation.all_parity_passed && w.ablation.all_conservation_passed {
-                    "PASS"
-                } else {
-                    "FAIL"
-                },
-            );
-        }
-        let _ = writeln!(out, "\n## Cross-Window Walk-Forward Arm Scorecard\n");
-        let _ = writeln!(
-            out,
-            "| Arm | Win+/N | CumEq(\\$) | dCumEq(\\$) | StitchDD(\\$) | WorstDD(\\$) | WorstWin(\\$) | AggBE(bp) | Orph | t-Stat | Parity |"
-        );
-        let _ = writeln!(
-            out,
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
-        );
-        for arm in &self.arms {
-            let be_str = arm
-                .aggregate_breakeven_extra_bps
-                .map_or_else(|| "-".into(), |v| format!("{v:+.2}"));
-            let t_str = arm
-                .t_stat_window_equity
-                .map_or_else(|| "-".into(), |v| format!("{v:+.2}"));
-            let _ = writeln!(
-                out,
-                "| `{}` | {}/{} | {:+.4} | {:+.4} | {:.4} | {:.4} | {:+.4} | {} | {} | {} | {} |",
-                arm.name,
-                arm.positive_equity_windows,
-                arm.window_count,
-                arm.cumulative_terminal_equity_usd,
-                arm.delta_cumulative_equity_vs_baseline_usd,
-                arm.stitched_close_max_drawdown_usd,
-                arm.worst_window_drawdown_usd,
-                arm.worst_window_equity_usd,
-                be_str,
-                arm.total_single_leg_orphans,
-                t_str,
-                if arm.all_windows_parity_passed && arm.all_windows_conservation_passed {
-                    "PASS"
-                } else {
-                    "FAIL"
-                },
-            );
-        }
-        if let Some(promo) = &self.promotion_audit {
-            out.push_str(&promo.summary_markdown());
-        }
-        out
-    }
-}
-
-fn load_manifest_and_configs(
+pub(super) fn load_manifest_and_configs(
     cohort_label: &str,
     manifest_path: &Path,
 ) -> Result<(PortfolioReplayManifest, Vec<BasisReplayConfig>)> {
@@ -318,7 +232,7 @@ fn load_manifest_and_configs(
     Ok((manifest, configs))
 }
 
-fn compute_window_binding_summary(
+pub(super) fn compute_window_binding_summary(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     request: &crate::strategy::portfolio_risk::BasisPortfolioCapRequest,
@@ -343,7 +257,7 @@ fn compute_window_binding_summary(
     summarize_risk_cap_binding(&pre_cores, &post_cores)
 }
 
-fn build_window_ablation_arms(
+pub(super) fn build_window_ablation_arms(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     request: &crate::strategy::portfolio_risk::BasisPortfolioCapRequest,
@@ -560,13 +474,13 @@ pub(super) fn aggregate_arms_across_windows(
 }
 
 /// Execute a multi-window chronological causal walk-forward calibration & OOS dual-kernel
-/// ablation study from an unsealed on-disk [`WalkForwardSpec`] JSON file, optionally running
-/// the M30 multiple-testing DSR + paired bootstrap promotion audit.
-pub fn run_walkforward_from_spec_file_with_options(
+/// ablation study from an unsealed on-disk [`WalkForwardSpec`] JSON file, merging optional CLI
+/// promotion & PBO overrides cleanly onto `spec.promotion_policy`.
+pub fn run_walkforward_from_spec_file_with_promotion_overrides(
     cohort_label: &str,
     spec_path: &Path,
     include_pair_rotation_override: bool,
-    evaluate_promotion_override: bool,
+    promotion_overrides: WalkForwardPromotionOverrides,
     m_cum_trials_env: Option<u64>,
     tol: ParityTolerance,
 ) -> Result<(WalkForwardReport, Option<u64>)> {
@@ -583,6 +497,7 @@ pub fn run_walkforward_from_spec_file_with_options(
     let spec: WalkForwardSpec = serde_json::from_str(&raw_spec)
         .with_context(|| format!("parse WalkForwardSpec '{}'", spec_path.display()))?;
     spec.validate()?;
+    let effective_promotion_policy = promotion_overrides.resolve(spec.promotion_policy)?;
 
     struct PreloadedWindow {
         window_label: String,
@@ -758,10 +673,7 @@ pub fn run_walkforward_from_spec_file_with_options(
         windows: window_reports,
     };
     let effective_trials = effective_mcum_trials(m_cum_trials_env, max_min_m_cum_trials);
-    if let Some(policy) = spec
-        .promotion_policy
-        .or_else(|| evaluate_promotion_override.then(WalkForwardPromotionPolicy::default))
-    {
+    if let Some(policy) = effective_promotion_policy {
         report.promotion_audit = Some(evaluate_walkforward_promotion(
             &report,
             effective_trials,
@@ -770,6 +682,28 @@ pub fn run_walkforward_from_spec_file_with_options(
     }
 
     Ok((report, max_min_m_cum_trials))
+}
+
+/// Convenience wrapper preserving the 6-argument walk-forward entry point (`Milestone 30B`).
+pub fn run_walkforward_from_spec_file_with_options(
+    cohort_label: &str,
+    spec_path: &Path,
+    include_pair_rotation_override: bool,
+    evaluate_promotion_override: bool,
+    m_cum_trials_env: Option<u64>,
+    tol: ParityTolerance,
+) -> Result<(WalkForwardReport, Option<u64>)> {
+    run_walkforward_from_spec_file_with_promotion_overrides(
+        cohort_label,
+        spec_path,
+        include_pair_rotation_override,
+        WalkForwardPromotionOverrides {
+            evaluate_promotion: evaluate_promotion_override,
+            ..WalkForwardPromotionOverrides::default()
+        },
+        m_cum_trials_env,
+        tol,
+    )
 }
 
 /// Convenience wrapper preserving the 4-argument walk-forward entry point.

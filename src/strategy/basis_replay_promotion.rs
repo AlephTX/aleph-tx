@@ -5,6 +5,11 @@
 //! Strictly offline, zero external dependencies, zero I/O, zero `.unwrap()`/`.expect()`, and
 //! fail-closed on non-finite inputs, insufficient windows, parity breaches, or risk limit violations.
 
+use super::pbo::{
+    PboObjective, WalkForwardPboAudit, WalkForwardPboConfig, evaluate_walkforward_cscv_pbo,
+};
+use super::stats_math::{SplitMix64, quantile_sorted};
+pub use super::stats_math::{expected_max_sharpe_null, norm_cdf, norm_inv_cdf};
 use super::walkforward::{WalkForwardArmAggregate, WalkForwardReport};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -66,6 +71,53 @@ pub struct WalkForwardPromotionPolicy {
     /// effect. When `Some(s)`, uses `s.max(1 / sqrt(K - 1))`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_trial_sr_std: Option<f64>,
+    /// Optional Combinatorial Purged Cross-Validation (`CSCV / PBO`) upper bound in `(0, 1)`
+    /// (e.g., `0.50`). When `Some(limit)`, runs [`evaluate_walkforward_cscv_pbo`] and holds every
+    /// non-eliminated arm if PBO is unavailable or exceeds `limit` (`Milestone 31A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pbo: Option<f64>,
+    /// Optional symmetric boundary embargo radius for CSCV/PBO (see [`WalkForwardPboConfig`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbo_embargo_windows: Option<usize>,
+    /// Ranking metric for CSCV/PBO when `max_pbo` is enabled (default `WindowSharpe`).
+    #[serde(default, skip_serializing_if = "PboObjective::is_default")]
+    pub pbo_objective: PboObjective,
+}
+
+/// Optional CLI overrides merged onto a spec's `promotion_policy` without clobbering custom
+/// thresholds already configured in the spec.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WalkForwardPromotionOverrides {
+    pub evaluate_promotion: bool,
+    pub max_pbo: Option<f64>,
+    pub pbo_embargo_windows: Option<usize>,
+}
+
+impl WalkForwardPromotionOverrides {
+    /// Merge CLI overrides onto an optional spec policy and validate the resulting policy.
+    pub fn resolve(
+        self,
+        spec_policy: Option<WalkForwardPromotionPolicy>,
+    ) -> Result<Option<WalkForwardPromotionPolicy>> {
+        let mut effective = spec_policy;
+        if effective.is_none()
+            && (self.evaluate_promotion
+                || self.max_pbo.is_some()
+                || self.pbo_embargo_windows.is_some())
+        {
+            effective = Some(WalkForwardPromotionPolicy::default());
+        }
+        if let Some(p) = &mut effective {
+            if let Some(mp) = self.max_pbo {
+                p.max_pbo = Some(mp);
+            }
+            if let Some(emb) = self.pbo_embargo_windows {
+                p.pbo_embargo_windows = Some(emb);
+            }
+            p.validate()?;
+        }
+        Ok(effective)
+    }
 }
 
 impl Default for WalkForwardPromotionPolicy {
@@ -82,6 +134,9 @@ impl Default for WalkForwardPromotionPolicy {
             bootstrap_block_len: 2,
             bootstrap_seed: DEFAULT_BOOTSTRAP_SEED,
             historical_trial_sr_std: None,
+            max_pbo: None,
+            pbo_embargo_windows: None,
+            pbo_objective: PboObjective::WindowSharpe,
         }
     }
 }
@@ -128,6 +183,12 @@ impl WalkForwardPromotionPolicy {
                 "promotion_policy.historical_trial_sr_std must be finite and >= 0"
             );
         }
+        if let Some(mp) = self.max_pbo {
+            ensure!(
+                mp.is_finite() && mp > 0.0 && mp < 1.0,
+                "promotion_policy.max_pbo must be finite and in (0, 1)"
+            );
+        }
         Ok(())
     }
 }
@@ -163,6 +224,8 @@ pub struct WalkForwardPromotionAudit {
     pub recommended_overall_verdict: PromotionVerdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_retained_arm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbo_audit: Option<WalkForwardPboAudit>,
     pub arms: Vec<ArmPromotionAudit>,
 }
 
@@ -214,113 +277,11 @@ impl WalkForwardPromotionAudit {
                 notes,
             );
         }
+        if let Some(pbo) = &self.pbo_audit {
+            out.push_str(&pbo.summary_markdown());
+        }
         out
     }
-}
-
-/// Standard normal CDF `Phi(x)` via Abramowitz & Stegun 7.1.26 (`|err| < 1.5e-7`, strictly monotone).
-#[must_use]
-pub fn norm_cdf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return if x.is_sign_positive() { 1.0 } else { 0.0 };
-    }
-    if x <= -38.0 {
-        return 0.0;
-    }
-    if x >= 38.0 {
-        return 1.0;
-    }
-    let z = x.abs() / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let erfc_z = poly * (-z * z).exp();
-    let p = if x >= 0.0 {
-        1.0 - 0.5 * erfc_z
-    } else {
-        0.5 * erfc_z
-    };
-    p.clamp(0.0, 1.0)
-}
-
-/// High-precision standard normal inverse CDF `Phi^{-1}(p)` via Acklam's rational approximation
-/// (`|rel_err| < 1.15e-9` on `(0, 1)`). Returns `None` outside `(0, 1)` or on non-finite input.
-#[must_use]
-pub fn norm_inv_cdf(p: f64) -> Option<f64> {
-    if !p.is_finite() || p <= 0.0 || p >= 1.0 {
-        return None;
-    }
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e+01,
-        2.209_460_984_245_205e+02,
-        -2.759_285_104_469_687e+02,
-        1.383_577_518_672_69e+02,
-        -3.066_479_806_614_716e+01,
-        2.506_628_277_459_239e+00,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e+01,
-        1.615_858_368_580_409e+02,
-        -1.556_989_798_598_866e+02,
-        6.680_131_188_771_972e+01,
-        -1.328_068_155_288_572e+01,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-03,
-        -3.223_964_580_411_365e-01,
-        -2.400_758_277_161_838e+00,
-        -2.549_732_539_343_734e+00,
-        4.374_664_141_464_968e+00,
-        2.938_163_982_698_783e+00,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-03,
-        3.224_671_290_700_398e-01,
-        2.445_134_137_142_996e+00,
-        3.754_408_661_907_416e+00,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    let z = if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    z.is_finite().then_some(z)
-}
-
-/// Expected maximum Sharpe ratio under the zero-skill null over `n_trials` trials with cross-trial
-/// Sharpe standard deviation `sr_std` (Bailey & López de Prado 2014).
-#[must_use]
-pub fn expected_max_sharpe_null(n_trials: u64, sr_std: f64) -> Option<f64> {
-    if !sr_std.is_finite() || sr_std < 0.0 {
-        return None;
-    }
-    if n_trials <= 1 || sr_std == 0.0 {
-        return Some(0.0);
-    }
-    let n = n_trials as f64;
-    // Symmetry Phi^{-1}(1 - q) = -Phi^{-1}(q) avoids catastrophic cancellation near 1.0 for large N.
-    let z1 = -norm_inv_cdf(1.0 / n)?;
-    let z2 = -norm_inv_cdf(1.0 / (n * std::f64::consts::E))?;
-    let sr0 =
-        sr_std * ((1.0 - std::f64::consts::EULER_GAMMA) * z1 + std::f64::consts::EULER_GAMMA * z2);
-    sr0.is_finite().then_some(sr0.max(0.0))
 }
 
 struct WindowSeriesStats {
@@ -385,32 +346,6 @@ fn deflated_sharpe_prob(stats: &WindowSeriesStats, k: usize, sr0: f64) -> Option
     z.is_finite().then(|| norm_cdf(z))
 }
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
-fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
 fn collect_elimination_reasons(
     arm: &WalkForwardArmAggregate,
     policy: &WalkForwardPromotionPolicy,
@@ -457,7 +392,9 @@ fn opt_finite_close(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
-fn verify_report_aggregates(report: &WalkForwardReport) -> Result<Vec<WalkForwardArmAggregate>> {
+pub(super) fn verify_report_aggregates(
+    report: &WalkForwardReport,
+) -> Result<Vec<WalkForwardArmAggregate>> {
     ensure!(
         !report.windows.is_empty() && !report.arms.is_empty(),
         "promotion audit requires at least one walk-forward window and arm"
@@ -609,6 +546,16 @@ pub fn evaluate_walkforward_promotion(
     let baseline_integrity_ok = verified_arms[0].all_windows_parity_passed
         && verified_arms[0].all_windows_conservation_passed;
     let baseline_cum_eq = verified_arms[0].cumulative_terminal_equity_usd;
+    let pbo_audit = if policy.max_pbo.is_some() {
+        let pbo_cfg = WalkForwardPboConfig {
+            objective: policy.pbo_objective,
+            embargo_windows: policy.pbo_embargo_windows,
+            ..WalkForwardPboConfig::default()
+        };
+        evaluate_walkforward_cscv_pbo(report, &pbo_cfg)?
+    } else {
+        None
+    };
 
     // Deterministic paired circular block bootstrap across windows (identical draw indices per arm).
     let effective_block_len = policy.bootstrap_block_len.clamp(1, k);
@@ -709,6 +656,18 @@ pub fn evaluate_walkforward_promotion(
                     }
                 }
             }
+            if let Some(max_pbo) = policy.max_pbo {
+                match &pbo_audit {
+                    None => hold_reasons.push("pbo_unavailable".to_owned()),
+                    Some(pbo) if !pbo.pbo.is_finite() || pbo.pbo > max_pbo => {
+                        hold_reasons.push(format!(
+                            "pbo_above_threshold({:.3}>{:.3})",
+                            pbo.pbo, max_pbo
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
         }
 
         let verdict = if !elimination_reasons.is_empty() {
@@ -769,7 +728,8 @@ pub fn evaluate_walkforward_promotion(
         window_count: k,
         effective_block_len,
         recommended_overall_verdict,
-        best_retained_arm: best_retained.map(|(idx, _, _)| report.arms[idx].name.clone()),
+        best_retained_arm: best_retained.map(|(idx, _, _)| verified_arms[idx].name.clone()),
+        pbo_audit,
         arms: arm_audits,
     })
 }

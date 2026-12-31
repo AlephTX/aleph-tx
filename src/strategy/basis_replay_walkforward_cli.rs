@@ -6,10 +6,98 @@ use super::super::ablation::ParityTolerance;
 use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
+use super::super::promotion::WalkForwardPromotionOverrides;
 use super::super::*;
-use super::run_walkforward_from_spec_file_with_options;
+use super::{WalkForwardReport, run_walkforward_from_spec_file_with_promotion_overrides};
+use std::fmt::Write as _;
 
-const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] <WALKFORWARD_SPEC>";
+const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] <WALKFORWARD_SPEC>";
+
+impl WalkForwardReport {
+    /// Render a compact Markdown report containing both the per-window causal calibration audit
+    /// and the cross-window aggregated arm scorecard (plus optional promotion & PBO audit tables).
+    #[must_use]
+    pub fn summary_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "## Per-Window Causal Calibration Audit\n");
+        let _ = writeln!(
+            out,
+            "| Window | Syms | CalibEnd(ms) | AlphaPSD | StressX | Tightened | Reduc(%) | Parity |"
+        );
+        let _ = writeln!(
+            out,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+        );
+        for w in &self.windows {
+            let bind = &w.risk_cap_binding;
+            let reduc_pct = if bind.static_sum_max_notional_usd > 0.0 {
+                ((1.0 - bind.effective_sum_max_notional_usd / bind.static_sum_max_notional_usd)
+                    * 100.0)
+                    .clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {:.4} | {:.2}x | {}/{} | {:.1}% | {} |",
+                w.window_label,
+                w.calibration.symbol_count,
+                w.calibration.calibration_end_ms,
+                w.calibration.psd_shrinkage_alpha,
+                w.calibration.plan.vol_stress_multiplier,
+                bind.tightened_notional_symbols,
+                bind.total_symbols,
+                reduc_pct,
+                if w.ablation.all_parity_passed && w.ablation.all_conservation_passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+            );
+        }
+        let _ = writeln!(out, "\n## Cross-Window Walk-Forward Arm Scorecard\n");
+        let _ = writeln!(
+            out,
+            "| Arm | Win+/N | CumEq(\\$) | dCumEq(\\$) | StitchDD(\\$) | WorstDD(\\$) | WorstWin(\\$) | AggBE(bp) | Orph | t-Stat | Parity |"
+        );
+        let _ = writeln!(
+            out,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+        );
+        for arm in &self.arms {
+            let be_str = arm
+                .aggregate_breakeven_extra_bps
+                .map_or_else(|| "-".into(), |v| format!("{v:+.2}"));
+            let t_str = arm
+                .t_stat_window_equity
+                .map_or_else(|| "-".into(), |v| format!("{v:+.2}"));
+            let _ = writeln!(
+                out,
+                "| `{}` | {}/{} | {:+.4} | {:+.4} | {:.4} | {:.4} | {:+.4} | {} | {} | {} | {} |",
+                arm.name,
+                arm.positive_equity_windows,
+                arm.window_count,
+                arm.cumulative_terminal_equity_usd,
+                arm.delta_cumulative_equity_vs_baseline_usd,
+                arm.stitched_close_max_drawdown_usd,
+                arm.worst_window_drawdown_usd,
+                arm.worst_window_equity_usd,
+                be_str,
+                arm.total_single_leg_orphans,
+                t_str,
+                if arm.all_windows_parity_passed && arm.all_windows_conservation_passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+            );
+        }
+        if let Some(promo) = &self.promotion_audit {
+            out.push_str(&promo.summary_markdown());
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 struct WalkForwardCliArgs {
@@ -20,6 +108,8 @@ struct WalkForwardCliArgs {
     strict_parity: bool,
     include_pair_rotation: bool,
     evaluate_promotion: bool,
+    max_pbo: Option<f64>,
+    pbo_embargo: Option<usize>,
 }
 
 fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
@@ -30,6 +120,8 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
     let mut strict_parity = false;
     let mut include_pair_rotation = false;
     let mut evaluate_promotion = false;
+    let mut max_pbo: Option<f64> = None;
+    let mut pbo_embargo: Option<usize> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -77,6 +169,40 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
             ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
             json_out = Some(PathBuf::from(raw));
             idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-pbo=") {
+            ensure!(max_pbo.is_none(), "duplicate --max-pbo flag");
+            max_pbo = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-pbo '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-pbo" {
+            ensure!(max_pbo.is_none(), "duplicate --max-pbo flag");
+            let raw = args
+                .get(idx + 1)
+                .with_context(|| format!("--max-pbo requires a float; {WALKFORWARD_CLI_USAGE}"))?;
+            max_pbo = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-pbo '{raw}'"))?,
+            );
+            idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--pbo-embargo=") {
+            ensure!(pbo_embargo.is_none(), "duplicate --pbo-embargo flag");
+            pbo_embargo = Some(
+                raw.parse::<usize>()
+                    .with_context(|| format!("invalid --pbo-embargo '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--pbo-embargo" {
+            ensure!(pbo_embargo.is_none(), "duplicate --pbo-embargo flag");
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--pbo-embargo requires an integer; {WALKFORWARD_CLI_USAGE}")
+            })?;
+            pbo_embargo = Some(
+                raw.parse::<usize>()
+                    .with_context(|| format!("invalid --pbo-embargo '{raw}'"))?,
+            );
+            idx += 2;
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -111,12 +237,14 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
         strict_parity,
         include_pair_rotation,
         evaluate_promotion,
+        max_pbo,
+        pbo_embargo,
     })
 }
 
 /// Execute `cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>]
 /// [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion]
-/// <WALKFORWARD_SPEC>` and attach `ALEPH_MCUM_TRIALS`.
+/// [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] <WALKFORWARD_SPEC>` and attach `ALEPH_MCUM_TRIALS`.
 pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json::Value> {
     let parsed = parse_walkforward_cli_args(args)?;
     validate_unsealed_identifier("cohort_label", &parsed.cohort)?;
@@ -129,11 +257,15 @@ pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json:
     }
 
     let env_trials = read_mcum_trials_env();
-    let (report, max_min_trials) = run_walkforward_from_spec_file_with_options(
+    let (report, max_min_trials) = run_walkforward_from_spec_file_with_promotion_overrides(
         &parsed.cohort,
         &parsed.spec,
         parsed.include_pair_rotation,
-        parsed.evaluate_promotion,
+        WalkForwardPromotionOverrides {
+            evaluate_promotion: parsed.evaluate_promotion,
+            max_pbo: parsed.max_pbo,
+            pbo_embargo_windows: parsed.pbo_embargo,
+        },
         env_trials,
         ParityTolerance::default(),
     )?;

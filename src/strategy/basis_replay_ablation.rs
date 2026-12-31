@@ -248,7 +248,7 @@ pub fn append_risk_cap_plan_ablation_arms(
     });
 }
 
-fn ensure_dual_kernel_compatible(configs: &[BasisReplayConfig]) -> Result<()> {
+pub(super) fn ensure_dual_kernel_compatible(configs: &[BasisReplayConfig]) -> Result<()> {
     for (idx, cfg) in configs.iter().enumerate() {
         ensure!(
             cfg.execution_latency.execution_mode == ReplayExecutionMode::SequentialBounded,
@@ -334,67 +334,45 @@ pub fn run_ablation_matrix_from_frames(
     })
 }
 
-/// Run an offline multi-feature ablation & dual-kernel parity matrix directly from an unsealed
-/// on-disk [`PortfolioReplayManifest`] JSON file (rejects any sealed `W22`/`W28`/`W41–W46` path
-/// before reading tape data).
-pub fn run_ablation_matrix_from_manifest_file(
+/// Run an offline multi-feature ablation & dual-kernel parity matrix on an already-loaded,
+/// unsealed [`PortfolioReplayManifest`] and its in-memory [`BasisReplayConfig`] slices (used both
+/// by [`run_ablation_matrix_from_manifest_file`] and in-memory stress suites without mutating
+/// on-disk configs).
+pub(super) fn run_ablation_matrix_from_loaded_manifest(
     cohort_label: &str,
-    manifest_path: &Path,
+    base_manifest: &PortfolioReplayManifest,
+    base_dir: Option<&Path>,
+    base_configs: &[BasisReplayConfig],
     arms: &[AblationArmSpec],
     tol: ParityTolerance,
 ) -> Result<PortfolioAblationMatrixReport> {
     validate_unsealed_identifier("cohort_label", cohort_label)?;
-    validate_unsealed_path("manifest_path", manifest_path)?;
     tol.validate()?;
     ensure!(
         !arms.is_empty(),
         "ablation matrix requires at least one arm"
     );
-    ensure!(
-        manifest_path.is_file(),
-        "portfolio manifest '{}' does not exist or is not a file",
-        manifest_path.display()
-    );
-    let raw_manifest = fs::read_to_string(manifest_path)
-        .with_context(|| format!("read portfolio manifest '{}'", manifest_path.display()))?;
-    let base_manifest: PortfolioReplayManifest =
-        serde_json::from_str(&raw_manifest).with_context(|| {
-            format!(
-                "parse PortfolioReplayManifest '{}'",
-                manifest_path.display()
-            )
-        })?;
     base_manifest.validate()?;
-    let base_dir = manifest_path.parent();
-    validate_unsealed_manifest(cohort_label, &base_manifest, base_dir)?;
-
-    let mut base_configs = Vec::with_capacity(base_manifest.entries.len());
+    validate_unsealed_manifest(cohort_label, base_manifest, base_dir)?;
+    ensure!(
+        base_configs.len() == base_manifest.entries.len(),
+        "loaded base_configs len ({}) != manifest entries len ({})",
+        base_configs.len(),
+        base_manifest.entries.len()
+    );
     let mut resolved_tapes = Vec::with_capacity(base_manifest.entries.len());
     for entry in &base_manifest.entries {
-        let cfg_path = resolve_manifest_path(base_dir, &entry.config_path);
-        ensure!(
-            cfg_path.is_file(),
-            "config file '{}' for symbol '{}' does not exist",
-            cfg_path.display(),
-            entry.symbol
-        );
-        let raw_cfg = fs::read_to_string(&cfg_path)
-            .with_context(|| format!("read basis config '{}'", cfg_path.display()))?;
-        let mut cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
-            .with_context(|| format!("parse BasisReplayConfig '{}'", cfg_path.display()))?;
-        entry.apply_overrides(&mut cfg)?;
         let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
         let fallback_ccy =
             same_kernel_helpers::settlement_currencies_from_venue_pair(&entry.venue_pair);
-        base_configs.push(cfg);
         resolved_tapes.push((tape_path, fallback_ccy));
     }
-    ensure_dual_kernel_compatible(&base_configs)?;
+    ensure_dual_kernel_compatible(base_configs)?;
 
     let mut arm_reports = Vec::with_capacity(arms.len());
     let mut baseline_sk: Option<AblationKernelMetrics> = None;
     for arm in arms {
-        let (manifest, configs) = arm.apply(&base_manifest, &base_configs)?;
+        let (manifest, configs) = arm.apply(base_manifest, base_configs)?;
         let open_streams = || -> Result<Vec<BasisTapeStream>> {
             resolved_tapes
                 .iter()
@@ -450,4 +428,64 @@ pub fn run_ablation_matrix_from_manifest_file(
         all_conservation_passed,
         arms: arm_reports,
     })
+}
+
+/// Run an offline multi-feature ablation & dual-kernel parity matrix directly from an unsealed
+/// on-disk [`PortfolioReplayManifest`] JSON file (rejects any sealed `W22`/`W28`/`W41–W46` path
+/// before reading tape data).
+pub fn run_ablation_matrix_from_manifest_file(
+    cohort_label: &str,
+    manifest_path: &Path,
+    arms: &[AblationArmSpec],
+    tol: ParityTolerance,
+) -> Result<PortfolioAblationMatrixReport> {
+    validate_unsealed_identifier("cohort_label", cohort_label)?;
+    validate_unsealed_path("manifest_path", manifest_path)?;
+    tol.validate()?;
+    ensure!(
+        !arms.is_empty(),
+        "ablation matrix requires at least one arm"
+    );
+    ensure!(
+        manifest_path.is_file(),
+        "portfolio manifest '{}' does not exist or is not a file",
+        manifest_path.display()
+    );
+    let raw_manifest = fs::read_to_string(manifest_path)
+        .with_context(|| format!("read portfolio manifest '{}'", manifest_path.display()))?;
+    let base_manifest: PortfolioReplayManifest =
+        serde_json::from_str(&raw_manifest).with_context(|| {
+            format!(
+                "parse PortfolioReplayManifest '{}'",
+                manifest_path.display()
+            )
+        })?;
+    base_manifest.validate()?;
+    let base_dir = manifest_path.parent();
+    validate_unsealed_manifest(cohort_label, &base_manifest, base_dir)?;
+
+    let mut base_configs = Vec::with_capacity(base_manifest.entries.len());
+    for entry in &base_manifest.entries {
+        let cfg_path = resolve_manifest_path(base_dir, &entry.config_path);
+        ensure!(
+            cfg_path.is_file(),
+            "config file '{}' for symbol '{}' does not exist",
+            cfg_path.display(),
+            entry.symbol
+        );
+        let raw_cfg = fs::read_to_string(&cfg_path)
+            .with_context(|| format!("read basis config '{}'", cfg_path.display()))?;
+        let mut cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
+            .with_context(|| format!("parse BasisReplayConfig '{}'", cfg_path.display()))?;
+        entry.apply_overrides(&mut cfg)?;
+        base_configs.push(cfg);
+    }
+    run_ablation_matrix_from_loaded_manifest(
+        cohort_label,
+        &base_manifest,
+        base_dir,
+        &base_configs,
+        arms,
+        tol,
+    )
 }

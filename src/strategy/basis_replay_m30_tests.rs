@@ -261,6 +261,7 @@ fn m30_a_normal_math_dsr_monotonicity_and_three_tier_promotion_gates() {
         bootstrap_block_len: 2,
         bootstrap_seed: 42,
         historical_trial_sr_std: None,
+        ..WalkForwardPromotionPolicy::default()
     };
 
     let audit_low_trials = evaluate_walkforward_promotion(&report, Some(10), &policy).unwrap();
@@ -588,6 +589,7 @@ fn m30_r2_tampered_aggregates_negative_uplift_overflow_and_policy_floors() {
         bootstrap_block_len: 1,
         bootstrap_seed: 42,
         historical_trial_sr_std: None,
+        ..WalkForwardPromotionPolicy::default()
     };
 
     // [P1-2] Policy probability thresholds < 0.50 must fail closed.

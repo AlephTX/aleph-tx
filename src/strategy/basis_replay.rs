@@ -5081,8 +5081,18 @@ pub use risk_calibrator::run_portfolio_calibrate_risk_cli_args;
 pub mod walkforward;
 pub use walkforward::run_portfolio_walkforward_cli_args;
 
+#[path = "basis_replay_stats_math.rs"]
+pub mod stats_math;
+
+#[path = "basis_replay_pbo.rs"]
+pub mod pbo;
+
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
+
+#[path = "basis_replay_stress.rs"]
+pub mod stress;
+pub use stress::run_portfolio_stress_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;
