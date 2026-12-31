@@ -13,7 +13,6 @@ use super::*;
 use crate::strategy::basis_replay::ablation::{
     ParityTolerance, SymbolEquitySummary, evaluate_dual_kernel_parity,
 };
-use crate::strategy::basis_replay::concentration::compute_arm_concentration_audit;
 use crate::strategy::basis_replay::dossier::{
     WalkForwardPromotionDossier, compute_canonical_dossier_sha256, compute_file_sha256,
     run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args, verify_dossier_digest,
@@ -28,9 +27,9 @@ use crate::strategy::basis_replay::walkforward::{
     WalkForwardWindowSpec, aggregate_arms_across_windows,
 };
 
-type SymEquitySpec<'a> = (&'a str, &'a str, f64, f64);
+pub(super) type SymEquitySpec<'a> = (&'a str, &'a str, f64, f64);
 
-fn mk_symbol_window(
+pub(super) fn mk_symbol_window(
     label: &str,
     arms_spec: &[(&str, Vec<SymEquitySpec<'_>>)],
 ) -> WalkForwardWindowReport {
@@ -72,7 +71,7 @@ fn mk_symbol_window(
     win
 }
 
-fn build_wf(windows: Vec<WalkForwardWindowReport>) -> WalkForwardReport {
+pub(super) fn build_wf(windows: Vec<WalkForwardWindowReport>) -> WalkForwardReport {
     let arms = aggregate_arms_across_windows(&windows).unwrap();
     WalkForwardReport {
         cohort_label: "W34-W38_m33_conc".to_owned(),
@@ -620,7 +619,106 @@ fn m33_b_standalone_verify_dossier_cli_provenance_tamper_and_symlink_guards() {
         "[P1-1] --verify-spec-inputs must reject dossier below spec min_m_cum_trials"
     );
 
-    // (c) [P1-3] Nested sealed holdout label ("W41") inside benign-cohort dossier MUST fail BOTH
+    // (c) [P1-1a] When spec.target_arm is None, hindsight switching evaluated_target_arm to a
+    // different arm and re-signing MUST fail `--verify-spec-inputs`!
+    let mut none_target_spec = retain_spec.clone();
+    none_target_spec.target_arm = None;
+    let nt_spec_p = dir.join("m33_none_target_spec.json");
+    std::fs::write(
+        &nt_spec_p,
+        serde_json::to_string_pretty(&none_target_spec).unwrap(),
+    )
+    .unwrap();
+    let nt_dossier_p = dir.join("m33_none_target_dossier.json");
+    let _ = run_portfolio_dossier_cli_args(&[
+        "--cohort".into(),
+        "W34-W35_m33_nt".into(),
+        "--json-out".into(),
+        nt_dossier_p.to_str().unwrap().into(),
+        nt_spec_p.to_str().unwrap().into(),
+    ])
+    .unwrap();
+    let mut switched: WalkForwardPromotionDossier =
+        serde_json::from_str(&std::fs::read_to_string(&nt_dossier_p).unwrap()).unwrap();
+    let alt_arm = switched.stress_report.scenarios[0]
+        .walkforward
+        .arms
+        .iter()
+        .find(|a| a.name != switched.evaluated_target_arm)
+        .unwrap()
+        .name
+        .clone();
+    switched.evaluated_target_arm = alt_arm.clone();
+    switched.stress_report.evaluated_target_arm = alt_arm.clone();
+    for sc in &mut switched.stress_report.scenarios {
+        let a = sc
+            .walkforward
+            .arms
+            .iter()
+            .find(|x| x.name == alt_arm)
+            .unwrap();
+        sc.target_arm_name = alt_arm.clone();
+        sc.target_cum_equity_usd = a.cumulative_terminal_equity_usd;
+        sc.target_stitched_drawdown_usd = a.stitched_close_max_drawdown_usd;
+        sc.target_worst_window_drawdown_usd = a.worst_window_drawdown_usd;
+        sc.target_aggregate_breakeven_extra_bps = a.aggregate_breakeven_extra_bps;
+        sc.target_total_orphans = a.total_single_leg_orphans;
+    }
+    let alt_promo = switched.stress_report.scenarios[0]
+        .walkforward
+        .promotion_audit
+        .as_ref()
+        .unwrap()
+        .arms
+        .iter()
+        .find(|a| a.name == alt_arm)
+        .unwrap();
+    switched.baseline_verdict = alt_promo.verdict;
+    switched.joint_verdict = alt_promo.verdict;
+    switched.blocking_reasons = alt_promo
+        .elimination_reasons
+        .iter()
+        .map(|r| format!("baseline_elim:{r}"))
+        .chain(
+            alt_promo
+                .hold_reasons
+                .iter()
+                .map(|r| format!("baseline_hold:{r}")),
+        )
+        .collect();
+    let sc_worst = switched
+        .stress_report
+        .scenarios
+        .iter()
+        .min_by(|x, y| x.target_cum_equity_usd.total_cmp(&y.target_cum_equity_usd))
+        .unwrap();
+    switched.stress_report.worst_scenario_label = sc_worst.scenario.label.clone();
+    switched.stress_report.worst_target_cum_equity_usd = sc_worst.target_cum_equity_usd;
+    switched.stress_report.worst_target_stitched_drawdown_usd = switched
+        .stress_report
+        .scenarios
+        .iter()
+        .map(|s| s.target_stitched_drawdown_usd)
+        .fold(0.0_f64, f64::max);
+    switched.dossier_sha256 = compute_canonical_dossier_sha256(&switched).unwrap();
+    verify_dossier_digest(&switched).expect("hindsight-switched dossier is self-consistent");
+    let switched_p = dir.join("m33_switched_arm.json");
+    std::fs::write(
+        &switched_p,
+        serde_json::to_string_pretty(&switched).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        run_portfolio_verify_dossier_cli_args(&[
+            "--verify-spec-inputs".into(),
+            nt_spec_p.to_str().unwrap().into(),
+            switched_p.to_str().unwrap().into(),
+        ])
+        .is_err(),
+        "[P1-1a] --verify-spec-inputs must reject hindsight target-arm switch when spec.target_arm is None"
+    );
+
+    // (d) [P1-3] Nested sealed holdout label ("W41") inside benign-cohort dossier MUST fail BOTH
     // verify_dossier_digest and CLI verifier!
     let mut nested_sealed = base_dossier.clone();
     nested_sealed.cohort_label = "candidate_release_v1".into();
@@ -652,106 +750,9 @@ fn m33_b_standalone_verify_dossier_cli_provenance_tamper_and_symlink_guards() {
         run_portfolio_verify_dossier_cli_args(&[nested_sealed_p.to_str().unwrap().into()]).is_err()
     );
 
-    // (d) On-disk tape mutation causes `--verify-spec-inputs` to fail closed!
+    // (e) On-disk tape mutation causes `--verify-spec-inputs` to fail closed!
     std::fs::write(&first_tape_path, format!("{first_tape_orig}\n")).unwrap();
     assert!(run_portfolio_verify_dossier_cli_args(&verify_args).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn m33_r2_net_share_counterexamples_oob_arm_idx_and_parity_subcheck_guards() {
-    // [P1-2] Exact Carbon High counterexample 1: NVDA +60, MU +45, AAPL -95 (net +10, ex_best -50)
-    // with min_ex_best_symbol_equity_usd = None and max_top_symbol_share = Some(0.60).
-    // pos_share = 60/105 = 0.571 <= 0.60, YET NVDA is 600% of net equity => MUST ELIMINATE!
-    let sym_only_pol = WalkForwardPromotionPolicy {
-        min_windows: 5,
-        min_breakeven_extra_bps: 0.0,
-        min_dsr_prob: 0.50,
-        min_prob_beat_baseline: 0.50,
-        bootstrap_samples: 200,
-        bootstrap_block_len: 1,
-        bootstrap_seed: 33,
-        max_top_symbol_share: Some(0.60),
-        min_ex_best_symbol_equity_usd: None,
-        ..WalkForwardPromotionPolicy::default()
-    };
-    let sym_ce_windows: Vec<WalkForwardWindowReport> = (0..5)
-        .map(|i| {
-            let jitter = (i as f64 - 2.0) * 0.05;
-            mk_symbol_window(
-                &format!("W{}", 34 + i),
-                &[(
-                    "base",
-                    vec![
-                        ("NVDA", "entropy_lighter", 12.0 + jitter, 10_000.0),
-                        ("MU", "entropy_lighter", 9.0, 10_000.0),
-                        ("AAPL", "entropy_lighter", -19.0, 10_000.0),
-                    ],
-                )],
-            )
-        })
-        .collect();
-    let wf_sym_ce = build_wf(sym_ce_windows);
-    let audit_sym_ce = evaluate_walkforward_promotion(&wf_sym_ce, Some(5), &sym_only_pol).unwrap();
-    assert_eq!(audit_sym_ce.arms[0].verdict, PromotionVerdict::Eliminate);
-    assert!(
-        audit_sym_ce.arms[0]
-            .elimination_reasons
-            .iter()
-            .any(|r| r.contains("attack2_top_symbol_net_share_exceeded(NVDA:"))
-    );
-
-    // [P1-2] Exact Carbon High counterexample 2: windows [+60, +45, -35, -30, -30] (net +10)
-    // with min_ex_best_window_equity_usd = None and max_top_window_share = Some(0.60) => ELIMINATE!
-    let win_only_pol = WalkForwardPromotionPolicy {
-        max_top_window_share: Some(0.60),
-        max_top_symbol_share: None,
-        max_stitched_drawdown_usd: 500.0,
-        ..sym_only_pol
-    };
-    let win_ce_eqs = [60.0, 45.0, -35.0, -30.0, -30.0];
-    let win_ce_windows: Vec<WalkForwardWindowReport> = win_ce_eqs
-        .iter()
-        .enumerate()
-        .map(|(i, &e)| {
-            mk_symbol_window(
-                &format!("W{}", 34 + i),
-                &[(
-                    "base",
-                    vec![
-                        ("NVDA", "entropy_lighter", e * 0.5, 10_000.0),
-                        ("MU", "entropy_lighter", e * 0.5, 10_000.0),
-                    ],
-                )],
-            )
-        })
-        .collect();
-    let wf_win_ce = build_wf(win_ce_windows);
-    let audit_win_ce = evaluate_walkforward_promotion(&wf_win_ce, Some(5), &win_only_pol).unwrap();
-    assert_eq!(audit_win_ce.arms[0].verdict, PromotionVerdict::Eliminate);
-    assert!(
-        audit_win_ce.arms[0]
-            .elimination_reasons
-            .iter()
-            .any(|r| r.contains("attack3_top_window_net_share_exceeded(W34:"))
-    );
-
-    // [P2-1] Out-of-bounds arm_idx returns Err instead of panicking!
-    assert!(compute_arm_concentration_audit(&wf_sym_ce.windows, 99).is_err());
-
-    // [P2-1] Forged DualKernelParityCheck claiming parity_passed=true while sub-boolean is false
-    // OR symbol_equity_deltas_match=true while legacy/same_kernel symbol lists differ MUST fail!
-    let mut forged_sub = wf_sym_ce.clone();
-    forged_sub.windows[0].ablation.arms[0]
-        .parity
-        .symbol_equity_deltas_match = false;
-    assert!(evaluate_walkforward_promotion(&forged_sub, Some(5), &sym_only_pol).is_err());
-
-    let mut forged_syms = wf_sym_ce;
-    forged_syms.windows[0].ablation.arms[0]
-        .legacy
-        .symbol_equity_deltas
-        .pop();
-    assert!(evaluate_walkforward_promotion(&forged_syms, Some(5), &sym_only_pol).is_err());
 }

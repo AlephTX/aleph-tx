@@ -11,7 +11,7 @@ use super::super::promotion::{
 };
 use super::super::stress::{
     WalkForwardStressScenario, WalkForwardStressSpec, is_worse_scenario_outcome,
-    pick_best_arm_index,
+    pick_best_arm_index, select_default_target_arm,
 };
 use super::super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::super::*;
@@ -460,14 +460,15 @@ pub(super) fn verify_dossier_matches_stress_spec(
             );
         }
     }
-    if let Some(explicit_target) = &spec.target_arm {
-        ensure!(
-            dossier.evaluated_target_arm == explicit_target.trim(),
-            "dossier evaluated_target_arm '{}' does not match stress spec target_arm '{}'",
-            dossier.evaluated_target_arm,
-            explicit_target.trim()
-        );
-    }
+    let expected_target = match &spec.target_arm {
+        Some(explicit_target) => explicit_target.trim().to_owned(),
+        None => select_default_target_arm(&sr.scenarios[0].walkforward),
+    };
+    ensure!(
+        dossier.evaluated_target_arm == expected_target,
+        "dossier evaluated_target_arm '{}' does not match expected stress spec target_arm '{expected_target}'",
+        dossier.evaluated_target_arm
+    );
 
     let spec_dir = spec_path.parent();
     let mut min_trials: Option<u64> =
