@@ -19,10 +19,9 @@ use crate::strategy::basis_rotation::CapRotationConfig;
 pub use cli::run_portfolio_ablation_cli_args;
 use guard::validate_unsealed_path;
 pub use guard::{validate_unsealed_identifier, validate_unsealed_manifest};
-use metrics::evaluate_dual_kernel_parity;
 pub use metrics::{
     AblationArmReport, AblationBaselineDeltas, AblationKernelMetrics, DualKernelParityCheck,
-    ParityTolerance, PortfolioAblationMatrixReport,
+    ParityTolerance, PortfolioAblationMatrixReport, evaluate_dual_kernel_parity,
 };
 
 /// Risk-cap allocation plan override mode for one arm of a multi-feature ablation matrix

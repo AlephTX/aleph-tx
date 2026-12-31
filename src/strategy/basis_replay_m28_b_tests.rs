@@ -12,7 +12,7 @@ use crate::strategy::basis_funding_ranking::{
 };
 use crate::strategy::basis_replay::ablation::{
     AblationArmSpec, AblationKernelMetrics, DualKernelParityCheck, ParityTolerance,
-    default_m19_m25_ablation_arms, run_ablation_matrix_from_frames,
+    default_m19_m25_ablation_arms, evaluate_dual_kernel_parity, run_ablation_matrix_from_frames,
     run_portfolio_ablation_cli_args,
 };
 use crate::strategy::basis_replay::risk_calibrator::{
@@ -440,6 +440,7 @@ fn m28_b_execution_quality_telemetry_parity_markdown_and_serde_backcompat() {
         active_arm.same_kernel.total_portfolio_downsized_entries >= 1,
         "downsize arm must record downsized entry on SYM_B"
     );
+    assert!(active_arm.parity.breakeven_extra_bps_match);
     assert!(active_arm.parity.delayed_order_misses_match);
     assert!(active_arm.parity.single_leg_orphans_match);
     assert!(active_arm.parity.orphan_unwind_fills_match);
@@ -525,6 +526,7 @@ fn m28_b_execution_quality_telemetry_parity_markdown_and_serde_backcompat() {
     });
     let p: DualKernelParityCheck = serde_json::from_value(legacy_parity_json)
         .expect("legacy DualKernelParityCheck JSON must deserialize");
+    assert!(p.breakeven_extra_bps_match);
     assert!(p.delayed_order_misses_match);
     assert!(p.single_leg_orphans_match);
     assert!(p.orphan_unwind_fills_match);
@@ -533,4 +535,25 @@ fn m28_b_execution_quality_telemetry_parity_markdown_and_serde_backcompat() {
     assert!(p.applied_risk_cap_plan_match);
     assert_eq!(p.fees_abs_diff_usd, 0.0);
     assert_eq!(p.traded_notional_abs_diff_usd, 0.0);
+
+    // R7 [P1-2] counterexamples: BE(bp) mismatch (None vs Some, >tol, or NaN) MUST fail parity!
+    let tol = ParityTolerance::default();
+    let mut lg_be = m.clone();
+    lg_be.portfolio_breakeven_extra_bps = None;
+    let mut sk_be = m.clone();
+    sk_be.portfolio_breakeven_extra_bps = Some(20.0);
+    let p_none_vs_some = evaluate_dual_kernel_parity(&lg_be, &sk_be, tol);
+    assert!(!p_none_vs_some.breakeven_extra_bps_match);
+    assert!(!p_none_vs_some.parity_passed);
+
+    lg_be.portfolio_breakeven_extra_bps = Some(0.0);
+    sk_be.portfolio_breakeven_extra_bps = Some(20.0);
+    let p_div = evaluate_dual_kernel_parity(&lg_be, &sk_be, tol);
+    assert!(!p_div.breakeven_extra_bps_match);
+    assert!(!p_div.parity_passed);
+
+    sk_be.portfolio_breakeven_extra_bps = Some(f64::NAN);
+    let p_nan = evaluate_dual_kernel_parity(&lg_be, &sk_be, tol);
+    assert!(!p_nan.breakeven_extra_bps_match);
+    assert!(!p_nan.parity_passed);
 }

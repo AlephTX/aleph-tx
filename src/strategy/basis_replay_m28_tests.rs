@@ -184,13 +184,131 @@ fn m28_a_strict_zero_lookahead_and_feed_delay_causality() {
     let early = calibrate_basis_portfolio_risk_from_frames(
         "W34-W40_m28_early_end",
         &manifest,
-        &[cfg_mu, cfg_nvda],
-        &[frames_mu, frames_nvda],
+        &[cfg_mu.clone(), cfg_nvda.clone()],
+        &[frames_mu.clone(), frames_nvda.clone()],
         &early_end,
     )
     .unwrap();
     assert_eq!(early.calibration_end_ms, 61_000);
     assert_eq!(early.per_symbol_stats[0].diff_samples, 5);
+
+    // R7 [P1-1] counterexamples:
+    // (a) Future-stamped source_ms >= eval_start_ms within max_venue_clock_skew_ms MUST be skipped.
+    let mut future_src = frames_mu.clone();
+    let mut bad_src_f = mk_basis_frame(70_400, 4_000.0);
+    bad_src_f.primary.source_ms = 72_000;
+    future_src.insert(7, bad_src_f);
+    let rep_src = calibrate_basis_portfolio_risk_from_frames(
+        "W34-W40_m28_future_src",
+        &manifest,
+        &[cfg_mu.clone(), cfg_nvda.clone()],
+        &[future_src, frames_nvda.clone()],
+        &calib,
+    )
+    .unwrap();
+    assert_eq!(rep_src.per_symbol_stats[0].skipped_invalid_frames, 1);
+    assert!(
+        (rep_src.per_symbol_stats[0].raw_sigma_bps - clean.per_symbol_stats[0].raw_sigma_bps).abs()
+            < 1e-12
+    );
+
+    // (b) Non-divisible span (calibration_end_ms=75_000, effective_bucket_cutoff_ms=71_000):
+    // frame at now_ms=70_400 with future receipt_ms=73_000 MUST be skipped.
+    let mut win_nondiv = win;
+    win_nondiv.eval_start_ms = 75_000;
+    let cfg_mu_nd = seq_cfg(win_nondiv, 100.0, 200.0, 10.0, 0, 0);
+    let cfg_nv_nd = seq_cfg(win_nondiv, 100.0, 200.0, 10.0, 0, 0);
+    let mut future_rcpt = frames_mu.clone();
+    let mut bad_rcpt_f = mk_basis_frame(70_400, 4_000.0);
+    bad_rcpt_f.primary.receipt_ms = 73_000;
+    future_rcpt.insert(7, bad_rcpt_f);
+    let rep_rcpt = calibrate_basis_portfolio_risk_from_frames(
+        "W34-W40_m28_future_rcpt",
+        &manifest,
+        &[cfg_mu_nd, cfg_nv_nd],
+        &[future_rcpt, frames_nvda.clone()],
+        &calib,
+    )
+    .unwrap();
+    assert_eq!(rep_rcpt.effective_bucket_cutoff_ms, 71_000);
+    assert_eq!(rep_rcpt.per_symbol_stats[0].skipped_invalid_frames, 1);
+    assert!(
+        (rep_rcpt.per_symbol_stats[0].raw_sigma_bps - clean.per_symbol_stats[0].raw_sigma_bps)
+            .abs()
+            < 1e-12
+    );
+
+    // (c) Future-stamped fx_quote.observed_at_ms >= eval_start_ms MUST be skipped as FX frame.
+    let mut cfg_mu_fx = cfg_mu.clone();
+    cfg_mu_fx.cross_stablecoin_fx = Some(ReplayCrossStablecoinFxConfig {
+        enabled: true,
+        max_fx_age_ms: 5_000,
+        max_depeg_bps: 50.0,
+    });
+    let mut fx_mu: Vec<BasisReplayFrame> = frames_mu
+        .iter()
+        .cloned()
+        .map(|mut f| {
+            f.fx_quote = Some(FxQuote::new(1.0, 1.0, f.now_ms).with_sided_bbo(1.0, 1.0, 1.0, 1.0));
+            f
+        })
+        .collect();
+    let mut bad_fx_f = mk_basis_frame(70_400, 4_000.0);
+    bad_fx_f.fx_quote =
+        Some(FxQuote::new(1.0020, 1.0, 72_000).with_sided_bbo(1.0020, 1.0020, 1.0, 1.0));
+    fx_mu.insert(7, bad_fx_f);
+    let rep_fx = calibrate_basis_portfolio_risk_from_frames(
+        "W34-W40_m28_future_fx",
+        &manifest,
+        &[cfg_mu_fx, cfg_nvda.clone()],
+        &[fx_mu, frames_nvda.clone()],
+        &calib,
+    )
+    .unwrap();
+    assert_eq!(rep_fx.per_symbol_stats[0].skipped_fx_frames, 1);
+    assert!(
+        (rep_fx.per_symbol_stats[0].raw_sigma_bps - clean.per_symbol_stats[0].raw_sigma_bps).abs()
+            < 1e-12
+    );
+
+    // (d) Feed-delayed source_ms (`70_600 + 500 = 71_100 >= 71_000`) with valid `now_ms = 70_400`
+    // (`visible_ms = 70_900 < 71_000`) MUST be skipped.
+    let mut cfg_mu_delay2 = cfg_mu;
+    cfg_mu_delay2.execution_latency.primary_feed_delay_ms = 500;
+    let mut delayed_src = frames_mu.clone();
+    let mut bad_dsrc_f = mk_basis_frame(70_400, 4_000.0);
+    bad_dsrc_f.primary.source_ms = 70_600;
+    delayed_src.insert(7, bad_dsrc_f);
+    let rep_dsrc = calibrate_basis_portfolio_risk_from_frames(
+        "W34-W40_m28_delayed_src",
+        &manifest,
+        &[cfg_mu_delay2.clone(), cfg_nvda.clone()],
+        &[delayed_src, frames_nvda.clone()],
+        &calib,
+    )
+    .unwrap();
+    assert_eq!(rep_dsrc.per_symbol_stats[0].skipped_invalid_frames, 1);
+    assert!(
+        (rep_dsrc.per_symbol_stats[0].raw_sigma_bps - clean.per_symbol_stats[0].raw_sigma_bps)
+            .abs()
+            < 1e-12
+    );
+
+    // (e) Out-of-order warmup frame after visible_ms >= effective_bucket_cutoff_ms MUST fail closed.
+    let mut non_mono = frames_mu;
+    non_mono.insert(7, mk_basis_frame(70_800, 1.0));
+    non_mono.insert(8, mk_basis_frame(65_000, 1.0));
+    assert!(
+        calibrate_basis_portfolio_risk_from_frames(
+            "W34-W40_m28_non_mono",
+            &manifest,
+            &[cfg_mu_delay2, cfg_nvda],
+            &[non_mono, frames_nvda],
+            &calib,
+        )
+        .is_err(),
+        "post-visible-cutoff out-of-order warmup frame must fail closed"
+    );
 }
 
 #[test]

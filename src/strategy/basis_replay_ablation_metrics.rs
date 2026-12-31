@@ -137,6 +137,8 @@ pub struct DualKernelParityCheck {
     pub terminal_equity_abs_diff_usd: f64,
     #[serde(default)]
     pub traded_notional_abs_diff_usd: f64,
+    #[serde(default = "default_true")]
+    pub breakeven_extra_bps_match: bool,
     pub peak_gross_abs_diff_usd: f64,
     #[serde(default)]
     pub max_drawdown_abs_diff_usd: f64,
@@ -218,7 +220,7 @@ fn attribution_summaries_match(
     }
 }
 
-pub(super) fn evaluate_dual_kernel_parity(
+pub fn evaluate_dual_kernel_parity(
     legacy: &AblationKernelMetrics,
     same_kernel: &AblationKernelMetrics,
     tol: ParityTolerance,
@@ -243,6 +245,16 @@ pub(super) fn evaluate_dual_kernel_parity(
         .abs();
     let traded_notional_abs_diff_usd =
         (legacy.portfolio_traded_notional_usd - same_kernel.portfolio_traded_notional_usd).abs();
+    let breakeven_extra_bps_match = match (
+        legacy.portfolio_breakeven_extra_bps,
+        same_kernel.portfolio_breakeven_extra_bps,
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.is_finite() && b.is_finite() && (a - b).abs() <= tol.attribution_bps
+        }
+        _ => false,
+    };
     let peak_gross_abs_diff_usd = (legacy.peak_portfolio_gross_notional_usd
         - same_kernel.peak_portfolio_gross_notional_usd)
         .abs();
@@ -289,6 +301,7 @@ pub(super) fn evaluate_dual_kernel_parity(
         && terminal_equity_abs_diff_usd <= tol.pnl_usd
         && traded_notional_abs_diff_usd.is_finite()
         && traded_notional_abs_diff_usd <= tol.gross_notional_usd
+        && breakeven_extra_bps_match
         && peak_gross_abs_diff_usd.is_finite()
         && peak_gross_abs_diff_usd <= tol.gross_notional_usd
         && max_drawdown_abs_diff_usd.is_finite()
@@ -312,6 +325,7 @@ pub(super) fn evaluate_dual_kernel_parity(
         net_cash_with_realized_funding_abs_diff_usd,
         terminal_equity_abs_diff_usd,
         traded_notional_abs_diff_usd,
+        breakeven_extra_bps_match,
         peak_gross_abs_diff_usd,
         max_drawdown_abs_diff_usd,
         delayed_order_misses_match,

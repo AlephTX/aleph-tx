@@ -193,10 +193,9 @@ fn sample_symbol_warmup(
     effective_bucket_cutoff_ms: u64,
     calib_cfg: &BasisPortfolioRiskCalibrationConfig,
 ) -> Result<SampledSymbolWarmup> {
-    let max_feed_delay = cfg
-        .execution_latency
-        .primary_feed_delay_ms
-        .max(cfg.execution_latency.hedge_feed_delay_ms);
+    let p_delay = cfg.execution_latency.primary_feed_delay_ms;
+    let h_delay = cfg.execution_latency.hedge_feed_delay_ms;
+    let max_feed_delay = p_delay.max(h_delay);
     let mut prev_now_ms: Option<u64> = None;
     let mut buckets: BTreeMap<u64, f64> = BTreeMap::new();
     let mut valid_frames = 0_u64;
@@ -220,15 +219,16 @@ fn sample_symbol_warmup(
         prev_now_ms = Some(frame.now_ms);
 
         let visible_ms = frame.now_ms.saturating_add(max_feed_delay);
-        if visible_ms < cfg.window.warmup_start_ms {
+        if visible_ms < cfg.window.warmup_start_ms || visible_ms >= effective_bucket_cutoff_ms {
             continue;
         }
-        if visible_ms >= effective_bucket_cutoff_ms {
-            break;
-        }
 
-        if frame.primary.receipt_ms >= calibration_end_ms
-            || frame.hedge.receipt_ms >= calibration_end_ms
+        if frame.primary.receipt_ms > frame.now_ms
+            || frame.hedge.receipt_ms > frame.now_ms
+            || frame.primary.receipt_ms.saturating_add(p_delay) >= effective_bucket_cutoff_ms
+            || frame.hedge.receipt_ms.saturating_add(h_delay) >= effective_bucket_cutoff_ms
+            || frame.primary.source_ms.saturating_add(p_delay) >= effective_bucket_cutoff_ms
+            || frame.hedge.source_ms.saturating_add(h_delay) >= effective_bucket_cutoff_ms
             || cfg
                 .core
                 .book_problem(frame.now_ms, &frame.primary, &frame.hedge)
@@ -239,6 +239,13 @@ fn sample_symbol_warmup(
         }
 
         let eval_primary = if cfg.cross_stablecoin_fx.is_some_and(|c| c.enabled) {
+            if frame.fx_quote.is_some_and(|q| {
+                q.observed_at_ms > frame.now_ms
+                    || q.observed_at_ms.saturating_add(max_feed_delay) >= effective_bucket_cutoff_ms
+            }) {
+                skipped_fx_frames += 1;
+                continue;
+            }
             let mut fx_res = replay_fx::resolve_frame_fx(cfg, frame.fx_quote, frame.now_ms);
             if fx_res.parity_fallback
                 || fx_res.corrupt_fx_fallback
