@@ -458,7 +458,8 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
     plan.first_leg_fired = true;
     let gross_after_a = vec![0.0, sessions[1].current_gross_notional_usd(), 0.0];
 
-    // (1) Unchanged strong edge (~22 bp) -> Leg 2 MUST stay active.
+    // (1) Unchanged strong edge (~22 bp) -> Leg 2 MUST stay active with unchanged target.
+    let orig_target_b = plan.leg_for_slot(1).unwrap().target_exit_bp;
     let mut plan_keep = Some(plan.clone());
     let inp_keep = rotation::ReplayRotationInputs {
         manifest: &manifest,
@@ -487,7 +488,7 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
         false,
         inp_keep,
         &mut sessions,
-        &[],
+        (&[], None),
         &mut plan_keep,
     );
     assert!(
@@ -495,7 +496,58 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
         "unchanged 22 bp challenger edge must keep Leg 2 active"
     );
 
-    // (2) Decayed still-actionable edge (~12 bp, joint gain ~5 bp < 10 bp hurdle) -> Leg 2 MUST abort!
+    // (2) Sub-surplus micro-tick (~21 bp vs 22 bp initial) with in-flight Leg 1 (`None`) ->
+    // Leg 2 stays active AND its `target_exit_bp` is strictly tightened!
+    let obs_micro = vec![
+        Some((b_inc_p.clone(), b_inc_h.clone())),
+        Some((b_inc_p.clone(), b_inc_h.clone())),
+        Some((
+            book(t_rot, ("99.74", "10"), ("99.76", "10")),
+            book(t_rot, ("99.97", "10"), ("99.99", "10")),
+        )),
+    ];
+    let mut plan_tighten = Some(plan.clone());
+    let inp_micro = rotation::ReplayRotationInputs {
+        manifest: &manifest,
+        configs: &configs,
+        batch_ms: t_rot,
+        last_rotation_ms: None,
+        sym_rotation_reentry_until_ms: &reentry,
+        sym_reserved_gross: &gross_after_a,
+        sym_off_hours: &off_hours,
+        sym_imrs: &imrs,
+        sym_last_regime: &regimes,
+        observed_books: &obs_micro,
+        sym_last_declined_books: &declined,
+        observed_fx: &fx,
+        observed_funding_clock: &funding,
+        observed_primary_lease_ok: &lease,
+        observed_reference_oracle_px: &oracle,
+        vc_view: None,
+        total_capital_usd: 10_000.0,
+        revalidate_canceling_slot: None,
+    };
+    rotation::revalidate_symbol_rotation_plan(
+        1,
+        &[1],
+        false,
+        false,
+        inp_micro,
+        &mut sessions,
+        (&[], None),
+        &mut plan_tighten,
+    );
+    let tightened_target_b = plan_tighten
+        .as_ref()
+        .and_then(|p| p.leg_for_slot(1))
+        .expect("sub-surplus micro-tick MUST keep Leg 2 active")
+        .target_exit_bp;
+    assert!(
+        tightened_target_b > orig_target_b,
+        "sub-surplus micro-tick must strictly tighten target_exit_bp: {tightened_target_b} vs {orig_target_b}"
+    );
+
+    // (3) Decayed still-actionable edge (~12 bp, joint gain ~5 bp < 10 bp hurdle) -> Leg 2 MUST abort!
     let obs_weak = vec![
         Some((b_inc_p.clone(), b_inc_h.clone())),
         Some((b_inc_p, b_inc_h)),
@@ -529,11 +581,179 @@ fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
         false,
         inp_abort,
         &mut sessions,
-        &[],
+        (&[], Some(4.0)),
         &mut plan_abort,
     );
     assert!(
         plan_abort.is_none(),
         "weakened ~12 bp challenger edge must fail PairReleaseHurdle and abort Leg 2 in Replay"
     );
+}
+
+#[test]
+fn m26_r4_shared_venue_dynamic_equity_fee_deduction_delay0_and_delay50_both_convert() {
+    // Carbon R3 P1-1 Counterexample 1: shared binding venue cap with `dynamic_venue_equity: true`
+    // and non-zero taker fees where `post_cap` directly caps challenger notional (`downsizing=true`):
+    // Leg 1's own realized taker fee shrinks effective venue equity by a few cents at `delay = 0`,
+    // reducing `post_cap` slightly below initial `chal_ntl_usd` on unchanged quotes. Both `delay=0`
+    // and `delay=50` across BOTH Legacy and SameKernel MUST execute Leg 2 and convert C (`2/2/0`).
+    let win = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 1_000,
+        eval_end_ms: 30_000,
+        drain_end_ms: 35_000,
+    };
+    for delay_ms in [0_u64, 50_u64] {
+        let mut cfg_a = seq_cfg(win, 100.0, 150.0, 10.0, delay_ms, 0);
+        let mut cfg_b = seq_cfg(win, 100.0, 150.0, 10.0, delay_ms, 0);
+        let mut cfg_c = seq_cfg(win, 210.0, 250.0, 140.0, delay_ms, 0);
+        cfg_a.core.exit_bp = 4.0;
+        cfg_b.core.exit_bp = 4.0;
+        cfg_c.core.exit_bp = 2.0;
+        for c in [&mut cfg_a, &mut cfg_b, &mut cfg_c] {
+            c.primary_taker_fee_bps = 2.0;
+            c.hedge_taker_fee_bps = 2.0;
+            c.core.primary_entry_fee_bps = 2.0;
+            c.core.primary_exit_fee_bps = 2.0;
+            c.core.hedge_entry_fee_bps = 2.0;
+            c.core.hedge_exit_fee_bps = 2.0;
+        }
+        cfg_c.constraints.primary_step_size = dec("0.1");
+        cfg_c.constraints.hedge_step_size = dec("0.1");
+        cfg_c.constraints.primary_min_order_size = dec("1.4");
+        cfg_c.constraints.hedge_min_order_size = dec("1.4");
+        cfg_c.constraints.primary_min_order_notional_usd = 140.0;
+        cfg_c.constraints.hedge_min_order_notional_usd = 140.0;
+
+        let mut venues = std::collections::BTreeMap::new();
+        venues.insert(
+            "entropy".to_owned(),
+            ReplayVenueRiskCap {
+                equity_usd: 1_000.0,
+                max_leverage: 0.20, // $200 binding cap directly capping $210 challenger to ~$200
+                max_margin_util: 0.90,
+                default_imr_fraction: None,
+                off_hours_imr_multiplier: None,
+            },
+        );
+        venues.insert(
+            "lighter".to_owned(),
+            ReplayVenueRiskCap {
+                equity_usd: 10_000.0,
+                max_leverage: 10.0,
+                max_margin_util: 0.90,
+                default_imr_fraction: None,
+                off_hours_imr_multiplier: None,
+            },
+        );
+        let manifest = PortfolioReplayManifest {
+            portfolio_max_gross_notional_usd: Some(2_000.0),
+            allow_remaining_headroom_downsizing: true,
+            venue_risk_caps: Some(ReplayPortfolioVenueCapsConfig {
+                dynamic_venue_equity: true,
+                fail_closed_unknown_venue: true,
+                venues,
+            }),
+            flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+            cap_rotation: CapRotationConfig {
+                enabled: true,
+                min_hold_dwell_ms: 5_000,
+                min_net_rotation_gain_bps: 5.0,
+                exit_edge_floor_bps: -15.0,
+                cooldown_ms: 30_000,
+                force_ioc: true,
+                allow_partial_tranche: true,
+                allow_downsized_challenger: true,
+                max_incumbents_per_rotation: 2,
+                ..Default::default()
+            },
+            entries: vec![mk_spec("SYM_A"), mk_spec("SYM_B"), mk_spec("SYM_C")],
+            ..Default::default()
+        };
+        let mut fa = Vec::new();
+        let mut fb = Vec::new();
+        let mut fc = Vec::new();
+        for &t in &[2_000_u64, 2_050, 2_100] {
+            for v in [&mut fa, &mut fb] {
+                v.push(mk_frame(
+                    t,
+                    ("99.66", "10"),
+                    ("99.68", "10"),
+                    ("99.98", "10"),
+                    ("100.00", "10"),
+                ));
+            }
+            fc.push(mk_frame(
+                t,
+                ("99.99", "10"),
+                ("100.01", "10"),
+                ("99.99", "10"),
+                ("100.01", "10"),
+            ));
+        }
+        for &t in &[8_000_u64, 8_050, 8_100, 8_150, 8_200, 8_300] {
+            for v in [&mut fa, &mut fb] {
+                v.push(mk_frame(
+                    t,
+                    ("100.00", "10"),
+                    ("100.02", "10"),
+                    ("99.98", "10"),
+                    ("100.00", "10"),
+                ));
+            }
+            fc.push(mk_frame(
+                t,
+                ("99.58", "10"),
+                ("99.60", "10"),
+                ("99.98", "10"),
+                ("100.00", "10"),
+            ));
+        }
+        for v in [&mut fa, &mut fb, &mut fc] {
+            v.push(mk_frame(
+                31_000,
+                ("100.00", "10"),
+                ("100.02", "10"),
+                ("99.98", "10"),
+                ("100.00", "10"),
+            ));
+        }
+        let cfgs = [cfg_a, cfg_b, cfg_c];
+        let streams = vec![fa, fb, fc];
+        let leg = run_portfolio_basis_replay(&manifest, &cfgs, streams.clone()).unwrap();
+        let sk = same_kernel_portfolio::run_same_kernel_portfolio_basis_replay(
+            &manifest, &cfgs, streams,
+        )
+        .unwrap();
+        for (label, rep) in [("legacy", &leg), ("same_kernel", &sk)] {
+            assert_eq!(
+                rep.symbols[0].report.entries_filled, 1,
+                "delay={delay_ms} {label}: A must open"
+            );
+            assert_eq!(
+                rep.symbols[1].report.entries_filled, 1,
+                "delay={delay_ms} {label}: B must open"
+            );
+            assert_eq!(
+                rep.symbols[2].report.entries_filled, 1,
+                "delay={delay_ms} {label}: challenger C must convert without false Leg-2 abort"
+            );
+            let attr = rep.rotation_attribution.as_ref().unwrap();
+            assert!(
+                attr.conservation_invariants_hold(),
+                "delay={delay_ms} {label}"
+            );
+            assert_eq!(
+                attr.total_rotations, 2,
+                "delay={delay_ms} {label}: exits_emitted={} attr={attr:?}",
+                rep.total_cap_rotation_exits_emitted
+            );
+            assert_eq!(attr.total_challengers_filled, 2, "delay={delay_ms} {label}");
+            assert_eq!(
+                attr.total_priority_windows_expired, 0,
+                "delay={delay_ms} {label}"
+            );
+        }
+        assert_eq!(leg.rotation_attribution, sk.rotation_attribution);
+    }
 }

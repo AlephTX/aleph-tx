@@ -121,33 +121,110 @@ fn m26_a_single_incumbent_has_strict_priority_and_max_1_disables_pair_fallback()
     let hurdle = plan2
         .release_hurdle
         .expect("pair plan must retain shared PairReleaseHurdle");
-    assert!(hurdle.admits(150.0, 22.0));
-    assert!(hurdle.admits(150.0, 22.0 - 1e-12));
-    assert!(!hurdle.admits(150.0, 12.0));
-    assert!(!hurdle.admits(75.0, 22.0));
-    assert!(!hurdle.admits(f64::NAN, 22.0));
-    assert!(!hurdle.admits(150.0, f64::INFINITY));
-
-    // When `exit_edge_floor_bps` clamps both targets tightly (`-1.0`), the exact
-    // simultaneous worst-case hurdle (`5.0 + 5.0 = 10.0 bp`) is strictly tighter than
-    // the unclamped original credit (`16.5 bp`), admitting 13.5 bp (`10.125 >= 10.0`)
-    // while still rejecting 13.0 bp (`9.75 < 10.0`).
-    let mut clamped_cfg = pair_cfg();
-    clamped_cfg.exit_edge_floor_bps = -1.0;
-    let clamped_plan = select_cap_rotation_plan(
-        &clamped_cfg,
+    let leg_b = plan2.legs[1];
+    // (a) Unchanged quote keeps original target_exit_bp (settled or in-flight).
+    assert_eq!(
+        hurdle.tighten_second_leg_target(leg_b, None, 150.0, 22.0),
+        Some(leg_b.target_exit_bp)
+    );
+    assert_eq!(
+        hurdle.tighten_second_leg_target(leg_b, Some(5.0), 150.0, 22.0),
+        Some(leg_b.target_exit_bp)
+    );
+    // (b) Carbon R3 Counterexample 1: post-Leg-1 fee shrinks venue-capped notional by $0.05
+    // (150.0 -> 149.95) on unchanged quotes -> MUST tighten target instead of falsely aborting!
+    let t_fee_inflight = hurdle
+        .tighten_second_leg_target(leg_b, None, 149.95, 22.0)
+        .expect("in-flight fee shrink must tighten Leg 2 instead of falsely aborting");
+    assert!(t_fee_inflight > leg_b.target_exit_bp);
+    assert_eq!(
+        hurdle.tighten_second_leg_target(leg_b, Some(5.0), 149.95, 22.0),
+        Some(leg_b.target_exit_bp)
+    );
+    // (c) Carbon R3 Counterexample 2: high-surplus 40 bp challenger ticking -0.01 bp to 39.99 bp
+    // while Leg 1 is in-flight tightens Leg 2 by +0.02 bp and preserves exact min_net_gain.
+    let mut wide_cfg = pair_cfg();
+    wide_cfg.exit_edge_floor_bps = -50.0;
+    let inc_wide_a = RotationIncumbentCandidate {
+        close_l1_edge_bp: 2.0,
+        close_l2_vwap_edge_bp: Some(2.0),
+        ..inc_a
+    };
+    let inc_wide_b = RotationIncumbentCandidate {
+        close_l1_edge_bp: 2.0,
+        close_l2_vwap_edge_bp: Some(2.0),
+        ..inc_b
+    };
+    let chal_wide = RotationChallengerCandidate {
+        net_edge_bp: 40.0,
+        requested_notional_usd: 200.0,
+        min_executable_notional_usd: 150.0,
+        ..chal
+    };
+    let wide_plan = select_cap_rotation_plan(
+        &wide_cfg,
         100_000,
         None,
-        &[inc_a, inc_b],
+        &[inc_wide_a, inc_wide_b],
         &[true, true],
-        &[chal],
-        cap_unlock,
+        &[chal_wide],
+        |releases, _| {
+            let sum: f64 = releases.iter().map(|&(_, f)| 100.0 * f).sum();
+            (sum + 1e-6 >= 150.0).then_some(UnlockedChallengerAllocation {
+                executable_notional_usd: sum.min(200.0),
+                net_edge_bp: 40.0,
+            })
+        },
         |_, _| None,
     )
-    .expect("clamped floor pair plan must still qualify");
-    let clamped_hurdle = clamped_plan.release_hurdle.unwrap();
-    assert!(clamped_hurdle.admits(150.0, 13.5));
-    assert!(!clamped_hurdle.admits(150.0, 13.0));
+    .expect("wide surplus pair plan");
+    let wide_h = wide_plan.release_hurdle.unwrap();
+    let wide_b = wide_plan.legs[1];
+    let t_tick = wide_h
+        .tighten_second_leg_target(wide_b, None, 200.0, 39.99)
+        .expect("-0.01 bp micro-tick on +33 bp surplus MUST tighten, never abort");
+    assert!(
+        (t_tick - (wide_b.target_exit_bp + 0.02)).abs() < 1e-9,
+        "expected +0.02 bp tightening, got {} vs {}",
+        t_tick,
+        wide_b.target_exit_bp
+    );
+    // (d) Moderate decay where in-flight Leg 1 worst-case leaves insufficient budget for Leg 2
+    // (`credit = 12.0`, `worst_1 = 11.5`, `max_worst_2 = 2.5 < planned_2 = 5.0` -> abort), whereas
+    // settled Leg 1 at `realized_sac = 5.0` STILL admits Leg 2 with tightened `target = -5.0`
+    // (`ref_exit_bp = -1.0`, `slack_2 = 4.0`, strictly tighter than original `-7.5`)!
+    assert!(
+        hurdle
+            .tighten_second_leg_target(leg_b, None, 150.0, 16.0)
+            .is_none()
+    );
+    let t_settled = hurdle
+        .tighten_second_leg_target(leg_b, Some(5.0), 150.0, 16.0)
+        .expect("settled Leg 1 at 5 bp must still fund Leg 2 at 16 bp with tightened target");
+    assert!((t_settled - (-5.0)).abs() < 1e-9);
+    assert!(t_settled > leg_b.target_exit_bp);
+    // (e) Severe decay (`12.0 bp -> credit 9.0 < planned_joint 5.0 + floor 5.0 = 10.0`),
+    // shrunk notional (`75.0`), and non-finite inputs MUST abort even when Leg 1 settled cleanly.
+    assert!(
+        hurdle
+            .tighten_second_leg_target(leg_b, Some(5.0), 150.0, 12.0)
+            .is_none()
+    );
+    assert!(
+        hurdle
+            .tighten_second_leg_target(leg_b, Some(5.0), 75.0, 22.0)
+            .is_none()
+    );
+    assert!(
+        hurdle
+            .tighten_second_leg_target(leg_b, Some(5.0), f64::NAN, 22.0)
+            .is_none()
+    );
+    assert!(
+        hurdle
+            .tighten_second_leg_target(leg_b, Some(5.0), 150.0, f64::INFINITY)
+            .is_none()
+    );
 
     // Exact simultaneous worst-case slippage proof on both legs:
     // If leg 0 slips to `target_0` AND leg 1 slips to `target_1` simultaneously,

@@ -393,7 +393,7 @@ impl RotationStepCtx<'_> {
             .filter(|p| p.first_leg_fired)
             .and_then(|p| p.leg_for_slot(idx))
         {
-            if !rotation_state.is_second_leg_still_needed(
+            if let Some(tightened) = rotation_state.is_second_leg_still_needed(
                 leg_b,
                 rot_plan.as_ref().and_then(|p| p.release_hurdle),
                 coords,
@@ -406,6 +406,10 @@ impl RotationStepCtx<'_> {
                 now_ms,
                 fx_provider,
             ) {
+                if let Some(plan) = rot_plan.as_mut() {
+                    plan.set_leg_target_exit_bp(idx, tightened);
+                }
+            } else {
                 *rot_plan = None;
             }
             *dirty = false;

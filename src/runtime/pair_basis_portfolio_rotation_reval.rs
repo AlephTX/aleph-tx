@@ -355,10 +355,11 @@ impl PortfolioRotationState {
         score.actionable && score.net_edge_bp.is_finite() && score.net_edge_bp > 0.0
     }
 
-    /// Re-verify before firing leg 2 of a two-incumbent split-release rotation (`M26A + R1 P1-1/2`)
+    /// Re-verify before firing leg 2 of a two-incumbent split-release rotation (`M26A + R1/R3`)
     /// that the promoted challenger is still flat, uncooled, actionable, under-funded relative to
-    /// its full unscoped clip (accounting for any pending passive Leg-1 release), and strictly
-    /// gains admissible headroom from Leg 2 across portfolio and per-venue leverage/margin caps.
+    /// its full unscoped clip (accounting for any pending passive Leg-1 release), strictly gains
+    /// admissible headroom from Leg 2 across portfolio and per-venue leverage/margin caps, and
+    /// still clears the shared [`PairReleaseHurdle`] — returning the tightened `target_exit_bp`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::pair_basis_portfolio) fn is_second_leg_still_needed<P, H, F>(
         &self,
@@ -373,23 +374,22 @@ impl PortfolioRotationState {
         virtual_overlay: Option<VirtualSweepOverlay<'_>>,
         now_ms: u64,
         fx_provider: &mut F,
-    ) -> bool
+    ) -> Option<f64>
     where
         P: VenuePort,
         H: VenuePort,
         F: FnMut(&str, &str, u64) -> Option<FxQuote>,
     {
+        let h = hurdle?;
         let (inc_idx, chal_idx) = (leg_b.incumbent_slot_idx, leg_b.challenger_slot_idx);
-        let Some(inc_coord) = coords.get(inc_idx) else {
-            return false;
-        };
+        let inc_coord = coords.get(inc_idx)?;
         if !inc_coord.has_open_position()
             || inc_coord.is_halted()
             || inc_coord.has_active_passive_exit()
         {
-            return false;
+            return None;
         }
-        let Some((meta_chal, dec)) = self.capture_live_challenger_gate(
+        let (meta_chal, dec) = self.capture_live_challenger_gate(
             chal_idx,
             coords,
             telemetry,
@@ -399,31 +399,27 @@ impl PortfolioRotationState {
             slot_retry_after_ms,
             virtual_overlay,
             now_ms,
-        ) else {
-            return false;
-        };
+        )?;
         if matches!(
             dec,
             EntryGateDecision::Allow | EntryGateDecision::Block("stale_open_position_valuation")
         ) {
-            return false;
+            return None;
         }
-        let Some(full_score) = estimate_fast_net_entry_edge_bp_with_policy(
+        let full_score = estimate_fast_net_entry_edge_bp_with_policy(
             &coords[chal_idx],
             now_ms,
             fx_provider,
             None,
             policy.funding_carry_ranking,
-        ) else {
-            return false;
-        };
+        )?;
         if !full_score.actionable
             || !full_score.net_edge_bp.is_finite()
             || full_score.net_edge_bp <= 0.0
             || !full_score.executable_notional_usd.is_finite()
             || full_score.executable_notional_usd <= 0.0
         {
-            return false;
+            return None;
         }
         let min_exec_usd = full_score
             .min_executable_notional_usd
@@ -434,18 +430,15 @@ impl PortfolioRotationState {
         // pre-Leg-2 headroom so zero-gain Leg 2 is rejected and passive Leg 1 is never ignored.
         let mut releases: Vec<(IncumbentReleaseRef<'_>, f64)> =
             self.prior_pending_passive_releases_for(chal_idx, coords);
-        let Some(cur_rem) =
-            telemetry.raw_unlocked_cap_for_releases(&releases, &meta_chal, now_ms, caps, policy)
-        else {
-            return false;
-        };
+        let cur_rem =
+            telemetry.raw_unlocked_cap_for_releases(&releases, &meta_chal, now_ms, caps, policy)?;
         if cur_rem + 1e-6 >= full_score.executable_notional_usd {
-            return false;
+            return None;
         }
 
         let inc_open = inc_coord.open_notional_usd();
         if !inc_open.is_finite() || inc_open <= 0.0 {
-            return false;
+            return None;
         }
         let rel_frac = match leg_b.max_close_qty {
             Some(q) => {
@@ -455,7 +448,7 @@ impl PortfolioRotationState {
                     .abs()
                     .min(inc_coord.core().inv_hedge().abs());
                 if inv_abs <= Decimal::ZERO {
-                    return false;
+                    return None;
                 }
                 (q / inv_abs).to_f64().unwrap_or(1.0).clamp(0.0, 1.0)
             }
@@ -471,33 +464,34 @@ impl PortfolioRotationState {
             },
             rel_frac,
         ));
-        let Some(post_cap) =
-            telemetry.unlocked_cap_for_releases(&releases, &meta_chal, now_ms, caps, policy)
-        else {
-            return false;
-        };
+        let post_cap =
+            telemetry.unlocked_cap_for_releases(&releases, &meta_chal, now_ms, caps, policy)?;
         if post_cap <= cur_rem + 1e-6 || post_cap + 1e-6 < min_req_usd {
-            return false;
+            return None;
         }
-        let Some(score) = estimate_fast_net_entry_edge_bp_with_policy(
+        let score = estimate_fast_net_entry_edge_bp_with_policy(
             &coords[chal_idx],
             now_ms,
             fx_provider,
             Some(post_cap + 1e-6),
             policy.funding_carry_ranking,
-        ) else {
-            return false;
-        };
-        score.actionable
+        )?;
+        if !(score.actionable
             && score.net_edge_bp.is_finite()
             && score.net_edge_bp > 0.0
             && score.executable_notional_usd > cur_rem + 1e-6
-            && score.executable_notional_usd + 1e-6 >= min_req_usd
-            && hurdle.is_some_and(|h| {
-                h.admits(
-                    score.executable_notional_usd.min(post_cap),
-                    score.net_edge_bp,
-                )
-            })
+            && score.executable_notional_usd + 1e-6 >= min_req_usd)
+        {
+            return None;
+        }
+        let first_sac = h
+            .first_slot_for_second(inc_idx)
+            .and_then(|first_slot| self.settled_first_leg_sacrifice_for(first_slot, chal_idx));
+        h.tighten_second_leg_target(
+            leg_b,
+            first_sac,
+            score.executable_notional_usd.min(post_cap),
+            score.net_edge_bp,
+        )
     }
 }

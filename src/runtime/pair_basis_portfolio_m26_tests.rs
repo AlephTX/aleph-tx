@@ -530,6 +530,187 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         assert_eq!(attr.total_captured_challenger_notional_usd, 0.0);
         assert!(attr.realized_net_rotation_gain_bps < 0.0);
     }
+
+    // Case 4 (Carbon R3 P1-1): Small sub-surplus micro-tick during Leg 1's async RPC
+    // (24 bp -> 22 bp on min_net_gain = 5 bp) MUST NOT falsely abort Leg 2; instead Leg 2
+    // executes cleanly and Challenger C converts (`2 / 2 / 0`).
+    {
+        let scope = OrderIdentityScope::portfolio("m26_r4_live_microtick_tighten");
+        let clock = StepClock::new(t0);
+        let mut cfg_a = mk_cfg("xyz_a", "A", 100.0, 150.0, 10.0, 0, false);
+        cfg_a.exit_bp = 4.0;
+        let mut cfg_b = mk_cfg("xyz_b", "B", 100.0, 150.0, 10.0, 0, false);
+        cfg_b.exit_bp = 4.0;
+        let mut cfg_c = mk_cfg("xyz_c", "C", 150.0, 200.0, 140.0, 0, false);
+        cfg_c.exit_bp = 2.0;
+        cfg_c.primary.min_order_size = Decimal::new(15, 1);
+        cfg_c.hedge.min_order_size = Decimal::new(15, 1);
+        let mut coords: Vec<_> = [cfg_a, cfg_b, cfg_c]
+            .into_iter()
+            .map(|c| {
+                let p = SimVenuePort::new(c.primary.clone(), 1_000.0).unwrap();
+                let h = SimVenuePort::new(c.hedge.clone(), 1_000.0).unwrap();
+                p.set_fast_book_max_age_ms(Some(5_000));
+                h.set_fast_book_max_age_ms(Some(5_000));
+                PairBasisCoordinator::new_for_portfolio(
+                    c,
+                    p,
+                    h,
+                    1_000.0,
+                    utc_day_from_ms(t0),
+                    None,
+                    scope,
+                )
+                .unwrap()
+            })
+            .collect();
+        let tele = mk_telemetry(&coords, caps, t0);
+        let dl = DailyLossGuard::open(None, 0.50, 4_000.0, utc_day_from_ms(t0)).unwrap();
+        let pass = SlotPass::new(3);
+        let retry = vec![0_u64; 3];
+        let mut fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
+        let mut fx_b = vec![BTreeMap::new(); 3];
+        let mut last_fx = vec![None; 3];
+        let mut bud_b = vec![BTreeMap::new(); 3];
+        let mut policy = PortfolioLoopPolicy {
+            notional_cap_basis: PortfolioNotionalCapBasis::LegacyOneSide,
+            flat_ranking_mode: PortfolioFlatRankingMode::NetEdgeBps,
+            cap_rotation: CapRotationConfig::default(),
+            ..Default::default()
+        };
+        let mut rot_state = PortfolioRotationState::new(3);
+        set_pair_books(&coords[0], t0, ("99.78", "99.80"), ("99.98", "100.00"));
+        set_pair_books(&coords[1], t0, ("99.78", "99.80"), ("99.98", "100.00"));
+        set_pair_books(&coords[2], t0, ("99.99", "100.01"), ("99.99", "100.01"));
+        step_portfolio_shadow_tick_with_rotation(
+            &mut coords,
+            &pass,
+            &tele,
+            &dl,
+            caps,
+            policy,
+            &retry,
+            &mut rot_state,
+            &clock,
+            &mut fx,
+            &mut fx_b,
+            &mut last_fx,
+            &mut bud_b,
+        )
+        .await
+        .unwrap();
+        let t_mid = t0 + 3_000;
+        clock.set(t_mid);
+        set_pair_books(&coords[0], t_mid, ("99.99", "100.01"), ("99.99", "100.01"));
+        set_pair_books(&coords[1], t_mid, ("99.99", "100.01"), ("99.99", "100.01"));
+        set_pair_books(&coords[2], t_mid, ("99.99", "100.01"), ("99.99", "100.01"));
+        step_portfolio_shadow_tick_with_rotation(
+            &mut coords,
+            &pass,
+            &tele,
+            &dl,
+            caps,
+            policy,
+            &retry,
+            &mut rot_state,
+            &clock,
+            &mut fx,
+            &mut fx_b,
+            &mut last_fx,
+            &mut bud_b,
+        )
+        .await
+        .unwrap();
+
+        let t_rot = t0 + 6_000;
+        clock.set(t_rot);
+        set_pair_books(&coords[0], t_rot, ("100.00", "100.02"), ("99.98", "100.00"));
+        set_pair_books(&coords[1], t_rot, ("100.00", "100.02"), ("99.98", "100.00"));
+        set_pair_books(&coords[2], t_rot, ("99.74", "99.76"), ("99.98", "100.00"));
+        policy.cap_rotation = CapRotationConfig {
+            enabled: true,
+            min_hold_dwell_ms: 5_000,
+            min_net_rotation_gain_bps: 5.0,
+            exit_edge_floor_bps: -10.0,
+            cooldown_ms: 30_000,
+            force_ioc: true,
+            max_incumbents_per_rotation: 2,
+            ..Default::default()
+        };
+        let mut rot_plan = rot_state.plan_tick_plan_with_overlay(
+            &coords, &tele, &dl, caps, policy, &retry, None, t_rot, &mut fx,
+        );
+        let rot_ctx = RotationStepCtx {
+            telemetry: &tele,
+            daily_loss: &dl,
+            external_daily_loss: None,
+            caps,
+            policy,
+            slot_retry_after_ms: &retry,
+            virtual_overlay: None,
+        };
+        let mut dirty = false;
+        let _ = rot_ctx
+            .step_slot_with_rotation(
+                0,
+                &[0, 1, 2],
+                &mut dirty,
+                &mut rot_plan,
+                &mut coords,
+                &mut rot_state,
+                &clock,
+                None,
+                &mut fx,
+                |_, _| EntryGateDecision::Allow,
+            )
+            .await
+            .unwrap();
+        assert!(!coords[0].has_open_position());
+        // Challenger C ticks slightly down by ~2 bp (still ~22 bp >> 5 bp floor).
+        set_pair_books(&coords[2], t_rot, ("99.74", "99.76"), ("99.96", "99.98"));
+        dirty = true;
+        let _ = rot_ctx
+            .step_slot_with_rotation(
+                1,
+                &[1, 2],
+                &mut dirty,
+                &mut rot_plan,
+                &mut coords,
+                &mut rot_state,
+                &clock,
+                None,
+                &mut fx,
+                |_, _| EntryGateDecision::Allow,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !coords[1].has_open_position(),
+            "sub-surplus micro-tick MUST NOT falsely abort Leg 2"
+        );
+        let out_c = rot_ctx
+            .step_slot_with_rotation(
+                2,
+                &[2],
+                &mut dirty,
+                &mut rot_plan,
+                &mut coords,
+                &mut rot_state,
+                &clock,
+                None,
+                &mut fx,
+                |_, _| EntryGateDecision::Allow,
+            )
+            .await
+            .unwrap();
+        rot_state.on_slot_stepped(2, &coords, Some(&out_c), false, t_rot);
+        assert!(coords[2].has_open_position());
+        let attr = rot_state.finalize_attribution(&coords).unwrap();
+        assert!(attr.conservation_invariants_hold());
+        assert_eq!(attr.total_rotations, 2);
+        assert_eq!(attr.total_challengers_filled, 2);
+        assert_eq!(attr.total_priority_windows_expired, 0);
+    }
 }
 
 #[path = "pair_basis_portfolio_m26_r2_tests.rs"]

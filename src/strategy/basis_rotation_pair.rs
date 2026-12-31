@@ -15,6 +15,110 @@ use super::{
 use rust_decimal::Decimal;
 use std::collections::BTreeSet;
 
+/// Per-leg cost & slippage bounds retained inside [`PairReleaseHurdle`] (`Milestone 26A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PairLegHurdle {
+    pub(crate) slot_idx: usize,
+    pub(crate) tranche_usd: f64,
+    pub(crate) planned_cost_bps: f64,
+    pub(crate) worst_cost_bps: f64,
+    pub(crate) ref_exit_bp: f64,
+    pub(crate) carry_bps: f64,
+}
+
+/// Shared two-incumbent hurdle retained on [`RotationPlan`] after Leg 1 fires so pre-Leg-2
+/// revalidation re-tightens `leg_b.target_exit_bp` against fresh challenger credit (and Leg 1's
+/// settled realized sacrifice when available) instead of falsely aborting on fee/micro-tick drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PairReleaseHurdle {
+    pub(crate) legs: [PairLegHurdle; 2],
+    pub(crate) min_net_rotation_gain_bps: f64,
+    pub(crate) exit_floor_bps: f64,
+    pub(crate) exit_edge_floor_bps: f64,
+}
+
+impl PairReleaseHurdle {
+    #[must_use]
+    pub(crate) fn first_slot_for_second(&self, second_slot: usize) -> Option<usize> {
+        if self.legs[0].slot_idx == second_slot {
+            Some(self.legs[1].slot_idx)
+        } else if self.legs[1].slot_idx == second_slot {
+            Some(self.legs[0].slot_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Revalidate fresh challenger `(executable_usd, net_bps)` before firing `leg_b` and return
+    /// the tightened `target_exit_bp` (`Some(target)`), or `None` to abort Leg 2.
+    #[must_use]
+    pub(crate) fn tighten_second_leg_target(
+        &self,
+        leg_b: RotationDecision,
+        first_realized_sacrifice_bps: Option<f64>,
+        executable_usd: f64,
+        net_bps: f64,
+    ) -> Option<f64> {
+        let (first, second) = if self.legs[0].slot_idx == leg_b.incumbent_slot_idx {
+            (self.legs[1], self.legs[0])
+        } else if self.legs[1].slot_idx == leg_b.incumbent_slot_idx {
+            (self.legs[0], self.legs[1])
+        } else {
+            return None;
+        };
+        let (n_1, n_2) = (first.tranche_usd, second.tranche_usd);
+        let n_tot = n_1 + n_2;
+        if !(executable_usd.is_finite()
+            && executable_usd > 0.0
+            && net_bps.is_finite()
+            && n_1.is_finite()
+            && n_1 > 0.0
+            && n_2.is_finite()
+            && n_2 > 0.0
+            && n_tot.is_finite()
+            && n_tot > 0.0
+            && self.min_net_rotation_gain_bps.is_finite()
+            && self.exit_floor_bps.is_finite()
+            && self.exit_edge_floor_bps.is_finite()
+            && leg_b.target_exit_bp.is_finite())
+        {
+            return None;
+        }
+        let round_trip = net_bps + self.exit_floor_bps;
+        if !round_trip.is_finite() || round_trip <= 0.0 {
+            return None;
+        }
+        let credit = round_trip * (executable_usd / n_tot).min(1.0);
+        if !credit.is_finite() {
+            return None;
+        }
+        let planned_joint_cost =
+            (n_1 * first.planned_cost_bps + n_2 * second.planned_cost_bps) / n_tot;
+        if !planned_joint_cost.is_finite()
+            || credit + 1e-9 < planned_joint_cost + self.min_net_rotation_gain_bps
+        {
+            return None;
+        }
+        let committed_cost_1 = match first_realized_sacrifice_bps {
+            Some(sac) if sac.is_finite() => sac.max(0.0) + first.carry_bps,
+            _ => first.worst_cost_bps,
+        };
+        if !committed_cost_1.is_finite() {
+            return None;
+        }
+        let max_worst_cost_2 =
+            ((credit - self.min_net_rotation_gain_bps) * n_tot - n_1 * committed_cost_1) / n_2;
+        if !max_worst_cost_2.is_finite() || max_worst_cost_2 + 1e-9 < second.planned_cost_bps {
+            return None;
+        }
+        let slack_2 = (max_worst_cost_2 - second.planned_cost_bps).max(0.0);
+        let tightened = (second.ref_exit_bp - slack_2)
+            .max(self.exit_edge_floor_bps)
+            .max(leg_b.target_exit_bp);
+        tightened.is_finite().then_some(tightened)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct IncTrancheOption {
     frac: f64,
@@ -333,20 +437,32 @@ where
         (inc_a.eff_voluntary_exit_bp - target_a).max(0.0) + inc_a.incumbent_carry_bps;
     let worst_cost_b =
         (inc_b.eff_voluntary_exit_bp - target_b).max(0.0) + inc_b.incumbent_carry_bps;
-    let worst_joint_cost_bps = (n_a * worst_cost_a + n_b * worst_cost_b) / n_tot;
-    let min_challenger_credit_bps = (worst_joint_cost_bps + cfg.min_net_rotation_gain_bps)
-        .max(joint_cost_bps + cfg.min_net_rotation_gain_bps);
 
     Some((
         RotationPlan {
             legs: vec![leg_a, leg_b],
-            // Both original leg targets already allocate the joint slippage budget up to
-            // `worst_joint_cost_bps`; revalidation before Leg 2 must confirm fresh challenger
-            // credit still covers this simultaneous worst-case hurdle + configured gain floor.
-            release_hurdle: Some(super::PairReleaseHurdle {
-                joint_notional_usd: n_tot,
-                min_challenger_credit_bps,
+            release_hurdle: Some(PairReleaseHurdle {
+                legs: [
+                    PairLegHurdle {
+                        slot_idx: inc_a.slot_idx,
+                        tranche_usd: n_a,
+                        planned_cost_bps: cost_a,
+                        worst_cost_bps: worst_cost_a,
+                        ref_exit_bp: ref_a,
+                        carry_bps: inc_a.incumbent_carry_bps,
+                    },
+                    PairLegHurdle {
+                        slot_idx: inc_b.slot_idx,
+                        tranche_usd: n_b,
+                        planned_cost_bps: cost_b,
+                        worst_cost_bps: worst_cost_b,
+                        ref_exit_bp: ref_b,
+                        carry_bps: inc_b.incumbent_carry_bps,
+                    },
+                ],
+                min_net_rotation_gain_bps: cfg.min_net_rotation_gain_bps,
                 exit_floor_bps: exit_floor,
+                exit_edge_floor_bps: cfg.exit_edge_floor_bps,
             }),
             joint_net_rotation_gain_bps: joint_net_gain_bps,
             first_leg_fired: false,

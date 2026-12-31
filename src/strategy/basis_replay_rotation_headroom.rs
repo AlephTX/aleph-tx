@@ -122,9 +122,10 @@ pub(in crate::strategy::basis_replay) fn challenger_headroom_usd(
     limit
 }
 
-/// Re-verify before firing leg 2 of a two-incumbent replay split-release plan (`Milestone 26A`)
-/// that `chal` is still flat, uncooled, actionable, and strictly requires leg 2's planned release
-/// beyond any prior in-flight leg 1 release.
+/// Re-verify before firing leg 2 of a two-incumbent replay split-release plan (`M26A + R3`)
+/// that `chal` is still flat, uncooled, actionable, strictly requires leg 2's planned release
+/// beyond any prior in-flight leg 1 release, and clears [`PairReleaseHurdle`] — returning the
+/// tightened `target_exit_bp` (`Some(target)`), or `None` to abort Leg 2.
 pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
     'a,
     K: portfolio::PortfolioKernel<'a>,
@@ -134,7 +135,8 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
     leg_b: RotationDecision,
     hurdle: crate::strategy::basis_rotation::PairReleaseHurdle,
     prior_in_flight: &[(usize, f64)],
-) -> bool {
+    first_settled_sac: Option<f64>,
+) -> Option<f64> {
     let (inc_idx, chal_idx) = (leg_b.incumbent_slot_idx, leg_b.challenger_slot_idx);
     if sessions[chal_idx].is_open_or_active()
         || inp
@@ -142,11 +144,9 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
             .get(chal_idx)
             .is_some_and(|&u| inp.batch_ms < u)
     {
-        return false;
+        return None;
     }
-    let Some((vp, vh)) = inp.observed_books.get(chal_idx).and_then(|o| o.as_ref()) else {
-        return false;
-    };
+    let (vp, vh) = inp.observed_books.get(chal_idx)?.as_ref()?;
     if inp
         .sym_last_declined_books
         .get(chal_idx)
@@ -154,24 +154,20 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
         .flatten()
         .is_some_and(|(pr, hr)| pr == vp.receipt_ms && hr == vh.receipt_ms)
     {
-        return false;
+        return None;
     }
     let eff_reg = if inp.configs[chal_idx].use_dynamic_session_regime {
         session_regime_at(inp.batch_ms)
     } else {
         inp.sym_last_regime[chal_idx].unwrap_or(inp.configs[chal_idx].tape_session_regime)
     };
-    let Some(comp_state) = sessions[chal_idx].competitor_state(inp.batch_ms, vp, vh, eff_reg)
-    else {
-        return false;
-    };
-    let Ok(sibling_fx) = replay_fx::resolve_sibling_fx_scales(
+    let comp_state = sessions[chal_idx].competitor_state(inp.batch_ms, vp, vh, eff_reg)?;
+    let sibling_fx = replay_fx::resolve_sibling_fx_scales(
         &inp.configs[chal_idx],
         inp.observed_fx.get(chal_idx).copied().flatten(),
         inp.batch_ms,
-    ) else {
-        return false;
-    };
+    )
+    .ok()?;
     if !flat_ranking::sibling_lease_and_oracle_ok(
         &inp.configs[chal_idx],
         vp,
@@ -185,7 +181,7 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
             .copied()
             .flatten(),
     ) {
-        return false;
+        return None;
     }
     let downsizing = inp.manifest.allow_remaining_headroom_downsizing;
     let use_conservative = downsizing || inp.vc_view.is_some();
@@ -193,7 +189,7 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
         .manifest
         .track02_allocator
         .map(|ac| EdgePerQuotaAllocator::new(ac).config().min_net_edge_bps);
-    let Some(full_score) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
+    let full_score = same_kernel_portfolio::score_visible_replay_competitor_with_state(
         &inp.configs[chal_idx],
         inp.batch_ms,
         vp,
@@ -206,14 +202,12 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
         inp.manifest.funding_carry_ranking,
         downsizing,
         use_conservative,
-    ) else {
-        return false;
-    };
+    )?;
     if !full_score.net_edge_bp.is_finite()
         || full_score.net_edge_bp <= 0.0
         || alloc_min_edge.is_some_and(|m| full_score.net_edge_bp < m)
     {
-        return false;
+        return None;
     }
     let min_req = if downsizing {
         full_score.min_executable_notional_usd
@@ -232,7 +226,7 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
     )
     .unwrap_or(0.0);
     if cur_rem + 1e-6 >= full_score.executable_notional_usd {
-        return false;
+        return None;
     }
     let inc_one_side = 0.5 * inp.sym_reserved_gross[inc_idx];
     let leg_b_frac = if inc_one_side.is_finite() && inc_one_side > 0.0 {
@@ -242,7 +236,7 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
     };
     let mut with_b = prior_in_flight.to_vec();
     with_b.push((inc_idx, leg_b_frac));
-    let Some(post_rem) = challenger_headroom_usd(
+    let post_rem = challenger_headroom_usd(
         inp.manifest,
         inp.sym_reserved_gross,
         inp.sym_off_hours,
@@ -251,14 +245,12 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
         inp.vc_view,
         chal_idx,
         &with_b,
-    ) else {
-        return false;
-    };
+    )?;
     if !post_rem.is_finite() || post_rem <= cur_rem + 1e-6 || post_rem + 1e-6 < min_req {
-        return false;
+        return None;
     }
     if downsizing && post_rem + 1e-6 < full_score.executable_notional_usd {
-        let Some(re) = same_kernel_portfolio::score_visible_replay_competitor_with_state(
+        let re = same_kernel_portfolio::score_visible_replay_competitor_with_state(
             &inp.configs[chal_idx],
             inp.batch_ms,
             vp,
@@ -271,17 +263,25 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
             inp.manifest.funding_carry_ranking,
             true,
             use_conservative,
-        ) else {
-            return false;
-        };
-        re.net_edge_bp.is_finite()
+        )?;
+        if !(re.net_edge_bp.is_finite()
             && re.net_edge_bp > 0.0
             && re.executable_notional_usd + 1e-6 >= min_req
             && re.executable_notional_usd > cur_rem + 1e-6
-            && hurdle.admits(re.executable_notional_usd.min(post_rem), re.net_edge_bp)
-            && alloc_min_edge.is_none_or(|m| re.net_edge_bp >= m)
+            && alloc_min_edge.is_none_or(|m| re.net_edge_bp >= m))
+        {
+            return None;
+        }
+        hurdle.tighten_second_leg_target(
+            leg_b,
+            first_settled_sac,
+            re.executable_notional_usd.min(post_rem),
+            re.net_edge_bp,
+        )
     } else {
-        hurdle.admits(
+        hurdle.tighten_second_leg_target(
+            leg_b,
+            first_settled_sac,
             full_score.executable_notional_usd.min(post_rem),
             full_score.net_edge_bp,
         )
@@ -302,7 +302,7 @@ pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
     reval_passive: bool,
     rot_inp: ReplayRotationInputs<'_>,
     sessions: &mut [K],
-    prior_in_flight: &[(usize, f64)],
+    (prior_in_flight, first_settled_sac): (&[(usize, f64)], Option<f64>),
     batch_rot_plan: &mut Option<RotationPlan>,
 ) -> Option<Option<RotationDecision>> {
     let second_leg = batch_rot_plan
@@ -310,19 +310,24 @@ pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
         .filter(|p| p.first_leg_fired)
         .and_then(|p| p.leg_for_slot(sym_idx));
     if let Some(leg_b) = second_leg {
-        if !batch_rot_plan
+        if let Some(tightened) = batch_rot_plan
             .as_ref()
             .and_then(|p| p.release_hurdle)
-            .is_some_and(|hurdle| {
+            .and_then(|hurdle| {
                 is_replay_second_leg_still_needed(
                     &rot_inp,
                     sessions,
                     leg_b,
                     hurdle,
                     prior_in_flight,
+                    first_settled_sac,
                 )
             })
         {
+            if let Some(plan) = batch_rot_plan.as_mut() {
+                plan.set_leg_target_exit_bp(sym_idx, tightened);
+            }
+        } else {
             *batch_rot_plan = None;
         }
         return None;

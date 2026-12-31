@@ -103,6 +103,10 @@ pub(in crate::strategy::basis_replay) struct ReplayRotationTracker {
     pending_in_flight: BTreeMap<usize, PendingInFlightRotation>,
     active_captures: Vec<PendingChallengerCapture>,
     in_flight_captures: BTreeMap<usize, Vec<PendingChallengerCapture>>,
+    /// Challenger entry fills that settled while same-wave rotation exits on a binding venue were
+    /// still finishing Leg 2 in `pending_in_flight` (flushed once the wave's last leg settles).
+    pending_settled_challenger_fills:
+        BTreeMap<usize, (ChallengerCaptureFill, Vec<PendingChallengerCapture>)>,
     attribution: RotationAttributionAccumulator,
 }
 
@@ -120,7 +124,46 @@ impl ReplayRotationTracker {
             pending_in_flight: BTreeMap::new(),
             active_captures: Vec::new(),
             in_flight_captures: BTreeMap::new(),
+            pending_settled_challenger_fills: BTreeMap::new(),
             attribution: RotationAttributionAccumulator::default(),
+        }
+    }
+
+    fn flush_settled_challenger_fill_if_ready(&mut self, chal_idx: usize) {
+        if !self.has_in_flight_rotation_for(chal_idx)
+            && let Some((fill, caps)) = self.pending_settled_challenger_fills.remove(&chal_idx)
+            && !caps.is_empty()
+        {
+            self.attribution.record_challenger_captures(&caps, fill);
+        }
+    }
+
+    fn record_or_defer_challenger_fill(
+        &mut self,
+        chal_idx: usize,
+        caps: Vec<PendingChallengerCapture>,
+        fill: ChallengerCaptureFill,
+    ) {
+        if self.has_in_flight_rotation_for(chal_idx) {
+            match self.pending_settled_challenger_fills.get_mut(&chal_idx) {
+                Some((prev_fill, prev_caps)) => {
+                    *prev_fill = fill;
+                    for cap in caps {
+                        if !prev_caps
+                            .iter()
+                            .any(|c| c.incumbent_slot_idx == cap.incumbent_slot_idx)
+                        {
+                            prev_caps.push(cap);
+                        }
+                    }
+                }
+                None => {
+                    self.pending_settled_challenger_fills
+                        .insert(chal_idx, (fill, caps));
+                }
+            }
+        } else if !caps.is_empty() {
+            self.attribution.record_challenger_captures(&caps, fill);
         }
     }
 
@@ -130,23 +173,38 @@ impl ReplayRotationTracker {
             .any(|p| p.dec.challenger_slot_idx == chal_idx)
     }
 
-    pub(in crate::strategy::basis_replay) fn prior_in_flight_for_plan(
+    pub(in crate::strategy::basis_replay) fn second_leg_prior_for_plan(
         &self,
         plan: Option<&RotationPlan>,
         sym_idx: usize,
-    ) -> Vec<(usize, f64)> {
-        let Some(chal_idx) = plan
-            .filter(|p| p.first_leg_fired)
-            .and_then(|p| p.leg_for_slot(sym_idx))
-            .map(|leg| leg.challenger_slot_idx)
-        else {
-            return Vec::new();
+    ) -> (Vec<(usize, f64)>, Option<f64>) {
+        let Some(p) = plan.filter(|p| p.first_leg_fired) else {
+            return (Vec::new(), None);
         };
-        self.pending_in_flight
+        let Some(leg_b) = p.leg_for_slot(sym_idx) else {
+            return (Vec::new(), None);
+        };
+        let chal_idx = leg_b.challenger_slot_idx;
+        let prior_in_flight: Vec<(usize, f64)> = self
+            .pending_in_flight
             .iter()
-            .filter(|(_, p)| p.dec.challenger_slot_idx == chal_idx)
-            .map(|(&inc, p)| (inc, p.planned_frac))
-            .collect()
+            .filter(|(_, pend)| pend.dec.challenger_slot_idx == chal_idx)
+            .map(|(&inc, pend)| (inc, pend.planned_frac))
+            .collect();
+        let first_settled_sac = p
+            .release_hurdle
+            .and_then(|h| h.first_slot_for_second(sym_idx))
+            .filter(|first_slot| !self.pending_in_flight.contains_key(first_slot))
+            .and_then(|first_slot| {
+                self.active_captures
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        c.incumbent_slot_idx == first_slot && c.challenger_slot_idx == chal_idx
+                    })
+                    .map(|c| c.realized_sacrifice_bps)
+            });
+        (prior_in_flight, first_settled_sac)
     }
 
     fn expire_stale_active_captures(&mut self, now_ms: u64) {
@@ -195,6 +253,16 @@ impl ReplayRotationTracker {
         sessions: &[K],
     ) {
         let chal = cap.challenger_slot_idx;
+        if let Some((_, settled_caps)) = self.pending_settled_challenger_fills.get_mut(&chal) {
+            if !settled_caps
+                .iter()
+                .any(|c| c.incumbent_slot_idx == cap.incumbent_slot_idx)
+            {
+                settled_caps.push(cap);
+            }
+            self.flush_settled_challenger_fill_if_ready(chal);
+            return;
+        }
         if let Some(in_flight_vec) = self.in_flight_captures.get_mut(&chal)
             && !in_flight_vec
                 .iter()
@@ -384,8 +452,9 @@ impl ReplayRotationTracker {
         if self.in_flight_captures.contains_key(&sym_idx) {
             if let Some(fill) = sessions[sym_idx].pre_decision_entry_fill() {
                 if let Some(caps) = self.in_flight_captures.remove(&sym_idx) {
-                    self.attribution.record_challenger_captures(
-                        &caps,
+                    self.record_or_defer_challenger_fill(
+                        sym_idx,
+                        caps,
                         ChallengerCaptureFill {
                             captured_notional_usd: fill.one_side_notional_usd,
                             realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
@@ -400,8 +469,9 @@ impl ReplayRotationTracker {
                 }
             } else if let Some(fill) = sessions[sym_idx].post_decision_entry_fill() {
                 if let Some(caps) = self.in_flight_captures.remove(&sym_idx) {
-                    self.attribution.record_challenger_captures(
-                        &caps,
+                    self.record_or_defer_challenger_fill(
+                        sym_idx,
+                        caps,
                         ChallengerCaptureFill {
                             captured_notional_usd: fill.one_side_notional_usd,
                             realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
@@ -430,8 +500,8 @@ impl ReplayRotationTracker {
             None
         };
         if let Some((pend, end_abs_inv)) = settled_opt {
-            let (eff_armed, eff_until) =
-                self.refresh_wave_window(pend.dec.challenger_slot_idx, now_ms, cooldown_ms);
+            let chal = pend.dec.challenger_slot_idx;
+            let (eff_armed, eff_until) = self.refresh_wave_window(chal, now_ms, cooldown_ms);
             if let Some(cap) = self.settle_rotation_fill(
                 sym_idx,
                 pend.dec,
@@ -442,6 +512,7 @@ impl ReplayRotationTracker {
             ) {
                 self.open_active_capture(cap, now_ms, sessions);
             }
+            self.flush_settled_challenger_fill_if_ready(chal);
         }
 
         let mut rot_dispatched = false;
@@ -553,31 +624,44 @@ impl ReplayRotationTracker {
             .pending_in_flight
             .values()
             .any(|p| p.dec.challenger_slot_idx == sym_idx);
-        if !self.active_captures.is_empty()
-            && self.active_captures[0].challenger_slot_idx == sym_idx
-        {
+        let has_active_for_sym = !self.active_captures.is_empty()
+            && self.active_captures[0].challenger_slot_idx == sym_idx;
+        if has_active_for_sym || any_pending_for_sym {
             let all_incs_settled = !any_pending_for_sym
                 && self
                     .active_captures
                     .iter()
                     .all(|c| !sessions[c.incumbent_slot_idx].has_in_flight_exit());
             if let Some(fill) = sessions[sym_idx].post_decision_entry_fill() {
-                let caps = std::mem::take(&mut self.active_captures);
-                self.attribution.record_challenger_captures(
-                    &caps,
+                let caps = if has_active_for_sym {
+                    std::mem::take(&mut self.active_captures)
+                } else {
+                    Vec::new()
+                };
+                self.record_or_defer_challenger_fill(
+                    sym_idx,
+                    caps,
                     ChallengerCaptureFill {
                         captured_notional_usd: fill.one_side_notional_usd,
                         realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
                     },
                 );
             } else if sessions[sym_idx].has_in_flight_entry() {
-                let caps = std::mem::take(&mut self.active_captures);
-                if let Some(prev) = self.in_flight_captures.insert(sym_idx, caps) {
-                    for cap in prev {
-                        self.attribution.record_priority_window_expired(cap);
+                let caps = if has_active_for_sym {
+                    std::mem::take(&mut self.active_captures)
+                } else {
+                    Vec::new()
+                };
+                let entry = self.in_flight_captures.entry(sym_idx).or_default();
+                for cap in caps {
+                    if !entry
+                        .iter()
+                        .any(|c| c.incumbent_slot_idx == cap.incumbent_slot_idx)
+                    {
+                        entry.push(cap);
                     }
                 }
-            } else if all_incs_settled {
+            } else if has_active_for_sym && all_incs_settled {
                 let caps = std::mem::take(&mut self.active_captures);
                 for cap in caps {
                     self.attribution.record_priority_window_expired(cap);
@@ -615,12 +699,34 @@ impl ReplayRotationTracker {
                 pend.start_one_side_usd,
                 (pend.armed_ms, pend.until_ms),
             ) {
-                self.attribution.record_priority_window_expired(cap);
+                let chal = cap.challenger_slot_idx;
+                if let Some((_, caps)) = self.pending_settled_challenger_fills.get_mut(&chal) {
+                    if !caps
+                        .iter()
+                        .any(|c| c.incumbent_slot_idx == cap.incumbent_slot_idx)
+                    {
+                        caps.push(cap);
+                    }
+                } else {
+                    self.attribution.record_priority_window_expired(cap);
+                }
+            }
+        }
+        let deferred = std::mem::take(&mut self.pending_settled_challenger_fills);
+        for (_, (fill, caps)) in deferred {
+            if !caps.is_empty() {
+                self.attribution.record_challenger_captures(&caps, fill);
             }
         }
     }
 
     pub(in crate::strategy::basis_replay) fn flush_pending_captures(&mut self) {
+        let deferred = std::mem::take(&mut self.pending_settled_challenger_fills);
+        for (_, (fill, caps)) in deferred {
+            if !caps.is_empty() {
+                self.attribution.record_challenger_captures(&caps, fill);
+            }
+        }
         for cap in self.active_captures.drain(..) {
             self.attribution.record_priority_window_expired(cap);
         }

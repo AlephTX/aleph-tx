@@ -501,8 +501,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                     let remaining_incumbents: Vec<usize> = std::iter::once(sym_idx)
                         .chain(batch.iter().map(|&(i, _)| i))
                         .collect();
-                    let prior =
-                        rot_tracker.prior_in_flight_for_plan(batch_rot_plan.as_ref(), sym_idx);
+                    let (prior, first_sac) =
+                        rot_tracker.second_leg_prior_for_plan(batch_rot_plan.as_ref(), sym_idx);
                     let vc = venue_caps_rt.as_ref().map(|rt| {
                         rt.view(
                             &sym_reserved_primary,
@@ -538,7 +538,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                             revalidate_canceling_slot: reval_passive.then_some(sym_idx),
                         },
                         &mut sessions,
-                        &prior,
+                        (&prior, first_sac),
                         &mut batch_rot_plan,
                     ) {
                         rot_tracker.update_pending_passive_preempt_decision(sym_idx, passive_dec);
