@@ -157,7 +157,9 @@ pub struct RiskCapBindingSummary {
     pub max_single_symbol_tightening_ratio: f64,
 }
 
-/// Compare pre-clamp and post-clamp [`BasisCoreConfig`] slices to summarize active cap binding.
+/// Compare pre-clamp and post-clamp [`BasisCoreConfig`] slices to summarize active cap binding
+/// across all four clamped fields (`max_notional_usd`, `max_total_notional_usd`, `clip_usd`,
+/// `max_order_usd`), failing closed on non-finite, negative, or cap-relaxing (`post > pre`) inputs.
 pub(crate) fn summarize_risk_cap_binding(
     pre: &[BasisCoreConfig],
     post: &[BasisCoreConfig],
@@ -173,20 +175,50 @@ pub(crate) fn summarize_risk_cap_binding(
     let mut static_sum = 0.0_f64;
     let mut effective_sum = 0.0_f64;
     let mut max_ratio = 0.0_f64;
-    for (a, b) in pre.iter().zip(post.iter()) {
-        static_sum += a.max_notional_usd;
-        effective_sum += b.max_notional_usd;
-        if b.max_notional_usd + 1e-9 < a.max_notional_usd {
+    for (idx, (a, b)) in pre.iter().zip(post.iter()).enumerate() {
+        for (field, pre_v, post_v) in [
+            ("max_notional_usd", a.max_notional_usd, b.max_notional_usd),
+            (
+                "max_total_notional_usd",
+                a.max_total_notional_usd,
+                b.max_total_notional_usd,
+            ),
+            ("clip_usd", a.clip_usd, b.clip_usd),
+            ("max_order_usd", a.max_order_usd, b.max_order_usd),
+        ] {
+            ensure!(
+                pre_v.is_finite() && pre_v >= 0.0 && post_v.is_finite() && post_v >= 0.0,
+                "non-finite or negative {field} at symbol index {idx}: pre={pre_v}, post={post_v}"
+            );
+            ensure!(
+                post_v <= pre_v + 1e-9,
+                "tighten-only violation on {field} at symbol index {idx}: post={post_v} > pre={pre_v}"
+            );
+        }
+        let pre_ntl = a.max_notional_usd.max(a.max_total_notional_usd);
+        let post_ntl = b.max_notional_usd.max(b.max_total_notional_usd);
+        static_sum += pre_ntl;
+        effective_sum += post_ntl;
+        let notional_tightened =
+            post_ntl + 1e-9 < pre_ntl || b.max_notional_usd + 1e-9 < a.max_notional_usd;
+        if notional_tightened {
             tightened_notional_symbols += 1;
+            if pre_ntl > 0.0 {
+                max_ratio = max_ratio.max((1.0 - post_ntl / pre_ntl).clamp(0.0, 1.0));
+            }
             if a.max_notional_usd > 0.0 {
-                let ratio = (1.0 - b.max_notional_usd / a.max_notional_usd).clamp(0.0, 1.0);
-                max_ratio = max_ratio.max(ratio);
+                max_ratio =
+                    max_ratio.max((1.0 - b.max_notional_usd / a.max_notional_usd).clamp(0.0, 1.0));
             }
         }
-        if b.clip_usd + 1e-9 < a.clip_usd {
+        if b.clip_usd + 1e-9 < a.clip_usd || b.max_order_usd + 1e-9 < a.max_order_usd {
             tightened_clip_symbols += 1;
         }
     }
+    ensure!(
+        static_sum.is_finite() && effective_sum.is_finite() && max_ratio.is_finite(),
+        "risk cap binding summary produced non-finite totals"
+    );
     Ok(RiskCapBindingSummary {
         total_symbols: pre.len(),
         tightened_notional_symbols,

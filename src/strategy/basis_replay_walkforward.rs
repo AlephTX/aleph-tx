@@ -364,7 +364,7 @@ fn build_window_ablation_arms(
     arms
 }
 
-fn aggregate_arms_across_windows(
+pub(super) fn aggregate_arms_across_windows(
     windows: &[WalkForwardWindowReport],
 ) -> Result<Vec<WalkForwardArmAggregate>> {
     let first = windows
@@ -428,6 +428,18 @@ fn aggregate_arms_across_windows(
             let arm = &w.ablation.arms[arm_idx];
             let sk = &arm.same_kernel;
             let eq = sk.portfolio_terminal_net_equity_delta_usd;
+            ensure!(
+                eq.is_finite()
+                    && sk.portfolio_traded_notional_usd.is_finite()
+                    && sk.portfolio_realized_pnl_usd.is_finite()
+                    && sk.portfolio_fees_usd.is_finite()
+                    && sk.portfolio_net_cash_usd.is_finite()
+                    && sk.portfolio_net_cash_with_realized_funding_usd.is_finite()
+                    && sk.peak_portfolio_gross_notional_usd.is_finite()
+                    && sk.max_portfolio_drawdown_usd.is_finite(),
+                "non-finite SameKernel metric on window '{}' arm '{arm_name}'",
+                w.window_label
+            );
             window_equities.push(eq);
             if eq > 0.0 {
                 positive_equity_windows += 1;
@@ -492,7 +504,8 @@ fn aggregate_arms_across_windows(
             (None, None)
         };
         let aggregate_breakeven_extra_bps = (cumulative_traded_notional_usd > 0.0)
-            .then(|| (cumulative_terminal_equity_usd / cumulative_traded_notional_usd) * 10_000.0);
+            .then(|| (cumulative_terminal_equity_usd / cumulative_traded_notional_usd) * 10_000.0)
+            .filter(|v| v.is_finite());
 
         aggregates.push(WalkForwardArmAggregate {
             name: arm_name.to_owned(),
@@ -554,31 +567,33 @@ pub fn run_walkforward_from_spec_file(
         .with_context(|| format!("parse WalkForwardSpec '{}'", spec_path.display()))?;
     spec.validate()?;
 
-    let spec_dir = spec_path.parent();
-    // Pre-flight all window labels and paths fail-closed before reading any tape data.
-    for w in &spec.windows {
-        let w_label = w.window_label.trim();
-        validate_unsealed_identifier("window_label", w_label)?;
-        let eval_mp = resolve_manifest_path(spec_dir, &w.manifest_path);
-        validate_unsealed_path("window manifest_path", &eval_mp)?;
-        if let Some(cp) = &w.calibration_manifest_path {
-            let resolved_cp = resolve_manifest_path(spec_dir, cp);
-            validate_unsealed_path("window calibration_manifest_path", &resolved_cp)?;
-        }
+    struct PreloadedWindow {
+        window_label: String,
+        calib_label: String,
+        eval_manifest_path: PathBuf,
+        calib_manifest_path: Option<PathBuf>,
+        eval_manifest: PortfolioReplayManifest,
+        eval_configs: Vec<BasisReplayConfig>,
+        eval_start_ms: u64,
+        eval_end_ms: u64,
+        drain_end_ms: u64,
     }
 
-    let use_pair_rot = spec.include_pair_rotation || include_pair_rotation_override;
-    let mut window_reports = Vec::with_capacity(spec.windows.len());
+    let spec_dir = spec_path.parent();
+    // Upfront full pre-flight across ALL windows (manifests, internal sealed paths, chronological
+    // non-overlap, prior-window drain bounds, and m_cum_trials) BEFORE opening any tape stream.
+    let mut preloaded = Vec::with_capacity(spec.windows.len());
     let mut prev_drain_end_ms: Option<u64> = None;
     let mut max_min_m_cum_trials: Option<u64> = None;
 
     for w in &spec.windows {
         let w_label = w.window_label.trim();
         validate_unsealed_identifier("window_label", w_label)?;
+        let calib_label = format!("{cohort_label}_{w_label}");
         let eval_manifest_path = resolve_manifest_path(spec_dir, &w.manifest_path);
         validate_unsealed_path("window manifest_path", &eval_manifest_path)?;
         let (eval_manifest, eval_configs) =
-            load_manifest_and_configs(cohort_label, &eval_manifest_path)?;
+            load_manifest_and_configs(&calib_label, &eval_manifest_path)?;
         if let Some(m) = eval_manifest.min_m_cum_trials {
             max_min_m_cum_trials = Some(max_min_m_cum_trials.map_or(m, |cur| cur.max(m)));
         }
@@ -608,48 +623,101 @@ pub fn run_walkforward_from_spec_file(
         }
         prev_drain_end_ms = Some(drain_end_ms);
 
-        let calib_label = format!("{cohort_label}_{w_label}");
-        let calibration = match spec.calibration_mode {
-            WalkForwardCalibrationMode::WarmupSelf => {
-                calibrate_basis_portfolio_risk_from_manifest_file(
-                    &calib_label,
-                    &eval_manifest_path,
-                    &spec.calibration,
-                )?
-            }
+        let calib_manifest_path = match spec.calibration_mode {
+            WalkForwardCalibrationMode::WarmupSelf => None,
             WalkForwardCalibrationMode::PriorWindow => {
                 let raw_cp = w
                     .calibration_manifest_path
                     .as_ref()
                     .context("missing calibration_manifest_path")?;
-                let calib_manifest_path = resolve_manifest_path(spec_dir, raw_cp);
-                validate_unsealed_path("window calibration_manifest_path", &calib_manifest_path)?;
+                let resolved_cp = resolve_manifest_path(spec_dir, raw_cp);
+                validate_unsealed_path("window calibration_manifest_path", &resolved_cp)?;
+                let (prior_manifest, prior_configs) =
+                    load_manifest_and_configs(&calib_label, &resolved_cp)?;
+                if let Some(m) = prior_manifest.min_m_cum_trials {
+                    max_min_m_cum_trials = Some(max_min_m_cum_trials.map_or(m, |cur| cur.max(m)));
+                }
+                let max_prior_drain = prior_configs
+                    .iter()
+                    .map(|c| c.window.drain_end_ms)
+                    .max()
+                    .context("prior calibration configs cannot be empty")?;
+                ensure!(
+                    max_prior_drain <= eval_start_ms,
+                    "prior calibration manifest for window '{}' has drain_end_ms ({max_prior_drain}) overlapping eval_start_ms ({eval_start_ms}); cross-window look-ahead is forbidden",
+                    w_label
+                );
+                Some(resolved_cp)
+            }
+        };
+
+        preloaded.push(PreloadedWindow {
+            window_label: w_label.to_owned(),
+            calib_label,
+            eval_manifest_path,
+            calib_manifest_path,
+            eval_manifest,
+            eval_configs,
+            eval_start_ms,
+            eval_end_ms,
+            drain_end_ms,
+        });
+    }
+
+    let use_pair_rot = spec.include_pair_rotation
+        || include_pair_rotation_override
+        || preloaded
+            .iter()
+            .any(|w| w.eval_manifest.cap_rotation.max_incumbents_per_rotation >= 2);
+    let mut window_reports = Vec::with_capacity(preloaded.len());
+
+    for pw in preloaded {
+        let calibration = match spec.calibration_mode {
+            WalkForwardCalibrationMode::WarmupSelf => {
+                calibrate_basis_portfolio_risk_from_manifest_file(
+                    &pw.calib_label,
+                    &pw.eval_manifest_path,
+                    &spec.calibration,
+                )?
+            }
+            WalkForwardCalibrationMode::PriorWindow => {
+                let cp = pw
+                    .calib_manifest_path
+                    .as_ref()
+                    .context("missing preloaded calibration_manifest_path")?;
                 calibrate_prior_manifest_file_for_target_eval_start(
-                    &calib_label,
-                    &calib_manifest_path,
-                    eval_start_ms,
+                    &pw.calib_label,
+                    cp,
+                    pw.eval_start_ms,
                     &spec.calibration,
                 )?
             }
         };
 
-        let risk_cap_binding =
-            compute_window_binding_summary(&eval_manifest, &eval_configs, &calibration.request)?;
+        let risk_cap_binding = compute_window_binding_summary(
+            &pw.eval_manifest,
+            &pw.eval_configs,
+            &calibration.request,
+        )?;
         let arms = build_window_ablation_arms(
-            &eval_manifest,
-            &eval_configs,
+            &pw.eval_manifest,
+            &pw.eval_configs,
             &calibration.request,
             use_pair_rot,
             spec.ablate_risk_cap_plan,
         );
-        let ablation =
-            run_ablation_matrix_from_manifest_file(&calib_label, &eval_manifest_path, &arms, tol)?;
+        let ablation = run_ablation_matrix_from_manifest_file(
+            &pw.calib_label,
+            &pw.eval_manifest_path,
+            &arms,
+            tol,
+        )?;
 
         window_reports.push(WalkForwardWindowReport {
-            window_label: w_label.to_owned(),
-            eval_start_ms,
-            eval_end_ms,
-            drain_end_ms,
+            window_label: pw.window_label,
+            eval_start_ms: pw.eval_start_ms,
+            eval_end_ms: pw.eval_end_ms,
+            drain_end_ms: pw.drain_end_ms,
             calibration,
             risk_cap_binding,
             ablation,

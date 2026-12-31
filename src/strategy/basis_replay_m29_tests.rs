@@ -509,3 +509,201 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
+    use crate::strategy::basis_replay::walkforward::aggregate_arms_across_windows;
+    use crate::strategy::portfolio_risk_apply::{
+        clamp_basis_core_caps, summarize_risk_cap_binding,
+    };
+
+    // (1) R9 [P1-1]: multi-tranche max_total_notional_usd & max_order_usd tightening + fail-closed.
+    let win = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 1_000,
+        eval_end_ms: 20_000,
+        drain_end_ms: 25_000,
+    };
+    let mut pre = seq_cfg(win, 25.0, 50.0, 10.0, 0, 0).core;
+    pre.max_notional_usd = 50.0;
+    pre.max_total_notional_usd = 200.0;
+    pre.clip_usd = 25.0;
+    pre.max_order_usd = 25.0;
+    let mut post = pre.clone();
+    clamp_basis_core_caps(&mut post, 80.0, 40.0);
+    assert_eq!(post.max_notional_usd, 50.0);
+    assert_eq!(post.max_total_notional_usd, 80.0);
+    let summary = summarize_risk_cap_binding(&[pre.clone()], &[post]).unwrap();
+    assert_eq!(summary.tightened_notional_symbols, 1);
+    assert_eq!(summary.tightened_clip_symbols, 0);
+    assert!((summary.static_sum_max_notional_usd - 200.0).abs() < 1e-9);
+    assert!((summary.effective_sum_max_notional_usd - 80.0).abs() < 1e-9);
+    assert!((summary.max_single_symbol_tightening_ratio - 0.60).abs() < 1e-9);
+
+    // max_order_usd-only tightening increments tightened_clip_symbols.
+    let mut pre_ord = pre.clone();
+    pre_ord.max_order_usd = 35.0;
+    let mut post_ord = pre_ord.clone();
+    clamp_basis_core_caps(&mut post_ord, 200.0, 25.0);
+    let s_ord = summarize_risk_cap_binding(&[pre_ord], &[post_ord]).unwrap();
+    assert_eq!(s_ord.tightened_clip_symbols, 1);
+
+    // NaN & cap-relaxing (post > pre) MUST fail closed.
+    let mut bad_nan = pre.clone();
+    bad_nan.max_total_notional_usd = f64::NAN;
+    assert!(summarize_risk_cap_binding(&[pre.clone()], &[bad_nan]).is_err());
+    let mut bad_relax = pre.clone();
+    bad_relax.max_notional_usd = 60.0;
+    assert!(summarize_risk_cap_binding(&[pre], &[bad_relax]).is_err());
+
+    // (2) R9 [P1-2]: upfront pre-flight catches hidden sealed tape_path in Window 1 BEFORE reading
+    // Window 0's tape, folds PriorWindow min_m_cum_trials, and auto-detects max_incumbents >= 2.
+    let dir = std::env::temp_dir().join(format!("alephtx_m29_r2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let m34 = write_two_sym_window_manifest(
+        &dir,
+        &WindowFixtureSpec {
+            tag: "w34",
+            warmup_start_ms: 1_000,
+            eval_start_ms: 71_000,
+            eval_end_ms: 91_000,
+            drain_end_ms: 100_000,
+            mu_warmup_bps: &[0.0, 1.0, -1.0, 1.2, -0.8, 1.0, -0.5],
+            nvda_warmup_bps: &[0.0, 22.0, -18.0, 26.0, -14.0, 24.0, -20.0],
+            eval_bps: &[(5_000, 1.0, 18.0), (15_000, -1.0, -16.0)],
+            drain_bps: (0.0, 0.0),
+        },
+    );
+    let m35 = write_two_sym_window_manifest(
+        &dir,
+        &WindowFixtureSpec {
+            tag: "w35",
+            warmup_start_ms: 110_000,
+            eval_start_ms: 120_000,
+            eval_end_ms: 145_000,
+            drain_end_ms: 150_000,
+            mu_warmup_bps: &[0.0],
+            nvda_warmup_bps: &[0.0],
+            eval_bps: &[(1_000, -20.0, -20.0), (10_000, 0.0, 0.0)],
+            drain_bps: (0.0, 0.0),
+        },
+    );
+
+    // Bump W34 min_m_cum_trials to 1200 and enable max_incumbents_per_rotation=2 on W35.
+    let mut m34_obj: PortfolioReplayManifest =
+        serde_json::from_str(&std::fs::read_to_string(&m34).unwrap()).unwrap();
+    m34_obj.min_m_cum_trials = Some(1_200);
+    std::fs::write(&m34, serde_json::to_string_pretty(&m34_obj).unwrap()).unwrap();
+
+    let mut m35_obj: PortfolioReplayManifest =
+        serde_json::from_str(&std::fs::read_to_string(&m35).unwrap()).unwrap();
+    m35_obj.cap_rotation.max_incumbents_per_rotation = 2;
+    std::fs::write(&m35, serde_json::to_string_pretty(&m35_obj).unwrap()).unwrap();
+
+    let prior_spec = WalkForwardSpec {
+        calibration_mode: WalkForwardCalibrationMode::PriorWindow,
+        calibration: default_wf_calib(),
+        ablate_risk_cap_plan: true,
+        include_pair_rotation: false,
+        windows: vec![WalkForwardWindowSpec {
+            window_label: "W35".into(),
+            manifest_path: m35.clone(),
+            calibration_manifest_path: Some(m34.clone()),
+        }],
+    };
+    let prior_spec_p = dir.join("prior_spec.json");
+    std::fs::write(
+        &prior_spec_p,
+        serde_json::to_string_pretty(&prior_spec).unwrap(),
+    )
+    .unwrap();
+    let cli_val = run_portfolio_walkforward_cli_args(&[
+        "--cohort".into(),
+        "W35_prior_r2".into(),
+        "--strict-parity".into(),
+        prior_spec_p.to_str().unwrap().into(),
+    ])
+    .expect("PriorWindow walk-forward must succeed");
+    assert_eq!(
+        cli_val["m_cum_trials_applied"],
+        serde_json::json!(1_200),
+        "PriorWindow calibration manifest min_m_cum_trials must fold into m_cum_trials_applied"
+    );
+    let mut rep_val = cli_val;
+    rep_val
+        .as_object_mut()
+        .unwrap()
+        .remove("m_cum_trials_applied");
+    let rep: WalkForwardReport = serde_json::from_value(rep_val).unwrap();
+    assert_eq!(
+        rep.arms.len(),
+        12,
+        "manifest max_incumbents_per_rotation=2 must auto-select 10+2 M26+M27 arm matrix"
+    );
+    assert!(rep.arms.iter().any(|a| a.name == "m26a_cap_rotation_pair"));
+
+    // Pre-flight proof: delete Window 0's tape file so executing Window 0 would fail with "does not
+    // exist", while Window 1's innocuous filename `second.json` hides a sealed `W42` tape_path.
+    // Pre-flight MUST reject `W42` BEFORE ever opening Window 0's tape!
+    let mut w0_missing_tape = m34_obj;
+    w0_missing_tape.entries[0].tape_path = dir.join("nonexistent_w34_mu.ndjson");
+    let w0_p = dir.join("first.json");
+    std::fs::write(
+        &w0_p,
+        serde_json::to_string_pretty(&w0_missing_tape).unwrap(),
+    )
+    .unwrap();
+    let mut w1_hidden_sealed = m35_obj;
+    w1_hidden_sealed.entries[0].tape_path = dir.join("W42/mu.ndjson");
+    let w1_p = dir.join("second.json");
+    std::fs::write(
+        &w1_p,
+        serde_json::to_string_pretty(&w1_hidden_sealed).unwrap(),
+    )
+    .unwrap();
+    let preflight_spec = WalkForwardSpec {
+        calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
+        calibration: default_wf_calib(),
+        ablate_risk_cap_plan: true,
+        include_pair_rotation: false,
+        windows: vec![
+            WalkForwardWindowSpec {
+                window_label: "W34".into(),
+                manifest_path: w0_p,
+                calibration_manifest_path: None,
+            },
+            WalkForwardWindowSpec {
+                window_label: "W35".into(),
+                manifest_path: w1_p,
+                calibration_manifest_path: None,
+            },
+        ],
+    };
+    let pf_p = dir.join("preflight_spec.json");
+    std::fs::write(
+        &pf_p,
+        serde_json::to_string_pretty(&preflight_spec).unwrap(),
+    )
+    .unwrap();
+    let err =
+        run_walkforward_from_spec_file("W34-W35_pf", &pf_p, false, ParityTolerance::default())
+            .expect_err("hidden W42 tape_path in Window 1 must fail in pre-flight");
+    assert!(
+        err.to_string().contains("W42"),
+        "expected upfront sealed W42 rejection before opening Window 0 tape, got: {err}"
+    );
+
+    // (3) R9 [P2-1]: NaN SameKernel metric fails closed inside aggregate_arms_across_windows.
+    let mut poisoned = rep.windows;
+    poisoned[0].ablation.arms[0]
+        .same_kernel
+        .portfolio_terminal_net_equity_delta_usd = f64::NAN;
+    assert!(
+        aggregate_arms_across_windows(&poisoned).is_err(),
+        "NaN equity must fail closed in aggregate_arms_across_windows"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
