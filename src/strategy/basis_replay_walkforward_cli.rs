@@ -11,7 +11,7 @@ use super::super::*;
 use super::{WalkForwardReport, run_walkforward_from_spec_file_with_promotion_overrides};
 use std::fmt::Write as _;
 
-const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] <WALKFORWARD_SPEC>";
+const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] <WALKFORWARD_SPEC>";
 
 impl WalkForwardReport {
     /// Render a compact Markdown report containing both the per-window causal calibration audit
@@ -112,6 +112,8 @@ struct WalkForwardCliArgs {
     pbo_embargo: Option<usize>,
     max_top_window_share: Option<f64>,
     max_top_symbol_share: Option<f64>,
+    max_by_fdr_q: Option<f64>,
+    max_holm_fwer_p: Option<f64>,
 }
 
 fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
@@ -126,6 +128,8 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
     let mut pbo_embargo: Option<usize> = None;
     let mut max_top_window_share: Option<f64> = None;
     let mut max_top_symbol_share: Option<f64> = None;
+    let mut max_by_fdr_q: Option<f64> = None;
+    let mut max_holm_fwer_p: Option<f64> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -253,6 +257,46 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
                     .with_context(|| format!("invalid --max-top-symbol-share '{raw}'"))?,
             );
             idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-by-fdr-q=") {
+            ensure!(max_by_fdr_q.is_none(), "duplicate --max-by-fdr-q flag");
+            max_by_fdr_q = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-by-fdr-q '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-by-fdr-q" {
+            ensure!(max_by_fdr_q.is_none(), "duplicate --max-by-fdr-q flag");
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--max-by-fdr-q requires a float; {WALKFORWARD_CLI_USAGE}")
+            })?;
+            max_by_fdr_q = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-by-fdr-q '{raw}'"))?,
+            );
+            idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-holm-fwer-p=") {
+            ensure!(
+                max_holm_fwer_p.is_none(),
+                "duplicate --max-holm-fwer-p flag"
+            );
+            max_holm_fwer_p = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-holm-fwer-p '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-holm-fwer-p" {
+            ensure!(
+                max_holm_fwer_p.is_none(),
+                "duplicate --max-holm-fwer-p flag"
+            );
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--max-holm-fwer-p requires a float; {WALKFORWARD_CLI_USAGE}")
+            })?;
+            max_holm_fwer_p = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-holm-fwer-p '{raw}'"))?,
+            );
+            idx += 2;
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -291,6 +335,8 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
         pbo_embargo,
         max_top_window_share,
         max_top_symbol_share,
+        max_by_fdr_q,
+        max_holm_fwer_p,
     })
 }
 
@@ -320,6 +366,8 @@ pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json:
             pbo_embargo_windows: parsed.pbo_embargo,
             max_top_window_share: parsed.max_top_window_share,
             max_top_symbol_share: parsed.max_top_symbol_share,
+            max_by_fdr_q: parsed.max_by_fdr_q,
+            max_holm_fwer_p: parsed.max_holm_fwer_p,
         },
         env_trials,
         ParityTolerance::default(),

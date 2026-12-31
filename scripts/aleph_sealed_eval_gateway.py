@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -1616,11 +1617,230 @@ def _extract_manifest_min_m_cum(resolved_manifest: Path, *, required: bool) -> i
     return val
 
 
-def _count_methodology_trials(inventory_path: Path) -> int:
-    if not inventory_path.is_file():
-        return 0
-    count = 0
-    with inventory_path.open("r", encoding="utf-8") as handle:
+_MAX_INVENTORY_FILE_BYTES = 64 * 1024 * 1024
+
+
+def _strict_json_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON object key in trial history")
+    return out
+
+
+def _trial_record_fingerprint(value: Any) -> str:
+    canonical = json.dumps(
+        value,
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _iter_strict_ndjson_rows(handle: Any, label: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    handle.seek(0)
+    for line_no, raw in enumerate(handle, start=1):
+        if not raw.strip():
+            continue
+        if not raw.endswith("\n"):
+            raise RuntimeError(f"truncated non-newline-terminated {label} at line {line_no}")
+        try:
+            item = json.loads(raw, object_pairs_hook=_strict_json_object_pairs)
+        except ValueError as exc:
+            raise RuntimeError(f"malformed {label} JSON at line {line_no}: {exc}") from exc
+        if not isinstance(item, dict):
+            raise RuntimeError(f"non-object {label} row at line {line_no}")
+        rows.append(item)
+    return rows
+
+
+def _open_regular_nofollow(path: Path, label: str) -> tuple[int, os.stat_result]:
+    if path.is_symlink():
+        raise ValueError(f"refusing symlinked {label}: {path.name}")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise RuntimeError(f"cannot open {label} '{path.name}': {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{label} is not a regular file: {path.name}")
+        if info.st_size > _MAX_INVENTORY_FILE_BYTES:
+            raise ValueError(
+                f"{label} '{path.name}' exceeds maximum size ({info.st_size} > {_MAX_INVENTORY_FILE_BYTES})"
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+def _audit_trial_journal(journal_path: Path, inventory_path: Path) -> dict[str, Any]:
+    """Pure-stdlib crash-safe replay of `quant_trial_ledger.py` journal + inventory."""
+    import fcntl
+
+    j_fd, j_info = _open_regular_nofollow(journal_path, "trial journal")
+    if j_info.st_nlink != 1:
+        os.close(j_fd)
+        raise RuntimeError(f"trial journal '{journal_path.name}' must not be hard-linked")
+
+    def _require(cond: bool, msg: str) -> None:
+        if not cond:
+            raise RuntimeError(f"inconsistent trial ledger ({journal_path.name}): {msg}")
+
+    with os.fdopen(j_fd, "r", encoding="utf-8") as j_handle:
+        fcntl.flock(j_handle.fileno(), fcntl.LOCK_SH)
+        batches: dict[str, int] = {}
+        attempts: dict[str, dict[str, Any]] = {}
+        last_event: dict[str, str] = {}
+        disclosed: dict[str, dict[str, Any]] = {}
+        total = 0
+        historical = 0
+
+        for row in _iter_strict_ndjson_rows(j_handle, "trial journal"):
+            _require({"attempt_id", "event"} <= row.keys(), "missing attempt_id/event")
+            key, event = row["attempt_id"], row["event"]
+            _require(isinstance(key, str) and isinstance(event, str), "invalid attempt_id/event")
+            if event == "RESERVED":
+                _require(key not in attempts, f"duplicate RESERVED for {key}")
+                _require(
+                    {"batch_sha256", "trial_count", "legacy_rows", "declared_floor"} <= row.keys(),
+                    "RESERVED missing required fields",
+                )
+                name = row["batch_sha256"]
+                n = row["trial_count"]
+                legacy = row["legacy_rows"]
+                declared = row.get("declared_floor")
+                _require(isinstance(name, str) and type(n) is int and n > 0, "invalid trial_count")
+                _require(type(legacy) is int and legacy >= historical, "legacy_rows regressed")
+                _require(
+                    declared is None or (type(declared) is int and declared > 0),
+                    "invalid declared_floor",
+                )
+                extra = 0 if name in batches else n
+                _require(
+                    batches.setdefault(name, n) == n and row.get("new_trials") == extra,
+                    "batch trial_count or new_trials mismatch",
+                )
+                legacy_floor = row.get("legacy_floor", 0)
+                _require(type(legacy_floor) is int and legacy_floor >= 0, "invalid legacy_floor")
+                total = max(max(total + legacy - historical, legacy_floor) + extra, declared or 0)
+                _require(row.get("cumulative_trials") == total, "cumulative_trials mismatch")
+                historical = legacy
+                attempts[key] = row
+            elif event == "DISCLOSURE":
+                _require(last_event.get(key) == "RESERVED", "DISCLOSURE without RESERVED")
+                _require(
+                    all(
+                        isinstance(row.get(k), str) and len(row[k]) == 64
+                        for k in ("manifest_sha256", "record_sha256", "evidence_sha256")
+                    ),
+                    "DISCLOSURE missing 64-char sha256 digests",
+                )
+                disclosed[key] = row
+            elif event == "PUBLISHED":
+                _require(last_event.get(key) == "DISCLOSURE", "PUBLISHED without DISCLOSURE")
+            else:
+                _require(
+                    event == "FAILED" and last_event.get(key) in ("RESERVED", "DISCLOSURE"),
+                    f"invalid transition to {event!r}",
+                )
+            last_event[key] = event
+
+        legacy_count = 0
+        historical_floor = 0
+        total_inventory_rows = 0
+        recorded: set[str] = set()
+        if inventory_path.exists() or inventory_path.is_symlink():
+            i_fd, _ = _open_regular_nofollow(inventory_path, "methodology inventory")
+            with os.fdopen(i_fd, "r", encoding="utf-8") as i_handle:
+                fcntl.flock(i_handle.fileno(), fcntl.LOCK_SH)
+                for item in _iter_strict_ndjson_rows(i_handle, "methodology inventory"):
+                    total_inventory_rows += 1
+                    if "trial_accounting" not in item:
+                        legacy_count += 1
+                        prior_floor = item.get("m_cum_effective")
+                        if prior_floor is not None:
+                            _require(
+                                type(prior_floor) in (int, float)
+                                and math.isfinite(prior_floor)
+                                and prior_floor >= 0,
+                                "invalid m_cum_effective in legacy inventory row",
+                            )
+                            historical_floor = max(historical_floor, math.ceil(prior_floor))
+                        continue
+                    receipt = item["trial_accounting"]
+                    _require(isinstance(receipt, dict) and "attempt_id" in receipt, "bad trial_accounting")
+                    key = receipt["attempt_id"]
+                    _require(
+                        isinstance(key, str) and key in disclosed and key not in recorded,
+                        "unknown or duplicate attempt_id in inventory",
+                    )
+                    _require(
+                        item.get("evidence_sha256") == disclosed[key]["evidence_sha256"],
+                        "evidence_sha256 mismatch against DISCLOSURE",
+                    )
+                    _require(
+                        disclosed[key].get("record_sha256") == _trial_record_fingerprint(item),
+                        "record_sha256 mismatch against DISCLOSURE",
+                    )
+                    expected_receipt = {
+                        k: v for k, v in attempts[key].items() if k not in {"event", "time_utc"}
+                    }
+                    _require(receipt == expected_receipt, "trial_accounting differs from RESERVED")
+                    recorded.add(key)
+
+        _require(
+            all(k in recorded for k, state in last_event.items() if state == "PUBLISHED"),
+            "PUBLISHED attempt missing from inventory",
+        )
+        _require(legacy_count >= historical, "legacy inventory rows truncated")
+        _require(bool(batches), "empty trial journal")
+        prior = max(total + legacy_count - historical, historical_floor)
+        published_count = sum(1 for state in last_event.values() if state == "PUBLISHED")
+        unfinished_count = sum(1 for state in last_event.values() if state in ("RESERVED", "DISCLOSURE"))
+        return {
+            "source": "quant_trial_ledger",
+            "min_m_cum_trials": prior,
+            "distinct_batches": len(batches),
+            "published_attempts": published_count,
+            "unfinished_attempts": unfinished_count,
+            "legacy_rows": legacy_count,
+            "legacy_floor": historical_floor,
+            "inventory_rows": total_inventory_rows,
+        }
+
+
+def _resolve_methodology_trial_budget(inventory_path: Path) -> tuple[int, dict[str, Any]]:
+    """Compute cumulative research trial count honoring crash-safe `.trials.ndjson` journals and
+    historical `m_cum_effective` floors."""
+    import fcntl
+
+    journal_path = inventory_path.with_name(inventory_path.name + ".trials.ndjson")
+    if inventory_path.is_symlink():
+        raise ValueError(f"refusing symlinked methodology inventory: {inventory_path.name}")
+    if journal_path.is_symlink():
+        raise ValueError(f"refusing symlinked trial journal: {journal_path.name}")
+
+    if journal_path.exists():
+        audit = _audit_trial_journal(journal_path, inventory_path)
+        effective = max(int(audit["min_m_cum_trials"]), int(audit["inventory_rows"]))
+        return effective, audit
+
+    if not inventory_path.exists():
+        return 0, {
+            "source": "manifest_only",
+            "inventory_rows": 0,
+            "legacy_floor": 0,
+        }
+
+    i_fd, _ = _open_regular_nofollow(inventory_path, "methodology inventory")
+    row_count = 0
+    legacy_floor = 0
+    with os.fdopen(i_fd, "r", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
         for raw in handle:
             stripped = raw.strip()
             if not stripped:
@@ -1629,9 +1849,33 @@ def _count_methodology_trials(inventory_path: Path) -> int:
                 rec = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
-            if isinstance(rec, dict):
-                count += 1
-    return count
+            if not isinstance(rec, dict):
+                continue
+            if "trial_accounting" in rec:
+                raise RuntimeError(
+                    f"methodology inventory '{inventory_path.name}' contains trial_accounting rows "
+                    f"but companion trial journal '{journal_path.name}' is missing"
+                )
+            row_count += 1
+            prior_floor = rec.get("m_cum_effective")
+            if (
+                prior_floor is not None
+                and type(prior_floor) in (int, float)
+                and math.isfinite(prior_floor)
+                and prior_floor >= 0
+            ):
+                legacy_floor = max(legacy_floor, math.ceil(prior_floor))
+    effective = max(row_count, legacy_floor)
+    return effective, {
+        "source": "inventory_ndjson",
+        "inventory_rows": row_count,
+        "legacy_floor": legacy_floor,
+    }
+
+
+def _count_methodology_trials(inventory_path: Path) -> int:
+    effective, _ = _resolve_methodology_trial_budget(inventory_path)
+    return effective
 
 
 def _ledger_has_manifest(ledger_path: Path, manifest_sha256: str) -> bool:
@@ -1813,7 +2057,7 @@ def run_blind_eval_gateway(
         if inventory_path is None
         else inventory_path
     )
-    file_m_cum = _count_methodology_trials(effective_inventory)
+    file_m_cum, trial_budget_meta = _resolve_methodology_trial_budget(effective_inventory)
     m_cum = max(manifest_min_m_cum or 0, file_m_cum)
     if production_mode and m_cum <= 0:
         raise RuntimeError(
@@ -2000,6 +2244,11 @@ def run_blind_eval_gateway(
             receipt.update(release_meta)
         if cross_venue_provenance is not None:
             receipt["cross_venue_verified_inputs"] = cross_venue_provenance
+        receipt["trial_budget_audit"] = {
+            **trial_budget_meta,
+            "manifest_min_m_cum": manifest_min_m_cum,
+            "effective_m_cum": m_cum,
+        }
         payload = (json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         os.lseek(lock_fd, 0, os.SEEK_END)
         _write_all(lock_fd, payload)

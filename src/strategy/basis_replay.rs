@@ -5118,6 +5118,9 @@ pub mod pbo;
 #[path = "basis_replay_concentration.rs"]
 pub mod concentration;
 
+#[path = "basis_replay_fdr.rs"]
+pub mod fdr;
+
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
 
@@ -5128,6 +5131,10 @@ pub use stress::run_portfolio_stress_cli_args;
 #[path = "basis_replay_dossier.rs"]
 pub mod dossier;
 pub use dossier::{run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args};
+
+#[path = "basis_replay_risk_export.rs"]
+pub mod risk_export;
+pub use risk_export::run_portfolio_export_risk_caps_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

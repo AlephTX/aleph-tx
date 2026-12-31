@@ -18,9 +18,17 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from aleph_sealed_eval_gateway import (  # noqa: E402
     _aggregate_shadow_windows,
+    _count_methodology_trials,
     _extract_shadow_window_metrics,
+    _resolve_methodology_trial_budget,
     _verify_cross_venue_manifest,
     _verify_manifest_evaluator_sha256,
+)
+from quant_trial_ledger import (  # noqa: E402
+    fingerprint as trial_record_fingerprint,
+)
+from quant_trial_ledger import (  # noqa: E402
+    trial_attempt,
 )
 
 
@@ -483,6 +491,106 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     )
             finally:
                 gw.MAX_CROSS_VENUE_MANIFEST_BYTES = orig_limit
+
+    def test_trial_budget_honors_legacy_mcum_floor_and_crash_safe_quant_trial_ledger(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv = root / "methodology_inventory.ndjson"
+
+            # (1) Legacy inventory with m_cum_effective floor > line count MUST honor floor!
+            inv.write_text(
+                json.dumps({"trial": 1, "m_cum_effective": 420.2}) + "\n"
+                + json.dumps({"trial": 2}) + "\n",
+                encoding="utf-8",
+            )
+            eff, meta = _resolve_methodology_trial_budget(inv)
+            self.assertEqual(eff, 421)
+            self.assertEqual(_count_methodology_trials(inv), 421)
+            self.assertEqual(meta["source"], "inventory_ndjson")
+            self.assertEqual(meta["legacy_rows"] if "legacy_rows" in meta else meta["inventory_rows"], 2)
+            self.assertEqual(meta["legacy_floor"], 421)
+
+            # (2) Companion quant_trial_ledger journal: published batch (+15) + crashed RESERVED
+            # attempt (+25, never published) + declared_floor (500) MUST all be charged!
+            batch_a = hashlib.sha256(b"batch_a").hexdigest()
+            sel_a = hashlib.sha256(b"sel_a").hexdigest()
+            manifest_sha = hashlib.sha256(b"manifest_a").hexdigest()
+            evidence_sha = hashlib.sha256(b"evidence_a").hexdigest()
+            with trial_attempt(inv, batch=batch_a, count=15, floor=None, selection=sel_a) as att:
+                rec = {
+                    "trial": "batch_a",
+                    "evidence_sha256": evidence_sha,
+                    "trial_accounting": att.accounting,
+                }
+                rec_sha = trial_record_fingerprint(rec)
+                att.append(
+                    "DISCLOSURE",
+                    manifest_sha256=manifest_sha,
+                    record_sha256=rec_sha,
+                    evidence_sha256=evidence_sha,
+                )
+                with inv.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, sort_keys=True) + "\n")
+
+            # Simulate a crashed attempt (FAILED after RESERVED) that still charges its 25 trials
+            # and declared floor = 500!
+            batch_b = hashlib.sha256(b"batch_b").hexdigest()
+            try:
+                with trial_attempt(inv, batch=batch_b, count=25, floor=500, selection=sel_a):
+                    raise RuntimeError("simulated worker crash")
+            except RuntimeError:
+                pass
+
+            # Also simulate an unfinished RESERVED-only crash (direct append without FAILED).
+            journal = inv.with_name(inv.name + ".trials.ndjson")
+            batch_c = hashlib.sha256(b"batch_c").hexdigest()
+            unfinished_row = {
+                "attempt_id": "unfinished123",
+                "batch_sha256": batch_c,
+                "cumulative_trials": 510,
+                "declared_floor": None,
+                "event": "RESERVED",
+                "legacy_floor": 421,
+                "legacy_rows": 2,
+                "new_trials": 10,
+                "selection_sha256": sel_a,
+                "source": "recorded_batch",
+                "time_utc": "2026-12-31T00:00:00+00:00",
+                "trial_count": 10,
+            }
+            with journal.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(unfinished_row, sort_keys=True) + "\n")
+
+            eff_led, meta_led = _resolve_methodology_trial_budget(inv)
+            self.assertEqual(eff_led, 510)
+            self.assertEqual(meta_led["source"], "quant_trial_ledger")
+            self.assertEqual(meta_led["distinct_batches"], 3)
+            self.assertEqual(meta_led["published_attempts"], 1)
+            self.assertEqual(meta_led["unfinished_attempts"], 1)
+
+            # (3) Corrupting the journal MUST fail closed (never silently fall back to line count!).
+            orig_journal = journal.read_text(encoding="utf-8")
+            journal.write_text(orig_journal + "{corrupt-json\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "malformed trial journal"):
+                _resolve_methodology_trial_budget(inv)
+
+            # (4) Deleting the journal while inventory still holds trial_accounting rows MUST fail!
+            journal.unlink()
+            with self.assertRaisesRegex(RuntimeError, "companion trial journal .* is missing"):
+                _resolve_methodology_trial_budget(inv)
+
+            # (5) Symlinked journal OR symlinked inventory MUST fail closed!
+            real_j = root / "real.trials.ndjson"
+            real_j.write_text(orig_journal, encoding="utf-8")
+            journal.symlink_to(real_j)
+            with self.assertRaisesRegex(ValueError, "refusing symlinked trial journal"):
+                _resolve_methodology_trial_budget(inv)
+            journal.unlink()
+
+            link_inv = root / "link_inv.ndjson"
+            link_inv.symlink_to(inv)
+            with self.assertRaisesRegex(ValueError, "refusing symlinked methodology inventory"):
+                _resolve_methodology_trial_budget(link_inv)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 
 use super::super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::super::concentration::concentration_audits_match;
+use super::super::fdr::multiple_testing_audits_match;
 use super::super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
     verify_report_aggregates,
@@ -95,7 +96,8 @@ fn verify_promotion_audit_matches(
                 && f64_close(sa.cum_eq_ci90_high_usd, ra.cum_eq_ci90_high_usd)
                 && f64_close(sa.delta_eq_ci90_low_usd, ra.delta_eq_ci90_low_usd)
                 && f64_close(sa.delta_eq_ci90_high_usd, ra.delta_eq_ci90_high_usd)
-                && concentration_audits_match(sa.concentration.as_ref(), ra.concentration.as_ref()),
+                && concentration_audits_match(sa.concentration.as_ref(), ra.concentration.as_ref())
+                && multiple_testing_audits_match(sa.fdr.as_ref(), ra.fdr.as_ref()),
             "{label}: stored arm promotion audit '{}' is inconsistent with walkforward windows",
             ra.name
         );
@@ -402,7 +404,9 @@ fn verify_policy_matches_or_tightens_spec(
             && cap_at_least_as_strict(
                 dossier_pol.max_top_symbol_share,
                 spec_pol.max_top_symbol_share
-            ),
+            )
+            && cap_at_least_as_strict(dossier_pol.max_by_fdr_q, spec_pol.max_by_fdr_q)
+            && cap_at_least_as_strict(dossier_pol.max_holm_fwer_p, spec_pol.max_holm_fwer_p),
         "dossier promotion_policy is weaker than or inconsistent with preregistered stress spec"
     );
     Ok(())

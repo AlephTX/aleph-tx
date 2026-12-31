@@ -9,10 +9,17 @@ use super::concentration::{
     ArmConcentrationAudit, compute_arm_concentration_audit, evaluate_concentration_gates,
     summary_markdown as concentration_summary_markdown, validate_concentration_policy,
 };
+use super::fdr::{
+    ArmMultipleTestingAudit, compute_family_multiple_testing_audits, evaluate_fdr_gates,
+    summary_markdown as fdr_summary_markdown, validate_fdr_policy,
+};
 use super::pbo::{
     PboObjective, WalkForwardPboAudit, WalkForwardPboConfig, evaluate_walkforward_cscv_pbo,
 };
-use super::stats_math::{SplitMix64, quantile_sorted};
+use super::stats_math::{
+    SplitMix64, WindowSeriesStats, compute_window_series_stats, deflated_sharpe_prob,
+    quantile_sorted,
+};
 pub use super::stats_math::{expected_max_sharpe_null, norm_cdf, norm_inv_cdf};
 use super::walkforward::{WalkForwardArmAggregate, WalkForwardReport};
 use anyhow::{Result, ensure};
@@ -22,8 +29,6 @@ use std::fmt::Write as _;
 const DEFAULT_BOOTSTRAP_SEED: u64 = 0xA1E9_7030_2026_0030;
 const MIN_BOOTSTRAP_SAMPLES: usize = 100;
 const MAX_BOOTSTRAP_SAMPLES: usize = 50_000;
-const MIN_STD_EPS: f64 = 1e-15;
-const MIN_DSR_DENOM_SQ: f64 = 1e-12;
 
 /// Three-tier deterministic research promotion outcome (strictly offline; never deploys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +103,14 @@ pub struct WalkForwardPromotionPolicy {
     /// Optional Attack-2 floor on Leave-One-Symbol-Out cumulative equity in USD (strictly `>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_ex_best_symbol_equity_usd: Option<f64>,
+    /// Optional upper bound in `(0, 1)` on arbitrary-dependence Benjamini-Yekutieli FDR q-value
+    /// (`Milestone 34A`). When set, arms with missing or `by_fdr_q > max_by_fdr_q` are held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_by_fdr_q: Option<f64>,
+    /// Optional upper bound in `(0, 1)` on `M_eff`-aware Holm-Bonferroni FWER adjusted p-value
+    /// (`Milestone 34A`). When set, arms with missing or `holm_fwer_p > max_holm_fwer_p` are held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_holm_fwer_p: Option<f64>,
 }
 
 /// Optional CLI overrides merged onto a spec's `promotion_policy` without clobbering custom
@@ -109,6 +122,8 @@ pub struct WalkForwardPromotionOverrides {
     pub pbo_embargo_windows: Option<usize>,
     pub max_top_window_share: Option<f64>,
     pub max_top_symbol_share: Option<f64>,
+    pub max_by_fdr_q: Option<f64>,
+    pub max_holm_fwer_p: Option<f64>,
 }
 
 impl WalkForwardPromotionOverrides {
@@ -123,7 +138,9 @@ impl WalkForwardPromotionOverrides {
                 || self.max_pbo.is_some()
                 || self.pbo_embargo_windows.is_some()
                 || self.max_top_window_share.is_some()
-                || self.max_top_symbol_share.is_some())
+                || self.max_top_symbol_share.is_some()
+                || self.max_by_fdr_q.is_some()
+                || self.max_holm_fwer_p.is_some())
         {
             effective = Some(WalkForwardPromotionPolicy::default());
         }
@@ -139,6 +156,12 @@ impl WalkForwardPromotionOverrides {
             }
             if let Some(s) = self.max_top_symbol_share {
                 p.max_top_symbol_share = Some(s);
+            }
+            if let Some(q) = self.max_by_fdr_q {
+                p.max_by_fdr_q = Some(q);
+            }
+            if let Some(hp) = self.max_holm_fwer_p {
+                p.max_holm_fwer_p = Some(hp);
             }
             p.validate()?;
         }
@@ -167,6 +190,8 @@ impl Default for WalkForwardPromotionPolicy {
             min_ex_best_window_equity_usd: None,
             max_top_symbol_share: None,
             min_ex_best_symbol_equity_usd: None,
+            max_by_fdr_q: None,
+            max_holm_fwer_p: None,
         }
     }
 }
@@ -229,6 +254,7 @@ impl WalkForwardPromotionPolicy {
             );
         }
         validate_concentration_policy(self)?;
+        validate_fdr_policy(self)?;
         Ok(())
     }
 }
@@ -252,6 +278,8 @@ pub struct ArmPromotionAudit {
     pub delta_eq_ci90_high_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concentration: Option<ArmConcentrationAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdr: Option<ArmMultipleTestingAudit>,
     pub elimination_reasons: Vec<String>,
     pub hold_reasons: Vec<String>,
 }
@@ -322,71 +350,10 @@ impl WalkForwardPromotionAudit {
         if let Some(pbo) = &self.pbo_audit {
             out.push_str(&pbo.summary_markdown());
         }
+        out.push_str(&fdr_summary_markdown(&self.arms));
         out.push_str(&concentration_summary_markdown(&self.arms));
         out
     }
-}
-
-struct WindowSeriesStats {
-    observed_sharpe: f64,
-    skewness: f64,
-    kurtosis: f64,
-}
-
-fn compute_window_series_stats(values: &[f64]) -> Option<WindowSeriesStats> {
-    let k = values.len();
-    if k < 2 || !values.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let kf = k as f64;
-    let mean = values.iter().sum::<f64>() / kf;
-    let mut m2 = 0.0_f64;
-    let mut m3 = 0.0_f64;
-    let mut m4 = 0.0_f64;
-    for &x in values {
-        let d = x - mean;
-        let d2 = d * d;
-        m2 += d2;
-        m3 += d2 * d;
-        m4 += d2 * d2;
-    }
-    let sample_var = m2 / ((k - 1) as f64);
-    if !sample_var.is_finite() || sample_var <= 0.0 {
-        return None;
-    }
-    let sample_std = sample_var.sqrt();
-    if !sample_std.is_finite() || sample_std <= MIN_STD_EPS {
-        return None;
-    }
-    let pop_var = m2 / kf;
-    let pop_std = pop_var.sqrt();
-    if !pop_std.is_finite() || pop_std <= MIN_STD_EPS {
-        return None;
-    }
-    let observed_sharpe = mean / sample_std;
-    let skewness = (m3 / kf) / (pop_std * pop_std * pop_std);
-    let kurtosis = (m4 / kf) / (pop_var * pop_var);
-    if !observed_sharpe.is_finite() || !skewness.is_finite() || !kurtosis.is_finite() {
-        return None;
-    }
-    Some(WindowSeriesStats {
-        observed_sharpe,
-        skewness,
-        kurtosis,
-    })
-}
-
-fn deflated_sharpe_prob(stats: &WindowSeriesStats, k: usize, sr0: f64) -> Option<f64> {
-    if k < 2 || !sr0.is_finite() {
-        return None;
-    }
-    let sr = stats.observed_sharpe;
-    let denom_sq = 1.0 - stats.skewness * sr + 0.25 * (stats.kurtosis - 1.0) * sr * sr;
-    if !denom_sq.is_finite() || denom_sq <= MIN_DSR_DENOM_SQ {
-        return None;
-    }
-    let z = (sr - sr0) * ((k - 1) as f64).sqrt() / denom_sq.sqrt();
-    z.is_finite().then(|| norm_cdf(z))
 }
 
 fn collect_elimination_reasons(
@@ -583,6 +550,16 @@ pub fn evaluate_walkforward_promotion(
         .collect();
 
     let effective_trials_count = m_cum_trials.unwrap_or(1).max(arm_count as u64);
+    let integrity_flags: Vec<bool> = verified_arms
+        .iter()
+        .map(|a| a.all_windows_parity_passed && a.all_windows_conservation_passed)
+        .collect();
+    let fdr_audits = compute_family_multiple_testing_audits(
+        &series_stats,
+        &integrity_flags,
+        k,
+        effective_trials_count,
+    )?;
     let sr0_null_threshold = if k >= 2 {
         let null_sampling_std = 1.0 / ((k - 1) as f64).sqrt();
         let effective_sr_std = policy
@@ -682,11 +659,14 @@ pub fn evaluate_walkforward_promotion(
 
         let conc = compute_arm_concentration_audit(&report.windows, a_idx)?;
         let (conc_elim, conc_hold) = evaluate_concentration_gates(&conc, policy);
+        let fdr_audit = fdr_audits[a_idx].clone();
+        let fdr_hold = evaluate_fdr_gates(&fdr_audit, policy);
         let mut elimination_reasons = collect_elimination_reasons(arm, policy);
         elimination_reasons.extend(conc_elim);
         let mut hold_reasons = Vec::new();
         if elimination_reasons.is_empty() {
             hold_reasons.extend(conc_hold);
+            hold_reasons.extend(fdr_hold);
             if arm.window_count < policy.min_windows {
                 hold_reasons.push(format!(
                     "insufficient_windows({}<{})",
@@ -758,6 +738,7 @@ pub fn evaluate_walkforward_promotion(
             delta_eq_ci90_low_usd,
             delta_eq_ci90_high_usd,
             concentration: Some(conc),
+            fdr: Some(fdr_audit),
             elimination_reasons,
             hold_reasons,
         });

@@ -20,6 +20,7 @@ use super::stress::{
 };
 use super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::*;
+pub(super) use cli::load_and_verify_dossier_with_options;
 pub use cli::{run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -90,7 +91,7 @@ pub(super) fn verify_optional_file_sha256(
     Ok((actual, byte_len))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         let _ = write!(out, "{b:02x}");
@@ -398,7 +399,7 @@ fn stabilize_f64_for_serde_json(f: f64) -> f64 {
     cur
 }
 
-fn stabilize_json_value_floats(val: &mut serde_json::Value) {
+pub(super) fn stabilize_json_value_floats(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::Array(arr) => {
             for item in arr {

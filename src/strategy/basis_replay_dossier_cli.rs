@@ -17,7 +17,7 @@ use super::{
     verify_dossier_digest,
 };
 
-const DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-dossier --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-retain] [--include-pair-rotation] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] <STRESS_SPEC>";
+const DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-dossier --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-retain] [--include-pair-rotation] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] <STRESS_SPEC>";
 const VERIFY_DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-verify-dossier [--expected-dossier-sha256 <HEX64>] [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain] <DOSSIER_JSON>";
 const MAX_DOSSIER_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -34,6 +34,8 @@ struct DossierCliArgs {
     pbo_embargo: Option<usize>,
     max_top_window_share: Option<f64>,
     max_top_symbol_share: Option<f64>,
+    max_by_fdr_q: Option<f64>,
+    max_holm_fwer_p: Option<f64>,
 }
 
 fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
@@ -48,6 +50,8 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
     let mut pbo_embargo: Option<usize> = None;
     let mut max_top_window_share: Option<f64> = None;
     let mut max_top_symbol_share: Option<f64> = None;
+    let mut max_by_fdr_q: Option<f64> = None;
+    let mut max_holm_fwer_p: Option<f64> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -175,6 +179,46 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
                     .with_context(|| format!("invalid --max-top-symbol-share '{raw}'"))?,
             );
             idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-by-fdr-q=") {
+            ensure!(max_by_fdr_q.is_none(), "duplicate --max-by-fdr-q flag");
+            max_by_fdr_q = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-by-fdr-q '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-by-fdr-q" {
+            ensure!(max_by_fdr_q.is_none(), "duplicate --max-by-fdr-q flag");
+            let raw = args
+                .get(idx + 1)
+                .with_context(|| format!("--max-by-fdr-q requires a float; {DOSSIER_CLI_USAGE}"))?;
+            max_by_fdr_q = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-by-fdr-q '{raw}'"))?,
+            );
+            idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-holm-fwer-p=") {
+            ensure!(
+                max_holm_fwer_p.is_none(),
+                "duplicate --max-holm-fwer-p flag"
+            );
+            max_holm_fwer_p = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-holm-fwer-p '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-holm-fwer-p" {
+            ensure!(
+                max_holm_fwer_p.is_none(),
+                "duplicate --max-holm-fwer-p flag"
+            );
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--max-holm-fwer-p requires a float; {DOSSIER_CLI_USAGE}")
+            })?;
+            max_holm_fwer_p = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-holm-fwer-p '{raw}'"))?,
+            );
+            idx += 2;
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -210,6 +254,8 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
         pbo_embargo,
         max_top_window_share,
         max_top_symbol_share,
+        max_by_fdr_q,
+        max_holm_fwer_p,
     })
 }
 
@@ -239,6 +285,8 @@ pub fn run_portfolio_dossier_cli_args(args: &[String]) -> Result<serde_json::Val
             pbo_embargo_windows: parsed.pbo_embargo,
             max_top_window_share: parsed.max_top_window_share,
             max_top_symbol_share: parsed.max_top_symbol_share,
+            max_by_fdr_q: parsed.max_by_fdr_q,
+            max_holm_fwer_p: parsed.max_holm_fwer_p,
         },
         env_trials,
         ParityTolerance::default(),
@@ -415,31 +463,36 @@ fn reject_symlink_and_check_regular_file(path: &Path, label: &str) -> Result<u64
     Ok(meta.len())
 }
 
-/// Execute `cross_venue basis-portfolio-verify-dossier [--expected-dossier-sha256 <HEX64>]
-/// [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain]
-/// <DOSSIER_JSON>` (`Milestone 33B`).
-pub fn run_portfolio_verify_dossier_cli_args(args: &[String]) -> Result<serde_json::Value> {
-    let parsed = parse_verify_dossier_cli_args(args)?;
-    validate_unsealed_path("dossier_json", &parsed.dossier_json)?;
-    let byte_len = reject_symlink_and_check_regular_file(&parsed.dossier_json, "dossier_json")?;
+/// Shared fail-closed loader + cryptographic/semantic dossier verifier used by both
+/// `basis-portfolio-verify-dossier` and `basis-portfolio-export-risk-caps`.
+pub(in super::super) fn load_and_verify_dossier_with_options(
+    dossier_json: &Path,
+    expected_dossier_sha256: Option<&str>,
+    expected_inputs_sha256: Option<&str>,
+    verify_spec_inputs: Option<&Path>,
+) -> Result<(WalkForwardPromotionDossier, bool)> {
+    validate_unsealed_path("dossier_json", dossier_json)?;
+    validate_optional_sha256_hex("--expected-dossier-sha256", expected_dossier_sha256)?;
+    validate_optional_sha256_hex("--expected-inputs-sha256", expected_inputs_sha256)?;
+    let byte_len = reject_symlink_and_check_regular_file(dossier_json, "dossier_json")?;
     ensure!(
         byte_len <= MAX_DOSSIER_JSON_BYTES,
         "dossier_json '{}' exceeds maximum allowed size ({byte_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
-        parsed.dossier_json.display()
+        dossier_json.display()
     );
 
-    let raw = fs::read_to_string(&parsed.dossier_json)
-        .with_context(|| format!("read dossier_json '{}'", parsed.dossier_json.display()))?;
+    let raw = fs::read_to_string(dossier_json)
+        .with_context(|| format!("read dossier_json '{}'", dossier_json.display()))?;
     let dossier: WalkForwardPromotionDossier = serde_json::from_str(&raw).with_context(|| {
         format!(
             "parse WalkForwardPromotionDossier '{}'",
-            parsed.dossier_json.display()
+            dossier_json.display()
         )
     })?;
     validate_unsealed_identifier("dossier.cohort_label", &dossier.cohort_label)?;
     verify_dossier_digest(&dossier)?;
 
-    if let Some(exp) = &parsed.expected_dossier_sha256 {
+    if let Some(exp) = expected_dossier_sha256 {
         let exp_norm = exp.trim().to_ascii_lowercase();
         ensure!(
             dossier.dossier_sha256 == exp_norm,
@@ -447,7 +500,7 @@ pub fn run_portfolio_verify_dossier_cli_args(args: &[String]) -> Result<serde_js
             dossier.dossier_sha256
         );
     }
-    if let Some(exp) = &parsed.expected_inputs_sha256 {
+    if let Some(exp) = expected_inputs_sha256 {
         let exp_norm = exp.trim().to_ascii_lowercase();
         ensure!(
             dossier.inputs_bundle_sha256 == exp_norm,
@@ -457,7 +510,7 @@ pub fn run_portfolio_verify_dossier_cli_args(args: &[String]) -> Result<serde_js
     }
 
     let mut spec_inputs_reverified = false;
-    if let Some(spec_path) = &parsed.verify_spec_inputs {
+    if let Some(spec_path) = verify_spec_inputs {
         validate_unsealed_path("verify_spec_inputs", spec_path)?;
         let spec_len = reject_symlink_and_check_regular_file(spec_path, "verify_spec_inputs")?;
         ensure!(
@@ -483,6 +536,20 @@ pub fn run_portfolio_verify_dossier_cli_args(args: &[String]) -> Result<serde_js
         verify_dossier_matches_stress_spec(&dossier, spec_path, &spec)?;
         spec_inputs_reverified = true;
     }
+    Ok((dossier, spec_inputs_reverified))
+}
+
+/// Execute `cross_venue basis-portfolio-verify-dossier [--expected-dossier-sha256 <HEX64>]
+/// [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain]
+/// <DOSSIER_JSON>` (`Milestone 33B`).
+pub fn run_portfolio_verify_dossier_cli_args(args: &[String]) -> Result<serde_json::Value> {
+    let parsed = parse_verify_dossier_cli_args(args)?;
+    let (dossier, spec_inputs_reverified) = load_and_verify_dossier_with_options(
+        &parsed.dossier_json,
+        parsed.expected_dossier_sha256.as_deref(),
+        parsed.expected_inputs_sha256.as_deref(),
+        parsed.verify_spec_inputs.as_deref(),
+    )?;
 
     if parsed.require_retain {
         ensure!(
