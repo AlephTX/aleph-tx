@@ -7,13 +7,13 @@ use super::guard::{
     validate_unsealed_identifier, validate_unsealed_manifest, validate_unsealed_path,
 };
 use super::{
-    ParityTolerance, default_m19_m25_ablation_arms, default_m19_m26_ablation_arms,
-    run_ablation_matrix_from_manifest_file,
+    ParityTolerance, append_risk_cap_plan_ablation_arms, default_m19_m25_ablation_arms,
+    default_m19_m26_ablation_arms, run_ablation_matrix_from_manifest_file,
 };
 use crate::strategy::basis_funding_ranking::ImminentFundingExitConfig;
 use crate::strategy::basis_rotation::CapRotationConfig;
 
-const ABLATION_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-ablation --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] <MANIFEST>";
+const ABLATION_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-ablation --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--ablate-risk-cap-plan] <MANIFEST>";
 
 #[derive(Debug, Clone)]
 struct AblationCliArgs {
@@ -23,6 +23,7 @@ struct AblationCliArgs {
     json_out: Option<PathBuf>,
     strict_parity: bool,
     include_pair_rotation: bool,
+    ablate_risk_cap_plan: bool,
 }
 
 fn parse_ablation_cli_args(args: &[String]) -> Result<AblationCliArgs> {
@@ -32,6 +33,7 @@ fn parse_ablation_cli_args(args: &[String]) -> Result<AblationCliArgs> {
     let mut json_out: Option<PathBuf> = None;
     let mut strict_parity = false;
     let mut include_pair_rotation = false;
+    let mut ablate_risk_cap_plan = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -85,6 +87,9 @@ fn parse_ablation_cli_args(args: &[String]) -> Result<AblationCliArgs> {
         } else if arg == "--include-pair-rotation" {
             include_pair_rotation = true;
             idx += 1;
+        } else if arg == "--ablate-risk-cap-plan" {
+            ablate_risk_cap_plan = true;
+            idx += 1;
         } else if arg.starts_with('-') {
             anyhow::bail!("unknown basis-portfolio-ablation flag '{arg}'; {ABLATION_CLI_USAGE}");
         } else {
@@ -106,6 +111,7 @@ fn parse_ablation_cli_args(args: &[String]) -> Result<AblationCliArgs> {
         json_out,
         strict_parity,
         include_pair_rotation,
+        ablate_risk_cap_plan,
     })
 }
 
@@ -190,11 +196,17 @@ pub fn run_portfolio_ablation_cli_args(args: &[String]) -> Result<serde_json::Va
     }
 
     let use_m26_arms = parsed.include_pair_rotation || base_rot.max_incumbents_per_rotation >= 2;
-    let arms = if use_m26_arms {
+    let mut arms = if use_m26_arms {
         default_m19_m26_ablation_arms(base_manifest.funding_carry_ranking, base_imminent, base_rot)
     } else {
         default_m19_m25_ablation_arms(base_manifest.funding_carry_ranking, base_imminent, base_rot)
     };
+    if parsed.ablate_risk_cap_plan {
+        let plan = base_manifest.risk_cap_plan.as_ref().with_context(
+            || "--ablate-risk-cap-plan requires manifest.risk_cap_plan to be configured",
+        )?;
+        append_risk_cap_plan_ablation_arms(&mut arms, plan);
+    }
 
     let report = run_ablation_matrix_from_manifest_file(
         &parsed.cohort,

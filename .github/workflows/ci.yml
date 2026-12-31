@@ -9,9 +9,12 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  verify:
+  verify-rust-and-go:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
@@ -23,8 +26,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install Python lint and type-check tools
-        run: pip install --no-cache-dir ruff pyright
       - uses: taiki-e/install-action@cargo-deny
       - name: Rust toolchain
         run: |
@@ -32,23 +33,55 @@ jobs:
           rustup default 1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: verify-v1
+          shared-key: verify-test-v1
       - run: make fmt-check
       - name: Rust clippy and Go vet
         run: make check
       - run: make check-repo-hygiene
       - run: python3 -S scripts/check_md_links.py
-      - run: ruff check
-      - run: pyright
       - run: cargo deny check licenses bans sources
       - name: Test workspace, DST seed sweep and CLI, Go and research
         run: make test
       - run: cargo test --workspace --locked --tests
+
+  verify-miri-and-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python lint and type-check tools
+        run: pip install --no-cache-dir ruff pyright
+      - run: ruff check
+      - run: pyright
+      - run: make test-python
       - name: Miri UB checks on ABI, domain, SHM, and pure-Rust exec
         run: |
           rustup toolchain install nightly-2026-12-02 --profile minimal --component miri --component rust-src
           make test-miri
-      - run: make test-python
+
+  verify-release-and-profiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: feeder/go.mod
+          cache-dependency-path: feeder/go.sum
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: verify-release-v1
       - name: Build portable Linux release and verify RPATH
         run: |
           make build-release-portable
@@ -65,6 +98,16 @@ jobs:
             exit 1
           fi
           echo "$out" | grep -q "Usage: lighter_inventory_mm"
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - verify-rust-and-go
+      - verify-miri-and-python
+      - verify-release-and-profiles
+    steps:
+      - run: echo "All offline verification gates passed."
 
   dashboard:
     runs-on: ubuntu-latest

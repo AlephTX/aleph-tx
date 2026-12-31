@@ -100,6 +100,10 @@ pub struct PortfolioBasisReplayReport {
     /// `venue_risk_caps.dynamic_venue_equity` is `true` (empty/omitted otherwise).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub terminal_venue_equity_usd: BTreeMap<String, f64>,
+    /// Resolved inverse-volatility & crisis-correlation risk cap allocation plan when
+    /// `PortfolioReplayManifest::risk_cap_plan` is configured (`Milestone 27A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_risk_cap_plan: Option<crate::strategy::portfolio_risk::BasisPortfolioCapPlan>,
     pub symbols: Vec<PortfolioSymbolResult>,
 }
 
@@ -296,6 +300,7 @@ pub(super) fn finalize_portfolio_report(
         rotation_attribution,
         min_venue_equity_usd,
         terminal_venue_equity_usd,
+        applied_risk_cap_plan: None,
         symbols: symbol_results,
     }
 }
@@ -752,7 +757,11 @@ pub(super) fn run_same_kernel_portfolio_with_streams(
     configs: &[BasisReplayConfig],
     streams: &mut [BasisTapeStream],
 ) -> Result<PortfolioBasisReplayReport> {
-    portfolio::run::<same_kernel::SameKernelSession>(manifest, configs, streams)
+    let (effective_configs, applied_plan) = apply_manifest_risk_cap_plan(manifest, configs)?;
+    let mut rep =
+        portfolio::run::<same_kernel::SameKernelSession>(manifest, &effective_configs, streams)?;
+    rep.applied_risk_cap_plan = applied_plan;
+    Ok(rep)
 }
 
 /// Same-kernel in-memory portfolio replay entry point mirroring [`run_portfolio_basis_replay`].

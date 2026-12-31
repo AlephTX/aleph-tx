@@ -26,6 +26,7 @@ pub mod passive_internalize_sim;
 pub mod pipeline_driver;
 pub mod pipeline_tape;
 pub mod portfolio_risk;
+pub(crate) mod portfolio_risk_apply;
 pub mod portfolio_risk_matrix;
 pub mod quant_alpha_v2;
 pub mod queue_priority_mm;

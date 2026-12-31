@@ -19,9 +19,31 @@ use guard::validate_unsealed_path;
 pub use guard::{validate_unsealed_identifier, validate_unsealed_manifest};
 use std::fmt::Write as _;
 
+/// Risk-cap allocation plan override mode for one arm of a multi-feature ablation matrix
+/// (`Milestone 27A`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AblationRiskCapMode {
+    /// Preserve `base_manifest.risk_cap_plan` as configured on the manifest.
+    #[default]
+    InheritManifest,
+    /// Disable `risk_cap_plan` for static-cap control arms.
+    Disable,
+    /// Apply an explicit inverse-volatility & crisis-correlation risk cap allocation plan.
+    UsePlan {
+        plan: Box<crate::strategy::portfolio_risk::BasisPortfolioCapRequest>,
+    },
+}
+
+impl AblationRiskCapMode {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::InheritManifest)
+    }
+}
+
 /// Configurable feature overrides applied on top of a base portfolio manifest + symbol configs
 /// for one arm of a multi-feature ablation matrix.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AblationArmSpec {
     pub name: String,
     pub flat_ranking_mode: Option<ReplayFlatRankingMode>,
@@ -29,6 +51,8 @@ pub struct AblationArmSpec {
     pub imminent_funding_exit: ImminentFundingExitConfig,
     pub cap_rotation: CapRotationConfig,
     pub allow_remaining_headroom_downsizing: bool,
+    #[serde(default, skip_serializing_if = "AblationRiskCapMode::is_default")]
+    pub risk_cap_mode: AblationRiskCapMode,
 }
 
 impl AblationArmSpec {
@@ -43,6 +67,15 @@ impl AblationArmSpec {
         manifest.funding_carry_ranking = self.funding_carry_ranking;
         manifest.cap_rotation = self.cap_rotation;
         manifest.allow_remaining_headroom_downsizing = self.allow_remaining_headroom_downsizing;
+        match &self.risk_cap_mode {
+            AblationRiskCapMode::InheritManifest => {}
+            AblationRiskCapMode::Disable => {
+                manifest.risk_cap_plan = None;
+            }
+            AblationRiskCapMode::UsePlan { plan } => {
+                manifest.risk_cap_plan = Some((**plan).clone());
+            }
+        }
         manifest.validate()?;
         let mut configs = base_configs.to_vec();
         for cfg in &mut configs {
@@ -92,69 +125,51 @@ pub fn default_m19_m25_ablation_arms(
     vec![
         AblationArmSpec {
             name: "baseline_fifo".into(),
-            flat_ranking_mode: None,
-            funding_carry_ranking: FundingCarryRankingConfig::default(),
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
-            cap_rotation: CapRotationConfig::default(),
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m20b_flat_net_edge".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
-            funding_carry_ranking: FundingCarryRankingConfig::default(),
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
-            cap_rotation: CapRotationConfig::default(),
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m20b_flat_margin_eff".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::MarginEfficiency {
                 default_off_hours_imr_multiplier: 1.0,
             }),
-            funding_carry_ranking: FundingCarryRankingConfig::default(),
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
-            cap_rotation: CapRotationConfig::default(),
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m19_m20_funding_carry".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
             funding_carry_ranking: carry_on,
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
-            cap_rotation: CapRotationConfig::default(),
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m21a_imminent_funding_exit".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
             funding_carry_ranking: carry_on,
             imminent_funding_exit: imm_on,
-            cap_rotation: CapRotationConfig::default(),
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m22a_cap_rotation_full".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
-            funding_carry_ranking: FundingCarryRankingConfig::default(),
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
             cap_rotation: rot_full,
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m23a_cap_rotation_partial".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
-            funding_carry_ranking: FundingCarryRankingConfig::default(),
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
             cap_rotation: rot_partial,
-            allow_remaining_headroom_downsizing: false,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m24a_cap_rotation_cosize".into(),
             flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
-            funding_carry_ranking: FundingCarryRankingConfig::default(),
-            imminent_funding_exit: ImminentFundingExitConfig::default(),
             cap_rotation: rot_cosize,
             allow_remaining_headroom_downsizing: true,
+            ..Default::default()
         },
         AblationArmSpec {
             name: "m19_m25_joint_full_stack".into(),
@@ -165,6 +180,7 @@ pub fn default_m19_m25_ablation_arms(
             imminent_funding_exit: imm_on,
             cap_rotation: rot_joint,
             allow_remaining_headroom_downsizing: true,
+            ..Default::default()
         },
     ]
 }
@@ -189,15 +205,42 @@ pub fn default_m19_m26_ablation_arms(
     arms.push(AblationArmSpec {
         name: "m26a_cap_rotation_pair".into(),
         flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
-        funding_carry_ranking: FundingCarryRankingConfig::default(),
-        imminent_funding_exit: ImminentFundingExitConfig::default(),
         cap_rotation: rot_pair,
         allow_remaining_headroom_downsizing: true,
+        ..Default::default()
     });
     joint.name = "m19_m26_joint_full_stack".into();
     joint.cap_rotation.max_incumbents_per_rotation = 2;
     arms.push(joint);
     arms
+}
+
+/// Pin existing static-cap control arms in `arms` to [`AblationRiskCapMode::Disable`] and append
+/// isolated (`m27a_risk_cap_plan_only`) and joint (`m19_m27_joint_risk_capped`) arms evaluating
+/// `plan` (`Milestone 27A`).
+pub fn append_risk_cap_plan_ablation_arms(
+    arms: &mut Vec<AblationArmSpec>,
+    plan: &crate::strategy::portfolio_risk::BasisPortfolioCapRequest,
+) {
+    for arm in arms.iter_mut() {
+        arm.risk_cap_mode = AblationRiskCapMode::Disable;
+    }
+    let joint_template = arms.last().cloned().unwrap_or_default();
+    arms.push(AblationArmSpec {
+        name: "m27a_risk_cap_plan_only".into(),
+        flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+        risk_cap_mode: AblationRiskCapMode::UsePlan {
+            plan: Box::new(plan.clone()),
+        },
+        ..Default::default()
+    });
+    arms.push(AblationArmSpec {
+        name: "m19_m27_joint_risk_capped".into(),
+        risk_cap_mode: AblationRiskCapMode::UsePlan {
+            plan: Box::new(plan.clone()),
+        },
+        ..joint_template
+    });
 }
 
 /// Numerical tolerances for dual-kernel (`Legacy` vs `SameKernel`) parity verification.
@@ -252,6 +295,8 @@ pub struct AblationKernelMetrics {
     pub total_cap_rotation_exits_emitted: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_attribution: Option<RotationAttributionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_risk_cap_plan: Option<crate::strategy::portfolio_risk::BasisPortfolioCapPlan>,
 }
 
 impl AblationKernelMetrics {
@@ -269,8 +314,13 @@ impl AblationKernelMetrics {
             total_imminent_funding_exits_emitted: r.total_imminent_funding_exits_emitted,
             total_cap_rotation_exits_emitted: r.total_cap_rotation_exits_emitted,
             rotation_attribution: r.rotation_attribution.clone(),
+            applied_risk_cap_plan: r.applied_risk_cap_plan.clone(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Marginal deltas of an arm's `SameKernel` report relative to the first (baseline) arm.
@@ -302,6 +352,8 @@ pub struct DualKernelParityCheck {
     pub max_drawdown_abs_diff_usd: f64,
     pub rotation_conservation_ok: bool,
     pub rotation_attribution_parity_ok: bool,
+    #[serde(default = "default_true")]
+    pub applied_risk_cap_plan_match: bool,
     pub parity_passed: bool,
 }
 
@@ -406,6 +458,8 @@ fn evaluate_dual_kernel_parity(
         same_kernel.rotation_attribution.as_ref(),
         tol,
     );
+    let applied_risk_cap_plan_match =
+        legacy.applied_risk_cap_plan == same_kernel.applied_risk_cap_plan;
     let parity_passed = entries_filled_match
         && exits_filled_match
         && imminent_exits_match
@@ -423,7 +477,8 @@ fn evaluate_dual_kernel_parity(
         && max_drawdown_abs_diff_usd.is_finite()
         && max_drawdown_abs_diff_usd <= tol.pnl_usd
         && rotation_conservation_ok
-        && rotation_attribution_parity_ok;
+        && rotation_attribution_parity_ok
+        && applied_risk_cap_plan_match;
     DualKernelParityCheck {
         entries_filled_match,
         exits_filled_match,
@@ -437,6 +492,7 @@ fn evaluate_dual_kernel_parity(
         max_drawdown_abs_diff_usd,
         rotation_conservation_ok,
         rotation_attribution_parity_ok,
+        applied_risk_cap_plan_match,
         parity_passed,
     }
 }

@@ -4173,6 +4173,10 @@ pub struct PortfolioReplayManifest {
         skip_serializing_if = "crate::strategy::basis_rotation::CapRotationConfig::is_default"
     )]
     pub cap_rotation: crate::strategy::basis_rotation::CapRotationConfig,
+    /// Optional opt-in inverse-volatility & crisis-correlation cap allocation plan matching live
+    /// `PairPortfolioConfig::risk_cap_plan` (`Milestone 27A`, tighten-only, exact 1-to-1 coverage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_cap_plan: Option<crate::strategy::portfolio_risk::BasisPortfolioCapRequest>,
     pub entries: Vec<PortfolioSymbolSpec>,
 }
 
@@ -4220,6 +4224,22 @@ impl PortfolioReplayManifest {
         }
         for entry in &self.entries {
             entry.validate()?;
+        }
+        if let Some(req) = &self.risk_cap_plan {
+            let keys: Vec<crate::strategy::portfolio_risk_apply::RiskCapSlotMatchKey<'_>> = self
+                .entries
+                .iter()
+                .map(
+                    |e| crate::strategy::portfolio_risk_apply::RiskCapSlotMatchKey {
+                        exact_key: &e.symbol,
+                        base_source: &e.symbol,
+                        label: &e.symbol,
+                    },
+                )
+                .collect();
+            let _ = crate::strategy::portfolio_risk_apply::resolve_risk_cap_allocations(
+                req, &keys, true,
+            )?;
         }
         Ok(())
     }
@@ -4406,12 +4426,59 @@ pub fn run_portfolio_basis_replay(
     run_portfolio_with_streams(manifest, &effective_configs, &mut iters)
 }
 
+pub(super) fn apply_manifest_risk_cap_plan(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+) -> Result<(
+    Vec<BasisReplayConfig>,
+    Option<crate::strategy::portfolio_risk::BasisPortfolioCapPlan>,
+)> {
+    ensure!(
+        manifest.entries.len() == configs.len(),
+        "portfolio manifest entries and configs must have matching lengths"
+    );
+    let Some(req) = &manifest.risk_cap_plan else {
+        return Ok((configs.to_vec(), None));
+    };
+    let keys: Vec<crate::strategy::portfolio_risk_apply::RiskCapSlotMatchKey<'_>> = manifest
+        .entries
+        .iter()
+        .map(
+            |e| crate::strategy::portfolio_risk_apply::RiskCapSlotMatchKey {
+                exact_key: &e.symbol,
+                base_source: &e.symbol,
+                label: &e.symbol,
+            },
+        )
+        .collect();
+    let (plan, matched) =
+        crate::strategy::portfolio_risk_apply::resolve_risk_cap_allocations(req, &keys, true)?;
+    let mut clamped = Vec::with_capacity(configs.len());
+    for ((entry, base_cfg), caps_opt) in manifest.entries.iter().zip(configs.iter()).zip(matched) {
+        let mut cfg = base_cfg.clone();
+        if let Some(caps) = caps_opt {
+            crate::strategy::portfolio_risk_apply::clamp_basis_core_caps(
+                &mut cfg.core,
+                caps.max_notional_usd,
+                caps.clip_usd,
+            );
+            cfg.validate()
+                .with_context(|| format!("re-validating risk-clamped symbol '{}'", entry.symbol))?;
+        }
+        clamped.push(cfg);
+    }
+    Ok((clamped, Some(plan)))
+}
+
 fn run_portfolio_with_streams(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     streams: &mut [BasisTapeStream],
 ) -> Result<PortfolioBasisReplayReport> {
-    portfolio::run::<ReplaySession>(manifest, configs, streams)
+    let (effective_configs, applied_plan) = apply_manifest_risk_cap_plan(manifest, configs)?;
+    let mut rep = portfolio::run::<ReplaySession>(manifest, &effective_configs, streams)?;
+    rep.applied_risk_cap_plan = applied_plan;
+    Ok(rep)
 }
 
 fn resolve_manifest_path(base_dir: Option<&Path>, raw: &Path) -> PathBuf {

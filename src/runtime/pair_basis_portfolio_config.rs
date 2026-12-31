@@ -350,37 +350,26 @@ impl PairPortfolioConfig {
             out.push((cfg, audit));
         }
         if let Some(req) = &self.risk_cap_plan {
-            let plan = crate::strategy::portfolio_risk::allocate_basis_portfolio_caps(req)
-                .map_err(|err| anyhow::anyhow!("invalid portfolio risk_cap_plan: {err}"))?;
-            let by_sym: std::collections::BTreeMap<String, (f64, f64)> = plan
-                .allocations
-                .into_iter()
-                .map(|a| {
-                    (
-                        a.symbol.trim().to_ascii_uppercase(),
-                        (a.max_notional_usd, a.clip_usd),
-                    )
-                })
+            let keys: Vec<crate::strategy::portfolio_risk_apply::RiskCapSlotMatchKey<'_>> = out
+                .iter()
+                .map(
+                    |(cfg, _)| crate::strategy::portfolio_risk_apply::RiskCapSlotMatchKey {
+                        exact_key: &cfg.pair_id,
+                        base_source: &cfg.primary.market,
+                        label: &cfg.pair_id,
+                    },
+                )
                 .collect();
-            for (cfg, audit) in &mut out {
-                let pair_key = cfg.pair_id.trim().to_ascii_uppercase();
-                let base_key = cfg
-                    .primary
-                    .market
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(&cfg.primary.market)
-                    .split('-')
-                    .next()
-                    .unwrap_or(&cfg.primary.market)
-                    .trim()
-                    .to_ascii_uppercase();
-                if let Some(&(max_ntl, clip)) =
-                    by_sym.get(&pair_key).or_else(|| by_sym.get(&base_key))
-                {
-                    cfg.max_notional_usd = cfg.max_notional_usd.min(max_ntl);
-                    cfg.max_total_notional_usd = cfg.max_total_notional_usd.min(max_ntl);
-                    cfg.clip_usd = cfg.clip_usd.min(clip).min(cfg.max_notional_usd);
+            let (_plan, matched) =
+                crate::strategy::portfolio_risk_apply::resolve_risk_cap_allocations(
+                    req, &keys, false,
+                )?;
+            for ((cfg, audit), caps_opt) in out.iter_mut().zip(matched) {
+                if let Some(caps) = caps_opt {
+                    cfg.max_notional_usd = cfg.max_notional_usd.min(caps.max_notional_usd);
+                    cfg.max_total_notional_usd =
+                        cfg.max_total_notional_usd.min(caps.max_notional_usd);
+                    cfg.clip_usd = cfg.clip_usd.min(caps.clip_usd).min(cfg.max_notional_usd);
                     cfg.max_order_usd = cfg.max_order_usd.min(cfg.clip_usd);
                     *audit = cfg.validate().with_context(|| {
                         format!("re-validating risk-clamped slot {}", cfg.pair_id)
@@ -762,5 +751,38 @@ first_leg_override = "primary"
         // Negative volatility in risk_cap_plan MUST fail closed.
         cfg.risk_cap_plan.as_mut().unwrap().symbols[0].sigma_bps = -1.0;
         assert!(cfg.expand_and_validate().is_err());
+
+        // Case-insensitive duplicate symbol keys MUST fail closed.
+        cfg.risk_cap_plan.as_mut().unwrap().symbols[0].sigma_bps = 10.0;
+        cfg.risk_cap_plan.as_mut().unwrap().symbols[0].symbol = "nvda".into();
+        assert!(cfg.expand_and_validate().is_err());
+
+        // Ambiguous base-ticker collision across two slots (two NVDA pairs matching single "NVDA")
+        // MUST fail closed instead of silently double-allocating 2x cap.
+        let mut dup_base_cfg: PairPortfolioConfig = toml::from_str(&base_toml).unwrap();
+        dup_base_cfg.notional_cap_basis = PortfolioNotionalCapBasis::TwoLegGross;
+        dup_base_cfg.pairs[1].primary_market = "NVDA-USD".into();
+        dup_base_cfg.pairs[1].hedge_market = "hl:NVDA".into();
+        dup_base_cfg.pairs[1].hedge_venue = Some(VenueKind::Hyperliquid);
+        dup_base_cfg.risk_cap_plan =
+            Some(crate::strategy::portfolio_risk::BasisPortfolioCapRequest {
+                total_cap_usd: 60.0,
+                min_symbol_cap_usd: 15.0,
+                max_symbol_cap_usd: 45.0,
+                clip_fraction: 0.5,
+                stress_rho_floor: 0.7,
+                symbols: vec![
+                    crate::strategy::portfolio_risk::BasisSymbolInput {
+                        symbol: "NVDA".into(),
+                        sigma_bps: 20.0,
+                    },
+                    crate::strategy::portfolio_risk::BasisSymbolInput {
+                        symbol: "BTC".into(),
+                        sigma_bps: 30.0,
+                    },
+                ],
+                corr: vec![vec![1.0, 0.3], vec![0.3, 1.0]],
+            });
+        assert!(dup_base_cfg.expand_and_validate().is_err());
     }
 }
