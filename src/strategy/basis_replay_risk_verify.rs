@@ -8,8 +8,11 @@
 
 use super::ablation::guard::{validate_unsealed_path, write_artifact_file};
 use super::dossier::{
-    MAX_DOSSIER_JSON_BYTES, WalkForwardPromotionDossier, load_and_verify_dossier_with_options,
-    reject_symlink_and_check_regular_file, validate_optional_sha256_hex,
+    WalkForwardPromotionDossier, load_and_verify_dossier_with_options, validate_optional_sha256_hex,
+};
+use super::io::{
+    MAX_ARTIFACT_JSON_BYTES, check_regular_non_symlink_input, load_regular_json_file,
+    take_opt_path_flag, take_opt_string_flag,
 };
 use super::promotion::PromotionVerdict;
 use super::risk_export::{
@@ -339,49 +342,20 @@ pub fn preview_risk_cap_patch_on_manifest_file(
     use_conservative_envelope: bool,
 ) -> Result<RiskCapDryRunPreview> {
     verify_risk_cap_patch_digest(patch)?;
-    validate_unsealed_path("preview_manifest", manifest_path)?;
-    let byte_len = reject_symlink_and_check_regular_file(manifest_path, "preview_manifest")?;
-    ensure!(
-        byte_len <= MAX_DOSSIER_JSON_BYTES,
-        "preview_manifest '{}' exceeds maximum allowed size ({byte_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
-        manifest_path.display()
-    );
-    let manifest_canon = fs::canonicalize(manifest_path).with_context(|| {
-        format!(
-            "canonicalize preview_manifest '{}'",
-            manifest_path.display()
-        )
-    })?;
-    validate_unsealed_path("preview_manifest_canonical", &manifest_canon)?;
-
-    // Pre-screen every nested config_path and tape_path for symlinks, size caps, and canonical
+    // Pre-screen manifest + nested config_path/tape_path for symlinks, size caps, and canonical
     // sealed-holdout resolution BEFORE load_manifest_and_configs opens any nested file.
-    let raw_manifest = fs::read_to_string(manifest_path)
-        .with_context(|| format!("read preview_manifest '{}'", manifest_path.display()))?;
-    let pre_manifest: PortfolioReplayManifest = serde_json::from_str(&raw_manifest)
-        .with_context(|| format!("parse preview_manifest '{}'", manifest_path.display()))?;
+    let pre_manifest: PortfolioReplayManifest =
+        load_regular_json_file(manifest_path, "preview_manifest")?;
     pre_manifest.validate()?;
     let base_dir = manifest_path.parent();
     for entry in &pre_manifest.entries {
         let cfg_p = resolve_manifest_path(base_dir, &entry.config_path);
-        validate_unsealed_path("preview_config", &cfg_p)?;
-        let cfg_len = reject_symlink_and_check_regular_file(&cfg_p, "preview_config")?;
-        ensure!(
-            cfg_len <= MAX_DOSSIER_JSON_BYTES,
-            "preview_config '{}' exceeds maximum allowed size ({cfg_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
-            cfg_p.display()
-        );
-        let cfg_canon = fs::canonicalize(&cfg_p)
-            .with_context(|| format!("canonicalize preview_config '{}'", cfg_p.display()))?;
-        validate_unsealed_path("preview_config_canonical", &cfg_canon)?;
+        check_regular_non_symlink_input(&cfg_p, "preview_config", Some(MAX_ARTIFACT_JSON_BYTES))?;
 
         let tape_p = resolve_manifest_path(base_dir, &entry.tape_path);
         validate_unsealed_path("preview_tape", &tape_p)?;
         if fs::symlink_metadata(&tape_p).is_ok() || entry.tape_sha256.is_some() {
-            let _ = reject_symlink_and_check_regular_file(&tape_p, "preview_tape")?;
-            let tape_canon = fs::canonicalize(&tape_p)
-                .with_context(|| format!("canonicalize preview_tape '{}'", tape_p.display()))?;
-            validate_unsealed_path("preview_tape_canonical", &tape_canon)?;
+            check_regular_non_symlink_input(&tape_p, "preview_tape", None)?;
         }
     }
 
@@ -519,115 +493,43 @@ fn parse_verify_risk_caps_cli_args(args: &[String]) -> Result<VerifyRiskCapsCliA
     let mut idx = 0;
 
     while idx < args.len() {
+        if take_opt_string_flag(
+            &mut expected_patch_sha256,
+            "--expected-patch-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            VERIFY_RISK_CAPS_CLI_USAGE,
+            false,
+        )? || take_opt_path_flag(
+            &mut verify_dossier,
+            "--verify-dossier",
+            args,
+            &mut idx,
+            VERIFY_RISK_CAPS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut verify_spec_inputs,
+            "--verify-spec-inputs",
+            args,
+            &mut idx,
+            VERIFY_RISK_CAPS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut preview_manifest,
+            "--preview-manifest",
+            args,
+            &mut idx,
+            VERIFY_RISK_CAPS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            VERIFY_RISK_CAPS_CLI_USAGE,
+        )? {
+            continue;
+        }
         let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--expected-patch-sha256=") {
-            ensure!(
-                expected_patch_sha256.is_none(),
-                "duplicate --expected-patch-sha256 flag"
-            );
-            expected_patch_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-patch-sha256" {
-            ensure!(
-                expected_patch_sha256.is_none(),
-                "duplicate --expected-patch-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-patch-sha256 requires a hex64 digest; {VERIFY_RISK_CAPS_CLI_USAGE}"
-                )
-            })?;
-            expected_patch_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--verify-dossier=") {
-            ensure!(verify_dossier.is_none(), "duplicate --verify-dossier flag");
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-dossier path cannot be empty"
-            );
-            verify_dossier = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--verify-dossier" {
-            ensure!(verify_dossier.is_none(), "duplicate --verify-dossier flag");
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--verify-dossier requires a path; {VERIFY_RISK_CAPS_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-dossier path cannot be empty"
-            );
-            verify_dossier = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--verify-spec-inputs=") {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--verify-spec-inputs" {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--verify-spec-inputs requires a path; {VERIFY_RISK_CAPS_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--preview-manifest=") {
-            ensure!(
-                preview_manifest.is_none(),
-                "duplicate --preview-manifest flag"
-            );
-            ensure!(
-                !raw.trim().is_empty(),
-                "--preview-manifest path cannot be empty"
-            );
-            preview_manifest = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--preview-manifest" {
-            ensure!(
-                preview_manifest.is_none(),
-                "duplicate --preview-manifest flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--preview-manifest requires a path; {VERIFY_RISK_CAPS_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--preview-manifest path cannot be empty"
-            );
-            preview_manifest = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--markdown-out=") {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--markdown-out" {
-            ensure!(markdown_out.is_none(), "duplicate --markdown-out flag");
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--markdown-out requires a path; {VERIFY_RISK_CAPS_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--markdown-out path cannot be empty"
-            );
-            markdown_out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if arg == "--require-retain" {
+        if arg == "--require-retain" {
             require_retain = true;
             idx += 1;
         } else if arg == "--use-conservative-envelope" {
@@ -678,19 +580,7 @@ pub(super) fn load_and_verify_risk_cap_patch_file(
 ) -> Result<VerifiedRiskCapPatch> {
     validate_unsealed_path("patch_json", patch_json)?;
     validate_optional_sha256_hex("--expected-patch-sha256", expected_patch_sha256)?;
-    let byte_len = reject_symlink_and_check_regular_file(patch_json, "patch_json")?;
-    ensure!(
-        byte_len <= MAX_DOSSIER_JSON_BYTES,
-        "patch_json '{}' exceeds maximum allowed size ({byte_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
-        patch_json.display()
-    );
-    let patch_canon = fs::canonicalize(patch_json)
-        .with_context(|| format!("canonicalize patch_json '{}'", patch_json.display()))?;
-    validate_unsealed_path("patch_json_canonical", &patch_canon)?;
-    let raw = fs::read_to_string(patch_json)
-        .with_context(|| format!("read patch_json '{}'", patch_json.display()))?;
-    let patch: VerifiedRiskCapPatch = serde_json::from_str(&raw)
-        .with_context(|| format!("parse VerifiedRiskCapPatch '{}'", patch_json.display()))?;
+    let patch: VerifiedRiskCapPatch = load_regular_json_file(patch_json, "patch_json")?;
     verify_risk_cap_patch_digest(&patch)?;
     if let Some(exp) = expected_patch_sha256 {
         let exp_norm = exp.trim().to_ascii_lowercase();

@@ -2,6 +2,10 @@
 //! and settlement-FX accounting for `research-replay` (`SameKernelSession`, legacy
 //! `ReplaySession`, and multi-symbol portfolio `EdgePerQuotaAllocator` gating).
 
+pub(crate) use super::header::{
+    PairHeaderProbe, parse_json_pair_header_file, parse_ndjson_pair_header_line,
+    parse_pair_header_line,
+};
 use super::*;
 use crate::strategy::pair_basis::{
     FxQuote, FxScaleTriple, resolve_fx_with_bounds, scale_book_prices_sided,
@@ -270,11 +274,7 @@ pub(super) fn load_json_perp_frames_with_fx(
         }
         let is_first_non_empty = !seen_non_empty;
         seen_non_empty = true;
-        if is_first_non_empty
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && val.get("pair").is_some()
-            && val.get("legs").is_none()
-        {
+        if is_first_non_empty && parse_ndjson_pair_header_line(trimmed).is_some() {
             continue;
         }
         let parsed = parse_ndjson_perp_line(trimmed).with_context(|| {

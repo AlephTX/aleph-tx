@@ -745,26 +745,10 @@ pub fn load_perp_tape_from_path(path: &Path) -> Result<LoadedPerpTape> {
         let is_first_non_empty = !seen_non_empty;
         seen_non_empty = true;
         if is_first_non_empty
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && val.get("pair").is_some()
-            && val.get("legs").is_none()
+            && let Some(hdr) =
+                crate::strategy::basis_replay::replay_fx::parse_ndjson_pair_header_line(trimmed)
         {
-            if let Some(legs) = val
-                .get("pair")
-                .and_then(|p| p.get("legs"))
-                .and_then(|l| l.as_array())
-                && legs.len() == 2
-                && let (Some(i0), Some(i1)) = (
-                    legs[0]
-                        .get("funding")
-                        .and_then(|f| f.get("interval_ms"))
-                        .and_then(|v| v.as_u64()),
-                    legs[1]
-                        .get("funding")
-                        .and_then(|f| f.get("interval_ms"))
-                        .and_then(|v| v.as_u64()),
-                )
-            {
+            if let Some([i0, i1]) = hdr.funding_intervals_ms() {
                 ensure!(i0 > 0 && i1 > 0, "pair leg funding interval_ms must be > 0");
                 funding_intervals_ms = Some([i0, i1]);
             }

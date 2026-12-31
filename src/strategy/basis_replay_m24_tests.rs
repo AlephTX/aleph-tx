@@ -719,3 +719,5 @@ mod m41_r2;
 mod m42;
 #[path = "basis_replay_m43_tests.rs"]
 mod m43;
+#[path = "basis_replay_m44_tests.rs"]
+mod m44;

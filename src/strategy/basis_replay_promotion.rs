@@ -33,7 +33,6 @@ use super::stability::{
 };
 use super::stats_math::{
     SplitMix64, WindowSeriesStats, compute_window_series_stats, deflated_sharpe_prob,
-    quantile_sorted,
 };
 pub use super::stats_math::{expected_max_sharpe_null, norm_cdf, norm_inv_cdf};
 use super::tail::{
@@ -41,6 +40,7 @@ use super::tail::{
     summary_markdown as tail_summary_markdown, validate_tail_policy,
 };
 use super::walkforward::{WalkForwardArmAggregate, WalkForwardReport};
+use crate::strategy::slow_band::quantile_in_place;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -585,12 +585,10 @@ pub fn evaluate_walkforward_promotion(
     let mut best_retained: Option<(usize, f64, f64)> = None;
 
     for (a_idx, arm) in verified_arms.iter().enumerate() {
-        boot_cum[a_idx].sort_by(f64::total_cmp);
-        boot_delta[a_idx].sort_by(f64::total_cmp);
-        let cum_eq_ci90_low_usd = quantile_sorted(&boot_cum[a_idx], 0.05);
-        let cum_eq_ci90_high_usd = quantile_sorted(&boot_cum[a_idx], 0.95);
-        let delta_eq_ci90_low_usd = quantile_sorted(&boot_delta[a_idx], 0.05);
-        let delta_eq_ci90_high_usd = quantile_sorted(&boot_delta[a_idx], 0.95);
+        let cum_eq_ci90_low_usd = quantile_in_place(&mut boot_cum[a_idx], 0.05);
+        let cum_eq_ci90_high_usd = quantile_in_place(&mut boot_cum[a_idx], 0.95);
+        let delta_eq_ci90_low_usd = quantile_in_place(&mut boot_delta[a_idx], 0.05);
+        let delta_eq_ci90_high_usd = quantile_in_place(&mut boot_delta[a_idx], 0.95);
         ensure!(
             cum_eq_ci90_low_usd.is_finite()
                 && cum_eq_ci90_high_usd.is_finite()

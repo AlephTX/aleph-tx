@@ -17,9 +17,10 @@ use super::dossier::{
 };
 use super::io::{compute_canonical_json_sha256, stabilize_json_roundtrip};
 use super::promotion::PromotionVerdict;
-use super::stats_math::{SplitMix64, quantile_sorted};
+use super::stats_math::SplitMix64;
 use super::stress::WalkForwardStressScenario;
 use super::*;
+use crate::strategy::slow_band::quantile_in_place;
 pub use cli::run_portfolio_compare_dossiers_cli_args;
 use std::collections::BTreeMap;
 pub use verify::verify_dossier_comparison_digest;
@@ -372,9 +373,8 @@ pub fn compare_verified_dossiers(
             }
             boot_sums.push(sum);
         }
-        boot_sums.sort_by(f64::total_cmp);
-        let lo = quantile_sorted(&boot_sums, 0.05);
-        let hi = quantile_sorted(&boot_sums, 0.95);
+        let lo = quantile_in_place(&mut boot_sums, 0.05);
+        let hi = quantile_in_place(&mut boot_sums, 0.95);
         ensure!(
             lo.is_finite() && hi.is_finite(),
             "non-finite paired bootstrap CI90"

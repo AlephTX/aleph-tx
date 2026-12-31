@@ -7,8 +7,9 @@
 //! splits lacking boundary embargo purging.
 
 use super::promotion::verify_report_aggregates;
-use super::stats_math::{SplitMix64, quantile_sorted};
+use super::stats_math::SplitMix64;
 use super::walkforward::{WalkForwardCalibrationMode, WalkForwardReport, WalkForwardWindowReport};
+use crate::strategy::slow_band::quantile_in_place;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -520,9 +521,7 @@ pub fn evaluate_walkforward_cscv_pbo(
     let pbo = (pbo_hits as f64) / tf;
     let prob_oos_loss = (oos_loss_hits as f64) / tf;
     let mean_logit = logits.iter().sum::<f64>() / tf;
-    let mut sorted_logits = logits;
-    sorted_logits.sort_by(f64::total_cmp);
-    let median_logit = quantile_sorted(&sorted_logits, 0.5);
+    let median_logit = quantile_in_place(&mut logits, 0.5);
     let oos_degradation_slope = compute_ols_slope(&winner_is_scores, &winner_oos_scores);
     ensure!(
         pbo.is_finite()

@@ -296,44 +296,25 @@ pub(super) fn settlement_currencies_from_venue_pair(venue_pair: &str) -> [String
     }
 }
 
-pub(super) fn extract_pair_header_settlement_currencies(
-    val: &serde_json::Value,
-) -> Option<[String; 2]> {
-    let legs = val.get("pair")?.get("legs")?.as_array()?;
-    if legs.len() != 2 {
-        return None;
-    }
-    let parse_leg = |leg: &serde_json::Value| -> String {
-        if let Some(s) = leg
-            .get("settlement")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("UNKNOWN"))
-        {
-            return s.to_owned();
-        }
-        let venue = leg.get("venue").and_then(|v| v.as_str()).unwrap_or("");
-        resolve_venue_settlement_currency(venue).to_owned()
-    };
-    Some([parse_leg(&legs[0]), parse_leg(&legs[1])])
-}
-
 pub(super) fn extract_tape_settlement_currencies(path: &Path) -> [String; 2] {
     let mut out = ["UNKNOWN".to_owned(), "UNKNOWN".to_owned()];
     if !path.is_file() {
         return out;
     }
-    if path.extension().and_then(|e| e.to_str()) == Some("json") {
-        if let Ok(raw) = std::fs::read_to_string(path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(ccy) = extract_pair_header_settlement_currencies(&val)
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        if let Some(ccy) = replay_fx::parse_json_pair_header_file(path)
+            .and_then(|probe| probe.settlement_currencies())
         {
             out = ccy;
         }
         return out;
     }
     if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut line = String::new();
         while let Ok(bytes) = reader.read_line(&mut line) {
             if bytes == 0 {
@@ -344,8 +325,8 @@ pub(super) fn extract_tape_settlement_currencies(path: &Path) -> [String; 2] {
                 line.clear();
                 continue;
             }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && let Some(ccy) = extract_pair_header_settlement_currencies(&val)
+            if let Some(ccy) = replay_fx::parse_pair_header_line(trimmed)
+                .and_then(|probe| probe.settlement_currencies())
             {
                 out = ccy;
             }
@@ -372,8 +353,11 @@ pub(super) fn extract_tape_currencies_with_fallback(
     ccy
 }
 
-pub(super) fn merge_pair_header_currencies(val: &serde_json::Value, cur: &mut [String; 2]) {
-    if let Some(ccy) = extract_pair_header_settlement_currencies(val) {
+pub(super) fn merge_pair_header_currencies(
+    hdr: &replay_fx::PairHeaderProbe,
+    cur: &mut [String; 2],
+) {
+    if let Some(ccy) = hdr.settlement_currencies() {
         for (dst, src) in cur.iter_mut().zip(ccy) {
             if src != "UNKNOWN" {
                 *dst = src;

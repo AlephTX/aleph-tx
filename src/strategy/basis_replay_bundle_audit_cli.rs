@@ -3,7 +3,9 @@
 //! symlinked files/dirs, and sealed holdout paths (`W22`, `W28`, `W41–W46`).
 
 use super::super::ablation::guard::write_artifact_file;
-use super::super::io::{take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag};
+use super::super::io::{
+    take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact,
+};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
 use super::{BundleAuditOptions, audit_offline_promotion_bundle};
@@ -171,9 +173,7 @@ pub fn run_portfolio_audit_bundle_cli_args(args: &[String]) -> Result<serde_json
     })?;
 
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&report)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &report, "json_out")?;
     }
     if let Some(md_path) = &parsed.markdown_out {
         write_artifact_file(md_path, &report.summary_markdown(), "markdown_out")?;

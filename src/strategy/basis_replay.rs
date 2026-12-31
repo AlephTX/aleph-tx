@@ -495,8 +495,10 @@ use report::{FinalizeReportInput, build_basis_replay_report};
 mod frame_cursor;
 #[path = "basis_replay_funding.rs"]
 mod funding;
+#[path = "basis_replay_header.rs"]
+mod header;
 #[path = "basis_replay_fx.rs"]
-mod replay_fx;
+pub(crate) mod replay_fx;
 use frame_cursor::{
     PerpFrameConvertCfg, PerpFrameCursor, convert_perp_frames, perp_frame_to_basis_frame,
 };
@@ -4176,12 +4178,10 @@ impl<'a> BasisTapeStream<'a> {
                 let is_first_non_empty = !*seen_non_empty;
                 *seen_non_empty = true;
                 if is_first_non_empty
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-                    && val.get("pair").is_some()
-                    && val.get("legs").is_none()
+                    && let Some(hdr) = replay_fx::parse_ndjson_pair_header_line(trimmed)
                 {
                     same_kernel_helpers::merge_pair_header_currencies(
-                        &val,
+                        &hdr,
                         leg_settlement_currencies,
                     );
                     continue;
