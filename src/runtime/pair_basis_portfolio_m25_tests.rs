@@ -679,3 +679,6 @@ async fn m25_a_live_and_shadow_closed_loop_conversion_orphan_expiration_and_pass
         assert_eq!(attr.total_priority_windows_expired, 1);
     }
 }
+
+#[path = "pair_basis_portfolio_m25_r2_tests.rs"]
+mod r2;

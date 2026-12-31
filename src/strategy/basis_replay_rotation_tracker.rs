@@ -273,8 +273,10 @@ impl ReplayRotationTracker {
         new_abs_inv: Decimal,
         prev_gross: f64,
     ) -> bool {
-        // Step A: Settle any previously dispatched in-flight challenger entry on `sym_idx`
-        // strictly from pre-decision settlement outputs (immune to same-frame miss + re-entry).
+        // Step A: Settle any previously dispatched in-flight challenger entry on `sym_idx`:
+        // check `pre_decision_entry_settled()` strictly before `post_decision_entry_fill()` so
+        // same-frame delayed misses stay immune to opposite re-entries while `delay == 0`
+        // `awaiting_hedge_recovery` completions still convert cleanly (`Round 10 P1-2`).
         if let Some(cap) = self.in_flight_captures.get(&sym_idx).copied() {
             if let Some(fill) = sessions[sym_idx].pre_decision_entry_fill() {
                 self.in_flight_captures.remove(&sym_idx);
@@ -285,9 +287,19 @@ impl ReplayRotationTracker {
                         realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
                     },
                 );
-            } else if sessions[sym_idx].pre_decision_entry_settled()
-                || !sessions[sym_idx].has_in_flight_entry()
-            {
+            } else if sessions[sym_idx].pre_decision_entry_settled() {
+                self.in_flight_captures.remove(&sym_idx);
+                self.attribution.record_priority_window_expired(cap);
+            } else if let Some(fill) = sessions[sym_idx].post_decision_entry_fill() {
+                self.in_flight_captures.remove(&sym_idx);
+                self.attribution.record_challenger_capture(
+                    cap,
+                    ChallengerCaptureFill {
+                        captured_notional_usd: fill.one_side_notional_usd,
+                        realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
+                    },
+                );
+            } else if !sessions[sym_idx].has_in_flight_entry() {
                 self.in_flight_captures.remove(&sym_idx);
                 self.attribution.record_priority_window_expired(cap);
             }

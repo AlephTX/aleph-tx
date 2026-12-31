@@ -26,6 +26,23 @@ fn m25_b_ablation_sealed_holdout_guard_rejects_all_sealed_windows_and_ranges() {
         "W46",
         "W41-W43",
         "w41..w46",
+        "W40..=42",
+        "W40..=W42",
+        "W40_to_42",
+        "W40-to-42",
+        "W40 to 42",
+        "W40~42",
+        "W39-40-41",
+        "W39,40,41",
+        "W_41",
+        "W-28",
+        "week41",
+        "week_28",
+        "week-22",
+        "week 43",
+        "wk42",
+        "wk_28",
+        "wk-46",
         "W23-W31",
         "W40-W42",
         "W41toW43",
@@ -42,6 +59,7 @@ fn m25_b_ablation_sealed_holdout_guard_rejects_all_sealed_windows_and_ranges() {
     for unsealed in [
         "W34-W40",
         "W23-W27_W29-W31",
+        "W27,29",
         "cohort_w35",
         "synthetic_m25_w220",
         "/tmp/data/W39/tape.ndjson",
@@ -66,6 +84,37 @@ fn m25_b_ablation_sealed_holdout_guard_rejects_all_sealed_windows_and_ranges() {
     assert!(validate_unsealed_manifest("W34-W40", &m, None).is_err());
     m.entries[0].tape_path = PathBuf::from("data/W39/nvda_tape.ndjson");
     assert!(validate_unsealed_manifest("W34-W40", &m, None).is_ok());
+
+    // Round 10 [P1-3]: Unmaterialized file under a symlinked directory pointing to sealed `W42`.
+    #[cfg(unix)]
+    {
+        let root = std::env::temp_dir().join(format!(
+            "alephtx_m25_r2_p1_3_symlink_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sealed_dir = root.join("W42");
+        std::fs::create_dir_all(&sealed_dir).unwrap();
+        let alias = root.join("clean_alias");
+        std::os::unix::fs::symlink(&sealed_dir, &alias).unwrap();
+        let unmaterialized = alias.join("sub_not_yet_created").join("nvda.ndjson");
+        assert!(!unmaterialized.exists());
+        let sym_manifest = PortfolioReplayManifest {
+            entries: vec![PortfolioSymbolSpec {
+                symbol: "NVDA".into(),
+                venue_pair: "entropy_lighter".into(),
+                config_path: PathBuf::new(),
+                tape_path: unmaterialized,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            validate_unsealed_manifest("W34-W40", &sym_manifest, None).is_err(),
+            "unmaterialized path under symlinked sealed W42 directory MUST be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[test]
@@ -76,15 +125,16 @@ fn m25_b_ablation_nine_arm_m19_m25_matrix_dual_kernel_parity_and_markdown() {
         eval_end_ms: 40_000,
         drain_end_ms: 45_000,
     };
+    // Round 10 [P1-4]: Keep default `funding_settlement.enabled == false` on all base configs
+    // so `AblationArmSpec::apply` proves it enables `funding_settlement` ONLY on M21A/joint arms
+    // without polluting `baseline_fifo` or failing `cfg.validate()?`.
     let mut cfg_a = seq_cfg(win, 100.0, 200.0, 10.0, 0, 0);
     cfg_a.core.exit_bp = 4.0;
-    cfg_a.core.funding_settlement.enabled = true;
+    assert!(!cfg_a.core.funding_settlement.enabled);
     let mut cfg_b = seq_cfg(win, 100.0, 200.0, 10.0, 0, 0);
     cfg_b.core.exit_bp = 2.0;
-    cfg_b.core.funding_settlement.enabled = true;
     let mut cfg_c = seq_cfg(win, 100.0, 200.0, 10.0, 0, 0);
     cfg_c.core.exit_bp = 2.0;
-    cfg_c.core.funding_settlement.enabled = true;
 
     let mut spec_a = mk_spec("SYM_A");
     spec_a.base_imr_fraction = Some(0.20);

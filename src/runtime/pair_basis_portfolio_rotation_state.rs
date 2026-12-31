@@ -435,6 +435,9 @@ impl PortfolioRotationState {
         now_ms: u64,
     ) {
         self.expire_stale_active_capture(now_ms);
+        if matches!(outcome, Some(PairStepOutcome::Hold { reason }) if reason == "reconcile_due") {
+            return;
+        }
         if let Some(cap) = self.active_capture
             && idx == cap.challenger_slot_idx
             && (shadow_virtual

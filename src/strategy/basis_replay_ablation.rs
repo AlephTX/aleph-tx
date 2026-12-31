@@ -6,133 +6,15 @@
 //! filesystem paths.
 
 use super::*;
+#[path = "basis_replay_ablation_guard.rs"]
+mod guard;
 use crate::strategy::basis_funding_ranking::{
     FundingCarryRankingConfig, ImminentFundingExitConfig,
 };
 use crate::strategy::basis_rotation::{CapRotationConfig, RotationAttributionSummary};
+use guard::validate_unsealed_path;
+pub use guard::{validate_unsealed_identifier, validate_unsealed_manifest};
 use std::fmt::Write as _;
-
-const SEALED_HOLDOUT_WINDOWS: [u32; 8] = [22, 28, 41, 42, 43, 44, 45, 46];
-
-fn is_sealed_window(n: u32) -> bool {
-    SEALED_HOLDOUT_WINDOWS.contains(&n)
-}
-
-fn parse_u32_prefix(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
-    let mut i = start;
-    let mut val: u32 = 0;
-    let mut digits = 0_usize;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        val = val
-            .saturating_mul(10)
-            .saturating_add(u32::from(bytes[i] - b'0'));
-        i += 1;
-        digits += 1;
-    }
-    (digits > 0).then_some((val, i))
-}
-
-fn find_sealed_holdout_token(text: &str) -> Option<u32> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_w = bytes[i] == b'w' || bytes[i] == b'W';
-        let boundary_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if is_w
-            && boundary_before
-            && let Some((start_w, mut end)) = parse_u32_prefix(bytes, i + 1)
-        {
-            let boundary_after = end == bytes.len() || !bytes[end].is_ascii_digit();
-            if boundary_after {
-                if is_sealed_window(start_w) {
-                    return Some(start_w);
-                }
-                // Check explicit range connectors: `-`, `..`, `to`/`TO`, UTF-8 en-dash, em-dash.
-                let range_next = if bytes.get(end) == Some(&b'-') {
-                    Some(end + 1)
-                } else if bytes.get(end..end + 2) == Some(b"..")
-                    || bytes
-                        .get(end..end + 2)
-                        .is_some_and(|s| s.eq_ignore_ascii_case(b"to"))
-                {
-                    Some(end + 2)
-                } else if bytes.get(end..end + 3) == Some(&[0xE2, 0x80, 0x93])
-                    || bytes.get(end..end + 3) == Some(&[0xE2, 0x80, 0x94])
-                {
-                    Some(end + 3)
-                } else {
-                    None
-                };
-                if let Some(mut rhs) = range_next {
-                    if matches!(bytes.get(rhs), Some(b'w' | b'W')) {
-                        rhs += 1;
-                    }
-                    if let Some((end_w, rhs_end)) = parse_u32_prefix(bytes, rhs)
-                        && (rhs_end == bytes.len() || !bytes[rhs_end].is_ascii_digit())
-                    {
-                        let lo = start_w.min(end_w);
-                        let hi = start_w.max(end_w);
-                        if let Some(&hit) =
-                            SEALED_HOLDOUT_WINDOWS.iter().find(|&&w| w >= lo && w <= hi)
-                        {
-                            return Some(hit);
-                        }
-                        end = rhs_end;
-                    }
-                }
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Reject any cohort label or path referencing sealed holdout windows (`W22`, `W28`, `W41–W46`).
-pub fn validate_unsealed_identifier(kind: &str, text: &str) -> Result<()> {
-    ensure!(!text.trim().is_empty(), "{kind} must be non-empty");
-    if let Some(w) = find_sealed_holdout_token(text) {
-        anyhow::bail!(
-            "refusing sealed holdout window W{w} in {kind} '{text}' (W22, W28, W41-W46 are strictly sealed)"
-        );
-    }
-    Ok(())
-}
-
-fn validate_unsealed_path(kind: &str, path: &Path) -> Result<()> {
-    let raw = path.to_string_lossy();
-    if !raw.trim().is_empty() {
-        validate_unsealed_identifier(kind, &raw)?;
-    }
-    if path.exists() {
-        let canon = fs::canonicalize(path)
-            .with_context(|| format!("canonicalize {kind} '{}'", path.display()))?;
-        validate_unsealed_identifier(kind, &canon.to_string_lossy())?;
-    }
-    Ok(())
-}
-
-/// Enforce unsealed-cohort governance across `cohort_label` and all manifest symbol/config/tape paths.
-pub fn validate_unsealed_manifest(
-    cohort_label: &str,
-    manifest: &PortfolioReplayManifest,
-    base_dir: Option<&Path>,
-) -> Result<()> {
-    validate_unsealed_identifier("cohort_label", cohort_label)?;
-    for entry in &manifest.entries {
-        validate_unsealed_identifier("manifest symbol", &entry.symbol)?;
-        if !entry.config_path.as_os_str().is_empty() {
-            let resolved = resolve_manifest_path(base_dir, &entry.config_path);
-            validate_unsealed_path("manifest config_path", &resolved)?;
-        }
-        if !entry.tape_path.as_os_str().is_empty() {
-            let resolved = resolve_manifest_path(base_dir, &entry.tape_path);
-            validate_unsealed_path("manifest tape_path", &resolved)?;
-        }
-    }
-    Ok(())
-}
 
 /// Configurable feature overrides applied on top of a base portfolio manifest + symbol configs
 /// for one arm of a multi-feature ablation matrix.
@@ -162,6 +44,9 @@ impl AblationArmSpec {
         let mut configs = base_configs.to_vec();
         for cfg in &mut configs {
             cfg.core.funding_settlement.imminent_exit = self.imminent_funding_exit;
+            if self.imminent_funding_exit.enabled {
+                cfg.core.funding_settlement.enabled = true;
+            }
             cfg.validate()?;
         }
         Ok((manifest, configs))

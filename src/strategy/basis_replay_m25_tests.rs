@@ -578,5 +578,151 @@ fn m25_a_dual_kernel_overlapping_rotations_preserve_in_flight_captures_and_zero_
     assert_eq!(sk2.rotation_attribution, None);
 }
 
+#[test]
+fn m25_r2_p1_2_legacy_awaiting_hedge_recovery_zero_delay_converts_and_does_not_expire() {
+    // Round 10 [P1-2] exact counterexample:
+    // Legacy Replay with `hedge_order_delay_ms == 0` + `ResidualRecoveryPolicy::PreferHedgeVenue`
+    // (`orphan_unwind.enabled == false`):
+    // - T=1_000: SYM_A opens (+1.0, $100 one-side, saturating portfolio gross cap $205).
+    // - T=7_000: SYM_A rotates out (0ms). SYM_B steps in `SequentialBounded` (primary delay=0,
+    //   hedge delay=0): Primary fills 1.0 @ 99.78, Hedge misses (`0` fill because hedge book is
+    //   temporarily below protective limit at T=7_000 -> `awaiting_hedge_recovery = true`,
+    //   `has_in_flight_entry() == true` -> Step D parks `cap` in `in_flight_captures[1]`).
+    // - T=7_100: Hedge book recovers to (99.98, 100.00); `HedgeResidual` runs synchronously
+    //   (`delay == 0`) at bottom of `step_frame`, completing the paired entry (`entries_filled == 1`,
+    //   `post_decision_entry_fill() == Some(...)`, `pre_decision_entry_settled() == false`).
+    //   Step A MUST convert `in_flight_captures[1]` (`challengers_filled == 1`, `expired == 0`)!
+    let win = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 1_000,
+        eval_end_ms: 20_000,
+        drain_end_ms: 25_000,
+    };
+    let mut cfg_a = seq_cfg(win, 100.0, 100.0, 10.0, 0, 0);
+    cfg_a.core.exit_bp = 4.0;
+    let mut cfg_b = seq_cfg(win, 100.0, 100.0, 10.0, 0, 0);
+    cfg_b.core.exit_bp = 2.0;
+    cfg_b.core.residual_policy = ResidualRecoveryPolicy::PreferHedgeVenue;
+    cfg_b.execution_latency.orphan_unwind.enabled = false;
+    // Inject 10ms hedge feed delay so SYM_B's visible hedge book at T=7_000 still shows 99.98
+    // (allowing entry dispatch) while raw arrival hedge book at T=7_000 already dropped to 99.00
+    // (causing Hedge Leg 2 to miss cleanly and arm `awaiting_hedge_recovery = true`).
+    cfg_b.execution_latency.hedge_feed_delay_ms = 50;
+
+    let manifest = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(205.0),
+        flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+        cap_rotation: CapRotationConfig {
+            enabled: true,
+            min_hold_dwell_ms: 5_000,
+            min_net_rotation_gain_bps: 5.0,
+            exit_edge_floor_bps: -10.0,
+            max_incumbent_carry_bps: None,
+            cooldown_ms: 10_000,
+            force_ioc: true,
+            allow_partial_tranche: false,
+            preempt_resting_passive_exit: false,
+            allow_downsized_challenger: false,
+        },
+        entries: vec![mk_spec("SYM_A"), mk_spec("SYM_B")],
+        ..Default::default()
+    };
+
+    let fa = vec![
+        mk_frame(
+            1_000,
+            ("99.78", "5.0"),
+            ("99.80", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+        mk_frame(
+            6_950,
+            ("99.98", "5.0"),
+            ("100.02", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+        mk_frame(
+            7_000,
+            ("100.00", "5.0"),
+            ("100.02", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+        mk_frame(
+            7_100,
+            ("100.00", "5.0"),
+            ("100.02", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+        mk_frame(
+            7_200,
+            ("100.00", "5.0"),
+            ("100.02", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+    ];
+    let fb = vec![
+        mk_frame(
+            1_000,
+            ("99.99", "5.0"),
+            ("100.01", "5.0"),
+            ("99.99", "5.0"),
+            ("100.01", "5.0"),
+        ),
+        // T=6_950: sets delayed-visible hedge book (delivered at 7_000) to (99.98, 100.00).
+        mk_frame(
+            6_950,
+            ("99.99", "5.0"),
+            ("100.01", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+        // T=7_000: visible hedge is 99.98 -> Primary fills 1.0 @ 99.78; raw hedge already dropped
+        // to (99.00, 99.02) < protective limit -> Hedge misses -> `awaiting_hedge_recovery = true`!
+        mk_frame(
+            7_000,
+            ("99.76", "5.0"),
+            ("99.78", "5.0"),
+            ("99.00", "5.0"),
+            ("99.02", "5.0"),
+        ),
+        // T=7_100: raw hedge recovers to (99.98, 100.00) -> delay=0 `HedgeResidual` completes entry!
+        mk_frame(
+            7_100,
+            ("99.76", "5.0"),
+            ("99.78", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+        mk_frame(
+            7_200,
+            ("99.76", "5.0"),
+            ("99.78", "5.0"),
+            ("99.98", "5.0"),
+            ("100.00", "5.0"),
+        ),
+    ];
+
+    let rep = run_portfolio_basis_replay(&manifest, &[cfg_a, cfg_b], vec![fa, fb]).unwrap();
+    assert_eq!(rep.symbols[1].report.entries_filled, 1);
+    assert!(rep.symbols[1].report.hedge_residual_fills >= 1);
+    let attr = rep
+        .rotation_attribution
+        .as_ref()
+        .expect("awaiting_hedge_recovery conversion attribution");
+    assert!(attr.conservation_invariants_hold());
+    assert_eq!(attr.total_rotations, 1);
+    assert_eq!(
+        attr.total_challengers_filled, 1,
+        "delay=0 awaiting_hedge_recovery completion MUST convert rather than expire"
+    );
+    assert_eq!(attr.total_priority_windows_expired, 0);
+    assert!((attr.total_captured_challenger_notional_usd - 99.88).abs() < 1.0);
+}
+
 #[path = "basis_replay_m25_b_tests.rs"]
 mod b;
