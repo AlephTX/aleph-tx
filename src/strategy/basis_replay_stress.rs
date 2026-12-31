@@ -9,7 +9,10 @@
 #[path = "basis_replay_stress_cli.rs"]
 mod cli;
 use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
-use super::ablation::{ParityTolerance, run_ablation_matrix_from_loaded_manifest};
+use super::ablation::{
+    MAX_PRELOAD_WINDOW_TAPE_BYTES, ParityTolerance, preload_window_frames_if_bounded,
+    run_ablation_matrix_from_loaded_manifest_with_cache,
+};
 use super::dossier::{validate_optional_sha256_hex, verify_optional_file_sha256};
 use super::elasticity::{
     StressElasticityPolicy, StressSensitivityAudit, compute_stress_sensitivity_audit,
@@ -576,25 +579,35 @@ pub fn run_walkforward_stress_from_spec_file_with_elasticity(
         calibrated_windows.push((pw, calibration, risk_cap_binding, arms));
     }
 
-    // (3) Evaluate every stress scenario purely in memory across all calibrated windows.
+    // (3) Evaluate every stress scenario purely in memory, preloading at most ONE window's tapes
+    // at a time (<= 256 MiB peak RAM even for large multi-window cohorts) and sharing those
+    // single-parsed frames read-only across all scenarios, arms, and both kernels.
     let effective_trials = effective_mcum_trials(m_cum_trials_env, max_min_m_cum_trials);
-    let mut scenario_wf_reports = Vec::with_capacity(spec.scenarios.len());
+    let mut per_scenario_windows: Vec<Vec<WalkForwardWindowReport>> = (0..spec.scenarios.len())
+        .map(|_| Vec::with_capacity(calibrated_windows.len()))
+        .collect();
 
-    for sc in &spec.scenarios {
-        let sc_label = sc.label.trim();
-        let sc_cohort = format!("{cohort_label}__{sc_label}");
-        let mut window_reports = Vec::with_capacity(calibrated_windows.len());
-        for (pw, calibration, risk_cap_binding, arms) in &calibrated_windows {
+    for (pw, calibration, risk_cap_binding, arms) in &calibrated_windows {
+        let preloaded_frames = preload_window_frames_if_bounded(
+            &pw.eval_manifest,
+            pw.eval_manifest_path.parent(),
+            &pw.eval_configs,
+            MAX_PRELOAD_WINDOW_TAPE_BYTES,
+        )?;
+        for (sc_idx, sc) in spec.scenarios.iter().enumerate() {
+            let sc_label = sc.label.trim();
             let stressed_configs = sc.apply_to_configs(&pw.eval_configs)?;
-            let ablation = run_ablation_matrix_from_loaded_manifest(
+            let ablation = run_ablation_matrix_from_loaded_manifest_with_cache(
                 &format!("{}_{}", pw.calib_label, sc_label),
                 &pw.eval_manifest,
                 pw.eval_manifest_path.parent(),
                 &stressed_configs,
                 arms,
                 tol,
+                preloaded_frames.as_ref(),
+                0,
             )?;
-            window_reports.push(WalkForwardWindowReport {
+            per_scenario_windows[sc_idx].push(WalkForwardWindowReport {
                 window_label: pw.window_label.clone(),
                 eval_start_ms: pw.eval_start_ms,
                 eval_end_ms: pw.eval_end_ms,
@@ -604,6 +617,12 @@ pub fn run_walkforward_stress_from_spec_file_with_elasticity(
                 ablation,
             });
         }
+    }
+
+    let mut scenario_wf_reports = Vec::with_capacity(spec.scenarios.len());
+    for (sc, window_reports) in spec.scenarios.iter().zip(per_scenario_windows) {
+        let sc_label = sc.label.trim();
+        let sc_cohort = format!("{cohort_label}__{sc_label}");
         let agg_arms = aggregate_arms_across_windows(&window_reports)?;
         let all_parity = window_reports.iter().all(|w| w.ablation.all_parity_passed);
         let all_cons = window_reports

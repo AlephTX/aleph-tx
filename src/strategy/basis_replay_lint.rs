@@ -15,22 +15,19 @@ mod cli;
 mod verify;
 
 use super::ablation::ensure_dual_kernel_compatible;
-use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
+use super::ablation::guard::validate_unsealed_identifier;
 use super::dossier::{
     InputFileDigest, MAX_DOSSIER_JSON_BYTES, compute_file_sha256, compute_inputs_bundle_sha256,
-    hex_lower, reject_symlink_and_check_regular_file, stabilize_json_value_floats,
-    verify_optional_file_sha256,
+    hex_lower, stabilize_json_value_floats, verify_optional_file_sha256,
 };
+pub(super) use super::io::check_regular_non_symlink_input;
 use super::stress::{WalkForwardStressScenario, WalkForwardStressSpec};
 use super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::*;
 pub use cli::run_portfolio_lint_spec_cli_args;
 use sha2::{Digest, Sha256};
 pub use verify::verify_spec_lint_digest;
-pub(super) use verify::{
-    evaluate_lint_blocking_reasons, normalized_lint_report_for_live_compare,
-    validate_canonical_lower_sha256,
-};
+pub(super) use verify::{evaluate_lint_blocking_reasons, normalized_lint_report_for_live_compare};
 
 /// Schema version tag embedded in every serialized [`StressSpecLintReport`].
 pub const STRESS_SPEC_LINT_SCHEMA_VERSION: &str = "alephtx_stress_spec_lint_v1";
@@ -214,26 +211,6 @@ pub struct StressSpecLintReport {
     pub window_summaries: Vec<LintWindowSummary>,
     pub input_digests: Vec<InputFileDigest>,
     pub spec_lint_sha256: String,
-}
-
-pub(super) fn check_regular_non_symlink_input(
-    path: &Path,
-    label: &str,
-    max_bytes: Option<u64>,
-) -> Result<PathBuf> {
-    validate_unsealed_path(label, path)?;
-    let byte_len = reject_symlink_and_check_regular_file(path, label)?;
-    if let Some(cap) = max_bytes {
-        ensure!(
-            byte_len <= cap,
-            "{label} '{}' exceeds maximum allowed size ({byte_len} > {cap} bytes)",
-            path.display()
-        );
-    }
-    let canon = fs::canonicalize(path)
-        .with_context(|| format!("canonicalize {label} '{}'", path.display()))?;
-    validate_unsealed_path(&format!("{label}_canonical"), &canon)?;
-    Ok(canon)
 }
 
 pub(super) fn preguard_and_load_manifest_and_configs(

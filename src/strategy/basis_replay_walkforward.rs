@@ -13,7 +13,7 @@ use super::ablation::guard::{
 use super::ablation::{
     AblationRiskCapMode, ParityTolerance, PortfolioAblationMatrixReport,
     append_risk_cap_plan_ablation_arms, default_m19_m25_ablation_arms,
-    default_m19_m26_ablation_arms, run_ablation_matrix_from_manifest_file,
+    default_m19_m26_ablation_arms, run_ablation_matrix_from_loaded_manifest,
 };
 use super::dossier::{validate_optional_sha256_hex, verify_optional_file_sha256};
 use super::promotion::{
@@ -699,9 +699,11 @@ pub fn run_walkforward_from_spec_file_with_promotion_overrides(
             use_pair_rot,
             spec.ablate_risk_cap_plan,
         );
-        let ablation = run_ablation_matrix_from_manifest_file(
+        let ablation = run_ablation_matrix_from_loaded_manifest(
             &pw.calib_label,
-            &pw.eval_manifest_path,
+            &pw.eval_manifest,
+            pw.eval_manifest_path.parent(),
+            &pw.eval_configs,
             &arms,
             tol,
         )?;

@@ -2,6 +2,7 @@
 //! Markdown rendering for [`super::OfflineReleasePacketAuditReport`] (`Milestone 39B`).
 
 use super::super::ablation::guard::validate_unsealed_identifier;
+use super::super::io::validate_canonical_lower_sha256;
 use super::super::promotion::PromotionVerdict;
 use super::super::stability::sanitize_md_cell;
 use super::{
@@ -12,17 +13,6 @@ use super::{
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-
-fn validate_canonical_lower_sha256(field: &str, value: &str) -> Result<()> {
-    ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "{field} must be a canonical 64-character lowercase hex SHA-256 digest"
-    );
-    Ok(())
-}
 
 /// Evaluate all pairwise cryptographic & semantic cross-bindings across supplied governance
 /// summaries (`bundle <-> comparison`, `bundle <-> ledger HEAD`, `comparison <-> ledger HEAD`).

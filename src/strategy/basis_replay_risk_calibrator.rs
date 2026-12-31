@@ -269,7 +269,7 @@ fn sample_symbol_warmup(
             }
             scaled
         } else {
-            frame.primary
+            std::borrow::Cow::Borrowed(&frame.primary)
         };
 
         let (Some(p_bid), Some(p_ask), Some(h_bid), Some(h_ask)) = (

@@ -20,7 +20,6 @@ use crate::strategy::venue_guards::{
     evaluate_reference_oracle_divergence_bps,
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Timelike, Weekday};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
@@ -381,51 +380,7 @@ fn default_take_fraction() -> f64 {
     0.5
 }
 
-fn nth_sunday_of_month(year: i32, month: u32, nth: u32) -> NaiveDate {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid first day of month");
-    let offset =
-        (7 + Weekday::Sun.num_days_from_monday() - first.weekday().num_days_from_monday()) % 7;
-    first + ChronoDuration::days(i64::from(offset) + 7 * i64::from(nth - 1))
-}
-
-/// Determine US equity/perp [`SessionRegime`] dynamically from a UTC Unix timestamp in ms,
-/// accounting for US Eastern Time (EST/EDT DST transitions) and weekends.
-pub fn session_regime_at(now_ms: u64) -> SessionRegime {
-    let Ok(secs) = i64::try_from(now_ms / 1_000) else {
-        return SessionRegime::OffHours;
-    };
-    let Some(utc_dt) = chrono::DateTime::from_timestamp(secs, 0) else {
-        return SessionRegime::OffHours;
-    };
-    let utc_naive = utc_dt.naive_utc();
-    let year = utc_naive.year();
-    // US DST: 2nd Sunday in March at 02:00 EST (07:00 UTC) .. 1st Sunday in November at 02:00 EDT (06:00 UTC).
-    let dst_start = nth_sunday_of_month(year, 3, 2)
-        .and_hms_opt(7, 0, 0)
-        .expect("valid DST start");
-    let dst_end = nth_sunday_of_month(year, 11, 1)
-        .and_hms_opt(6, 0, 0)
-        .expect("valid DST end");
-    let et_offset_hours = if utc_naive >= dst_start && utc_naive < dst_end {
-        -4
-    } else {
-        -5
-    };
-    let et = utc_naive + ChronoDuration::hours(et_offset_hours);
-    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
-        return SessionRegime::OffHours;
-    }
-    let minute_of_day = et.hour() * 60 + et.minute();
-    if (240..570).contains(&minute_of_day) {
-        SessionRegime::PreMarket
-    } else if (570..960).contains(&minute_of_day) {
-        SessionRegime::UsRth
-    } else if (960..1200).contains(&minute_of_day) {
-        SessionRegime::PostMarket
-    } else {
-        SessionRegime::OffHours
-    }
-}
+pub use crate::strategy::kalman_basis::session_regime_at;
 
 /// Output of [`plan_arb`] across fee-filtered L2 levels and `take_fraction` scaling.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3193,7 +3148,7 @@ mod tests {
     #[test]
     fn wp1c_session_regime_at_tracks_et_hours_weekends_and_dst() {
         let to_ms = |y: i32, m: u32, d: u32, hh: u32, mm: u32| -> u64 {
-            let dt = NaiveDate::from_ymd_opt(y, m, d)
+            let dt = chrono::NaiveDate::from_ymd_opt(y, m, d)
                 .unwrap()
                 .and_hms_opt(hh, mm, 0)
                 .unwrap();

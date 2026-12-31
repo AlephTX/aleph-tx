@@ -112,22 +112,23 @@ pub(super) fn resolve_frame_fx(
 }
 
 /// Scale primary book prices by sided `FxScaleTriple`, failing closed to `corrupt_fx_fallback`.
-pub(super) fn scale_replay_primary_book(
-    vis_p: &NormalizedLegBook,
+/// Returns `Cow::Borrowed(vis_p)` on exact `FxScaleTriple::PARITY` (zero allocation).
+pub(super) fn scale_replay_primary_book<'a>(
+    vis_p: &'a NormalizedLegBook,
     res: &mut ReplayFxResolution,
-) -> NormalizedLegBook {
+) -> std::borrow::Cow<'a, NormalizedLegBook> {
     if res.scales == FxScaleTriple::PARITY {
-        return vis_p.clone();
+        return std::borrow::Cow::Borrowed(vis_p);
     }
     match scale_book_prices_sided(vis_p, res.scales) {
-        Ok(scaled) => scaled,
+        Ok(scaled) => std::borrow::Cow::Owned(scaled),
         Err(_) => {
             res.scales = FxScaleTriple::PARITY;
             res.entry_block_reason = Some("cross_stablecoin_fx_blocked");
             res.block_voluntary_exit = true;
             res.corrupt_fx_fallback = true;
             res.parity_fallback = true;
-            vis_p.clone()
+            std::borrow::Cow::Borrowed(vis_p)
         }
     }
 }
@@ -350,11 +351,11 @@ impl same_kernel::SameKernelSession<'_> {
             .for_primary_side(is_buy)
     }
 
-    pub(super) fn eval_primary_book(
+    pub(super) fn eval_primary_book<'b>(
         &mut self,
-        raw_p: &NormalizedLegBook,
+        raw_p: &'b NormalizedLegBook,
         res: &mut ReplayFxResolution,
-    ) -> Option<NormalizedLegBook> {
+    ) -> Option<std::borrow::Cow<'b, NormalizedLegBook>> {
         if self.fx_enabled()
             && matches!(self.engine.state(), SequentialState::OrphanUnwindActive(_))
             && (res.parity_fallback || res.corrupt_fx_fallback)
@@ -363,7 +364,11 @@ impl same_kernel::SameKernelSession<'_> {
                 .st
                 .current_valuation_fx_scales
                 .unwrap_or(FxScaleTriple::PARITY);
-            let scaled = scale_book_prices_sided(raw_p, val_scales).ok()?;
+            let scaled = if val_scales == FxScaleTriple::PARITY {
+                std::borrow::Cow::Borrowed(raw_p)
+            } else {
+                std::borrow::Cow::Owned(scale_book_prices_sided(raw_p, val_scales).ok()?)
+            };
             self.st.current_eval_fx_scales = Some(val_scales);
             return Some(scaled);
         }
@@ -550,11 +555,11 @@ impl ReplayRunner<'_> {
         res
     }
 
-    pub(super) fn eval_primary_book(
+    pub(super) fn eval_primary_book<'b>(
         &mut self,
-        raw_p: &NormalizedLegBook,
+        raw_p: &'b NormalizedLegBook,
         res: &mut ReplayFxResolution,
-    ) -> NormalizedLegBook {
+    ) -> std::borrow::Cow<'b, NormalizedLegBook> {
         let scaled = scale_replay_primary_book(raw_p, res);
         self.current_eval_fx_scales = res.scales;
         scaled

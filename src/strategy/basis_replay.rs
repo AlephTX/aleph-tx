@@ -524,249 +524,10 @@ fn replay_protective_limit(touch_px: Decimal, is_buy: bool, slippage_bps: f64) -
     (px > Decimal::ZERO).then_some(px)
 }
 
-fn effective_book_side_levels(book: &NormalizedLegBook, is_buy: bool) -> Vec<(Decimal, Decimal)> {
-    let levels = if is_buy { &book.asks } else { &book.bids };
-    if levels.is_empty() {
-        let (px, sz) = if is_buy {
-            (book.ask_px, book.ask_sz)
-        } else {
-            (book.bid_px, book.bid_sz)
-        };
-        if px > Decimal::ZERO && sz > Decimal::ZERO {
-            vec![(px, sz)]
-        } else {
-            Vec::new()
-        }
-    } else {
-        levels.clone()
-    }
-}
-
-/// Per-leg, per-side cumulative same-price-band depth depletion tracker (W38).
-///
-/// Tracks displayed depth consumed at each price band across consecutive ticks as long as
-/// `(price, raw_displayed_size)` remains unchanged on the feed. When a price band disappears
-/// or its displayed size changes, its consumed depth resets to zero.
-#[derive(Debug, Clone, Default)]
-pub struct LegSideDepletion {
-    /// price -> (last_observed_raw_size, cumulative_consumed_size)
-    bands: BTreeMap<Decimal, (Decimal, Decimal)>,
-    mode: BookDepletionMode,
-}
-
-impl LegSideDepletion {
-    pub fn with_mode(mode: BookDepletionMode) -> Self {
-        Self {
-            bands: BTreeMap::new(),
-            mode,
-        }
-    }
-
-    fn reconciled_consumed(
-        &self,
-        prev_raw: Decimal,
-        prev_consumed: Decimal,
-        raw_sz: Decimal,
-    ) -> Decimal {
-        match self.mode {
-            BookDepletionMode::LegacyExactMatch => {
-                if prev_raw == raw_sz {
-                    prev_consumed.min(raw_sz)
-                } else {
-                    Decimal::ZERO
-                }
-            }
-            BookDepletionMode::CausalDeltaPessimistic => {
-                let drop = (prev_raw - raw_sz).max(Decimal::ZERO);
-                (prev_consumed - drop).max(Decimal::ZERO).min(raw_sz)
-            }
-        }
-    }
-
-    /// Synchronize against the latest raw levels from the feed (resetting refreshed or
-    /// vanished price bands) and return remaining `(px, remaining_sz)` levels in book order.
-    pub fn sync_and_remaining(
-        &mut self,
-        raw_levels: &[(Decimal, Decimal)],
-    ) -> Vec<(Decimal, Decimal)> {
-        let mut next_bands: BTreeMap<Decimal, (Decimal, Decimal)> = BTreeMap::new();
-        let mut remaining = Vec::with_capacity(raw_levels.len());
-        for &(px, raw_sz) in raw_levels {
-            if px <= Decimal::ZERO || raw_sz <= Decimal::ZERO {
-                continue;
-            }
-            let consumed = match self.bands.get(&px) {
-                Some(&(prev_raw, prev_consumed)) => {
-                    self.reconciled_consumed(prev_raw, prev_consumed, raw_sz)
-                }
-                None => Decimal::ZERO,
-            };
-            next_bands.insert(px, (raw_sz, consumed));
-            let rem = (raw_sz - consumed).max(Decimal::ZERO);
-            if rem > Decimal::ZERO {
-                remaining.push((px, rem));
-            }
-        }
-        self.bands = next_bands;
-        remaining
-    }
-
-    /// Record consumed fill quantity across `raw_levels` in book priority order.
-    pub fn record_fill(&mut self, raw_levels: &[(Decimal, Decimal)], filled_qty: Decimal) {
-        if filled_qty <= Decimal::ZERO {
-            return;
-        }
-        let mut left = filled_qty;
-        let mode = self.mode;
-        for &(px, raw_sz) in raw_levels {
-            if left <= Decimal::ZERO {
-                break;
-            }
-            if px <= Decimal::ZERO || raw_sz <= Decimal::ZERO {
-                continue;
-            }
-            let entry = self.bands.entry(px).or_insert((raw_sz, Decimal::ZERO));
-            if entry.0 != raw_sz {
-                let carried = match mode {
-                    BookDepletionMode::LegacyExactMatch => Decimal::ZERO,
-                    BookDepletionMode::CausalDeltaPessimistic => {
-                        let drop = (entry.0 - raw_sz).max(Decimal::ZERO);
-                        (entry.1 - drop).max(Decimal::ZERO).min(raw_sz)
-                    }
-                };
-                *entry = (raw_sz, carried);
-            }
-            let avail = (raw_sz - entry.1).max(Decimal::ZERO);
-            if avail <= Decimal::ZERO {
-                continue;
-            }
-            let take = left.min(avail);
-            entry.1 = (entry.1 + take).min(raw_sz);
-            left -= take;
-        }
-    }
-}
-
-/// Price-size ladder slice for one side of a leg book.
-pub type BookLevels = Vec<(Decimal, Decimal)>;
-
-/// Bid and ask cumulative depletion state for one venue leg.
-#[derive(Debug, Clone, Default)]
-pub struct LegBookDepletion {
-    pub bids: LegSideDepletion,
-    pub asks: LegSideDepletion,
-}
-
-impl LegBookDepletion {
-    pub fn with_mode(mode: BookDepletionMode) -> Self {
-        Self {
-            bids: LegSideDepletion::with_mode(mode),
-            asks: LegSideDepletion::with_mode(mode),
-        }
-    }
-
-    /// Synchronize both sides against `book`, returning the remaining `(bids, asks)` slices.
-    pub fn sync_book(&mut self, book: &NormalizedLegBook) -> (BookLevels, BookLevels) {
-        let raw_bids = effective_book_side_levels(book, false);
-        let raw_asks = effective_book_side_levels(book, true);
-        (
-            self.bids.sync_and_remaining(&raw_bids),
-            self.asks.sync_and_remaining(&raw_asks),
-        )
-    }
-
-    /// Materialize a depleted [`NormalizedLegBook`] view. When `for_engine` is `true`, a fully
-    /// depleted side keeps a `1e-18` sentinel size so `BasisCoreConfig::book_problem` never
-    /// rejects healthy opposite-side exits/ADL trims while `quantize_shared_step_qty` floors to 0.
-    pub fn materialized_book(
-        &mut self,
-        book: &NormalizedLegBook,
-        for_engine: bool,
-    ) -> NormalizedLegBook {
-        let (rem_bids, rem_asks) = self.sync_book(book);
-        let empty_sz = if for_engine {
-            Decimal::new(1, 18)
-        } else {
-            Decimal::ZERO
-        };
-        let (bid_px, bid_sz, bids) = if let Some(&(px, sz)) = rem_bids.first() {
-            (px, sz, rem_bids)
-        } else {
-            (book.bid_px, empty_sz, vec![(book.bid_px, empty_sz)])
-        };
-        let (ask_px, ask_sz, asks) = if let Some(&(px, sz)) = rem_asks.first() {
-            (px, sz, rem_asks)
-        } else {
-            (book.ask_px, empty_sz, vec![(book.ask_px, empty_sz)])
-        };
-        NormalizedLegBook {
-            source_ms: book.source_ms,
-            receipt_ms: book.receipt_ms,
-            bid_px,
-            bid_sz,
-            ask_px,
-            ask_sz,
-            bids,
-            asks,
-        }
-    }
-
-    pub fn record_fill(&mut self, book: &NormalizedLegBook, is_buy: bool, filled_qty: Decimal) {
-        let raw_levels = effective_book_side_levels(book, is_buy);
-        if is_buy {
-            self.asks.record_fill(&raw_levels, filled_qty);
-        } else {
-            self.bids.record_fill(&raw_levels, filled_qty);
-        }
-    }
-}
-
-/// Two-leg cumulative same-price-band depletion state for replay execution.
-#[derive(Debug, Clone, Default)]
-pub struct BookDepletionState {
-    pub primary: LegBookDepletion,
-    pub hedge: LegBookDepletion,
-}
-
-impl BookDepletionState {
-    pub fn with_mode(mode: BookDepletionMode) -> Self {
-        Self {
-            primary: LegBookDepletion::with_mode(mode),
-            hedge: LegBookDepletion::with_mode(mode),
-        }
-    }
-
-    pub fn sync_frame(&mut self, primary: &NormalizedLegBook, hedge: &NormalizedLegBook) {
-        let _ = self.primary.sync_book(primary);
-        let _ = self.hedge.sync_book(hedge);
-    }
-
-    pub fn leg_mut(&mut self, leg: PairedLeg) -> &mut LegBookDepletion {
-        match leg {
-            PairedLeg::Primary => &mut self.primary,
-            PairedLeg::Hedge => &mut self.hedge,
-        }
-    }
-
-    pub fn materialized_book(
-        &mut self,
-        leg: PairedLeg,
-        book: &NormalizedLegBook,
-        for_engine: bool,
-    ) -> NormalizedLegBook {
-        self.leg_mut(leg).materialized_book(book, for_engine)
-    }
-
-    pub fn record_fill(
-        &mut self,
-        leg: PairedLeg,
-        book: &NormalizedLegBook,
-        is_buy: bool,
-        filled_qty: Decimal,
-    ) {
-        self.leg_mut(leg).record_fill(book, is_buy, filled_qty);
-    }
-}
+#[path = "basis_replay_depletion.rs"]
+mod depletion;
+use depletion::effective_book_side_levels;
+pub use depletion::{BookDepletionState, BookLevels, LegBookDepletion, LegSideDepletion};
 
 enum RestBudgetPool {
     SlidingWindow(VenueOrderBudget),
@@ -991,21 +752,21 @@ impl FeedDelayBuffer {
         }
     }
 
-    fn push_and_advance(
+    fn push_and_advance_ref(
         &mut self,
         now_ms: u64,
         book: &NormalizedLegBook,
-    ) -> Option<NormalizedLegBook> {
+    ) -> Option<&NormalizedLegBook> {
         if self.delay_ms == 0 {
-            self.latest = Some(book.clone());
-            return self.latest.clone();
+            depletion::clone_book_into(&mut self.latest, book);
+            return self.latest.as_ref();
         }
         self.queue
             .push_back((now_ms.saturating_add(self.delay_ms), book.clone()));
-        self.advance_to(now_ms)
+        self.advance_to_ref(now_ms)
     }
 
-    fn advance_to(&mut self, now_ms: u64) -> Option<NormalizedLegBook> {
+    fn advance_to_ref(&mut self, now_ms: u64) -> Option<&NormalizedLegBook> {
         while let Some((avail_ms, _)) = self.queue.front() {
             if *avail_ms <= now_ms {
                 let (_, b) = self.queue.pop_front().expect("checked front");
@@ -1014,7 +775,11 @@ impl FeedDelayBuffer {
                 break;
             }
         }
-        self.latest.clone()
+        self.latest.as_ref()
+    }
+
+    fn advance_to(&mut self, now_ms: u64) -> Option<NormalizedLegBook> {
+        self.advance_to_ref(now_ms).cloned()
     }
 }
 
@@ -3473,14 +3238,16 @@ impl<'a> ReplaySession<'a> {
         let pm = p_mid_dec.to_f64().context("primary mid overflow")?;
         let hm = h_mid_dec.to_f64().context("hedge mid overflow")?;
 
-        let fed_p = self
+        let has_fed_p = self
             .runner
             .primary_feed
-            .push_and_advance(now_ms, &frame.primary);
-        let fed_h = self
+            .push_and_advance_ref(now_ms, &frame.primary)
+            .is_some();
+        let has_fed_h = self
             .runner
             .hedge_feed
-            .push_and_advance(now_ms, &frame.hedge);
+            .push_and_advance_ref(now_ms, &frame.hedge)
+            .is_some();
         if let Some(dep) = self.runner.depletion.as_mut() {
             dep.sync_frame(&frame.primary, &frame.hedge);
         }
@@ -3504,13 +3271,21 @@ impl<'a> ReplaySession<'a> {
             self.runner.pre_decision_entry_settled = true;
         }
 
-        if let (Some(vp), Some(vh)) = (&fed_p, &fed_h) {
+        if has_fed_p
+            && has_fed_h
+            && self.cfg.execution_latency.cancel_delay_ms > 0
+            && !self.runner.pending_legs.is_empty()
+            && let (Some(vp), Some(vh)) = (
+                self.runner.primary_feed.latest.clone(),
+                self.runner.hedge_feed.latest.clone(),
+            )
+        {
             let mut cancel_fx = fx_res;
-            let eval_vp = replay_fx::scale_replay_primary_book(vp, &mut cancel_fx);
+            let eval_vp = replay_fx::scale_replay_primary_book(&vp, &mut cancel_fx);
             self.runner.maybe_cancel_stale_inflight_entry(
                 now_ms,
                 &eval_vp,
-                vh,
+                &vh,
                 cancel_fx.entry_block_reason.is_some(),
             );
         }
@@ -3566,23 +3341,21 @@ impl<'a> ReplaySession<'a> {
         }
 
         let mut entry_admitted = false;
-        if !self.runner.has_active_execution()
-            && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
-        {
-            let vis_p = if self.cfg.execution_latency.primary_feed_delay_ms == 0
-                && let Some(dep) = self.runner.depletion.as_mut()
-            {
-                dep.materialized_book(PairedLeg::Primary, &raw_vp, true)
-            } else {
-                raw_vp
-            };
-            let vis_h = if self.cfg.execution_latency.hedge_feed_delay_ms == 0
-                && let Some(dep) = self.runner.depletion.as_mut()
-            {
-                dep.materialized_book(PairedLeg::Hedge, &raw_vh, true)
-            } else {
-                raw_vh
-            };
+        if !self.runner.has_active_execution() && has_fed_p && has_fed_h {
+            let vis_p = depletion::visible_leg_book_cow(
+                self.cfg.execution_latency.primary_feed_delay_ms,
+                self.runner.primary_feed.latest.as_ref(),
+                &mut self.runner.depletion,
+                PairedLeg::Primary,
+                &frame.primary,
+            );
+            let vis_h = depletion::visible_leg_book_cow(
+                self.cfg.execution_latency.hedge_feed_delay_ms,
+                self.runner.hedge_feed.latest.as_ref(),
+                &mut self.runner.depletion,
+                PairedLeg::Hedge,
+                &frame.hedge,
+            );
             let vis_p_rx = vis_p.receipt_ms;
             let vis_h_rx = vis_h.receipt_ms;
             if self.runner.needs_reconcile {
@@ -3854,8 +3627,12 @@ impl<'a> ReplaySession<'a> {
         self.last_hm = hm;
         self.last_mid_eq_delta_by_leg =
             self.runner.mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
-        self.last_primary = Some(frame.primary.clone());
-        self.last_hedge = Some(frame.hedge.clone());
+        if self.runner.inv_primary.abs() > self.runner.dust {
+            depletion::clone_book_into(&mut self.last_primary, &frame.primary);
+        }
+        if self.runner.inv_hedge.abs() > self.runner.dust {
+            depletion::clone_book_into(&mut self.last_hedge, &frame.hedge);
+        }
         if self.runner.inv_primary.is_zero() && self.runner.inv_hedge.is_zero() {
             self.runner.position_opened_ms = None;
         } else if self.runner.position_opened_ms.is_none() && now_ms > 0 {
@@ -4261,7 +4038,36 @@ impl PortfolioReplayManifest {
 
 pub use same_kernel_portfolio::{PortfolioBasisReplayReport, PortfolioSymbolResult};
 
-enum BasisTapeStream {
+/// Zero-clone frame item yielded by [`BasisTapeStream`]: borrows immutable preloaded slices
+/// without copying heap `Vec` books while still supporting O(1)-RAM owned NDJSON streaming.
+pub(super) enum FrameItem<'a> {
+    Borrowed(&'a BasisReplayFrame),
+    Owned(Box<BasisReplayFrame>),
+}
+
+impl FrameItem<'_> {
+    #[inline]
+    pub(super) fn into_owned(self) -> BasisReplayFrame {
+        match self {
+            Self::Borrowed(f) => f.clone(),
+            Self::Owned(f) => *f,
+        }
+    }
+}
+
+impl std::ops::Deref for FrameItem<'_> {
+    type Target = BasisReplayFrame;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::Owned(f) => f,
+        }
+    }
+}
+
+enum BasisTapeStream<'a> {
     Ndjson {
         path: PathBuf,
         reader: BufReader<File>,
@@ -4278,9 +4084,13 @@ enum BasisTapeStream {
     VecFrames {
         frames: std::vec::IntoIter<BasisReplayFrame>,
     },
+    Slice {
+        frames: &'a [BasisReplayFrame],
+        idx: usize,
+    },
 }
 
-impl BasisTapeStream {
+impl<'a> BasisTapeStream<'a> {
     fn open(
         path: &Path,
         cfg: &BasisReplayConfig,
@@ -4302,7 +4112,7 @@ impl BasisTapeStream {
             File::open(path).with_context(|| format!("open NDJSON tape '{}'", path.display()))?;
         Ok(Self::Ndjson {
             path: path.to_path_buf(),
-            reader: BufReader::new(file),
+            reader: BufReader::with_capacity(64 * 1024, file),
             line: String::new(),
             line_no: 0,
             frame_idx: 0,
@@ -4318,9 +4128,21 @@ impl BasisTapeStream {
         })
     }
 
-    fn next_frame(&mut self) -> Result<Option<BasisReplayFrame>> {
+    fn from_slice(frames: &'a [BasisReplayFrame]) -> Self {
+        Self::Slice { frames, idx: 0 }
+    }
+
+    fn next_frame(&mut self) -> Result<Option<FrameItem<'a>>> {
         match self {
-            Self::VecFrames { frames } => Ok(frames.next()),
+            Self::VecFrames { frames } => Ok(frames.next().map(|f| FrameItem::Owned(Box::new(f)))),
+            Self::Slice { frames, idx } => {
+                if let Some(f) = frames.get(*idx) {
+                    *idx += 1;
+                    Ok(Some(FrameItem::Borrowed(f)))
+                } else {
+                    Ok(None)
+                }
+            }
             Self::Ndjson {
                 path,
                 reader,
@@ -4390,22 +4212,21 @@ impl BasisTapeStream {
                     fx_quote,
                 )? {
                     *yielded += 1;
-                    return Ok(Some(bf));
+                    return Ok(Some(FrameItem::Owned(Box::new(bf))));
                 }
             },
         }
     }
 }
 
-/// Chronological multi-symbol portfolio replay sharing one Lighter L1 quota and/or gross cap.
-fn prepare_portfolio_streams(
+fn prepare_portfolio_effective_configs(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
-    streams: Vec<Vec<BasisReplayFrame>>,
-) -> Result<(Vec<BasisReplayConfig>, Vec<BasisTapeStream>)> {
+    stream_len: usize,
+) -> Result<Vec<BasisReplayConfig>> {
     manifest.validate()?;
     ensure!(
-        manifest.entries.len() == configs.len() && configs.len() == streams.len(),
+        manifest.entries.len() == configs.len() && configs.len() == stream_len,
         "portfolio manifest entries, configs, and frame streams must have matching lengths"
     );
     let mut effective_configs = Vec::with_capacity(configs.len());
@@ -4414,7 +4235,17 @@ fn prepare_portfolio_streams(
         entry.apply_overrides(&mut cfg)?;
         effective_configs.push(cfg);
     }
-    let iters: Vec<BasisTapeStream> = streams
+    Ok(effective_configs)
+}
+
+/// Chronological multi-symbol portfolio replay sharing one Lighter L1 quota and/or gross cap.
+fn prepare_portfolio_streams(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: Vec<Vec<BasisReplayFrame>>,
+) -> Result<(Vec<BasisReplayConfig>, Vec<BasisTapeStream<'static>>)> {
+    let effective_configs = prepare_portfolio_effective_configs(manifest, configs, streams.len())?;
+    let iters: Vec<BasisTapeStream<'static>> = streams
         .into_iter()
         .enumerate()
         .map(|(i, frames)| {
@@ -4431,12 +4262,44 @@ fn prepare_portfolio_streams(
     Ok((effective_configs, iters))
 }
 
+fn prepare_portfolio_borrowed_streams<'a>(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: &'a [Vec<BasisReplayFrame>],
+) -> Result<(Vec<BasisReplayConfig>, Vec<BasisTapeStream<'a>>)> {
+    let effective_configs = prepare_portfolio_effective_configs(manifest, configs, streams.len())?;
+    let iters: Vec<BasisTapeStream<'a>> = streams
+        .iter()
+        .enumerate()
+        .map(|(i, frames)| {
+            ensure!(
+                !frames.is_empty(),
+                "portfolio symbol '{}' stream must not be empty",
+                manifest.entries[i].symbol
+            );
+            Ok(BasisTapeStream::from_slice(frames.as_slice()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((effective_configs, iters))
+}
+
 pub fn run_portfolio_basis_replay(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     streams: Vec<Vec<BasisReplayFrame>>,
 ) -> Result<PortfolioBasisReplayReport> {
     let (effective_configs, mut iters) = prepare_portfolio_streams(manifest, configs, streams)?;
+    run_portfolio_with_streams(manifest, &effective_configs, &mut iters)
+}
+
+/// Zero-clone borrowed-slice portfolio replay avoiding `Vec<Vec<BasisReplayFrame>>` deep copies.
+pub fn run_portfolio_basis_replay_borrowed(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: &[Vec<BasisReplayFrame>],
+) -> Result<PortfolioBasisReplayReport> {
+    let (effective_configs, mut iters) =
+        prepare_portfolio_borrowed_streams(manifest, configs, streams)?;
     run_portfolio_with_streams(manifest, &effective_configs, &mut iters)
 }
 
@@ -4487,7 +4350,7 @@ pub(super) fn apply_manifest_risk_cap_plan(
 fn run_portfolio_with_streams(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
-    streams: &mut [BasisTapeStream],
+    streams: &mut [BasisTapeStream<'_>],
 ) -> Result<PortfolioBasisReplayReport> {
     let (effective_configs, applied_plan) = apply_manifest_risk_cap_plan(manifest, configs)?;
     let mut rep = portfolio::run::<ReplaySession>(manifest, &effective_configs, streams)?;
@@ -4513,7 +4376,7 @@ fn load_portfolio_manifest_inputs(
 ) -> Result<(
     PortfolioReplayManifest,
     Vec<BasisReplayConfig>,
-    Vec<BasisTapeStream>,
+    Vec<BasisTapeStream<'static>>,
 )> {
     ensure!(
         manifest_path.is_file(),
@@ -5159,6 +5022,8 @@ pub use ledger::run_portfolio_audit_ledger_cli_args;
 #[path = "basis_replay_packet.rs"]
 pub mod packet;
 pub use packet::run_portfolio_verify_packet_cli_args;
+#[path = "basis_replay_io.rs"]
+mod io;
 #[path = "basis_replay_lint.rs"]
 pub mod lint;
 pub use lint::run_portfolio_lint_spec_cli_args;

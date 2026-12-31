@@ -5,10 +5,13 @@
 use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
-use super::super::dossier::{MAX_DOSSIER_JSON_BYTES, validate_optional_sha256_hex};
+use super::super::dossier::validate_optional_sha256_hex;
+use super::super::io::{
+    MAX_ARTIFACT_JSON_BYTES, check_regular_non_symlink_input, load_regular_json_file,
+    take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag,
+};
 use super::super::lint::{
-    DEFAULT_LINT_COHORT_LABEL, StressSpecLintPolicy, StressSpecLintReport,
-    check_regular_non_symlink_input, lint_stress_spec_file,
+    DEFAULT_LINT_COHORT_LABEL, StressSpecLintPolicy, StressSpecLintReport, lint_stress_spec_file,
     normalized_lint_report_for_live_compare, verify_spec_lint_digest,
 };
 use super::super::risk_verify::validate_canonical_output_path;
@@ -38,62 +41,6 @@ struct FreezeSpecCliArgs {
     markdown_out: Option<PathBuf>,
 }
 
-fn take_path_arg(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-    slot: &mut Option<PathBuf>,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {FREEZE_SPEC_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn take_string_arg(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-    slot: &mut Option<String>,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} value cannot be empty");
-        *slot = Some(raw.to_owned());
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a value; {FREEZE_SPEC_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} value cannot be empty");
-        *slot = Some(raw.clone());
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn parse_freeze_spec_cli_args(args: &[String]) -> Result<FreezeSpecCliArgs> {
     let mut cohort: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -109,45 +56,64 @@ fn parse_freeze_spec_cli_args(args: &[String]) -> Result<FreezeSpecCliArgs> {
     let mut idx = 0;
 
     while idx < args.len() {
-        if take_string_arg(args, &mut idx, "--cohort", &mut cohort)?
-            || take_path_arg(args, &mut idx, "--out-dir", &mut out_dir)?
-            || take_path_arg(args, &mut idx, "--verify-receipt", &mut verify_receipt)?
-            || take_path_arg(
-                args,
-                &mut idx,
-                "--verify-frozen-dir",
-                &mut verify_frozen_dir,
-            )?
-            || take_string_arg(
-                args,
-                &mut idx,
-                "--expected-receipt-sha256",
-                &mut expected_receipt_sha256,
-            )?
-            || take_path_arg(args, &mut idx, "--evaluator-binary", &mut evaluator_binary)?
-            || take_path_arg(args, &mut idx, "--markdown-out", &mut markdown_out)?
-        {
+        if take_opt_string_flag(
+            &mut cohort,
+            "--cohort",
+            "a value",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+            true,
+        )? || take_opt_path_flag(
+            &mut out_dir,
+            "--out-dir",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut verify_receipt,
+            "--verify-receipt",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut verify_frozen_dir,
+            "--verify-frozen-dir",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+        )? || take_opt_string_flag(
+            &mut expected_receipt_sha256,
+            "--expected-receipt-sha256",
+            "a value",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+            true,
+        )? || take_opt_path_flag(
+            &mut evaluator_binary,
+            "--evaluator-binary",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut min_trials,
+            "--min-trials",
+            "u64",
+            args,
+            &mut idx,
+            FREEZE_SPEC_CLI_USAGE,
+        )? {
             continue;
         }
         let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--min-trials=") {
-            ensure!(min_trials.is_none(), "duplicate --min-trials flag");
-            min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 1;
-        } else if arg == "--min-trials" {
-            ensure!(min_trials.is_none(), "duplicate --min-trials flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--min-trials requires u64; {FREEZE_SPEC_CLI_USAGE}"))?;
-            min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 2;
-        } else if arg == "--strict" {
+        if arg == "--strict" {
             strict = true;
             idx += 1;
         } else if arg == "--require-ready" {
@@ -209,20 +175,8 @@ pub fn run_portfolio_freeze_spec_cli_args(args: &[String]) -> Result<serde_json:
     }
 
     let receipt = if let Some(receipt_path) = &parsed.verify_receipt {
-        let _ = check_regular_non_symlink_input(
-            receipt_path,
-            "verify_receipt",
-            Some(MAX_DOSSIER_JSON_BYTES),
-        )?;
-        let raw = fs::read_to_string(receipt_path)
-            .with_context(|| format!("read freeze receipt '{}'", receipt_path.display()))?;
         let loaded: FrozenPreregistrationReceipt =
-            serde_json::from_str(&raw).with_context(|| {
-                format!(
-                    "parse FrozenPreregistrationReceipt '{}'",
-                    receipt_path.display()
-                )
-            })?;
+            load_regular_json_file(receipt_path, "verify_receipt")?;
         verify_frozen_prereg_receipt_digest(&loaded)?;
         if let Some(exp) = &parsed.expected_receipt_sha256 {
             let norm = exp.trim().to_ascii_lowercase();
@@ -353,15 +307,8 @@ fn verify_frozen_dir_bundle_containment(
     receipt: &FrozenPreregistrationReceipt,
 ) -> Result<()> {
     let lint_json_path = frozen_dir_canon.join(FROZEN_LINT_FILENAME);
-    let _ = check_regular_non_symlink_input(
-        &lint_json_path,
-        "frozen_dir_lint_report",
-        Some(MAX_DOSSIER_JSON_BYTES),
-    )?;
-    let lint_raw = fs::read_to_string(&lint_json_path)
-        .with_context(|| format!("read frozen lint_report '{}'", lint_json_path.display()))?;
-    let disk_lint: StressSpecLintReport = serde_json::from_str(&lint_raw)
-        .with_context(|| format!("parse frozen lint_report '{}'", lint_json_path.display()))?;
+    let disk_lint: StressSpecLintReport =
+        load_regular_json_file(&lint_json_path, "frozen_dir_lint_report")?;
     verify_spec_lint_digest(&disk_lint)?;
     ensure!(
         disk_lint.spec_lint_sha256 == receipt.lint_sha256
@@ -404,7 +351,7 @@ fn verify_frozen_dir_bundle_containment(
             raw_mp.display()
         );
         let mp = resolve_manifest_path(Some(frozen_dir_canon), raw_mp);
-        let m_canon = check_regular_non_symlink_input(&mp, label, Some(MAX_DOSSIER_JSON_BYTES))?;
+        let m_canon = check_regular_non_symlink_input(&mp, label, Some(MAX_ARTIFACT_JSON_BYTES))?;
         ensure!(
             m_canon.starts_with(&manifests_dir_canon) && m_canon != manifests_dir_canon,
             "frozen spec {label} '{}' escapes frozen_dir/manifests",
@@ -428,7 +375,7 @@ fn verify_frozen_dir_bundle_containment(
             let cfg_canon = check_regular_non_symlink_input(
                 &cfg_p,
                 "frozen_entry_config",
-                Some(MAX_DOSSIER_JSON_BYTES),
+                Some(MAX_ARTIFACT_JSON_BYTES),
             )?;
             ensure!(
                 cfg_canon.starts_with(&configs_dir_canon) && cfg_canon != configs_dir_canon,

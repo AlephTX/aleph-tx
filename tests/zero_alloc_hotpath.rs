@@ -1,6 +1,7 @@
 //! Thread-local zero-allocation hotpath gate for SHM polling, strategy signals,
 //! toxicity/cancel shields, turnover control, and latency trace recording.
 
+use aleph_tx::daily_loss::{DailyLossGuard, utc_day_from_ms};
 use aleph_tx::execution::types::{
     LatencyHistogram6, LatencyStage, LatencyTrace, MonotonicNs, PipelineLatencyStage, ReceiptNs,
     SourceNs,
@@ -8,6 +9,10 @@ use aleph_tx::execution::types::{
 use aleph_tx::shm_reader::{
     Align64, FEEDER_RECEIPT_NS_OFFSET, NUM_EXCHANGES, NUM_SYMBOLS, SHM_MAGIC_V12, ShmBboMessage,
     ShmReader,
+};
+use aleph_tx::strategy::basis_core::{
+    BasisCoreBooksInput, BasisCoreConfig, BasisCoreEngine, BasisLegConstraints, BasisMarketContext,
+    NormalizedLegBook, session_regime_at,
 };
 use aleph_tx::strategy::defense_fsm::DefenseState;
 use aleph_tx::strategy::passive_internalize::{
@@ -30,6 +35,7 @@ use aleph_tx::strategy::track03_shield::{
     LagrangianTurnoverController, LeadVenueCancelShield, LeadVenueCancelShieldConfig,
     RefWindowAnchor,
 };
+use rust_decimal::Decimal;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -531,5 +537,131 @@ fn queue_priority_mm_zero_alloc_hotpath() {
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations in 10,000 QueuePriorityMmEngine steady-state ticks, got {allocs}"
+    );
+}
+
+#[test]
+fn basis_core_and_session_regime_zero_alloc_hotpath() {
+    let cfg = BasisCoreConfig {
+        primary_venue_id: "entropy".into(),
+        hedge_venue_id: "lighter".into(),
+        entry_bp: 8.0,
+        exit_bp: 2.0,
+        max_entry_bp: 80.0,
+        persist_ms: 500,
+        post_trade_refresh_lock: false,
+        clip_usd: 100.0,
+        max_notional_usd: 250.0,
+        max_order_usd: 250.0,
+        max_total_notional_usd: 250.0,
+        ladder_floor_frac: 0.25,
+        ladder_scale_bps: 0.0,
+        ladder_convex_power: 1.0,
+        max_hold_ms: 86_400_000,
+        max_primary_book_age_ms: 5_000,
+        max_hedge_book_age_ms: 5_000,
+        max_venue_clock_skew_ms: 5_000,
+        slippage_bps: 15.0,
+        max_oracle_divergence_bps: 50.0,
+        require_reference_oracle_for_entry: false,
+        residual_policy: Default::default(),
+        adl_delta_breaker: Default::default(),
+        kalman_basis: None,
+        funding_settlement: Default::default(),
+        multi_oracle: None,
+        latency_budget: Default::default(),
+        spread_cost_entry_coeff: 0.0,
+        primary_entry_fee_bps: 0.0,
+        primary_exit_fee_bps: 0.0,
+        hedge_entry_fee_bps: 0.0,
+        hedge_exit_fee_bps: 0.0,
+        fee_rebate_bps: 0.0,
+        take_fraction: 1.0,
+        session_bands: None,
+        toxicity_guard: Default::default(),
+    };
+    let constraints = BasisLegConstraints {
+        primary_step_size: Decimal::new(1, 2),
+        primary_min_order_size: Decimal::new(1, 2),
+        primary_min_order_notional_usd: 10.0,
+        primary_full_close_min_size_exempt: false,
+        hedge_step_size: Decimal::new(1, 2),
+        hedge_min_order_size: Decimal::new(1, 2),
+        hedge_min_order_notional_usd: 10.0,
+        hedge_full_close_min_size_exempt: false,
+    };
+    let mut engine = BasisCoreEngine::new(cfg, constraints).expect("valid BasisCoreEngine");
+    let base_ms: u64 = 1_774_272_600_000; // 2026-03-23 13:30:00 UTC (US RTH EDT)
+    let daily_loss =
+        DailyLossGuard::open(None, 0.10, 500.0, utc_day_from_ms(base_ms)).expect("daily_loss");
+    let mut primary = NormalizedLegBook::from_l1(
+        base_ms,
+        base_ms,
+        Decimal::new(9995, 2),
+        Decimal::from(50),
+        Decimal::new(9997, 2),
+        Decimal::from(50),
+    )
+    .expect("primary l1");
+    let mut hedge = NormalizedLegBook::from_l1(
+        base_ms,
+        base_ms,
+        Decimal::new(10000, 2),
+        Decimal::from(50),
+        Decimal::new(10002, 2),
+        Decimal::from(50),
+    )
+    .expect("hedge l1");
+
+    // Warm up internal ring buffers on tick 0.
+    let _ = engine.on_books_with_context(
+        BasisCoreBooksInput {
+            now_ms: base_ms,
+            primary: &primary,
+            hedge: &hedge,
+            daily_loss: &daily_loss,
+            primary_lease_ok: true,
+            reference_oracle_px: None,
+            regime: session_regime_at(base_ms),
+        },
+        BasisMarketContext::default(),
+    );
+
+    let counter = ScopedThreadAllocCounter::enter();
+    for step in 1_u64..=10_000 {
+        let now_ms = base_ms + step * 50;
+        let offset = Decimal::new((step % 5) as i64, 3);
+        primary.source_ms = now_ms;
+        primary.receipt_ms = now_ms;
+        primary.bid_px = Decimal::new(9995, 2) + offset;
+        primary.ask_px = Decimal::new(9997, 2) + offset;
+        primary.bids[0].0 = primary.bid_px;
+        primary.asks[0].0 = primary.ask_px;
+        hedge.source_ms = now_ms;
+        hedge.receipt_ms = now_ms;
+        hedge.bid_px = Decimal::new(10000, 2) + offset;
+        hedge.ask_px = Decimal::new(10002, 2) + offset;
+        hedge.bids[0].0 = hedge.bid_px;
+        hedge.asks[0].0 = hedge.ask_px;
+        let regime = session_regime_at(now_ms);
+        let action = engine.on_books_with_context(
+            BasisCoreBooksInput {
+                now_ms,
+                primary: &primary,
+                hedge: &hedge,
+                daily_loss: &daily_loss,
+                primary_lease_ok: true,
+                reference_oracle_px: None,
+                regime,
+            },
+            BasisMarketContext::default(),
+        );
+        black_box((regime, action));
+    }
+    let allocs = counter.allocs();
+    drop(counter);
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in 10,000 BasisCoreEngine + session_regime_at steady-state ticks, got {allocs}"
     );
 }

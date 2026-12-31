@@ -28,6 +28,65 @@ pub enum SessionRegime {
     PostMarket,
 }
 
+/// Maximum Unix timestamp (seconds) matching `chrono::NaiveDate::MAX` (`+262142-12-31 23:59:59 UTC`).
+const MAX_SESSION_REGIME_UNIX_SECS: i64 = 8_210_266_876_799;
+
+#[inline]
+const fn civil_year_from_unix_days(days: i64) -> i64 {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe as i64) + era * 400 + if m <= 2 { 1 } else { 0 }
+}
+
+#[inline]
+const fn nth_sunday_unix_days(year: i64, month: u32, nth: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let first = era * 146_097 + (doe as i64) - 719_468;
+    let dow = (first + 4).rem_euclid(7);
+    first + (7 - dow) % 7 + 7 * (nth - 1)
+}
+
+/// Determine US equity/perp [`SessionRegime`] dynamically from UTC Unix `now_ms`, accounting for
+/// US Eastern Time (EST/EDT DST transitions) and weekends in O(1) pure-integer math (zero allocs).
+#[inline]
+pub fn session_regime_at(now_ms: u64) -> SessionRegime {
+    let Ok(secs) = i64::try_from(now_ms / 1_000) else {
+        return SessionRegime::OffHours;
+    };
+    if secs > MAX_SESSION_REGIME_UNIX_SECS {
+        return SessionRegime::OffHours;
+    }
+    let year = civil_year_from_unix_days(secs.div_euclid(86_400));
+    let dst_start = nth_sunday_unix_days(year, 3, 2) * 86_400 + 7 * 3_600;
+    let dst_end = nth_sunday_unix_days(year, 11, 1) * 86_400 + 6 * 3_600;
+    let et_secs = secs
+        + if secs >= dst_start && secs < dst_end {
+            -4
+        } else {
+            -5
+        } * 3_600;
+    let et_dow = (et_secs.div_euclid(86_400) + 4).rem_euclid(7);
+    if et_dow == 0 || et_dow == 6 {
+        return SessionRegime::OffHours;
+    }
+    match (et_secs.rem_euclid(86_400) / 60) as u32 {
+        240..570 => SessionRegime::PreMarket,
+        570..960 => SessionRegime::UsRth,
+        960..1200 => SessionRegime::PostMarket,
+        _ => SessionRegime::OffHours,
+    }
+}
+
 /// Causal stationarity classification from the trailing AR(1) / OU residual estimator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum StationarityStatus {

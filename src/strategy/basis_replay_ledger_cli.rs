@@ -4,6 +4,7 @@
 //! cross-cohort governance gate breaches.
 
 use super::super::ablation::guard::write_artifact_file;
+use super::super::io::{take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
 use super::{LedgerAuditFileOptions, PromotionLedgerPolicy, audit_dossier_files_ledger};
@@ -19,130 +20,6 @@ struct LedgerCliArgs {
     markdown_out: Option<PathBuf>,
 }
 
-fn parse_opt_path_flag(
-    slot: &mut Option<PathBuf>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {LEDGER_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_opt_usize_flag(
-    slot: &mut Option<usize>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(
-            raw.parse::<usize>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires an integer; {LEDGER_CLI_USAGE}"))?;
-        *slot = Some(
-            raw.parse::<usize>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_opt_u64_flag(
-    slot: &mut Option<u64>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(
-            raw.parse::<u64>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a u64; {LEDGER_CLI_USAGE}"))?;
-        *slot = Some(
-            raw.parse::<u64>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_opt_f64_flag(
-    slot: &mut Option<f64>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(
-            raw.parse::<f64>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a float; {LEDGER_CLI_USAGE}"))?;
-        *slot = Some(
-            raw.parse::<f64>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn parse_ledger_cli_args(args: &[String]) -> Result<LedgerCliArgs> {
     let mut dossier_paths = Vec::new();
     let mut expected_dossier_sha256s = Vec::new();
@@ -153,34 +30,62 @@ fn parse_ledger_cli_args(args: &[String]) -> Result<LedgerCliArgs> {
 
     while idx < args.len() {
         let arg = args[idx].as_str();
-        if parse_opt_path_flag(&mut json_out, "--json-out", args, &mut idx)?
-            || parse_opt_path_flag(&mut markdown_out, "--markdown-out", args, &mut idx)?
-            || parse_opt_usize_flag(&mut policy.min_cohorts, "--min-cohorts", args, &mut idx)?
-            || parse_opt_usize_flag(
-                &mut policy.min_retain_cohorts,
-                "--min-retain-cohorts",
-                args,
-                &mut idx,
-            )?
-            || parse_opt_f64_flag(
-                &mut policy.min_retain_rate,
-                "--min-retain-rate",
-                args,
-                &mut idx,
-            )?
-            || parse_opt_u64_flag(
-                &mut policy.max_total_orphans,
-                "--max-total-orphans",
-                args,
-                &mut idx,
-            )?
-            || parse_opt_f64_flag(
-                &mut policy.min_aggregate_equity_usd,
-                "--min-aggregate-equity-usd",
-                args,
-                &mut idx,
-            )?
-        {
+        if take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_cohorts,
+            "--min-cohorts",
+            "an integer",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_retain_cohorts,
+            "--min-retain-cohorts",
+            "an integer",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_retain_rate,
+            "--min-retain-rate",
+            "a float",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.max_total_orphans,
+            "--max-total-orphans",
+            "a u64",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_aggregate_equity_usd,
+            "--min-aggregate-equity-usd",
+            "a float",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+        )? || take_opt_string_flag(
+            &mut policy.required_target_arm,
+            "--require-target-arm",
+            "an arm name",
+            args,
+            &mut idx,
+            LEDGER_CLI_USAGE,
+            false,
+        )? {
             continue;
         }
         if let Some(raw) = arg.strip_prefix("--dossier=") {
@@ -202,23 +107,6 @@ fn parse_ledger_cli_args(args: &[String]) -> Result<LedgerCliArgs> {
                 format!("--expected-dossier-sha256 requires a hex64 digest; {LEDGER_CLI_USAGE}")
             })?;
             expected_dossier_sha256s.push(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--require-target-arm=") {
-            ensure!(
-                policy.required_target_arm.is_none(),
-                "duplicate --require-target-arm flag"
-            );
-            policy.required_target_arm = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--require-target-arm" {
-            ensure!(
-                policy.required_target_arm.is_none(),
-                "duplicate --require-target-arm flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--require-target-arm requires an arm name; {LEDGER_CLI_USAGE}")
-            })?;
-            policy.required_target_arm = Some(raw.clone());
             idx += 2;
         } else if arg == "--forbid-overlapping-windows" {
             policy.forbid_overlapping_windows = true;

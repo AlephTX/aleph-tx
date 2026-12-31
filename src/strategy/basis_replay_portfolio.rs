@@ -102,10 +102,10 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     )>;
 }
 
-pub(super) fn run<'a, K: PortfolioKernel<'a>>(
+pub(super) fn run<'a, 'b, K: PortfolioKernel<'a>>(
     manifest: &PortfolioReplayManifest,
     configs: &'a [BasisReplayConfig],
-    streams: &mut [BasisTapeStream],
+    streams: &mut [BasisTapeStream<'b>],
 ) -> Result<PortfolioBasisReplayReport> {
     let shared_hedge_budget = manifest
         .shared_hedge_budget
@@ -117,7 +117,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
         sessions.push(K::open(cfg, shared_hedge_budget.clone(), sym_idx)?);
     }
 
-    let mut current_frames: Vec<Option<BasisReplayFrame>> = Vec::with_capacity(n);
+    let mut current_frames: Vec<Option<FrameItem<'b>>> = Vec::with_capacity(n);
     let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(n);
     for (idx, stream) in streams.iter_mut().enumerate() {
         let first = stream.next_frame()?;
@@ -215,7 +215,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     let allocator_blocked_entries = Cell::new(0_u64);
     let flat_ranking_blocked_entries = Cell::new(0_u64);
     let venue_cap_blocked_entries = Cell::new(0_u64);
-    let mut batch: Vec<(usize, BasisReplayFrame)> = Vec::new();
+    let mut batch: Vec<(usize, FrameItem<'b>)> = Vec::new();
 
     while let Some(Reverse((batch_ms, first_idx))) = heap.pop() {
         batch.clear();

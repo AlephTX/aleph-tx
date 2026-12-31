@@ -265,37 +265,224 @@ pub(super) fn ensure_dual_kernel_compatible(configs: &[BasisReplayConfig]) -> Re
     Ok(())
 }
 
-/// Run an offline multi-feature ablation & dual-kernel parity matrix over in-memory frame tapes.
-pub fn run_ablation_matrix_from_frames(
-    cohort_label: &str,
+/// Upper bound on total raw tape bytes per window eligible for single-parse in-memory reuse
+/// across arms and Attack-5 stress scenarios (`256 MiB`). Larger windows fall back transparently
+/// to streaming NDJSON so peak RAM stays strictly bounded.
+pub(super) const MAX_PRELOAD_WINDOW_TAPE_BYTES: u64 = 256 * 1024 * 1024;
+
+type TapeConversionKey = (PathBuf, u64, u64, SessionRegime, bool, String);
+
+/// Single-parsed per-window frame cache shared read-only across all ablation arms, kernels,
+/// and Attack-5 stress scenarios without re-reading or re-parsing NDJSON tapes from disk.
+pub(super) struct PreloadedWindowFrames {
+    conversion_keys: Vec<TapeConversionKey>,
+    pub(super) streams: Vec<Vec<BasisReplayFrame>>,
+}
+
+impl PreloadedWindowFrames {
+    fn key_for(
+        base_dir: Option<&Path>,
+        entry: &PortfolioSymbolSpec,
+        cfg: &BasisReplayConfig,
+    ) -> TapeConversionKey {
+        (
+            resolve_manifest_path(base_dir, &entry.tape_path),
+            cfg.window.warmup_start_ms,
+            cfg.window.drain_end_ms,
+            cfg.tape_session_regime,
+            cfg.use_dynamic_session_regime,
+            entry.venue_pair.clone(),
+        )
+    }
+
+    pub(super) fn matches(
+        &self,
+        manifest: &PortfolioReplayManifest,
+        base_dir: Option<&Path>,
+        configs: &[BasisReplayConfig],
+    ) -> bool {
+        manifest.entries.len() == self.conversion_keys.len()
+            && configs.len() == self.conversion_keys.len()
+            && manifest
+                .entries
+                .iter()
+                .zip(configs.iter())
+                .zip(self.conversion_keys.iter())
+                .all(|((e, c), k)| {
+                    resolve_manifest_path(base_dir, &e.tape_path) == k.0
+                        && c.window.warmup_start_ms == k.1
+                        && c.window.drain_end_ms == k.2
+                        && c.tape_session_regime == k.3
+                        && c.use_dynamic_session_regime == k.4
+                        && e.venue_pair == k.5
+                })
+    }
+}
+
+/// Preload a window's symbol tapes ONCE into memory when total raw file size is `<= max_bytes`.
+/// Returns `Ok(None)` cleanly when total raw bytes exceed `max_bytes` (streaming fallback).
+pub(super) fn preload_window_frames_if_bounded(
     base_manifest: &PortfolioReplayManifest,
+    base_dir: Option<&Path>,
     base_configs: &[BasisReplayConfig],
-    streams: &[Vec<BasisReplayFrame>],
+    max_bytes: u64,
+) -> Result<Option<PreloadedWindowFrames>> {
+    ensure!(
+        base_configs.len() == base_manifest.entries.len(),
+        "loaded base_configs len ({}) != manifest entries len ({})",
+        base_configs.len(),
+        base_manifest.entries.len()
+    );
+    let mut total_bytes = 0_u64;
+    let mut resolved = Vec::with_capacity(base_manifest.entries.len());
+    for entry in &base_manifest.entries {
+        let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
+        let meta = fs::metadata(&tape_path)
+            .with_context(|| format!("stat tape file '{}'", tape_path.display()))?;
+        ensure!(
+            meta.is_file(),
+            "tape file '{}' does not exist or is not a file",
+            tape_path.display()
+        );
+        total_bytes = total_bytes.saturating_add(meta.len());
+        let fallback_ccy =
+            same_kernel_helpers::settlement_currencies_from_venue_pair(&entry.venue_pair);
+        resolved.push((tape_path, fallback_ccy));
+    }
+    if total_bytes > max_bytes {
+        return Ok(None);
+    }
+
+    let mut conversion_keys = Vec::with_capacity(base_manifest.entries.len());
+    let mut streams = Vec::with_capacity(base_manifest.entries.len());
+    for ((entry, cfg), (tape_path, fallback_ccy)) in base_manifest
+        .entries
+        .iter()
+        .zip(base_configs.iter())
+        .zip(resolved)
+    {
+        let mut s = BasisTapeStream::open(&tape_path, cfg, fallback_ccy)?;
+        let mut frames = Vec::new();
+        while let Some(item) = s.next_frame()? {
+            frames.push(item.into_owned());
+        }
+        conversion_keys.push(PreloadedWindowFrames::key_for(base_dir, entry, cfg));
+        streams.push(frames);
+    }
+    Ok(Some(PreloadedWindowFrames {
+        conversion_keys,
+        streams,
+    }))
+}
+
+fn replay_worker_count(task_count: usize) -> usize {
+    let max_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8);
+    task_count.clamp(1, max_threads)
+}
+
+/// Execute `task_count` independent pure replay tasks in parallel via bounded `std::thread::scope`
+/// while preserving deterministic index-ordered results and deterministic first-error propagation.
+pub(super) fn run_indexed_tasks_parallel<T, F>(task_count: usize, f: F) -> Result<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T> + Sync,
+{
+    if task_count <= 1 {
+        let mut out = Vec::with_capacity(task_count);
+        for idx in 0..task_count {
+            out.push(f(idx)?);
+        }
+        return Ok(out);
+    }
+    let workers = replay_worker_count(task_count);
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(task_count);
+        for idx in 0..task_count {
+            out.push(f(idx)?);
+        }
+        return Ok(out);
+    }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let slots: Vec<Mutex<Option<Result<T>>>> = (0..task_count).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let slots_ref = &slots;
+            let next_ref = &next_idx;
+            let failed_ref = &failed;
+            let f_ref = &f;
+            scope.spawn(move || {
+                loop {
+                    if failed_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= task_count {
+                        break;
+                    }
+                    let res = f_ref(idx);
+                    if res.is_err() {
+                        failed_ref.store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut guard) = slots_ref[idx].lock() {
+                        *guard = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut unwrapped = Vec::with_capacity(task_count);
+    let mut first_err: Option<anyhow::Error> = None;
+    for slot in slots {
+        match slot.into_inner().ok().flatten() {
+            Some(Ok(val)) => unwrapped.push(Some(val)),
+            Some(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                unwrapped.push(None);
+            }
+            None => unwrapped.push(None),
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    unwrapped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| v.with_context(|| format!("parallel replay task {idx} produced no result")))
+        .collect()
+}
+
+fn assemble_ablation_matrix_report(
+    cohort_label: &str,
+    symbol_count: usize,
     arms: &[AblationArmSpec],
+    kernel_reports: Vec<PortfolioBasisReplayReport>,
     tol: ParityTolerance,
 ) -> Result<PortfolioAblationMatrixReport> {
-    validate_unsealed_manifest(cohort_label, base_manifest, None)?;
-    tol.validate()?;
     ensure!(
-        !arms.is_empty(),
-        "ablation matrix requires at least one arm"
+        kernel_reports.len() == arms.len() * 2,
+        "expected {} kernel reports, got {}",
+        arms.len() * 2,
+        kernel_reports.len()
     );
-    ensure_dual_kernel_compatible(base_configs)?;
-    ensure!(
-        base_manifest.entries.len() == base_configs.len() && base_configs.len() == streams.len(),
-        "manifest entries, configs, and frame streams must have matching lengths"
-    );
-
+    let mut iter = kernel_reports.into_iter();
     let mut arm_reports = Vec::with_capacity(arms.len());
     let mut baseline_sk: Option<AblationKernelMetrics> = None;
     for arm in arms {
-        let (manifest, configs) = arm.apply(base_manifest, base_configs)?;
-        let legacy_rep = run_portfolio_basis_replay(&manifest, &configs, streams.to_vec())?;
-        let sk_rep = same_kernel_portfolio::run_same_kernel_portfolio_basis_replay(
-            &manifest,
-            &configs,
-            streams.to_vec(),
-        )?;
+        let legacy_rep = iter.next().context("missing legacy arm report")?;
+        let sk_rep = iter.next().context("missing same-kernel arm report")?;
         let legacy = AblationKernelMetrics::from_report(&legacy_rep);
         let same_kernel = AblationKernelMetrics::from_report(&sk_rep);
         let base_ref = baseline_sk.get_or_insert_with(|| same_kernel.clone());
@@ -329,17 +516,64 @@ pub fn run_ablation_matrix_from_frames(
         .all(|a| a.parity.rotation_conservation_ok);
     Ok(PortfolioAblationMatrixReport {
         cohort_label: cohort_label.to_owned(),
-        symbol_count: base_manifest.entries.len(),
+        symbol_count,
         all_parity_passed,
         all_conservation_passed,
         arms: arm_reports,
     })
 }
 
+/// Run an offline multi-feature ablation & dual-kernel parity matrix over borrowed in-memory frame
+/// tapes (zero `Vec<BasisReplayFrame>` deep clones, parallel `(arm, kernel)` dispatch).
+pub fn run_ablation_matrix_from_frames(
+    cohort_label: &str,
+    base_manifest: &PortfolioReplayManifest,
+    base_configs: &[BasisReplayConfig],
+    streams: &[Vec<BasisReplayFrame>],
+    arms: &[AblationArmSpec],
+    tol: ParityTolerance,
+) -> Result<PortfolioAblationMatrixReport> {
+    validate_unsealed_manifest(cohort_label, base_manifest, None)?;
+    tol.validate()?;
+    ensure!(
+        !arms.is_empty(),
+        "ablation matrix requires at least one arm"
+    );
+    ensure_dual_kernel_compatible(base_configs)?;
+    ensure!(
+        base_manifest.entries.len() == base_configs.len() && base_configs.len() == streams.len(),
+        "manifest entries, configs, and frame streams must have matching lengths"
+    );
+
+    let applied_arms: Vec<(PortfolioReplayManifest, Vec<BasisReplayConfig>)> = arms
+        .iter()
+        .map(|arm| arm.apply(base_manifest, base_configs))
+        .collect::<Result<Vec<_>>>()?;
+
+    let kernel_reports = run_indexed_tasks_parallel(applied_arms.len() * 2, |task_idx| {
+        let arm_idx = task_idx / 2;
+        let is_same_kernel = task_idx % 2 == 1;
+        let (manifest, configs) = &applied_arms[arm_idx];
+        if is_same_kernel {
+            same_kernel_portfolio::run_same_kernel_portfolio_basis_replay_borrowed(
+                manifest, configs, streams,
+            )
+        } else {
+            run_portfolio_basis_replay_borrowed(manifest, configs, streams)
+        }
+    })?;
+
+    assemble_ablation_matrix_report(
+        cohort_label,
+        base_manifest.entries.len(),
+        arms,
+        kernel_reports,
+        tol,
+    )
+}
+
 /// Run an offline multi-feature ablation & dual-kernel parity matrix on an already-loaded,
-/// unsealed [`PortfolioReplayManifest`] and its in-memory [`BasisReplayConfig`] slices (used both
-/// by [`run_ablation_matrix_from_manifest_file`] and in-memory stress suites without mutating
-/// on-disk configs).
+/// unsealed [`PortfolioReplayManifest`] and its in-memory [`BasisReplayConfig`] slices.
 pub(super) fn run_ablation_matrix_from_loaded_manifest(
     cohort_label: &str,
     base_manifest: &PortfolioReplayManifest,
@@ -347,6 +581,32 @@ pub(super) fn run_ablation_matrix_from_loaded_manifest(
     base_configs: &[BasisReplayConfig],
     arms: &[AblationArmSpec],
     tol: ParityTolerance,
+) -> Result<PortfolioAblationMatrixReport> {
+    run_ablation_matrix_from_loaded_manifest_with_cache(
+        cohort_label,
+        base_manifest,
+        base_dir,
+        base_configs,
+        arms,
+        tol,
+        None,
+        MAX_PRELOAD_WINDOW_TAPE_BYTES,
+    )
+}
+
+/// Variant of [`run_ablation_matrix_from_loaded_manifest`] accepting an optional single-parsed
+/// [`PreloadedWindowFrames`] cache (shared across all Attack-5 stress scenarios) and explicit
+/// preload byte cap (`0` forces streaming fallback).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_ablation_matrix_from_loaded_manifest_with_cache(
+    cohort_label: &str,
+    base_manifest: &PortfolioReplayManifest,
+    base_dir: Option<&Path>,
+    base_configs: &[BasisReplayConfig],
+    arms: &[AblationArmSpec],
+    tol: ParityTolerance,
+    external_cache: Option<&PreloadedWindowFrames>,
+    max_preload_bytes: u64,
 ) -> Result<PortfolioAblationMatrixReport> {
     validate_unsealed_identifier("cohort_label", cohort_label)?;
     tol.validate()?;
@@ -371,65 +631,59 @@ pub(super) fn run_ablation_matrix_from_loaded_manifest(
     }
     ensure_dual_kernel_compatible(base_configs)?;
 
-    let mut arm_reports = Vec::with_capacity(arms.len());
-    let mut baseline_sk: Option<AblationKernelMetrics> = None;
-    for arm in arms {
-        let (manifest, configs) = arm.apply(base_manifest, base_configs)?;
-        let open_streams = || -> Result<Vec<BasisTapeStream>> {
-            resolved_tapes
+    let local_cache = if external_cache.is_none() && max_preload_bytes > 0 {
+        preload_window_frames_if_bounded(base_manifest, base_dir, base_configs, max_preload_bytes)?
+    } else {
+        None
+    };
+    let active_cache = external_cache.or(local_cache.as_ref());
+
+    let applied_arms: Vec<(PortfolioReplayManifest, Vec<BasisReplayConfig>)> = arms
+        .iter()
+        .map(|arm| arm.apply(base_manifest, base_configs))
+        .collect::<Result<Vec<_>>>()?;
+
+    let kernel_reports = run_indexed_tasks_parallel(applied_arms.len() * 2, |task_idx| {
+        let arm_idx = task_idx / 2;
+        let is_same_kernel = task_idx % 2 == 1;
+        let (manifest, configs) = &applied_arms[arm_idx];
+        if let Some(cache) = active_cache.filter(|c| c.matches(manifest, base_dir, configs)) {
+            if is_same_kernel {
+                same_kernel_portfolio::run_same_kernel_portfolio_basis_replay_borrowed(
+                    manifest,
+                    configs,
+                    &cache.streams,
+                )
+            } else {
+                run_portfolio_basis_replay_borrowed(manifest, configs, &cache.streams)
+            }
+        } else {
+            let mut streams: Vec<BasisTapeStream<'static>> = resolved_tapes
                 .iter()
                 .zip(configs.iter())
                 .map(|((tape_path, fallback_ccy), cfg)| {
                     BasisTapeStream::open(tape_path, cfg, fallback_ccy.clone())
                 })
-                .collect()
-        };
-        let mut legacy_streams = open_streams()?;
-        let legacy_rep = run_portfolio_with_streams(&manifest, &configs, &mut legacy_streams)?;
-        let mut sk_streams = open_streams()?;
-        let sk_rep = same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
-            &manifest,
-            &configs,
-            &mut sk_streams,
-        )?;
-        let legacy = AblationKernelMetrics::from_report(&legacy_rep);
-        let same_kernel = AblationKernelMetrics::from_report(&sk_rep);
-        let base_ref = baseline_sk.get_or_insert_with(|| same_kernel.clone());
-        let deltas_vs_baseline = AblationBaselineDeltas {
-            delta_entries_filled: (same_kernel.total_entries_filled as i64)
-                .saturating_sub(base_ref.total_entries_filled as i64),
-            delta_exits_filled: (same_kernel.total_exits_filled as i64)
-                .saturating_sub(base_ref.total_exits_filled as i64),
-            delta_net_cash_usd: same_kernel.portfolio_net_cash_usd
-                - base_ref.portfolio_net_cash_usd,
-            delta_net_cash_with_funding_usd: same_kernel
-                .portfolio_net_cash_with_realized_funding_usd
-                - base_ref.portfolio_net_cash_with_realized_funding_usd,
-            delta_terminal_equity_usd: same_kernel.portfolio_terminal_net_equity_delta_usd
-                - base_ref.portfolio_terminal_net_equity_delta_usd,
-            delta_max_drawdown_usd: same_kernel.max_portfolio_drawdown_usd
-                - base_ref.max_portfolio_drawdown_usd,
-        };
-        let parity = evaluate_dual_kernel_parity(&legacy, &same_kernel, tol);
-        arm_reports.push(AblationArmReport {
-            name: arm.name.clone(),
-            legacy,
-            same_kernel,
-            deltas_vs_baseline,
-            parity,
-        });
-    }
-    let all_parity_passed = arm_reports.iter().all(|a| a.parity.parity_passed);
-    let all_conservation_passed = arm_reports
-        .iter()
-        .all(|a| a.parity.rotation_conservation_ok);
-    Ok(PortfolioAblationMatrixReport {
-        cohort_label: cohort_label.to_owned(),
-        symbol_count: base_manifest.entries.len(),
-        all_parity_passed,
-        all_conservation_passed,
-        arms: arm_reports,
-    })
+                .collect::<Result<Vec<_>>>()?;
+            if is_same_kernel {
+                same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
+                    manifest,
+                    configs,
+                    &mut streams,
+                )
+            } else {
+                run_portfolio_with_streams(manifest, configs, &mut streams)
+            }
+        }
+    })?;
+
+    assemble_ablation_matrix_report(
+        cohort_label,
+        base_manifest.entries.len(),
+        arms,
+        kernel_reports,
+        tol,
+    )
 }
 
 /// Run an offline multi-feature ablation & dual-kernel parity matrix directly from an unsealed

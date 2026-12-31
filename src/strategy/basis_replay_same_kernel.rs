@@ -482,21 +482,6 @@ impl<'a> SameKernelSession<'a> {
         Ok(())
     }
 
-    pub(super) fn vis_book(
-        &mut self,
-        leg: PairedLeg,
-        delay_ms: u64,
-        raw: NormalizedLegBook,
-    ) -> NormalizedLegBook {
-        if delay_ms == 0
-            && let Some(dep) = self.depletion.as_mut()
-        {
-            dep.materialized_book(leg, &raw, true)
-        } else {
-            raw
-        }
-    }
-
     pub(super) fn step_frame_with_gate(
         &mut self,
         frame: &BasisReplayFrame,
@@ -575,26 +560,41 @@ impl<'a> SameKernelSession<'a> {
             pm,
             hm,
         );
-        let fed_p = self.primary_feed.push_and_advance(now_ms, &frame.primary);
-        let fed_h = self.hedge_feed.push_and_advance(now_ms, &frame.hedge);
+        let has_fed_p = self
+            .primary_feed
+            .push_and_advance_ref(now_ms, &frame.primary)
+            .is_some();
+        let has_fed_h = self
+            .hedge_feed
+            .push_and_advance_ref(now_ms, &frame.hedge)
+            .is_some();
         if let Some(dep) = self.depletion.as_mut() {
             dep.sync_frame(&frame.primary, &frame.hedge);
         }
-        if let Some(ref vp) = fed_p {
-            let v = self.vis_book(
-                PairedLeg::Primary,
-                self.cfg.execution_latency.primary_feed_delay_ms,
-                vp.clone(),
-            );
-            self.last_visible_primary = Some(v);
-        }
-        if let Some(ref vh) = fed_h {
-            let v = self.vis_book(
-                PairedLeg::Hedge,
-                self.cfg.execution_latency.hedge_feed_delay_ms,
-                vh.clone(),
-            );
-            self.last_visible_hedge = Some(v);
+        // Only materialize `last_visible_*` pre-decision when an open order or drain flatten can read it.
+        let need_pre_visible = !self.no_open_orders()
+            || (decision_tick && in_drain && self.cfg.execution_latency.drain_flatten_positions);
+        if need_pre_visible {
+            if has_fed_p {
+                let v = depletion::visible_leg_book_cow(
+                    self.cfg.execution_latency.primary_feed_delay_ms,
+                    self.primary_feed.latest.as_ref(),
+                    &mut self.depletion,
+                    PairedLeg::Primary,
+                    &frame.primary,
+                );
+                depletion::store_cow_book(&mut self.last_visible_primary, v);
+            }
+            if has_fed_h {
+                let v = depletion::visible_leg_book_cow(
+                    self.cfg.execution_latency.hedge_feed_delay_ms,
+                    self.hedge_feed.latest.as_ref(),
+                    &mut self.depletion,
+                    PairedLeg::Hedge,
+                    &frame.hedge,
+                );
+                depletion::store_cow_book(&mut self.last_visible_hedge, v);
+            }
         }
         let adl_p_scale = self.primary_mtm_scale();
         if apply_adl_shock_on_legs(
@@ -659,19 +659,20 @@ impl<'a> SameKernelSession<'a> {
         if self.episodes.is_some() || self.cycles.is_some() {
             self.close_episode_if_flat(now_ms);
         }
-        if decision_tick
-            && self.no_open_orders()
-            && let (Some(raw_vp), Some(raw_vh)) = (fed_p, fed_h)
-        {
-            let vis_p = self.vis_book(
-                PairedLeg::Primary,
+        if decision_tick && self.no_open_orders() && has_fed_p && has_fed_h {
+            let vis_p = depletion::visible_leg_book_cow(
                 self.cfg.execution_latency.primary_feed_delay_ms,
-                raw_vp,
+                self.primary_feed.latest.as_ref(),
+                &mut self.depletion,
+                PairedLeg::Primary,
+                &frame.primary,
             );
-            let vis_h = self.vis_book(
-                PairedLeg::Hedge,
+            let vis_h = depletion::visible_leg_book_cow(
                 self.cfg.execution_latency.hedge_feed_delay_ms,
-                raw_vh,
+                self.hedge_feed.latest.as_ref(),
+                &mut self.depletion,
+                PairedLeg::Hedge,
+                &frame.hedge,
             );
             if self.st.needs_reconcile && *self.engine.state() == SequentialState::Idle {
                 self.engine.reconcile_positions(
@@ -743,6 +744,10 @@ impl<'a> SameKernelSession<'a> {
             if decision_tick && !in_warmup && !in_drain {
                 self.record_episode_path(now_ms, Some(&act));
             }
+            if !matches!(act, SequentialAction::Hold { .. }) {
+                depletion::store_cow_book(&mut self.last_visible_primary, vis_p);
+                depletion::store_cow_book(&mut self.last_visible_hedge, vis_h);
+            }
             self.handle_action(frame, act)?;
         } else if decision_tick && !in_warmup && !in_drain {
             self.record_episode_path(now_ms, None);
@@ -767,8 +772,12 @@ impl<'a> SameKernelSession<'a> {
             .on_frame_post_action(now_ms, self.inv_primary, self.inv_hedge);
         self.last_mid_eq_delta_by_leg =
             self.current_mid_equity_delta_by_leg_at(p_mid_dec, h_mid_dec);
-        self.last_primary = Some(frame.primary.clone());
-        self.last_hedge = Some(frame.hedge.clone());
+        if self.inv_primary.abs() > self.dust {
+            depletion::clone_book_into(&mut self.last_primary, &frame.primary);
+        }
+        if self.inv_hedge.abs() > self.dust {
+            depletion::clone_book_into(&mut self.last_hedge, &frame.hedge);
+        }
         if self.episodes.is_some() || self.cycles.is_some() {
             self.close_episode_if_flat(now_ms);
         }

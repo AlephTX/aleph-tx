@@ -188,8 +188,8 @@ struct FlatRankCandidate {
 /// - Tier 0: flat idle symbols ranked by `(actionable desc, flat_rank_score desc, sym_idx asc)`
 ///   against live remaining portfolio & per-venue headroom.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
-    tail: &mut Vec<(usize, BasisReplayFrame)>,
+pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>, F>(
+    tail: &mut Vec<(usize, F)>,
     sessions: &[K],
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
@@ -219,7 +219,7 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>>(
     let empty_extra = BTreeMap::new();
 
     type BatchSortKey = (u8, bool, bool, f64, usize);
-    let mut keyed: Vec<(BatchSortKey, (usize, BasisReplayFrame))> = Vec::with_capacity(tail.len());
+    let mut keyed: Vec<(BatchSortKey, (usize, F))> = Vec::with_capacity(tail.len());
     for (sym_idx, frame) in tail.drain(..) {
         let key = if sessions[sym_idx].is_open_or_active() {
             (1_u8, true, false, f64::INFINITY, sym_idx)

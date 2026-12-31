@@ -3,6 +3,7 @@
 //! symlinked files/dirs, and sealed holdout paths (`W22`, `W28`, `W41–W46`).
 
 use super::super::ablation::guard::write_artifact_file;
+use super::super::io::{take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
 use super::{BundleAuditOptions, audit_offline_promotion_bundle};
@@ -25,60 +26,6 @@ struct AuditBundleCliArgs {
     markdown_out: Option<PathBuf>,
 }
 
-fn parse_path_flag(
-    slot: &mut Option<PathBuf>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq_prefix = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq_prefix) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {AUDIT_BUNDLE_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_hex_flag(
-    slot: &mut Option<String>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq_prefix = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq_prefix) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(raw.to_owned());
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a hex64 digest; {AUDIT_BUNDLE_CLI_USAGE}"))?;
-        *slot = Some(raw.clone());
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn parse_audit_bundle_cli_args(args: &[String]) -> Result<AuditBundleCliArgs> {
     let mut dossier_json: Option<PathBuf> = None;
     let mut risk_patch_json: Option<PathBuf> = None;
@@ -96,56 +43,77 @@ fn parse_audit_bundle_cli_args(args: &[String]) -> Result<AuditBundleCliArgs> {
 
     while idx < args.len() {
         let arg = args[idx].as_str();
-        if parse_path_flag(&mut dossier_json, "--dossier", args, &mut idx)?
-            || parse_path_flag(&mut risk_patch_json, "--risk-patch", args, &mut idx)?
-            || parse_path_flag(
-                &mut verify_spec_inputs,
-                "--verify-spec-inputs",
-                args,
-                &mut idx,
-            )?
-            || parse_path_flag(&mut preview_manifest, "--preview-manifest", args, &mut idx)?
-            || parse_hex_flag(
-                &mut expected_dossier_sha256,
-                "--expected-dossier-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut expected_inputs_sha256,
-                "--expected-inputs-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut expected_patch_sha256,
-                "--expected-patch-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_path_flag(&mut json_out, "--json-out", args, &mut idx)?
-            || parse_path_flag(&mut markdown_out, "--markdown-out", args, &mut idx)?
-        {
+        if take_opt_path_flag(
+            &mut dossier_json,
+            "--dossier",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut risk_patch_json,
+            "--risk-patch",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut verify_spec_inputs,
+            "--verify-spec-inputs",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut preview_manifest,
+            "--preview-manifest",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? || take_opt_string_flag(
+            &mut expected_dossier_sha256,
+            "--expected-dossier-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut expected_inputs_sha256,
+            "--expected-inputs-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut expected_patch_sha256,
+            "--expected-patch-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+            false,
+        )? || take_opt_parsed_flag(
+            &mut min_trials,
+            "--min-trials",
+            "an integer",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            AUDIT_BUNDLE_CLI_USAGE,
+        )? {
             continue;
         }
-        if let Some(raw) = arg.strip_prefix("--min-trials=") {
-            ensure!(min_trials.is_none(), "duplicate --min-trials flag");
-            min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 1;
-        } else if arg == "--min-trials" {
-            ensure!(min_trials.is_none(), "duplicate --min-trials flag");
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--min-trials requires an integer; {AUDIT_BUNDLE_CLI_USAGE}")
-            })?;
-            min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 2;
-        } else if arg == "--use-conservative-envelope" {
+        if arg == "--use-conservative-envelope" {
             use_conservative_envelope = true;
             idx += 1;
         } else if arg == "--require-retain" {

@@ -162,18 +162,18 @@ impl SameKernelPendingOrder {
 /// Visible size strictly through `limit` on the opposite side; touch-equal levels do not count.
 fn strict_cross_depth(book: &NormalizedLegBook, is_buy: bool, limit: Decimal) -> Decimal {
     effective_book_side_levels(book, is_buy)
-        .into_iter()
-        .filter(|&(px, _)| if is_buy { px < limit } else { px > limit })
-        .map(|(_, sz)| sz)
+        .iter()
+        .filter(|&&(px, _)| if is_buy { px < limit } else { px > limit })
+        .map(|&(_, sz)| sz)
         .sum()
 }
 
 /// Same-side visible size at or better than `limit` ahead of a newly resting ALO order.
 fn same_side_queue_depth(book: &NormalizedLegBook, is_buy: bool, limit: Decimal) -> Decimal {
     effective_book_side_levels(book, !is_buy)
-        .into_iter()
-        .filter(|&(px, _)| if is_buy { px >= limit } else { px <= limit })
-        .map(|(_, sz)| sz)
+        .iter()
+        .filter(|&&(px, _)| if is_buy { px >= limit } else { px <= limit })
+        .map(|&(_, sz)| sz)
         .sum()
 }
 

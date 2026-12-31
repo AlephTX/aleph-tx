@@ -3,13 +3,17 @@
 //! standalone tamper-evident lint-report verification (`--verify-lint <LINT_JSON>`).
 
 use super::super::ablation::guard::{validate_unsealed_identifier, write_artifact_file};
-use super::super::dossier::{MAX_DOSSIER_JSON_BYTES, validate_optional_sha256_hex};
+use super::super::dossier::validate_optional_sha256_hex;
+use super::super::io::{
+    load_regular_json_file, take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag,
+    write_pretty_json_artifact,
+};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
 use super::verify::normalized_lint_report_for_live_compare;
 use super::{
-    DEFAULT_LINT_COHORT_LABEL, StressSpecLintPolicy, StressSpecLintReport,
-    check_regular_non_symlink_input, lint_stress_spec_file, verify_spec_lint_digest,
+    DEFAULT_LINT_COHORT_LABEL, StressSpecLintPolicy, StressSpecLintReport, lint_stress_spec_file,
+    verify_spec_lint_digest,
 };
 
 const LINT_SPEC_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-lint-spec [--cohort <LABEL>] [--strict] [--require-all-sha256-pins] [--require-evaluator-sha256] [--verify-evaluator-binary <PATH>] [--min-trials <U64>] [--min-windows <USIZE>] [--require-attack5-coverage] [--require-promotion-gates] [--require-elasticity-gates] [--expected-spec-sha256 <HEX64>] [--expected-inputs-sha256 <HEX64>] [--verify-lint <LINT_JSON>] [--expected-lint-sha256 <HEX64>] [--require-ready] [--json-out <PATH>] [--markdown-out <PATH>] [<STRESS_SPEC>]";
@@ -30,62 +34,6 @@ struct LintSpecCliArgs {
     markdown_out: Option<PathBuf>,
 }
 
-fn take_path_arg(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-    slot: &mut Option<PathBuf>,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {LINT_SPEC_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn take_string_arg(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-    slot: &mut Option<String>,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} value cannot be empty");
-        *slot = Some(raw.to_owned());
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a value; {LINT_SPEC_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} value cannot be empty");
-        *slot = Some(raw.clone());
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn parse_lint_spec_cli_args(args: &[String]) -> Result<LintSpecCliArgs> {
     let mut cohort: Option<String> = None;
     let mut spec: Option<PathBuf> = None;
@@ -102,73 +50,81 @@ fn parse_lint_spec_cli_args(args: &[String]) -> Result<LintSpecCliArgs> {
     let mut idx = 0;
 
     while idx < args.len() {
-        if take_string_arg(args, &mut idx, "--cohort", &mut cohort)?
-            || take_path_arg(args, &mut idx, "--verify-lint", &mut verify_lint)?
-            || take_path_arg(
-                args,
-                &mut idx,
-                "--verify-evaluator-binary",
-                &mut verify_evaluator_binary,
-            )?
-            || take_string_arg(
-                args,
-                &mut idx,
-                "--expected-spec-sha256",
-                &mut expected_spec_sha256,
-            )?
-            || take_string_arg(
-                args,
-                &mut idx,
-                "--expected-inputs-sha256",
-                &mut expected_inputs_sha256,
-            )?
-            || take_string_arg(
-                args,
-                &mut idx,
-                "--expected-lint-sha256",
-                &mut expected_lint_sha256,
-            )?
-            || take_path_arg(args, &mut idx, "--json-out", &mut json_out)?
-            || take_path_arg(args, &mut idx, "--markdown-out", &mut markdown_out)?
-        {
+        if take_opt_string_flag(
+            &mut cohort,
+            "--cohort",
+            "a value",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+            true,
+        )? || take_opt_path_flag(
+            &mut verify_lint,
+            "--verify-lint",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut verify_evaluator_binary,
+            "--verify-evaluator-binary",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+        )? || take_opt_string_flag(
+            &mut expected_spec_sha256,
+            "--expected-spec-sha256",
+            "a value",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+            true,
+        )? || take_opt_string_flag(
+            &mut expected_inputs_sha256,
+            "--expected-inputs-sha256",
+            "a value",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+            true,
+        )? || take_opt_string_flag(
+            &mut expected_lint_sha256,
+            "--expected-lint-sha256",
+            "a value",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+            true,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_trials,
+            "--min-trials",
+            "u64",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_windows,
+            "--min-windows",
+            "usize",
+            args,
+            &mut idx,
+            LINT_SPEC_CLI_USAGE,
+        )? {
             continue;
         }
         let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--min-trials=") {
-            ensure!(policy.min_trials.is_none(), "duplicate --min-trials flag");
-            policy.min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 1;
-        } else if arg == "--min-trials" {
-            ensure!(policy.min_trials.is_none(), "duplicate --min-trials flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--min-trials requires u64; {LINT_SPEC_CLI_USAGE}"))?;
-            policy.min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--min-windows=") {
-            ensure!(policy.min_windows.is_none(), "duplicate --min-windows flag");
-            policy.min_windows = Some(
-                raw.parse::<usize>()
-                    .with_context(|| format!("invalid --min-windows '{raw}'"))?,
-            );
-            idx += 1;
-        } else if arg == "--min-windows" {
-            ensure!(policy.min_windows.is_none(), "duplicate --min-windows flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--min-windows requires usize; {LINT_SPEC_CLI_USAGE}"))?;
-            policy.min_windows = Some(
-                raw.parse::<usize>()
-                    .with_context(|| format!("invalid --min-windows '{raw}'"))?,
-            );
-            idx += 2;
-        } else if arg == "--strict" {
+        if arg == "--strict" {
             strict = true;
             idx += 1;
         } else if arg == "--require-all-sha256-pins" {
@@ -244,15 +200,7 @@ pub fn run_portfolio_lint_spec_cli_args(args: &[String]) -> Result<serde_json::V
     }
 
     let report = if let Some(lint_path) = &parsed.verify_lint {
-        let _ = check_regular_non_symlink_input(
-            lint_path,
-            "verify_lint",
-            Some(MAX_DOSSIER_JSON_BYTES),
-        )?;
-        let raw = fs::read_to_string(lint_path)
-            .with_context(|| format!("read lint report '{}'", lint_path.display()))?;
-        let loaded: StressSpecLintReport = serde_json::from_str(&raw)
-            .with_context(|| format!("parse StressSpecLintReport '{}'", lint_path.display()))?;
+        let loaded: StressSpecLintReport = load_regular_json_file(lint_path, "verify_lint")?;
         verify_spec_lint_digest(&loaded)?;
         if let Some(cohort) = &parsed.cohort {
             validate_unsealed_identifier("cohort_label", cohort)?;
@@ -346,9 +294,7 @@ pub fn run_portfolio_lint_spec_cli_args(args: &[String]) -> Result<serde_json::V
 
     let out_json = serde_json::to_value(&report)?;
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&report)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &report, "json_out")?;
     }
     if let Some(md_path) = &parsed.markdown_out {
         write_artifact_file(md_path, &report.summary_markdown(), "markdown_out")?;

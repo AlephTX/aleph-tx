@@ -14,16 +14,18 @@
 #[path = "basis_replay_freeze_cli.rs"]
 mod cli;
 
-use super::ablation::guard::{
-    validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
-};
+use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::dossier::{
     MAX_DOSSIER_JSON_BYTES, compute_file_sha256, hex_lower, stabilize_json_value_floats,
 };
+use super::io::{
+    check_regular_non_symlink_input, validate_canonical_lower_sha256, validate_trimmed_unsealed_id,
+    write_pretty_json_artifact,
+};
 use super::lint::{
-    StressSpecLintPolicy, StressSpecLintReport, check_regular_non_symlink_input,
-    evaluate_lint_blocking_reasons, lint_stress_spec_file, preguard_and_load_manifest_and_configs,
-    reconcile_evaluator_sha256, validate_canonical_lower_sha256, verify_spec_lint_digest,
+    StressSpecLintPolicy, StressSpecLintReport, evaluate_lint_blocking_reasons,
+    lint_stress_spec_file, preguard_and_load_manifest_and_configs, reconcile_evaluator_sha256,
+    verify_spec_lint_digest,
 };
 use super::risk_verify::validate_canonical_output_path;
 use super::stability::sanitize_md_cell;
@@ -207,12 +209,7 @@ pub fn verify_frozen_prereg_receipt_digest(receipt: &FrozenPreregistrationReceip
         receipt.requires_explicit_operator_review,
         "frozen prereg receipt must permanently set requires_explicit_operator_review=true"
     );
-    ensure!(
-        !receipt.cohort_label.trim().is_empty()
-            && receipt.cohort_label == receipt.cohort_label.trim(),
-        "frozen prereg receipt cohort_label must be non-empty and trimmed"
-    );
-    validate_unsealed_identifier("freeze.cohort_label", &receipt.cohort_label)?;
+    validate_trimmed_unsealed_id("freeze.cohort_label", &receipt.cohort_label)?;
     ensure!(
         receipt.frozen_spec_rel_path == FROZEN_SPEC_FILENAME,
         "frozen prereg receipt frozen_spec_rel_path '{}' must equal '{FROZEN_SPEC_FILENAME}'",
@@ -544,9 +541,7 @@ pub fn freeze_stress_spec_to_dir(
         let m_filename = format!("m_{m_idx:03}_{m_stem}.json");
         validate_unsealed_identifier("frozen_manifest_filename", &m_filename)?;
         let m_dst = manifests_dir.join(&m_filename);
-        let mut pretty = serde_json::to_string_pretty(&manifest)?;
-        pretty.push('\n');
-        write_artifact_file(&m_dst, &pretty, "frozen_manifest")?;
+        write_pretty_json_artifact(&m_dst, &manifest, "frozen_manifest")?;
         let (m_sha, _) = compute_file_sha256(&m_dst)?;
         let rel_manifest = PathBuf::from(format!("manifests/{m_filename}"));
         let pair = (rel_manifest, m_sha);
@@ -582,9 +577,7 @@ pub fn freeze_stress_spec_to_dir(
     frozen_spec.validate()?;
 
     let frozen_spec_path = out_dir.join(FROZEN_SPEC_FILENAME);
-    let mut frozen_spec_pretty = serde_json::to_string_pretty(&frozen_spec)?;
-    frozen_spec_pretty.push('\n');
-    write_artifact_file(&frozen_spec_path, &frozen_spec_pretty, "frozen_stress_spec")?;
+    write_pretty_json_artifact(&frozen_spec_path, &frozen_spec, "frozen_stress_spec")?;
 
     // (6) Immediately self-lint the frozen spec on disk to prove 100% SHA-256 pin integrity.
     let lint_report = lint_stress_spec_file(
@@ -599,9 +592,7 @@ pub fn freeze_stress_spec_to_dir(
         lint_report.unpinned_slot_count
     );
     let lint_out_path = out_dir.join(FROZEN_LINT_FILENAME);
-    let mut lint_pretty = serde_json::to_string_pretty(&lint_report)?;
-    lint_pretty.push('\n');
-    write_artifact_file(&lint_out_path, &lint_pretty, "frozen_lint_report")?;
+    write_pretty_json_artifact(&lint_out_path, &lint_report, "frozen_lint_report")?;
 
     let raw_receipt = FrozenPreregistrationReceipt {
         schema_version: FROZEN_PREREG_SCHEMA_VERSION.to_owned(),
@@ -633,9 +624,7 @@ pub fn freeze_stress_spec_to_dir(
     verify_frozen_prereg_receipt_digest(&receipt)?;
 
     let receipt_out_path = out_dir.join(FROZEN_RECEIPT_FILENAME);
-    let mut receipt_pretty = serde_json::to_string_pretty(&receipt)?;
-    receipt_pretty.push('\n');
-    write_artifact_file(&receipt_out_path, &receipt_pretty, "freeze_receipt")?;
+    write_pretty_json_artifact(&receipt_out_path, &receipt, "freeze_receipt")?;
 
     if require_ready {
         ensure!(

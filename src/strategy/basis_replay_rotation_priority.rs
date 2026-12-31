@@ -19,8 +19,12 @@ pub(in crate::strategy::basis_replay) use tracker::{
 /// Sort a same-timestamp FIFO batch (`flat_ranking_mode == None`), keeping Tier-1 open/active
 /// symbols at the back for `pop()`, followed immediately by `priority_challenger`, then lower
 /// symbol indices first.
-pub(in crate::strategy::basis_replay) fn sort_fifo_batch<'a, K: portfolio::PortfolioKernel<'a>>(
-    batch: &mut [(usize, BasisReplayFrame)],
+pub(in crate::strategy::basis_replay) fn sort_fifo_batch<
+    'a,
+    K: portfolio::PortfolioKernel<'a>,
+    F,
+>(
+    batch: &mut [(usize, F)],
     sessions: &[K],
     priority_challenger: Option<usize>,
 ) {

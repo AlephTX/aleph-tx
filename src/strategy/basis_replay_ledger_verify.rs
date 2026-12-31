@@ -4,6 +4,7 @@
 
 use super::super::ablation::guard::validate_unsealed_identifier;
 use super::super::dossier::hex_lower;
+use super::super::io::validate_canonical_lower_sha256;
 use super::super::promotion::PromotionVerdict;
 use super::super::stability::sanitize_md_cell;
 use super::{
@@ -19,17 +20,6 @@ const LEDGER_CHAIN_DOMAIN: &[u8] = b"alephtx_promotion_ledger_chain_v1\0";
 
 fn f64_close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
-
-fn validate_canonical_lower_sha256(field: &str, value: &str) -> Result<()> {
-    ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "{field} must be a canonical 64-character lowercase hex SHA-256 digest"
-    );
-    Ok(())
 }
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {

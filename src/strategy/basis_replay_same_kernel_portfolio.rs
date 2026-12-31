@@ -755,7 +755,7 @@ impl<'a> same_kernel::SameKernelSession<'a> {
 pub(super) fn run_same_kernel_portfolio_with_streams(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
-    streams: &mut [BasisTapeStream],
+    streams: &mut [BasisTapeStream<'_>],
 ) -> Result<PortfolioBasisReplayReport> {
     let (effective_configs, applied_plan) = apply_manifest_risk_cap_plan(manifest, configs)?;
     let mut rep =
@@ -771,5 +771,17 @@ pub fn run_same_kernel_portfolio_basis_replay(
     streams: Vec<Vec<BasisReplayFrame>>,
 ) -> Result<PortfolioBasisReplayReport> {
     let (effective_configs, mut iters) = prepare_portfolio_streams(manifest, configs, streams)?;
+    run_same_kernel_portfolio_with_streams(manifest, &effective_configs, &mut iters)
+}
+
+/// Zero-clone borrowed-slice same-kernel portfolio replay mirroring
+/// [`run_portfolio_basis_replay_borrowed`].
+pub fn run_same_kernel_portfolio_basis_replay_borrowed(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: &[Vec<BasisReplayFrame>],
+) -> Result<PortfolioBasisReplayReport> {
+    let (effective_configs, mut iters) =
+        prepare_portfolio_borrowed_streams(manifest, configs, streams)?;
     run_same_kernel_portfolio_with_streams(manifest, &effective_configs, &mut iters)
 }

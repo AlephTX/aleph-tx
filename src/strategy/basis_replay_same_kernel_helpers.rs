@@ -98,18 +98,21 @@ impl<'a> same_kernel::SameKernelSession<'a> {
     ) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         let vp = self.primary_feed.advance_to(now_ms)?;
         let vh = self.hedge_feed.advance_to(now_ms)?;
-        Some((
-            self.vis_book(
-                PairedLeg::Primary,
-                self.cfg.execution_latency.primary_feed_delay_ms,
-                vp,
-            ),
-            self.vis_book(
-                PairedLeg::Hedge,
-                self.cfg.execution_latency.hedge_feed_delay_ms,
-                vh,
-            ),
-        ))
+        let vis_p = if self.cfg.execution_latency.primary_feed_delay_ms == 0
+            && let Some(dep) = self.depletion.as_mut()
+        {
+            dep.materialized_book(PairedLeg::Primary, &vp, true)
+        } else {
+            vp
+        };
+        let vis_h = if self.cfg.execution_latency.hedge_feed_delay_ms == 0
+            && let Some(dep) = self.depletion.as_mut()
+        {
+            dep.materialized_book(PairedLeg::Hedge, &vh, true)
+        } else {
+            vh
+        };
+        Some((vis_p, vis_h))
     }
 
     pub(super) fn process_pending_cancels(&mut self, frame: &BasisReplayFrame) -> Result<()> {

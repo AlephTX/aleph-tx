@@ -260,7 +260,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let mut streamed = Vec::new();
         while let Some(frame) = stream.next_frame().unwrap() {
-            streamed.push(frame);
+            streamed.push(frame.into_owned());
         }
         let memory = basis_frames_from_perp_frames(
             &frames,

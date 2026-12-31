@@ -3,6 +3,7 @@
 
 use super::super::ablation::guard::validate_unsealed_identifier;
 use super::super::dossier::compute_inputs_bundle_sha256;
+use super::super::io::{validate_canonical_lower_sha256, validate_trimmed_unsealed_id};
 use super::super::promotion::WalkForwardPromotionPolicy;
 use super::super::stability::sanitize_md_cell;
 use super::super::walkforward::WalkForwardCalibrationMode;
@@ -23,17 +24,6 @@ pub(in super::super) fn normalized_lint_report_for_live_compare(
     norm.evaluator_binary_verified = false;
     norm.spec_lint_sha256.clear();
     norm
-}
-
-pub(in super::super) fn validate_canonical_lower_sha256(field: &str, value: &str) -> Result<()> {
-    ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "{field} must be a canonical 64-character lowercase hex SHA-256 digest"
-    );
-    Ok(())
 }
 
 /// Deterministically evaluate all preregistration readiness blocking reasons directly from a
@@ -175,17 +165,9 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
         "stress spec lint report must permanently set requires_explicit_operator_review=true"
     );
     report.policy.validate()?;
-    ensure!(
-        !report.cohort_label.trim().is_empty() && report.cohort_label == report.cohort_label.trim(),
-        "lint cohort_label must be non-empty and trimmed"
-    );
-    validate_unsealed_identifier("lint.cohort_label", &report.cohort_label)?;
+    validate_trimmed_unsealed_id("lint.cohort_label", &report.cohort_label)?;
     if let Some(arm) = &report.target_arm {
-        ensure!(
-            !arm.trim().is_empty() && arm == arm.trim(),
-            "lint target_arm must be non-empty and trimmed when present"
-        );
-        validate_unsealed_identifier("lint.target_arm", arm)?;
+        validate_trimmed_unsealed_id("lint.target_arm", arm)?;
     }
 
     validate_canonical_lower_sha256("lint.spec_lint_sha256", &report.spec_lint_sha256)?;

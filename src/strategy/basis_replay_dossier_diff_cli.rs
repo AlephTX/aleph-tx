@@ -4,6 +4,7 @@
 //! gate failures.
 
 use super::super::ablation::guard::write_artifact_file;
+use super::super::io::{take_opt_parsed_flag, take_opt_path_flag, take_opt_string_flag};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
 use super::{DossierCompareFileOptions, DossierComparisonPolicy, compare_dossier_files};
@@ -21,124 +22,6 @@ struct CompareDossiersCliArgs {
     markdown_out: Option<PathBuf>,
 }
 
-fn parse_path_flag(
-    slot: &mut Option<PathBuf>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {COMPARE_DOSSIERS_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_hex_flag(
-    slot: &mut Option<String>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(raw.to_owned());
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args.get(*idx + 1).with_context(|| {
-            format!("{flag} requires a hex64 digest; {COMPARE_DOSSIERS_CLI_USAGE}")
-        })?;
-        *slot = Some(raw.clone());
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_f64_flag(
-    slot: &mut Option<f64>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(
-            raw.parse::<f64>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a float; {COMPARE_DOSSIERS_CLI_USAGE}"))?;
-        *slot = Some(
-            raw.parse::<f64>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_usize_flag(
-    slot: &mut Option<usize>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(
-            raw.parse::<usize>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires an integer; {COMPARE_DOSSIERS_CLI_USAGE}"))?;
-        *slot = Some(
-            raw.parse::<usize>()
-                .with_context(|| format!("invalid {flag} '{raw}'"))?,
-        );
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn parse_compare_dossiers_cli_args(args: &[String]) -> Result<CompareDossiersCliArgs> {
     let mut champion: Option<PathBuf> = None;
     let mut challenger: Option<PathBuf> = None;
@@ -154,73 +37,92 @@ fn parse_compare_dossiers_cli_args(args: &[String]) -> Result<CompareDossiersCli
 
     while idx < args.len() {
         let arg = args[idx].as_str();
-        if parse_path_flag(&mut champion, "--champion", args, &mut idx)?
-            || parse_path_flag(&mut challenger, "--challenger", args, &mut idx)?
-            || parse_hex_flag(
-                &mut expected_champ_sha,
-                "--expected-champion-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut expected_chal_sha,
-                "--expected-challenger-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_f64_flag(
-                &mut policy.min_equity_delta_usd,
-                "--min-equity-delta-usd",
-                args,
-                &mut idx,
-            )?
-            || parse_f64_flag(
-                &mut policy.max_drawdown_regression_usd,
-                "--max-drawdown-regression-usd",
-                args,
-                &mut idx,
-            )?
-            || parse_f64_flag(
-                &mut policy.min_prob_beat_champion,
-                "--min-prob-beat-champion",
-                args,
-                &mut idx,
-            )?
-            || parse_usize_flag(
-                &mut bootstrap_samples,
-                "--bootstrap-samples",
-                args,
-                &mut idx,
-            )?
-            || parse_usize_flag(
-                &mut bootstrap_block_len,
-                "--bootstrap-block-len",
-                args,
-                &mut idx,
-            )?
-            || parse_path_flag(&mut json_out, "--json-out", args, &mut idx)?
-            || parse_path_flag(&mut markdown_out, "--markdown-out", args, &mut idx)?
-        {
+        if take_opt_path_flag(
+            &mut champion,
+            "--champion",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut challenger,
+            "--challenger",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_string_flag(
+            &mut expected_champ_sha,
+            "--expected-champion-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut expected_chal_sha,
+            "--expected-challenger-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+            false,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_equity_delta_usd,
+            "--min-equity-delta-usd",
+            "a float",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.max_drawdown_regression_usd,
+            "--max-drawdown-regression-usd",
+            "a float",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut policy.min_prob_beat_champion,
+            "--min-prob-beat-champion",
+            "a float",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut bootstrap_samples,
+            "--bootstrap-samples",
+            "an integer",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut bootstrap_block_len,
+            "--bootstrap-block-len",
+            "an integer",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_parsed_flag(
+            &mut bootstrap_seed,
+            "--bootstrap-seed",
+            "an integer",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            COMPARE_DOSSIERS_CLI_USAGE,
+        )? {
             continue;
         }
-        if let Some(raw) = arg.strip_prefix("--bootstrap-seed=") {
-            ensure!(bootstrap_seed.is_none(), "duplicate --bootstrap-seed flag");
-            bootstrap_seed = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --bootstrap-seed '{raw}'"))?,
-            );
-            idx += 1;
-        } else if arg == "--bootstrap-seed" {
-            ensure!(bootstrap_seed.is_none(), "duplicate --bootstrap-seed flag");
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--bootstrap-seed requires an integer; {COMPARE_DOSSIERS_CLI_USAGE}")
-            })?;
-            bootstrap_seed = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --bootstrap-seed '{raw}'"))?,
-            );
-            idx += 2;
-        } else if arg == "--require-identical-inputs" {
+        if arg == "--require-identical-inputs" {
             policy.require_identical_inputs = true;
             idx += 1;
         } else if arg == "--require-challenger-retain" {

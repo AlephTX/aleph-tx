@@ -181,22 +181,21 @@ pub(super) fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<
     let net_per_notional_bps = (inp.ledger.traded_notional_usd > 0.0)
         .then(|| (net_cash_usd / inp.ledger.traded_notional_usd) * 10_000.0);
 
-    let last_primary = inp.last_primary.expect("frames checked non-empty");
-    let last_hedge = inp.last_hedge.expect("frames checked non-empty");
     let mut dep_opt = inp.depletion;
     let mut eval_terminal_leg = |leg: PairedLeg,
                                  inv: Decimal,
                                  avg_cost: Decimal,
-                                 raw_book: &NormalizedLegBook,
+                                 raw_book: Option<&NormalizedLegBook>,
                                  fee_bps: f64|
-     -> (f64, bool) {
+     -> Result<(f64, bool)> {
         if inv.abs() <= inp.dust {
-            return (0.0, true);
+            return Ok((0.0, true));
         }
+        let raw_book = raw_book.context("non-flat terminal inventory requires last book")?;
         let eff_book = dep_opt
             .as_deref_mut()
-            .map(|d| d.materialized_book(leg, raw_book, false))
-            .unwrap_or_else(|| raw_book.clone());
+            .map(|d| d.materialized_book_cow(leg, raw_book, false))
+            .unwrap_or(std::borrow::Cow::Borrowed(raw_book));
         let inv_abs = inv.abs();
         let (raw_close_px, avail_sz, close_sign) = if inv > Decimal::ZERO {
             (eff_book.bid_px, eff_book.bid_sz, Decimal::ONE)
@@ -216,22 +215,22 @@ pub(super) fn build_basis_replay_report(inp: FinalizeReportInput<'_>) -> Result<
             .unwrap_or(0.0);
         let close_ntl = (inv_abs * close_px).to_f64().unwrap_or(0.0);
         let exit_fee = close_ntl * (fee_bps / 10_000.0);
-        (gross - exit_fee, closable)
+        Ok((gross - exit_fee, closable))
     };
     let (mtm_p, closable_p) = eval_terminal_leg(
         PairedLeg::Primary,
         inp.inv_primary,
         inp.primary_cost,
-        last_primary,
+        inp.last_primary,
         inp.cfg.primary_taker_fee_bps,
-    );
+    )?;
     let (mtm_h, closable_h) = eval_terminal_leg(
         PairedLeg::Hedge,
         inp.inv_hedge,
         inp.hedge_cost,
-        last_hedge,
+        inp.last_hedge,
         inp.cfg.hedge_taker_fee_bps,
-    );
+    )?;
     let terminal_mtm_unrealized_usd = mtm_p + mtm_h;
     let terminal_net_equity_delta_usd = net_cash_usd + terminal_mtm_unrealized_usd;
     let terminal_closable_l1 = closable_p && closable_h;

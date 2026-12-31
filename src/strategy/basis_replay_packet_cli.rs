@@ -4,6 +4,7 @@
 //! gate failures (`--require-ready`, `--require-all-three`).
 
 use super::super::ablation::guard::write_artifact_file;
+use super::super::io::{take_opt_path_flag, take_opt_string_flag, write_pretty_json_artifact};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
 use super::{ReleasePacketFileOptions, audit_release_packet_files};
@@ -24,90 +25,67 @@ struct VerifyPacketCliArgs {
     markdown_out: Option<PathBuf>,
 }
 
-fn parse_path_flag(
-    slot: &mut Option<PathBuf>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {VERIFY_PACKET_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_hex_flag(
-    slot: &mut Option<String>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(raw.to_owned());
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args.get(*idx + 1).with_context(|| {
-            format!("{flag} requires a hex64 digest; {VERIFY_PACKET_CLI_USAGE}")
-        })?;
-        *slot = Some(raw.clone());
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn parse_verify_packet_cli_args(args: &[String]) -> Result<VerifyPacketCliArgs> {
     let mut parsed = VerifyPacketCliArgs::default();
     let mut idx = 0;
 
     while idx < args.len() {
         let arg = args[idx].as_str();
-        if parse_path_flag(&mut parsed.bundle_json, "--bundle", args, &mut idx)?
-            || parse_path_flag(&mut parsed.comparison_json, "--comparison", args, &mut idx)?
-            || parse_path_flag(&mut parsed.ledger_json, "--ledger", args, &mut idx)?
-            || parse_path_flag(&mut parsed.json_out, "--json-out", args, &mut idx)?
-            || parse_path_flag(&mut parsed.markdown_out, "--markdown-out", args, &mut idx)?
-            || parse_hex_flag(
-                &mut parsed.expected_bundle_sha256,
-                "--expected-bundle-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut parsed.expected_comparison_sha256,
-                "--expected-comparison-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut parsed.expected_ledger_sha256,
-                "--expected-ledger-sha256",
-                args,
-                &mut idx,
-            )?
-        {
+        if take_opt_path_flag(
+            &mut parsed.bundle_json,
+            "--bundle",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut parsed.comparison_json,
+            "--comparison",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut parsed.ledger_json,
+            "--ledger",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut parsed.json_out,
+            "--json-out",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+        )? || take_opt_path_flag(
+            &mut parsed.markdown_out,
+            "--markdown-out",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+        )? || take_opt_string_flag(
+            &mut parsed.expected_bundle_sha256,
+            "--expected-bundle-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut parsed.expected_comparison_sha256,
+            "--expected-comparison-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+            false,
+        )? || take_opt_string_flag(
+            &mut parsed.expected_ledger_sha256,
+            "--expected-ledger-sha256",
+            "a hex64 digest",
+            args,
+            &mut idx,
+            VERIFY_PACKET_CLI_USAGE,
+            false,
+        )? {
             continue;
         }
         if arg == "--require-all-three" {
@@ -174,9 +152,7 @@ pub fn run_portfolio_verify_packet_cli_args(args: &[String]) -> Result<serde_jso
     }
 
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&report)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
+        write_pretty_json_artifact(js_path, &report, "json_out")?;
     }
     if let Some(md_path) = &parsed.markdown_out {
         write_artifact_file(md_path, &report.summary_markdown(), "markdown_out")?;
