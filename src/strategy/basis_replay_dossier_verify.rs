@@ -16,6 +16,7 @@ use super::super::stress::{
     WalkForwardStressScenario, WalkForwardStressSpec, is_worse_scenario_outcome,
     pick_best_arm_index, select_default_target_arm,
 };
+use super::super::tail::tail_risk_audits_match;
 use super::super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::super::*;
 use super::{
@@ -101,7 +102,8 @@ fn verify_promotion_audit_matches(
                 && concentration_audits_match(sa.concentration.as_ref(), ra.concentration.as_ref())
                 && multiple_testing_audits_match(sa.fdr.as_ref(), ra.fdr.as_ref())
                 && stability_audits_match(sa.stability.as_ref(), ra.stability.as_ref())
-                && efficiency_audits_match(sa.efficiency.as_ref(), ra.efficiency.as_ref()),
+                && efficiency_audits_match(sa.efficiency.as_ref(), ra.efficiency.as_ref())
+                && tail_risk_audits_match(sa.tail_risk.as_ref(), ra.tail_risk.as_ref()),
             "{label}: stored arm promotion audit '{}' is inconsistent with walkforward windows",
             ra.name
         );
@@ -418,12 +420,19 @@ fn verify_policy_matches_or_tightens_spec(
             .max_trailing_losing_windows
             .is_some_and(|dc| dc <= sc),
     };
+    let dd_dur_ok = match spec_pol.max_drawdown_duration_windows {
+        None => true,
+        Some(sc) => dossier_pol
+            .max_drawdown_duration_windows
+            .is_some_and(|dc| dc <= sc),
+    };
     ensure!(
         fixed_match
             && embargo_ok
             && late_half_ok
             && consec_ok
             && trail_ok
+            && dd_dur_ok
             && cap_at_least_as_strict(dossier_pol.max_pbo, spec_pol.max_pbo)
             && cap_at_least_as_strict(
                 dossier_pol.max_top_window_share,
@@ -447,6 +456,14 @@ fn verify_policy_matches_or_tightens_spec(
             && cap_at_least_as_strict(
                 dossier_pol.max_delayed_miss_rate,
                 spec_pol.max_delayed_miss_rate,
+            )
+            && cap_at_least_as_strict(
+                dossier_pol.max_window_cvar95_loss_usd,
+                spec_pol.max_window_cvar95_loss_usd,
+            )
+            && cap_at_least_as_strict(
+                dossier_pol.max_ulcer_index_usd,
+                spec_pol.max_ulcer_index_usd
             ),
         "dossier promotion_policy is weaker than or inconsistent with preregistered stress spec"
     );

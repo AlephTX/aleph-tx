@@ -32,6 +32,10 @@ use super::stats_math::{
     quantile_sorted,
 };
 pub use super::stats_math::{expected_max_sharpe_null, norm_cdf, norm_inv_cdf};
+use super::tail::{
+    ArmTailRiskAudit, compute_arm_tail_risk_audit, evaluate_tail_gates,
+    summary_markdown as tail_summary_markdown, validate_tail_policy,
+};
 use super::walkforward::{WalkForwardArmAggregate, WalkForwardReport};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -149,6 +153,15 @@ pub struct WalkForwardPromotionPolicy {
     /// Optional cap in `(0, 1)` on delayed order miss rate (`Milestone 36A`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delayed_miss_rate: Option<f64>,
+    /// Optional cap (`>= 0`) on empirical 95% single-window CVaR loss in USD (`Milestone 37A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_window_cvar95_loss_usd: Option<f64>,
+    /// Optional cap (`>= 0`) on stitched Ulcer Index (RMS drawdown) in USD (`Milestone 37A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ulcer_index_usd: Option<f64>,
+    /// Optional cap on longest contiguous stitched drawdown duration in windows (`Milestone 37A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_drawdown_duration_windows: Option<usize>,
 }
 
 /// Optional CLI overrides merged onto a spec's `promotion_policy` without clobbering custom
@@ -168,73 +181,9 @@ pub struct WalkForwardPromotionOverrides {
     pub min_net_edge_bps: Option<f64>,
     pub min_window_profit_factor: Option<f64>,
     pub max_delayed_miss_rate: Option<f64>,
-}
-
-impl WalkForwardPromotionOverrides {
-    /// Merge CLI overrides onto an optional spec policy and validate the resulting policy.
-    pub fn resolve(
-        self,
-        spec_policy: Option<WalkForwardPromotionPolicy>,
-    ) -> Result<Option<WalkForwardPromotionPolicy>> {
-        let mut effective = spec_policy;
-        if effective.is_none()
-            && (self.evaluate_promotion
-                || self.max_pbo.is_some()
-                || self.pbo_embargo_windows.is_some()
-                || self.max_top_window_share.is_some()
-                || self.max_top_symbol_share.is_some()
-                || self.max_by_fdr_q.is_some()
-                || self.max_holm_fwer_p.is_some()
-                || self.require_positive_late_half
-                || self.max_trailing_losing_windows.is_some()
-                || self.max_fee_to_gross_edge_ratio.is_some()
-                || self.min_net_edge_bps.is_some()
-                || self.min_window_profit_factor.is_some()
-                || self.max_delayed_miss_rate.is_some())
-        {
-            effective = Some(WalkForwardPromotionPolicy::default());
-        }
-        if let Some(p) = &mut effective {
-            if let Some(mp) = self.max_pbo {
-                p.max_pbo = Some(mp);
-            }
-            if let Some(emb) = self.pbo_embargo_windows {
-                p.pbo_embargo_windows = Some(emb);
-            }
-            if let Some(w) = self.max_top_window_share {
-                p.max_top_window_share = Some(w);
-            }
-            if let Some(s) = self.max_top_symbol_share {
-                p.max_top_symbol_share = Some(s);
-            }
-            if let Some(q) = self.max_by_fdr_q {
-                p.max_by_fdr_q = Some(q);
-            }
-            if let Some(hp) = self.max_holm_fwer_p {
-                p.max_holm_fwer_p = Some(hp);
-            }
-            if self.require_positive_late_half {
-                p.require_positive_late_half = true;
-            }
-            if let Some(mt) = self.max_trailing_losing_windows {
-                p.max_trailing_losing_windows = Some(mt);
-            }
-            if let Some(fr) = self.max_fee_to_gross_edge_ratio {
-                p.max_fee_to_gross_edge_ratio = Some(fr);
-            }
-            if let Some(bps) = self.min_net_edge_bps {
-                p.min_net_edge_bps = Some(bps);
-            }
-            if let Some(pf) = self.min_window_profit_factor {
-                p.min_window_profit_factor = Some(pf);
-            }
-            if let Some(mr) = self.max_delayed_miss_rate {
-                p.max_delayed_miss_rate = Some(mr);
-            }
-            p.validate()?;
-        }
-        Ok(effective)
-    }
+    pub max_window_cvar95_loss_usd: Option<f64>,
+    pub max_ulcer_index_usd: Option<f64>,
+    pub max_drawdown_duration_windows: Option<usize>,
 }
 
 impl Default for WalkForwardPromotionPolicy {
@@ -267,6 +216,9 @@ impl Default for WalkForwardPromotionPolicy {
             min_net_edge_bps: None,
             min_window_profit_factor: None,
             max_delayed_miss_rate: None,
+            max_window_cvar95_loss_usd: None,
+            max_ulcer_index_usd: None,
+            max_drawdown_duration_windows: None,
         }
     }
 }
@@ -332,6 +284,7 @@ impl WalkForwardPromotionPolicy {
         validate_fdr_policy(self)?;
         validate_stability_policy(self)?;
         validate_efficiency_policy(self)?;
+        validate_tail_policy(self)?;
         Ok(())
     }
 }
@@ -361,6 +314,8 @@ pub struct ArmPromotionAudit {
     pub stability: Option<ArmChronologicalStabilityAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efficiency: Option<ArmExecutionEfficiencyAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_risk: Option<ArmTailRiskAudit>,
     pub elimination_reasons: Vec<String>,
     pub hold_reasons: Vec<String>,
 }
@@ -435,6 +390,7 @@ impl WalkForwardPromotionAudit {
         out.push_str(&concentration_summary_markdown(&self.arms));
         out.push_str(&stability_summary_markdown(&self.arms));
         out.push_str(&efficiency_summary_markdown(&self.arms));
+        out.push_str(&tail_summary_markdown(&self.arms));
         out
     }
 }
@@ -639,12 +595,15 @@ pub fn evaluate_walkforward_promotion(
         let stability_hold = evaluate_stability_gates(&stability_audit, policy);
         let efficiency_audit = compute_arm_efficiency_audit(&report.windows, a_idx, arm)?;
         let efficiency_hold = evaluate_efficiency_gates(&efficiency_audit, policy);
+        let tail_audit = compute_arm_tail_risk_audit(&report.windows, a_idx, arm)?;
+        let tail_hold = evaluate_tail_gates(&tail_audit, policy);
         let mut hold_reasons = Vec::new();
         if elimination_reasons.is_empty() {
             hold_reasons.extend(conc_holds_all[a_idx].iter().cloned());
             hold_reasons.extend(fdr_hold);
             hold_reasons.extend(stability_hold);
             hold_reasons.extend(efficiency_hold);
+            hold_reasons.extend(tail_hold);
             if arm.window_count < policy.min_windows {
                 hold_reasons.push(format!(
                     "insufficient_windows({}<{})",
@@ -719,6 +678,7 @@ pub fn evaluate_walkforward_promotion(
             fdr: Some(fdr_audit),
             stability: Some(stability_audit),
             efficiency: Some(efficiency_audit),
+            tail_risk: Some(tail_audit),
             elimination_reasons,
             hold_reasons,
         });

@@ -5127,6 +5127,9 @@ pub mod stability;
 #[path = "basis_replay_efficiency.rs"]
 pub mod efficiency;
 
+#[path = "basis_replay_tail.rs"]
+pub mod tail;
+
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
 
@@ -5137,6 +5140,10 @@ pub use stress::run_portfolio_stress_cli_args;
 #[path = "basis_replay_dossier.rs"]
 pub mod dossier;
 pub use dossier::{run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args};
+
+#[path = "basis_replay_dossier_diff.rs"]
+pub mod dossier_diff;
+pub use dossier_diff::run_portfolio_compare_dossiers_cli_args;
 
 #[path = "basis_replay_risk_export.rs"]
 pub mod risk_export;

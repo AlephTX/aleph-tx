@@ -541,6 +541,7 @@ fn m32_b_default_target_arm_prefers_retained_and_hold_over_eliminated_high_equit
         fdr: None,
         stability: None,
         efficiency: None,
+        tail_risk: None,
         elimination_reasons: Vec::new(),
         hold_reasons: Vec::new(),
     };

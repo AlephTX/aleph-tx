@@ -11,7 +11,7 @@ use super::super::*;
 use super::{WalkForwardReport, run_walkforward_from_spec_file_with_promotion_overrides};
 use std::fmt::Write as _;
 
-const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] <WALKFORWARD_SPEC>";
+const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] <WALKFORWARD_SPEC>";
 
 impl WalkForwardReport {
     /// Render a compact Markdown report containing both the per-window causal calibration audit

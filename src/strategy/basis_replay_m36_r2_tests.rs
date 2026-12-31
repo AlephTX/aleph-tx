@@ -124,6 +124,7 @@ fn mk_valid_bundle() -> OfflinePromotionBundleAuditReport {
         spec_inputs_reverified: true,
         target_arm_stability: Some(stab),
         target_arm_efficiency: Some(eff),
+        target_arm_tail_risk: None,
         dry_run_preview: Some(preview),
         blocking_reasons: Vec::new(),
         bundle_audit_sha256: String::new(),

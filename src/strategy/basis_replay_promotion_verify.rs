@@ -4,7 +4,7 @@
 use super::super::walkforward::{
     WalkForwardArmAggregate, WalkForwardReport, aggregate_arms_across_windows,
 };
-use super::WalkForwardPromotionOverrides;
+use super::{WalkForwardPromotionOverrides, WalkForwardPromotionPolicy};
 use anyhow::{Context, Result, ensure};
 
 fn parse_opt_f64_flag(
@@ -74,8 +74,85 @@ fn parse_opt_usize_flag(
 }
 
 impl WalkForwardPromotionOverrides {
+    /// Merge CLI overrides onto an optional spec policy and validate the resulting policy.
+    pub fn resolve(
+        self,
+        spec_policy: Option<WalkForwardPromotionPolicy>,
+    ) -> Result<Option<WalkForwardPromotionPolicy>> {
+        let mut effective = spec_policy;
+        if effective.is_none()
+            && (self.evaluate_promotion
+                || self.max_pbo.is_some()
+                || self.pbo_embargo_windows.is_some()
+                || self.max_top_window_share.is_some()
+                || self.max_top_symbol_share.is_some()
+                || self.max_by_fdr_q.is_some()
+                || self.max_holm_fwer_p.is_some()
+                || self.require_positive_late_half
+                || self.max_trailing_losing_windows.is_some()
+                || self.max_fee_to_gross_edge_ratio.is_some()
+                || self.min_net_edge_bps.is_some()
+                || self.min_window_profit_factor.is_some()
+                || self.max_delayed_miss_rate.is_some()
+                || self.max_window_cvar95_loss_usd.is_some()
+                || self.max_ulcer_index_usd.is_some()
+                || self.max_drawdown_duration_windows.is_some())
+        {
+            effective = Some(WalkForwardPromotionPolicy::default());
+        }
+        if let Some(p) = &mut effective {
+            if let Some(mp) = self.max_pbo {
+                p.max_pbo = Some(mp);
+            }
+            if let Some(emb) = self.pbo_embargo_windows {
+                p.pbo_embargo_windows = Some(emb);
+            }
+            if let Some(w) = self.max_top_window_share {
+                p.max_top_window_share = Some(w);
+            }
+            if let Some(s) = self.max_top_symbol_share {
+                p.max_top_symbol_share = Some(s);
+            }
+            if let Some(q) = self.max_by_fdr_q {
+                p.max_by_fdr_q = Some(q);
+            }
+            if let Some(hp) = self.max_holm_fwer_p {
+                p.max_holm_fwer_p = Some(hp);
+            }
+            if self.require_positive_late_half {
+                p.require_positive_late_half = true;
+            }
+            if let Some(mt) = self.max_trailing_losing_windows {
+                p.max_trailing_losing_windows = Some(mt);
+            }
+            if let Some(fr) = self.max_fee_to_gross_edge_ratio {
+                p.max_fee_to_gross_edge_ratio = Some(fr);
+            }
+            if let Some(bps) = self.min_net_edge_bps {
+                p.min_net_edge_bps = Some(bps);
+            }
+            if let Some(pf) = self.min_window_profit_factor {
+                p.min_window_profit_factor = Some(pf);
+            }
+            if let Some(mr) = self.max_delayed_miss_rate {
+                p.max_delayed_miss_rate = Some(mr);
+            }
+            if let Some(cvar) = self.max_window_cvar95_loss_usd {
+                p.max_window_cvar95_loss_usd = Some(cvar);
+            }
+            if let Some(ulcer) = self.max_ulcer_index_usd {
+                p.max_ulcer_index_usd = Some(ulcer);
+            }
+            if let Some(dd_dur) = self.max_drawdown_duration_windows {
+                p.max_drawdown_duration_windows = Some(dd_dur);
+            }
+            p.validate()?;
+        }
+        Ok(effective)
+    }
+
     /// Parse a shared promotion-gate CLI override flag at `args[*idx]`, advancing `*idx` and
-    /// returning `Ok(true)` when consumed (`Milestone 36A`).
+    /// returning `Ok(true)` when consumed (`Milestone 36A` / `37A`).
     pub(in super::super) fn try_parse_cli_arg(
         &mut self,
         args: &[String],
@@ -143,6 +220,27 @@ impl WalkForwardPromotionOverrides {
             || parse_opt_f64_flag(
                 &mut self.max_delayed_miss_rate,
                 "--max-delayed-miss-rate",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.max_window_cvar95_loss_usd,
+                "--max-window-cvar95-loss-usd",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.max_ulcer_index_usd,
+                "--max-ulcer-index-usd",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_usize_flag(
+                &mut self.max_drawdown_duration_windows,
+                "--max-drawdown-duration-windows",
                 args,
                 idx,
                 usage,

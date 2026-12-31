@@ -25,6 +25,7 @@ use super::risk_verify::{
 use super::stability::{
     ArmChronologicalStabilityAudit, sanitize_md_cell, validate_stability_audit_invariants,
 };
+use super::tail::{ArmTailRiskAudit, validate_tail_audit_invariants};
 use super::*;
 pub use cli::run_portfolio_audit_bundle_cli_args;
 use sha2::{Digest, Sha256};
@@ -73,6 +74,8 @@ pub struct OfflinePromotionBundleAuditReport {
     pub target_arm_stability: Option<ArmChronologicalStabilityAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_arm_efficiency: Option<ArmExecutionEfficiencyAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_arm_tail_risk: Option<ArmTailRiskAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run_preview: Option<RiskCapDryRunPreview>,
     pub blocking_reasons: Vec<String>,
@@ -318,6 +321,9 @@ pub fn verify_bundle_audit_digest(report: &OfflinePromotionBundleAuditReport) ->
     }
     if let Some(ef) = &report.target_arm_efficiency {
         validate_efficiency_audit_invariants(ef, report.window_count)?;
+    }
+    if let Some(tl) = &report.target_arm_tail_risk {
+        validate_tail_audit_invariants(tl, report.window_count)?;
     }
     let expected_ready = report.joint_verdict == PromotionVerdict::Retain
         && report.baseline_verdict == PromotionVerdict::Retain
@@ -610,6 +616,7 @@ pub fn audit_offline_promotion_bundle(
         spec_inputs_reverified,
         target_arm_stability: target_arm_audit.and_then(|a| a.stability.clone()),
         target_arm_efficiency: target_arm_audit.and_then(|a| a.efficiency.clone()),
+        target_arm_tail_risk: target_arm_audit.and_then(|a| a.tail_risk.clone()),
         dry_run_preview,
         blocking_reasons,
         bundle_audit_sha256: String::new(),
