@@ -18,14 +18,14 @@ use super::ablation::ensure_dual_kernel_compatible;
 use super::ablation::guard::validate_unsealed_identifier;
 use super::dossier::{
     InputFileDigest, MAX_DOSSIER_JSON_BYTES, compute_file_sha256, compute_inputs_bundle_sha256,
-    hex_lower, stabilize_json_value_floats, verify_optional_file_sha256,
+    verify_optional_file_sha256,
 };
 pub(super) use super::io::check_regular_non_symlink_input;
+use super::io::{compute_canonical_json_sha256, stabilize_json_roundtrip};
 use super::stress::{WalkForwardStressScenario, WalkForwardStressSpec};
 use super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::*;
 pub use cli::run_portfolio_lint_spec_cli_args;
-use sha2::{Digest, Sha256};
 pub use verify::verify_spec_lint_digest;
 pub(super) use verify::{evaluate_lint_blocking_reasons, normalized_lint_report_for_live_compare};
 
@@ -282,10 +282,7 @@ fn total_scenario_delay_ms(sc: &WalkForwardStressScenario) -> u64 {
 /// Compute the canonical lowercase hex SHA-256 over a [`StressSpecLintReport`] with
 /// `spec_lint_sha256` cleared.
 pub fn compute_canonical_spec_lint_sha256(report: &StressSpecLintReport) -> Result<String> {
-    let mut canonical = report.clone();
-    canonical.spec_lint_sha256.clear();
-    let bytes = serde_json::to_vec(&canonical).context("serialize canonical stress spec lint")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(report, |c| c.spec_lint_sha256.clear(), "stress spec lint")
 }
 
 /// Run a complete zero-replay offline preflight & preregistration lint over a
@@ -727,13 +724,10 @@ pub fn lint_stress_spec_file(
     report.blocking_reasons = evaluate_lint_blocking_reasons(&report);
     report.ready_for_replay_execution = report.blocking_reasons.is_empty();
 
-    let mut val = serde_json::to_value(&report)?;
-    stabilize_json_value_floats(&mut val);
-    let mut stabilized: StressSpecLintReport =
-        serde_json::from_value(val).context("round-trip float-stabilized stress spec lint")?;
-    stabilized.blocking_reasons = evaluate_lint_blocking_reasons(&stabilized);
-    stabilized.ready_for_replay_execution = stabilized.blocking_reasons.is_empty();
-    stabilized.spec_lint_sha256 = compute_canonical_spec_lint_sha256(&stabilized)?;
-    verify_spec_lint_digest(&stabilized)?;
-    Ok(stabilized)
+    stabilize_json_roundtrip(&mut report, "stress spec lint")?;
+    report.blocking_reasons = evaluate_lint_blocking_reasons(&report);
+    report.ready_for_replay_execution = report.blocking_reasons.is_empty();
+    report.spec_lint_sha256 = compute_canonical_spec_lint_sha256(&report)?;
+    verify_spec_lint_digest(&report)?;
+    Ok(report)
 }

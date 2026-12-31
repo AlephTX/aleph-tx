@@ -22,7 +22,6 @@ use crate::strategy::basis_core::{
 use crate::strategy::pipeline_driver::{
     DEFAULT_MAX_CONTINUOUS_EVAL_GAP_MS, FULL_10H_CONTINUOUS_MS, ReplayWindowSpec,
 };
-use crate::strategy::pipeline_tape::load_perp_frames_from_path;
 use crate::strategy::relative_value::Frame as PerpFrame;
 use crate::strategy::tail_risk::{AdlDeltaBreakerConfig, PairedLeg};
 use crate::strategy::track02_allocator::{EdgePerQuotaConfig, Track02ExtensionsConfig};
@@ -1010,7 +1009,7 @@ fn execute_leg_with_depletion_vwap(
     let prev_fees = ledger.fees_usd;
     let prev_realized = ledger.realized_pnl_usd;
     let (filled, vwap) = if let Some(dep) = depletion {
-        let eff_book = dep.materialized_book(leg, raw_book, false);
+        let eff_book = dep.materialized_book_cow(leg, raw_book, false);
         let res = execute_single_leg_at_book(leg, &eff_book, p, leg_pos, leg_cost_basis, ledger)?;
         if res.0 > Decimal::ZERO {
             dep.record_fill(leg, raw_book, p.is_buy, res.0);
@@ -5443,6 +5442,7 @@ pub fn run_track02_same_event_parity() -> Result<Track02ParityReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strategy::pipeline_tape::load_perp_frames_from_path;
 
     fn test_basis_core(
         clip_usd: f64,

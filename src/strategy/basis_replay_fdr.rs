@@ -13,6 +13,7 @@
 //!   `raw_one_sided_p = max(student_t_upper_tail(sr * sqrt(K), K - 1), norm_upper_tail(z_mertens))`
 //!   combining exact small-sample Student-t tails with Mertens skew/kurtosis non-normality penalty.
 
+use super::io::{f64_close, opt_f64_close};
 use super::promotion::{ArmPromotionAudit, WalkForwardPromotionPolicy};
 use super::stats_math::{
     WindowSeriesStats, harmonic_number, mertens_sharpe_z, norm_upper_tail, student_t_upper_tail,
@@ -203,18 +204,6 @@ pub(super) fn evaluate_fdr_gates(
         }
     }
     hold
-}
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
-
-fn opt_f64_close(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => f64_close(x, y),
-        _ => false,
-    }
 }
 
 /// Deep semantic equality check used by [`super::dossier::verify_dossier_digest`].

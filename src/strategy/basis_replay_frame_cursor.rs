@@ -35,10 +35,16 @@ impl PerpFrameCursor {
             }
             return Ok(false);
         }
-        let observed =
-            same_kernel_helpers::build_leg_settled_funding(frame, primary_leg, currencies);
-        for (pending, current) in self.settlements.iter_mut().zip(observed) {
-            pending.extend(current);
+        if frame
+            .legs
+            .iter()
+            .any(|l| !l.witnessed_settlements.is_empty() || !l.settled.is_empty())
+        {
+            let observed =
+                same_kernel_helpers::build_leg_settled_funding(frame, primary_leg, currencies);
+            for (pending, current) in self.settlements.iter_mut().zip(observed) {
+                pending.extend(current);
+            }
         }
         Ok(true)
     }

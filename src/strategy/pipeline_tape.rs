@@ -694,7 +694,7 @@ pub fn run_perp_frames_pipeline_replay(
 /// Load `Frame`s and optional leg funding settlement intervals from a JSON scenario, NDJSON tape, or stdin (`-`).
 pub fn load_perp_tape_from_path(path: &Path) -> Result<LoadedPerpTape> {
     let mut reader: Box<dyn BufRead> = if path == Path::new("-") {
-        Box::new(BufReader::new(std::io::stdin().lock()))
+        Box::new(BufReader::with_capacity(64 * 1024, std::io::stdin().lock()))
     } else {
         ensure!(
             path.is_file(),
@@ -721,7 +721,7 @@ pub fn load_perp_tape_from_path(path: &Path) -> Result<LoadedPerpTape> {
         }
         let file =
             File::open(path).with_context(|| format!("open NDJSON tape '{}'", path.display()))?;
-        Box::new(BufReader::new(file))
+        Box::new(BufReader::with_capacity(64 * 1024, file))
     };
 
     let mut line = String::new();

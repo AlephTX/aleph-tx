@@ -5,6 +5,7 @@
 //! across extreme magnitudes, and fail-closed on missing stressed scenarios or unbounded drawdown
 //! amplification when elasticity gates are enabled.
 
+use super::io::{f64_close, opt_f64_close};
 use super::stability::sanitize_md_cell;
 use super::stress::{WalkForwardStressScenario, WalkForwardStressScenarioReport};
 use anyhow::{Context, Result, ensure};
@@ -165,18 +166,6 @@ fn total_scenario_delay_ms(s: &WalkForwardStressScenario) -> u64 {
 fn checked_i64_diff(a: u64, b: u64) -> Result<i64> {
     let diff = i128::from(a) - i128::from(b);
     i64::try_from(diff).map_err(|_| anyhow::anyhow!("orphan delta overflows i64: {a} - {b}"))
-}
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
-
-fn opt_f64_close(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => f64_close(x, y),
-        _ => false,
-    }
 }
 
 /// Compute [`StressSensitivityAudit`] deterministically from scenario outcomes and an optional

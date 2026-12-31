@@ -354,10 +354,11 @@ fn evaluate_joint_verdict(
 pub(super) fn compute_canonical_dossier_sha256(
     dossier: &WalkForwardPromotionDossier,
 ) -> Result<String> {
-    let mut canonical = dossier.clone();
-    canonical.dossier_sha256.clear();
-    let bytes = serde_json::to_vec(&canonical).context("serialize canonical promotion dossier")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    super::io::compute_canonical_json_sha256(
+        dossier,
+        |c| c.dossier_sha256.clear(),
+        "promotion dossier",
+    )
 }
 
 fn is_serde_json_f64_fixed_point(x: f64) -> bool {
@@ -434,18 +435,7 @@ pub(super) fn stabilize_json_value_floats(val: &mut serde_json::Value) {
 }
 
 fn stabilize_dossier_json_roundtrip(dossier: &mut WalkForwardPromotionDossier) -> Result<()> {
-    let mut val =
-        serde_json::to_value(&*dossier).context("serialize dossier for JSON stabilization")?;
-    stabilize_json_value_floats(&mut val);
-    *dossier = serde_json::from_value(val).context("deserialize stabilized promotion dossier")?;
-    let bytes = serde_json::to_vec(&*dossier).context("re-serialize stabilized dossier")?;
-    let reparsed: WalkForwardPromotionDossier =
-        serde_json::from_slice(&bytes).context("re-parse stabilized promotion dossier")?;
-    ensure!(
-        reparsed == *dossier,
-        "promotion dossier failed deterministic JSON round-trip stabilization"
-    );
-    Ok(())
+    super::io::stabilize_json_roundtrip(dossier, "promotion dossier")
 }
 
 impl WalkForwardPromotionDossier {

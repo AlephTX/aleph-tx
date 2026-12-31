@@ -15,12 +15,10 @@
 mod cli;
 
 use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
-use super::dossier::{
-    MAX_DOSSIER_JSON_BYTES, compute_file_sha256, hex_lower, stabilize_json_value_floats,
-};
+use super::dossier::{MAX_DOSSIER_JSON_BYTES, compute_file_sha256};
 use super::io::{
-    check_regular_non_symlink_input, validate_canonical_lower_sha256, validate_trimmed_unsealed_id,
-    write_pretty_json_artifact,
+    check_regular_non_symlink_input, compute_canonical_json_sha256, stabilize_json_roundtrip,
+    validate_canonical_lower_sha256, validate_trimmed_unsealed_id, write_pretty_json_artifact,
 };
 use super::lint::{
     StressSpecLintPolicy, StressSpecLintReport, evaluate_lint_blocking_reasons,
@@ -33,7 +31,6 @@ use super::stress::WalkForwardStressSpec;
 use super::walkforward::WalkForwardCalibrationMode;
 use super::*;
 pub use cli::run_portfolio_freeze_spec_cli_args;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Component;
@@ -81,11 +78,11 @@ pub struct FrozenPreregistrationReceipt {
 pub fn compute_canonical_frozen_prereg_sha256(
     receipt: &FrozenPreregistrationReceipt,
 ) -> Result<String> {
-    let mut canonical = receipt.clone();
-    canonical.receipt_sha256.clear();
-    let bytes =
-        serde_json::to_vec(&canonical).context("serialize canonical frozen prereg receipt")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(
+        receipt,
+        |c| c.receipt_sha256.clear(),
+        "frozen prereg receipt",
+    )
 }
 
 fn sanitize_filename_stem(path: &Path, fallback: &str) -> String {
@@ -594,7 +591,7 @@ pub fn freeze_stress_spec_to_dir(
     let lint_out_path = out_dir.join(FROZEN_LINT_FILENAME);
     write_pretty_json_artifact(&lint_out_path, &lint_report, "frozen_lint_report")?;
 
-    let raw_receipt = FrozenPreregistrationReceipt {
+    let mut receipt = FrozenPreregistrationReceipt {
         schema_version: FROZEN_PREREG_SCHEMA_VERSION.to_owned(),
         live_authorized: false,
         requires_explicit_operator_review: true,
@@ -616,10 +613,7 @@ pub fn freeze_stress_spec_to_dir(
         lint_report,
         receipt_sha256: String::new(),
     };
-    let mut val = serde_json::to_value(&raw_receipt)?;
-    stabilize_json_value_floats(&mut val);
-    let mut receipt: FrozenPreregistrationReceipt =
-        serde_json::from_value(val).context("round-trip float-stabilized freeze receipt")?;
+    stabilize_json_roundtrip(&mut receipt, "frozen prereg receipt")?;
     receipt.receipt_sha256 = compute_canonical_frozen_prereg_sha256(&receipt)?;
     verify_frozen_prereg_receipt_digest(&receipt)?;
 

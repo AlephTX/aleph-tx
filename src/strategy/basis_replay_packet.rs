@@ -15,23 +15,19 @@ mod cli;
 #[path = "basis_replay_packet_verify.rs"]
 mod verify;
 
-use super::ablation::guard::validate_unsealed_path;
 use super::bundle_audit::{OfflinePromotionBundleAuditReport, verify_bundle_audit_digest};
-use super::dossier::{hex_lower, stabilize_json_value_floats, validate_optional_sha256_hex};
+use super::dossier::validate_optional_sha256_hex;
 use super::dossier_diff::{DossierComparisonReport, verify_dossier_comparison_digest};
+use super::io::{compute_canonical_json_sha256, load_regular_json_file, stabilize_json_roundtrip};
 use super::ledger::{PromotionLedgerReport, verify_promotion_ledger_digest};
 use super::promotion::PromotionVerdict;
 use super::*;
 pub use cli::run_portfolio_verify_packet_cli_args;
-use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
 pub use verify::verify_release_packet_audit_digest;
 use verify::{evaluate_packet_blocking_reasons, evaluate_packet_cross_bindings};
 
 /// Schema version tag embedded in every serialized [`OfflineReleasePacketAuditReport`].
 pub const RELEASE_PACKET_AUDIT_SCHEMA_VERSION: &str = "alephtx_release_packet_audit_v1";
-
-const MAX_PACKET_ARTIFACT_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Verified summary of an [`OfflinePromotionBundleAuditReport`] embedded in the release packet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,54 +130,15 @@ pub struct OfflineReleasePacketAuditReport {
 pub fn compute_canonical_packet_audit_sha256(
     report: &OfflineReleasePacketAuditReport,
 ) -> Result<String> {
-    let mut canonical = report.clone();
-    canonical.packet_audit_sha256.clear();
-    let bytes =
-        serde_json::to_vec(&canonical).context("serialize canonical release packet audit")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(
+        report,
+        |c| c.packet_audit_sha256.clear(),
+        "release packet audit",
+    )
 }
 
 fn stabilize_packet_json_roundtrip(report: &mut OfflineReleasePacketAuditReport) -> Result<()> {
-    let mut val =
-        serde_json::to_value(&*report).context("serialize release packet for stabilization")?;
-    stabilize_json_value_floats(&mut val);
-    *report = serde_json::from_value(val).context("deserialize stabilized release packet")?;
-    let bytes = serde_json::to_vec(&*report).context("re-serialize stabilized release packet")?;
-    let reparsed: OfflineReleasePacketAuditReport =
-        serde_json::from_slice(&bytes).context("re-parse stabilized release packet")?;
-    ensure!(
-        reparsed == *report,
-        "release packet audit failed deterministic JSON round-trip stabilization"
-    );
-    Ok(())
-}
-
-fn load_canonical_json_artifact<T: DeserializeOwned>(label: &str, path: &Path) -> Result<T> {
-    validate_unsealed_path(label, path)?;
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("inspect {label} '{}'", path.display()))?;
-    ensure!(
-        !meta.file_type().is_symlink(),
-        "{label} '{}' cannot be a symlink",
-        path.display()
-    );
-    ensure!(
-        meta.file_type().is_file(),
-        "{label} '{}' must be a regular file",
-        path.display()
-    );
-    ensure!(
-        meta.len() <= MAX_PACKET_ARTIFACT_JSON_BYTES,
-        "{label} '{}' exceeds {MAX_PACKET_ARTIFACT_JSON_BYTES}-byte limit ({} bytes)",
-        path.display(),
-        meta.len()
-    );
-    let canon = fs::canonicalize(path)
-        .with_context(|| format!("canonicalize {label} '{}'", path.display()))?;
-    validate_unsealed_path(&format!("{label} canonical"), &canon)?;
-    let raw = fs::read_to_string(&canon)
-        .with_context(|| format!("read {label} '{}'", canon.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("parse {label} '{}'", path.display()))
+    stabilize_json_roundtrip(report, "release packet audit")
 }
 
 fn verify_expected_digest(field: &str, actual: &str, expected: Option<&str>) -> Result<()> {
@@ -366,8 +323,7 @@ pub fn audit_release_packet_files(
 
     let bundle: Option<OfflinePromotionBundleAuditReport> = match opts.bundle_json {
         Some(p) => {
-            let b: OfflinePromotionBundleAuditReport =
-                load_canonical_json_artifact("bundle_json", p)?;
+            let b: OfflinePromotionBundleAuditReport = load_regular_json_file(p, "bundle_json")?;
             verify_bundle_audit_digest(&b)?;
             verify_expected_digest(
                 "expected_bundle_sha256",
@@ -380,7 +336,7 @@ pub fn audit_release_packet_files(
     };
     let comparison: Option<DossierComparisonReport> = match opts.comparison_json {
         Some(p) => {
-            let c: DossierComparisonReport = load_canonical_json_artifact("comparison_json", p)?;
+            let c: DossierComparisonReport = load_regular_json_file(p, "comparison_json")?;
             verify_dossier_comparison_digest(&c)?;
             verify_expected_digest(
                 "expected_comparison_sha256",
@@ -393,7 +349,7 @@ pub fn audit_release_packet_files(
     };
     let ledger: Option<PromotionLedgerReport> = match opts.ledger_json {
         Some(p) => {
-            let l: PromotionLedgerReport = load_canonical_json_artifact("ledger_json", p)?;
+            let l: PromotionLedgerReport = load_regular_json_file(p, "ledger_json")?;
             verify_promotion_ledger_digest(&l)?;
             verify_expected_digest(
                 "expected_ledger_sha256",

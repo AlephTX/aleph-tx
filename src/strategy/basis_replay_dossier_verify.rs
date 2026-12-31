@@ -11,6 +11,7 @@ use super::super::elasticity::{
     verify_elasticity_policy_matches_or_tightens,
 };
 use super::super::fdr::multiple_testing_audits_match;
+use super::super::io::{f64_close, opt_f64_close};
 use super::super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
     verify_report_aggregates,
@@ -30,18 +31,6 @@ use super::{
     validate_optional_sha256_hex,
 };
 use std::collections::HashSet;
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
-
-fn opt_f64_close(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => f64_close(x, y),
-        _ => false,
-    }
-}
 
 fn verify_promotion_audit_matches(
     label: &str,

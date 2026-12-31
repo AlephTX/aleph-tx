@@ -10,13 +10,11 @@
 mod cli;
 
 use super::ablation::guard::validate_unsealed_identifier;
-use super::dossier::{
-    hex_lower, load_and_verify_dossier_with_options, stabilize_json_value_floats,
-    validate_optional_sha256_hex,
-};
+use super::dossier::{load_and_verify_dossier_with_options, validate_optional_sha256_hex};
 use super::efficiency::{
     ArmExecutionEfficiencyAudit, format_profit_factor, validate_efficiency_audit_invariants,
 };
+use super::io::{compute_canonical_json_sha256, f64_close, stabilize_json_roundtrip};
 use super::promotion::PromotionVerdict;
 use super::regime::{ArmRegimeAudit, validate_regime_audit_invariants};
 use super::risk_verify::{
@@ -29,7 +27,6 @@ use super::stability::{
 use super::tail::{ArmTailRiskAudit, validate_tail_audit_invariants};
 use super::*;
 pub use cli::run_portfolio_audit_bundle_cli_args;
-use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
 /// Schema version tag embedded in every serialized [`OfflinePromotionBundleAuditReport`].
@@ -88,31 +85,13 @@ pub struct OfflinePromotionBundleAuditReport {
 pub(super) fn compute_canonical_bundle_audit_sha256(
     report: &OfflinePromotionBundleAuditReport,
 ) -> Result<String> {
-    let mut canonical = report.clone();
-    canonical.bundle_audit_sha256.clear();
-    let bytes = serde_json::to_vec(&canonical).context("serialize canonical bundle audit")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(report, |c| c.bundle_audit_sha256.clear(), "bundle audit")
 }
 
 fn stabilize_bundle_audit_json_roundtrip(
     report: &mut OfflinePromotionBundleAuditReport,
 ) -> Result<()> {
-    let mut val =
-        serde_json::to_value(&*report).context("serialize bundle audit for stabilization")?;
-    stabilize_json_value_floats(&mut val);
-    *report = serde_json::from_value(val).context("deserialize stabilized bundle audit")?;
-    let bytes = serde_json::to_vec(&*report).context("re-serialize stabilized bundle audit")?;
-    let reparsed: OfflinePromotionBundleAuditReport =
-        serde_json::from_slice(&bytes).context("re-parse stabilized bundle audit")?;
-    ensure!(
-        reparsed == *report,
-        "bundle audit failed deterministic JSON round-trip stabilization"
-    );
-    Ok(())
-}
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
+    stabilize_json_roundtrip(report, "bundle audit")
 }
 
 fn validate_dry_run_preview_invariants(prev: &RiskCapDryRunPreview) -> Result<()> {

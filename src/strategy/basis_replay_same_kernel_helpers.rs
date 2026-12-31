@@ -414,6 +414,9 @@ fn collect_leg_settlements(
     now_ms: u64,
     settlement_currency: &str,
 ) -> Vec<super::funding::LegSettledFunding> {
+    if leg.witnessed_settlements.is_empty() && leg.settled.is_empty() {
+        return Vec::new();
+    }
     let ccy = if settlement_currency.trim().is_empty() {
         "UNKNOWN"
     } else {

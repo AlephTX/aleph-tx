@@ -4,7 +4,7 @@
 
 use super::super::ablation::guard::validate_unsealed_identifier;
 use super::super::dossier::hex_lower;
-use super::super::io::validate_canonical_lower_sha256;
+use super::super::io::{f64_close, validate_canonical_lower_sha256};
 use super::super::promotion::PromotionVerdict;
 use super::super::stability::sanitize_md_cell;
 use super::{
@@ -17,10 +17,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 const LEDGER_CHAIN_DOMAIN: &[u8] = b"alephtx_promotion_ledger_chain_v1\0";
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());

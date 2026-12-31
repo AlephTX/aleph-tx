@@ -3,6 +3,7 @@
 
 use super::super::ablation::guard::validate_unsealed_identifier;
 use super::super::dossier::validate_optional_sha256_hex;
+pub(super) use super::super::io::f64_close;
 use super::super::promotion::PromotionVerdict;
 use super::super::stability::sanitize_md_cell;
 use super::{
@@ -12,10 +13,6 @@ use super::{
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-
-pub(super) fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
 
 pub(super) struct ComparisonGateInputs<'a> {
     pub policy: &'a DossierComparisonPolicy,

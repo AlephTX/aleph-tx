@@ -14,13 +14,12 @@ mod verify;
 
 use super::ablation::guard::validate_unsealed_identifier;
 use super::dossier::{
-    WalkForwardPromotionDossier, hex_lower, load_and_verify_dossier_with_options,
-    stabilize_json_value_floats, verify_dossier_digest,
+    WalkForwardPromotionDossier, load_and_verify_dossier_with_options, verify_dossier_digest,
 };
+use super::io::{compute_canonical_json_sha256, stabilize_json_roundtrip};
 use super::promotion::PromotionVerdict;
 use super::*;
 pub use cli::run_portfolio_audit_ledger_cli_args;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub use verify::verify_promotion_ledger_digest;
 use verify::{
@@ -188,25 +187,11 @@ pub struct PromotionLedgerReport {
 /// Compute the canonical SHA-256 hex digest of a [`PromotionLedgerReport`] with `ledger_sha256`
 /// cleared.
 pub fn compute_canonical_ledger_sha256(report: &PromotionLedgerReport) -> Result<String> {
-    let mut canonical = report.clone();
-    canonical.ledger_sha256.clear();
-    let bytes = serde_json::to_vec(&canonical).context("serialize canonical promotion ledger")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(report, |c| c.ledger_sha256.clear(), "promotion ledger")
 }
 
 fn stabilize_ledger_json_roundtrip(report: &mut PromotionLedgerReport) -> Result<()> {
-    let mut val =
-        serde_json::to_value(&*report).context("serialize promotion ledger for stabilization")?;
-    stabilize_json_value_floats(&mut val);
-    *report = serde_json::from_value(val).context("deserialize stabilized promotion ledger")?;
-    let bytes = serde_json::to_vec(&*report).context("re-serialize stabilized promotion ledger")?;
-    let reparsed: PromotionLedgerReport =
-        serde_json::from_slice(&bytes).context("re-parse stabilized promotion ledger")?;
-    ensure!(
-        reparsed == *report,
-        "promotion ledger failed deterministic JSON round-trip stabilization"
-    );
-    Ok(())
+    stabilize_json_roundtrip(report, "promotion ledger")
 }
 
 /// Audit an ordered sequence of in-memory [`WalkForwardPromotionDossier`] values into a

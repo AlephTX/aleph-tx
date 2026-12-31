@@ -13,15 +13,14 @@ mod cli;
 mod verify;
 
 use super::dossier::{
-    WalkForwardPromotionDossier, hex_lower, load_and_verify_dossier_with_options,
-    stabilize_json_value_floats, verify_dossier_digest,
+    WalkForwardPromotionDossier, load_and_verify_dossier_with_options, verify_dossier_digest,
 };
+use super::io::{compute_canonical_json_sha256, stabilize_json_roundtrip};
 use super::promotion::PromotionVerdict;
 use super::stats_math::{SplitMix64, quantile_sorted};
 use super::stress::WalkForwardStressScenario;
 use super::*;
 pub use cli::run_portfolio_compare_dossiers_cli_args;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub use verify::verify_dossier_comparison_digest;
 use verify::{ComparisonGateInputs, evaluate_comparison_regressions, f64_close};
@@ -241,26 +240,15 @@ fn checked_i64_diff(challenger: u64, champion: u64) -> Result<i64> {
 pub(super) fn compute_canonical_comparison_sha256(
     report: &DossierComparisonReport,
 ) -> Result<String> {
-    let mut canonical = report.clone();
-    canonical.comparison_sha256.clear();
-    let bytes = serde_json::to_vec(&canonical).context("serialize canonical dossier comparison")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(
+        report,
+        |c| c.comparison_sha256.clear(),
+        "dossier comparison",
+    )
 }
 
 fn stabilize_comparison_json_roundtrip(report: &mut DossierComparisonReport) -> Result<()> {
-    let mut val =
-        serde_json::to_value(&*report).context("serialize dossier comparison for stabilization")?;
-    stabilize_json_value_floats(&mut val);
-    *report = serde_json::from_value(val).context("deserialize stabilized dossier comparison")?;
-    let bytes =
-        serde_json::to_vec(&*report).context("re-serialize stabilized dossier comparison")?;
-    let reparsed: DossierComparisonReport =
-        serde_json::from_slice(&bytes).context("re-parse stabilized dossier comparison")?;
-    ensure!(
-        reparsed == *report,
-        "dossier comparison failed deterministic JSON round-trip stabilization"
-    );
-    Ok(())
+    stabilize_json_roundtrip(report, "dossier comparison")
 }
 
 /// Compare two verified [`WalkForwardPromotionDossier`] instances under `policy`.

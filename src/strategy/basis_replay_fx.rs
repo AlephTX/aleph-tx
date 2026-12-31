@@ -174,20 +174,45 @@ pub(super) fn resolve_sibling_fx_scales(
     }
 }
 
-/// Parse one NDJSON tape line into `(PerpFrame, Option<FxQuote>)` while preserving `PerpFrame`'s
-/// strict `#[serde(deny_unknown_fields)]` validation on all remaining keys.
+/// Zero-DOM single-pass deserialization wire format matching [`PerpFrame`]'s exact fields and
+/// `#[serde(deny_unknown_fields)]` semantics while accepting an optional `"fx_quote"` field
+/// without allocating an intermediate `serde_json::Value` tree.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PerpFrameWithFxWire {
+    now_ms: u64,
+    reference: crate::strategy::relative_value::Oracle,
+    equity_session: Option<crate::strategy::relative_value::EquitySession>,
+    legs: [crate::strategy::relative_value::MarketFrame; 2],
+    #[serde(default)]
+    fx_quote: Option<FxQuote>,
+}
+
+impl PerpFrameWithFxWire {
+    #[inline]
+    fn into_pair(self) -> (PerpFrame, Option<FxQuote>) {
+        (
+            PerpFrame {
+                now_ms: self.now_ms,
+                reference: self.reference,
+                equity_session: self.equity_session,
+                legs: self.legs,
+            },
+            self.fx_quote,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct FramesEnvelopeWire {
+    frames: Vec<PerpFrameWithFxWire>,
+}
+
+/// Parse one NDJSON tape line into `(PerpFrame, Option<FxQuote>)` in a single zero-DOM pass
+/// while preserving `PerpFrame`'s strict `#[serde(deny_unknown_fields)]` validation.
 pub(super) fn parse_ndjson_perp_line(trimmed: &str) -> Result<(PerpFrame, Option<FxQuote>)> {
-    let mut val: serde_json::Value = serde_json::from_str(trimmed)?;
-    let fx_quote = if let Some(obj) = val.as_object_mut() {
-        obj.remove("fx_quote")
-            .filter(|v| !v.is_null())
-            .map(serde_json::from_value::<FxQuote>)
-            .transpose()?
-    } else {
-        None
-    };
-    let perp: PerpFrame = serde_json::from_value(val)?;
-    Ok((perp, fx_quote))
+    let wire: PerpFrameWithFxWire = serde_json::from_str(trimmed)?;
+    Ok(wire.into_pair())
 }
 
 /// Load a `.json` `PaperScenario`/array, `.ndjson` tape, or stdin (`-`) NDJSON stream,
@@ -204,41 +229,27 @@ pub(super) fn load_json_perp_frames_with_fx(
     {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("read JSON tape '{}'", path.display()))?;
-        let val: serde_json::Value = serde_json::from_str(&raw)
-            .with_context(|| format!("parse JSON tape '{}'", path.display()))?;
-        let items = if let Some(arr) = val.as_array() {
-            arr
-        } else if let Some(arr) = val.get("frames").and_then(|v| v.as_array()) {
-            arr
+        let trimmed = raw.trim_start();
+        let wires: Vec<PerpFrameWithFxWire> = if trimmed.starts_with('[') {
+            serde_json::from_str(trimmed)
+                .with_context(|| format!("parse JSON frame array '{}'", path.display()))?
         } else {
-            let frames = load_perp_frames_from_path(path)?;
-            return Ok(frames.into_iter().map(|f| (f, None)).collect());
+            let env: FramesEnvelopeWire = serde_json::from_str(trimmed)
+                .with_context(|| format!("parse JSON tape '{}'", path.display()))?;
+            env.frames
         };
-        let mut out = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter().enumerate() {
-            let mut obj_val = item.clone();
-            let fx_quote = if let Some(obj) = obj_val.as_object_mut() {
-                obj.remove("fx_quote")
-                    .filter(|v| !v.is_null())
-                    .map(serde_json::from_value::<FxQuote>)
-                    .transpose()
-                    .with_context(|| format!("frame {idx}: invalid fx_quote"))?
-            } else {
-                None
-            };
-            let frame: PerpFrame = serde_json::from_value(obj_val)
-                .with_context(|| format!("frame {idx}: invalid PerpFrame"))?;
-            out.push((frame, fx_quote));
-        }
-        return Ok(out);
+        return Ok(wires
+            .into_iter()
+            .map(PerpFrameWithFxWire::into_pair)
+            .collect());
     }
 
     let mut reader: Box<dyn BufRead> = if is_stdin {
-        Box::new(BufReader::new(std::io::stdin().lock()))
+        Box::new(BufReader::with_capacity(64 * 1024, std::io::stdin().lock()))
     } else {
         let file =
             File::open(path).with_context(|| format!("open NDJSON tape '{}'", path.display()))?;
-        Box::new(BufReader::new(file))
+        Box::new(BufReader::with_capacity(64 * 1024, file))
     };
     let mut line = String::new();
     let mut line_no = 0_usize;

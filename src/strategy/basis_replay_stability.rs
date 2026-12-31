@@ -5,6 +5,7 @@
 //! while exhibiting late-half alpha collapse, negative chronological trend, or trailing losing
 //! streaks. Strictly offline, zero external dependencies, zero `HashMap`s, zero `.unwrap()`.
 
+use super::io::{f64_close, opt_f64_close};
 use super::promotion::{ArmPromotionAudit, WalkForwardPromotionPolicy};
 use super::walkforward::WalkForwardWindowReport;
 use anyhow::{Result, ensure};
@@ -236,18 +237,6 @@ pub(super) fn evaluate_stability_gates(
         ));
     }
     hold
-}
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
-}
-
-fn opt_f64_close(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => f64_close(x, y),
-        _ => false,
-    }
 }
 
 /// Deep semantic equality check used by [`super::dossier::verify_dossier_digest`].

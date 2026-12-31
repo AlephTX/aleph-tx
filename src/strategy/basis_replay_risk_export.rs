@@ -16,9 +16,9 @@
 mod cli;
 use super::ablation::guard::validate_unsealed_identifier;
 use super::dossier::{
-    WalkForwardPromotionDossier, hex_lower, stabilize_json_value_floats,
-    validate_optional_sha256_hex, verify_dossier_digest,
+    WalkForwardPromotionDossier, validate_optional_sha256_hex, verify_dossier_digest,
 };
+use super::io::{compute_canonical_json_sha256, f64_close, stabilize_json_roundtrip};
 use super::promotion::PromotionVerdict;
 use super::walkforward::WalkForwardCalibrationMode;
 use super::*;
@@ -27,7 +27,6 @@ use crate::strategy::portfolio_risk::{
 };
 use crate::strategy::portfolio_risk_apply::canonical_risk_base_symbol;
 pub use cli::run_portfolio_export_risk_caps_cli_args;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema version tag embedded in every serialized [`VerifiedRiskCapPatch`].
@@ -92,10 +91,6 @@ pub struct VerifiedRiskCapPatch {
     pub symbols_consistent_across_all_windows: bool,
     pub conservative_symbol_caps: Vec<ConservativeSymbolRiskCap>,
     pub patch_sha256: String,
-}
-
-fn f64_close(a: f64, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
 }
 
 pub(super) fn plans_match(a: &BasisPortfolioCapPlan, b: &BasisPortfolioCapPlan) -> bool {
@@ -228,25 +223,11 @@ fn find_verified_calibrated_arm(dossier: &WalkForwardPromotionDossier) -> Option
 }
 
 pub(super) fn compute_canonical_patch_sha256(patch: &VerifiedRiskCapPatch) -> Result<String> {
-    let mut canonical = patch.clone();
-    canonical.patch_sha256.clear();
-    let bytes = serde_json::to_vec(&canonical).context("serialize canonical risk cap patch")?;
-    Ok(hex_lower(&Sha256::digest(&bytes)))
+    compute_canonical_json_sha256(patch, |c| c.patch_sha256.clear(), "risk cap patch")
 }
 
 fn stabilize_patch_json_roundtrip(patch: &mut VerifiedRiskCapPatch) -> Result<()> {
-    let mut val =
-        serde_json::to_value(&*patch).context("serialize risk cap patch for stabilization")?;
-    stabilize_json_value_floats(&mut val);
-    *patch = serde_json::from_value(val).context("deserialize stabilized risk cap patch")?;
-    let bytes = serde_json::to_vec(&*patch).context("re-serialize stabilized risk cap patch")?;
-    let reparsed: VerifiedRiskCapPatch =
-        serde_json::from_slice(&bytes).context("re-parse stabilized risk cap patch")?;
-    ensure!(
-        reparsed == *patch,
-        "risk cap patch failed deterministic JSON round-trip stabilization"
-    );
-    Ok(())
+    stabilize_json_roundtrip(patch, "risk cap patch")
 }
 
 /// Cryptographically and semantically verify a serialized [`VerifiedRiskCapPatch`].

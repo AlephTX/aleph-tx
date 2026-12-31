@@ -4,16 +4,73 @@
 use super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
-use super::dossier::{MAX_DOSSIER_JSON_BYTES, reject_symlink_and_check_regular_file};
+use super::dossier::{
+    MAX_DOSSIER_JSON_BYTES, hex_lower, reject_symlink_and_check_regular_file,
+    stabilize_json_value_floats,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Canonical maximum byte size for offline JSON governance artifacts (`64 MiB`).
 pub(super) const MAX_ARTIFACT_JSON_BYTES: u64 = MAX_DOSSIER_JSON_BYTES;
+
+/// Canonical finite floating-point closeness check (`1e-9` absolute/relative floor) shared across
+/// all offline audit, replay verification, and promotion governance modules (`Milestone 42C`).
+#[inline]
+pub(super) fn f64_close(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
+}
+
+/// Optional [`f64_close`] helper (`None == None`, `Some(x) == Some(y)` via `f64_close`).
+#[inline]
+pub(super) fn opt_f64_close(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => f64_close(x, y),
+        _ => false,
+    }
+}
+
+/// Compute the canonical lowercase hex SHA-256 digest of a serializable governance artifact after
+/// clearing its embedded digest field via `clear_digest`.
+pub(super) fn compute_canonical_json_sha256<T: Serialize + Clone>(
+    value: &T,
+    clear_digest: impl FnOnce(&mut T),
+    label: &str,
+) -> Result<String> {
+    let mut canonical = value.clone();
+    clear_digest(&mut canonical);
+    let bytes =
+        serde_json::to_vec(&canonical).with_context(|| format!("serialize canonical {label}"))?;
+    Ok(hex_lower(&Sha256::digest(&bytes)))
+}
+
+/// Stabilize every finite `f64` inside a governance artifact to its `serde_json` decimal fixed
+/// point and verify deterministic JSON round-trip equality.
+pub(super) fn stabilize_json_roundtrip<T: Serialize + DeserializeOwned + PartialEq>(
+    value: &mut T,
+    label: &str,
+) -> Result<()> {
+    let mut val = serde_json::to_value(&*value)
+        .with_context(|| format!("serialize {label} for stabilization"))?;
+    stabilize_json_value_floats(&mut val);
+    *value =
+        serde_json::from_value(val).with_context(|| format!("deserialize stabilized {label}"))?;
+    let bytes =
+        serde_json::to_vec(&*value).with_context(|| format!("re-serialize stabilized {label}"))?;
+    let reparsed: T =
+        serde_json::from_slice(&bytes).with_context(|| format!("re-parse stabilized {label}"))?;
+    ensure!(
+        reparsed == *value,
+        "{label} failed deterministic JSON round-trip stabilization"
+    );
+    Ok(())
+}
 
 /// Validate a canonical 64-character lowercase hexadecimal SHA-256 digest.
 pub(super) fn validate_canonical_lower_sha256(field: &str, value: &str) -> Result<()> {
@@ -70,9 +127,10 @@ pub(super) fn check_regular_non_symlink_input(
 
 /// Load and deserialize a bounded non-symlink regular JSON artifact from an unsealed path.
 pub(super) fn load_regular_json_file<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
-    let _ = check_regular_non_symlink_input(path, label, Some(MAX_ARTIFACT_JSON_BYTES))?;
-    let raw =
-        fs::read_to_string(path).with_context(|| format!("read {label} '{}'", path.display()))?;
+    let (canon, _) =
+        check_regular_non_symlink_input_with_len(path, label, Some(MAX_ARTIFACT_JSON_BYTES))?;
+    let raw = fs::read_to_string(&canon)
+        .with_context(|| format!("read {label} '{}'", canon.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("parse {label} '{}'", path.display()))
 }
 
