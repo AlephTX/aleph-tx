@@ -6,6 +6,7 @@ use super::super::ablation::guard::{validate_unsealed_identifier, write_artifact
 use super::super::dossier::{MAX_DOSSIER_JSON_BYTES, validate_optional_sha256_hex};
 use super::super::risk_verify::validate_canonical_output_path;
 use super::super::*;
+use super::verify::normalized_lint_report_for_live_compare;
 use super::{
     DEFAULT_LINT_COHORT_LABEL, StressSpecLintPolicy, StressSpecLintReport,
     check_regular_non_symlink_input, lint_stress_spec_file, verify_spec_lint_digest,
@@ -67,6 +68,7 @@ fn take_string_arg(
     let eq = format!("{flag}=");
     if let Some(raw) = arg.strip_prefix(&eq) {
         ensure!(slot.is_none(), "duplicate {flag} flag");
+        ensure!(!raw.trim().is_empty(), "{flag} value cannot be empty");
         *slot = Some(raw.to_owned());
         *idx += 1;
         return Ok(true);
@@ -76,6 +78,7 @@ fn take_string_arg(
         let raw = args
             .get(*idx + 1)
             .with_context(|| format!("{flag} requires a value; {LINT_SPEC_CLI_USAGE}"))?;
+        ensure!(!raw.trim().is_empty(), "{flag} value cannot be empty");
         *slot = Some(raw.clone());
         *idx += 2;
         return Ok(true);
@@ -283,15 +286,8 @@ pub fn run_portfolio_lint_spec_cli_args(args: &[String]) -> Result<serde_json::V
                 parsed.verify_evaluator_binary.as_deref(),
             )?;
             ensure!(
-                fresh.spec_sha256 == loaded.spec_sha256
-                    && fresh.inputs_bundle_sha256 == loaded.inputs_bundle_sha256
-                    && fresh.input_digests == loaded.input_digests
-                    && fresh.window_summaries == loaded.window_summaries
-                    && fresh.declared_evaluator_sha256 == loaded.declared_evaluator_sha256
-                    && fresh.promotion_summary == loaded.promotion_summary
-                    && fresh.elasticity_summary == loaded.elasticity_summary
-                    && fresh.blocking_reasons == loaded.blocking_reasons
-                    && fresh.ready_for_replay_execution == loaded.ready_for_replay_execution,
+                normalized_lint_report_for_live_compare(&fresh)
+                    == normalized_lint_report_for_live_compare(&loaded),
                 "--verify-lint report does not match live stress spec '{}'",
                 spec_path.display()
             );

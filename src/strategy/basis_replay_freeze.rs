@@ -22,13 +22,13 @@ use super::dossier::{
 };
 use super::lint::{
     StressSpecLintPolicy, StressSpecLintReport, check_regular_non_symlink_input,
-    evaluate_lint_blocking_reasons, lint_stress_spec_file, reconcile_evaluator_sha256,
-    validate_canonical_lower_sha256, verify_spec_lint_digest,
+    evaluate_lint_blocking_reasons, lint_stress_spec_file, preguard_and_load_manifest_and_configs,
+    reconcile_evaluator_sha256, validate_canonical_lower_sha256, verify_spec_lint_digest,
 };
 use super::risk_verify::validate_canonical_output_path;
 use super::stability::sanitize_md_cell;
 use super::stress::WalkForwardStressSpec;
-use super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
+use super::walkforward::WalkForwardCalibrationMode;
 use super::*;
 pub use cli::run_portfolio_freeze_spec_cli_args;
 use sha2::{Digest, Sha256};
@@ -103,14 +103,14 @@ fn sanitize_filename_stem(path: &Path, fallback: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || validate_unsealed_identifier("stem", trimmed).is_err() {
         fallback.to_owned()
     } else {
         trimmed.to_owned()
     }
 }
 
-fn relative_path_between(from_dir: &Path, target_file: &Path) -> PathBuf {
+fn relative_path_between(from_dir: &Path, target_file: &Path) -> Result<PathBuf> {
     let from_comps: Vec<Component<'_>> = from_dir.components().collect();
     let target_comps: Vec<Component<'_>> = target_file.components().collect();
     let mut common = 0_usize;
@@ -120,9 +120,12 @@ fn relative_path_between(from_dir: &Path, target_file: &Path) -> PathBuf {
     {
         common += 1;
     }
-    if common == 0 {
-        return target_file.to_path_buf();
-    }
+    ensure!(
+        common > 0,
+        "cannot construct portable relative path from '{}' to '{}'",
+        from_dir.display(),
+        target_file.display()
+    );
     let mut rel = PathBuf::new();
     for _ in common..from_comps.len() {
         rel.push("..");
@@ -130,7 +133,12 @@ fn relative_path_between(from_dir: &Path, target_file: &Path) -> PathBuf {
     for comp in &target_comps[common..] {
         rel.push(comp.as_os_str());
     }
-    rel
+    ensure!(
+        !rel.is_absolute(),
+        "computed relative tape path '{}' must not be absolute",
+        rel.display()
+    );
+    Ok(rel)
 }
 
 fn write_artifact_bytes(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
@@ -198,6 +206,11 @@ pub fn verify_frozen_prereg_receipt_digest(receipt: &FrozenPreregistrationReceip
     ensure!(
         receipt.requires_explicit_operator_review,
         "frozen prereg receipt must permanently set requires_explicit_operator_review=true"
+    );
+    ensure!(
+        !receipt.cohort_label.trim().is_empty()
+            && receipt.cohort_label == receipt.cohort_label.trim(),
+        "frozen prereg receipt cohort_label must be non-empty and trimmed"
     );
     validate_unsealed_identifier("freeze.cohort_label", &receipt.cohort_label)?;
     ensure!(
@@ -364,7 +377,11 @@ pub fn freeze_stress_spec_to_dir(
         let w_label = w.window_label.trim();
         let calib_label = format!("{trimmed_cohort}_{w_label}");
         let eval_mp = resolve_manifest_path(spec_dir, &w.manifest_path);
-        let (em, _) = load_manifest_and_configs(&calib_label, &eval_mp)?;
+        let (em, _) = preguard_and_load_manifest_and_configs(
+            &calib_label,
+            &eval_mp,
+            &format!("window[{w_label}]"),
+        )?;
         reconcile_evaluator_sha256(
             &format!("window[{w_label}].manifest.evaluator_sha256"),
             &mut unified_eval_sha,
@@ -374,7 +391,11 @@ pub fn freeze_stress_spec_to_dir(
             && let Some(raw_cp) = &w.calibration_manifest_path
         {
             let cp = resolve_manifest_path(spec_dir, raw_cp);
-            let (pm, _) = load_manifest_and_configs(&calib_label, &cp)?;
+            let (pm, _) = preguard_and_load_manifest_and_configs(
+                &calib_label,
+                &cp,
+                &format!("window[{w_label}].prior"),
+            )?;
             reconcile_evaluator_sha256(
                 &format!("window[{w_label}].calibration_manifest.evaluator_sha256"),
                 &mut unified_eval_sha,
@@ -449,7 +470,11 @@ pub fn freeze_stress_spec_to_dir(
         if let Some(cached) = frozen_manifests.get(&src_canon) {
             return Ok(cached.clone());
         }
-        let (mut manifest, _) = load_manifest_and_configs(calib_label, src_manifest_path)?;
+        let (mut manifest, _) = preguard_and_load_manifest_and_configs(
+            calib_label,
+            src_manifest_path,
+            "freeze_source",
+        )?;
         if manifest.evaluator_sha256.is_some() {
             manifest.evaluator_sha256 = final_eval_sha.clone();
         }
@@ -500,7 +525,7 @@ pub fn freeze_stress_spec_to_dir(
                 pinned_tapes.insert(tape_canon.clone(), t_sha.clone());
                 t_sha
             };
-            let rel_tape = relative_path_between(&manifests_dir_canon, &tape_canon);
+            let rel_tape = relative_path_between(&manifests_dir_canon, &tape_canon)?;
             let resolved_back = fs::canonicalize(manifests_dir_canon.join(&rel_tape))
                 .with_context(|| format!("verify relative tape path '{}'", rel_tape.display()))?;
             ensure!(
@@ -551,10 +576,9 @@ pub fn freeze_stress_spec_to_dir(
     }
 
     frozen_spec.evaluator_sha256 = final_eval_sha.clone();
-    if frozen_spec.walkforward.evaluator_sha256.is_some() {
-        frozen_spec.walkforward.evaluator_sha256 = final_eval_sha.clone();
-    }
+    frozen_spec.walkforward.evaluator_sha256 = final_eval_sha.clone();
     frozen_spec.min_m_cum_trials = final_min_trials;
+    frozen_spec.walkforward.min_m_cum_trials = final_min_trials;
     frozen_spec.validate()?;
 
     let frozen_spec_path = out_dir.join(FROZEN_SPEC_FILENAME);

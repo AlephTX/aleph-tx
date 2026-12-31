@@ -27,7 +27,10 @@ use super::*;
 pub use cli::run_portfolio_lint_spec_cli_args;
 use sha2::{Digest, Sha256};
 pub use verify::verify_spec_lint_digest;
-pub(super) use verify::{evaluate_lint_blocking_reasons, validate_canonical_lower_sha256};
+pub(super) use verify::{
+    evaluate_lint_blocking_reasons, normalized_lint_report_for_live_compare,
+    validate_canonical_lower_sha256,
+};
 
 /// Schema version tag embedded in every serialized [`StressSpecLintReport`].
 pub const STRESS_SPEC_LINT_SCHEMA_VERSION: &str = "alephtx_stress_spec_lint_v1";
@@ -233,6 +236,41 @@ pub(super) fn check_regular_non_symlink_input(
     Ok(canon)
 }
 
+pub(super) fn preguard_and_load_manifest_and_configs(
+    calib_label: &str,
+    manifest_path: &Path,
+    role_prefix: &str,
+) -> Result<(PortfolioReplayManifest, Vec<BasisReplayConfig>)> {
+    let _ = check_regular_non_symlink_input(
+        manifest_path,
+        &format!("{role_prefix}.manifest_path"),
+        Some(MAX_DOSSIER_JSON_BYTES),
+    )?;
+    let raw = fs::read_to_string(manifest_path)
+        .with_context(|| format!("read {role_prefix} manifest '{}'", manifest_path.display()))?;
+    let parsed: PortfolioReplayManifest = serde_json::from_str(&raw)
+        .with_context(|| format!("parse {role_prefix} manifest '{}'", manifest_path.display()))?;
+    parsed.validate()?;
+    let m_dir = manifest_path.parent();
+    for (e_idx, entry) in parsed.entries.iter().enumerate() {
+        let sym = entry.symbol.trim();
+        validate_unsealed_identifier("manifest symbol", sym)?;
+        let cfg_p = resolve_manifest_path(m_dir, &entry.config_path);
+        let tape_p = resolve_manifest_path(m_dir, &entry.tape_path);
+        let _ = check_regular_non_symlink_input(
+            &cfg_p,
+            &format!("{role_prefix}.entry[{e_idx}:{sym}].config_path"),
+            Some(MAX_DOSSIER_JSON_BYTES),
+        )?;
+        let _ = check_regular_non_symlink_input(
+            &tape_p,
+            &format!("{role_prefix}.entry[{e_idx}:{sym}].tape_path"),
+            None,
+        )?;
+    }
+    load_manifest_and_configs(calib_label, manifest_path)
+}
+
 pub(super) fn reconcile_evaluator_sha256(
     label: &str,
     current: &mut Option<String>,
@@ -357,8 +395,11 @@ pub fn lint_stress_spec_file(
             sha256: m_sha.clone(),
         });
 
-        let (eval_manifest, eval_configs) =
-            load_manifest_and_configs(&calib_label, &eval_manifest_path)?;
+        let (eval_manifest, eval_configs) = preguard_and_load_manifest_and_configs(
+            &calib_label,
+            &eval_manifest_path,
+            &format!("window[{w_label}]"),
+        )?;
         reconcile_evaluator_sha256(
             &format!("window[{w_label}].manifest.evaluator_sha256"),
             &mut consistent_eval_sha,
@@ -495,7 +536,11 @@ pub fn lint_stress_spec_file(
                     byte_len: cp_len,
                     sha256: cp_sha.clone(),
                 });
-                let (prior_manifest, prior_configs) = load_manifest_and_configs(&calib_label, &cp)?;
+                let (prior_manifest, prior_configs) = preguard_and_load_manifest_and_configs(
+                    &calib_label,
+                    &cp,
+                    &format!("window[{w_label}].prior"),
+                )?;
                 reconcile_evaluator_sha256(
                     &format!("window[{w_label}].calibration_manifest.evaluator_sha256"),
                     &mut consistent_eval_sha,

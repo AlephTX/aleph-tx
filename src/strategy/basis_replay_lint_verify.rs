@@ -3,14 +3,27 @@
 
 use super::super::ablation::guard::validate_unsealed_identifier;
 use super::super::dossier::compute_inputs_bundle_sha256;
+use super::super::promotion::WalkForwardPromotionPolicy;
 use super::super::stability::sanitize_md_cell;
 use super::super::walkforward::WalkForwardCalibrationMode;
 use super::{
     STRESS_SPEC_LINT_SCHEMA_VERSION, StressSpecLintReport, compute_canonical_spec_lint_sha256,
 };
 use anyhow::{Result, ensure};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+
+/// Return a normalized copy of [`StressSpecLintReport`] clearing only binary-check metadata and
+/// `spec_lint_sha256`, for complete live-vs-saved report equality checks (`P1-1`).
+pub(in super::super) fn normalized_lint_report_for_live_compare(
+    report: &StressSpecLintReport,
+) -> StressSpecLintReport {
+    let mut norm = report.clone();
+    norm.verified_evaluator_binary_sha256 = None;
+    norm.evaluator_binary_verified = false;
+    norm.spec_lint_sha256.clear();
+    norm
+}
 
 pub(in super::super) fn validate_canonical_lower_sha256(field: &str, value: &str) -> Result<()> {
     ensure!(
@@ -162,8 +175,16 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
         "stress spec lint report must permanently set requires_explicit_operator_review=true"
     );
     report.policy.validate()?;
+    ensure!(
+        !report.cohort_label.trim().is_empty() && report.cohort_label == report.cohort_label.trim(),
+        "lint cohort_label must be non-empty and trimmed"
+    );
     validate_unsealed_identifier("lint.cohort_label", &report.cohort_label)?;
     if let Some(arm) = &report.target_arm {
+        ensure!(
+            !arm.trim().is_empty() && arm == arm.trim(),
+            "lint target_arm must be non-empty and trimmed when present"
+        );
         validate_unsealed_identifier("lint.target_arm", arm)?;
     }
 
@@ -213,6 +234,12 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
         report.max_extra_fee_bps.is_finite() && report.max_extra_fee_bps >= 0.0,
         "lint max_extra_fee_bps must be finite and >= 0"
     );
+    if !report.baseline_is_zero_stress {
+        ensure!(
+            report.max_extra_fee_bps > 0.0 || report.max_total_delay_ms > 0,
+            "lint baseline_is_zero_stress=false requires max_extra_fee_bps > 0 or max_total_delay_ms > 0"
+        );
+    }
     if report.fee_only_scenario_count + report.combined_scenario_count > 0 {
         ensure!(
             report.max_extra_fee_bps > 0.0,
@@ -247,12 +274,17 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
         "lint promotion_summary thresholds out of valid range"
     );
     if !ps.explicitly_configured {
+        let def = WalkForwardPromotionPolicy::default();
         ensure!(
-            !ps.has_pbo_gate
+            ps.min_windows == def.min_windows
+                && (ps.min_breakeven_extra_bps - def.min_breakeven_extra_bps).abs() <= 1e-12
+                && ps.max_total_orphans == def.max_total_orphans
+                && (ps.min_dsr_prob - def.min_dsr_prob).abs() <= 1e-12
+                && !ps.has_pbo_gate
                 && !ps.has_window_concentration_gate
                 && !ps.has_symbol_concentration_gate
                 && !ps.has_fdr_or_fwer_gate,
-            "lint promotion_summary claims optional gates while explicitly_configured=false"
+            "lint promotion_summary diverges from default policy while explicitly_configured=false"
         );
     }
     let es = &report.elasticity_summary;
@@ -279,6 +311,10 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
     let mut max_window_trials: Option<u64> = report.top_level_min_m_cum_trials;
 
     for w in &report.window_summaries {
+        ensure!(
+            !w.window_label.trim().is_empty() && w.window_label == w.window_label.trim(),
+            "lint window_label must be non-empty and trimmed"
+        );
         validate_unsealed_identifier("lint.window.window_label", &w.window_label)?;
         ensure!(
             seen_labels.insert(w.window_label.trim().to_ascii_uppercase()),
@@ -292,6 +328,11 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
             w.window_label
         );
         for sym in &w.symbols {
+            ensure!(
+                !sym.trim().is_empty() && sym == sym.trim(),
+                "lint window '{}' symbol must be non-empty and trimmed",
+                w.window_label
+            );
             validate_unsealed_identifier("lint.window.symbol", sym)?;
         }
         ensure!(
@@ -421,6 +462,8 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
             && first.byte_len > 0,
         "lint input_digests[0] must bind stress_spec to spec_sha256"
     );
+    let mut digest_byte_lens: HashMap<&str, u64> =
+        HashMap::with_capacity(report.input_digests.len());
     for d in &report.input_digests {
         validate_canonical_lower_sha256("lint.input_digest.sha256", &d.sha256)?;
         validate_unsealed_identifier("lint.input_digest.logical_ref", &d.logical_ref)?;
@@ -429,7 +472,19 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
             "lint input_digest '{}' has blank role or 0 byte_len",
             d.logical_ref
         );
+        if let Some(&prev_len) = digest_byte_lens.get(d.sha256.as_str()) {
+            ensure!(
+                prev_len == d.byte_len,
+                "lint input_digests share sha256 '{}' with conflicting byte_len ({prev_len} != {})",
+                d.sha256,
+                d.byte_len
+            );
+        } else {
+            digest_byte_lens.insert(d.sha256.as_str(), d.byte_len);
+        }
     }
+    type ManifestSlotShape = (usize, u64, Option<u64>, Vec<(String, String, String)>);
+    let mut manifest_shapes: HashMap<&str, ManifestSlotShape> = HashMap::new();
     let mut cursor = 1_usize;
     for w in &report.window_summaries {
         let wl = w.window_label.trim();
@@ -444,6 +499,7 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
             "lint input_digests[{cursor}] does not bind window '{wl}' manifest_sha256"
         );
         cursor += 1;
+        let mut eval_children = Vec::with_capacity(w.symbol_count);
         for (e_idx, sym) in w.symbols.iter().enumerate() {
             let sym_t = sym.trim();
             let cfg_d = report.input_digests.get(cursor).ok_or_else(|| {
@@ -459,11 +515,32 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
                     && tape_d.logical_ref == format!("window[{wl}].entry[{e_idx}:{sym_t}].tape"),
                 "lint input_digests mismatch for window '{wl}' entry[{e_idx}:{sym_t}]"
             );
+            eval_children.push((
+                sym_t.to_owned(),
+                cfg_d.sha256.clone(),
+                tape_d.sha256.clone(),
+            ));
             cursor += 2;
+        }
+        let eval_shape: ManifestSlotShape = (
+            w.symbol_count,
+            w.drain_end_ms,
+            w.eval_manifest_min_m_cum_trials,
+            eval_children,
+        );
+        if let Some(prev) = manifest_shapes.get(w.manifest_sha256.as_str()) {
+            ensure!(
+                *prev == eval_shape,
+                "lint shared manifest sha256 '{}' has contradicting window metadata/entries",
+                w.manifest_sha256
+            );
+        } else {
+            manifest_shapes.insert(w.manifest_sha256.as_str(), eval_shape);
         }
         if report.calibration_mode == WalkForwardCalibrationMode::PriorWindow {
             let cp_sha = w.calibration_manifest_sha256.as_deref().unwrap_or("");
             let p_syms = w.prior_symbol_count.unwrap_or(0);
+            let p_drain = w.prior_drain_end_ms.unwrap_or(0);
             let cm = report.input_digests.get(cursor).ok_or_else(|| {
                 anyhow::anyhow!(
                     "lint input_digests truncated at window '{wl}' calibration manifest"
@@ -476,6 +553,7 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
                 "lint input_digests[{cursor}] does not bind window '{wl}' calibration_manifest_sha256"
             );
             cursor += 1;
+            let mut prior_children = Vec::with_capacity(p_syms);
             for e_idx in 0..p_syms {
                 let cfg_d = report.input_digests.get(cursor).ok_or_else(|| {
                     anyhow::anyhow!("lint input_digests truncated at window '{wl}' prior config")
@@ -484,16 +562,46 @@ pub fn verify_spec_lint_digest(report: &StressSpecLintReport) -> Result<()> {
                     anyhow::anyhow!("lint input_digests truncated at window '{wl}' prior tape")
                 })?;
                 let prefix = format!("window[{wl}].prior_entry[{e_idx}:");
+                let cfg_sym = cfg_d
+                    .logical_ref
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix("].config"));
+                let tape_sym = tape_d
+                    .logical_ref
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix("].tape"));
+                let (Some(cs), Some(ts)) = (cfg_sym, tape_sym) else {
+                    anyhow::bail!(
+                        "lint input_digests malformed logical_ref for window '{wl}' prior_entry[{e_idx}]"
+                    );
+                };
                 ensure!(
                     cfg_d.role == "calibration_symbol_config"
-                        && cfg_d.logical_ref.starts_with(&prefix)
-                        && cfg_d.logical_ref.ends_with("].config")
                         && tape_d.role == "calibration_symbol_tape"
-                        && tape_d.logical_ref.starts_with(&prefix)
-                        && tape_d.logical_ref.ends_with("].tape"),
-                    "lint input_digests mismatch for window '{wl}' prior_entry[{e_idx}]"
+                        && cs == ts
+                        && !cs.trim().is_empty()
+                        && cs == cs.trim()
+                        && !cs.contains('[')
+                        && !cs.contains(']'),
+                    "lint input_digests symbol mismatch or blank prior_entry[{e_idx}] in window '{wl}'"
                 );
+                validate_unsealed_identifier("lint.prior_entry.symbol", cs)?;
+                prior_children.push((cs.to_owned(), cfg_d.sha256.clone(), tape_d.sha256.clone()));
                 cursor += 2;
+            }
+            let prior_shape: ManifestSlotShape = (
+                p_syms,
+                p_drain,
+                w.prior_manifest_min_m_cum_trials,
+                prior_children,
+            );
+            if let Some(prev) = manifest_shapes.get(cp_sha) {
+                ensure!(
+                    *prev == prior_shape,
+                    "lint shared calibration manifest sha256 '{cp_sha}' contradicts prior slot metadata/entries"
+                );
+            } else {
+                manifest_shapes.insert(cp_sha, prior_shape);
             }
         }
     }
