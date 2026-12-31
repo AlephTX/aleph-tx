@@ -15,6 +15,9 @@ use super::ablation::{
     append_risk_cap_plan_ablation_arms, default_m19_m25_ablation_arms,
     default_m19_m26_ablation_arms, run_ablation_matrix_from_manifest_file,
 };
+use super::promotion::{
+    WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
+};
 use super::risk_calibrator::{
     BasisPortfolioRiskCalibrationConfig, BasisPortfolioRiskCalibrationReport,
     calibrate_basis_portfolio_risk_from_manifest_file,
@@ -71,11 +74,17 @@ pub struct WalkForwardSpec {
     /// Opt-in M26 two-incumbent pair-rotation arm inclusion (default `false`).
     #[serde(default)]
     pub include_pair_rotation: bool,
+    /// Optional statistical promotion gate policy (`Milestone 30A/B`, default `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_policy: Option<WalkForwardPromotionPolicy>,
     pub windows: Vec<WalkForwardWindowSpec>,
 }
 
 impl WalkForwardSpec {
     pub fn validate(&self) -> Result<()> {
+        if let Some(policy) = &self.promotion_policy {
+            policy.validate()?;
+        }
         ensure!(
             !self.windows.is_empty(),
             "walk-forward spec requires at least one window"
@@ -176,6 +185,8 @@ pub struct WalkForwardReport {
     pub window_count: usize,
     pub all_parity_passed: bool,
     pub all_conservation_passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_audit: Option<WalkForwardPromotionAudit>,
     pub arms: Vec<WalkForwardArmAggregate>,
     pub windows: Vec<WalkForwardWindowReport>,
 }
@@ -258,6 +269,9 @@ impl WalkForwardReport {
                     "FAIL"
                 },
             );
+        }
+        if let Some(promo) = &self.promotion_audit {
+            out.push_str(&promo.summary_markdown());
         }
         out
     }
@@ -546,11 +560,14 @@ pub(super) fn aggregate_arms_across_windows(
 }
 
 /// Execute a multi-window chronological causal walk-forward calibration & OOS dual-kernel
-/// ablation study from an unsealed on-disk [`WalkForwardSpec`] JSON file.
-pub fn run_walkforward_from_spec_file(
+/// ablation study from an unsealed on-disk [`WalkForwardSpec`] JSON file, optionally running
+/// the M30 multiple-testing DSR + paired bootstrap promotion audit.
+pub fn run_walkforward_from_spec_file_with_options(
     cohort_label: &str,
     spec_path: &Path,
     include_pair_rotation_override: bool,
+    evaluate_promotion_override: bool,
+    m_cum_trials_env: Option<u64>,
     tol: ParityTolerance,
 ) -> Result<(WalkForwardReport, Option<u64>)> {
     validate_unsealed_identifier("cohort_label", cohort_label)?;
@@ -730,16 +747,44 @@ pub fn run_walkforward_from_spec_file(
         .iter()
         .all(|w| w.ablation.all_conservation_passed);
 
-    Ok((
-        WalkForwardReport {
-            cohort_label: cohort_label.to_owned(),
-            calibration_mode: spec.calibration_mode,
-            window_count: window_reports.len(),
-            all_parity_passed,
-            all_conservation_passed,
-            arms,
-            windows: window_reports,
-        },
-        max_min_m_cum_trials,
-    ))
+    let mut report = WalkForwardReport {
+        cohort_label: cohort_label.to_owned(),
+        calibration_mode: spec.calibration_mode,
+        window_count: window_reports.len(),
+        all_parity_passed,
+        all_conservation_passed,
+        promotion_audit: None,
+        arms,
+        windows: window_reports,
+    };
+    let effective_trials = effective_mcum_trials(m_cum_trials_env, max_min_m_cum_trials);
+    if let Some(policy) = spec
+        .promotion_policy
+        .or_else(|| evaluate_promotion_override.then(WalkForwardPromotionPolicy::default))
+    {
+        report.promotion_audit = Some(evaluate_walkforward_promotion(
+            &report,
+            effective_trials,
+            &policy,
+        )?);
+    }
+
+    Ok((report, max_min_m_cum_trials))
+}
+
+/// Convenience wrapper preserving the 4-argument walk-forward entry point.
+pub fn run_walkforward_from_spec_file(
+    cohort_label: &str,
+    spec_path: &Path,
+    include_pair_rotation_override: bool,
+    tol: ParityTolerance,
+) -> Result<(WalkForwardReport, Option<u64>)> {
+    run_walkforward_from_spec_file_with_options(
+        cohort_label,
+        spec_path,
+        include_pair_rotation_override,
+        false,
+        None,
+        tol,
+    )
 }

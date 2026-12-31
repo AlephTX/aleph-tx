@@ -213,6 +213,7 @@ fn m29_a_warmup_self_multi_window_walkforward_cli_binding_and_stitched_drawdown(
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![
             WalkForwardWindowSpec {
                 window_label: "W34".into(),
@@ -365,6 +366,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: false,
         include_pair_rotation: true,
+        promotion_policy: None,
         windows: vec![WalkForwardWindowSpec {
             window_label: "W35".into(),
             manifest_path: m35.clone(),
@@ -395,6 +397,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![WalkForwardWindowSpec {
             window_label: "W34".into(),
             manifest_path: m34.clone(),
@@ -419,6 +422,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![
             WalkForwardWindowSpec {
                 window_label: "W35".into(),
@@ -455,6 +459,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![WalkForwardWindowSpec {
             window_label: "W35".into(),
             manifest_path: m35.clone(),
@@ -468,6 +473,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![WalkForwardWindowSpec {
             window_label: "W35".into(),
             manifest_path: m35,
@@ -607,6 +613,7 @@ fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![WalkForwardWindowSpec {
             window_label: "W35".into(),
             manifest_path: m35.clone(),
@@ -668,6 +675,7 @@ fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
         include_pair_rotation: false,
+        promotion_policy: None,
         windows: vec![
             WalkForwardWindowSpec {
                 window_label: "W34".into(),

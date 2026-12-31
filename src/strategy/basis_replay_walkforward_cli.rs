@@ -7,9 +7,9 @@ use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
 use super::super::*;
-use super::run_walkforward_from_spec_file;
+use super::run_walkforward_from_spec_file_with_options;
 
-const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] <WALKFORWARD_SPEC>";
+const WALKFORWARD_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion] <WALKFORWARD_SPEC>";
 
 #[derive(Debug, Clone)]
 struct WalkForwardCliArgs {
@@ -19,6 +19,7 @@ struct WalkForwardCliArgs {
     json_out: Option<PathBuf>,
     strict_parity: bool,
     include_pair_rotation: bool,
+    evaluate_promotion: bool,
 }
 
 fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
@@ -28,6 +29,7 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
     let mut json_out: Option<PathBuf> = None;
     let mut strict_parity = false;
     let mut include_pair_rotation = false;
+    let mut evaluate_promotion = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -81,6 +83,9 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
         } else if arg == "--include-pair-rotation" {
             include_pair_rotation = true;
             idx += 1;
+        } else if arg == "--evaluate-promotion" {
+            evaluate_promotion = true;
+            idx += 1;
         } else if arg.starts_with('-') {
             anyhow::bail!(
                 "unknown basis-portfolio-walkforward flag '{arg}'; {WALKFORWARD_CLI_USAGE}"
@@ -105,12 +110,13 @@ fn parse_walkforward_cli_args(args: &[String]) -> Result<WalkForwardCliArgs> {
         json_out,
         strict_parity,
         include_pair_rotation,
+        evaluate_promotion,
     })
 }
 
 /// Execute `cross_venue basis-portfolio-walkforward --cohort <LABEL> [--markdown-out <PATH>]
-/// [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] <WALKFORWARD_SPEC>` and
-/// attach `ALEPH_MCUM_TRIALS`.
+/// [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--evaluate-promotion]
+/// <WALKFORWARD_SPEC>` and attach `ALEPH_MCUM_TRIALS`.
 pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json::Value> {
     let parsed = parse_walkforward_cli_args(args)?;
     validate_unsealed_identifier("cohort_label", &parsed.cohort)?;
@@ -122,10 +128,13 @@ pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json:
         validate_unsealed_path("json_out", js)?;
     }
 
-    let (report, max_min_trials) = run_walkforward_from_spec_file(
+    let env_trials = read_mcum_trials_env();
+    let (report, max_min_trials) = run_walkforward_from_spec_file_with_options(
         &parsed.cohort,
         &parsed.spec,
         parsed.include_pair_rotation,
+        parsed.evaluate_promotion,
+        env_trials,
         ParityTolerance::default(),
     )?;
 
@@ -141,7 +150,7 @@ pub fn run_portfolio_walkforward_cli_args(args: &[String]) -> Result<serde_json:
 
     let out_json = attach_mcum_trials_json(
         serde_json::to_value(&report)?,
-        effective_mcum_trials(read_mcum_trials_env(), max_min_trials),
+        effective_mcum_trials(env_trials, max_min_trials),
     );
     if let Some(js_path) = &parsed.json_out {
         let mut pretty = serde_json::to_string_pretty(&out_json)?;
