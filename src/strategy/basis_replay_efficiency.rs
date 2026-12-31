@@ -17,6 +17,7 @@ const MIN_RATIO_DENOM_EPS: f64 = 1e-12;
 /// Deterministic execution-efficiency, friction-drag, payoff-asymmetry, and capital-utilization
 /// diagnostics for a single ablation arm across chronological walk-forward windows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArmExecutionEfficiencyAudit {
     pub window_count: usize,
     /// Cumulative pre-fee gross edge in USD (`cumulative_terminal_equity_usd + cumulative_fees_usd`).
@@ -174,6 +175,13 @@ pub fn compute_arm_efficiency_audit(
                 w.ablation.arms.len()
             )
         })?;
+        ensure!(
+            w_arm.name == arm.name,
+            "efficiency audit arm name mismatch in '{}' at arm_idx {arm_idx}: window='{}' aggregate='{}'",
+            w.window_label,
+            w_arm.name,
+            arm.name
+        );
         let eq = w_arm.same_kernel.portfolio_terminal_net_equity_delta_usd;
         ensure!(
             eq.is_finite(),
@@ -202,11 +210,21 @@ pub fn compute_arm_efficiency_audit(
         arm.name
     );
     let positive_window_rate = (win_count as f64) / (k as f64);
-    let window_profit_factor = checked_ratio(gross_win, gross_loss);
+    let window_profit_factor = if gross_loss > 0.0 {
+        let r = gross_win / gross_loss;
+        if r.is_finite() { Some(r) } else { None }
+    } else {
+        None
+    };
     let win_loss_payoff_ratio = if win_count > 0 && loss_count > 0 {
         let mean_win = gross_win / (win_count as f64);
         let mean_loss = gross_loss / (loss_count as f64);
-        checked_ratio(mean_win, mean_loss)
+        if mean_loss > 0.0 {
+            let r = mean_win / mean_loss;
+            if r.is_finite() { Some(r) } else { None }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -280,20 +298,45 @@ pub(super) fn evaluate_efficiency_gates(
         }
     }
     if let Some(min_pf) = policy.min_window_profit_factor {
-        if eff.gross_losing_windows_usd <= MIN_RATIO_DENOM_EPS {
+        if !eff.gross_winning_windows_usd.is_finite()
+            || !eff.gross_losing_windows_usd.is_finite()
+            || eff.gross_winning_windows_usd < 0.0
+            || eff.gross_losing_windows_usd < 0.0
+        {
+            holds.push("window_profit_factor_unavailable".to_owned());
+        } else if eff.gross_losing_windows_usd == 0.0 {
             if eff.gross_winning_windows_usd <= MIN_RATIO_DENOM_EPS {
                 holds.push("window_profit_factor_unavailable".to_owned());
             }
         } else {
             match eff.window_profit_factor {
-                None => holds.push("window_profit_factor_unavailable".to_owned()),
-                Some(pf) if !pf.is_finite() || pf < min_pf => {
-                    holds.push(format!(
-                        "window_profit_factor_below_floor({:.3}<{:.3})",
-                        pf, min_pf
-                    ));
+                Some(pf) if pf.is_finite() => {
+                    if pf < min_pf {
+                        holds.push(format!(
+                            "window_profit_factor_below_floor({:.3}<{:.3})",
+                            pf, min_pf
+                        ));
+                    }
                 }
-                Some(_) => {}
+                Some(_) => holds.push("window_profit_factor_unavailable".to_owned()),
+                None => {
+                    let raw = eff.gross_winning_windows_usd / eff.gross_losing_windows_usd;
+                    if raw.is_infinite()
+                        && raw.is_sign_positive()
+                        && eff.gross_winning_windows_usd > MIN_RATIO_DENOM_EPS
+                    {
+                        // Genuine overflow to +inf with strictly positive winning sum passes.
+                    } else if raw.is_finite() {
+                        if raw < min_pf {
+                            holds.push(format!(
+                                "window_profit_factor_below_floor({:.3}<{:.3})",
+                                raw, min_pf
+                            ));
+                        }
+                    } else {
+                        holds.push("window_profit_factor_unavailable".to_owned());
+                    }
+                }
             }
         }
     }
@@ -353,6 +396,111 @@ pub(super) fn efficiency_audits_match(
     }
 }
 
+/// Validate domain, sign, finiteness, and cross-field invariants on a serialized
+/// [`ArmExecutionEfficiencyAudit`] (`Milestone 36 R2`).
+pub(super) fn validate_efficiency_audit_invariants(
+    ef: &ArmExecutionEfficiencyAudit,
+    expected_window_count: usize,
+) -> Result<()> {
+    ensure!(
+        ef.window_count >= 1 && ef.window_count == expected_window_count,
+        "efficiency audit window_count ({}) != expected ({expected_window_count})",
+        ef.window_count
+    );
+    ensure!(
+        ef.gross_edge_before_fees_usd.is_finite()
+            && ef.positive_window_rate.is_finite()
+            && (0.0..=1.0).contains(&ef.positive_window_rate)
+            && ef.gross_winning_windows_usd.is_finite()
+            && ef.gross_winning_windows_usd >= 0.0
+            && ef.gross_losing_windows_usd.is_finite()
+            && ef.gross_losing_windows_usd >= 0.0,
+        "efficiency audit contains non-finite or out-of-range scalar fields"
+    );
+    ensure!(
+        (ef.positive_window_rate == 0.0) == (ef.gross_winning_windows_usd == 0.0),
+        "efficiency audit positive_window_rate inconsistent with gross_winning_windows_usd"
+    );
+    if ef.gross_edge_before_fees_usd <= MIN_RATIO_DENOM_EPS {
+        ensure!(
+            ef.fee_to_gross_edge_ratio.is_none(),
+            "efficiency audit fee_to_gross_edge_ratio must be None when gross_edge_before_fees_usd <= eps"
+        );
+    } else if let Some(r) = ef.fee_to_gross_edge_ratio {
+        ensure!(
+            r.is_finite() && r >= 0.0,
+            "efficiency audit fee_to_gross_edge_ratio ({r}) must be finite and >= 0"
+        );
+    }
+    ensure!(
+        ef.net_edge_bps.is_none_or(f64::is_finite)
+            && ef.gross_edge_bps.is_none_or(f64::is_finite)
+            && ef.fee_drag_bps.is_none_or(f64::is_finite)
+            && ef.return_on_peak_capital_pct.is_none_or(f64::is_finite)
+            && ef.stitched_calmar_ratio.is_none_or(f64::is_finite)
+            && ef
+                .capital_turnover_multiple
+                .is_none_or(|v| v.is_finite() && v >= 0.0)
+            && ef
+                .delayed_miss_rate
+                .is_none_or(|r| r.is_finite() && (0.0..=1.0).contains(&r)),
+        "efficiency audit contains invalid optional ratio field"
+    );
+    if ef.gross_losing_windows_usd == 0.0 {
+        ensure!(
+            ef.window_profit_factor.is_none(),
+            "efficiency audit window_profit_factor must be None when gross_losing_windows_usd == 0"
+        );
+    } else {
+        let raw = ef.gross_winning_windows_usd / ef.gross_losing_windows_usd;
+        if raw.is_finite() {
+            ensure!(
+                ef.window_profit_factor
+                    .is_some_and(|pf| pf >= 0.0 && f64_close(pf, raw)),
+                "efficiency audit window_profit_factor inconsistent with win/loss sums"
+            );
+        } else {
+            ensure!(
+                ef.window_profit_factor.is_none(),
+                "efficiency audit window_profit_factor must be None on ratio overflow"
+            );
+        }
+    }
+    if ef.gross_winning_windows_usd == 0.0 || ef.gross_losing_windows_usd == 0.0 {
+        ensure!(
+            ef.win_loss_payoff_ratio.is_none(),
+            "efficiency audit win_loss_payoff_ratio must be None without both winning and losing windows"
+        );
+    } else {
+        ensure!(
+            ef.win_loss_payoff_ratio
+                .is_none_or(|v| v.is_finite() && v > 0.0),
+            "efficiency audit win_loss_payoff_ratio must be finite and > 0"
+        );
+    }
+    Ok(())
+}
+
+/// Format window profit factor consistently across Markdown reports, rendering `"inf"` only for
+/// genuinely zero-loss positive-profit arms (or IEEE overflow to `+inf`).
+pub(super) fn format_profit_factor(ef: &ArmExecutionEfficiencyAudit) -> String {
+    match ef.window_profit_factor {
+        Some(v) if v.is_finite() => format!("{v:.2}"),
+        None if ef.gross_losing_windows_usd == 0.0
+            && ef.gross_winning_windows_usd > MIN_RATIO_DENOM_EPS =>
+        {
+            "inf".to_owned()
+        }
+        None if ef.gross_losing_windows_usd > 0.0
+            && ef.gross_winning_windows_usd > MIN_RATIO_DENOM_EPS
+            && (ef.gross_winning_windows_usd / ef.gross_losing_windows_usd).is_infinite() =>
+        {
+            "inf".to_owned()
+        }
+        _ => "-".to_owned(),
+    }
+}
+
 /// Render a compact sanitized Markdown section summarizing execution efficiency, fee drag,
 /// capital turnover, profit factor, Calmar, and delayed order miss rate across arms.
 pub(super) fn summary_markdown(arms: &[ArmPromotionAudit]) -> String {
@@ -385,11 +533,7 @@ pub(super) fn summary_markdown(arms: &[ArmPromotionAudit]) -> String {
         let turn_s = e
             .capital_turnover_multiple
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}x"));
-        let pf_s = match e.window_profit_factor {
-            Some(v) => format!("{v:.2}"),
-            None if e.gross_winning_windows_usd > MIN_RATIO_DENOM_EPS => "inf".to_owned(),
-            None => "-".to_owned(),
-        };
+        let pf_s = format_profit_factor(e);
         let cal_s = e
             .stitched_calmar_ratio
             .map_or_else(|| "-".to_owned(), |v| format!("{v:+.2}"));

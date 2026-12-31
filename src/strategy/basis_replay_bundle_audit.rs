@@ -6,27 +6,32 @@
 //! trial-budget floor (`--min-trials`), optional strictly read-only tighten-only manifest clamping
 //! preview, and a tamper-evident [`OfflinePromotionBundleAuditReport`] (`live_authorized: false`).
 
-use super::ablation::guard::{validate_unsealed_identifier, write_artifact_file};
+#[path = "basis_replay_bundle_audit_cli.rs"]
+mod cli;
+
+use super::ablation::guard::validate_unsealed_identifier;
 use super::dossier::{
     hex_lower, load_and_verify_dossier_with_options, stabilize_json_value_floats,
     validate_optional_sha256_hex,
 };
-use super::efficiency::ArmExecutionEfficiencyAudit;
+use super::efficiency::{
+    ArmExecutionEfficiencyAudit, format_profit_factor, validate_efficiency_audit_invariants,
+};
 use super::promotion::PromotionVerdict;
 use super::risk_verify::{
     RiskCapDryRunPreview, load_and_verify_risk_cap_patch_file,
-    preview_risk_cap_patch_on_manifest_file, validate_canonical_output_path,
-    verify_patch_against_dossier,
+    preview_risk_cap_patch_on_manifest_file, verify_patch_against_dossier,
 };
-use super::stability::{ArmChronologicalStabilityAudit, sanitize_md_cell};
+use super::stability::{
+    ArmChronologicalStabilityAudit, sanitize_md_cell, validate_stability_audit_invariants,
+};
 use super::*;
+pub use cli::run_portfolio_audit_bundle_cli_args;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
 /// Schema version tag embedded in every serialized [`OfflinePromotionBundleAuditReport`].
 pub const PROMOTION_BUNDLE_AUDIT_SCHEMA_VERSION: &str = "alephtx_promotion_bundle_audit_v1";
-
-const AUDIT_BUNDLE_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-audit-bundle --dossier <DOSSIER_JSON> --risk-patch <PATCH_JSON> [--verify-spec-inputs <STRESS_SPEC>] [--preview-manifest <MANIFEST_JSON>] [--use-conservative-envelope] [--expected-dossier-sha256 <HEX64>] [--expected-inputs-sha256 <HEX64>] [--expected-patch-sha256 <HEX64>] [--min-trials <U64>] [--require-retain] [--json-out <PATH>] [--markdown-out <PATH>]";
 
 /// Tamper-evident, strictly offline readiness audit unifying a verified
 /// [`WalkForwardPromotionDossier`] and its bit-identical [`VerifiedRiskCapPatch`].
@@ -74,7 +79,7 @@ pub struct OfflinePromotionBundleAuditReport {
     pub bundle_audit_sha256: String,
 }
 
-fn compute_canonical_bundle_audit_sha256(
+pub(super) fn compute_canonical_bundle_audit_sha256(
     report: &OfflinePromotionBundleAuditReport,
 ) -> Result<String> {
     let mut canonical = report.clone();
@@ -96,6 +101,116 @@ fn stabilize_bundle_audit_json_roundtrip(
     ensure!(
         reparsed == *report,
         "bundle audit failed deterministic JSON round-trip stabilization"
+    );
+    Ok(())
+}
+
+fn f64_close(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
+}
+
+fn validate_dry_run_preview_invariants(prev: &RiskCapDryRunPreview) -> Result<()> {
+    ensure!(
+        !prev.live_applied,
+        "bundle audit dry_run_preview must keep live_applied=false"
+    );
+    ensure!(
+        prev.manifest_symbol_count >= 1
+            && prev.per_symbol_diffs.len() == prev.manifest_symbol_count
+            && prev.binding_summary.total_symbols == prev.manifest_symbol_count
+            && prev.binding_summary.tightened_notional_symbols <= prev.manifest_symbol_count
+            && prev.binding_summary.tightened_clip_symbols <= prev.manifest_symbol_count
+            && prev
+                .binding_summary
+                .max_single_symbol_tightening_ratio
+                .is_finite()
+            && (0.0..=1.0).contains(&prev.binding_summary.max_single_symbol_tightening_ratio)
+            && prev.binding_summary.static_sum_max_notional_usd.is_finite()
+            && prev.binding_summary.static_sum_max_notional_usd >= 0.0
+            && prev
+                .binding_summary
+                .effective_sum_max_notional_usd
+                .is_finite()
+            && prev.binding_summary.effective_sum_max_notional_usd >= 0.0
+            && prev.binding_summary.effective_sum_max_notional_usd
+                <= prev.binding_summary.static_sum_max_notional_usd + 1e-9,
+        "bundle audit dry_run_preview binding_summary invariants violated"
+    );
+    ensure!(
+        prev.patch_portfolio_cap_usd.is_finite()
+            && prev.patch_portfolio_cap_usd > 0.0
+            && prev.portfolio_cap_usd.is_finite()
+            && prev.portfolio_cap_usd > 0.0,
+        "bundle audit dry_run_preview portfolio cap must be finite and > 0"
+    );
+    match prev.pre_portfolio_max_gross_notional_usd {
+        Some(pre) => {
+            ensure!(
+                pre.is_finite()
+                    && pre > 0.0
+                    && f64_close(
+                        prev.portfolio_cap_usd,
+                        pre.min(prev.patch_portfolio_cap_usd)
+                    ),
+                "bundle audit dry_run_preview violates tighten-only portfolio cap ({pre} -> {})",
+                prev.portfolio_cap_usd
+            );
+        }
+        None => {
+            ensure!(
+                f64_close(prev.portfolio_cap_usd, prev.patch_portfolio_cap_usd),
+                "bundle audit dry_run_preview portfolio_cap_usd does not match patch_portfolio_cap_usd"
+            );
+        }
+    }
+    let mut sum_pre_ntl = 0.0_f64;
+    let mut sum_post_ntl = 0.0_f64;
+    for d in &prev.per_symbol_diffs {
+        ensure!(
+            !d.symbol.trim().is_empty()
+                && !d.venue_pair.trim().is_empty()
+                && !d.matched_cap_key.trim().is_empty(),
+            "bundle audit dry_run_preview contains blank symbol metadata"
+        );
+        validate_unsealed_identifier("dry_run_preview.symbol", &d.symbol)?;
+        validate_unsealed_identifier("dry_run_preview.venue_pair", &d.venue_pair)?;
+        validate_unsealed_identifier("dry_run_preview.matched_cap_key", &d.matched_cap_key)?;
+        for (pre_v, post_v) in [
+            (d.pre_max_notional_usd, d.post_max_notional_usd),
+            (d.pre_max_total_notional_usd, d.post_max_total_notional_usd),
+            (d.pre_clip_usd, d.post_clip_usd),
+            (d.pre_max_order_usd, d.post_max_order_usd),
+        ] {
+            ensure!(
+                pre_v.is_finite()
+                    && pre_v >= 0.0
+                    && post_v.is_finite()
+                    && post_v >= 0.0
+                    && post_v <= pre_v + 1e-9,
+                "bundle audit dry_run_preview violates tighten-only symbol cap for '{}'",
+                d.symbol
+            );
+        }
+        ensure!(
+            d.notional_reduction_pct.is_finite()
+                && (0.0..=100.0).contains(&d.notional_reduction_pct)
+                && d.clip_reduction_pct.is_finite()
+                && (0.0..=100.0).contains(&d.clip_reduction_pct),
+            "bundle audit dry_run_preview reduction percentages out of [0, 100] for '{}'",
+            d.symbol
+        );
+        sum_pre_ntl += d.pre_max_notional_usd.max(d.pre_max_total_notional_usd);
+        sum_post_ntl += d.post_max_notional_usd.max(d.post_max_total_notional_usd);
+    }
+    ensure!(
+        f64_close(
+            sum_pre_ntl,
+            prev.binding_summary.static_sum_max_notional_usd
+        ) && f64_close(
+            sum_post_ntl,
+            prev.binding_summary.effective_sum_max_notional_usd
+        ),
+        "bundle audit dry_run_preview per_symbol_diffs totals diverge from binding_summary"
     );
     Ok(())
 }
@@ -165,7 +280,20 @@ pub fn verify_bundle_audit_digest(report: &OfflinePromotionBundleAuditReport) ->
         report.trials_floor_satisfied == expected_trials_ok,
         "bundle audit trials_floor_satisfied flag is inconsistent with trial counts"
     );
+    if report.joint_verdict == PromotionVerdict::Retain {
+        ensure!(
+            report.baseline_verdict == PromotionVerdict::Retain
+                && report.stress_survived_all
+                && report.all_scenarios_parity_passed
+                && report.all_scenarios_conservation_passed,
+            "bundle audit joint_verdict=RETAIN contradicts baseline/stress/parity/conservation flags"
+        );
+    }
     let expected_status = if report.joint_verdict == PromotionVerdict::Retain
+        && report.baseline_verdict == PromotionVerdict::Retain
+        && report.stress_survived_all
+        && report.all_scenarios_parity_passed
+        && report.all_scenarios_conservation_passed
         && report.symbols_consistent_across_all_windows
         && report.verified_calibrated_arm.is_some()
     {
@@ -178,27 +306,18 @@ pub fn verify_bundle_audit_digest(report: &OfflinePromotionBundleAuditReport) ->
         "bundle audit promotion_status '{}' inconsistent with verdict/calibration fields",
         report.promotion_status
     );
+    ensure!(
+        report.blocking_reasons.iter().all(|r| !r.trim().is_empty()),
+        "bundle audit blocking_reasons cannot contain blank entries"
+    );
     if let Some(prev) = &report.dry_run_preview {
-        ensure!(
-            !prev.live_applied,
-            "bundle audit dry_run_preview must keep live_applied=false"
-        );
+        validate_dry_run_preview_invariants(prev)?;
     }
     if let Some(st) = &report.target_arm_stability {
-        ensure!(
-            st.window_count == report.window_count,
-            "bundle audit target_arm_stability window_count ({}) != report.window_count ({})",
-            st.window_count,
-            report.window_count
-        );
+        validate_stability_audit_invariants(st, report.window_count)?;
     }
     if let Some(ef) = &report.target_arm_efficiency {
-        ensure!(
-            ef.window_count == report.window_count,
-            "bundle audit target_arm_efficiency window_count ({}) != report.window_count ({})",
-            ef.window_count,
-            report.window_count
-        );
+        validate_efficiency_audit_invariants(ef, report.window_count)?;
     }
     let expected_ready = report.joint_verdict == PromotionVerdict::Retain
         && report.baseline_verdict == PromotionVerdict::Retain
@@ -214,6 +333,12 @@ pub fn verify_bundle_audit_digest(report: &OfflinePromotionBundleAuditReport) ->
         report.ready_for_human_signoff == expected_ready,
         "bundle audit ready_for_human_signoff flag is inconsistent with gate fields"
     );
+    if !report.ready_for_human_signoff && report.trials_floor_satisfied {
+        ensure!(
+            !report.blocking_reasons.is_empty(),
+            "bundle audit with ready_for_human_signoff=false must list at least one blocking_reason"
+        );
+    }
     let expected_sha = compute_canonical_bundle_audit_sha256(report)?;
     ensure!(
         report.bundle_audit_sha256 == expected_sha,
@@ -328,9 +453,7 @@ impl OfflinePromotionBundleAuditReport {
             let fee_s = eff
                 .fee_to_gross_edge_ratio
                 .map_or_else(|| "-".to_owned(), |v| format!("{:.1}%", v * 100.0));
-            let pf_s = eff
-                .window_profit_factor
-                .map_or_else(|| "inf/-".to_owned(), |v| format!("{v:.2}"));
+            let pf_s = format_profit_factor(eff);
             let _ = writeln!(
                 out,
                 "\n## Target Arm Efficiency Summary (`Net={net_s} bp`, `Fee/Gross={fee_s}`, `PF={pf_s}`, `WinRate={:.1}%`)",
@@ -495,208 +618,4 @@ pub fn audit_offline_promotion_bundle(
     report.bundle_audit_sha256 = compute_canonical_bundle_audit_sha256(&report)?;
     verify_bundle_audit_digest(&report)?;
     Ok(report)
-}
-
-#[derive(Debug, Clone)]
-struct AuditBundleCliArgs {
-    dossier_json: PathBuf,
-    risk_patch_json: PathBuf,
-    verify_spec_inputs: Option<PathBuf>,
-    preview_manifest: Option<PathBuf>,
-    use_conservative_envelope: bool,
-    expected_dossier_sha256: Option<String>,
-    expected_inputs_sha256: Option<String>,
-    expected_patch_sha256: Option<String>,
-    min_trials: Option<u64>,
-    require_retain: bool,
-    json_out: Option<PathBuf>,
-    markdown_out: Option<PathBuf>,
-}
-
-fn parse_path_flag(
-    slot: &mut Option<PathBuf>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq_prefix = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq_prefix) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a path; {AUDIT_BUNDLE_CLI_USAGE}"))?;
-        ensure!(!raw.trim().is_empty(), "{flag} path cannot be empty");
-        *slot = Some(PathBuf::from(raw));
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_hex_flag(
-    slot: &mut Option<String>,
-    flag: &str,
-    args: &[String],
-    idx: &mut usize,
-) -> Result<bool> {
-    let arg = args[*idx].as_str();
-    let eq_prefix = format!("{flag}=");
-    if let Some(raw) = arg.strip_prefix(&eq_prefix) {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        *slot = Some(raw.to_owned());
-        *idx += 1;
-        return Ok(true);
-    }
-    if arg == flag {
-        ensure!(slot.is_none(), "duplicate {flag} flag");
-        let raw = args
-            .get(*idx + 1)
-            .with_context(|| format!("{flag} requires a hex64 digest; {AUDIT_BUNDLE_CLI_USAGE}"))?;
-        *slot = Some(raw.clone());
-        *idx += 2;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn parse_audit_bundle_cli_args(args: &[String]) -> Result<AuditBundleCliArgs> {
-    let mut dossier_json: Option<PathBuf> = None;
-    let mut risk_patch_json: Option<PathBuf> = None;
-    let mut verify_spec_inputs: Option<PathBuf> = None;
-    let mut preview_manifest: Option<PathBuf> = None;
-    let mut use_conservative_envelope = false;
-    let mut expected_dossier_sha256: Option<String> = None;
-    let mut expected_inputs_sha256: Option<String> = None;
-    let mut expected_patch_sha256: Option<String> = None;
-    let mut min_trials: Option<u64> = None;
-    let mut require_retain = false;
-    let mut json_out: Option<PathBuf> = None;
-    let mut markdown_out: Option<PathBuf> = None;
-    let mut idx = 0;
-
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if parse_path_flag(&mut dossier_json, "--dossier", args, &mut idx)?
-            || parse_path_flag(&mut risk_patch_json, "--risk-patch", args, &mut idx)?
-            || parse_path_flag(
-                &mut verify_spec_inputs,
-                "--verify-spec-inputs",
-                args,
-                &mut idx,
-            )?
-            || parse_path_flag(&mut preview_manifest, "--preview-manifest", args, &mut idx)?
-            || parse_hex_flag(
-                &mut expected_dossier_sha256,
-                "--expected-dossier-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut expected_inputs_sha256,
-                "--expected-inputs-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_hex_flag(
-                &mut expected_patch_sha256,
-                "--expected-patch-sha256",
-                args,
-                &mut idx,
-            )?
-            || parse_path_flag(&mut json_out, "--json-out", args, &mut idx)?
-            || parse_path_flag(&mut markdown_out, "--markdown-out", args, &mut idx)?
-        {
-            continue;
-        }
-        if let Some(raw) = arg.strip_prefix("--min-trials=") {
-            ensure!(min_trials.is_none(), "duplicate --min-trials flag");
-            min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 1;
-        } else if arg == "--min-trials" {
-            ensure!(min_trials.is_none(), "duplicate --min-trials flag");
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--min-trials requires an integer; {AUDIT_BUNDLE_CLI_USAGE}")
-            })?;
-            min_trials = Some(
-                raw.parse::<u64>()
-                    .with_context(|| format!("invalid --min-trials '{raw}'"))?,
-            );
-            idx += 2;
-        } else if arg == "--use-conservative-envelope" {
-            use_conservative_envelope = true;
-            idx += 1;
-        } else if arg == "--require-retain" {
-            require_retain = true;
-            idx += 1;
-        } else {
-            anyhow::bail!(
-                "unexpected basis-portfolio-audit-bundle argument '{arg}'; {AUDIT_BUNDLE_CLI_USAGE}"
-            );
-        }
-    }
-
-    let dossier_json =
-        dossier_json.with_context(|| format!("missing --dossier; {AUDIT_BUNDLE_CLI_USAGE}"))?;
-    let risk_patch_json = risk_patch_json
-        .with_context(|| format!("missing --risk-patch; {AUDIT_BUNDLE_CLI_USAGE}"))?;
-    Ok(AuditBundleCliArgs {
-        dossier_json,
-        risk_patch_json,
-        verify_spec_inputs,
-        preview_manifest,
-        use_conservative_envelope,
-        expected_dossier_sha256,
-        expected_inputs_sha256,
-        expected_patch_sha256,
-        min_trials,
-        require_retain,
-        json_out,
-        markdown_out,
-    })
-}
-
-/// Execute `cross_venue basis-portfolio-audit-bundle --dossier <DOSSIER_JSON> --risk-patch
-/// <PATCH_JSON> [...]` (`Milestone 36B`).
-pub fn run_portfolio_audit_bundle_cli_args(args: &[String]) -> Result<serde_json::Value> {
-    let parsed = parse_audit_bundle_cli_args(args)?;
-    if let Some(js) = &parsed.json_out {
-        validate_canonical_output_path("json_out", js)?;
-    }
-    if let Some(md) = &parsed.markdown_out {
-        validate_canonical_output_path("markdown_out", md)?;
-    }
-
-    let report = audit_offline_promotion_bundle(&BundleAuditOptions {
-        dossier_json: &parsed.dossier_json,
-        risk_patch_json: &parsed.risk_patch_json,
-        verify_spec_inputs: parsed.verify_spec_inputs.as_deref(),
-        preview_manifest: parsed.preview_manifest.as_deref(),
-        use_conservative_envelope: parsed.use_conservative_envelope,
-        expected_dossier_sha256: parsed.expected_dossier_sha256.as_deref(),
-        expected_inputs_sha256: parsed.expected_inputs_sha256.as_deref(),
-        expected_patch_sha256: parsed.expected_patch_sha256.as_deref(),
-        min_trials: parsed.min_trials,
-        require_retain: parsed.require_retain,
-    })?;
-
-    if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&report)?;
-        pretty.push('\n');
-        write_artifact_file(js_path, &pretty, "json_out")?;
-    }
-    if let Some(md_path) = &parsed.markdown_out {
-        write_artifact_file(md_path, &report.summary_markdown(), "markdown_out")?;
-    }
-    Ok(serde_json::to_value(&report)?)
 }

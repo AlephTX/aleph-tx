@@ -16,6 +16,7 @@ const MIN_EARLY_MEAN_RATIO_DENOM: f64 = 1e-12;
 
 /// Chronological stability and alpha-decay diagnostics for one walk-forward ablation arm.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArmChronologicalStabilityAudit {
     pub window_count: usize,
     /// Number of windows in each equal-length split half (`window_count / 2`).
@@ -272,6 +273,54 @@ pub(super) fn stability_audits_match(
         }
         _ => false,
     }
+}
+
+/// Validate domain, finiteness, and streak bounds on a serialized
+/// [`ArmChronologicalStabilityAudit`] (`Milestone 36 R2`).
+pub(super) fn validate_stability_audit_invariants(
+    st: &ArmChronologicalStabilityAudit,
+    expected_window_count: usize,
+) -> Result<()> {
+    ensure!(
+        st.window_count >= 1 && st.window_count == expected_window_count,
+        "stability audit window_count ({}) != expected ({expected_window_count})",
+        st.window_count
+    );
+    ensure!(
+        st.half_window_count == st.window_count / 2,
+        "stability audit half_window_count ({}) != window_count / 2 ({})",
+        st.half_window_count,
+        st.window_count / 2
+    );
+    ensure!(
+        st.early_half_equity_usd.is_finite()
+            && st.late_half_equity_usd.is_finite()
+            && st.early_half_mean_usd.is_none_or(f64::is_finite)
+            && st.late_half_mean_usd.is_none_or(f64::is_finite)
+            && st.late_to_early_mean_ratio.is_none_or(f64::is_finite)
+            && st.ols_window_slope_usd.is_none_or(f64::is_finite)
+            && st.ols_slope_t_stat.is_none_or(f64::is_finite)
+            && st.ending_underwater_usd.is_finite()
+            && st.ending_underwater_usd >= 0.0,
+        "stability audit contains non-finite or negative underwater fields"
+    );
+    if st.half_window_count == 0 {
+        ensure!(
+            st.early_half_mean_usd.is_none()
+                && st.late_half_mean_usd.is_none()
+                && st.late_to_early_mean_ratio.is_none(),
+            "stability audit half means must be None when half_window_count == 0"
+        );
+    }
+    ensure!(
+        st.max_consecutive_losing_windows <= st.window_count
+            && st.trailing_losing_windows <= st.max_consecutive_losing_windows,
+        "stability audit losing streak bounds invalid (trailing={}, max_consec={}, windows={})",
+        st.trailing_losing_windows,
+        st.max_consecutive_losing_windows,
+        st.window_count
+    );
+    Ok(())
 }
 
 pub(super) fn sanitize_md_cell(s: &str) -> String {

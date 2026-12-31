@@ -37,6 +37,7 @@ pub enum RiskCapPreviewMode {
 
 /// Per-symbol read-only before/after clamping diff emitted by [`preview_risk_cap_patch_on_manifest_file`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SymbolRiskCapDiff {
     pub symbol: String,
     pub venue_pair: String,
@@ -55,6 +56,7 @@ pub struct SymbolRiskCapDiff {
 
 /// Strictly read-only in-memory dry-run clamping preview (`live_applied` is always `false`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskCapDryRunPreview {
     pub mode: RiskCapPreviewMode,
     /// Permanently `false` (strictly offline read-only preview; never mutates configs or deploys).

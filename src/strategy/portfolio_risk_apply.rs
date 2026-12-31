@@ -147,6 +147,7 @@ pub(crate) fn clamp_basis_core_caps(
 /// Audit summary of how strongly a resolved `risk_cap_plan` tightened static per-symbol caps
 /// (`Milestone 29B`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskCapBindingSummary {
     pub total_symbols: usize,
     pub tightened_notional_symbols: usize,
