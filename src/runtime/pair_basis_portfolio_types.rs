@@ -395,6 +395,7 @@ impl RotationStepCtx<'_> {
         {
             if !rotation_state.is_second_leg_still_needed(
                 leg_b,
+                rot_plan.as_ref().and_then(|p| p.release_hurdle),
                 coords,
                 self.telemetry,
                 self.daily_loss,

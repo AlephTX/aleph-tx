@@ -72,6 +72,9 @@ pub fn default_m19_m25_ablation_arms(
     imm_on.enabled = true;
 
     let mut rot_full = base_rotation;
+    // Pin historical M22–M25 control arms to single-incumbent rotation even when the
+    // caller's base manifest opts into M26 two-incumbent rotation.
+    rot_full.max_incumbents_per_rotation = 1;
     rot_full.enabled = true;
     rot_full.allow_partial_tranche = false;
     rot_full.allow_downsized_challenger = false;

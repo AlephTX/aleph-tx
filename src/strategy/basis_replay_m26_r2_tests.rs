@@ -337,3 +337,203 @@ fn m26_r2_p2_1_ablation_cli_rejects_dangling_leaf_symlink_into_sealed_holdout() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn m26_r3_replay_second_leg_revalidation_enforces_pair_release_hurdle() {
+    let win = ReplayWindowSpec {
+        warmup_start_ms: 1_000,
+        eval_start_ms: 1_000,
+        eval_end_ms: 30_000,
+        drain_end_ms: 35_000,
+    };
+    let mut cfg_a = seq_cfg(win, 100.0, 150.0, 10.0, 0, 0);
+    cfg_a.core.exit_bp = 4.0;
+    let mut cfg_b = seq_cfg(win, 100.0, 150.0, 10.0, 0, 0);
+    cfg_b.core.exit_bp = 4.0;
+    let mut cfg_c = seq_cfg(win, 150.0, 200.0, 140.0, 0, 0);
+    cfg_c.core.exit_bp = 2.0;
+    cfg_c.constraints.primary_step_size = dec("0.1");
+    cfg_c.constraints.hedge_step_size = dec("0.1");
+    cfg_c.constraints.primary_min_order_size = dec("1.5");
+    cfg_c.constraints.hedge_min_order_size = dec("1.5");
+    cfg_c.constraints.primary_min_order_notional_usd = 140.0;
+    cfg_c.constraints.hedge_min_order_notional_usd = 140.0;
+
+    let configs = vec![cfg_a, cfg_b, cfg_c];
+    let manifest = PortfolioReplayManifest {
+        portfolio_max_gross_notional_usd: Some(400.0),
+        flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+        cap_rotation: CapRotationConfig {
+            enabled: true,
+            min_hold_dwell_ms: 5_000,
+            min_net_rotation_gain_bps: 10.0,
+            exit_edge_floor_bps: -10.0,
+            cooldown_ms: 30_000,
+            force_ioc: true,
+            max_incumbents_per_rotation: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut sessions: Vec<ReplaySession<'_>> = configs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ReplaySession::new(c, None, i).unwrap())
+        .collect();
+
+    // Open balanced $100 positions on A (slot 0) and B (slot 1) at t = 2_000.
+    let open_frame = mk_frame(
+        2_000,
+        ("99.78", "10"),
+        ("99.80", "10"),
+        ("99.98", "10"),
+        ("100.00", "10"),
+    );
+    for s in &mut sessions[..2] {
+        use crate::strategy::basis_replay::portfolio::PortfolioKernel;
+        s.advance(&open_frame, &|_| PortfolioEntryGateDecision::Allow)
+            .unwrap();
+        assert!(
+            s.current_gross_notional_usd() > 190.0,
+            "incumbent must be open"
+        );
+    }
+
+    let t_rot = 8_000;
+    let b_inc_p = book(t_rot, ("100.00", "10"), ("100.02", "10"));
+    let b_inc_h = book(t_rot, ("99.98", "10"), ("100.00", "10"));
+    let b_c_strong_p = book(t_rot, ("99.74", "10"), ("99.76", "10"));
+    let b_c_strong_h = book(t_rot, ("99.98", "10"), ("100.00", "10"));
+    let b_c_weak_p = book(t_rot, ("99.74", "10"), ("99.76", "10"));
+    let b_c_weak_h = book(t_rot, ("99.88", "10"), ("99.90", "10"));
+
+    let reentry = [0_u64; 3];
+    let off_hours = [false; 3];
+    let imrs = [0.10; 3];
+    let regimes = [Some(SessionRegime::UsRth); 3];
+    let declined = [None; 3];
+    let fx = [None; 3];
+    let funding = [None; 3];
+    let lease = [true; 3];
+    let oracle = [None; 3];
+
+    let obs_strong = vec![
+        Some((b_inc_p.clone(), b_inc_h.clone())),
+        Some((b_inc_p.clone(), b_inc_h.clone())),
+        Some((b_c_strong_p, b_c_strong_h)),
+    ];
+    let gross_full = vec![
+        sessions[0].current_gross_notional_usd(),
+        sessions[1].current_gross_notional_usd(),
+        0.0,
+    ];
+    let inp_plan = rotation::ReplayRotationInputs {
+        manifest: &manifest,
+        configs: &configs,
+        batch_ms: t_rot,
+        last_rotation_ms: None,
+        sym_rotation_reentry_until_ms: &reentry,
+        sym_reserved_gross: &gross_full,
+        sym_off_hours: &off_hours,
+        sym_imrs: &imrs,
+        sym_last_regime: &regimes,
+        observed_books: &obs_strong,
+        sym_last_declined_books: &declined,
+        observed_fx: &fx,
+        observed_funding_clock: &funding,
+        observed_primary_lease_ok: &lease,
+        observed_reference_oracle_px: &oracle,
+        vc_view: None,
+        total_capital_usd: 10_000.0,
+        revalidate_canceling_slot: None,
+    };
+    let mut plan = rotation::select_replay_cap_rotation_plan(inp_plan, &sessions, &[0, 1])
+        .expect("must select 2-incumbent plan at 22 bp challenger edge");
+    assert_eq!(plan.legs.len(), 2);
+    assert!(plan.release_hurdle.is_some());
+
+    // Simulate Leg 1 (slot 0) already executed & freed its $200 gross notional.
+    plan.remove_incumbent(0);
+    plan.first_leg_fired = true;
+    let gross_after_a = vec![0.0, sessions[1].current_gross_notional_usd(), 0.0];
+
+    // (1) Unchanged strong edge (~22 bp) -> Leg 2 MUST stay active.
+    let mut plan_keep = Some(plan.clone());
+    let inp_keep = rotation::ReplayRotationInputs {
+        manifest: &manifest,
+        configs: &configs,
+        batch_ms: t_rot,
+        last_rotation_ms: None,
+        sym_rotation_reentry_until_ms: &reentry,
+        sym_reserved_gross: &gross_after_a,
+        sym_off_hours: &off_hours,
+        sym_imrs: &imrs,
+        sym_last_regime: &regimes,
+        observed_books: &obs_strong,
+        sym_last_declined_books: &declined,
+        observed_fx: &fx,
+        observed_funding_clock: &funding,
+        observed_primary_lease_ok: &lease,
+        observed_reference_oracle_px: &oracle,
+        vc_view: None,
+        total_capital_usd: 10_000.0,
+        revalidate_canceling_slot: None,
+    };
+    rotation::revalidate_symbol_rotation_plan(
+        1,
+        &[1],
+        false,
+        false,
+        inp_keep,
+        &mut sessions,
+        &[],
+        &mut plan_keep,
+    );
+    assert!(
+        plan_keep.is_some(),
+        "unchanged 22 bp challenger edge must keep Leg 2 active"
+    );
+
+    // (2) Decayed still-actionable edge (~12 bp, joint gain ~5 bp < 10 bp hurdle) -> Leg 2 MUST abort!
+    let obs_weak = vec![
+        Some((b_inc_p.clone(), b_inc_h.clone())),
+        Some((b_inc_p, b_inc_h)),
+        Some((b_c_weak_p, b_c_weak_h)),
+    ];
+    let mut plan_abort = Some(plan);
+    let inp_abort = rotation::ReplayRotationInputs {
+        manifest: &manifest,
+        configs: &configs,
+        batch_ms: t_rot,
+        last_rotation_ms: None,
+        sym_rotation_reentry_until_ms: &reentry,
+        sym_reserved_gross: &gross_after_a,
+        sym_off_hours: &off_hours,
+        sym_imrs: &imrs,
+        sym_last_regime: &regimes,
+        observed_books: &obs_weak,
+        sym_last_declined_books: &declined,
+        observed_fx: &fx,
+        observed_funding_clock: &funding,
+        observed_primary_lease_ok: &lease,
+        observed_reference_oracle_px: &oracle,
+        vc_view: None,
+        total_capital_usd: 10_000.0,
+        revalidate_canceling_slot: None,
+    };
+    rotation::revalidate_symbol_rotation_plan(
+        1,
+        &[1],
+        false,
+        false,
+        inp_abort,
+        &mut sessions,
+        &[],
+        &mut plan_abort,
+    );
+    assert!(
+        plan_abort.is_none(),
+        "weakened ~12 bp challenger edge must fail PairReleaseHurdle and abort Leg 2 in Replay"
+    );
+}

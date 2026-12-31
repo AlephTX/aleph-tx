@@ -265,8 +265,12 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         );
     }
 
-    // Case 3: Live 2nd-leg abort when challenger's edge vanishes after leg 1 executes!
-    {
+    // Case 3: Live 2nd-leg abort both when challenger edge vanishes completely AND when
+    // challenger edge decays to still-actionable 12 bp (~5 bp joint gain < 10 bp floor).
+    for (floor, fresh_p, fresh_h) in [
+        (5.0, ("99.99", "100.01"), ("99.99", "100.01")),
+        (10.0, ("99.74", "99.76"), ("99.88", "99.90")),
+    ] {
         let scope = OrderIdentityScope::portfolio("m26_a_live_abort_leg2");
         let clock = StepClock::new(t0);
         let mut cfg_a = mk_cfg("xyz_a", "A", 100.0, 150.0, 10.0, 0, false);
@@ -411,7 +415,7 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
         policy.cap_rotation = CapRotationConfig {
             enabled: true,
             min_hold_dwell_ms: 5_000,
-            min_net_rotation_gain_bps: 5.0,
+            min_net_rotation_gain_bps: floor,
             exit_edge_floor_bps: -10.0,
             cooldown_ms: 30_000,
             force_ioc: true,
@@ -458,8 +462,19 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
             "remaining plan must hold leg 2 with first_leg_fired=true"
         );
 
-        // Challenger C's edge VANISHES while leg 1's RPC was running!
-        set_pair_books(&coords[2], t_rot, ("99.99", "100.01"), ("99.99", "100.01"));
+        // Challenger C's edge weakens/vanishes while leg 1's RPC was running!
+        set_pair_books(&coords[2], t_rot, fresh_p, fresh_h);
+        let released = VirtualSweepOverlay {
+            agg_one_side_usd: -coords[1].open_notional_usd(),
+            ..Default::default()
+        };
+        let mut actionable = |overlay| {
+            rot_state.is_challenger_actionable_now(
+                2, &coords, &tele, &dl, caps, policy, &retry, overlay, t_rot, &mut fx,
+            )
+        };
+        assert!(!actionable(None));
+        assert_eq!(actionable(Some(released)), floor == 10.0);
         dirty = true;
 
         // Step leg 2 (slot 1 = B) -> MUST abort leg 2 and leave B open untouched!
@@ -480,11 +495,11 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
             .unwrap();
         assert!(
             coords[1].has_open_position(),
-            "leg 2 (B) MUST remain open when challenger vanished mid-sweep"
+            "leg 2 (B) MUST remain open when fresh challenger edge cannot fund pair hurdle (floor={floor})"
         );
         assert!(rot_plan.is_none());
 
-        // Step C (vanished -> holds) -> leg 1's capture expires cleanly (`1/0/1`).
+        // Step C -> without both releases (or vanished edge), leg 1's capture expires cleanly (`1/0/1`).
         let out_c = rot_ctx
             .step_slot_with_rotation(
                 2,
@@ -496,7 +511,13 @@ async fn m26_a_live_and_shadow_two_incumbent_split_release_and_second_leg_abort(
                 &clock,
                 None,
                 &mut fx,
-                |_, _| EntryGateDecision::Allow,
+                |_, _| {
+                    if floor == 10.0 {
+                        EntryGateDecision::Block("portfolio_notional_cap")
+                    } else {
+                        EntryGateDecision::Allow
+                    }
+                },
             )
             .await
             .unwrap();

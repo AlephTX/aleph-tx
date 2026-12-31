@@ -363,6 +363,7 @@ impl PortfolioRotationState {
     pub(in crate::runtime::pair_basis_portfolio) fn is_second_leg_still_needed<P, H, F>(
         &self,
         leg_b: RotationDecision,
+        hurdle: Option<crate::strategy::basis_rotation::PairReleaseHurdle>,
         coords: &[PairBasisCoordinator<P, H>],
         telemetry: &PortfolioTelemetry,
         daily_loss: &DailyLossGuard,
@@ -492,5 +493,11 @@ impl PortfolioRotationState {
             && score.net_edge_bp > 0.0
             && score.executable_notional_usd > cur_rem + 1e-6
             && score.executable_notional_usd + 1e-6 >= min_req_usd
+            && hurdle.is_some_and(|h| {
+                h.admits(
+                    score.executable_notional_usd.min(post_cap),
+                    score.net_edge_bp,
+                )
+            })
     }
 }

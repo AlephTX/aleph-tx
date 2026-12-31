@@ -383,11 +383,42 @@ impl RotationDecision {
     }
 }
 
+/// Shared challenger credit hurdle for a two-incumbent split-release plan (`Milestone 26A`).
+/// Retained on [`RotationPlan`] after the first leg is popped so pre-Leg-2 revalidation
+/// never dispatches Leg 2 if the challenger's fresh `(executable_notional_usd, net_edge_bp)`
+/// decays below the simultaneous worst-case slippage hurdle already allocated to both legs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PairReleaseHurdle {
+    pub(super) joint_notional_usd: f64,
+    pub(super) min_challenger_credit_bps: f64,
+    pub(super) exit_floor_bps: f64,
+}
+
+impl PairReleaseHurdle {
+    #[must_use]
+    pub(crate) fn admits(self, executable_usd: f64, net_bps: f64) -> bool {
+        if !executable_usd.is_finite()
+            || executable_usd <= 0.0
+            || !net_bps.is_finite()
+            || !self.joint_notional_usd.is_finite()
+            || self.joint_notional_usd <= 0.0
+            || !self.min_challenger_credit_bps.is_finite()
+            || !self.exit_floor_bps.is_finite()
+        {
+            return false;
+        }
+        let round_trip = net_bps + self.exit_floor_bps;
+        let credit = round_trip * (executable_usd / self.joint_notional_usd).min(1.0);
+        round_trip > 0.0 && credit.is_finite() && credit + 1e-9 >= self.min_challenger_credit_bps
+    }
+}
+
 /// Selected single- or bounded two-incumbent rotation plan targeting one challenger
 /// (`Milestone 22A + Milestone 26A`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RotationPlan {
     pub(crate) legs: Vec<RotationDecision>,
+    pub(crate) release_hurdle: Option<PairReleaseHurdle>,
     pub(crate) joint_net_rotation_gain_bps: f64,
     /// True once the first leg of a two-incumbent plan has dispatched/filled in the current tick.
     pub(crate) first_leg_fired: bool,
@@ -399,6 +430,7 @@ impl RotationPlan {
         Self {
             joint_net_rotation_gain_bps: dec.net_rotation_gain_bps,
             legs: vec![dec],
+            release_hurdle: None,
             first_leg_fired: false,
         }
     }

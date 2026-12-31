@@ -329,9 +329,25 @@ where
         expected_exit_bp_floor: exit_floor,
         downsized_challenger,
     };
+    let worst_cost_a =
+        (inc_a.eff_voluntary_exit_bp - target_a).max(0.0) + inc_a.incumbent_carry_bps;
+    let worst_cost_b =
+        (inc_b.eff_voluntary_exit_bp - target_b).max(0.0) + inc_b.incumbent_carry_bps;
+    let worst_joint_cost_bps = (n_a * worst_cost_a + n_b * worst_cost_b) / n_tot;
+    let min_challenger_credit_bps = (worst_joint_cost_bps + cfg.min_net_rotation_gain_bps)
+        .max(joint_cost_bps + cfg.min_net_rotation_gain_bps);
+
     Some((
         RotationPlan {
             legs: vec![leg_a, leg_b],
+            // Both original leg targets already allocate the joint slippage budget up to
+            // `worst_joint_cost_bps`; revalidation before Leg 2 must confirm fresh challenger
+            // credit still covers this simultaneous worst-case hurdle + configured gain floor.
+            release_hurdle: Some(super::PairReleaseHurdle {
+                joint_notional_usd: n_tot,
+                min_challenger_credit_bps,
+                exit_floor_bps: exit_floor,
+            }),
             joint_net_rotation_gain_bps: joint_net_gain_bps,
             first_leg_fired: false,
         },

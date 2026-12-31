@@ -132,6 +132,7 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
     inp: &ReplayRotationInputs<'_>,
     sessions: &[K],
     leg_b: RotationDecision,
+    hurdle: crate::strategy::basis_rotation::PairReleaseHurdle,
     prior_in_flight: &[(usize, f64)],
 ) -> bool {
     let (inc_idx, chal_idx) = (leg_b.incumbent_slot_idx, leg_b.challenger_slot_idx);
@@ -276,9 +277,14 @@ pub(in crate::strategy::basis_replay) fn is_replay_second_leg_still_needed<
         re.net_edge_bp.is_finite()
             && re.net_edge_bp > 0.0
             && re.executable_notional_usd + 1e-6 >= min_req
+            && re.executable_notional_usd > cur_rem + 1e-6
+            && hurdle.admits(re.executable_notional_usd.min(post_rem), re.net_edge_bp)
             && alloc_min_edge.is_none_or(|m| re.net_edge_bp >= m)
     } else {
-        true
+        hurdle.admits(
+            full_score.executable_notional_usd.min(post_rem),
+            full_score.net_edge_bp,
+        )
     }
 }
 
@@ -304,7 +310,19 @@ pub(in crate::strategy::basis_replay) fn revalidate_symbol_rotation_plan<
         .filter(|p| p.first_leg_fired)
         .and_then(|p| p.leg_for_slot(sym_idx));
     if let Some(leg_b) = second_leg {
-        if !is_replay_second_leg_still_needed(&rot_inp, sessions, leg_b, prior_in_flight) {
+        if !batch_rot_plan
+            .as_ref()
+            .and_then(|p| p.release_hurdle)
+            .is_some_and(|hurdle| {
+                is_replay_second_leg_still_needed(
+                    &rot_inp,
+                    sessions,
+                    leg_b,
+                    hurdle,
+                    prior_in_flight,
+                )
+            })
+        {
             *batch_rot_plan = None;
         }
         return None;

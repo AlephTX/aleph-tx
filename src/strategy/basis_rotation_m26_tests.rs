@@ -118,6 +118,36 @@ fn m26_a_single_incumbent_has_strict_priority_and_max_1_disables_pair_fallback()
     .expect("max_incumbents_per_rotation=2 must unlock fragmented $150 challenger");
     assert_eq!(plan2.legs.len(), 2);
     assert!(plan2.is_pair());
+    let hurdle = plan2
+        .release_hurdle
+        .expect("pair plan must retain shared PairReleaseHurdle");
+    assert!(hurdle.admits(150.0, 22.0));
+    assert!(hurdle.admits(150.0, 22.0 - 1e-12));
+    assert!(!hurdle.admits(150.0, 12.0));
+    assert!(!hurdle.admits(75.0, 22.0));
+    assert!(!hurdle.admits(f64::NAN, 22.0));
+    assert!(!hurdle.admits(150.0, f64::INFINITY));
+
+    // When `exit_edge_floor_bps` clamps both targets tightly (`-1.0`), the exact
+    // simultaneous worst-case hurdle (`5.0 + 5.0 = 10.0 bp`) is strictly tighter than
+    // the unclamped original credit (`16.5 bp`), admitting 13.5 bp (`10.125 >= 10.0`)
+    // while still rejecting 13.0 bp (`9.75 < 10.0`).
+    let mut clamped_cfg = pair_cfg();
+    clamped_cfg.exit_edge_floor_bps = -1.0;
+    let clamped_plan = select_cap_rotation_plan(
+        &clamped_cfg,
+        100_000,
+        None,
+        &[inc_a, inc_b],
+        &[true, true],
+        &[chal],
+        cap_unlock,
+        |_, _| None,
+    )
+    .expect("clamped floor pair plan must still qualify");
+    let clamped_hurdle = clamped_plan.release_hurdle.unwrap();
+    assert!(clamped_hurdle.admits(150.0, 13.5));
+    assert!(!clamped_hurdle.admits(150.0, 13.0));
 
     // Exact simultaneous worst-case slippage proof on both legs:
     // If leg 0 slips to `target_0` AND leg 1 slips to `target_1` simultaneously,

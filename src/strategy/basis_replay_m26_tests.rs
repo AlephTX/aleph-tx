@@ -641,5 +641,47 @@ fn m26_b_ten_arm_ablation_extended_parity_and_cli_runner_artifacts_and_sealed_gu
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn m26_a_pair_enabled_manifest_does_not_change_historical_control_arms() {
+    for count in [1, 2] {
+        let base_rot = CapRotationConfig {
+            max_incumbents_per_rotation: count,
+            ..Default::default()
+        };
+        let arms_m25 = crate::strategy::basis_replay::ablation::default_m19_m25_ablation_arms(
+            FundingCarryRankingConfig::default(),
+            ImminentFundingExitConfig::default(),
+            base_rot,
+        );
+        assert_eq!(arms_m25.len(), 9);
+        for arm in &arms_m25 {
+            assert_eq!(
+                arm.cap_rotation.max_incumbents_per_rotation, 1,
+                "m25 control arm {} must stay single-incumbent when base count={count}",
+                arm.name
+            );
+        }
+
+        let arms_m26 = default_m19_m26_ablation_arms(
+            FundingCarryRankingConfig::default(),
+            ImminentFundingExitConfig::default(),
+            base_rot,
+        );
+        assert_eq!(arms_m26.len(), 10);
+        for arm in &arms_m26 {
+            let is_pair = matches!(
+                arm.name.as_str(),
+                "m26a_cap_rotation_pair" | "m19_m26_joint_full_stack"
+            );
+            assert_eq!(
+                arm.cap_rotation.max_incumbents_per_rotation,
+                if is_pair { 2 } else { 1 },
+                "m26 arm {} (base count={count})",
+                arm.name
+            );
+        }
+    }
+}
+
 #[path = "basis_replay_m26_r2_tests.rs"]
 mod r2;
