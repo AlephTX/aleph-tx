@@ -615,3 +615,6 @@ async fn m24_p24b_live_passive_preempt_slippage_and_vanished_challenger_attribut
         }
     }
 }
+
+#[path = "pair_basis_portfolio_m24_r2_tests.rs"]
+mod r2;

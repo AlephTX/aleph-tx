@@ -426,6 +426,38 @@ impl RotationStepCtx<'_> {
             &mut step_rot_plan,
         )
         .await;
+        let settle_ms = clock.now_unix_ms();
+        let preempt_chal_still_actionable = if let Some(chal_idx) =
+            rotation_state.pending_passive_preempt_challenger(idx)
+            && !coords[idx].has_active_passive_exit()
+            && !coords[idx].retried_after_zero_fill_passive_preempt()
+            && matches!(
+                step,
+                Ok(
+                    crate::strategy::pair_basis::PairStepOutcome::PairedExecuted {
+                        kind: "exit",
+                        ..
+                    } | crate::strategy::pair_basis::PairStepOutcome::ShadowSignal {
+                        action_kind: "exit_pair_ioc",
+                        ..
+                    }
+                )
+            ) {
+            rotation_state.is_challenger_actionable_now(
+                chal_idx,
+                coords,
+                self.telemetry,
+                self.daily_loss,
+                self.caps,
+                self.policy,
+                self.slot_retry_after_ms,
+                self.virtual_overlay,
+                settle_ms,
+                fx_provider,
+            )
+        } else {
+            false
+        };
         rotation_state.record_step_rotation_outcome(
             idx,
             step_rot_plan,
@@ -435,7 +467,8 @@ impl RotationStepCtx<'_> {
             before_rot_preempts,
             before_open_ntl,
             before_inv_abs,
-            clock.now_unix_ms(),
+            preempt_chal_still_actionable,
+            settle_ms,
             self.policy.cap_rotation.cooldown_ms,
         );
         step

@@ -637,3 +637,115 @@ fn m24_p24a_downsized_challenger_cosizing_and_p24b_attribution_summary() {
     assert_eq!(sum.pairs[0].incumbent_symbol, "MSFT");
     assert_eq!(sum.pairs[0].challenger_symbol, "AAPL");
 }
+
+#[test]
+fn m24_r2_p1_1_natural_exit_prefix_no_phantom_overshoot_and_fine_step_band_recovery() {
+    let now_ms = 200_000;
+    let mut cfg = enabled_cfg();
+    cfg.allow_partial_tranche = true;
+    cfg.allow_downsized_challenger = true;
+
+    // Counterexample A (Round 8 P1-1):
+    // Incumbent holds 3.0 units ($300, step=0.1, min_u=5, max_u=25), exit_bp=2.0.
+    // Close book: L1 0.5 @ +3.0 bp, L2 0.4 @ -2.0 bp (0.6 VWAP = +2.167 >= 2.0 natural exit!),
+    // L3 10.0 @ -110.0 bp. Challenger wants $150 (min $50) quantized in $50 steps.
+    // Natural exit of 0.6 ($60) ALREADY unlocks $50 quantized challenger => MUST return None!
+    let mut inc_a = inc(0, 300.0, 3.0);
+    inc_a.close_l2_vwap_edge_bp = Some(-77.0);
+    inc_a.partial = Some(RotationIncumbentPartialSpec {
+        close_qty: dec("3.0"),
+        shared_step: dec("0.1"),
+        min_partial_qty: dec("0.5"),
+        min_remaining_qty: dec("0.5"),
+        dust_qty: dec("0.05"),
+    });
+    let chal_a = RotationChallengerCandidate {
+        slot_idx: 1,
+        net_edge_bp: 15.0,
+        expected_exit_bp_floor: 0.0,
+        requested_notional_usd: 150.0,
+        min_executable_notional_usd: 50.0,
+    };
+    let res_a = select_cap_rotation_with_tranches(
+        &cfg,
+        now_ms,
+        None,
+        &[inc_a],
+        &[chal_a],
+        |_, _, f| {
+            let raw = 300.0 * f;
+            let quantized = (raw / 50.0).floor() * 50.0;
+            (quantized >= 50.0).then_some(UnlockedChallengerAllocation {
+                executable_notional_usd: quantized,
+                net_edge_bp: 15.0,
+            })
+        },
+        |_, q| {
+            let qf = q.to_f64().unwrap();
+            let vwap = if qf <= 0.5 {
+                3.0
+            } else if qf <= 0.9 {
+                (0.5 * 3.0 + (qf - 0.5) * (-2.0)) / qf
+            } else {
+                (0.5 * 3.0 + 0.4 * (-2.0) + (qf - 0.9) * (-110.0)) / qf
+            };
+            Some((3.0, vwap))
+        },
+    );
+    assert!(
+        res_a.is_none(),
+        "natural exit of 0.6 already unlocks $50 challenger; Step 2d must NOT overshoot to 0.7: {res_a:?}"
+    );
+
+    // Counterexample B (Round 8 P1-1):
+    // Fine-step market (step=0.001, 3.0 BTC = 3000 units, k_lo=1000, k_hi_cap=2500, span=1500 > 64):
+    // Natural-exit prefix u <= 1810 (VWAP >= 2.0), narrow gain-feasible band u in 1811..=1835
+    // (VWAP = 0.0 -> net_gain = 15 - 2 = 13 >= 5), deeper L3 u >= 1836 (VWAP = -9.0 -> net_gain = 4 < 5,
+    // still clearing -10.0 floor up to 2500!). Must recover u = 1835 cleanly without skipping the band!
+    let mut inc_b = inc(0, 300_000.0, 3.0);
+    inc_b.close_l2_vwap_edge_bp = Some(-20.0);
+    inc_b.partial = Some(RotationIncumbentPartialSpec {
+        close_qty: dec("3.000"),
+        shared_step: dec("0.001"),
+        min_partial_qty: dec("0.500"),
+        min_remaining_qty: dec("0.500"),
+        dust_qty: dec("0.0005"),
+    });
+    let chal_b = RotationChallengerCandidate {
+        slot_idx: 1,
+        net_edge_bp: 15.0,
+        expected_exit_bp_floor: 0.0,
+        requested_notional_usd: 260_000.0,
+        min_executable_notional_usd: 100_000.0,
+    };
+    let d_b = select_cap_rotation_with_tranches(
+        &cfg,
+        now_ms,
+        None,
+        &[inc_b],
+        &[chal_b],
+        |_, _, f| {
+            let unlocked = 300_000.0 * f;
+            (unlocked >= 100_000.0).then_some(UnlockedChallengerAllocation {
+                executable_notional_usd: unlocked,
+                net_edge_bp: 15.0,
+            })
+        },
+        |_, q| {
+            let units = (q / dec("0.001")).to_u64().unwrap();
+            let vwap = if units <= 1810 {
+                2.1
+            } else if units <= 1835 {
+                0.0
+            } else if units <= 2500 {
+                -9.0
+            } else {
+                -20.0
+            };
+            Some((3.0, vwap))
+        },
+    )
+    .expect("separated natural-exit prefix must recover narrow feasible band [1811..=1835]");
+    assert_eq!(d_b.max_close_qty, Some(dec("1.835")));
+    assert!(d_b.downsized_challenger);
+}

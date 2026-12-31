@@ -602,6 +602,10 @@ pub struct PairBasisMetrics {
     pub intra_window_funding_settlements: u64,
     /// Cumulative estimated intra-window adverse funding outflows booked before account reconcile.
     pub est_intra_window_funding_loss_usd: f64,
+    /// True iff the most recent `step_sampled` call canceled a resting passive exit with 0 fill
+    /// and retried an immediate IOC tick (`alo_imminent_funding_ioc` or single-poll `alo_cap_rotation_ioc`).
+    #[serde(skip)]
+    pub(crate) retried_after_zero_fill_passive_preempt: bool,
     /// Last authoritative combined equity observed on startup or venue reconcile.
     #[serde(skip)]
     pub(crate) last_reconciled_equity_usd: f64,

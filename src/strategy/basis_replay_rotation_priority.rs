@@ -395,6 +395,57 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         )
     }
 
+    pub(in crate::strategy::basis_replay) fn has_in_flight_exit_impl(&self) -> bool {
+        self.pending_orders.iter().any(|o| {
+            matches!(
+                o.kind,
+                SameKernelOrderKind::Leg1 { is_entry: false }
+                    | SameKernelOrderKind::Leg2 { is_exit: true, .. }
+            )
+        }) || self
+            .st
+            .resting_leg1
+            .iter()
+            .any(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: false }))
+            || self.latched_passive_rotation_override.is_some()
+    }
+
+    /// Settle pending cancels, resting passive Leg-1 orders, and due delayed orders at the top of
+    /// a frame, snapshotting post-settlement `abs_inv` whenever an in-flight exit episode finishes
+    /// before same-frame drain or strategy re-evaluation (`Round 8 P1-3`).
+    pub(in crate::strategy::basis_replay) fn settle_pending_events_pre_decision(
+        &mut self,
+        frame: &BasisReplayFrame,
+    ) -> Result<()> {
+        self.st.settled_exit_abs_inv = None;
+        let had_in_flight_exit = self.has_in_flight_exit_impl();
+        let now_ms = frame.now_ms;
+        self.process_pending_cancels(frame)?;
+        for act in self.process_resting_leg1(frame)? {
+            self.handle_action(frame, act)?;
+        }
+        if !self.pending_orders.is_empty() {
+            let drained = std::mem::take(&mut self.pending_orders);
+            let mut still = Vec::with_capacity(drained.len());
+            let mut followups = Vec::new();
+            for ord in drained {
+                if ord.exec_at_ms > now_ms {
+                    still.push(ord);
+                } else if let Some(act) = self.finish_gw_order(frame, ord)? {
+                    followups.push(act);
+                }
+            }
+            self.pending_orders = still;
+            for act in followups {
+                self.handle_action(frame, act)?;
+            }
+        }
+        if had_in_flight_exit && !self.has_in_flight_exit_impl() {
+            self.st.settled_exit_abs_inv = Some(self.inv_primary.abs() + self.inv_hedge.abs());
+        }
+        Ok(())
+    }
+
     pub(in crate::strategy::basis_replay) fn cap_rotation_preempts_resting_exit(
         &self,
         frame: &BasisReplayFrame,
@@ -484,14 +535,10 @@ impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
         self.engine.core().is_entry_persistence_armed()
     }
     fn has_in_flight_exit(&self) -> bool {
-        self.pending_orders.iter().any(|o| {
-            matches!(
-                o.kind,
-                SameKernelOrderKind::Leg1 { is_entry: false }
-                    | SameKernelOrderKind::Leg2 { is_exit: true, .. }
-            )
-        }) || self.has_resting_passive_exit()
-            || self.has_latched_passive_rotation()
+        self.has_in_flight_exit_impl()
+    }
+    fn settled_exit_abs_inv(&self) -> Option<Decimal> {
+        self.st.settled_exit_abs_inv
     }
     fn has_resting_passive_exit(&self) -> bool {
         self.st

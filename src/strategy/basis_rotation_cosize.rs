@@ -186,6 +186,10 @@ where
         if let Some((k_u, snapped, actual_frac, alloc)) = found {
             k_full_found = Some(k_u);
             if let Some((p_l1, p_l2)) = eval_partial_close_edges(inc.slot_idx, snapped) {
+                if p_l1 >= inc.eff_voluntary_exit_bp && p_l2 >= inc.eff_voluntary_exit_bp {
+                    // Natural convergence already exits `>= snapped` and unlocks full challenger.
+                    return None;
+                }
                 selected = evaluate_tranche_decision(
                     cfg,
                     inc,
@@ -271,7 +275,144 @@ where
     }
     let k_hi_cap = k_hi_cap?;
 
-    // 2c. Maximal gain-feasible `k_hi` in `[k_lo ..= k_hi_cap]`.
+    // 2b.5 (`R8 P1-1`): Separate any left-hand natural-exit prefix (`eff_l2 >= eff_voluntary`)
+    // via monotone crossing VWAP so binary searches in 2c/2d never confuse natural-exit `None`
+    // with right-hand gain/cap infeasibility.
+    let k_nat = if inc.close_l1_edge_bp >= inc.eff_voluntary_exit_bp {
+        let (mut lo, mut hi) = (k_lo, k_hi_cap);
+        let mut found_nat: Option<u64> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if let Some((qty, _)) = qty_and_frac(ps, mid)
+                && let Some((p_l1, p_l2)) = eval_partial_close_edges(inc.slot_idx, qty)
+                && p_l1.is_finite()
+                && p_l2.is_finite()
+                && p_l1 >= inc.eff_voluntary_exit_bp
+                && p_l2 >= inc.eff_voluntary_exit_bp
+            {
+                found_nat = Some(mid);
+                lo = mid + 1;
+            } else {
+                if mid == k_lo {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        found_nat
+    } else {
+        None
+    };
+    let search_lo = k_nat.map_or(k_lo, |kn| kn.saturating_add(1));
+    if search_lo > k_hi_cap {
+        return None;
+    }
+
+    // 2c. Maximal gain-feasible `k_hi` in `[search_lo ..= k_hi_cap]` (strictly free of natural-exit `None`).
+    let best_k: Option<(u64, TrancheEval)> = {
+        let mut eval_unit = |units: u64| -> Option<TrancheEval> {
+            let (qty, frac) = qty_and_frac(ps, units)?;
+            let alloc = post_close_unlocked_cap(inc.slot_idx, chal.slot_idx, frac)?;
+            let (p_l1, p_l2) = eval_partial_close_edges(inc.slot_idx, qty)?;
+            evaluate_tranche_decision(
+                cfg,
+                inc,
+                chal,
+                inc.open_notional_usd * frac,
+                alloc,
+                p_l1,
+                p_l2,
+                Some(qty),
+            )
+        };
+        let mut best_k: Option<(u64, TrancheEval)> = eval_unit(k_hi_cap).map(|ev| (k_hi_cap, ev));
+        if best_k.is_none() && k_hi_cap > search_lo {
+            if k_hi_cap - search_lo <= 64 {
+                for u in (search_lo..k_hi_cap).rev() {
+                    if let Some(ev) = eval_unit(u) {
+                        best_k = Some((u, ev));
+                        break;
+                    }
+                }
+            } else {
+                let (mut lo, mut hi) = (search_lo, k_hi_cap - 1);
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if let Some(ev) = eval_unit(mid) {
+                        best_k = Some((mid, ev));
+                        lo = mid + 1;
+                    } else {
+                        if mid == search_lo {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
+                }
+                // Fallback coarse scan + refinement for rare interior peaks (e.g. MTM over-cap deficit).
+                if best_k.is_none() {
+                    let step = ((k_hi_cap - search_lo) / 32).max(1);
+                    let mut probe = k_hi_cap - 1;
+                    while probe >= search_lo {
+                        if let Some(ev) = eval_unit(probe) {
+                            best_k = Some((probe, ev));
+                            break;
+                        }
+                        if probe < search_lo + step {
+                            break;
+                        }
+                        probe -= step;
+                    }
+                    if let Some((hit, _)) = best_k {
+                        let (mut lo, mut hi) = (hit + 1, (hit + step).min(k_hi_cap - 1));
+                        while lo <= hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if let Some(ev) = eval_unit(mid) {
+                                best_k = Some((mid, ev));
+                                lo = mid + 1;
+                            } else {
+                                if mid == hit + 1 {
+                                    break;
+                                }
+                                hi = mid - 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best_k
+    };
+
+    // 2d (`R8 P1-1`). Binary-search `[k_lo ..= k_hi]` directly on raw unlocked cap (without
+    // natural-exit suppression) to find minimal `k_min` funding `>= target_chal`. If `k_min <= k_nat`,
+    // natural convergence already unlocks `target_chal` without any rotation subsidy -> return `None`.
+    let (k_hi, mut tightened) = best_k?;
+    let target_chal = tightened.chal_alloc_usd;
+    let (mut lo, mut hi) = (k_lo, k_hi);
+    let mut k_min = k_hi;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some((_, frac)) = qty_and_frac(ps, mid)
+            && let Some(alloc) = post_close_unlocked_cap(inc.slot_idx, chal.slot_idx, frac)
+            && alloc.executable_notional_usd.is_finite()
+            && chal
+                .requested_notional_usd
+                .min(alloc.executable_notional_usd)
+                + 1e-6
+                >= target_chal
+        {
+            k_min = mid;
+            if mid == k_lo {
+                break;
+            }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if k_nat.is_some_and(|kn| k_min <= kn) {
+        return None;
+    }
     let mut eval_unit = |units: u64| -> Option<TrancheEval> {
         let (qty, frac) = qty_and_frac(ps, units)?;
         let alloc = post_close_unlocked_cap(inc.slot_idx, chal.slot_idx, frac)?;
@@ -287,73 +428,19 @@ where
             Some(qty),
         )
     };
-    let mut best_k: Option<(u64, TrancheEval)> = eval_unit(k_hi_cap).map(|ev| (k_hi_cap, ev));
-    if best_k.is_none() && k_hi_cap > k_lo {
-        if k_hi_cap - k_lo <= 64 {
-            for u in (k_lo..k_hi_cap).rev() {
-                if let Some(ev) = eval_unit(u) {
-                    best_k = Some((u, ev));
-                    break;
-                }
-            }
-        } else {
-            let (mut lo, mut hi) = (k_lo, k_hi_cap - 1);
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                if let Some(ev) = eval_unit(mid) {
-                    best_k = Some((mid, ev));
-                    lo = mid + 1;
-                } else {
-                    if mid == k_lo {
-                        break;
-                    }
-                    hi = mid - 1;
-                }
-            }
-            // Fallback coarse scan + refinement for rare interior peaks (e.g. MTM over-cap deficit).
-            if best_k.is_none() {
-                let step = ((k_hi_cap - k_lo) / 32).max(1);
-                let mut probe = k_hi_cap - 1;
-                while probe >= k_lo {
-                    if let Some(ev) = eval_unit(probe) {
-                        best_k = Some((probe, ev));
-                        break;
-                    }
-                    if probe < k_lo + step {
-                        break;
-                    }
-                    probe -= step;
-                }
-                if let Some((hit, _)) = best_k {
-                    let (mut lo, mut hi) = (hit + 1, (hit + step).min(k_hi_cap - 1));
-                    while lo <= hi {
-                        let mid = lo + (hi - lo) / 2;
-                        if let Some(ev) = eval_unit(mid) {
-                            best_k = Some((mid, ev));
-                            lo = mid + 1;
-                        } else {
-                            if mid == hit + 1 {
-                                break;
-                            }
-                            hi = mid - 1;
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(ev) = eval_unit(k_min)
+        && ev.chal_alloc_usd + 1e-6 >= target_chal
+    {
+        return Some(ev);
     }
-
-    // 2d. Tighten to minimal `k in [k_lo ..= k_hi]` still funding `>= target_chal`.
-    let (k_hi, mut tightened) = best_k?;
-    let target_chal = tightened.chal_alloc_usd;
-    let (mut lo, mut hi) = (k_lo, k_hi);
+    let (mut lo, mut hi) = (k_min.max(search_lo), k_hi);
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         if let Some(ev) = eval_unit(mid)
             && ev.chal_alloc_usd + 1e-6 >= target_chal
         {
             tightened = ev;
-            if mid == k_lo {
+            if mid == k_min.max(search_lo) {
                 break;
             }
             hi = mid - 1;

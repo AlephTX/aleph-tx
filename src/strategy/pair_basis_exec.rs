@@ -431,6 +431,7 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         check_blocked: &mut (impl FnMut(u64, entry::SlotValuation) -> entry::EntryGateDecision + Send),
     ) -> Result<PairStepOutcome> {
         self.metrics.ticks += 1;
+        self.metrics.retried_after_zero_fill_passive_preempt = false;
         self.route.begin(self.seq_counter + 1, live_calendar);
         let mut out = self
             .evaluate_tick(clock, external_daily_loss, sample, check_blocked)

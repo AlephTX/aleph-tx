@@ -1474,6 +1474,7 @@ struct ReplayRunner<'a> {
     seq_pending_leg2: Option<SequentialLeg2Template>,
     entry_cycle: ActiveEntryCycle,
     exit_cycle: ActiveExitCycle,
+    settled_exit_abs_inv: Option<Decimal>,
     orphan_unwind: Option<ActiveOrphanUnwind>,
     last_cancel_or_order_ms: Option<u64>,
     needs_reconcile: bool,
@@ -1587,6 +1588,7 @@ impl<'a> ReplayRunner<'a> {
             seq_pending_leg2: None,
             entry_cycle: ActiveEntryCycle::default(),
             exit_cycle: ActiveExitCycle::default(),
+            settled_exit_abs_inv: None,
             orphan_unwind: None,
             last_cancel_or_order_ms: None,
             needs_reconcile: false,
@@ -1672,6 +1674,10 @@ impl<'a> ReplayRunner<'a> {
             || !self.pending_cancels.is_empty()
             || self.seq_pending_leg2.is_some()
             || self.orphan_unwind.is_some()
+    }
+
+    fn has_in_flight_exit(&self) -> bool {
+        self.exit_cycle.active || self.pending_legs.iter().any(|p| p.is_exit)
     }
 
     fn leg_params(&self, leg: PairedLeg) -> (Decimal, f64, u64) {
@@ -3431,10 +3437,16 @@ impl<'a> ReplaySession<'a> {
             dep.sync_frame(&frame.primary, &frame.hedge);
         }
 
+        self.runner.settled_exit_abs_inv = None;
         self.runner.process_adl_shock(frame, idx)?;
+        let had_in_flight_exit = self.runner.has_in_flight_exit();
         self.runner.process_pending_cancels(frame)?;
         self.runner.process_pending_legs(frame)?;
         self.runner.process_orphan_unwind(frame)?;
+        if had_in_flight_exit && !self.runner.has_in_flight_exit() {
+            self.runner.settled_exit_abs_inv =
+                Some(self.runner.inv_primary.abs() + self.runner.inv_hedge.abs());
+        }
 
         if let (Some(vp), Some(vh)) = (&fed_p, &fed_h) {
             let mut cancel_fx = fx_res;
@@ -4925,6 +4937,7 @@ struct SameKernelStats {
     fx_blocked_entries: u64,
     imminent_funding_passive_preempts: u64,
     cap_rotation_passive_preempts: u64,
+    settled_exit_abs_inv: Option<Decimal>,
 }
 
 #[path = "basis_replay_decision_clock.rs"]

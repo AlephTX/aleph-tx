@@ -146,7 +146,17 @@ impl ReplayRotationTracker {
         new_abs_inv: Decimal,
         prev_gross: f64,
     ) -> bool {
-        if !sessions[sym_idx].has_in_flight_exit()
+        if let Some(settled_abs_inv) = sessions[sym_idx].settled_exit_abs_inv()
+            && let Some(pend) = self.pending_in_flight.remove(&sym_idx)
+        {
+            self.settle_rotation_fill(
+                sym_idx,
+                pend.dec,
+                pend.start_abs_inv,
+                settled_abs_inv,
+                pend.start_one_side_usd,
+            );
+        } else if !sessions[sym_idx].has_in_flight_exit()
             && let Some(pend) = self.pending_in_flight.remove(&sym_idx)
         {
             self.settle_rotation_fill(

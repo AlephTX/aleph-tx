@@ -55,7 +55,10 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
         self.runner.engine.is_entry_persistence_armed()
     }
     fn has_in_flight_exit(&self) -> bool {
-        self.runner.exit_cycle.active || self.runner.pending_legs.iter().any(|p| p.is_exit)
+        self.runner.has_in_flight_exit()
+    }
+    fn settled_exit_abs_inv(&self) -> Option<Decimal> {
+        self.runner.settled_exit_abs_inv
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)

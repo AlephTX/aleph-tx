@@ -136,6 +136,16 @@ impl PortfolioRotationState {
             .and_then(|(_, chal, until)| (now_ms < until).then_some(chal))
     }
 
+    pub(in crate::runtime::pair_basis_portfolio) fn pending_passive_preempt_challenger(
+        &self,
+        idx: usize,
+    ) -> Option<usize> {
+        match self.pending_passive_preempt {
+            Some((inc, chal)) if inc == idx => Some(chal),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::pair_basis_portfolio) fn record_step_rotation_outcome<
         P: VenuePort,
@@ -150,6 +160,7 @@ impl PortfolioRotationState {
         before_rot_preempts: u64,
         before_open_ntl: f64,
         before_inv_abs: Decimal,
+        preempt_chal_still_actionable: bool,
         now_ms: u64,
         cooldown_ms: u64,
     ) {
@@ -168,8 +179,10 @@ impl PortfolioRotationState {
             && !coord.has_active_passive_exit()
         {
             self.pending_passive_rotation = None;
-            if let Some((rotated_usd, sac)) =
-                compute_live_or_shadow_rotation_fill(pdec, coord, outcome, p_open_ntl, p_inv_abs)
+            if !coord.retried_after_zero_fill_passive_preempt()
+                && let Some((rotated_usd, sac)) = compute_live_or_shadow_rotation_fill(
+                    pdec, coord, outcome, p_open_ntl, p_inv_abs,
+                )
             {
                 self.attribution.record_rotation(RotationEvent {
                     incumbent_slot_idx: inc,
@@ -187,7 +200,10 @@ impl PortfolioRotationState {
             && !coord.has_active_passive_exit()
         {
             self.pending_passive_preempt = None;
-            if is_exit_outcome {
+            if is_exit_outcome
+                && !coord.retried_after_zero_fill_passive_preempt()
+                && preempt_chal_still_actionable
+            {
                 self.record_rotation_for_challenger(inc, chal, now_ms, cooldown_ms);
             }
             return;

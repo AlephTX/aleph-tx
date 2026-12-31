@@ -37,6 +37,9 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn has_in_flight_exit(&self) -> bool {
         false
     }
+    fn settled_exit_abs_inv(&self) -> Option<Decimal> {
+        None
+    }
     fn has_resting_passive_exit(&self) -> bool {
         false
     }

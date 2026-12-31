@@ -355,7 +355,11 @@ impl<'a> SameKernelSession<'a> {
         }
     }
 
-    fn handle_action(&mut self, frame: &BasisReplayFrame, action: SequentialAction) -> Result<()> {
+    pub(super) fn handle_action(
+        &mut self,
+        frame: &BasisReplayFrame,
+        action: SequentialAction,
+    ) -> Result<()> {
         let mut cur = action;
         loop {
             let req = match cur {
@@ -604,26 +608,7 @@ impl<'a> SameKernelSession<'a> {
             self.st.needs_reconcile = true;
         }
 
-        self.process_pending_cancels(frame)?;
-        for act in self.process_resting_leg1(frame)? {
-            self.handle_action(frame, act)?;
-        }
-        if !self.pending_orders.is_empty() {
-            let drained = std::mem::take(&mut self.pending_orders);
-            let mut still = Vec::with_capacity(drained.len());
-            let mut followups = Vec::new();
-            for ord in drained {
-                if ord.exec_at_ms > now_ms {
-                    still.push(ord);
-                } else if let Some(act) = self.finish_gw_order(frame, ord)? {
-                    followups.push(act);
-                }
-            }
-            self.pending_orders = still;
-            for act in followups {
-                self.handle_action(frame, act)?;
-            }
-        }
+        self.settle_pending_events_pre_decision(frame)?;
 
         let gross_ntl = self.inv_primary.abs().to_f64().unwrap_or(0.0) * pm
             + self.inv_hedge.abs().to_f64().unwrap_or(0.0) * hm;

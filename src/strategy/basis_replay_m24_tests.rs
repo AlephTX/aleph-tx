@@ -642,3 +642,6 @@ fn m24_p24b_delayed_ioc_miss_zero_attribution_and_same_kernel_passive_preempt_at
         }
     }
 }
+
+#[path = "basis_replay_m24_r2_tests.rs"]
+mod r2;

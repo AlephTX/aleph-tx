@@ -62,6 +62,116 @@ struct ChallengerMeta {
 }
 
 impl PortfolioRotationState {
+    /// Verify that a previously preempted challenger is still flat, uncooled, budget-admissible,
+    /// and actionable right after an incumbent's resting passive exit settled with a maker fill
+    /// (`Round 8 P1-2`). Prevents vanished challengers from arming `cooldown_ms` or priority.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn is_challenger_actionable_now<P, H, F>(
+        &self,
+        chal_idx: usize,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        virtual_overlay: Option<VirtualSweepOverlay<'_>>,
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) -> bool
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    {
+        let Some(coord) = coords.get(chal_idx) else {
+            return false;
+        };
+        if coord.has_open_position()
+            || coord.is_halted()
+            || coord.entry_cooldown_active(now_ms)
+            || self.is_reentry_blocked(chal_idx, now_ms)
+            || slot_retry_after_ms.get(chal_idx).copied().unwrap_or(0) > now_ms
+            || coord
+                .incomplete_cash_or_reserve_entry_block(now_ms, None)
+                .is_some()
+        {
+            return false;
+        }
+        let eff_eq = effective_equity_after_reserve(
+            telemetry.total_equity_usd(),
+            telemetry.portfolio_equity_deduction_usd(coords),
+        );
+        if daily_loss.would_breach(eff_eq, utc_day_from_ms(now_ms)) {
+            return false;
+        }
+        let cfg = coord.config();
+        let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+        if telemetry.venue_in_cooldown(p_venue, now_ms)
+            || telemetry.venue_in_cooldown(h_venue, now_ms)
+        {
+            return false;
+        }
+        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let mut siblings =
+            SiblingBudgetSnapshot::capture_with_mode(coords, chal_idx, p_venue, h_venue, per_leg);
+        let mut extra_margin = (0.0_f64, 0.0_f64);
+        if let Some(ov) = virtual_overlay {
+            siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
+            if let Some(vo) = ov.venue_open {
+                siblings.primary_venue_open = (siblings.primary_venue_open
+                    + vo.get(p_venue).copied().unwrap_or(0.0))
+                .max(0.0);
+                siblings.hedge_venue_open =
+                    (siblings.hedge_venue_open + vo.get(h_venue).copied().unwrap_or(0.0)).max(0.0);
+            }
+            if let Some(vm) = ov.venue_margin {
+                extra_margin = (
+                    vm.get(p_venue).copied().unwrap_or(0.0),
+                    vm.get(h_venue).copied().unwrap_or(0.0),
+                );
+            }
+        }
+        let min_entry_usd = cfg
+            .primary
+            .min_order_notional_usd
+            .max(cfg.hedge.min_order_notional_usd);
+        let eff_imr = slot_effective_imr(
+            cfg,
+            caps.max_venue_leverage,
+            policy.flat_ranking_mode,
+            now_ms,
+        );
+        let venue_deductions = telemetry.venue_equity_deductions_for_pair(coords, p_venue, h_venue);
+        let cap_opt = match telemetry.resolve_entry_budget_with_policy_and_deductions(
+            siblings,
+            coord.slot_valuation(),
+            now_ms,
+            cfg.clip_usd,
+            min_entry_usd,
+            (p_venue, h_venue),
+            extra_margin,
+            venue_deductions,
+            caps,
+            policy,
+            Some(eff_imr),
+        ) {
+            EntryGateDecision::Allow => Some(cfg.clip_usd),
+            EntryGateDecision::AllowCapped(c) => Some(c),
+            EntryGateDecision::Block(_) => return false,
+        };
+        let Some(score) = estimate_fast_net_entry_edge_bp_with_policy(
+            coord,
+            now_ms,
+            fx_provider,
+            cap_opt.map(|c| c + 1e-6),
+            policy.funding_carry_ranking,
+        ) else {
+            return false;
+        };
+        score.actionable && score.net_edge_bp.is_finite() && score.net_edge_bp > 0.0
+    }
+
     /// Evaluate whether an open balanced incumbent should proactively rotate out on this tick
     /// to unlock a currently cap-blocked actionable flat challenger.
     #[allow(clippy::too_many_arguments)]

@@ -522,8 +522,12 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         })
     }
 
+    pub(crate) fn retried_after_zero_fill_passive_preempt(&self) -> bool {
+        self.metrics.retried_after_zero_fill_passive_preempt
+    }
+
     pub(in crate::strategy::pair_basis) fn should_retry_after_passive_preempt(
-        &self,
+        &mut self,
         out: &Result<PairStepOutcome>,
     ) -> Option<bool> {
         let Ok(PairStepOutcome::Hold { reason }) = out else {
@@ -532,14 +536,18 @@ impl<P: VenuePort, H: VenuePort> PairBasisCoordinator<P, H> {
         if self.halted || self.active_passive_exit.is_some() || !self.has_open_position() {
             return None;
         }
-        if reason == "alo_imminent_funding_ioc" {
+        let retry = if reason == "alo_imminent_funding_ioc" {
             Some(false)
         } else if reason == "alo_cap_rotation_ioc" && self.pending_rotation_exit_override.is_some()
         {
             Some(true)
         } else {
             None
+        };
+        if retry.is_some() {
+            self.metrics.retried_after_zero_fill_passive_preempt = true;
         }
+        retry
     }
 
     pub(in crate::strategy::pair_basis) fn core_voluntary_force_ioc_reason(
