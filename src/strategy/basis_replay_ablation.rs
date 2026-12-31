@@ -327,6 +327,8 @@ pub(super) fn preload_window_frames_if_bounded(
     base_configs: &[BasisReplayConfig],
     max_bytes: u64,
 ) -> Result<Option<PreloadedWindowFrames>> {
+    base_manifest.validate()?;
+    validate_unsealed_manifest("preload_window", base_manifest, base_dir)?;
     ensure!(
         base_configs.len() == base_manifest.entries.len(),
         "loaded base_configs len ({}) != manifest entries len ({})",
@@ -337,17 +339,15 @@ pub(super) fn preload_window_frames_if_bounded(
     let mut resolved = Vec::with_capacity(base_manifest.entries.len());
     for entry in &base_manifest.entries {
         let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
-        let meta = fs::metadata(&tape_path)
-            .with_context(|| format!("stat tape file '{}'", tape_path.display()))?;
-        ensure!(
-            meta.is_file(),
-            "tape file '{}' does not exist or is not a file",
-            tape_path.display()
-        );
-        total_bytes = total_bytes.saturating_add(meta.len());
+        let (canon_tape_path, byte_len) = super::io::check_regular_non_symlink_input_with_len(
+            &tape_path,
+            "preload_window_tape",
+            None,
+        )?;
+        total_bytes = total_bytes.saturating_add(byte_len);
         let fallback_ccy =
             same_kernel_helpers::settlement_currencies_from_venue_pair(&entry.venue_pair);
-        resolved.push((tape_path, fallback_ccy));
+        resolved.push((canon_tape_path, fallback_ccy));
     }
     if total_bytes > max_bytes {
         return Ok(None);
@@ -648,14 +648,15 @@ pub(super) fn run_ablation_matrix_from_loaded_manifest_with_cache(
         let is_same_kernel = task_idx % 2 == 1;
         let (manifest, configs) = &applied_arms[arm_idx];
         if let Some(cache) = active_cache.filter(|c| c.matches(manifest, base_dir, configs)) {
+            let mut streams = build_borrowed_portfolio_streams(manifest, configs, &cache.streams)?;
             if is_same_kernel {
-                same_kernel_portfolio::run_same_kernel_portfolio_basis_replay_borrowed(
+                same_kernel_portfolio::run_same_kernel_portfolio_with_streams(
                     manifest,
                     configs,
-                    &cache.streams,
+                    &mut streams,
                 )
             } else {
-                run_portfolio_basis_replay_borrowed(manifest, configs, &cache.streams)
+                run_portfolio_with_streams(manifest, configs, &mut streams)
             }
         } else {
             let mut streams: Vec<BasisTapeStream<'static>> = resolved_tapes

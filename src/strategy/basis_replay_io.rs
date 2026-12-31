@@ -37,12 +37,12 @@ pub(super) fn validate_trimmed_unsealed_id(field: &str, value: &str) -> Result<(
 }
 
 /// Enforce `lstat` non-symlink, regular-file, optional byte cap, and canonicalized unsealed-path
-/// guards on an offline input file, returning its canonical path.
-pub(super) fn check_regular_non_symlink_input(
+/// guards on an offline input file, returning its canonical path and verified byte length.
+pub(super) fn check_regular_non_symlink_input_with_len(
     path: &Path,
     label: &str,
     max_bytes: Option<u64>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, u64)> {
     validate_unsealed_path(label, path)?;
     let byte_len = reject_symlink_and_check_regular_file(path, label)?;
     if let Some(cap) = max_bytes {
@@ -55,7 +55,17 @@ pub(super) fn check_regular_non_symlink_input(
     let canon = fs::canonicalize(path)
         .with_context(|| format!("canonicalize {label} '{}'", path.display()))?;
     validate_unsealed_path(&format!("{label}_canonical"), &canon)?;
-    Ok(canon)
+    Ok((canon, byte_len))
+}
+
+/// Enforce `lstat` non-symlink, regular-file, optional byte cap, and canonicalized unsealed-path
+/// guards on an offline input file, returning its canonical path.
+pub(super) fn check_regular_non_symlink_input(
+    path: &Path,
+    label: &str,
+    max_bytes: Option<u64>,
+) -> Result<PathBuf> {
+    Ok(check_regular_non_symlink_input_with_len(path, label, max_bytes)?.0)
 }
 
 /// Load and deserialize a bounded non-symlink regular JSON artifact from an unsealed path.

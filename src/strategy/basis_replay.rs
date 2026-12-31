@@ -4262,13 +4262,20 @@ fn prepare_portfolio_streams(
     Ok((effective_configs, iters))
 }
 
-fn prepare_portfolio_borrowed_streams<'a>(
+/// Construct borrowed zero-clone tape streams WITHOUT re-applying `PortfolioSymbolSpec` overrides
+/// (used by cached loaded-manifest ablation/stress callers whose `configs` already have manifest
+/// overrides, risk-cap allocations, ablation arms, and Attack-5 stress shocks applied).
+fn build_borrowed_portfolio_streams<'a>(
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     streams: &'a [Vec<BasisReplayFrame>],
-) -> Result<(Vec<BasisReplayConfig>, Vec<BasisTapeStream<'a>>)> {
-    let effective_configs = prepare_portfolio_effective_configs(manifest, configs, streams.len())?;
-    let iters: Vec<BasisTapeStream<'a>> = streams
+) -> Result<Vec<BasisTapeStream<'a>>> {
+    manifest.validate()?;
+    ensure!(
+        manifest.entries.len() == configs.len() && configs.len() == streams.len(),
+        "portfolio manifest entries, configs, and frame streams must have matching lengths"
+    );
+    streams
         .iter()
         .enumerate()
         .map(|(i, frames)| {
@@ -4279,7 +4286,16 @@ fn prepare_portfolio_borrowed_streams<'a>(
             );
             Ok(BasisTapeStream::from_slice(frames.as_slice()))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+
+fn prepare_portfolio_borrowed_streams<'a>(
+    manifest: &PortfolioReplayManifest,
+    configs: &[BasisReplayConfig],
+    streams: &'a [Vec<BasisReplayFrame>],
+) -> Result<(Vec<BasisReplayConfig>, Vec<BasisTapeStream<'a>>)> {
+    let effective_configs = prepare_portfolio_effective_configs(manifest, configs, streams.len())?;
+    let iters = build_borrowed_portfolio_streams(manifest, &effective_configs, streams)?;
     Ok((effective_configs, iters))
 }
 

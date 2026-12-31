@@ -43,10 +43,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-struct TestTempDir(PathBuf);
+pub(super) struct TestTempDir(PathBuf);
 
 impl TestTempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir =
@@ -56,7 +56,7 @@ impl TestTempDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -328,7 +328,7 @@ fn mk_perp_line(now_ms: u64, basis_bps: f64, sym: &str) -> String {
     .to_string()
 }
 
-fn write_window_fixture(
+pub(super) fn write_window_fixture(
     dir: &Path,
     tag: &str,
     base_ms: u64,

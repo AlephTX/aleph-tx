@@ -156,6 +156,8 @@ impl LegSideDepletion {
             };
             if consumed > Decimal::ZERO {
                 next_bands.insert(px, (raw_sz, consumed));
+            } else {
+                next_bands.remove(&px);
             }
             let rem = (raw_sz - consumed).max(Decimal::ZERO);
             if rem > Decimal::ZERO {
@@ -179,7 +181,11 @@ impl LegSideDepletion {
                 let consumed = self.reconciled_consumed(prev_raw, prev_consumed, raw_sz);
                 if consumed > Decimal::ZERO {
                     next_bands.insert(px, (raw_sz, consumed));
+                } else {
+                    next_bands.remove(&px);
                 }
+            } else {
+                next_bands.remove(&px);
             }
         }
         self.bands = next_bands;
