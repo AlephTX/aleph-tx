@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 pub mod attribution;
 #[path = "basis_rotation_cosize.rs"]
 mod cosize;
-pub(crate) use attribution::{RotationAttributionAccumulator, RotationEvent};
+pub(crate) use attribution::{
+    ChallengerCaptureFill, PendingChallengerCapture, RotationAttributionAccumulator, RotationEvent,
+};
 pub use attribution::{RotationAttributionSummary, RotationPairAttribution};
 
 fn is_false(v: &bool) -> bool {
@@ -340,6 +342,8 @@ pub(crate) struct RotationDecision {
     pub(crate) planned_tranche_notional_usd: f64,
     /// Planned L2 basis sacrifice (`(eff_voluntary_exit_bp - eff_l2).max(0.0)` in `bps`, `M24B`).
     pub(crate) planned_sacrifice_bps: f64,
+    /// Conservative challenger exit-hurdle floor (`<= 0.0`, `M25A`).
+    pub(crate) expected_exit_bp_floor: f64,
     /// True when the unlocked challenger clip is strictly smaller than `requested_notional_usd`.
     pub(crate) downsized_challenger: bool,
 }

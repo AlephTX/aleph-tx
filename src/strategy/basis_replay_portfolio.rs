@@ -40,6 +40,18 @@ pub(super) trait PortfolioKernel<'a>: Sized {
     fn settled_exit_abs_inv(&self) -> Option<Decimal> {
         None
     }
+    fn has_in_flight_entry(&self) -> bool {
+        false
+    }
+    fn pre_decision_entry_settled(&self) -> bool {
+        false
+    }
+    fn pre_decision_entry_fill(&self) -> Option<rotation::ReplayEntryFillSnapshot> {
+        None
+    }
+    fn post_decision_entry_fill(&self) -> Option<rotation::ReplayEntryFillSnapshot> {
+        None
+    }
     fn has_resting_passive_exit(&self) -> bool {
         false
     }
@@ -739,6 +751,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
     }
 
     rot_tracker.flush_pending_in_flight(&sym_abs_inv);
+    rot_tracker.flush_pending_captures();
     let symbol_names: Vec<&str> = manifest.entries.iter().map(|e| e.symbol.as_str()).collect();
     let rotation_attribution = rot_tracker.finalize_attribution(&symbol_names);
     let mut reports_and_stats = Vec::with_capacity(n);

@@ -749,3 +749,6 @@ fn m24_r2_p1_1_natural_exit_prefix_no_phantom_overshoot_and_fine_step_band_recov
     assert_eq!(d_b.max_close_qty, Some(dec("1.835")));
     assert!(d_b.downsized_challenger);
 }
+
+#[path = "basis_rotation_m25_tests.rs"]
+mod m25;

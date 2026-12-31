@@ -620,6 +620,9 @@ impl same_kernel::SameKernelSession<'_> {
             dep.record_fill(PairedLeg::Primary, raw, ord.is_buy, q);
         }
         let is_entry = matches!(ord.kind, SameKernelOrderKind::Leg1 { is_entry: true });
+        if is_entry {
+            self.record_active_entry_leg1(SequentialLeg::Entropy, ord.is_buy, q, exec_px, true);
+        }
         if rest.filled.is_zero() && is_entry {
             self.funding_tracker
                 .observe_entry_carry(frame.funding_clock, ord.is_buy);

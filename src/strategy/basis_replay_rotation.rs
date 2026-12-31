@@ -25,8 +25,9 @@ use crate::strategy::pair_basis::scale_book_prices_sided;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 use crate::strategy::track02_allocator::EdgePerQuotaAllocator;
 pub(super) use priority::{
-    ReplayRotationTracker, apply_fifo_challenger_headroom_reservation,
-    build_fifo_challenger_competitors, preallocate_priority_challenger_without_venue_caps,
+    ActiveEntryAccum, ReplayEntryFillSnapshot, ReplayRotationTracker,
+    apply_fifo_challenger_headroom_reservation, build_fifo_challenger_competitors,
+    compute_replay_entry_fill_snapshot, preallocate_priority_challenger_without_venue_caps,
     sort_fifo_batch,
 };
 
@@ -59,6 +60,18 @@ impl<'a> portfolio::PortfolioKernel<'a> for ReplaySession<'a> {
     }
     fn settled_exit_abs_inv(&self) -> Option<Decimal> {
         self.runner.settled_exit_abs_inv
+    }
+    fn has_in_flight_entry(&self) -> bool {
+        self.runner.has_in_flight_entry()
+    }
+    fn pre_decision_entry_settled(&self) -> bool {
+        self.runner.pre_decision_entry_settled
+    }
+    fn pre_decision_entry_fill(&self) -> Option<ReplayEntryFillSnapshot> {
+        self.runner.pre_decision_entry_fill
+    }
+    fn post_decision_entry_fill(&self) -> Option<ReplayEntryFillSnapshot> {
+        self.runner.last_step_entry_fill
     }
     fn visible_books(&mut self, at: u64) -> Option<(NormalizedLegBook, NormalizedLegBook)> {
         self.delayed_books_at(at)

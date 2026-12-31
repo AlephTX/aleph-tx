@@ -255,6 +255,7 @@ impl<'a> SameKernelSession<'a> {
         {
             self.record_ioc_entry_fill(&order, fill_venue_ms, now_ms, filled, avg_px, fee_usd);
         }
+        self.record_active_entry_fill(&order, filled, avg_px);
         let vis_primary = self.eval_last_visible_primary_for_terminal(frame);
         let vis_hedge = self.last_visible_hedge.as_ref().unwrap_or(&frame.hedge);
         let term_inp = SequentialLegTerminalInput {
@@ -384,16 +385,21 @@ impl<'a> SameKernelSession<'a> {
                     reduce_only,
                     time_in_force,
                     ..
-                } => SameKernelSubmitReq {
-                    kind: SameKernelOrderKind::Leg1 { is_entry },
-                    leg,
-                    client_id,
-                    is_buy,
-                    qty,
-                    limit_price,
-                    time_in_force,
-                    reduce_only,
-                },
+                } => {
+                    if is_entry {
+                        self.reset_active_entry(leg, is_buy, time_in_force.is_post_only());
+                    }
+                    SameKernelSubmitReq {
+                        kind: SameKernelOrderKind::Leg1 { is_entry },
+                        leg,
+                        client_id,
+                        is_buy,
+                        qty,
+                        limit_price,
+                        time_in_force,
+                        reduce_only,
+                    }
+                }
                 SequentialAction::DispatchLeg2 {
                     leg,
                     client_id,

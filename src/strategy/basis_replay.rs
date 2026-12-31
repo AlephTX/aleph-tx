@@ -1062,8 +1062,11 @@ struct SequentialLeg2Template {
 #[derive(Debug, Clone, Copy, Default)]
 struct ActiveEntryCycle {
     active: bool,
+    primary_is_buy: bool,
     primary_filled: Decimal,
+    primary_notional_usd: Decimal,
     hedge_filled: Decimal,
+    hedge_notional_usd: Decimal,
     primary_open_fee_usd: f64,
     hedge_open_fee_usd: f64,
     counted: bool,
@@ -1076,17 +1079,20 @@ impl ActiveEntryCycle {
         *self = Self::default();
     }
 
-    fn record_leg_fill(&mut self, leg: PairedLeg, qty: Decimal, fee_usd: f64) {
+    fn record_leg_fill(&mut self, leg: PairedLeg, qty: Decimal, vwap_usd: Decimal, fee_usd: f64) {
         if qty <= Decimal::ZERO {
             return;
         }
+        let ntl = qty.checked_mul(vwap_usd).unwrap_or(Decimal::ZERO);
         match leg {
             PairedLeg::Primary => {
                 self.primary_filled += qty;
+                self.primary_notional_usd += ntl;
                 self.primary_open_fee_usd += fee_usd;
             }
             PairedLeg::Hedge => {
                 self.hedge_filled += qty;
+                self.hedge_notional_usd += ntl;
                 self.hedge_open_fee_usd += fee_usd;
             }
         }
@@ -1254,27 +1260,6 @@ fn execute_leg_with_depletion_vwap(
         ledger.fees_usd - prev_fees,
         ledger.realized_pnl_usd - prev_realized,
     ))
-}
-
-fn execute_leg_with_depletion(
-    leg: PairedLeg,
-    raw_book: &NormalizedLegBook,
-    depletion: Option<&mut BookDepletionState>,
-    p: BookExecParams,
-    leg_pos: &mut Decimal,
-    leg_cost_basis: &mut Decimal,
-    ledger: &mut ReplayCashLedger,
-) -> Result<(Decimal, f64, f64)> {
-    let (filled, _, fee_usd, realized_usd) = execute_leg_with_depletion_vwap(
-        leg,
-        raw_book,
-        depletion,
-        p,
-        leg_pos,
-        leg_cost_basis,
-        ledger,
-    )?;
-    Ok((filled, fee_usd, realized_usd))
 }
 
 fn admit_replay_leg_budget(
@@ -1475,6 +1460,9 @@ struct ReplayRunner<'a> {
     entry_cycle: ActiveEntryCycle,
     exit_cycle: ActiveExitCycle,
     settled_exit_abs_inv: Option<Decimal>,
+    pre_decision_entry_settled: bool,
+    pre_decision_entry_fill: Option<rotation::ReplayEntryFillSnapshot>,
+    last_step_entry_fill: Option<rotation::ReplayEntryFillSnapshot>,
     orphan_unwind: Option<ActiveOrphanUnwind>,
     last_cancel_or_order_ms: Option<u64>,
     needs_reconcile: bool,
@@ -1589,6 +1577,9 @@ impl<'a> ReplayRunner<'a> {
             entry_cycle: ActiveEntryCycle::default(),
             exit_cycle: ActiveExitCycle::default(),
             settled_exit_abs_inv: None,
+            pre_decision_entry_settled: false,
+            pre_decision_entry_fill: None,
+            last_step_entry_fill: None,
             orphan_unwind: None,
             last_cancel_or_order_ms: None,
             needs_reconcile: false,
@@ -1680,6 +1671,13 @@ impl<'a> ReplayRunner<'a> {
         self.exit_cycle.active || self.pending_legs.iter().any(|p| p.is_exit)
     }
 
+    fn has_in_flight_entry(&self) -> bool {
+        self.pending_legs.iter().any(|p| p.is_entry)
+            || self.pending_cancels.iter().any(|p| p.was_entry)
+            || self.seq_pending_leg2.as_ref().is_some_and(|t| t.is_entry)
+            || self.entry_cycle.awaiting_hedge_recovery
+    }
+
     fn leg_params(&self, leg: PairedLeg) -> (Decimal, f64, u64) {
         match leg {
             PairedLeg::Primary => (
@@ -1695,7 +1693,7 @@ impl<'a> ReplayRunner<'a> {
         }
     }
 
-    fn execute_leg_on_frame(
+    fn execute_leg_on_frame_vwap(
         &mut self,
         leg: PairedLeg,
         frame: &BasisReplayFrame,
@@ -1703,7 +1701,7 @@ impl<'a> ReplayRunner<'a> {
         qty: Decimal,
         limit_price: Decimal,
         reduce_only: bool,
-    ) -> Result<(Decimal, f64, f64)> {
+    ) -> Result<(Decimal, Decimal, f64, f64)> {
         let raw_book = match leg {
             PairedLeg::Primary => &frame.primary,
             PairedLeg::Hedge => &frame.hedge,
@@ -1717,7 +1715,7 @@ impl<'a> ReplayRunner<'a> {
             PairedLeg::Primary => (&mut self.inv_primary, &mut self.primary_cost),
             PairedLeg::Hedge => (&mut self.inv_hedge, &mut self.hedge_cost),
         };
-        execute_leg_with_depletion(
+        execute_leg_with_depletion_vwap(
             leg,
             raw_book,
             self.depletion.as_mut(),
@@ -1734,6 +1732,20 @@ impl<'a> ReplayRunner<'a> {
             leg_cost,
             &mut self.ledger,
         )
+    }
+
+    fn execute_leg_on_frame(
+        &mut self,
+        leg: PairedLeg,
+        frame: &BasisReplayFrame,
+        is_buy: bool,
+        qty: Decimal,
+        limit_price: Decimal,
+        reduce_only: bool,
+    ) -> Result<(Decimal, f64, f64)> {
+        let (filled, _, fee_usd, realized_usd) =
+            self.execute_leg_on_frame_vwap(leg, frame, is_buy, qty, limit_price, reduce_only)?;
+        Ok((filled, fee_usd, realized_usd))
     }
 
     fn reconcile_if_idle(&mut self, p_rx_ms: u64, h_rx_ms: u64, now_ms: u64) {
@@ -1845,6 +1857,16 @@ impl<'a> ReplayRunner<'a> {
         if self.entry_cycle.both_filled(self.dust) && !self.entry_cycle.counted {
             self.entries_filled += 1;
             self.entry_cycle.counted = true;
+            let rt_fee_bps =
+                effective_core_with_roundtrip_fee_gate(self.cfg).total_roundtrip_fee_bps();
+            self.last_step_entry_fill = rotation::compute_replay_entry_fill_snapshot(
+                self.entry_cycle.primary_is_buy,
+                self.entry_cycle.primary_filled,
+                self.entry_cycle.primary_notional_usd,
+                self.entry_cycle.hedge_filled,
+                self.entry_cycle.hedge_notional_usd,
+                rt_fee_bps,
+            );
         }
         if !self.pending_legs.is_empty() || self.seq_pending_leg2.is_some() {
             return;
@@ -1981,7 +2003,7 @@ impl<'a> ReplayRunner<'a> {
                 still_pending.push(pc);
                 continue;
             }
-            let (filled, fee_usd, realized_usd) = self.execute_leg_on_frame(
+            let (filled, vwap_usd, fee_usd, realized_usd) = self.execute_leg_on_frame_vwap(
                 pc.leg,
                 frame,
                 pc.is_buy,
@@ -2012,10 +2034,12 @@ impl<'a> ReplayRunner<'a> {
                     if !self.entry_cycle.active {
                         self.entry_cycle = ActiveEntryCycle {
                             active: true,
+                            primary_is_buy: (pc.leg == PairedLeg::Primary) == pc.is_buy,
                             ..ActiveEntryCycle::default()
                         };
                     }
-                    self.entry_cycle.record_leg_fill(pc.leg, filled, fee_usd);
+                    self.entry_cycle
+                        .record_leg_fill(pc.leg, filled, vwap_usd, fee_usd);
                     self.finalize_entry_cycle(now_ms);
                 }
             } else {
@@ -2049,7 +2073,7 @@ impl<'a> ReplayRunner<'a> {
         record_replay_leg_dispatch(budget2, now_ms);
         self.last_cancel_or_order_ms = Some(now_ms);
         if delay2 == 0 {
-            let (filled2, fee2, _) = self.execute_leg_on_frame(
+            let (filled2, vwap2, fee2, _) = self.execute_leg_on_frame_vwap(
                 tpl.leg,
                 frame,
                 tpl.is_buy,
@@ -2059,7 +2083,8 @@ impl<'a> ReplayRunner<'a> {
             )?;
             if filled2 > Decimal::ZERO {
                 if tpl.is_entry {
-                    self.entry_cycle.record_leg_fill(tpl.leg, filled2, fee2);
+                    self.entry_cycle
+                        .record_leg_fill(tpl.leg, filled2, vwap2, fee2);
                 }
                 if tpl.is_exit {
                     self.exit_cycle.record_leg_close(tpl.leg, filled2);
@@ -2117,7 +2142,7 @@ impl<'a> ReplayRunner<'a> {
                 continue;
             }
             settled_any = true;
-            let (filled, fee_usd, realized_usd) = self.execute_leg_on_frame(
+            let (filled, vwap_usd, fee_usd, realized_usd) = self.execute_leg_on_frame_vwap(
                 pend.leg,
                 frame,
                 pend.is_buy,
@@ -2127,7 +2152,8 @@ impl<'a> ReplayRunner<'a> {
             )?;
             if filled > Decimal::ZERO {
                 if pend.is_entry {
-                    self.entry_cycle.record_leg_fill(pend.leg, filled, fee_usd);
+                    self.entry_cycle
+                        .record_leg_fill(pend.leg, filled, vwap_usd, fee_usd);
                     if !pend.is_sequential_leg2
                         && let Some(tpl) = self.seq_pending_leg2.take()
                     {
@@ -2148,8 +2174,12 @@ impl<'a> ReplayRunner<'a> {
                 if pend.is_hedge_residual {
                     self.hedge_residual_fills += 1;
                     if self.entry_cycle.awaiting_hedge_recovery {
-                        self.entry_cycle
-                            .record_leg_fill(PairedLeg::Hedge, filled, fee_usd);
+                        self.entry_cycle.record_leg_fill(
+                            PairedLeg::Hedge,
+                            filled,
+                            vwap_usd,
+                            fee_usd,
+                        );
                     }
                 }
                 if pend.is_drain_flatten {
@@ -2910,6 +2940,7 @@ impl<'a> ReplayRunner<'a> {
         }
         self.entry_cycle = ActiveEntryCycle {
             active: true,
+            primary_is_buy: direction_primary_buy,
             ..ActiveEntryCycle::default()
         };
 
@@ -2948,7 +2979,7 @@ impl<'a> ReplayRunner<'a> {
                 self.last_cancel_or_order_ms = Some(now_ms);
 
                 if first_delay == 0 {
-                    let (filled1, fee1, _) = self.execute_leg_on_frame(
+                    let (filled1, vwap1, fee1, _) = self.execute_leg_on_frame_vwap(
                         first_leg,
                         frame,
                         first_buy,
@@ -2957,7 +2988,8 @@ impl<'a> ReplayRunner<'a> {
                         false,
                     )?;
                     if filled1 > Decimal::ZERO {
-                        self.entry_cycle.record_leg_fill(first_leg, filled1, fee1);
+                        self.entry_cycle
+                            .record_leg_fill(first_leg, filled1, vwap1, fee1);
                         self.dispatch_sequential_leg2(frame, tpl2, filled1)?;
                     } else if self.cfg.execution_latency.cancel_delay_ms > 0 {
                         self.push_pending_cancel(PendingCancel {
@@ -3107,10 +3139,18 @@ impl<'a> ReplayRunner<'a> {
                                     fill_q,
                                 );
                             }
-                            self.entry_cycle
-                                .record_leg_fill(PairedLeg::Primary, fill_q, p_fee);
-                            self.entry_cycle
-                                .record_leg_fill(PairedLeg::Hedge, fill_q, h_fee);
+                            self.entry_cycle.record_leg_fill(
+                                PairedLeg::Primary,
+                                fill_q,
+                                p_exec_px,
+                                p_fee,
+                            );
+                            self.entry_cycle.record_leg_fill(
+                                PairedLeg::Hedge,
+                                fill_q,
+                                h_vwap,
+                                h_fee,
+                            );
                         }
                     } else if self.cfg.execution_latency.cancel_delay_ms > 0 {
                         if !p_mkt {
@@ -3145,7 +3185,7 @@ impl<'a> ReplayRunner<'a> {
                     self.finalize_entry_cycle(now_ms);
                 } else {
                     if p_delay == 0 {
-                        let (filled_p, fee_p, _) = self.execute_leg_on_frame(
+                        let (filled_p, vwap_p, fee_p, _) = self.execute_leg_on_frame_vwap(
                             PairedLeg::Primary,
                             frame,
                             direction_primary_buy,
@@ -3154,8 +3194,12 @@ impl<'a> ReplayRunner<'a> {
                             false,
                         )?;
                         if filled_p > Decimal::ZERO {
-                            self.entry_cycle
-                                .record_leg_fill(PairedLeg::Primary, filled_p, fee_p);
+                            self.entry_cycle.record_leg_fill(
+                                PairedLeg::Primary,
+                                filled_p,
+                                vwap_p,
+                                fee_p,
+                            );
                         } else {
                             self.delayed_order_misses += 1;
                             if self.cfg.execution_latency.cancel_delay_ms > 0 {
@@ -3191,7 +3235,7 @@ impl<'a> ReplayRunner<'a> {
                         });
                     }
                     if h_delay == 0 {
-                        let (filled_h, fee_h, _) = self.execute_leg_on_frame(
+                        let (filled_h, vwap_h, fee_h, _) = self.execute_leg_on_frame_vwap(
                             PairedLeg::Hedge,
                             frame,
                             !direction_primary_buy,
@@ -3200,8 +3244,12 @@ impl<'a> ReplayRunner<'a> {
                             false,
                         )?;
                         if filled_h > Decimal::ZERO {
-                            self.entry_cycle
-                                .record_leg_fill(PairedLeg::Hedge, filled_h, fee_h);
+                            self.entry_cycle.record_leg_fill(
+                                PairedLeg::Hedge,
+                                filled_h,
+                                vwap_h,
+                                fee_h,
+                            );
                         } else {
                             self.delayed_order_misses += 1;
                             if self.cfg.execution_latency.cancel_delay_ms > 0 {
@@ -3438,14 +3486,22 @@ impl<'a> ReplaySession<'a> {
         }
 
         self.runner.settled_exit_abs_inv = None;
+        self.runner.pre_decision_entry_settled = false;
+        self.runner.pre_decision_entry_fill = None;
+        self.runner.last_step_entry_fill = None;
         self.runner.process_adl_shock(frame, idx)?;
         let had_in_flight_exit = self.runner.has_in_flight_exit();
+        let had_in_flight_entry = self.runner.has_in_flight_entry();
         self.runner.process_pending_cancels(frame)?;
         self.runner.process_pending_legs(frame)?;
         self.runner.process_orphan_unwind(frame)?;
         if had_in_flight_exit && !self.runner.has_in_flight_exit() {
             self.runner.settled_exit_abs_inv =
                 Some(self.runner.inv_primary.abs() + self.runner.inv_hedge.abs());
+        }
+        self.runner.pre_decision_entry_fill = self.runner.last_step_entry_fill.take();
+        if had_in_flight_entry && !self.runner.has_in_flight_entry() {
+            self.runner.pre_decision_entry_settled = true;
         }
 
         if let (Some(vp), Some(vh)) = (&fed_p, &fed_h) {
@@ -3686,20 +3742,22 @@ impl<'a> ReplaySession<'a> {
                     self.runner.last_cancel_or_order_ms = Some(now_ms);
                     let delay = self.runner.effective_order_delay_ms(PairedLeg::Hedge);
                     if delay == 0 {
-                        let (filled, fee_usd, _) = self.runner.execute_leg_on_frame(
-                            PairedLeg::Hedge,
-                            frame,
-                            is_buy,
-                            qty,
-                            limit_price,
-                            reduce_only,
-                        )?;
+                        let (filled, vwap_usd, fee_usd, _) =
+                            self.runner.execute_leg_on_frame_vwap(
+                                PairedLeg::Hedge,
+                                frame,
+                                is_buy,
+                                qty,
+                                limit_price,
+                                reduce_only,
+                            )?;
                         if filled > Decimal::ZERO {
                             self.runner.hedge_residual_fills += 1;
                             if self.runner.entry_cycle.awaiting_hedge_recovery {
                                 self.runner.entry_cycle.record_leg_fill(
                                     PairedLeg::Hedge,
                                     filled,
+                                    vwap_usd,
                                     fee_usd,
                                 );
                                 self.runner.finalize_entry_cycle(now_ms);
@@ -4938,7 +4996,14 @@ struct SameKernelStats {
     imminent_funding_passive_preempts: u64,
     cap_rotation_passive_preempts: u64,
     settled_exit_abs_inv: Option<Decimal>,
+    pre_decision_entry_settled: bool,
+    pre_decision_entry_fill: Option<rotation::ReplayEntryFillSnapshot>,
+    last_step_entry_fill: Option<rotation::ReplayEntryFillSnapshot>,
+    active_entry: rotation::ActiveEntryAccum,
 }
+
+#[path = "basis_replay_ablation.rs"]
+pub mod ablation;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

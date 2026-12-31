@@ -520,18 +520,18 @@ where
                 .await;
             let truncated = coords[idx].finish_passive_checkpoint();
             reconcile_sweep.record_passive_end(truncated, due, last_reconcile, interval);
-            let should_rerank = match step {
+            let should_rerank = match &step {
                 Ok(outcome) => {
-                    telemetry.record_step_outcome(&coords[idx], &outcome);
+                    telemetry.record_step_outcome(&coords[idx], outcome);
                     telemetry.record_paired_outcome_margin(
-                        &outcome,
+                        outcome,
                         last_eff_clip,
                         caps.max_venue_leverage,
                         policy.flat_ranking_mode,
                         coords[idx].config(),
                         SystemClock.now_unix_ms(),
                     );
-                    if matches!(&outcome, PairStepOutcome::Hold { reason } if reason == "reconcile_due")
+                    if matches!(outcome, PairStepOutcome::Hold { reason } if reason == "reconcile_due")
                     {
                         pass.defer_once(idx);
                         yield_to_sweep = true;
@@ -551,7 +551,7 @@ where
                         slot_retry_after_ms[idx] = 0;
                         let made_progress = matches!(
                             outcome,
-                            PairStepOutcome::SingleLegReduced { filled, .. } if filled > Decimal::ZERO
+                            PairStepOutcome::SingleLegReduced { filled, .. } if *filled > Decimal::ZERO
                         );
                         if !is_confirmed_residual || made_progress {
                             urgent_reservice = true;
@@ -562,7 +562,7 @@ where
                             residual_retry_yield = true;
                         }
                     }
-                    !matches!(&outcome, PairStepOutcome::Hold { .. })
+                    !matches!(outcome, PairStepOutcome::Hold { .. })
                 }
                 Err(err) => {
                     tick_had_err = true;
@@ -605,7 +605,7 @@ where
             {
                 sweep_mutated_for_rot = true;
             }
-            rotation_state.on_slot_stepped(idx, &coords, false);
+            rotation_state.on_slot_stepped(idx, &coords, step.as_ref().ok(), false, rr_ms);
             telemetry.maybe_rerank_live_tail_with_rotation(
                 &pass,
                 &mut order[pos + 1..],

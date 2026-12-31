@@ -1,10 +1,11 @@
 //! Structured per-pair cap-rotation attribution summaries shared across live, shadow,
-//! and dual-kernel replay reports (`Milestone 24B`).
+//! and dual-kernel replay reports (`Milestone 24B + Milestone 25A`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Per-`(incumbent, challenger)` pair breakdown of saturated-cap rotation activity.
+/// Per-`(incumbent, challenger)` pair breakdown of saturated-cap rotation activity,
+/// including closed-loop challenger conversion and realized net rotation gain (`Milestone 25A`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RotationPairAttribution {
     pub incumbent_symbol: String,
@@ -23,6 +24,28 @@ pub struct RotationPairAttribution {
     pub realized_sacrifice_bps: f64,
     /// Notional-weighted mean expected `net_rotation_gain_bps` at trigger time (`bps`).
     pub expected_net_gain_bps: f64,
+    /// Number of completed rotation episodes whose promoted challenger executed a paired entry
+    /// fill during its active priority window (`Milestone 25A`).
+    #[serde(default)]
+    pub challengers_filled: u64,
+    /// Number of completed rotation episodes whose priority window closed/expired without a
+    /// paired challenger conversion (`Milestone 25A`). Always satisfies
+    /// `challengers_filled + priority_windows_expired == rotations` in finalized reports.
+    #[serde(default)]
+    pub priority_windows_expired: u64,
+    /// Cumulative one-side USD notional actually captured by converted challengers (`Milestone 25A`).
+    #[serde(default)]
+    pub captured_challenger_notional_usd: f64,
+    /// Captured-notional-weighted mean execution-realized challenger net entry edge
+    /// (`realized_gross_entry_spread_bps - rt_fee_bps` in `bps`, `0.0` if no priced fill).
+    #[serde(default)]
+    pub realized_challenger_entry_edge_bps: f64,
+    /// Rotated-notional-weighted mean execution-realized net rotation gain across all priced
+    /// settled rotation episodes (`bps`): converted episodes contribute
+    /// `(realized_net_entry_edge_bps + expected_exit_bp_floor) * (captured / rotated).min(1) - realized_sacrifice_bps`,
+    /// while expired/unconverted episodes contribute `-realized_sacrifice_bps`.
+    #[serde(default)]
+    pub realized_net_rotation_gain_bps: f64,
 }
 
 /// Compact portfolio-wide cap-rotation attribution summary emitted when any rotation or
@@ -38,7 +61,75 @@ pub struct RotationAttributionSummary {
     pub realized_sacrifice_bps: f64,
     /// Portfolio notional-weighted mean expected net rotation gain (`bps`).
     pub expected_net_gain_bps: f64,
+    /// Portfolio total converted challenger entries (`Milestone 25A`).
+    #[serde(default)]
+    pub total_challengers_filled: u64,
+    /// Portfolio total expired/unconverted priority windows (`Milestone 25A`).
+    #[serde(default)]
+    pub total_priority_windows_expired: u64,
+    /// Portfolio cumulative one-side USD notional captured by converted challengers (`Milestone 25A`).
+    #[serde(default)]
+    pub total_captured_challenger_notional_usd: f64,
+    /// Portfolio captured-notional-weighted mean realized challenger net entry edge (`bps`).
+    #[serde(default)]
+    pub realized_challenger_entry_edge_bps: f64,
+    /// Portfolio rotated-notional-weighted mean execution-realized net rotation gain (`bps`).
+    #[serde(default)]
+    pub realized_net_rotation_gain_bps: f64,
     pub pairs: Vec<RotationPairAttribution>,
+}
+
+impl RotationAttributionSummary {
+    /// Verify closed-loop conservation and finiteness invariants across the portfolio and every pair.
+    #[must_use]
+    pub fn conservation_invariants_hold(&self) -> bool {
+        if self
+            .total_challengers_filled
+            .saturating_add(self.total_priority_windows_expired)
+            != self.total_rotations
+        {
+            return false;
+        }
+        let scalars_ok = self.total_rotated_notional_usd.is_finite()
+            && self.total_rotated_notional_usd >= 0.0
+            && self.total_captured_challenger_notional_usd.is_finite()
+            && self.total_captured_challenger_notional_usd >= 0.0
+            && self.realized_sacrifice_bps.is_finite()
+            && self.expected_net_gain_bps.is_finite()
+            && self.realized_challenger_entry_edge_bps.is_finite()
+            && self.realized_net_rotation_gain_bps.is_finite();
+        if !scalars_ok {
+            return false;
+        }
+        let mut sum_rot = 0_u64;
+        let mut sum_filled = 0_u64;
+        let mut sum_exp = 0_u64;
+        for p in &self.pairs {
+            if p.challengers_filled
+                .saturating_add(p.priority_windows_expired)
+                != p.rotations
+            {
+                return false;
+            }
+            if !p.total_rotated_notional_usd.is_finite()
+                || p.total_rotated_notional_usd < 0.0
+                || !p.captured_challenger_notional_usd.is_finite()
+                || p.captured_challenger_notional_usd < 0.0
+                || !p.realized_sacrifice_bps.is_finite()
+                || !p.expected_net_gain_bps.is_finite()
+                || !p.realized_challenger_entry_edge_bps.is_finite()
+                || !p.realized_net_rotation_gain_bps.is_finite()
+            {
+                return false;
+            }
+            sum_rot = sum_rot.saturating_add(p.rotations);
+            sum_filled = sum_filled.saturating_add(p.challengers_filled);
+            sum_exp = sum_exp.saturating_add(p.priority_windows_expired);
+        }
+        sum_rot == self.total_rotations
+            && sum_filled == self.total_challengers_filled
+            && sum_exp == self.total_priority_windows_expired
+    }
 }
 
 /// Single realized/emitted rotation event passed into [`RotationAttributionAccumulator`].
@@ -53,6 +144,37 @@ pub(crate) struct RotationEvent {
     pub(crate) expected_net_gain_bps: f64,
 }
 
+/// Open closed-loop rotation episode awaiting either challenger conversion or priority expiration.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingChallengerCapture {
+    pub(crate) incumbent_slot_idx: usize,
+    pub(crate) challenger_slot_idx: usize,
+    pub(crate) rotated_notional_usd: f64,
+    pub(crate) realized_sacrifice_bps: f64,
+    pub(crate) expected_exit_bp_floor: f64,
+    pub(crate) armed_ms: u64,
+    pub(crate) until_ms: u64,
+}
+
+impl PendingChallengerCapture {
+    /// True while `now_ms` remains inside the priority window (`[armed_ms, until_ms)` when
+    /// `cooldown_ms > 0`, or the single instant `now_ms == armed_ms` when `cooldown_ms == 0`).
+    #[must_use]
+    pub(crate) fn is_within_window(&self, now_ms: u64) -> bool {
+        now_ms < self.until_ms || (self.until_ms == self.armed_ms && now_ms == self.armed_ms)
+    }
+}
+
+/// Realized paired entry fill observed on a promoted challenger during its priority window.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChallengerCaptureFill {
+    pub(crate) captured_notional_usd: f64,
+    /// Execution-realized net entry edge (`realized_gross_entry_spread_bps - rt_fee_bps`), or
+    /// `None` when fill price / FX was unavailable (still counts fill & notional without
+    /// fabricating `0.0 bps` into bps averages).
+    pub(crate) realized_net_entry_edge_bps: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PairAgg {
     rotations: u64,
@@ -62,9 +184,17 @@ struct PairAgg {
     total_rotated_notional_usd: f64,
     weighted_sacrifice_sum: f64,
     weighted_gain_sum: f64,
+    challengers_filled: u64,
+    priority_windows_expired: u64,
+    captured_challenger_notional_usd: f64,
+    priced_captured_notional_usd: f64,
+    weighted_chal_entry_edge_sum: f64,
+    priced_realized_gain_notional_usd: f64,
+    weighted_realized_gain_sum: f64,
 }
 
-/// Incremental zero-I/O accumulator tracking per-pair rotation & preemption attribution.
+/// Incremental zero-I/O accumulator tracking per-pair rotation, preemption, and closed-loop
+/// challenger conversion attribution.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RotationAttributionAccumulator {
     by_pair: BTreeMap<(usize, usize), PairAgg>,
@@ -112,12 +242,100 @@ impl RotationAttributionAccumulator {
         entry.weighted_gain_sum += ev.rotated_notional_usd * gain;
     }
 
+    /// Record a closed-loop challenger conversion against an open [`PendingChallengerCapture`].
+    pub(crate) fn record_challenger_capture(
+        &mut self,
+        cap: PendingChallengerCapture,
+        fill: ChallengerCaptureFill,
+    ) {
+        if !cap.rotated_notional_usd.is_finite() || cap.rotated_notional_usd <= 0.0 {
+            return;
+        }
+        if !fill.captured_notional_usd.is_finite() || fill.captured_notional_usd <= 0.0 {
+            self.record_priority_window_expired(cap);
+            return;
+        }
+        let sac = if cap.realized_sacrifice_bps.is_finite() {
+            cap.realized_sacrifice_bps.max(0.0)
+        } else {
+            0.0
+        };
+        let exit_floor = if cap.expected_exit_bp_floor.is_finite() {
+            cap.expected_exit_bp_floor.min(0.0)
+        } else {
+            0.0
+        };
+        let entry = self
+            .by_pair
+            .entry((cap.incumbent_slot_idx, cap.challenger_slot_idx))
+            .or_default();
+        entry.challengers_filled += 1;
+        entry.captured_challenger_notional_usd += fill.captured_notional_usd;
+        if let Some(net_edge) = fill.realized_net_entry_edge_bps.filter(|e| e.is_finite()) {
+            entry.priced_captured_notional_usd += fill.captured_notional_usd;
+            entry.weighted_chal_entry_edge_sum += fill.captured_notional_usd * net_edge;
+            let scale_ratio = (fill.captured_notional_usd / cap.rotated_notional_usd).min(1.0);
+            let realized_gain = (net_edge + exit_floor) * scale_ratio - sac;
+            if realized_gain.is_finite() {
+                entry.priced_realized_gain_notional_usd += cap.rotated_notional_usd;
+                entry.weighted_realized_gain_sum += cap.rotated_notional_usd * realized_gain;
+            }
+        }
+    }
+
+    /// Record an expired / unconverted rotation priority window (realizing `-realized_sacrifice_bps`).
+    pub(crate) fn record_priority_window_expired(&mut self, cap: PendingChallengerCapture) {
+        if !cap.rotated_notional_usd.is_finite() || cap.rotated_notional_usd <= 0.0 {
+            return;
+        }
+        let sac = if cap.realized_sacrifice_bps.is_finite() {
+            cap.realized_sacrifice_bps.max(0.0)
+        } else {
+            0.0
+        };
+        let entry = self
+            .by_pair
+            .entry((cap.incumbent_slot_idx, cap.challenger_slot_idx))
+            .or_default();
+        entry.priority_windows_expired += 1;
+        entry.priced_realized_gain_notional_usd += cap.rotated_notional_usd;
+        entry.weighted_realized_gain_sum -= cap.rotated_notional_usd * sac;
+    }
+
     /// Finalize into a deterministic summary sorted by `(incumbent_symbol, challenger_symbol)`,
     /// returning `None` when zero rotations and zero passive preempts occurred.
     #[must_use]
     pub(crate) fn finalize(&self, slot_names: &[&str]) -> Option<RotationAttributionSummary> {
-        if self.by_pair.is_empty() {
+        self.finalize_with_unresolved(slot_names, &[])
+    }
+
+    /// Pure non-mutating finalizer that accounts for any still-open `unresolved` priority windows
+    /// as expired in the returned snapshot so conservation invariants always hold.
+    #[must_use]
+    pub(crate) fn finalize_with_unresolved(
+        &self,
+        slot_names: &[&str],
+        unresolved: &[PendingChallengerCapture],
+    ) -> Option<RotationAttributionSummary> {
+        if self.by_pair.is_empty() && unresolved.is_empty() {
             return None;
+        }
+        let mut by_pair = self.by_pair.clone();
+        for &cap in unresolved {
+            if !cap.rotated_notional_usd.is_finite() || cap.rotated_notional_usd <= 0.0 {
+                continue;
+            }
+            let sac = if cap.realized_sacrifice_bps.is_finite() {
+                cap.realized_sacrifice_bps.max(0.0)
+            } else {
+                0.0
+            };
+            let entry = by_pair
+                .entry((cap.incumbent_slot_idx, cap.challenger_slot_idx))
+                .or_default();
+            entry.priority_windows_expired += 1;
+            entry.priced_realized_gain_notional_usd += cap.rotated_notional_usd;
+            entry.weighted_realized_gain_sum -= cap.rotated_notional_usd * sac;
         }
         let mut total_rotations = 0_u64;
         let mut total_partial_tranches = 0_u64;
@@ -126,9 +344,16 @@ impl RotationAttributionAccumulator {
         let mut total_rotated_notional_usd = 0.0_f64;
         let mut total_weighted_sacrifice = 0.0_f64;
         let mut total_weighted_gain = 0.0_f64;
-        let mut pairs = Vec::with_capacity(self.by_pair.len());
+        let mut total_challengers_filled = 0_u64;
+        let mut total_priority_windows_expired = 0_u64;
+        let mut total_captured_challenger_notional_usd = 0.0_f64;
+        let mut total_priced_captured_notional_usd = 0.0_f64;
+        let mut total_weighted_chal_entry_edge = 0.0_f64;
+        let mut total_priced_realized_gain_notional_usd = 0.0_f64;
+        let mut total_weighted_realized_gain = 0.0_f64;
+        let mut pairs = Vec::with_capacity(by_pair.len());
 
-        for (&(inc_idx, chal_idx), agg) in &self.by_pair {
+        for (&(inc_idx, chal_idx), agg) in &by_pair {
             if agg.rotations == 0 && agg.passive_preempts == 0 {
                 continue;
             }
@@ -152,6 +377,16 @@ impl RotationAttributionAccumulator {
             } else {
                 0.0
             };
+            let realized_challenger_entry_edge_bps = if agg.priced_captured_notional_usd > 0.0 {
+                agg.weighted_chal_entry_edge_sum / agg.priced_captured_notional_usd
+            } else {
+                0.0
+            };
+            let realized_net_rotation_gain_bps = if agg.priced_realized_gain_notional_usd > 0.0 {
+                agg.weighted_realized_gain_sum / agg.priced_realized_gain_notional_usd
+            } else {
+                0.0
+            };
             total_rotations += agg.rotations;
             total_partial_tranches += agg.partial_tranches;
             total_downsized_challengers += agg.downsized_challengers;
@@ -159,6 +394,13 @@ impl RotationAttributionAccumulator {
             total_rotated_notional_usd += agg.total_rotated_notional_usd;
             total_weighted_sacrifice += agg.weighted_sacrifice_sum;
             total_weighted_gain += agg.weighted_gain_sum;
+            total_challengers_filled += agg.challengers_filled;
+            total_priority_windows_expired += agg.priority_windows_expired;
+            total_captured_challenger_notional_usd += agg.captured_challenger_notional_usd;
+            total_priced_captured_notional_usd += agg.priced_captured_notional_usd;
+            total_weighted_chal_entry_edge += agg.weighted_chal_entry_edge_sum;
+            total_priced_realized_gain_notional_usd += agg.priced_realized_gain_notional_usd;
+            total_weighted_realized_gain += agg.weighted_realized_gain_sum;
             pairs.push(RotationPairAttribution {
                 incumbent_symbol: inc_sym,
                 challenger_symbol: chal_sym,
@@ -169,6 +411,11 @@ impl RotationAttributionAccumulator {
                 total_rotated_notional_usd: agg.total_rotated_notional_usd,
                 realized_sacrifice_bps,
                 expected_net_gain_bps,
+                challengers_filled: agg.challengers_filled,
+                priority_windows_expired: agg.priority_windows_expired,
+                captured_challenger_notional_usd: agg.captured_challenger_notional_usd,
+                realized_challenger_entry_edge_bps,
+                realized_net_rotation_gain_bps,
             });
         }
         if pairs.is_empty() {
@@ -189,6 +436,16 @@ impl RotationAttributionAccumulator {
         } else {
             0.0
         };
+        let realized_challenger_entry_edge_bps = if total_priced_captured_notional_usd > 0.0 {
+            total_weighted_chal_entry_edge / total_priced_captured_notional_usd
+        } else {
+            0.0
+        };
+        let realized_net_rotation_gain_bps = if total_priced_realized_gain_notional_usd > 0.0 {
+            total_weighted_realized_gain / total_priced_realized_gain_notional_usd
+        } else {
+            0.0
+        };
         Some(RotationAttributionSummary {
             total_rotations,
             total_partial_tranches,
@@ -197,6 +454,11 @@ impl RotationAttributionAccumulator {
             total_rotated_notional_usd,
             realized_sacrifice_bps,
             expected_net_gain_bps,
+            total_challengers_filled,
+            total_priority_windows_expired,
+            total_captured_challenger_notional_usd,
+            realized_challenger_entry_edge_bps,
+            realized_net_rotation_gain_bps,
             pairs,
         })
     }

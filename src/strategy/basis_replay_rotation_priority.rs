@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 
 #[path = "basis_replay_rotation_tracker.rs"]
 mod tracker;
-pub(in crate::strategy::basis_replay) use tracker::ReplayRotationTracker;
+pub(in crate::strategy::basis_replay) use tracker::{
+    ActiveEntryAccum, ReplayEntryFillSnapshot, ReplayRotationTracker,
+    compute_replay_entry_fill_snapshot,
+};
 
 /// Sort a same-timestamp FIFO batch (`flat_ranking_mode == None`), keeping Tier-1 open/active
 /// symbols at the back for `pop()`, followed immediately by `priority_challenger`, then lower
@@ -410,15 +413,143 @@ impl<'a> same_kernel::SameKernelSession<'a> {
             || self.latched_passive_rotation_override.is_some()
     }
 
+    pub(in crate::strategy::basis_replay) fn has_in_flight_entry_impl(&self) -> bool {
+        self.pending_orders.iter().any(|o| {
+            matches!(
+                o.kind,
+                SameKernelOrderKind::Leg1 { is_entry: true }
+                    | SameKernelOrderKind::Leg2 { is_entry: true, .. }
+            )
+        }) || self.pending_cancels.iter().any(|p| p.was_entry)
+            || self
+                .st
+                .resting_leg1
+                .iter()
+                .any(|r| matches!(r.order.kind, SameKernelOrderKind::Leg1 { is_entry: true }))
+    }
+
+    pub(in crate::strategy::basis_replay) fn reset_active_entry(
+        &mut self,
+        leg: crate::strategy::sequential_basis::SequentialLeg,
+        is_buy: bool,
+        is_maker: bool,
+    ) {
+        self.st.active_entry = ActiveEntryAccum {
+            primary_is_buy: (leg == crate::strategy::sequential_basis::SequentialLeg::Entropy)
+                == is_buy,
+            leg1_was_maker: is_maker,
+            ..ActiveEntryAccum::default()
+        };
+    }
+
+    pub(in crate::strategy::basis_replay) fn record_active_entry_fill(
+        &mut self,
+        order: &SameKernelPendingOrder,
+        filled: Decimal,
+        avg_px: Decimal,
+    ) {
+        match order.kind {
+            SameKernelOrderKind::Leg1 { is_entry: true } if filled > Decimal::ZERO => {
+                self.record_active_entry_leg1(order.leg, order.is_buy, filled, avg_px, false);
+            }
+            SameKernelOrderKind::Leg2 { is_entry: true, .. } if filled > Decimal::ZERO => {
+                self.record_active_entry_leg2(order.leg, filled, avg_px);
+            }
+            SameKernelOrderKind::Leg1 { is_entry: true }
+            | SameKernelOrderKind::Leg2 { is_entry: true, .. }
+            | SameKernelOrderKind::OrphanUnwind => self.st.active_entry.reset(),
+            _ => {}
+        }
+    }
+
+    pub(in crate::strategy::basis_replay) fn record_active_entry_leg1(
+        &mut self,
+        leg: crate::strategy::sequential_basis::SequentialLeg,
+        is_buy: bool,
+        filled: Decimal,
+        exec_px_usd: Decimal,
+        is_maker: bool,
+    ) {
+        if filled <= Decimal::ZERO || exec_px_usd <= Decimal::ZERO {
+            return;
+        }
+        let Some(ntl) = filled.checked_mul(exec_px_usd) else {
+            return;
+        };
+        let p_buy = (leg == crate::strategy::sequential_basis::SequentialLeg::Entropy) == is_buy;
+        if self.st.active_entry.primary_filled.is_zero()
+            && self.st.active_entry.hedge_filled.is_zero()
+        {
+            self.st.active_entry.primary_is_buy = p_buy;
+            self.st.active_entry.leg1_was_maker = is_maker;
+        }
+        match leg {
+            crate::strategy::sequential_basis::SequentialLeg::Entropy => {
+                self.st.active_entry.primary_filled += filled;
+                self.st.active_entry.primary_notional_usd += ntl;
+            }
+            crate::strategy::sequential_basis::SequentialLeg::Lighter => {
+                self.st.active_entry.hedge_filled += filled;
+                self.st.active_entry.hedge_notional_usd += ntl;
+            }
+        }
+    }
+
+    pub(in crate::strategy::basis_replay) fn record_active_entry_leg2(
+        &mut self,
+        leg: crate::strategy::sequential_basis::SequentialLeg,
+        filled: Decimal,
+        exec_px_usd: Decimal,
+    ) {
+        if filled <= Decimal::ZERO || exec_px_usd <= Decimal::ZERO {
+            self.st.active_entry.reset();
+            return;
+        }
+        if let Some(ntl) = filled.checked_mul(exec_px_usd) {
+            match leg {
+                crate::strategy::sequential_basis::SequentialLeg::Entropy => {
+                    self.st.active_entry.primary_filled += filled;
+                    self.st.active_entry.primary_notional_usd += ntl;
+                }
+                crate::strategy::sequential_basis::SequentialLeg::Lighter => {
+                    self.st.active_entry.hedge_filled += filled;
+                    self.st.active_entry.hedge_notional_usd += ntl;
+                }
+            }
+        }
+        let ae = self.st.active_entry;
+        let rt_fee_bps = if ae.leg1_was_maker
+            && (self.cfg.execution_latency.enforce_roundtrip_fee_gate
+                || self.cfg.execution_latency.roundtrip_fee_bps.is_some())
+        {
+            self.engine.config().passive_leg1_roundtrip_fee_bps()
+        } else {
+            effective_core_with_roundtrip_fee_gate(self.cfg).total_roundtrip_fee_bps()
+        };
+        self.st.last_step_entry_fill = compute_replay_entry_fill_snapshot(
+            ae.primary_is_buy,
+            ae.primary_filled,
+            ae.primary_notional_usd,
+            ae.hedge_filled,
+            ae.hedge_notional_usd,
+            rt_fee_bps,
+        );
+        self.st.active_entry.reset();
+    }
+
     /// Settle pending cancels, resting passive Leg-1 orders, and due delayed orders at the top of
-    /// a frame, snapshotting post-settlement `abs_inv` whenever an in-flight exit episode finishes
-    /// before same-frame drain or strategy re-evaluation (`Round 8 P1-3`).
+    /// a frame, snapshotting post-settlement `abs_inv` and entry fills whenever an in-flight
+    /// exit or entry episode finishes before same-frame drain or strategy re-evaluation.
     pub(in crate::strategy::basis_replay) fn settle_pending_events_pre_decision(
         &mut self,
         frame: &BasisReplayFrame,
     ) -> Result<()> {
         self.st.settled_exit_abs_inv = None;
+        self.st.pre_decision_entry_settled = false;
+        self.st.pre_decision_entry_fill = None;
+        self.st.last_step_entry_fill = None;
         let had_in_flight_exit = self.has_in_flight_exit_impl();
+        let had_in_flight_entry = self.has_in_flight_entry_impl();
         let now_ms = frame.now_ms;
         self.process_pending_cancels(frame)?;
         for act in self.process_resting_leg1(frame)? {
@@ -442,6 +573,10 @@ impl<'a> same_kernel::SameKernelSession<'a> {
         }
         if had_in_flight_exit && !self.has_in_flight_exit_impl() {
             self.st.settled_exit_abs_inv = Some(self.inv_primary.abs() + self.inv_hedge.abs());
+        }
+        self.st.pre_decision_entry_fill = self.st.last_step_entry_fill.take();
+        if had_in_flight_entry && !self.has_in_flight_entry_impl() {
+            self.st.pre_decision_entry_settled = true;
         }
         Ok(())
     }
@@ -539,6 +674,18 @@ impl<'a> portfolio::PortfolioKernel<'a> for same_kernel::SameKernelSession<'a> {
     }
     fn settled_exit_abs_inv(&self) -> Option<Decimal> {
         self.st.settled_exit_abs_inv
+    }
+    fn has_in_flight_entry(&self) -> bool {
+        self.has_in_flight_entry_impl()
+    }
+    fn pre_decision_entry_settled(&self) -> bool {
+        self.st.pre_decision_entry_settled
+    }
+    fn pre_decision_entry_fill(&self) -> Option<ReplayEntryFillSnapshot> {
+        self.st.pre_decision_entry_fill
+    }
+    fn post_decision_entry_fill(&self) -> Option<ReplayEntryFillSnapshot> {
+        self.st.last_step_entry_fill
     }
     fn has_resting_passive_exit(&self) -> bool {
         self.st

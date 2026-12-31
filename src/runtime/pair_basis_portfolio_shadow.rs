@@ -541,7 +541,7 @@ where
             }
             _ => {}
         }
-        rotation_state.on_slot_stepped(idx, coords, coords[idx].config().dry_run);
+        rotation_state.on_shadow_slot_stepped(idx, coords, &outcome, clock.now_unix_ms());
         if let Some(reason) = last_budget_block
             && matches!(&outcome, PairStepOutcome::Hold { reason: r } if r == reason)
         {

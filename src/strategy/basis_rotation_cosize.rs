@@ -82,6 +82,7 @@ pub(super) fn evaluate_tranche_decision(
             eff_voluntary_exit_bp: inc.eff_voluntary_exit_bp,
             planned_tranche_notional_usd: tranche_usd,
             planned_sacrifice_bps,
+            expected_exit_bp_floor: chal.expected_exit_bp_floor.min(0.0),
             downsized_challenger: chal_ntl_usd + 1e-6 < chal.requested_notional_usd,
         },
         chal_rt_edge_bp,
