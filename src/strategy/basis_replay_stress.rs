@@ -10,6 +10,7 @@
 mod cli;
 use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::ablation::{ParityTolerance, run_ablation_matrix_from_loaded_manifest};
+use super::dossier::{validate_optional_sha256_hex, verify_optional_file_sha256};
 use super::promotion::{WalkForwardPromotionOverrides, evaluate_walkforward_promotion};
 use super::risk_calibrator::{
     calibrate_basis_portfolio_risk_from_manifest_file,
@@ -178,6 +179,12 @@ pub fn default_attack5_scenarios() -> Vec<WalkForwardStressScenario> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalkForwardStressSpec {
+    /// Optional executable digest checked by `aleph_sealed_eval_gateway.py` (`Milestone 32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_sha256: Option<String>,
+    /// Optional preregistered cumulative trial floor shared with `aleph-sealed-eval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_m_cum_trials: Option<u64>,
     pub walkforward: WalkForwardSpec,
     /// Optional explicit arm name audited consistently across ALL scenarios. When `None`, the
     /// baseline scenario (`scenarios[0]`) selects the single highest-equity parity-clean arm, and
@@ -192,6 +199,13 @@ pub struct WalkForwardStressSpec {
 
 impl WalkForwardStressSpec {
     pub fn validate(&self) -> Result<()> {
+        validate_optional_sha256_hex(
+            "stress_spec.evaluator_sha256",
+            self.evaluator_sha256.as_deref(),
+        )?;
+        if let Some(m) = self.min_m_cum_trials {
+            ensure!(m >= 1, "stress_spec.min_m_cum_trials must be >= 1 when set");
+        }
         self.walkforward.validate()?;
         if let Some(target) = &self.target_arm {
             ensure!(
@@ -412,7 +426,10 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
     // opening any tape stream.
     let mut preloaded = Vec::with_capacity(wf.windows.len());
     let mut prev_drain_end_ms: Option<u64> = None;
-    let mut max_min_m_cum_trials: Option<u64> = None;
+    let mut max_min_m_cum_trials: Option<u64> = match (spec.min_m_cum_trials, wf.min_m_cum_trials) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
 
     for w in &wf.windows {
         let w_label = w.window_label.trim();
@@ -420,6 +437,13 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
         let calib_label = format!("{cohort_label}_{w_label}");
         let eval_manifest_path = resolve_manifest_path(spec_dir, &w.manifest_path);
         validate_unsealed_path("window manifest_path", &eval_manifest_path)?;
+        if w.manifest_sha256.is_some() {
+            let _ = verify_optional_file_sha256(
+                &format!("window '{w_label}' manifest_sha256"),
+                &eval_manifest_path,
+                w.manifest_sha256.as_deref(),
+            )?;
+        }
         let (eval_manifest, eval_configs) =
             load_manifest_and_configs(&calib_label, &eval_manifest_path)?;
         if let Some(m) = eval_manifest.min_m_cum_trials {
@@ -463,6 +487,13 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
                     .context("missing calibration_manifest_path")?;
                 let resolved_cp = resolve_manifest_path(spec_dir, raw_cp);
                 validate_unsealed_path("window calibration_manifest_path", &resolved_cp)?;
+                if w.calibration_manifest_sha256.is_some() {
+                    let _ = verify_optional_file_sha256(
+                        &format!("window '{w_label}' calibration_manifest_sha256"),
+                        &resolved_cp,
+                        w.calibration_manifest_sha256.as_deref(),
+                    )?;
+                }
                 let (prior_manifest, prior_configs) =
                     load_manifest_and_configs(&calib_label, &resolved_cp)?;
                 if let Some(m) = prior_manifest.min_m_cum_trials {

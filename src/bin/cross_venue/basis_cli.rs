@@ -1,7 +1,8 @@
 use aleph_tx::strategy::basis_replay::{
     run_basis_replay_cli_args, run_portfolio_ablation_cli_args,
-    run_portfolio_calibrate_risk_cli_args, run_portfolio_replay_cli_args,
-    run_portfolio_stress_cli_args, run_portfolio_walkforward_cli_args,
+    run_portfolio_calibrate_risk_cli_args, run_portfolio_dossier_cli_args,
+    run_portfolio_replay_cli_args, run_portfolio_stress_cli_args,
+    run_portfolio_walkforward_cli_args,
 };
 use anyhow::Result;
 
@@ -14,6 +15,7 @@ pub(super) fn handles(command: &str) -> bool {
             | "basis-portfolio-calibrate-risk"
             | "basis-portfolio-walkforward"
             | "basis-portfolio-stress"
+            | "basis-portfolio-dossier"
     )
 }
 
@@ -25,6 +27,7 @@ pub(super) fn run(command: &str, rest: &[String]) -> Result<serde_json::Value> {
         "basis-portfolio-calibrate-risk" => run_portfolio_calibrate_risk_cli_args(rest),
         "basis-portfolio-walkforward" => run_portfolio_walkforward_cli_args(rest),
         "basis-portfolio-stress" => run_portfolio_stress_cli_args(rest),
+        "basis-portfolio-dossier" => run_portfolio_dossier_cli_args(rest),
         other => anyhow::bail!("unknown basis CLI command '{other}'"),
     }
 }

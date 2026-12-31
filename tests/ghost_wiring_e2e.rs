@@ -629,6 +629,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.10),
                 off_hours_imr_multiplier: None,
+                ..Default::default()
             },
             PortfolioSymbolSpec {
                 symbol: "LOW_EFF".into(),
@@ -639,6 +640,7 @@ fn ghost_wiring_track02_depth_clip_carry_exit_hybrid_and_portfolio_allocator() {
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.80),
                 off_hours_imr_multiplier: None,
+                ..Default::default()
             },
         ],
         ..Default::default()

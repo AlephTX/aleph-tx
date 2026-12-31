@@ -209,6 +209,8 @@ fn m29_a_warmup_self_multi_window_walkforward_cli_binding_and_stitched_drawdown(
     );
 
     let wf_spec = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -219,16 +221,19 @@ fn m29_a_warmup_self_multi_window_walkforward_cli_binding_and_stitched_drawdown(
                 window_label: "W34".into(),
                 manifest_path: m34,
                 calibration_manifest_path: None,
+                ..Default::default()
             },
             WalkForwardWindowSpec {
                 window_label: "W35".into(),
                 manifest_path: m35,
                 calibration_manifest_path: None,
+                ..Default::default()
             },
             WalkForwardWindowSpec {
                 window_label: "W36".into(),
                 manifest_path: m36,
                 calibration_manifest_path: None,
+                ..Default::default()
             },
         ],
     };
@@ -362,6 +367,8 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
     );
 
     let wf_prior = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::PriorWindow,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: false,
@@ -371,6 +378,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
             window_label: "W35".into(),
             manifest_path: m35.clone(),
             calibration_manifest_path: Some(m34.clone()),
+            ..Default::default()
         }],
     };
     let spec_p = dir.join("wf_prior.json");
@@ -393,6 +401,8 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
 
     // (1) Fail closed if calibration_manifest_path overlaps/post-dates eval_start_ms (W35 calibrating W34!).
     let bad_lookahead = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::PriorWindow,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -402,6 +412,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
             window_label: "W34".into(),
             manifest_path: m34.clone(),
             calibration_manifest_path: Some(m35.clone()),
+            ..Default::default()
         }],
     };
     let bad_la_p = dir.join("bad_lookahead.json");
@@ -418,6 +429,8 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
 
     // (2) Fail closed on overlapping / reversed chronological evaluation windows (W35 then W34).
     let bad_overlap = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -428,11 +441,13 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
                 window_label: "W35".into(),
                 manifest_path: m35.clone(),
                 calibration_manifest_path: None,
+                ..Default::default()
             },
             WalkForwardWindowSpec {
                 window_label: "W34".into(),
                 manifest_path: m34.clone(),
                 calibration_manifest_path: None,
+                ..Default::default()
             },
         ],
     };
@@ -455,6 +470,8 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
     assert!(dup_label.validate().is_err());
 
     let unexpected_cp = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -464,11 +481,14 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
             window_label: "W35".into(),
             manifest_path: m35.clone(),
             calibration_manifest_path: Some(m34.clone()),
+            ..Default::default()
         }],
     };
     assert!(unexpected_cp.validate().is_err());
 
     let missing_cp = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::PriorWindow,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -478,6 +498,7 @@ fn m29_a_prior_window_mode_strict_oos_causality_and_fail_closed_guards() {
             window_label: "W35".into(),
             manifest_path: m35,
             calibration_manifest_path: None,
+            ..Default::default()
         }],
     };
     assert!(missing_cp.validate().is_err());
@@ -609,6 +630,8 @@ fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
     std::fs::write(&m35, serde_json::to_string_pretty(&m35_obj).unwrap()).unwrap();
 
     let prior_spec = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::PriorWindow,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -618,6 +641,7 @@ fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
             window_label: "W35".into(),
             manifest_path: m35.clone(),
             calibration_manifest_path: Some(m34.clone()),
+            ..Default::default()
         }],
     };
     let prior_spec_p = dir.join("prior_spec.json");
@@ -671,6 +695,8 @@ fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
     )
     .unwrap();
     let preflight_spec = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: default_wf_calib(),
         ablate_risk_cap_plan: true,
@@ -681,11 +707,13 @@ fn m29_r2_binding_multitranche_preflight_prior_mcum_pair_rot_and_nan_guards() {
                 window_label: "W34".into(),
                 manifest_path: w0_p,
                 calibration_manifest_path: None,
+                ..Default::default()
             },
             WalkForwardWindowSpec {
                 window_label: "W35".into(),
                 manifest_path: w1_p,
                 calibration_manifest_path: None,
+                ..Default::default()
             },
         ],
     };

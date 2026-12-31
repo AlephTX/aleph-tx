@@ -138,6 +138,7 @@ fn entry(sym: &str, venue_pair: &str, imr: Option<f64>) -> PortfolioSymbolSpec {
         clip_usd_override: None,
         base_imr_fraction: imr,
         off_hours_imr_multiplier: None,
+        ..Default::default()
     }
 }
 

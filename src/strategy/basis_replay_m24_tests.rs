@@ -139,6 +139,7 @@ fn sym_spec(symbol: &str) -> PortfolioSymbolSpec {
         clip_usd_override: None,
         base_imr_fraction: Some(0.20),
         off_hours_imr_multiplier: None,
+        ..Default::default()
     }
 }
 
@@ -669,3 +670,6 @@ mod m31;
 
 #[path = "basis_replay_m31_r2_tests.rs"]
 mod m31_r2;
+
+#[path = "basis_replay_m32_tests.rs"]
+mod m32;

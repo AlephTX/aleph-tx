@@ -358,6 +358,9 @@ def _verify_manifest_evaluator_sha256(
         )
 
 
+MAX_CROSS_VENUE_MANIFEST_DEPTH = 8
+
+
 def _verify_cross_venue_manifest(
     manifest_obj: dict[str, Any],
     resolved_manifest: Path,
@@ -368,20 +371,37 @@ def _verify_cross_venue_manifest(
     reject_writable_roots: Sequence[Path],
     require_hashes: bool,
 ) -> None:
-    """Enforce root containment and SHA-256 verification for cross_venue manifest file refs."""
-    combined_roots = tuple(dict.fromkeys([*config_roots, *tape_roots]))
+    """Enforce root containment and recursive SHA-256 verification for cross_venue manifests.
 
-    def _walk(node: Any, prefix: str) -> None:
+    Traverses nested JSON manifests/specs (`manifest_path`, `calibration_manifest_path`,
+    `spec_path`, etc.) up to `MAX_CROSS_VENUE_MANIFEST_DEPTH`, resolving child relative paths
+    against each child manifest's parent directory (matching Rust `resolve_manifest_path`),
+    blocking cyclic references while permitting valid DAG reuse (e.g., `PriorWindow` sharing).
+    """
+    combined_roots = tuple(dict.fromkeys([*config_roots, *tape_roots]))
+    top_resolved = resolved_manifest.resolve(strict=False)
+    active_stack: set[Path] = {top_resolved}
+    verified_nested: set[Path] = set()
+
+    def _walk_file(node: Any, current_file: Path, prefix: str, depth: int) -> None:
+        if depth > MAX_CROSS_VENUE_MANIFEST_DEPTH:
+            raise ValueError(
+                f"{prefix}: nested cross_venue manifest recursion depth exceeded "
+                f"({MAX_CROSS_VENUE_MANIFEST_DEPTH})"
+            )
         if isinstance(node, list):
             for idx, item in enumerate(node):
-                _walk(item, f"{prefix}[{idx}]")
+                _walk_file(item, current_file, f"{prefix}[{idx}]", depth)
             return
         if not isinstance(node, dict):
             return
+        base_dir = current_file.parent if current_file != top_resolved else (
+            current_file.parent if current_file.parent.exists() else prereg_root
+        )
         for key, val in node.items():
             label = f"{prefix}.{key}"
             if isinstance(val, (dict, list)):
-                _walk(val, label)
+                _walk_file(val, current_file, label, depth)
                 continue
             if not isinstance(val, str):
                 continue
@@ -389,22 +409,21 @@ def _verify_cross_venue_manifest(
             is_path_field = key_lower == "path" or key_lower.endswith("_path")
             if not is_path_field:
                 continue
+            is_nested_manifest = "manifest" in key_lower or "spec" in key_lower
             if "tape" in key_lower or "input" in key_lower or "data" in key_lower or "capture" in key_lower:
                 roots = tape_roots
                 no_write: Sequence[Path] = ()
-                sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
-            elif "config" in key_lower:
+            elif is_nested_manifest or "config" in key_lower:
                 roots = config_roots
                 no_write = reject_writable_roots
-                sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
             else:
                 roots = combined_roots
                 no_write = reject_writable_roots
-                sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
+            sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
             resolved = _resolve_allowed_file(
                 val,
                 roots,
-                base_dir=prereg_root,
+                base_dir=base_dir,
                 label=label,
                 reject_writable_roots=no_write,
             )
@@ -413,11 +432,34 @@ def _verify_cross_venue_manifest(
                 actual_sha = _sha256_file(resolved)
                 if actual_sha != expected_sha:
                     raise ValueError(
-                        f"{prefix} {sha_key} mismatch for {resolved_manifest}: "
+                        f"{prefix} {sha_key} mismatch for {current_file}: "
                         f"expected={expected_sha} actual={actual_sha}"
                     )
+            if is_nested_manifest:
+                if resolved in active_stack:
+                    raise ValueError(
+                        f"{label}: cyclic nested cross_venue manifest reference detected: {resolved}"
+                    )
+                if resolved in verified_nested:
+                    continue
+                try:
+                    child_obj = json.loads(resolved.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"{label}: malformed nested cross_venue JSON manifest {resolved}: {exc}"
+                    ) from exc
+                if not isinstance(child_obj, dict):
+                    raise ValueError(
+                        f"{label}: nested cross_venue manifest must be a JSON object: {resolved}"
+                    )
+                active_stack.add(resolved)
+                try:
+                    _walk_file(child_obj, resolved, label, depth + 1)
+                finally:
+                    active_stack.remove(resolved)
+                verified_nested.add(resolved)
 
-    _walk(manifest_obj, "manifest")
+    _walk_file(manifest_obj, top_resolved, "manifest", 0)
 
 
 def _parse_shadow_manifest(

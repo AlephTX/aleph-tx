@@ -15,6 +15,7 @@ use super::ablation::{
     append_risk_cap_plan_ablation_arms, default_m19_m25_ablation_arms,
     default_m19_m26_ablation_arms, run_ablation_matrix_from_manifest_file,
 };
+use super::dossier::{validate_optional_sha256_hex, verify_optional_file_sha256};
 use super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionOverrides, WalkForwardPromotionPolicy,
     evaluate_walkforward_promotion,
@@ -51,19 +52,31 @@ pub enum WalkForwardCalibrationMode {
 }
 
 /// One chronological evaluation window inside [`WalkForwardSpec`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalkForwardWindowSpec {
     pub window_label: String,
     pub manifest_path: PathBuf,
+    /// Optional 64-char hex SHA-256 of `manifest_path` verified against disk (`Milestone 32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_manifest_path: Option<PathBuf>,
+    /// Optional 64-char hex SHA-256 of `calibration_manifest_path` verified against disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_manifest_sha256: Option<String>,
 }
 
 /// Specification file driving [`run_walkforward_from_spec_file`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalkForwardSpec {
+    /// Optional executable digest checked by `aleph_sealed_eval_gateway.py` (`Milestone 32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_sha256: Option<String>,
+    /// Optional preregistered cumulative trial floor shared with `aleph-sealed-eval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_m_cum_trials: Option<u64>,
     #[serde(default)]
     pub calibration_mode: WalkForwardCalibrationMode,
     pub calibration: BasisPortfolioRiskCalibrationConfig,
@@ -82,6 +95,13 @@ pub struct WalkForwardSpec {
 
 impl WalkForwardSpec {
     pub fn validate(&self) -> Result<()> {
+        validate_optional_sha256_hex(
+            "walkforward.evaluator_sha256",
+            self.evaluator_sha256.as_deref(),
+        )?;
+        if let Some(m) = self.min_m_cum_trials {
+            ensure!(m >= 1, "walkforward.min_m_cum_trials must be >= 1 when set");
+        }
         if let Some(policy) = &self.promotion_policy {
             policy.validate()?;
         }
@@ -101,11 +121,23 @@ impl WalkForwardSpec {
                 !w.manifest_path.as_os_str().is_empty(),
                 "window '{trimmed}' manifest_path must be non-empty"
             );
+            validate_optional_sha256_hex(
+                &format!("window '{trimmed}' manifest_sha256"),
+                w.manifest_sha256.as_deref(),
+            )?;
+            validate_optional_sha256_hex(
+                &format!("window '{trimmed}' calibration_manifest_sha256"),
+                w.calibration_manifest_sha256.as_deref(),
+            )?;
             match self.calibration_mode {
                 WalkForwardCalibrationMode::WarmupSelf => {
                     ensure!(
                         w.calibration_manifest_path.is_none(),
                         "window '{trimmed}' specifies calibration_manifest_path under warmup_self mode; switch calibration_mode to prior_window or omit calibration_manifest_path"
+                    );
+                    ensure!(
+                        w.calibration_manifest_sha256.is_none(),
+                        "window '{trimmed}' specifies calibration_manifest_sha256 without calibration_manifest_path"
                     );
                 }
                 WalkForwardCalibrationMode::PriorWindow => {
@@ -222,6 +254,21 @@ pub(super) fn load_manifest_and_configs(
             cfg_path.display(),
             entry.symbol
         );
+        if entry.config_sha256.is_some() {
+            let _ = verify_optional_file_sha256(
+                &format!("symbol '{}' config_sha256", entry.symbol),
+                &cfg_path,
+                entry.config_sha256.as_deref(),
+            )?;
+        }
+        if entry.tape_sha256.is_some() {
+            let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
+            let _ = verify_optional_file_sha256(
+                &format!("symbol '{}' tape_sha256", entry.symbol),
+                &tape_path,
+                entry.tape_sha256.as_deref(),
+            )?;
+        }
         let raw_cfg = fs::read_to_string(&cfg_path)
             .with_context(|| format!("read basis config '{}'", cfg_path.display()))?;
         let mut cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)
@@ -516,7 +563,7 @@ pub fn run_walkforward_from_spec_file_with_promotion_overrides(
     // non-overlap, prior-window drain bounds, and m_cum_trials) BEFORE opening any tape stream.
     let mut preloaded = Vec::with_capacity(spec.windows.len());
     let mut prev_drain_end_ms: Option<u64> = None;
-    let mut max_min_m_cum_trials: Option<u64> = None;
+    let mut max_min_m_cum_trials: Option<u64> = spec.min_m_cum_trials;
 
     for w in &spec.windows {
         let w_label = w.window_label.trim();
@@ -524,6 +571,13 @@ pub fn run_walkforward_from_spec_file_with_promotion_overrides(
         let calib_label = format!("{cohort_label}_{w_label}");
         let eval_manifest_path = resolve_manifest_path(spec_dir, &w.manifest_path);
         validate_unsealed_path("window manifest_path", &eval_manifest_path)?;
+        if w.manifest_sha256.is_some() {
+            let _ = verify_optional_file_sha256(
+                &format!("window '{w_label}' manifest_sha256"),
+                &eval_manifest_path,
+                w.manifest_sha256.as_deref(),
+            )?;
+        }
         let (eval_manifest, eval_configs) =
             load_manifest_and_configs(&calib_label, &eval_manifest_path)?;
         if let Some(m) = eval_manifest.min_m_cum_trials {
@@ -564,6 +618,13 @@ pub fn run_walkforward_from_spec_file_with_promotion_overrides(
                     .context("missing calibration_manifest_path")?;
                 let resolved_cp = resolve_manifest_path(spec_dir, raw_cp);
                 validate_unsealed_path("window calibration_manifest_path", &resolved_cp)?;
+                if w.calibration_manifest_sha256.is_some() {
+                    let _ = verify_optional_file_sha256(
+                        &format!("window '{w_label}' calibration_manifest_sha256"),
+                        &resolved_cp,
+                        w.calibration_manifest_sha256.as_deref(),
+                    )?;
+                }
                 let (prior_manifest, prior_configs) =
                     load_manifest_and_configs(&calib_label, &resolved_cp)?;
                 if let Some(m) = prior_manifest.min_m_cum_trials {

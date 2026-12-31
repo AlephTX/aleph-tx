@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -17,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from aleph_sealed_eval_gateway import (  # noqa: E402
     _aggregate_shadow_windows,
     _extract_shadow_window_metrics,
+    _verify_cross_venue_manifest,
     _verify_manifest_evaluator_sha256,
 )
 
@@ -200,6 +203,177 @@ class SealedEvalGatewayTests(unittest.TestCase):
             "BREAKER_KILLED",
         )
         self.assertEqual(agg_funding_drag["breaker"]["verdict"], "BREAKER_KILLED")
+
+    def test_verify_cross_venue_manifest_recursive_nested_walkforward_dag_tamper_and_cycle(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_root = root / "configs"
+            tape_root = root / "tapes"
+            sub_dir = cfg_root / "w34"
+            sub_dir.mkdir(parents=True)
+            tape_root.mkdir(parents=True)
+
+            tape_file = tape_root / "mu.ndjson"
+            tape_file.write_text('{"now_ms": 1000}\n', encoding="utf-8")
+            tape_sha = hashlib.sha256(tape_file.read_bytes()).hexdigest()
+
+            cfg_file = sub_dir / "mu_cfg.json"
+            cfg_file.write_text('{"entry_bp": 5.0}\n', encoding="utf-8")
+            os.chmod(cfg_file, 0o600)
+            cfg_sha = hashlib.sha256(cfg_file.read_bytes()).hexdigest()
+
+            # Child manifest uses relative config_path ("mu_cfg.json") resolved vs child's parent.
+            child_manifest = sub_dir / "manifest.json"
+            child_obj = {
+                "entries": [
+                    {
+                        "symbol": "MU",
+                        "venue_pair": "entropy_lighter",
+                        "config_path": "mu_cfg.json",
+                        "config_sha256": cfg_sha,
+                        "tape_path": str(tape_file),
+                        "tape_sha256": tape_sha,
+                    }
+                ]
+            }
+            child_manifest.write_text(json.dumps(child_obj), encoding="utf-8")
+            os.chmod(child_manifest, 0o600)
+            child_sha = hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+
+            # Top-level WalkForwardStressSpec referencing the SAME child manifest twice (valid
+            # PriorWindow DAG reuse across W34 manifest & W35 calibration_manifest).
+            spec_path = cfg_root / "stress_spec.json"
+            spec_obj: dict[str, Any] = {
+                "walkforward": {
+                    "calibration_mode": "prior_window",
+                    "windows": [
+                        {
+                            "window_label": "W34",
+                            "manifest_path": "w34/manifest.json",
+                            "manifest_sha256": child_sha,
+                            "calibration_manifest_path": "w34/manifest.json",
+                            "calibration_manifest_sha256": child_sha,
+                        }
+                    ],
+                }
+            }
+            spec_path.write_text(json.dumps(spec_obj), encoding="utf-8")
+            os.chmod(spec_path, 0o600)
+
+            # (1) Valid nested stress spec passes with require_hashes=True & reject_writable_roots.
+            _verify_cross_venue_manifest(
+                spec_obj,
+                spec_path,
+                prereg_root=cfg_root,
+                config_roots=(cfg_root,),
+                tape_roots=(tape_root,),
+                reject_writable_roots=(cfg_root,),
+                require_hashes=True,
+            )
+
+            # (2) Tampering a nested leaf tape (2 levels deep!) MUST fail closed!
+            tape_file.write_text('{"now_ms": 9999}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "tape_sha256 mismatch"):
+                _verify_cross_venue_manifest(
+                    spec_obj,
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=True,
+                )
+            tape_file.write_text('{"now_ms": 1000}\n', encoding="utf-8")
+
+            # (3) Nested leaf tape escaping tape_roots MUST fail closed!
+            escaped_tape = root / "outside.ndjson"
+            escaped_tape.write_text('{"now_ms": 1000}\n', encoding="utf-8")
+            esc_sha = hashlib.sha256(escaped_tape.read_bytes()).hexdigest()
+            esc_manifest = sub_dir / "esc_manifest.json"
+            esc_manifest.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "config_path": "mu_cfg.json",
+                                "config_sha256": cfg_sha,
+                                "tape_path": str(escaped_tape),
+                                "tape_sha256": esc_sha,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(esc_manifest, 0o600)
+            esc_m_sha = hashlib.sha256(esc_manifest.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "escapes allowed roots"):
+                _verify_cross_venue_manifest(
+                    {
+                        "windows": [
+                            {
+                                "manifest_path": "w34/esc_manifest.json",
+                                "manifest_sha256": esc_m_sha,
+                            }
+                        ]
+                    },
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=True,
+                )
+
+            # (4) Cyclic nested manifests (a.json -> b.json -> a.json) MUST fail closed!
+            cyc_a = sub_dir / "cyc_a.json"
+            cyc_b = sub_dir / "cyc_b.json"
+            cyc_a.write_text(json.dumps({"manifest_path": "cyc_b.json"}), encoding="utf-8")
+            cyc_b.write_text(json.dumps({"manifest_path": "cyc_a.json"}), encoding="utf-8")
+            os.chmod(cyc_a, 0o600)
+            os.chmod(cyc_b, 0o600)
+            with self.assertRaisesRegex(ValueError, "cyclic nested"):
+                _verify_cross_venue_manifest(
+                    {"manifest_path": "w34/cyc_a.json"},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=False,
+                )
+
+            # (5) Nested manifest placed inside tape_roots instead of config_roots MUST fail closed!
+            rogue_manifest = tape_root / "rogue_manifest.json"
+            rogue_manifest.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "escapes allowed roots"):
+                _verify_cross_venue_manifest(
+                    {"manifest_path": str(rogue_manifest)},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=False,
+                )
+
+            # (6) Group/world-writable nested config MUST fail closed!
+            os.chmod(cfg_file, 0o666)
+            try:
+                with self.assertRaisesRegex(PermissionError, "group/world-writable"):
+                    _verify_cross_venue_manifest(
+                        spec_obj,
+                        spec_path,
+                        prereg_root=cfg_root,
+                        config_roots=(cfg_root,),
+                        tape_roots=(tape_root,),
+                        reject_writable_roots=(cfg_root,),
+                        require_hashes=True,
+                    )
+            finally:
+                os.chmod(cfg_file, 0o600)
 
 
 if __name__ == "__main__":

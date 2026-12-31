@@ -139,6 +139,7 @@ fn sym_spec(symbol: &str) -> PortfolioSymbolSpec {
         clip_usd_override: None,
         base_imr_fraction: Some(0.20),
         off_hours_imr_multiplier: None,
+        ..Default::default()
     }
 }
 

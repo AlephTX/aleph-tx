@@ -473,6 +473,21 @@ pub fn run_ablation_matrix_from_manifest_file(
             cfg_path.display(),
             entry.symbol
         );
+        if entry.config_sha256.is_some() {
+            let _ = super::dossier::verify_optional_file_sha256(
+                &format!("symbol '{}' config_sha256", entry.symbol),
+                &cfg_path,
+                entry.config_sha256.as_deref(),
+            )?;
+        }
+        if entry.tape_sha256.is_some() {
+            let tape_path = resolve_manifest_path(base_dir, &entry.tape_path);
+            let _ = super::dossier::verify_optional_file_sha256(
+                &format!("symbol '{}' tape_sha256", entry.symbol),
+                &tape_path,
+                entry.tape_sha256.as_deref(),
+            )?;
+        }
         let raw_cfg = fs::read_to_string(&cfg_path)
             .with_context(|| format!("read basis config '{}'", cfg_path.display()))?;
         let mut cfg: BasisReplayConfig = serde_json::from_str(&raw_cfg)

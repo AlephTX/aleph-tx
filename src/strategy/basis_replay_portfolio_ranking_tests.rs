@@ -163,6 +163,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.20),
                 off_hours_imr_multiplier: None,
+                ..Default::default()
             },
             PortfolioSymbolSpec {
                 symbol: "GHOST_B".into(),
@@ -173,6 +174,7 @@ fn two_sym_manifest(gross_cap: f64, max_share: f64) -> PortfolioReplayManifest {
                 clip_usd_override: None,
                 base_imr_fraction: Some(0.20),
                 off_hours_imr_multiplier: None,
+                ..Default::default()
             },
         ],
     }

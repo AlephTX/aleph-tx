@@ -199,6 +199,8 @@ fn m31_r2_p1_2_timestamp_calibration_overlap_purging_prior_window_and_wide_warmu
 fn m31_r2_p1_3_p1_4_and_p2_1_stress_baseline_pbo_override_and_worst_scenario_guards() {
     // [P1-3] Stress spec with target_arm=None and stressed scenarios[0] MUST fail closed!
     let wf_spec = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: BasisPortfolioRiskCalibrationConfig {
             total_cap_usd: 200.0,
@@ -218,9 +220,12 @@ fn m31_r2_p1_3_p1_4_and_p2_1_stress_baseline_pbo_override_and_worst_scenario_gua
             window_label: "W34".into(),
             manifest_path: PathBuf::from("w34.json"),
             calibration_manifest_path: None,
+            ..Default::default()
         }],
     };
     let stressed_first_no_target = WalkForwardStressSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         walkforward: wf_spec.clone(),
         target_arm: None,
         scenarios: vec![WalkForwardStressScenario {
@@ -235,6 +240,8 @@ fn m31_r2_p1_3_p1_4_and_p2_1_stress_baseline_pbo_override_and_worst_scenario_gua
     );
     // Explicit target_arm allows running standalone stressed scenarios cleanly.
     let stressed_first_explicit = WalkForwardStressSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         walkforward: wf_spec,
         target_arm: Some("baseline_fifo".into()),
         scenarios: vec![WalkForwardStressScenario {

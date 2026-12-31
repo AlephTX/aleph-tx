@@ -499,10 +499,13 @@ fn m30_b_cli_evaluate_promotion_markdown_mcum_propagation_and_backcompat() {
             window_label: format!("W{}", 34 + w_idx),
             manifest_path: mp,
             calibration_manifest_path: None,
+            ..Default::default()
         });
     }
 
     let spec = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: BasisPortfolioRiskCalibrationConfig {
             total_cap_usd: 200.0,

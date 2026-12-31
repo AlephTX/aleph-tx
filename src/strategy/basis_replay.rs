@@ -4040,6 +4040,12 @@ pub struct PortfolioSymbolSpec {
     pub base_imr_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_hours_imr_multiplier: Option<f64>,
+    /// Optional 64-char hex SHA-256 of `config_path` verified against disk (`Milestone 32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
+    /// Optional 64-char hex SHA-256 of `tape_path` verified against disk (`Milestone 32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tape_sha256: Option<String>,
 }
 
 impl PortfolioSymbolSpec {
@@ -4070,6 +4076,14 @@ impl PortfolioSymbolSpec {
             );
         }
         flat_ranking::validate_symbol_off_hours_mult(&self.symbol, self.off_hours_imr_multiplier)?;
+        dossier::validate_optional_sha256_hex(
+            &format!("portfolio manifest entry '{}' config_sha256", self.symbol),
+            self.config_sha256.as_deref(),
+        )?;
+        dossier::validate_optional_sha256_hex(
+            &format!("portfolio manifest entry '{}' tape_sha256", self.symbol),
+            self.tape_sha256.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -5093,6 +5107,10 @@ pub mod promotion;
 #[path = "basis_replay_stress.rs"]
 pub mod stress;
 pub use stress::run_portfolio_stress_cli_args;
+
+#[path = "basis_replay_dossier.rs"]
+pub mod dossier;
+pub use dossier::run_portfolio_dossier_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

@@ -495,10 +495,13 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
             window_label: format!("W{}", 34 + w_idx),
             manifest_path: mp,
             calibration_manifest_path: None,
+            ..Default::default()
         });
     }
 
     let base_wf_spec = WalkForwardSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
         calibration: BasisPortfolioRiskCalibrationConfig {
             total_cap_usd: 200.0,
@@ -519,6 +522,8 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
 
     // (1) Passing stress suite (0bp/0ms, +0.25bp/leg, +100ms hedge delay) via CLI.
     let pass_spec = WalkForwardStressSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         walkforward: base_wf_spec.clone(),
         target_arm: None,
         scenarios: vec![
@@ -591,6 +596,8 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
 
     // (2) Extreme fee stress (+25bp/leg) kills survival -> --require-survival fails closed!
     let kill_spec = WalkForwardStressSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         walkforward: base_wf_spec.clone(),
         target_arm: Some(report.evaluated_target_arm.clone()),
         scenarios: vec![
@@ -652,6 +659,8 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
     assert!(neg_fee_spec.validate().is_err());
 
     let missing_arm_spec = WalkForwardStressSpec {
+        evaluator_sha256: None,
+        min_m_cum_trials: None,
         walkforward: base_wf_spec,
         target_arm: Some("nonexistent_arm".into()),
         scenarios: vec![WalkForwardStressScenario::default()],
