@@ -29,12 +29,9 @@ use super::ws_codec::{LighterWsEndpoint, resolve_lighter_ws_url};
 use crate::transport::ReconnectBackoff;
 use aleph_domain::{Clock, SystemClock};
 use anyhow::{Context, Result, ensure};
+pub use codec::{FrameProtocolError, LighterPublicTradeParser, ParsedTradeFrameMeta};
 #[cfg(test)]
-pub(crate) use codec::{
-    FrameProtocolError, ParsedTradeFrame, TradeDedup, parse_public_trade_frame,
-};
-#[cfg(not(test))]
-use codec::{ParsedTradeFrame, TradeDedup, parse_public_trade_frame};
+pub(crate) use codec::{ParsedTradeFrame, TradeDedup, parse_public_trade_frame};
 use futures::{SinkExt, StreamExt};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -401,12 +398,15 @@ async fn run_worker(
     mut stop_rx: oneshot::Receiver<()>,
 ) {
     let mut backoff = cfg.reconnect_backoff.clone();
-    let mut dedup = TradeDedup::new(MAX_SEEN_TRADE_IDS);
+    let mut parser = LighterPublicTradeParser::from_subscribed(subscribed, MAX_SEEN_TRADE_IDS);
+    let mut prints_buf = Vec::with_capacity(64);
     loop {
         if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return;
         }
-        match run_single_connection(&cfg, &subscribed, &queue, &mut dedup, &mut stop_rx).await {
+        parser.reset_connection();
+        match run_single_connection(&cfg, &queue, &mut parser, &mut prints_buf, &mut stop_rx).await
+        {
             ConnectionExit::Stopped => return,
             ConnectionExit::Restart { healthy_for } => {
                 if healthy_for >= backoff.stable_after() {
@@ -430,9 +430,9 @@ enum ConnectionExit {
 
 async fn run_single_connection(
     cfg: &LighterPublicTradeStreamConfig,
-    subscribed: &BTreeSet<i64>,
     queue: &Arc<TradeEventQueue>,
-    dedup: &mut TradeDedup,
+    parser: &mut LighterPublicTradeParser,
+    prints_buf: &mut Vec<LighterPublicTrade>,
     stop_rx: &mut oneshot::Receiver<()>,
 ) -> ConnectionExit {
     let connect_fut = tokio::time::timeout(
@@ -453,12 +453,8 @@ async fn run_single_connection(
         }
     };
     let (mut sink, mut stream) = ws.split();
-    for &market_id in subscribed {
-        let sub = serde_json::json!({
-            "type": "subscribe",
-            "channel": format!("trade/{market_id}"),
-        })
-        .to_string();
+    for &market_id in parser.subscribed() {
+        let sub = format!(r#"{{"type":"subscribe","channel":"trade/{market_id}"}}"#);
         match send_ws_bounded(&mut sink, Message::Text(sub.into()), stop_rx).await {
             SendOutcome::Sent => {}
             SendOutcome::Stopped => return ConnectionExit::Stopped,
@@ -471,8 +467,6 @@ async fn run_single_connection(
         }
     }
 
-    let mut acked = BTreeSet::new();
-    let mut ready_emitted = false;
     let mut ready_since: Option<Instant> = None;
     let mut last_rx = Instant::now();
     let stale_timeout = cfg.effective_stale_timeout();
@@ -492,7 +486,7 @@ async fn run_single_connection(
                 // Drop socket immediately on stop so Drop::join() never blocks on half-open TCP.
                 return ConnectionExit::Stopped;
             }
-            _ = tokio::time::sleep_until(sub_deadline), if !ready_emitted => {
+            _ = tokio::time::sleep_until(sub_deadline), if !parser.is_ready() => {
                 emit_barrier(queue, TradeStreamBarrierReason::SubscriptionTimeout);
                 return close_and_exit(&mut sink, stop_rx, healthy_for).await;
             }
@@ -516,12 +510,10 @@ async fn run_single_connection(
                     Some(Ok(Message::Text(text))) => {
                         let res = handle_payload(
                             text.as_str(),
-                            subscribed,
-                            &mut acked,
-                            &mut ready_emitted,
+                            parser,
+                            prints_buf,
                             &mut ready_since,
                             &mut last_rx,
-                            dedup,
                             queue,
                             &mut sink,
                             stop_rx,
@@ -539,12 +531,10 @@ async fn run_single_connection(
                         };
                         let res = handle_payload(
                             text,
-                            subscribed,
-                            &mut acked,
-                            &mut ready_emitted,
+                            parser,
+                            prints_buf,
                             &mut ready_since,
                             &mut last_rx,
-                            dedup,
                             queue,
                             &mut sink,
                             stop_rx,
@@ -583,12 +573,10 @@ async fn run_single_connection(
 #[allow(clippy::too_many_arguments)]
 async fn handle_payload<S, E>(
     payload: &str,
-    subscribed: &BTreeSet<i64>,
-    acked: &mut BTreeSet<i64>,
-    ready_emitted: &mut bool,
+    parser: &mut LighterPublicTradeParser,
+    prints_buf: &mut Vec<LighterPublicTrade>,
     ready_since: &mut Option<Instant>,
     last_rx: &mut Instant,
-    dedup: &mut TradeDedup,
     queue: &TradeEventQueue,
     sink: &mut S,
     stop_rx: &mut oneshot::Receiver<()>,
@@ -598,11 +586,10 @@ where
     S: futures::Sink<Message, Error = E> + Unpin,
 {
     let rx_ms = SystemClock.now_unix_ms();
-    match parse_public_trade_frame(payload, subscribed, acked, ready_emitted, dedup, rx_ms) {
-        Ok(ParsedTradeFrame::Ping) => {
+    match parser.parse_frame_into(payload, rx_ms, prints_buf) {
+        Ok(ParsedTradeFrameMeta::Ping) => {
             *last_rx = Instant::now();
-            let pong = serde_json::json!({"type": "pong"}).to_string();
-            match send_ws_bounded(sink, Message::Text(pong.into()), stop_rx).await {
+            match send_ws_bounded(sink, Message::Text(r#"{"type":"pong"}"#.into()), stop_rx).await {
                 SendOutcome::Sent => None,
                 SendOutcome::Stopped => Some(ConnectionExit::Stopped),
                 SendOutcome::Failed => {
@@ -611,13 +598,12 @@ where
                 }
             }
         }
-        Ok(ParsedTradeFrame::Keepalive) => {
+        Ok(ParsedTradeFrameMeta::Keepalive) => {
             *last_rx = Instant::now();
             None
         }
-        Ok(ParsedTradeFrame::Processed {
+        Ok(ParsedTradeFrameMeta::Processed {
             became_ready,
-            prints,
             skipped_invalid,
             duplicates,
         }) => {
@@ -632,8 +618,8 @@ where
                     return Some(close_and_exit(sink, stop_rx, Duration::ZERO).await);
                 }
             }
-            if *ready_emitted {
-                for p in prints {
+            if parser.is_ready() {
+                for p in prints_buf.drain(..) {
                     if queue.push_event(LighterPublicTradeEvent::TradePrint(p))
                         == PushOutcome::Lagged
                     {

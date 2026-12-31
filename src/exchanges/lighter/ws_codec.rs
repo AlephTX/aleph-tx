@@ -450,14 +450,28 @@ fn is_non_rpc_message_type(msg_type: &str) -> bool {
         || msg_type.starts_with("unsubscribed/")
 }
 
-/// Classify a raw Lighter WS JSON frame.
+/// Classify a raw Lighter WS JSON frame via the shared zero-DOM streaming pre-filter.
 pub fn classify_lighter_ws_response(raw: &str) -> LighterWsResponseClass {
+    use crate::exchanges::ws_json_fast::{FastObjectScan, parse_cow_str, scan_top_level_fields};
+    let malformed = || LighterWsResponseClass::Uncertain {
+        id: None,
+        status: None,
+        message: "malformed JSON WS frame".to_owned(),
+    };
+    let [type_raw] = match scan_top_level_fields(raw, ["type"]) {
+        FastObjectScan::Malformed => return malformed(),
+        FastObjectScan::NonObjectValid => return LighterWsResponseClass::NotRpcResponse,
+        FastObjectScan::Fields(fields) => fields,
+    };
+    if type_raw
+        .and_then(parse_cow_str)
+        .as_deref()
+        .is_some_and(is_non_rpc_message_type)
+    {
+        return LighterWsResponseClass::NotRpcResponse;
+    }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return LighterWsResponseClass::Uncertain {
-            id: None,
-            status: None,
-            message: "malformed JSON WS frame".to_owned(),
-        };
+        return malformed();
     };
     classify_lighter_ws_value(&val)
 }
@@ -661,10 +675,6 @@ pub fn classify_lighter_ws_value(val: &serde_json::Value) -> LighterWsResponseCl
     }
 
     // Ignore non-RPC frames (e.g. channel payloads without an explicit `type`).
-    if val.get("channel").is_some() {
-        return LighterWsResponseClass::NotRpcResponse;
-    }
-
     LighterWsResponseClass::NotRpcResponse
 }
 

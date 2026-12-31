@@ -633,3 +633,121 @@ async fn stop_mid_close_quietly_exits_worker_cleanly_without_repoll_panic() {
     );
     srv.abort();
 }
+
+#[test]
+fn zero_dom_parser_preserves_error_precedence_atomicity_and_reconnect_dedup() {
+    let mut parser = LighterPublicTradeParser::new([11], 8).unwrap();
+    let mut prints = Vec::new();
+    let now_ms = 1_800_000_000_000_u64;
+
+    // 1. Explicit null error is ignored; any non-null error type triggers VenueError.
+    assert_eq!(
+        parser.parse_frame_into(r#"{"type":"ping","error":null}"#, now_ms, &mut prints),
+        Ok(ParsedTradeFrameMeta::Ping)
+    );
+    for err_val in ["false", "0", "\"boom\"", "{}", "[]"] {
+        let raw = format!(r#"{{"type":"ping","error":{err_val}}}"#);
+        assert_eq!(
+            parser.parse_frame_into(&raw, now_ms, &mut prints),
+            Err(FrameProtocolError::VenueError),
+            "expected VenueError for error={err_val}"
+        );
+    }
+
+    // 2. Malformed trades on ping/error frames preserve InvalidJson precedence over VenueError/Ping.
+    for raw in [
+        r#"{"type":"ping","trades":null}"#,
+        r#"{"type":"error","trades":123}"#,
+        r#"{"type":"error","trades":[{"market_id":"bad"}]}"#,
+        r#"{"type":"ping","extra":"\uD800"}"#,
+    ] {
+        assert_eq!(
+            parser.parse_frame_into(raw, now_ms, &mut prints),
+            Err(FrameProtocolError::InvalidJson),
+            "expected InvalidJson for {raw}"
+        );
+    }
+
+    // 3. Out-of-order JSON fields & escaped channel/type strings work seamlessly.
+    let snap = r#"{"trades":[{"trade_id":"50","market_id":11}],"channel":"trade\/11","type":"subscribed\/trade"}"#;
+    assert_eq!(
+        parser.parse_frame_into(snap, now_ms, &mut prints),
+        Ok(ParsedTradeFrameMeta::Processed {
+            became_ready: true,
+            skipped_invalid: 0,
+            duplicates: 0,
+        })
+    );
+    assert!(parser.is_ready());
+    assert!(prints.is_empty());
+
+    // 4. Atomicity on mid-batch InvalidJson: earlier valid rows must NOT poison dedup or prints.
+    let bad_batch = r#"{"type":"update/trade","channel":"trade:11","trades":[
+        {"trade_id":77,"market_id":11,"timestamp":1800000000100,"price":"100.5","size":"1.0","is_maker_ask":true},
+        {"trade_id":78,"market_id":"bad_int","timestamp":1800000000100,"price":"100.5","size":"1.0","is_maker_ask":true}
+    ]}"#;
+    assert_eq!(
+        parser.parse_frame_into(bad_batch, now_ms, &mut prints),
+        Err(FrameProtocolError::InvalidJson)
+    );
+    assert!(prints.is_empty());
+
+    // Trade 77 must still be accepted cleanly (proving zero dedup poisoning) while exotic invalid rows skip cleanly.
+    let mixed = r#"{"trades":[
+        {"trade_id":77,"market_id":11,"timestamp":1800000000100,"price":"100.5","size":1.25,"is_maker_ask":true},
+        {"trade_id":18446744073709551615,"market_id":11,"price":"100.5","size":"1.0","is_maker_ask":true},
+        {"trade_id":100.0,"market_id":11,"price":"100.5","size":"1.0","is_maker_ask":true},
+        {"trade_id":79,"market_id":11,"price":true,"size":"1.0","is_maker_ask":true},
+        {"trade_id":80,"market_id":11,"price":{"bad":1},"size":[1],"is_maker_ask":true},
+        {"trade_id":50,"market_id":11,"price":"100.5","size":"1.0","is_maker_ask":false}
+    ],"channel":"trade:11","type":"update/trade"}"#;
+    assert_eq!(
+        parser.parse_frame_into(mixed, now_ms + 5, &mut prints),
+        Ok(ParsedTradeFrameMeta::Processed {
+            became_ready: false,
+            skipped_invalid: 4,
+            duplicates: 1,
+        })
+    );
+    assert_eq!(prints.len(), 1);
+    assert_eq!(prints[0].trade_id, 77);
+    assert!((prints[0].price - 100.5).abs() < 1e-12);
+    assert!((prints[0].size - 1.25).abs() < 1e-12);
+
+    // 5. reset_connection() clears snapshot readiness while retaining dedup across reconnects.
+    parser.reset_connection();
+    assert!(!parser.is_ready());
+    assert_eq!(
+        parser.parse_frame_into(
+            r#"{"type":"update/trade","channel":"trade:11","trades":[]}"#,
+            now_ms + 10,
+            &mut prints
+        ),
+        Err(FrameProtocolError::UpdateBeforeSnapshot)
+    );
+    assert_eq!(
+        parser.parse_frame_into(
+            r#"{"type":"subscribed/trade","channel":"trade:11","trades":[]}"#,
+            now_ms + 15,
+            &mut prints
+        ),
+        Ok(ParsedTradeFrameMeta::Processed {
+            became_ready: true,
+            skipped_invalid: 0,
+            duplicates: 0,
+        })
+    );
+    assert_eq!(
+        parser.parse_frame_into(
+            r#"{"type":"update/trade","channel":"trade:11","trades":[{"trade_id":77,"market_id":11,"price":"100.5","size":"1.0","is_maker_ask":true}]}"#,
+            now_ms + 20,
+            &mut prints
+        ),
+        Ok(ParsedTradeFrameMeta::Processed {
+            became_ready: false,
+            skipped_invalid: 0,
+            duplicates: 1,
+        })
+    );
+    assert!(prints.is_empty());
+}

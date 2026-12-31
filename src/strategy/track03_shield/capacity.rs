@@ -420,15 +420,16 @@ impl Track03CapacityTracker {
         {
             xb.record_dispatch(now_ms, cancels);
         }
-        while let Some(front) = self.window.front() {
-            if now_ms.saturating_sub(front.ts_ms) >= CAPACITY_WINDOW_MS {
-                let old = self.window.pop_front().expect("checked front");
+        while self
+            .window
+            .front()
+            .is_some_and(|front| now_ms.saturating_sub(front.ts_ms) >= CAPACITY_WINDOW_MS)
+        {
+            if let Some(old) = self.window.pop_front() {
                 self.sum_places = self.sum_places.saturating_sub(u64::from(old.places));
                 self.sum_cancels = self.sum_cancels.saturating_sub(u64::from(old.cancels));
                 self.sum_iocs = self.sum_iocs.saturating_sub(u64::from(old.iocs));
                 self.sum_weight = self.sum_weight.saturating_sub(old.weight);
-            } else {
-                break;
             }
         }
         self.window.push_back(DispatchWindowEntry {

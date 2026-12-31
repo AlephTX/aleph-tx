@@ -5,17 +5,17 @@
 //! `PostOutcome` classification parity with the reference DOM classifier.
 
 use super::RequestShape;
+use crate::exchanges::ws_json_fast::{
+    FastObjectScan, JSON_WS, parse_cow_str, parse_u64, pick_fields, scan_top_level_fields,
+    starts_with_arr, starts_with_obj, visit_array_raw,
+};
 use crate::transport::{
     RejectEffect,
     http_rest::RateLimitReason,
     ws_exec::{PostOutcome, WsRpcReply},
 };
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::fmt;
 
-const JSON_WS: [char; 4] = [' ', '\t', '\n', '\r'];
 const HL_RATE_LIMIT_PREFIXES: [&str; 2] = ["too many requests", "too many cumulative requests"];
 
 /// Result of single-pass Hyperliquid WS frame classification.
@@ -67,217 +67,26 @@ fn is_definite_refusal(status: u16) -> bool {
     (400..500).contains(&status) && status != 408 && status != 499
 }
 
-fn starts_with_obj(raw: &str) -> bool {
-    raw.trim_start_matches(JSON_WS).starts_with('{')
-}
-
-fn starts_with_arr(raw: &str) -> bool {
-    raw.trim_start_matches(JSON_WS).starts_with('[')
-}
-
-fn parse_cow_str<'a>(raw: &'a RawValue) -> Option<Cow<'a, str>> {
-    serde_json::from_str::<Cow<'a, str>>(raw.get()).ok()
-}
-
-fn parse_u64(raw: &RawValue) -> Option<u64> {
-    serde_json::from_str::<u64>(raw.get()).ok()
-}
-
-fn deserialize_seeded<'de, S: DeserializeSeed<'de>>(
-    raw: &'de str,
-    seed: S,
-) -> Result<S::Value, serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(raw);
-    let val = seed.deserialize(&mut de)?;
-    de.end()?;
-    Ok(val)
-}
-
-/// Extract up to `N` named top-level JSON object fields as borrowed `&RawValue`s in a single pass
-/// using last-wins duplicate-key semantics matching `serde_json::Value`.
-fn pick_fields<'de, const N: usize>(
-    raw: &'de str,
-    keys: [&'static str; N],
-) -> Result<[Option<&'de RawValue>; N], serde_json::Error> {
-    struct PickSeed<const N: usize>([&'static str; N]);
-    impl<'de, const N: usize> DeserializeSeed<'de> for PickSeed<N> {
-        type Value = [Option<&'de RawValue>; N];
-        fn deserialize<D: serde::Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            struct V<const N: usize>([&'static str; N]);
-            impl<'de, const N: usize> Visitor<'de> for V<N> {
-                type Value = [Option<&'de RawValue>; N];
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("JSON object")
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = [None; N];
-                    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                        if let Some(idx) = self.0.iter().position(|&want| want == k.as_ref()) {
-                            out[idx] = Some(map.next_value::<&'de RawValue>()?);
-                        } else {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                    Ok(out)
-                }
-            }
-            deserializer.deserialize_map(V(self.0))
-        }
-    }
-    deserialize_seeded(raw, PickSeed(keys))
-}
-
-fn parse_hex4(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    let mut val = 0u16;
-    for &b in &bytes[..4] {
-        let d = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => return None,
-        };
-        val = (val << 4) | u16::from(d);
-    }
-    Some(val)
-}
-
-/// Zero-allocation linear byte pre-check matching `serde_json::Value`'s container recursion
-/// limit (`128` levels), IEEE-754 `f64` number range, and UTF-16 surrogate-pair / string-escape
-/// checks that `serde_json`'s `IgnoredAny` and `&RawValue` intentionally skip.
-///
-/// Normal frames (numbers without `e`/`E` and length `<= 300`, shallow nesting, plain strings)
-/// perform zero allocations and zero `serde_json::Number` parses.
-fn within_serde_value_limits(raw: &str) -> bool {
-    const MAX_CONTAINER_DEPTH: usize = 128;
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b'"' => {
-                i += 1;
-                let mut closed = false;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => {
-                            if i + 1 >= bytes.len() {
-                                return false;
-                            }
-                            match bytes[i + 1] {
-                                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                                    i += 2;
-                                }
-                                b'u' => {
-                                    let Some(u1) = bytes.get(i + 2..i + 6).and_then(parse_hex4)
-                                    else {
-                                        return false;
-                                    };
-                                    if (0xDC00..=0xDFFF).contains(&u1) {
-                                        return false;
-                                    }
-                                    if (0xD800..=0xDBFF).contains(&u1) {
-                                        if bytes.get(i + 6..i + 8) != Some(b"\\u") {
-                                            return false;
-                                        }
-                                        let Some(u2) =
-                                            bytes.get(i + 8..i + 12).and_then(parse_hex4)
-                                        else {
-                                            return false;
-                                        };
-                                        if !(0xDC00..=0xDFFF).contains(&u2) {
-                                            return false;
-                                        }
-                                        i += 12;
-                                    } else {
-                                        i += 6;
-                                    }
-                                }
-                                _ => return false,
-                            }
-                        }
-                        b'"' => {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        c if c < 0x20 => return false,
-                        _ => i += 1,
-                    }
-                }
-                if !closed {
-                    return false;
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                if depth >= MAX_CONTAINER_DEPTH {
-                    return false;
-                }
-                i += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                let mut has_exp = false;
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'0'..=b'9' | b'.' | b'+' | b'-' => i += 1,
-                        b'e' | b'E' => {
-                            has_exp = true;
-                            i += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                if (has_exp || (i - start) > 300)
-                    && serde_json::from_str::<serde_json::Number>(&raw[start..i]).is_err()
-                {
-                    return false;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    true
-}
-
 /// Single-pass Hyperliquid WS frame classifier (`channel == "post"` or `"error"`).
 pub(super) fn classify_frame_observed<'a>(
     raw: &'a str,
     shape_of: impl FnOnce(u64) -> Option<RequestShape>,
 ) -> ObservedWsReply<'a> {
-    if !within_serde_value_limits(raw) {
-        return malformed_reply();
-    }
-    if !starts_with_obj(raw) {
-        return match serde_json::from_str::<IgnoredAny>(raw) {
-            Ok(_) => ObservedWsReply {
+    let [channel_raw, data_raw] = match scan_top_level_fields(raw, ["channel", "data"]) {
+        FastObjectScan::Malformed => return malformed_reply(),
+        FastObjectScan::NonObjectValid => {
+            return ObservedWsReply {
                 reply: WsRpcReply::NonRpcFrame,
                 action_payload: None,
-            },
-            Err(_) => malformed_reply(),
-        };
-    }
-    let Ok([channel_raw, data_raw]) = pick_fields(raw, ["channel", "data"]) else {
-        return malformed_reply();
+            };
+        }
+        FastObjectScan::Fields(fields) => fields,
     };
 
     match channel_raw.and_then(parse_cow_str).as_deref() {
         Some("post") => {}
         Some("error") => {
-            let data_val =
-                data_raw.and_then(|d| serde_json::from_str::<serde_json::Value>(d.get()).ok());
+            let data_val = data_raw.and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok());
             let id = data_val
                 .as_ref()
                 .and_then(|d| d.get("id"))
@@ -306,8 +115,8 @@ pub(super) fn classify_frame_observed<'a>(
     }
 
     let [id_raw, response_raw] = data_raw
-        .filter(|d| starts_with_obj(d.get()))
-        .and_then(|d| pick_fields(d.get(), ["id", "response"]).ok())
+        .filter(|d| starts_with_obj(d))
+        .and_then(|d| pick_fields(d, ["id", "response"]).ok())
         .unwrap_or([None, None]);
     let id = id_raw.and_then(parse_u64);
     let shape = id.and_then(shape_of);
@@ -324,8 +133,8 @@ pub(super) fn classify_frame_observed<'a>(
         };
     };
 
-    let [kind_raw, payload_raw] = if starts_with_obj(response_raw.get()) {
-        pick_fields(response_raw.get(), ["type", "payload"]).unwrap_or([None, None])
+    let [kind_raw, payload_raw] = if starts_with_obj(response_raw) {
+        pick_fields(response_raw, ["type", "payload"]).unwrap_or([None, None])
     } else {
         [None, None]
     };
@@ -333,7 +142,7 @@ pub(super) fn classify_frame_observed<'a>(
 
     let (outcome, action_payload) = match kind.as_deref() {
         Some("action") => {
-            let captured = id.zip(payload_raw.map(RawValue::get));
+            let captured = id.zip(payload_raw);
             let outcome = match payload_raw {
                 Some(p) => classify_action_payload_raw(p, shape),
                 None => classify_action_payload_value(&serde_json::Value::Null, shape),
@@ -342,7 +151,7 @@ pub(super) fn classify_frame_observed<'a>(
         }
         Some("error") => {
             let val = payload_raw
-                .and_then(|p| serde_json::from_str::<serde_json::Value>(p.get()).ok())
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
                 .unwrap_or(serde_json::Value::Null);
             (classify_error_payload(&val), None)
         }
@@ -374,14 +183,14 @@ fn malformed_reply<'a>() -> ObservedWsReply<'a> {
     }
 }
 
-fn classify_action_payload_raw(payload_raw: &RawValue, shape: Option<RequestShape>) -> PostOutcome {
-    if starts_with_obj(payload_raw.get())
-        && let Some(fast) = try_classify_fast_ok_action(payload_raw.get(), shape)
+fn classify_action_payload_raw(payload_raw: &str, shape: Option<RequestShape>) -> PostOutcome {
+    if starts_with_obj(payload_raw)
+        && let Some(fast) = try_classify_fast_ok_action(payload_raw, shape)
     {
         return fast;
     }
-    let val = serde_json::from_str::<serde_json::Value>(payload_raw.get())
-        .unwrap_or(serde_json::Value::Null);
+    let val =
+        serde_json::from_str::<serde_json::Value>(payload_raw).unwrap_or(serde_json::Value::Null);
     classify_action_payload_value(&val, shape)
 }
 
@@ -391,22 +200,22 @@ enum FastItemStatus<'a> {
         oid: Option<u64>,
     },
     Error(Cow<'a, str>),
-    Unrecognized(&'a RawValue),
+    Unrecognized(&'a str),
 }
 
-fn parse_oid_object(raw: &RawValue) -> Option<u64> {
-    if !starts_with_obj(raw.get()) {
+fn parse_oid_object(raw: &str) -> Option<u64> {
+    if !starts_with_obj(raw) {
         return None;
     }
-    let [oid_raw] = pick_fields(raw.get(), ["oid"]).ok()?;
+    let [oid_raw] = pick_fields(raw, ["oid"]).ok()?;
     parse_u64(oid_raw?)
 }
 
-fn parse_fast_item_status<'a>(raw: &'a RawValue) -> FastItemStatus<'a> {
-    let text = raw.get().trim_start_matches(JSON_WS);
+fn parse_fast_item_status<'a>(raw: &'a str) -> FastItemStatus<'a> {
+    let text = raw.trim_start_matches(JSON_WS);
     if text.starts_with('"') {
-        return match serde_json::from_str::<Cow<'a, str>>(text) {
-            Ok(s) if s == "success" => FastItemStatus::Accepted {
+        return match parse_cow_str(text) {
+            Some(s) if s == "success" => FastItemStatus::Accepted {
                 label: "success",
                 oid: None,
             },
@@ -449,64 +258,45 @@ struct StatusesSummary<'a> {
     first_error: Option<Cow<'a, str>>,
 }
 
-struct StatusesSummarySeed;
-
-impl<'de> DeserializeSeed<'de> for StatusesSummarySeed {
-    type Value = StatusesSummary<'de>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = StatusesSummary<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("statuses array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut s = StatusesSummary {
-                    count: 0,
-                    first: None,
-                    accepted: 0,
-                    refused: 0,
-                    unrecognized: 0,
-                    common_label: None,
-                    labels_differ: false,
-                    first_error: None,
-                };
-                while let Some(elem) = seq.next_element::<&'de RawValue>()? {
-                    let parsed = parse_fast_item_status(elem);
-                    match &parsed {
-                        FastItemStatus::Accepted { label, .. } => {
-                            s.accepted += 1;
-                            match s.common_label {
-                                None => s.common_label = Some(*label),
-                                Some(prev) if prev != *label => s.labels_differ = true,
-                                Some(_) => {}
-                            }
-                        }
-                        FastItemStatus::Error(err) => {
-                            s.refused += 1;
-                            if s.first_error.is_none() {
-                                s.first_error = Some(err.clone());
-                            }
-                        }
-                        FastItemStatus::Unrecognized(_) => s.unrecognized += 1,
-                    }
-                    if s.count == 0 {
-                        s.first = Some(parsed);
-                    }
-                    s.count += 1;
+fn summarize_statuses_array<'a>(raw: &'a str) -> Result<StatusesSummary<'a>, ()> {
+    let mut s = StatusesSummary {
+        count: 0,
+        first: None,
+        accepted: 0,
+        refused: 0,
+        unrecognized: 0,
+        common_label: None,
+        labels_differ: false,
+        first_error: None,
+    };
+    visit_array_raw(raw, |elem| {
+        let parsed = parse_fast_item_status(elem);
+        match &parsed {
+            FastItemStatus::Accepted { label, .. } => {
+                s.accepted += 1;
+                match s.common_label {
+                    None => s.common_label = Some(*label),
+                    Some(prev) if prev != *label => s.labels_differ = true,
+                    Some(_) => {}
                 }
-                Ok(s)
             }
+            FastItemStatus::Error(err) => {
+                s.refused += 1;
+                if s.first_error.is_none() {
+                    s.first_error = Some(err.clone());
+                }
+            }
+            FastItemStatus::Unrecognized(_) => s.unrecognized += 1,
         }
-        deserializer.deserialize_seq(V)
-    }
+        if s.count == 0 {
+            s.first = Some(parsed);
+        }
+        s.count += 1;
+    })?;
+    Ok(s)
 }
 
-fn is_transmission_raw(err_type: Option<&RawValue>, code: Option<&RawValue>) -> bool {
+fn is_transmission_raw(err_type: Option<&str>, code: Option<&str>) -> bool {
     err_type
         .and_then(parse_cow_str)
         .is_some_and(|t| t.eq_ignore_ascii_case("Transmission"))
@@ -529,17 +319,17 @@ fn try_classify_fast_ok_action(
 }
 
 fn classify_ok_response_raw(
-    response_raw: Option<&RawValue>,
+    response_raw: Option<&str>,
     shape: Option<RequestShape>,
 ) -> PostOutcome {
     let statuses_raw = response_raw
-        .filter(|r| starts_with_obj(r.get()))
-        .and_then(|r| pick_fields(r.get(), ["data"]).ok())
+        .filter(|r| starts_with_obj(r))
+        .and_then(|r| pick_fields(r, ["data"]).ok())
         .and_then(|[d]| d)
-        .filter(|d| starts_with_obj(d.get()))
-        .and_then(|d| pick_fields(d.get(), ["statuses"]).ok())
+        .filter(|d| starts_with_obj(d))
+        .and_then(|d| pick_fields(d, ["statuses"]).ok())
         .and_then(|[s]| s)
-        .filter(|s| starts_with_arr(s.get()));
+        .filter(|s| starts_with_arr(s));
 
     let Some(statuses_raw) = statuses_raw else {
         if let Some(shape) = shape.filter(|s| s.kind.expects_statuses()) {
@@ -558,7 +348,7 @@ fn classify_ok_response_raw(
         };
     };
 
-    let Ok(summary) = deserialize_seeded(statuses_raw.get(), StatusesSummarySeed) else {
+    let Ok(summary) = summarize_statuses_array(statuses_raw) else {
         return PostOutcome::Uncertain {
             status: Some(200),
             message: "malformed Hyperliquid statuses array".to_owned(),
@@ -593,9 +383,9 @@ fn classify_ok_response_raw(
                 effect: shape.map_or(RejectEffect::Unknown, |s| s.kind.item_error_effect()),
             },
             FastItemStatus::Unrecognized(raw_item) => {
-                let formatted = serde_json::from_str::<serde_json::Value>(raw_item.get())
+                let formatted = serde_json::from_str::<serde_json::Value>(raw_item)
                     .map(|v| v.to_string())
-                    .unwrap_or_else(|_| raw_item.get().to_owned());
+                    .unwrap_or_else(|_| raw_item.to_owned());
                 PostOutcome::Uncertain {
                     status: Some(200),
                     message: format!("unrecognized Hyperliquid status entry: {formatted}"),

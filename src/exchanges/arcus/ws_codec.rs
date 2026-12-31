@@ -370,14 +370,51 @@ fn contains_code_token(haystack: &str, token: &str) -> bool {
     })
 }
 
+fn is_arcus_non_rpc_type(msg_type: &str) -> bool {
+    matches!(
+        msg_type,
+        "connected"
+            | "subscribed"
+            | "unsubscribed"
+            | "degraded"
+            | "channel_data"
+            | "pong"
+            | "ping"
+            | "heartbeat"
+    )
+}
+
+fn malformed_arcus_ws_response() -> ArcusWsResponseClass {
+    ArcusWsResponseClass::Uncertain {
+        id: None,
+        status: None,
+        message: "malformed JSON WS frame".to_owned(),
+    }
+}
+
 /// Classify a raw Arcus WS text frame as an RPC response (or `NotRpcResponse`).
+///
+/// Uses a zero-DOM single-pass pre-filter for high-frequency streaming and heartbeat
+/// frames (`channel_data`, `heartbeat`, `pong`, public string-id BBO/book frames),
+/// falling back to [`classify_ws_value`] for RPC replies with identical semantics.
 pub fn classify_ws_response(raw: &str) -> ArcusWsResponseClass {
+    use crate::exchanges::ws_json_fast::{
+        FastObjectScan, parse_cow_str, scan_top_level_fields, starts_with_str,
+    };
+    let [type_raw, id_raw] = match scan_top_level_fields(raw, ["type", "id"]) {
+        FastObjectScan::Malformed => return malformed_arcus_ws_response(),
+        FastObjectScan::NonObjectValid => return ArcusWsResponseClass::NotRpcResponse,
+        FastObjectScan::Fields(fields) => fields,
+    };
+    let msg_type = type_raw.and_then(parse_cow_str);
+    let msg_type_str = msg_type.as_deref().unwrap_or("");
+    if is_arcus_non_rpc_type(msg_type_str)
+        || (msg_type_str.is_empty() && id_raw.is_some_and(starts_with_str))
+    {
+        return ArcusWsResponseClass::NotRpcResponse;
+    }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return ArcusWsResponseClass::Uncertain {
-            id: None,
-            status: None,
-            message: "malformed JSON WS frame".to_owned(),
-        };
+        return malformed_arcus_ws_response();
     };
     classify_ws_value(&val)
 }
@@ -391,17 +428,7 @@ pub fn classify_ws_value(val: &serde_json::Value) -> ArcusWsResponseClass {
     let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     // `degraded` is a pending-subscription notice (websocket.md "Degraded subscribe"), not an
     // RPC reply.
-    if matches!(
-        msg_type,
-        "connected"
-            | "subscribed"
-            | "unsubscribed"
-            | "degraded"
-            | "channel_data"
-            | "pong"
-            | "ping"
-            | "heartbeat"
-    ) {
+    if is_arcus_non_rpc_type(msg_type) {
         return ArcusWsResponseClass::NotRpcResponse;
     }
 

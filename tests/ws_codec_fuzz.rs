@@ -2,7 +2,8 @@ use aleph_tx::exchanges::arcus::{
     SignedRequest as ArcusSignedRequest,
     ws_codec::{
         ArcusWsCodec, ArcusWsResponseClass, ArcusWsSignedPost,
-        classify_ws_response as classify_arcus_ws_response, reject_effect as arcus_reject_effect,
+        classify_ws_response as classify_arcus_ws_response,
+        classify_ws_value as classify_arcus_ws_value, reject_effect as arcus_reject_effect,
     },
 };
 use aleph_tx::exchanges::hyperliquid::{
@@ -12,7 +13,7 @@ use aleph_tx::exchanges::hyperliquid::{
 };
 use aleph_tx::exchanges::lighter::ws_codec::{
     LighterWsCodec, LighterWsOp, LighterWsResponseClass, classify_lighter_ws_response,
-    lighter_reject_effect,
+    classify_lighter_ws_value, lighter_reject_effect,
 };
 use aleph_tx::transport::ws_exec::{PostOutcome, WsPostCodec, WsRpcReply};
 use rust_decimal::Decimal;
@@ -158,13 +159,57 @@ impl SeededRng {
     }
 }
 
+fn ref_classify_arcus(raw: &str) -> ArcusWsResponseClass {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(val) => classify_arcus_ws_value(&val),
+        Err(_) => ArcusWsResponseClass::Uncertain {
+            id: None,
+            status: None,
+            message: "malformed JSON WS frame".to_owned(),
+        },
+    }
+}
+
+fn ref_classify_lighter(raw: &str) -> LighterWsResponseClass {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(val) => classify_lighter_ws_value(&val),
+        Err(_) => LighterWsResponseClass::Uncertain {
+            id: None,
+            status: None,
+            message: "malformed JSON WS frame".to_owned(),
+        },
+    }
+}
+
 #[test]
 fn fuzz_arcus_ws_codec_seeded() {
+    let deep_127 = format!(
+        r#"{{"type":"channel_data","x":{}{}}}"#,
+        "[".repeat(126),
+        "]".repeat(126)
+    );
+    let deep_128 = format!(
+        r#"{{"type":"channel_data","x":{}{}}}"#,
+        "[".repeat(127),
+        "]".repeat(127)
+    );
     let seeds = [
         r#"{"type":"connected"}"#,
         r#"{"type":"subscribed","channel":"orders"}"#,
         r#"{"type":"degraded","channel":"l2Orderbook","id":"NVDA-USD"}"#,
         r#"{"id":"BTC-USD","channel":"bbo"}"#,
+        r#"{"type":"channel_data","type":"error","id":9,"message":"dup key wins"}"#,
+        r#"{"type":"error","type":"channel_data","id":9}"#,
+        r#"{"typ\u0065":"chann\u0065l_data","contents":{"a":1}}"#,
+        r#"{"type":"channel_data","bad":"\uD800"}"#,
+        r#"{"type":"channel_data","bad":1e400}"#,
+        r#"{"type":"channel_data","bad":[1,2,]}"#,
+        r#"{"type":null,"id":"BTC-USD","status":500}"#,
+        r#"{"type":123,"id":"BTC-USD","error":"ignored-because-string-id"}"#,
+        r#"{"type":"","id":"BTC-USD"}"#,
+        r#"{"type":"error","id":"BTC-USD","message":"must-stay-error"}"#,
+        &deep_127,
+        &deep_128,
         r#"{"method":"placeOrder","id":1,"status":202,"result":{"orderId":"o1","clientId":"c1"}}"#,
         r#"{"method":"modifyOrder","id":2,"status":200,"result":{"orderId":"o2","status":"OPEN"}}"#,
         r#"{"method":"modifyOrder","id":3,"status":200,"result":{"rejectionReason":"POST_ONLY_WOULD_CROSS"}}"#,
@@ -181,14 +226,22 @@ fn fuzz_arcus_ws_codec_seeded() {
 
     let codec = ArcusWsCodec;
 
-    // 1. Seed corpus and prefix truncations
+    // 1. Seed corpus and prefix truncations (exact differential parity with DOM classifier)
     for seed in seeds {
-        let _ = classify_arcus_ws_response(seed);
+        assert_eq!(
+            classify_arcus_ws_response(seed),
+            ref_classify_arcus(seed),
+            "arcus seed parity mismatch: {seed}"
+        );
         let _ = codec.classify_response(seed);
         for end in 0..=seed.len() {
             if seed.is_char_boundary(end) {
                 let prefix = &seed[..end];
-                let _ = classify_arcus_ws_response(prefix);
+                assert_eq!(
+                    classify_arcus_ws_response(prefix),
+                    ref_classify_arcus(prefix),
+                    "arcus prefix parity mismatch: {prefix}"
+                );
                 let _ = codec.classify_response(prefix);
             }
         }
@@ -207,18 +260,26 @@ fn fuzz_arcus_ws_codec_seeded() {
         }
     ));
 
-    // 3. Seeded byte mutations + random JSON structures
+    // 3. Seeded byte mutations + random JSON structures (exact differential parity)
     let mut rng = SeededRng::new(0xA1E9_A2C5_0001);
     for i in 0..2_000 {
         let seed = seeds[i % seeds.len()];
         let mutated = rng.mutate_bytes(seed);
         let raw = String::from_utf8_lossy(&mutated);
-        let _ = classify_arcus_ws_response(&raw);
+        assert_eq!(
+            classify_arcus_ws_response(&raw),
+            ref_classify_arcus(&raw),
+            "arcus mutated parity mismatch iter={i}"
+        );
         let _ = codec.classify_response(&raw);
 
         let rand_val = rng.random_json_value(0);
         let rand_str = rand_val.to_string();
-        let _ = classify_arcus_ws_response(&rand_str);
+        assert_eq!(
+            classify_arcus_ws_response(&rand_str),
+            ref_classify_arcus(&rand_str),
+            "arcus random parity mismatch iter={i} raw={rand_str}"
+        );
         let _ = codec.classify_response(&rand_str);
         let _ = arcus_reject_effect(
             if i % 2 == 0 {
@@ -389,11 +450,29 @@ fn fuzz_lighter_ws_codec_seeded() {
     )
     .expect("valid batch tx");
 
+    let deep_127 = format!(
+        r#"{{"type":"update/order_book:0","x":{}{}}}"#,
+        "[".repeat(126),
+        "]".repeat(126)
+    );
+    let deep_128 = format!(
+        r#"{{"type":"update/order_book:0","x":{}{}}}"#,
+        "[".repeat(127),
+        "]".repeat(127)
+    );
     let seeds = [
         r#"{"type":"connected"}"#,
         r#"{"type":"subscribed/order_book:0","channel":"order_book:0"}"#,
         r#"{"type":"update/order_book:0","channel":"order_book:0"}"#,
         r#"{"type":"pong"}"#,
+        r#"{"type":"update/order_book:0","type":"error","id":"8","message":"dup key wins"}"#,
+        r#"{"type":"error","type":"update/order_book:0","id":"8"}"#,
+        r#"{"typ\u0065":"update\/trade:11","trades":[]}"#,
+        r#"{"type":"update/order_book:0","bad":"\uD800"}"#,
+        r#"{"type":"update/order_book:0","bad":1e400}"#,
+        r#"{"type":"update/order_book:0","bad":[1,2,]}"#,
+        &deep_127,
+        &deep_128,
         r#"{"type":"jsonapi/sendtx","id":"1","code":200,"tx_hash":"0xabc"}"#,
         r#"{"type":"jsonapi/sendtxbatch","id":"2","code":200,"tx_hashes":["0x1","0x2"]}"#,
         r#"{"id":"3","error":{"code":23000,"message":"too many requests","retryAfterMs":2500}}"#,
@@ -403,16 +482,27 @@ fn fuzz_lighter_ws_codec_seeded() {
         r#"{"error":{"code":21711,"message":"id-less error"}}"#,
         r#"{"id":"7","status":503,"message":"upstream unavailable"}"#,
         r#"{}"#,
+        r#"[]"#,
+        r#"null"#,
+        r#""string-only""#,
     ];
 
     let codec = LighterWsCodec::new();
     for seed in seeds {
-        let _ = classify_lighter_ws_response(seed);
+        assert_eq!(
+            classify_lighter_ws_response(seed),
+            ref_classify_lighter(seed),
+            "lighter seed parity mismatch: {seed}"
+        );
         let _ = codec.classify_response(seed);
         for end in 0..=seed.len() {
             if seed.is_char_boundary(end) {
                 let prefix = &seed[..end];
-                let _ = classify_lighter_ws_response(prefix);
+                assert_eq!(
+                    classify_lighter_ws_response(prefix),
+                    ref_classify_lighter(prefix),
+                    "lighter prefix parity mismatch: {prefix}"
+                );
                 let _ = codec.classify_response(prefix);
             }
         }
@@ -432,12 +522,20 @@ fn fuzz_lighter_ws_codec_seeded() {
         let seed = seeds[i % seeds.len()];
         let mutated = rng.mutate_bytes(seed);
         let raw = String::from_utf8_lossy(&mutated);
-        let _ = classify_lighter_ws_response(&raw);
+        assert_eq!(
+            classify_lighter_ws_response(&raw),
+            ref_classify_lighter(&raw),
+            "lighter mutated parity mismatch iter={i}"
+        );
         let _ = codec.classify_response(&raw);
 
         let rand_val = rng.random_json_value(0);
         let rand_str = rand_val.to_string();
-        let _ = classify_lighter_ws_response(&rand_str);
+        assert_eq!(
+            classify_lighter_ws_response(&rand_str),
+            ref_classify_lighter(&rand_str),
+            "lighter random parity mismatch iter={i} raw={rand_str}"
+        );
         let _ = codec.classify_response(&rand_str);
         let _ = lighter_reject_effect(Some((rng.next_u64() % 30_000) as i32), i % 2 == 1);
     }
