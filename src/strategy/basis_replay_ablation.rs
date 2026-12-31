@@ -19,6 +19,7 @@ use crate::strategy::basis_rotation::CapRotationConfig;
 pub use cli::run_portfolio_ablation_cli_args;
 use guard::validate_unsealed_path;
 pub use guard::{validate_unsealed_identifier, validate_unsealed_manifest};
+pub(super) use metrics::verify_parity_internal_consistency;
 pub use metrics::{
     AblationArmReport, AblationBaselineDeltas, AblationKernelMetrics, DualKernelParityCheck,
     ParityTolerance, PortfolioAblationMatrixReport, SymbolEquitySummary,

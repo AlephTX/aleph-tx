@@ -10,6 +10,7 @@ use super::super::ablation::guard::{
 use super::super::promotion::{PromotionVerdict, WalkForwardPromotionOverrides};
 use super::super::stress::WalkForwardStressSpec;
 use super::super::*;
+use super::verify::verify_dossier_matches_stress_spec;
 use super::{
     WalkForwardPromotionDossier, collect_stress_spec_input_digests, compute_inputs_bundle_sha256,
     run_promotion_dossier_from_stress_spec_file, validate_optional_sha256_hex,
@@ -479,6 +480,7 @@ pub fn run_portfolio_verify_dossier_cli_args(args: &[String]) -> Result<serde_js
             spec_path.display(),
             dossier.inputs_bundle_sha256
         );
+        verify_dossier_matches_stress_spec(&dossier, spec_path, &spec)?;
         spec_inputs_reverified = true;
     }
 

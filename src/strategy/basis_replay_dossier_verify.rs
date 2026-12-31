@@ -3,11 +3,17 @@
 //! dossier SHA-256, per-scenario walk-forward aggregate invariants, Attack-5 survival flags,
 //! worst-scenario ranking, and full baseline/scenario DSR+Bootstrap+PBO promotion recomputation.
 
+use super::super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::super::concentration::concentration_audits_match;
 use super::super::promotion::{
-    WalkForwardPromotionAudit, evaluate_walkforward_promotion, verify_report_aggregates,
+    WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
+    verify_report_aggregates,
 };
-use super::super::stress::{is_worse_scenario_outcome, pick_best_arm_index};
+use super::super::stress::{
+    WalkForwardStressScenario, WalkForwardStressSpec, is_worse_scenario_outcome,
+    pick_best_arm_index,
+};
+use super::super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::super::*;
 use super::{
     PROMOTION_DOSSIER_SCHEMA_VERSION, WalkForwardPromotionDossier,
@@ -134,6 +140,23 @@ fn verify_stress_report_semantics(dossier: &WalkForwardPromotionDossier) -> Resu
             seen_labels.insert(sc_label.to_owned()),
             "duplicate stress scenario label '{sc_label}' in dossier"
         );
+        validate_unsealed_identifier(
+            "scenario.walkforward.cohort_label",
+            &sc.walkforward.cohort_label,
+        )?;
+        for w in &sc.walkforward.windows {
+            validate_unsealed_identifier("window.window_label", &w.window_label)?;
+            validate_unsealed_identifier(
+                "window.calibration.cohort_label",
+                &w.calibration.cohort_label,
+            )?;
+            validate_unsealed_identifier("window.ablation.cohort_label", &w.ablation.cohort_label)?;
+            for arm in &w.ablation.arms {
+                for sym in &arm.same_kernel.symbol_equity_deltas {
+                    validate_unsealed_identifier("window.symbol", &sym.symbol)?;
+                }
+            }
+        }
         let _ = verify_report_aggregates(&sc.walkforward)?;
         ensure!(
             sc.target_arm_name == sr.evaluated_target_arm,
@@ -258,6 +281,7 @@ pub fn verify_dossier_digest(dossier: &WalkForwardPromotionDossier) -> Result<()
         "unsupported dossier schema_version '{}'",
         dossier.schema_version
     );
+    validate_unsealed_identifier("dossier.cohort_label", &dossier.cohort_label)?;
     validate_optional_sha256_hex(
         "dossier.inputs_bundle_sha256",
         Some(&dossier.inputs_bundle_sha256),
@@ -268,6 +292,7 @@ pub fn verify_dossier_digest(dossier: &WalkForwardPromotionDossier) -> Result<()
         "dossier input_digests cannot be empty"
     );
     for d in &dossier.input_digests {
+        validate_unsealed_identifier("dossier.input_digests.logical_ref", &d.logical_ref)?;
         validate_optional_sha256_hex(
             &format!("input_digests[{}].sha256", d.logical_ref),
             Some(&d.sha256),
@@ -302,5 +327,190 @@ pub fn verify_dossier_digest(dossier: &WalkForwardPromotionDossier) -> Result<()
             && dossier.blocking_reasons == reasons,
         "dossier top-level summary fields are inconsistent with stress_report"
     );
+    Ok(())
+}
+
+fn stress_scenarios_match(a: &WalkForwardStressScenario, b: &WalkForwardStressScenario) -> bool {
+    a.label.trim() == b.label.trim()
+        && f64_close(a.extra_fee_bps_per_leg, b.extra_fee_bps_per_leg)
+        && a.add_primary_order_delay_ms == b.add_primary_order_delay_ms
+        && a.add_hedge_order_delay_ms == b.add_hedge_order_delay_ms
+        && a.add_primary_feed_delay_ms == b.add_primary_feed_delay_ms
+        && a.add_hedge_feed_delay_ms == b.add_hedge_feed_delay_ms
+        && f64_close(a.min_survival_equity_usd, b.min_survival_equity_usd)
+        && a.max_survival_orphans == b.max_survival_orphans
+}
+
+fn cap_at_least_as_strict(dossier_cap: Option<f64>, spec_cap: Option<f64>) -> bool {
+    match spec_cap {
+        None => true,
+        Some(sc) => dossier_cap.is_some_and(|dc| dc.is_finite() && dc <= sc + 1e-12),
+    }
+}
+
+fn verify_policy_matches_or_tightens_spec(
+    dossier_pol: &WalkForwardPromotionPolicy,
+    spec_pol: &WalkForwardPromotionPolicy,
+) -> Result<()> {
+    let fixed_match = dossier_pol.min_windows == spec_pol.min_windows
+        && f64_close(
+            dossier_pol.min_breakeven_extra_bps,
+            spec_pol.min_breakeven_extra_bps,
+        )
+        && f64_close(
+            dossier_pol.max_stitched_drawdown_usd,
+            spec_pol.max_stitched_drawdown_usd,
+        )
+        && f64_close(
+            dossier_pol.max_window_drawdown_usd,
+            spec_pol.max_window_drawdown_usd,
+        )
+        && dossier_pol.max_total_orphans == spec_pol.max_total_orphans
+        && f64_close(dossier_pol.min_dsr_prob, spec_pol.min_dsr_prob)
+        && f64_close(
+            dossier_pol.min_prob_beat_baseline,
+            spec_pol.min_prob_beat_baseline,
+        )
+        && dossier_pol.bootstrap_samples == spec_pol.bootstrap_samples
+        && dossier_pol.bootstrap_block_len == spec_pol.bootstrap_block_len
+        && dossier_pol.bootstrap_seed == spec_pol.bootstrap_seed
+        && opt_f64_close(
+            dossier_pol.historical_trial_sr_std,
+            spec_pol.historical_trial_sr_std,
+        )
+        && dossier_pol.pbo_objective == spec_pol.pbo_objective
+        && opt_f64_close(
+            dossier_pol.min_ex_best_window_equity_usd,
+            spec_pol.min_ex_best_window_equity_usd,
+        )
+        && opt_f64_close(
+            dossier_pol.min_ex_best_symbol_equity_usd,
+            spec_pol.min_ex_best_symbol_equity_usd,
+        );
+    let embargo_ok = match spec_pol.pbo_embargo_windows {
+        None => true,
+        Some(se) => dossier_pol.pbo_embargo_windows.is_some_and(|de| de >= se),
+    };
+    ensure!(
+        fixed_match
+            && embargo_ok
+            && cap_at_least_as_strict(dossier_pol.max_pbo, spec_pol.max_pbo)
+            && cap_at_least_as_strict(
+                dossier_pol.max_top_window_share,
+                spec_pol.max_top_window_share
+            )
+            && cap_at_least_as_strict(
+                dossier_pol.max_top_symbol_share,
+                spec_pol.max_top_symbol_share
+            ),
+        "dossier promotion_policy is weaker than or inconsistent with preregistered stress spec"
+    );
+    Ok(())
+}
+
+/// Bind a verified [`WalkForwardPromotionDossier`] semantically to the preregistered
+/// [`WalkForwardStressSpec`] loaded by `--verify-spec-inputs`: scenarios, target_arm,
+/// calibration_mode, window labels, minimum `min_m_cum_trials` floor across spec and manifests,
+/// and promotion_policy strictness.
+pub(super) fn verify_dossier_matches_stress_spec(
+    dossier: &WalkForwardPromotionDossier,
+    spec_path: &Path,
+    spec: &WalkForwardStressSpec,
+) -> Result<()> {
+    ensure!(
+        spec.scenarios[0].is_zero_stress(),
+        "verify_spec_inputs requires scenarios[0] ('{}') to be an unstressed baseline",
+        spec.scenarios[0].label.trim()
+    );
+    let sr = &dossier.stress_report;
+    ensure!(
+        sr.scenarios.len() == spec.scenarios.len(),
+        "dossier scenario count ({}) does not match stress spec scenario count ({})",
+        sr.scenarios.len(),
+        spec.scenarios.len()
+    );
+    for (idx, (sc_rep, sc_spec)) in sr.scenarios.iter().zip(spec.scenarios.iter()).enumerate() {
+        ensure!(
+            stress_scenarios_match(&sc_rep.scenario, sc_spec),
+            "dossier scenarios[{idx}] ('{}') does not match stress spec ('{}')",
+            sc_rep.scenario.label.trim(),
+            sc_spec.label.trim()
+        );
+        ensure!(
+            sc_rep.walkforward.calibration_mode == spec.walkforward.calibration_mode,
+            "dossier scenarios[{idx}] calibration_mode does not match stress spec"
+        );
+        ensure!(
+            sc_rep.walkforward.windows.len() == spec.walkforward.windows.len(),
+            "dossier scenarios[{idx}] window count ({}) does not match stress spec ({})",
+            sc_rep.walkforward.windows.len(),
+            spec.walkforward.windows.len()
+        );
+        for (w_rep, w_spec) in sc_rep
+            .walkforward
+            .windows
+            .iter()
+            .zip(spec.walkforward.windows.iter())
+        {
+            ensure!(
+                w_rep.window_label.trim() == w_spec.window_label.trim(),
+                "dossier scenarios[{idx}] window_label '{}' does not match stress spec '{}'",
+                w_rep.window_label.trim(),
+                w_spec.window_label.trim()
+            );
+        }
+    }
+    if let Some(explicit_target) = &spec.target_arm {
+        ensure!(
+            dossier.evaluated_target_arm == explicit_target.trim(),
+            "dossier evaluated_target_arm '{}' does not match stress spec target_arm '{}'",
+            dossier.evaluated_target_arm,
+            explicit_target.trim()
+        );
+    }
+
+    let spec_dir = spec_path.parent();
+    let mut min_trials: Option<u64> =
+        match (spec.min_m_cum_trials, spec.walkforward.min_m_cum_trials) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    for w in &spec.walkforward.windows {
+        let w_label = w.window_label.trim();
+        let calib_label = format!("{}_{}", dossier.cohort_label, w_label);
+        let mp = resolve_manifest_path(spec_dir, &w.manifest_path);
+        validate_unsealed_path("verify_spec_inputs manifest_path", &mp)?;
+        let (em, _) = load_manifest_and_configs(&calib_label, &mp)?;
+        if let Some(m) = em.min_m_cum_trials {
+            min_trials = Some(min_trials.map_or(m, |c| c.max(m)));
+        }
+        if spec.walkforward.calibration_mode == WalkForwardCalibrationMode::PriorWindow
+            && let Some(raw_cp) = &w.calibration_manifest_path
+        {
+            let cp = resolve_manifest_path(spec_dir, raw_cp);
+            validate_unsealed_path("verify_spec_inputs calibration_manifest_path", &cp)?;
+            let (pm, _) = load_manifest_and_configs(&calib_label, &cp)?;
+            if let Some(m) = pm.min_m_cum_trials {
+                min_trials = Some(min_trials.map_or(m, |c| c.max(m)));
+            }
+        }
+    }
+    if let Some(req_min) = min_trials {
+        ensure!(
+            dossier.effective_trials_count >= req_min
+                && dossier.m_cum_trials_applied.is_some_and(|m| m >= req_min),
+            "dossier effective_trials_count ({}) / m_cum_trials_applied ({:?}) below stress spec min_m_cum_trials floor ({req_min})",
+            dossier.effective_trials_count,
+            dossier.m_cum_trials_applied
+        );
+    }
+
+    let expected_base_pol = spec.walkforward.promotion_policy.unwrap_or_default();
+    for (idx, sc) in sr.scenarios.iter().enumerate() {
+        let promo = sc.walkforward.promotion_audit.as_ref().with_context(|| {
+            format!("dossier scenarios[{idx}] missing required promotion_audit")
+        })?;
+        verify_policy_matches_or_tightens_spec(&promo.policy, &expected_base_pol)?;
+    }
     Ok(())
 }

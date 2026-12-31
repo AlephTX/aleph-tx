@@ -449,6 +449,13 @@ pub(super) fn verify_report_aggregates(
         report.windows.len()
     );
     for w in &report.windows {
+        for a in &w.ablation.arms {
+            super::ablation::verify_parity_internal_consistency(
+                &a.legacy,
+                &a.same_kernel,
+                &a.parity,
+            )?;
+        }
         let w_parity = w.ablation.arms.iter().all(|a| a.parity.parity_passed);
         let w_cons = w
             .ablation

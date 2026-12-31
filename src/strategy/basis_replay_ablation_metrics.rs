@@ -396,6 +396,109 @@ pub fn evaluate_dual_kernel_parity(
     }
 }
 
+/// Fail-closed internal consistency check for a serialized [`DualKernelParityCheck`]: whenever
+/// `parity_passed` is claimed `true`, every sub-boolean must be `true` and every diff metric must
+/// be finite and non-negative; whenever a sub-boolean is claimed `true`, the corresponding exact
+/// kernel predicate must hold.
+pub(in crate::strategy::basis_replay) fn verify_parity_internal_consistency(
+    legacy: &AblationKernelMetrics,
+    same_kernel: &AblationKernelMetrics,
+    p: &DualKernelParityCheck,
+) -> Result<()> {
+    if p.parity_passed {
+        let all_bools = p.entries_filled_match
+            && p.exits_filled_match
+            && p.imminent_exits_match
+            && p.cap_rotation_exits_match
+            && p.breakeven_extra_bps_match
+            && p.delayed_order_misses_match
+            && p.single_leg_orphans_match
+            && p.orphan_unwind_fills_match
+            && p.venue_cap_blocked_entries_match
+            && p.downsized_entries_match
+            && p.rotation_conservation_ok
+            && p.rotation_attribution_parity_ok
+            && p.applied_risk_cap_plan_match
+            && p.symbol_equity_deltas_match;
+        let all_diffs_valid = [
+            p.realized_pnl_abs_diff_usd,
+            p.fees_abs_diff_usd,
+            p.net_cash_abs_diff_usd,
+            p.net_cash_with_realized_funding_abs_diff_usd,
+            p.terminal_equity_abs_diff_usd,
+            p.traded_notional_abs_diff_usd,
+            p.peak_gross_abs_diff_usd,
+            p.max_drawdown_abs_diff_usd,
+        ]
+        .iter()
+        .all(|&d| d.is_finite() && d >= 0.0);
+        ensure!(
+            all_bools && all_diffs_valid,
+            "DualKernelParityCheck claims parity_passed=true with failing sub-check or invalid diff"
+        );
+    }
+    ensure!(
+        (!p.entries_filled_match
+            || legacy.total_entries_filled == same_kernel.total_entries_filled)
+            && (!p.exits_filled_match
+                || legacy.total_exits_filled == same_kernel.total_exits_filled)
+            && (!p.imminent_exits_match
+                || legacy.total_imminent_funding_exits_emitted
+                    == same_kernel.total_imminent_funding_exits_emitted)
+            && (!p.cap_rotation_exits_match
+                || legacy.total_cap_rotation_exits_emitted
+                    == same_kernel.total_cap_rotation_exits_emitted)
+            && (!p.delayed_order_misses_match
+                || legacy.total_delayed_order_misses == same_kernel.total_delayed_order_misses)
+            && (!p.single_leg_orphans_match
+                || legacy.total_single_leg_orphans == same_kernel.total_single_leg_orphans)
+            && (!p.orphan_unwind_fills_match
+                || legacy.total_orphan_unwind_fills == same_kernel.total_orphan_unwind_fills)
+            && (!p.venue_cap_blocked_entries_match
+                || legacy.venue_cap_blocked_entries == same_kernel.venue_cap_blocked_entries)
+            && (!p.downsized_entries_match
+                || legacy.total_portfolio_downsized_entries
+                    == same_kernel.total_portfolio_downsized_entries)
+            && (!p.applied_risk_cap_plan_match
+                || legacy.applied_risk_cap_plan == same_kernel.applied_risk_cap_plan),
+        "DualKernelParityCheck sub-boolean contradicts legacy vs same_kernel metrics"
+    );
+    if p.rotation_conservation_ok {
+        let cons_ok = legacy
+            .rotation_attribution
+            .as_ref()
+            .is_none_or(RotationAttributionSummary::conservation_invariants_hold)
+            && same_kernel
+                .rotation_attribution
+                .as_ref()
+                .is_none_or(RotationAttributionSummary::conservation_invariants_hold);
+        ensure!(
+            cons_ok,
+            "DualKernelParityCheck claims rotation_conservation_ok=true despite violated invariants"
+        );
+    }
+    if p.symbol_equity_deltas_match {
+        let syms_ok = legacy.symbol_equity_deltas.len() == same_kernel.symbol_equity_deltas.len()
+            && legacy
+                .symbol_equity_deltas
+                .iter()
+                .zip(same_kernel.symbol_equity_deltas.iter())
+                .all(|(x, y)| {
+                    x.symbol == y.symbol
+                        && x.venue_pair == y.venue_pair
+                        && x.terminal_net_equity_delta_usd.is_finite()
+                        && y.terminal_net_equity_delta_usd.is_finite()
+                        && x.traded_notional_usd.is_finite()
+                        && y.traded_notional_usd.is_finite()
+                });
+        ensure!(
+            syms_ok,
+            "DualKernelParityCheck claims symbol_equity_deltas_match=true with mismatched symbol breakdowns"
+        );
+    }
+    Ok(())
+}
+
 /// Result for one arm in a [`PortfolioAblationMatrixReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AblationArmReport {

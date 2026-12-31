@@ -85,6 +85,14 @@ pub fn compute_arm_concentration_audit(
         !windows.is_empty(),
         "concentration audit requires at least one walk-forward window"
     );
+    for w in windows {
+        ensure!(
+            arm_idx < w.ablation.arms.len(),
+            "concentration audit arm_idx ({arm_idx}) out of bounds for window '{}' (arms.len()={})",
+            w.window_label,
+            w.ablation.arms.len()
+        );
+    }
     let k = windows.len();
     let mut win_eqs = Vec::with_capacity(k);
     let mut win_notionals = Vec::with_capacity(k);
@@ -326,17 +334,31 @@ pub(super) fn evaluate_concentration_gates(
                     audit.ex_best_window_equity_usd, floor
                 ));
             }
-            if let Some(cap) = policy.max_top_window_share
-                && audit
+            if let Some(cap) = policy.max_top_window_share {
+                let net_win_eq = audit.best_window_equity_usd + audit.ex_best_window_equity_usd;
+                if audit
                     .top_window_positive_share
                     .is_none_or(|s| !s.is_finite() || s > cap)
-            {
-                elim.push(format!(
-                    "attack3_top_window_share_exceeded({}:{:.3}>{:.3})",
-                    audit.best_window_label,
-                    audit.top_window_positive_share.unwrap_or(1.0),
-                    cap
-                ));
+                {
+                    elim.push(format!(
+                        "attack3_top_window_share_exceeded({}:{:.3}>{:.3})",
+                        audit.best_window_label,
+                        audit.top_window_positive_share.unwrap_or(1.0),
+                        cap
+                    ));
+                } else if !net_win_eq.is_finite()
+                    || net_win_eq <= 0.0
+                    || !audit.best_window_equity_usd.is_finite()
+                    || audit.best_window_equity_usd > cap * net_win_eq + 1e-12
+                {
+                    elim.push(format!(
+                        "attack3_top_window_net_share_exceeded({}:best={:+.4},net={:+.4},cap={:.3})",
+                        audit.best_window_label,
+                        audit.best_window_equity_usd,
+                        net_win_eq,
+                        cap
+                    ));
+                }
             }
         }
     }
@@ -356,17 +378,34 @@ pub(super) fn evaluate_concentration_gates(
                     floor
                 ));
             }
-            if let Some(cap) = policy.max_top_symbol_share
-                && audit
+            if let Some(cap) = policy.max_top_symbol_share {
+                let net_sym_eq = audit
+                    .best_symbol_equity_usd
+                    .zip(audit.ex_best_symbol_equity_usd)
+                    .map(|(b, e)| b + e);
+                if audit
                     .top_symbol_positive_share
                     .is_none_or(|s| !s.is_finite() || s > cap)
-            {
-                elim.push(format!(
-                    "attack2_top_symbol_share_exceeded({}:{:.3}>{:.3})",
-                    audit.best_symbol.as_deref().unwrap_or("?"),
-                    audit.top_symbol_positive_share.unwrap_or(1.0),
-                    cap
-                ));
+                {
+                    elim.push(format!(
+                        "attack2_top_symbol_share_exceeded({}:{:.3}>{:.3})",
+                        audit.best_symbol.as_deref().unwrap_or("?"),
+                        audit.top_symbol_positive_share.unwrap_or(1.0),
+                        cap
+                    ));
+                } else if net_sym_eq.is_none_or(|n| !n.is_finite() || n <= 0.0)
+                    || audit.best_symbol_equity_usd.is_none_or(|b| {
+                        !b.is_finite() || b > cap * net_sym_eq.unwrap_or(0.0) + 1e-12
+                    })
+                {
+                    elim.push(format!(
+                        "attack2_top_symbol_net_share_exceeded({}:best={:+.4},net={:+.4},cap={:.3})",
+                        audit.best_symbol.as_deref().unwrap_or("?"),
+                        audit.best_symbol_equity_usd.unwrap_or(f64::NAN),
+                        net_sym_eq.unwrap_or(f64::NAN),
+                        cap
+                    ));
+                }
             }
         }
     }
