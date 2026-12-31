@@ -685,3 +685,6 @@ mod m34;
 
 #[path = "basis_replay_m34_r2_tests.rs"]
 mod m34_r2;
+
+#[path = "basis_replay_m35_tests.rs"]
+mod m35;

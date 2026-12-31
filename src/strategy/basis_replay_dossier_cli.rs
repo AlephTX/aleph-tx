@@ -17,9 +17,9 @@ use super::{
     verify_dossier_digest,
 };
 
-const DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-dossier --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-retain] [--include-pair-rotation] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] <STRESS_SPEC>";
+const DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-dossier --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-retain] [--include-pair-rotation] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] <STRESS_SPEC>";
 const VERIFY_DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-verify-dossier [--expected-dossier-sha256 <HEX64>] [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain] <DOSSIER_JSON>";
-const MAX_DOSSIER_JSON_BYTES: u64 = 64 * 1024 * 1024;
+pub(in super::super) const MAX_DOSSIER_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct DossierCliArgs {
@@ -36,6 +36,8 @@ struct DossierCliArgs {
     max_top_symbol_share: Option<f64>,
     max_by_fdr_q: Option<f64>,
     max_holm_fwer_p: Option<f64>,
+    require_positive_late_half: bool,
+    max_trailing_losing_windows: Option<usize>,
 }
 
 fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
@@ -52,6 +54,8 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
     let mut max_top_symbol_share: Option<f64> = None;
     let mut max_by_fdr_q: Option<f64> = None;
     let mut max_holm_fwer_p: Option<f64> = None;
+    let mut require_positive_late_half = false;
+    let mut max_trailing_losing_windows: Option<usize> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -219,6 +223,32 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
                     .with_context(|| format!("invalid --max-holm-fwer-p '{raw}'"))?,
             );
             idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-trailing-losing-windows=") {
+            ensure!(
+                max_trailing_losing_windows.is_none(),
+                "duplicate --max-trailing-losing-windows flag"
+            );
+            max_trailing_losing_windows = Some(
+                raw.parse::<usize>()
+                    .with_context(|| format!("invalid --max-trailing-losing-windows '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-trailing-losing-windows" {
+            ensure!(
+                max_trailing_losing_windows.is_none(),
+                "duplicate --max-trailing-losing-windows flag"
+            );
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--max-trailing-losing-windows requires an integer; {DOSSIER_CLI_USAGE}")
+            })?;
+            max_trailing_losing_windows = Some(
+                raw.parse::<usize>()
+                    .with_context(|| format!("invalid --max-trailing-losing-windows '{raw}'"))?,
+            );
+            idx += 2;
+        } else if arg == "--require-positive-late-half" {
+            require_positive_late_half = true;
+            idx += 1;
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -256,6 +286,8 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
         max_top_symbol_share,
         max_by_fdr_q,
         max_holm_fwer_p,
+        require_positive_late_half,
+        max_trailing_losing_windows,
     })
 }
 
@@ -287,6 +319,8 @@ pub fn run_portfolio_dossier_cli_args(args: &[String]) -> Result<serde_json::Val
             max_top_symbol_share: parsed.max_top_symbol_share,
             max_by_fdr_q: parsed.max_by_fdr_q,
             max_holm_fwer_p: parsed.max_holm_fwer_p,
+            require_positive_late_half: parsed.require_positive_late_half,
+            max_trailing_losing_windows: parsed.max_trailing_losing_windows,
         },
         env_trials,
         ParityTolerance::default(),
@@ -447,7 +481,10 @@ fn parse_verify_dossier_cli_args(args: &[String]) -> Result<VerifyDossierCliArgs
     })
 }
 
-fn reject_symlink_and_check_regular_file(path: &Path, label: &str) -> Result<u64> {
+pub(in super::super) fn reject_symlink_and_check_regular_file(
+    path: &Path,
+    label: &str,
+) -> Result<u64> {
     let meta =
         fs::symlink_metadata(path).with_context(|| format!("stat {label} '{}'", path.display()))?;
     ensure!(

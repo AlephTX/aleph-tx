@@ -98,7 +98,7 @@ fn f64_close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
 }
 
-fn plans_match(a: &BasisPortfolioCapPlan, b: &BasisPortfolioCapPlan) -> bool {
+pub(super) fn plans_match(a: &BasisPortfolioCapPlan, b: &BasisPortfolioCapPlan) -> bool {
     f64_close(a.total_cap_usd, b.total_cap_usd)
         && f64_close(a.allocated_total_usd, b.allocated_total_usd)
         && f64_close(a.stress_rho_floor, b.stress_rho_floor)

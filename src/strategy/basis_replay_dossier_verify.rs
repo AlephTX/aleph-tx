@@ -10,6 +10,7 @@ use super::super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
     verify_report_aggregates,
 };
+use super::super::stability::stability_audits_match;
 use super::super::stress::{
     WalkForwardStressScenario, WalkForwardStressSpec, is_worse_scenario_outcome,
     pick_best_arm_index, select_default_target_arm,
@@ -97,7 +98,8 @@ fn verify_promotion_audit_matches(
                 && f64_close(sa.delta_eq_ci90_low_usd, ra.delta_eq_ci90_low_usd)
                 && f64_close(sa.delta_eq_ci90_high_usd, ra.delta_eq_ci90_high_usd)
                 && concentration_audits_match(sa.concentration.as_ref(), ra.concentration.as_ref())
-                && multiple_testing_audits_match(sa.fdr.as_ref(), ra.fdr.as_ref()),
+                && multiple_testing_audits_match(sa.fdr.as_ref(), ra.fdr.as_ref())
+                && stability_audits_match(sa.stability.as_ref(), ra.stability.as_ref()),
             "{label}: stored arm promotion audit '{}' is inconsistent with walkforward windows",
             ra.name
         );
@@ -393,9 +395,26 @@ fn verify_policy_matches_or_tightens_spec(
         None => true,
         Some(se) => dossier_pol.pbo_embargo_windows.is_some_and(|de| de >= se),
     };
+    let late_half_ok =
+        !spec_pol.require_positive_late_half || dossier_pol.require_positive_late_half;
+    let consec_ok = match spec_pol.max_consecutive_losing_windows {
+        None => true,
+        Some(sc) => dossier_pol
+            .max_consecutive_losing_windows
+            .is_some_and(|dc| dc <= sc),
+    };
+    let trail_ok = match spec_pol.max_trailing_losing_windows {
+        None => true,
+        Some(sc) => dossier_pol
+            .max_trailing_losing_windows
+            .is_some_and(|dc| dc <= sc),
+    };
     ensure!(
         fixed_match
             && embargo_ok
+            && late_half_ok
+            && consec_ok
+            && trail_ok
             && cap_at_least_as_strict(dossier_pol.max_pbo, spec_pol.max_pbo)
             && cap_at_least_as_strict(
                 dossier_pol.max_top_window_share,

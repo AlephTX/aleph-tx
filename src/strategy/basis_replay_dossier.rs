@@ -20,7 +20,10 @@ use super::stress::{
 };
 use super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::*;
-pub(super) use cli::load_and_verify_dossier_with_options;
+pub(super) use cli::{
+    MAX_DOSSIER_JSON_BYTES, load_and_verify_dossier_with_options,
+    reject_symlink_and_check_regular_file,
+};
 pub use cli::{run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
