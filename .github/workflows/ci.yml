@@ -100,6 +100,7 @@ jobs:
           echo "$out" | grep -q "Usage: lighter_inventory_mm"
 
   verify:
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
@@ -107,7 +108,18 @@ jobs:
       - verify-miri-and-python
       - verify-release-and-profiles
     steps:
-      - run: echo "All offline verification gates passed."
+      - name: Enforce all offline verification shards succeeded
+        env:
+          R_RUST_GO: ${{ needs['verify-rust-and-go'].result }}
+          R_MIRI_PY: ${{ needs['verify-miri-and-python'].result }}
+          R_RELEASE: ${{ needs['verify-release-and-profiles'].result }}
+        run: |
+          echo "rust-and-go=${R_RUST_GO} miri-and-python=${R_MIRI_PY} release-and-profiles=${R_RELEASE}"
+          if [ "${R_RUST_GO}" != "success" ] || [ "${R_MIRI_PY}" != "success" ] || [ "${R_RELEASE}" != "success" ]; then
+            echo "::error::One or more offline verification shards did not succeed."
+            exit 1
+          fi
+          echo "All offline verification gates passed."
 
   dashboard:
     runs-on: ubuntu-latest

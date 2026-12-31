@@ -147,8 +147,8 @@ fn write_artifact_file(path: &Path, content: &str, label: &str) -> Result<()> {
 }
 
 /// Execute `cross_venue basis-portfolio-ablation --cohort <LABEL> [--markdown-out <PATH>]
-/// [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] <MANIFEST>` and apply
-/// `ALEPH_MCUM_TRIALS`.
+/// [--json-out <PATH>] [--strict-parity] [--include-pair-rotation] [--ablate-risk-cap-plan]
+/// <MANIFEST>` and apply `ALEPH_MCUM_TRIALS`.
 pub fn run_portfolio_ablation_cli_args(args: &[String]) -> Result<serde_json::Value> {
     let parsed = parse_ablation_cli_args(args)?;
     validate_unsealed_identifier("cohort_label", &parsed.cohort)?;
