@@ -188,6 +188,15 @@ impl WalkForwardPromotionPolicy {
                 mp.is_finite() && mp > 0.0 && mp < 1.0,
                 "promotion_policy.max_pbo must be finite and in (0, 1)"
             );
+        } else {
+            ensure!(
+                self.pbo_embargo_windows.is_none(),
+                "promotion_policy.pbo_embargo_windows requires promotion_policy.max_pbo to be set"
+            );
+            ensure!(
+                self.pbo_objective.is_default(),
+                "promotion_policy.pbo_objective requires promotion_policy.max_pbo to be set"
+            );
         }
         Ok(())
     }

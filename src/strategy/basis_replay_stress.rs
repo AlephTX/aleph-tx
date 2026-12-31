@@ -64,11 +64,29 @@ impl Default for WalkForwardStressScenario {
 }
 
 impl WalkForwardStressScenario {
+    /// Returns `true` iff this scenario applies zero additive fee and zero additive order/feed
+    /// latency stress (eligible as an unstressed baseline anchor for target-arm selection).
+    #[must_use]
+    pub fn is_zero_stress(&self) -> bool {
+        self.extra_fee_bps_per_leg == 0.0
+            && self.add_primary_order_delay_ms == 0
+            && self.add_hedge_order_delay_ms == 0
+            && self.add_primary_feed_delay_ms == 0
+            && self.add_hedge_feed_delay_ms == 0
+    }
+
     pub fn validate(&self) -> Result<()> {
         let trimmed = self.label.trim();
         ensure!(
             !trimmed.is_empty(),
             "stress scenario label must be non-empty"
+        );
+        ensure!(
+            !trimmed
+                .chars()
+                .any(|c| matches!(c, '|' | '`' | '\n' | '\r')),
+            "stress scenario label '{}' cannot contain Markdown control characters ('|', '`', newline)",
+            trimmed
         );
         validate_unsealed_identifier("stress_scenario_label", trimmed)?;
         ensure!(
@@ -195,6 +213,11 @@ impl WalkForwardStressSpec {
                 sc.label.trim()
             );
         }
+        ensure!(
+            self.target_arm.is_some() || self.scenarios[0].is_zero_stress(),
+            "stress spec with target_arm=None requires scenarios[0] ('{}') to be an unstressed zero-fee/zero-delay baseline to prevent hindsight arm selection",
+            self.scenarios[0].label.trim()
+        );
         Ok(())
     }
 }
@@ -278,7 +301,7 @@ impl WalkForwardStressReport {
             let _ = writeln!(
                 out,
                 "| `{}` | +{:.2} | +{} | +{} | {:+.4} | {:.4} | {} | {} | {} | {} |",
-                s.label,
+                s.label.trim(),
                 s.extra_fee_bps_per_leg,
                 ord_d,
                 feed_d,
@@ -291,6 +314,28 @@ impl WalkForwardStressReport {
             );
         }
         out
+    }
+}
+
+/// Rank two scenario outcomes for worst-scenario selection: failed scenarios ALWAYS rank worse
+/// than surviving scenarios, non-finite equities rank worse than finite ones, then lower equity
+/// wins (`f64::total_cmp`).
+pub(super) fn is_worse_scenario_outcome(
+    cand_survived: bool,
+    cand_eq: f64,
+    cur_survived: bool,
+    cur_eq: f64,
+) -> bool {
+    match (cand_survived, cur_survived) {
+        (false, true) => return true,
+        (true, false) => return false,
+        _ => {}
+    }
+    match (cand_eq.is_finite(), cur_eq.is_finite()) {
+        (false, true) => true,
+        (true, false) => false,
+        (false, false) => false,
+        (true, true) => cand_eq.total_cmp(&cur_eq).is_lt(),
     }
 }
 
@@ -566,6 +611,7 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
     // (5) Compute per-scenario and cross-scenario Attack-5 survival envelope on the target arm.
     let mut scenario_reports = Vec::with_capacity(scenario_wf_reports.len());
     let mut worst_idx = 0_usize;
+    let mut worst_survived = true;
     let mut worst_eq = f64::INFINITY;
     let mut worst_dd = 0.0_f64;
 
@@ -607,15 +653,18 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
 
         let target_eq = target.cumulative_terminal_equity_usd;
         let target_dd = target.stitched_close_max_drawdown_usd;
-        if target_eq < worst_eq {
-            worst_eq = target_eq;
+        let scenario_survived = failures.is_empty();
+        if idx == 0
+            || is_worse_scenario_outcome(scenario_survived, target_eq, worst_survived, worst_eq)
+        {
             worst_idx = idx;
+            worst_survived = scenario_survived;
+            worst_eq = target_eq;
         }
         if target_dd.is_finite() {
             worst_dd = worst_dd.max(target_dd);
         }
 
-        let scenario_survived = failures.is_empty();
         scenario_reports.push(WalkForwardStressScenarioReport {
             scenario: sc,
             target_arm_name: evaluated_target_arm.clone(),
@@ -641,7 +690,12 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
         .iter()
         .all(|s| s.walkforward.all_conservation_passed);
     let survived_all_scenarios = scenario_reports.iter().all(|s| s.scenario_survived);
-    let worst_scenario_label = scenario_reports[worst_idx].scenario.label.clone();
+    let worst_scenario_label = scenario_reports[worst_idx].scenario.label.trim().to_owned();
+    ensure!(
+        worst_eq.is_finite() && worst_dd.is_finite(),
+        "non-finite worst-scenario target metric on '{}' (eq={worst_eq}, dd={worst_dd})",
+        worst_scenario_label
+    );
 
     Ok((
         WalkForwardStressReport {

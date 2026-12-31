@@ -35,7 +35,10 @@ use crate::strategy::portfolio_risk::{
 };
 use crate::strategy::portfolio_risk_apply::RiskCapBindingSummary;
 
-fn mk_pbo_window_report(label: &str, arm_specs: &[(&str, f64, bool)]) -> WalkForwardWindowReport {
+pub(super) fn mk_pbo_window_report(
+    label: &str,
+    arm_specs: &[(&str, f64, bool)],
+) -> WalkForwardWindowReport {
     let mut arms = Vec::with_capacity(arm_specs.len());
     let base_eq = arm_specs[0].1;
     for &(name, eq, parity_ok) in arm_specs {
@@ -163,7 +166,7 @@ fn mk_pbo_window_report(label: &str, arm_specs: &[(&str, f64, bool)]) -> WalkFor
     }
 }
 
-fn build_wf(
+pub(super) fn build_wf(
     mode: WalkForwardCalibrationMode,
     windows: Vec<WalkForwardWindowReport>,
 ) -> WalkForwardReport {

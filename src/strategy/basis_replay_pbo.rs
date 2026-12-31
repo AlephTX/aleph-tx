@@ -8,7 +8,7 @@
 
 use super::promotion::verify_report_aggregates;
 use super::stats_math::{SplitMix64, quantile_sorted};
-use super::walkforward::{WalkForwardCalibrationMode, WalkForwardReport};
+use super::walkforward::{WalkForwardCalibrationMode, WalkForwardReport, WalkForwardWindowReport};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -198,26 +198,68 @@ fn next_combination(comb: &mut [usize], n: usize) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SplitScore {
+    ConstantNegative(f64),
+    Finite(f64),
+    ConstantPositive(f64),
+}
+
+impl SplitScore {
+    fn as_finite(self) -> Option<f64> {
+        match self {
+            Self::Finite(v) => Some(v),
+            Self::ConstantNegative(_) | Self::ConstantPositive(_) => None,
+        }
+    }
+}
+
+fn split_score_cmp(a: SplitScore, b: SplitScore) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (SplitScore::ConstantNegative(x), SplitScore::ConstantNegative(y))
+        | (SplitScore::Finite(x), SplitScore::Finite(y))
+        | (SplitScore::ConstantPositive(x), SplitScore::ConstantPositive(y)) => {
+            if (x - y).abs() <= 1e-12 {
+                Ordering::Equal
+            } else {
+                x.total_cmp(&y)
+            }
+        }
+        (SplitScore::ConstantNegative(_), _) => Ordering::Less,
+        (_, SplitScore::ConstantNegative(_)) => Ordering::Greater,
+        (SplitScore::Finite(_), SplitScore::ConstantPositive(_)) => Ordering::Less,
+        (SplitScore::ConstantPositive(_), SplitScore::Finite(_)) => Ordering::Greater,
+    }
+}
+
+/// Returns `true` when window `a`'s causal calibration interval `[calibration_start_ms, calib_end)`
+/// overlaps window `b`'s evaluation/drain tape `[eval_start_ms, drain_end_ms)`.
+fn calib_overlaps_eval(a: &WalkForwardWindowReport, b: &WalkForwardWindowReport) -> bool {
+    let calib_start = a.calibration.calibration_start_ms;
+    let calib_end = a
+        .calibration
+        .calibration_end_ms
+        .max(a.calibration.effective_bucket_cutoff_ms);
+    calib_start.max(b.eval_start_ms) < calib_end.min(b.drain_end_ms)
+}
+
 fn subset_mean_and_score(
     equities: &[f64],
     indices: &[usize],
     objective: PboObjective,
-) -> Option<(f64, f64)> {
+) -> Result<(f64, SplitScore)> {
     let m = indices.len();
-    if m < 2 {
-        return None;
-    }
+    ensure!(m >= 2, "CSCV subset requires at least 2 windows");
     let mf = m as f64;
     let sum: f64 = indices.iter().map(|&idx| equities[idx]).sum();
-    if !sum.is_finite() {
-        return None;
-    }
     let mean = sum / mf;
-    if !mean.is_finite() {
-        return None;
-    }
+    ensure!(
+        sum.is_finite() && mean.is_finite(),
+        "non-finite CSCV subset equity sum/mean"
+    );
     match objective {
-        PboObjective::MeanWindowEquity => Some((mean, mean)),
+        PboObjective::MeanWindowEquity => Ok((mean, SplitScore::Finite(mean))),
         PboObjective::WindowSharpe => {
             let mut ss = 0.0_f64;
             for &idx in indices {
@@ -225,15 +267,26 @@ fn subset_mean_and_score(
                 ss += d * d;
             }
             let sample_var = ss / ((m - 1) as f64);
-            if !sample_var.is_finite() || sample_var <= 0.0 {
-                return None;
-            }
+            ensure!(
+                sample_var.is_finite() && sample_var >= 0.0,
+                "non-finite CSCV subset sample variance"
+            );
             let sample_std = sample_var.sqrt();
             if !sample_std.is_finite() || sample_std <= MIN_STD_EPS {
-                return None;
+                if mean.abs() <= MIN_STD_EPS {
+                    // Flat zero-trade / zero-return subset scores a finite 0.0 Sharpe.
+                    return Ok((0.0, SplitScore::Finite(0.0)));
+                }
+                let score = if mean > 0.0 {
+                    SplitScore::ConstantPositive(mean)
+                } else {
+                    SplitScore::ConstantNegative(mean)
+                };
+                return Ok((mean, score));
             }
             let sr = mean / sample_std;
-            sr.is_finite().then_some((mean, sr))
+            ensure!(sr.is_finite(), "non-finite CSCV subset Sharpe ratio");
+            Ok((mean, SplitScore::Finite(sr)))
         }
     }
 }
@@ -358,7 +411,9 @@ pub fn evaluate_walkforward_cscv_pbo(
     let mut pbo_hits = 0_usize;
     let mut oos_loss_hits = 0_usize;
     let mut skipped_purge = 0_usize;
-    let mut skipped_degenerate = 0_usize;
+    let mut is_scores = Vec::with_capacity(m_eligible);
+    let mut oos_scores = Vec::with_capacity(m_eligible);
+    let skipped_degenerate = 0_usize;
 
     for is_idx in &splits {
         is_mask.fill(false);
@@ -379,6 +434,17 @@ pub fn evaluate_walkforward_cscv_pbo(
                     }
                 }
             }
+            // Also purge any OOS window whose calibration interval overlaps any IS eval/drain
+            // window (or whose eval/drain window was consumed by any IS window's calibration).
+            if !purged {
+                let w_j = &report.windows[j];
+                if is_idx.iter().any(|&i| {
+                    let w_i = &report.windows[i];
+                    calib_overlaps_eval(w_j, w_i) || calib_overlaps_eval(w_i, w_j)
+                }) {
+                    purged = true;
+                }
+            }
             if !purged {
                 oos_indices.push(j);
             }
@@ -388,47 +454,45 @@ pub fn evaluate_walkforward_cscv_pbo(
             continue;
         }
 
-        // Score every eligible arm on IS and OOS; require both IS and OOS finite scores for every
-        // participating arm in the split (require at least 2 jointly scorable arms).
-        let mut joint_scored: Vec<(usize, f64, f64, f64, f64)> = Vec::with_capacity(m_eligible);
-        for (local_i, eqs) in eligible_equities.iter().enumerate() {
-            if let (Some((is_mean, is_score)), Some((oos_mean, oos_score))) = (
-                subset_mean_and_score(eqs, is_idx, cfg.objective),
-                subset_mean_and_score(eqs, &oos_indices, cfg.objective),
-            ) {
-                joint_scored.push((local_i, is_mean, is_score, oos_mean, oos_score));
-            }
-        }
-        if joint_scored.len() < 2 {
-            skipped_degenerate += 1;
-            continue;
+        // (1) Score ALL eligible arms strictly on IS (zero peeking into OOS!).
+        is_scores.clear();
+        for eqs in &eligible_equities {
+            is_scores.push(subset_mean_and_score(eqs, is_idx, cfg.objective)?);
         }
 
         // Select IS winner deterministically: highest IS score, tie-break highest IS mean, then
         // lowest arm index.
-        let mut best_pos = 0_usize;
-        for pos in 1..joint_scored.len() {
-            let (_, best_mean, best_score, _, _) = joint_scored[best_pos];
-            let (_, cand_mean, cand_score, _, _) = joint_scored[pos];
-            let better = cand_score > best_score + 1e-12
-                || ((cand_score - best_score).abs() <= 1e-12 && cand_mean > best_mean + 1e-12);
+        let mut win_local_i = 0_usize;
+        for pos in 1..m_eligible {
+            let (best_mean, best_score) = is_scores[win_local_i];
+            let (cand_mean, cand_score) = is_scores[pos];
+            let ord = split_score_cmp(cand_score, best_score);
+            let better = ord == std::cmp::Ordering::Greater
+                || (ord == std::cmp::Ordering::Equal && cand_mean > best_mean + 1e-12);
             if better {
-                best_pos = pos;
+                win_local_i = pos;
             }
         }
-        let (win_local_i, _, win_is_score, win_oos_mean, win_oos_score) = joint_scored[best_pos];
+        let (_, win_is_score) = is_scores[win_local_i];
 
-        // Exact symmetric mid-rank on OOS across jointly scored arms (M_s >= 2).
+        // (2) Evaluate ALL eligible arms strictly on OOS (never dropping any IS participant).
+        oos_scores.clear();
+        for eqs in &eligible_equities {
+            oos_scores.push(subset_mean_and_score(eqs, &oos_indices, cfg.objective)?);
+        }
+        let (win_oos_mean, win_oos_score) = oos_scores[win_local_i];
+
+        // Exact symmetric mid-rank on OOS across ALL eligible arms (M_eligible >= 2).
         let mut strictly_lower = 0_usize;
         let mut equal = 0_usize;
-        for &(_, _, _, _, s) in &joint_scored {
-            if s < win_oos_score - 1e-12 {
-                strictly_lower += 1;
-            } else if (s - win_oos_score).abs() <= 1e-12 {
-                equal += 1;
+        for &(_, s) in &oos_scores {
+            match split_score_cmp(s, win_oos_score) {
+                std::cmp::Ordering::Less => strictly_lower += 1,
+                std::cmp::Ordering::Equal => equal += 1,
+                std::cmp::Ordering::Greater => {}
             }
         }
-        let m_s = joint_scored.len() as f64;
+        let m_s = m_eligible as f64;
         let mid_rank = (strictly_lower as f64) + 0.5 * ((equal + 1) as f64);
         let omega_bar = (mid_rank / (m_s + 1.0)).clamp(1e-12, 1.0 - 1e-12);
         let logit = (omega_bar / (1.0 - omega_bar)).ln();
@@ -442,8 +506,10 @@ pub fn evaluate_walkforward_cscv_pbo(
             oos_loss_hits += 1;
         }
         logits.push(logit);
-        winner_is_scores.push(win_is_score);
-        winner_oos_scores.push(win_oos_score);
+        if let (Some(is_f), Some(oos_f)) = (win_is_score.as_finite(), win_oos_score.as_finite()) {
+            winner_is_scores.push(is_f);
+            winner_oos_scores.push(oos_f);
+        }
     }
 
     let total_evaluated = logits.len();
