@@ -394,12 +394,19 @@ fn shrink_corr_toward_identity(corr: &[Vec<f64>], alpha: f64) -> Vec<Vec<f64>> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CalibrationCutoffPolicy {
+    SelfWarmup,
+    PriorWindowBefore { target_eval_start_ms: u64 },
+}
+
 fn calibrate_with_streams(
     cohort_label: &str,
     manifest: &PortfolioReplayManifest,
     configs: &[BasisReplayConfig],
     streams: &mut [BasisTapeStream],
     calib_cfg: &BasisPortfolioRiskCalibrationConfig,
+    policy: CalibrationCutoffPolicy,
 ) -> Result<BasisPortfolioRiskCalibrationReport> {
     let n = manifest.entries.len();
     calib_cfg.validate(n)?;
@@ -421,25 +428,46 @@ fn calibrate_with_streams(
         );
     }
 
-    let min_eval_start_ms = configs
-        .iter()
-        .map(|c| c.window.eval_start_ms)
-        .min()
-        .context("configs cannot be empty")?;
     let calibration_start_ms = configs
         .iter()
         .map(|c| c.window.warmup_start_ms)
         .min()
         .context("configs cannot be empty")?;
+    let max_allowed_end_ms = match policy {
+        CalibrationCutoffPolicy::SelfWarmup => configs
+            .iter()
+            .map(|c| c.window.eval_start_ms)
+            .min()
+            .context("configs cannot be empty")?,
+        CalibrationCutoffPolicy::PriorWindowBefore {
+            target_eval_start_ms,
+        } => {
+            let max_prior_drain = configs
+                .iter()
+                .map(|c| c.window.drain_end_ms)
+                .max()
+                .context("configs cannot be empty")?;
+            ensure!(
+                max_prior_drain <= target_eval_start_ms,
+                "prior calibration manifest drain_end_ms ({max_prior_drain}) overlaps or exceeds target eval_start_ms ({target_eval_start_ms}); cross-window look-ahead is forbidden"
+            );
+            configs
+                .iter()
+                .map(|c| c.window.eval_end_ms)
+                .min()
+                .context("configs cannot be empty")?
+                .min(target_eval_start_ms)
+        }
+    };
     let calibration_end_ms = match calib_cfg.calibration_end_ms {
         Some(end) => {
             ensure!(
-                end <= min_eval_start_ms,
-                "calibration_end_ms ({end}) exceeds min eval_start_ms ({min_eval_start_ms}); look-ahead into evaluation window is forbidden"
+                end <= max_allowed_end_ms,
+                "calibration_end_ms ({end}) exceeds causal cutoff ({max_allowed_end_ms}); look-ahead into evaluation window is forbidden"
             );
             end
         }
-        None => min_eval_start_ms,
+        None => max_allowed_end_ms,
     };
 
     for (entry, cfg) in manifest.entries.iter().zip(configs.iter()) {
@@ -593,15 +621,15 @@ pub fn calibrate_basis_portfolio_risk_from_frames(
         &effective_configs,
         &mut iters,
         calib_cfg,
+        CalibrationCutoffPolicy::SelfWarmup,
     )
 }
 
-/// Calibrate per-symbol causal warmup basis volatility and PSD empirical correlation directly
-/// from an unsealed on-disk [`PortfolioReplayManifest`] JSON file.
-pub fn calibrate_basis_portfolio_risk_from_manifest_file(
+fn calibrate_manifest_file_with_policy(
     cohort_label: &str,
     manifest_path: &Path,
     calib_cfg: &BasisPortfolioRiskCalibrationConfig,
+    policy: CalibrationCutoffPolicy,
 ) -> Result<BasisPortfolioRiskCalibrationReport> {
     validate_unsealed_identifier("cohort_label", cohort_label)?;
     validate_unsealed_path("manifest_path", manifest_path)?;
@@ -652,5 +680,39 @@ pub fn calibrate_basis_portfolio_risk_from_manifest_file(
         &effective_configs,
         &mut streams,
         calib_cfg,
+        policy,
+    )
+}
+
+/// Calibrate per-symbol causal warmup basis volatility and PSD empirical correlation directly
+/// from an unsealed on-disk [`PortfolioReplayManifest`] JSON file.
+pub fn calibrate_basis_portfolio_risk_from_manifest_file(
+    cohort_label: &str,
+    manifest_path: &Path,
+    calib_cfg: &BasisPortfolioRiskCalibrationConfig,
+) -> Result<BasisPortfolioRiskCalibrationReport> {
+    calibrate_manifest_file_with_policy(
+        cohort_label,
+        manifest_path,
+        calib_cfg,
+        CalibrationCutoffPolicy::SelfWarmup,
+    )
+}
+
+/// Calibrate from a strictly earlier, non-overlapping on-disk prior-window manifest whose
+/// `max_i(drain_end_ms) <= target_eval_start_ms` (`Milestone 29A`).
+pub(super) fn calibrate_prior_manifest_file_for_target_eval_start(
+    cohort_label: &str,
+    prior_manifest_path: &Path,
+    target_eval_start_ms: u64,
+    calib_cfg: &BasisPortfolioRiskCalibrationConfig,
+) -> Result<BasisPortfolioRiskCalibrationReport> {
+    calibrate_manifest_file_with_policy(
+        cohort_label,
+        prior_manifest_path,
+        calib_cfg,
+        CalibrationCutoffPolicy::PriorWindowBefore {
+            target_eval_start_ms,
+        },
     )
 }

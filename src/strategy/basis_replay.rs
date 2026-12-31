@@ -5077,6 +5077,10 @@ pub use ablation::run_portfolio_ablation_cli_args;
 pub mod risk_calibrator;
 pub use risk_calibrator::run_portfolio_calibrate_risk_cli_args;
 
+#[path = "basis_replay_walkforward.rs"]
+pub mod walkforward;
+pub use walkforward::run_portfolio_walkforward_cli_args;
+
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;
 #[path = "basis_replay_same_kernel.rs"]

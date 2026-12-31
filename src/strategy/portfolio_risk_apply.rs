@@ -11,6 +11,7 @@ use crate::strategy::portfolio_risk::{
     BasisPortfolioCapPlan, BasisPortfolioCapRequest, allocate_basis_portfolio_caps,
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Slot or manifest entry matching descriptor for [`resolve_risk_cap_allocations`].
@@ -141,4 +142,57 @@ pub(crate) fn clamp_basis_core_caps(
     core.max_total_notional_usd = core.max_total_notional_usd.min(max_notional_usd);
     core.clip_usd = core.clip_usd.min(clip_usd).min(core.max_notional_usd);
     core.max_order_usd = core.max_order_usd.min(core.clip_usd);
+}
+
+/// Audit summary of how strongly a resolved `risk_cap_plan` tightened static per-symbol caps
+/// (`Milestone 29B`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiskCapBindingSummary {
+    pub total_symbols: usize,
+    pub tightened_notional_symbols: usize,
+    pub tightened_clip_symbols: usize,
+    pub static_sum_max_notional_usd: f64,
+    pub effective_sum_max_notional_usd: f64,
+    /// Largest fractional reduction `1 - effective_max_notional / static_max_notional` in `[0, 1]`.
+    pub max_single_symbol_tightening_ratio: f64,
+}
+
+/// Compare pre-clamp and post-clamp [`BasisCoreConfig`] slices to summarize active cap binding.
+pub(crate) fn summarize_risk_cap_binding(
+    pre: &[BasisCoreConfig],
+    post: &[BasisCoreConfig],
+) -> Result<RiskCapBindingSummary> {
+    ensure!(
+        pre.len() == post.len(),
+        "pre/post BasisCoreConfig lengths must match ({} != {})",
+        pre.len(),
+        post.len()
+    );
+    let mut tightened_notional_symbols = 0_usize;
+    let mut tightened_clip_symbols = 0_usize;
+    let mut static_sum = 0.0_f64;
+    let mut effective_sum = 0.0_f64;
+    let mut max_ratio = 0.0_f64;
+    for (a, b) in pre.iter().zip(post.iter()) {
+        static_sum += a.max_notional_usd;
+        effective_sum += b.max_notional_usd;
+        if b.max_notional_usd + 1e-9 < a.max_notional_usd {
+            tightened_notional_symbols += 1;
+            if a.max_notional_usd > 0.0 {
+                let ratio = (1.0 - b.max_notional_usd / a.max_notional_usd).clamp(0.0, 1.0);
+                max_ratio = max_ratio.max(ratio);
+            }
+        }
+        if b.clip_usd + 1e-9 < a.clip_usd {
+            tightened_clip_symbols += 1;
+        }
+    }
+    Ok(RiskCapBindingSummary {
+        total_symbols: pre.len(),
+        tightened_notional_symbols,
+        tightened_clip_symbols,
+        static_sum_max_notional_usd: static_sum,
+        effective_sum_max_notional_usd: effective_sum,
+        max_single_symbol_tightening_ratio: max_ratio,
+    })
 }
