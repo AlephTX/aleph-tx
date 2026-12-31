@@ -409,112 +409,97 @@ fn fallback_fit(
     }
 }
 
-/// Calibrate GLFT `(A, k)` via sample-weighted log-linear OLS over `0..=max_ticks`.
+#[inline]
+fn classify_shallow_obs(
+    obs: &ShallowFillObservation,
+    max_ticks: u32,
+) -> std::result::Result<(f64, f64, f64), bool> {
+    if obs.sample_count == 0
+        || !obs.distance_bps.is_finite()
+        || obs.distance_bps < 0.0
+        || !obs.arrival_rate_per_sec.is_finite()
+        || obs.arrival_rate_per_sec <= 0.0
+    {
+        return Err(false);
+    }
+    if obs.distance_ticks > max_ticks {
+        return Err(true);
+    }
+    let log_rate = obs.arrival_rate_per_sec.ln();
+    if !log_rate.is_finite() {
+        return Err(false);
+    }
+    Ok((obs.sample_count as f64, obs.distance_bps, log_rate))
+}
+
+/// Calibrate GLFT `(A, k)` via sample-weighted log-linear OLS over `0..=max_ticks`
+/// without intermediate heap allocation.
 pub fn calibrate_shallow_intensity(
     observations: &[ShallowFillObservation],
     config: &ShallowCalibrationConfig,
 ) -> Result<ShallowIntensityFit> {
     config.validate()?;
 
-    let mut retained: Vec<(f64, f64, f64)> = Vec::with_capacity(observations.len());
+    let mut retained_buckets = 0usize;
     let mut discarded_deep_buckets = 0usize;
     let mut discarded_invalid_buckets = 0usize;
     let mut total_samples = 0u64;
+    let (mut sum_w, mut sum_wx, mut sum_wy) = (0.0_f64, 0.0_f64, 0.0_f64);
 
     for obs in observations {
-        if obs.sample_count == 0
-            || !obs.distance_bps.is_finite()
-            || obs.distance_bps < 0.0
-            || !obs.arrival_rate_per_sec.is_finite()
-            || obs.arrival_rate_per_sec <= 0.0
-        {
-            discarded_invalid_buckets += 1;
-            continue;
+        match classify_shallow_obs(obs, config.max_ticks) {
+            Ok((w, x, y)) => {
+                total_samples = total_samples
+                    .checked_add(obs.sample_count)
+                    .ok_or_else(|| anyhow::anyhow!("sample_count sum overflowed u64"))?;
+                retained_buckets += 1;
+                sum_w += w;
+                sum_wx += w * x;
+                sum_wy += w * y;
+            }
+            Err(true) => discarded_deep_buckets += 1,
+            Err(false) => discarded_invalid_buckets += 1,
         }
-        if obs.distance_ticks > config.max_ticks {
-            discarded_deep_buckets += 1;
-            continue;
-        }
-        let log_rate = obs.arrival_rate_per_sec.ln();
-        if !log_rate.is_finite() {
-            discarded_invalid_buckets += 1;
-            continue;
-        }
-        total_samples = total_samples
-            .checked_add(obs.sample_count)
-            .ok_or_else(|| anyhow::anyhow!("sample_count sum overflowed u64"))?;
-        retained.push((obs.sample_count as f64, obs.distance_bps, log_rate));
     }
 
-    let retained_buckets = retained.len();
-    if retained_buckets < config.min_buckets {
-        return Ok(fallback_fit(
+    let fb = |r2, reason| {
+        fallback_fit(
             config,
-            None,
+            r2,
             retained_buckets,
             discarded_deep_buckets,
             discarded_invalid_buckets,
             total_samples,
-            CalibrationFallbackReason::InsufficientBuckets,
-        ));
+            reason,
+        )
+    };
+    if retained_buckets < config.min_buckets {
+        return Ok(fb(None, CalibrationFallbackReason::InsufficientBuckets));
     }
     if total_samples < config.min_total_samples {
-        return Ok(fallback_fit(
-            config,
-            None,
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
-            CalibrationFallbackReason::InsufficientSamples,
-        ));
+        return Ok(fb(None, CalibrationFallbackReason::InsufficientSamples));
     }
-
-    let sum_w: f64 = retained.iter().map(|(w, _, _)| *w).sum();
     if !sum_w.is_finite() || sum_w <= 0.0 {
-        return Ok(fallback_fit(
-            config,
-            None,
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
-            CalibrationFallbackReason::NonFiniteFit,
-        ));
+        return Ok(fb(None, CalibrationFallbackReason::NonFiniteFit));
     }
-    let x_bar = retained.iter().map(|(w, x, _)| w * x).sum::<f64>() / sum_w;
-    let y_bar = retained.iter().map(|(w, _, y)| w * y).sum::<f64>() / sum_w;
+    let (x_bar, y_bar) = (sum_wx / sum_w, sum_wy / sum_w);
 
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    let mut sst = 0.0;
-    for &(w, x, y) in &retained {
-        let dx = x - x_bar;
-        let dy = y - y_bar;
-        sxx += w * dx * dx;
-        sxy += w * dx * dy;
-        sst += w * dy * dy;
+    let (mut sxx, mut sxy, mut sst) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for obs in observations {
+        if let Ok((w, x, y)) = classify_shallow_obs(obs, config.max_ticks) {
+            let (dx, dy) = (x - x_bar, y - y_bar);
+            sxx += w * dx * dx;
+            sxy += w * dx * dy;
+            sst += w * dy * dy;
+        }
     }
 
     if !sxx.is_finite() || !sxy.is_finite() || !sst.is_finite() {
-        return Ok(fallback_fit(
-            config,
-            None,
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
-            CalibrationFallbackReason::NonFiniteFit,
-        ));
+        return Ok(fb(None, CalibrationFallbackReason::NonFiniteFit));
     }
     if sxx <= 1e-12 {
-        return Ok(fallback_fit(
-            config,
+        return Ok(fb(
             None,
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
             CalibrationFallbackReason::DegenerateDistanceVariance,
         ));
     }
@@ -525,9 +510,11 @@ pub fn calibrate_shallow_intensity(
     let intensity_a = intercept.exp();
 
     let mut sse = 0.0;
-    for &(w, x, y) in &retained {
-        let residual = y - (intercept + slope * x);
-        sse += w * residual * residual;
+    for obs in observations {
+        if let Ok((w, x, y)) = classify_shallow_obs(obs, config.max_ticks) {
+            let residual = y - (intercept + slope * x);
+            sse += w * residual * residual;
+        }
     }
     let r_squared = if sst <= 1e-12 {
         if sse <= 1e-12 { 1.0 } else { 0.0 }
@@ -540,37 +527,16 @@ pub fn calibrate_shallow_intensity(
         || intensity_a <= 0.0
         || !r_squared.is_finite()
     {
-        return Ok(fallback_fit(
-            config,
-            None,
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
-            CalibrationFallbackReason::NonFiniteFit,
-        ));
+        return Ok(fb(None, CalibrationFallbackReason::NonFiniteFit));
     }
     if decay_k < config.min_decay_k || decay_k > config.max_decay_k {
-        return Ok(fallback_fit(
-            config,
+        return Ok(fb(
             Some(r_squared),
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
             CalibrationFallbackReason::NonPositiveOrOutOfRangeDecay,
         ));
     }
     if r_squared < config.min_r_squared {
-        return Ok(fallback_fit(
-            config,
-            Some(r_squared),
-            retained_buckets,
-            discarded_deep_buckets,
-            discarded_invalid_buckets,
-            total_samples,
-            CalibrationFallbackReason::LowRSquared,
-        ));
+        return Ok(fb(Some(r_squared), CalibrationFallbackReason::LowRSquared));
     }
 
     Ok(ShallowIntensityFit {
@@ -813,6 +779,8 @@ pub struct RegimeDynamicKappaCalibrator {
     regime: VolRegime,
     last_eval_ms: Option<u64>,
     cached: Option<RegimeKappaCalibration>,
+    pooled_scratch: Vec<(u32, u64, f64, f64)>,
+    combined_scratch: Vec<ShallowFillObservation>,
 }
 
 impl RegimeDynamicKappaCalibrator {
@@ -823,6 +791,8 @@ impl RegimeDynamicKappaCalibrator {
             regime: VolRegime::Calm,
             last_eval_ms: None,
             cached: None,
+            pooled_scratch: Vec::with_capacity(16),
+            combined_scratch: Vec::with_capacity(16),
         })
     }
 
@@ -830,12 +800,14 @@ impl RegimeDynamicKappaCalibrator {
         self.regime
     }
 
-    pub fn update_and_calibrate(
+    /// Borrowing hot-path variant of [`Self::update_and_calibrate`] avoiding per-tick
+    /// `RegimeKappaCalibration` cloning and per-recalibration `BTreeMap`/`Vec` heap churn.
+    pub fn update_and_calibrate_ref(
         &mut self,
         now_ms: u64,
         sigma_bps_per_sqrt_s: f64,
         windows: &[RegimeFillWindow],
-    ) -> Result<RegimeKappaCalibration> {
+    ) -> Result<&RegimeKappaCalibration> {
         ensure!(now_ms > 0, "now_ms must be > 0");
         ensure!(
             sigma_bps_per_sqrt_s.is_finite() && sigma_bps_per_sqrt_s >= 0.0,
@@ -879,107 +851,129 @@ impl RegimeDynamicKappaCalibrator {
         };
         self.regime = next_regime;
 
-        if next_regime == prev_regime
-            && let Some(cached) = self.cached.as_ref()
-            && now_ms < cached.next_recalibration_after_ms
-        {
-            self.last_eval_ms = Some(now_ms);
-            return Ok(cached.clone());
-        }
+        let cache_hit = next_regime == prev_regime
+            && self
+                .cached
+                .as_ref()
+                .is_some_and(|c| now_ms < c.next_recalibration_after_ms);
+        if !cache_hit {
+            let cutoff = now_ms.saturating_sub(self.config.window_ms);
+            let active_cfg = match next_regime {
+                VolRegime::Calm => &self.config.calm_shallow,
+                VolRegime::HighVol => &self.config.high_vol_shallow,
+            };
 
-        let cutoff = now_ms.saturating_sub(self.config.window_ms);
-        let active_cfg = match next_regime {
-            VolRegime::Calm => &self.config.calm_shallow,
-            VolRegime::HighVol => &self.config.high_vol_shallow,
-        };
-
-        let mut total_vol = 0.0_f64;
-        let mut max_win_vol = 0.0_f64;
-        let mut active_windows = 0usize;
-        // Pool observations by discrete `distance_ticks` across active windows so repeating
-        // a sparse set of ticks across windows cannot artificially pass `min_buckets`.
-        let mut pooled: std::collections::BTreeMap<u32, (u64, f64, f64)> =
-            std::collections::BTreeMap::new();
-        for w in windows.iter().filter(|w| w.end_ms > cutoff) {
-            active_windows += 1;
-            total_vol += w.notional_volume_usd;
-            if w.notional_volume_usd > max_win_vol {
-                max_win_vol = w.notional_volume_usd;
-            }
-            for obs in &w.observations {
-                if obs.sample_count == 0
-                    || !obs.distance_bps.is_finite()
-                    || !obs.arrival_rate_per_sec.is_finite()
-                    || obs.distance_bps <= 0.0
-                    || obs.arrival_rate_per_sec <= 0.0
-                {
-                    continue;
+            let mut total_vol = 0.0_f64;
+            let mut max_win_vol = 0.0_f64;
+            let mut active_windows = 0usize;
+            // Pool observations by discrete `distance_ticks` in ascending order using reusable
+            // scratch storage so steady-state recalibrations perform zero heap allocations.
+            self.pooled_scratch.clear();
+            for w in windows.iter().filter(|w| w.end_ms > cutoff) {
+                active_windows += 1;
+                total_vol += w.notional_volume_usd;
+                if w.notional_volume_usd > max_win_vol {
+                    max_win_vol = w.notional_volume_usd;
                 }
-                let entry = pooled.entry(obs.distance_ticks).or_insert((0, 0.0, 0.0));
-                entry.0 = entry.0.saturating_add(obs.sample_count);
-                let weight = obs.sample_count as f64;
-                entry.1 += weight * obs.distance_bps;
-                entry.2 += weight * obs.arrival_rate_per_sec;
-            }
-        }
-        let combined_obs: Vec<ShallowFillObservation> = pooled
-            .into_iter()
-            .filter(|(_, (cnt, _, _))| *cnt > 0)
-            .map(|(distance_ticks, (cnt, sum_dist, sum_rate))| {
-                let w = cnt as f64;
-                ShallowFillObservation {
-                    distance_ticks,
-                    distance_bps: sum_dist / w,
-                    arrival_rate_per_sec: sum_rate / w,
-                    sample_count: cnt,
+                for obs in &w.observations {
+                    if obs.sample_count == 0
+                        || !obs.distance_bps.is_finite()
+                        || !obs.arrival_rate_per_sec.is_finite()
+                        || obs.distance_bps <= 0.0
+                        || obs.arrival_rate_per_sec <= 0.0
+                    {
+                        continue;
+                    }
+                    let weight = obs.sample_count as f64;
+                    match self
+                        .pooled_scratch
+                        .binary_search_by_key(&obs.distance_ticks, |&(dt, _, _, _)| dt)
+                    {
+                        Ok(pos) => {
+                            let entry = &mut self.pooled_scratch[pos];
+                            entry.1 = entry.1.saturating_add(obs.sample_count);
+                            entry.2 += weight * obs.distance_bps;
+                            entry.3 += weight * obs.arrival_rate_per_sec;
+                        }
+                        Err(pos) => {
+                            self.pooled_scratch.insert(
+                                pos,
+                                (
+                                    obs.distance_ticks,
+                                    obs.sample_count,
+                                    weight * obs.distance_bps,
+                                    weight * obs.arrival_rate_per_sec,
+                                ),
+                            );
+                        }
+                    }
                 }
-            })
-            .collect();
+            }
+            self.combined_scratch.clear();
+            for &(distance_ticks, cnt, sum_dist, sum_rate) in &self.pooled_scratch {
+                if cnt > 0 {
+                    let w = cnt as f64;
+                    self.combined_scratch.push(ShallowFillObservation {
+                        distance_ticks,
+                        distance_bps: sum_dist / w,
+                        arrival_rate_per_sec: sum_rate / w,
+                        sample_count: cnt,
+                    });
+                }
+            }
 
-        let max_share = if total_vol > 0.0 {
-            max_win_vol / total_vol
-        } else {
-            1.0
-        };
-        let next_after = now_ms.saturating_add(self.config.recalibration_cadence_ms);
+            let max_share = if total_vol > 0.0 {
+                max_win_vol / total_vol
+            } else {
+                1.0
+            };
+            let next_after = now_ms.saturating_add(self.config.recalibration_cadence_ms);
 
-        let result = if active_windows < 2 || total_vol <= 0.0 {
-            let fit = calibrate_shallow_intensity(&[], active_cfg)?;
-            RegimeKappaCalibration {
+            let (fit, stability_gate_passed, gate_reason) =
+                if active_windows < 2 || total_vol <= 0.0 {
+                    (
+                        calibrate_shallow_intensity(&[], active_cfg)?,
+                        false,
+                        Some("insufficient_non_overlapping_windows".into()),
+                    )
+                } else if max_share >= self.config.max_single_window_volume_share {
+                    (
+                        calibrate_shallow_intensity(&[], active_cfg)?,
+                        false,
+                        Some("single_window_volume_concentration".into()),
+                    )
+                } else {
+                    let fit = calibrate_shallow_intensity(&self.combined_scratch, active_cfg)?;
+                    let reason = fit
+                        .used_fallback
+                        .then(|| format!("shallow_fallback:{:?}", fit.fallback_reason));
+                    (fit, !fit.used_fallback, reason)
+                };
+            self.cached = Some(RegimeKappaCalibration {
                 regime: next_regime,
                 fit,
                 max_window_volume_share: max_share,
-                stability_gate_passed: false,
-                gate_reason: Some("insufficient_non_overlapping_windows".into()),
+                stability_gate_passed,
+                gate_reason,
                 next_recalibration_after_ms: next_after,
-            }
-        } else if max_share >= self.config.max_single_window_volume_share {
-            let fit = calibrate_shallow_intensity(&[], active_cfg)?;
-            RegimeKappaCalibration {
-                regime: next_regime,
-                fit,
-                max_window_volume_share: max_share,
-                stability_gate_passed: false,
-                gate_reason: Some("single_window_volume_concentration".into()),
-                next_recalibration_after_ms: next_after,
-            }
-        } else {
-            let fit = calibrate_shallow_intensity(&combined_obs, active_cfg)?;
-            RegimeKappaCalibration {
-                regime: next_regime,
-                fit,
-                max_window_volume_share: max_share,
-                stability_gate_passed: !fit.used_fallback,
-                gate_reason: fit
-                    .used_fallback
-                    .then(|| format!("shallow_fallback:{:?}", fit.fallback_reason)),
-                next_recalibration_after_ms: next_after,
-            }
-        };
+            });
+        }
 
         self.last_eval_ms = Some(now_ms);
-        self.cached = Some(result.clone());
-        Ok(result)
+        self.cached
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing cached regime kappa calibration"))
+    }
+
+    pub fn update_and_calibrate(
+        &mut self,
+        now_ms: u64,
+        sigma_bps_per_sqrt_s: f64,
+        windows: &[RegimeFillWindow],
+    ) -> Result<RegimeKappaCalibration> {
+        Ok(self
+            .update_and_calibrate_ref(now_ms, sigma_bps_per_sqrt_s, windows)?
+            .clone())
     }
 }
 

@@ -723,6 +723,18 @@ pub(super) fn evaluate_legacy_independent_carry_urgent_exit(
     Some((direction_primary_buy, qty, p_px, h_px))
 }
 
+/// Preserve the legacy fixed-point conversion at lot boundaries. Converting
+/// the binary value to Decimal first can round twice on a half step.
+fn urgent_ioc_decimal(urgent: f64) -> Option<Decimal> {
+    use std::io::{Cursor, Write};
+    // 29 integer digits, a point, and 12 fractional digits fit on the stack.
+    let mut bytes = [0_u8; 48];
+    let mut output = Cursor::new(&mut bytes[..]);
+    write!(output, "{urgent:.12}").ok()?;
+    let n = output.position() as usize;
+    std::str::from_utf8(&bytes[..n]).ok()?.parse().ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_legacy_hybrid_hedge(
     ext: Option<crate::strategy::track02_allocator::Track02ExtensionsConfig>,
@@ -750,8 +762,7 @@ pub(super) fn apply_legacy_hybrid_hedge(
     if split.passive_post_only_base <= 1e-12 {
         return (qty, default_limit_px, false);
     }
-    let urgent_raw = format!("{:.12}", split.urgent_ioc_base.max(0.0))
-        .parse::<Decimal>()
+    let urgent_raw = urgent_ioc_decimal(split.urgent_ioc_base.max(0.0))
         .unwrap_or(Decimal::ZERO)
         .min(qty);
     let urgent_q = quantize_step_qty(urgent_raw, step_size).unwrap_or(Decimal::ZERO);

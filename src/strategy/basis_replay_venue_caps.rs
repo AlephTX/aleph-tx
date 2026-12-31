@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
+use std::borrow::Borrow;
 
 /// Live decision-time per-leg reserved notional and equity-delta override for `sym_idx`.
 #[derive(Clone, Copy)]
@@ -294,7 +295,7 @@ fn effective_venue_imr(
     (base * mult).max(1e-4)
 }
 
-impl VenueCapsView<'_> {
+impl<'a> VenueCapsView<'a> {
     pub(super) fn effective_imr_for_symbol(&self, sym_idx: usize) -> Option<f64> {
         let (ref pv, ref hv) = self.sym_venues[sym_idx];
         let mut max_imr: Option<f64> = None;
@@ -312,14 +313,14 @@ impl VenueCapsView<'_> {
         }
         max_imr
     }
-    fn single_venue_headroom_with_overrides(
+    fn single_venue_headroom_with_overrides<K: Borrow<str> + Ord>(
         &self,
         venue: &str,
         sym_idx: usize,
         legs_on_venue: f64,
         active_overrides: &[ActiveSymbolOverride],
-        extra_notional: &BTreeMap<String, f64>,
-        extra_margin: &BTreeMap<String, f64>,
+        extra_notional: &BTreeMap<K, f64>,
+        extra_margin: &BTreeMap<K, f64>,
     ) -> VenueHeadroom {
         let Some(vc) = self.normalized_caps.get(venue) else {
             return if self.fail_closed_unknown_venue {
@@ -406,41 +407,21 @@ impl VenueCapsView<'_> {
         VenueHeadroom::Capped(rem)
     }
 
-    pub(super) fn symbol_headroom_with_overrides(
+    fn headroom_for<K: Borrow<str> + Ord>(
         &self,
         sym_idx: usize,
-        active_overrides: &[ActiveSymbolOverride],
-        extra_notional: &BTreeMap<String, f64>,
-        extra_margin: &BTreeMap<String, f64>,
+        ov: &[ActiveSymbolOverride],
+        en: &BTreeMap<K, f64>,
+        em: &BTreeMap<K, f64>,
     ) -> VenueHeadroom {
+        let one = |v: &str, legs: f64| {
+            self.single_venue_headroom_with_overrides(v, sym_idx, legs, ov, en, em)
+        };
         let (ref p_venue, ref h_venue) = self.sym_venues[sym_idx];
         if p_venue == h_venue {
-            return self.single_venue_headroom_with_overrides(
-                p_venue,
-                sym_idx,
-                2.0,
-                active_overrides,
-                extra_notional,
-                extra_margin,
-            );
+            return one(p_venue, 2.0);
         }
-        let p_head = self.single_venue_headroom_with_overrides(
-            p_venue,
-            sym_idx,
-            1.0,
-            active_overrides,
-            extra_notional,
-            extra_margin,
-        );
-        let h_head = self.single_venue_headroom_with_overrides(
-            h_venue,
-            sym_idx,
-            1.0,
-            active_overrides,
-            extra_notional,
-            extra_margin,
-        );
-        match (p_head, h_head) {
+        match (one(p_venue, 1.0), one(h_venue, 1.0)) {
             (VenueHeadroom::Blocked, _) | (_, VenueHeadroom::Blocked) => VenueHeadroom::Blocked,
             (VenueHeadroom::Capped(a), VenueHeadroom::Capped(b)) => VenueHeadroom::Capped(a.min(b)),
             (VenueHeadroom::Capped(a), VenueHeadroom::Unbounded)
@@ -449,35 +430,57 @@ impl VenueCapsView<'_> {
         }
     }
 
+    pub(super) fn symbol_headroom_with_overrides(
+        &self,
+        sym_idx: usize,
+        ov: &[ActiveSymbolOverride],
+        en: &BTreeMap<String, f64>,
+        em: &BTreeMap<String, f64>,
+    ) -> VenueHeadroom {
+        self.headroom_for(sym_idx, ov, en, em)
+    }
+
     pub(super) fn symbol_headroom_with_extra(
         &self,
         sym_idx: usize,
-        active_override: ActiveSymbolOverride,
-        extra_notional: &BTreeMap<String, f64>,
-        extra_margin: &BTreeMap<String, f64>,
+        ov: ActiveSymbolOverride,
+        en: &BTreeMap<String, f64>,
+        em: &BTreeMap<String, f64>,
     ) -> VenueHeadroom {
-        self.symbol_headroom_with_overrides(
-            sym_idx,
-            &[active_override],
-            extra_notional,
-            extra_margin,
-        )
+        self.headroom_for(sym_idx, &[ov], en, em)
     }
 
-    /// Deduct a sibling's allocated one-side notional (2x if `primary_venue == hedge_venue`)
-    /// from virtual per-venue leverage and margin headroom during greedy allocator ranking.
-    pub(super) fn record_virtual_allocation(
+    pub(super) fn symbol_headroom_borrowed(
+        &self,
+        sym_idx: usize,
+        ov: ActiveSymbolOverride,
+        en: &BTreeMap<&str, f64>,
+        em: &BTreeMap<&str, f64>,
+    ) -> VenueHeadroom {
+        self.headroom_for(sym_idx, &[ov], en, em)
+    }
+
+    pub(super) fn symbol_headroom(
+        &self,
+        sym_idx: usize,
+        ov: ActiveSymbolOverride,
+    ) -> VenueHeadroom {
+        let empty = BTreeMap::<&str, f64>::new();
+        self.headroom_for(sym_idx, &[ov], &empty, &empty)
+    }
+
+    fn record_virtual_generic<K: From<&'a str> + Ord>(
         &self,
         sym_idx: usize,
         alloc_one_side_usd: f64,
-        extra_notional: &mut BTreeMap<String, f64>,
-        extra_margin: &mut BTreeMap<String, f64>,
+        en: &mut BTreeMap<K, f64>,
+        em: &mut BTreeMap<K, f64>,
     ) {
         if !alloc_one_side_usd.is_finite() || alloc_one_side_usd <= 0.0 {
             return;
         }
         let (ref p_venue, ref h_venue) = self.sym_venues[sym_idx];
-        let mut add_leg = |venue: &str, leg_mult: f64| {
+        let mut add_leg = |venue: &'a str, leg_mult: f64| {
             let Some(vc) = self.normalized_caps.get(venue) else {
                 return;
             };
@@ -489,15 +492,38 @@ impl VenueCapsView<'_> {
                 self.sym_off_hours[sym_idx],
                 self.alloc_off_mult,
             );
-            *extra_notional.entry(venue.to_owned()).or_insert(0.0) += ntl;
-            *extra_margin.entry(venue.to_owned()).or_insert(0.0) += ntl * imr;
+            *en.entry(K::from(venue)).or_insert(0.0) += ntl;
+            *em.entry(K::from(venue)).or_insert(0.0) += ntl * imr;
         };
         if p_venue == h_venue {
-            add_leg(p_venue, 2.0);
+            add_leg(p_venue.as_str(), 2.0);
         } else {
-            add_leg(p_venue, 1.0);
-            add_leg(h_venue, 1.0);
+            add_leg(p_venue.as_str(), 1.0);
+            add_leg(h_venue.as_str(), 1.0);
         }
+    }
+
+    /// Deduct a sibling's allocated one-side notional (2x if `primary_venue == hedge_venue`)
+    /// from virtual per-venue leverage and margin headroom during greedy allocator ranking.
+    pub(super) fn record_virtual_allocation(
+        &self,
+        sym_idx: usize,
+        alloc_one_side_usd: f64,
+        en: &mut BTreeMap<String, f64>,
+        em: &mut BTreeMap<String, f64>,
+    ) {
+        self.record_virtual_generic(sym_idx, alloc_one_side_usd, en, em);
+    }
+
+    /// Zero-`String`-clone borrowed variant of [`Self::record_virtual_allocation`].
+    pub(super) fn record_virtual_allocation_borrowed(
+        &self,
+        sym_idx: usize,
+        alloc_one_side_usd: f64,
+        en: &mut BTreeMap<&'a str, f64>,
+        em: &mut BTreeMap<&'a str, f64>,
+    ) {
+        self.record_virtual_generic(sym_idx, alloc_one_side_usd, en, em);
     }
 }
 
@@ -576,14 +602,8 @@ pub(super) fn evaluate_portfolio_entry_gate(
         }
     }
 
-    let empty_extra = BTreeMap::new();
     if let Some(vc_view) = &ctx.venue_caps {
-        match vc_view.symbol_headroom_with_extra(
-            ctx.sym_idx,
-            active_override,
-            &empty_extra,
-            &empty_extra,
-        ) {
+        match vc_view.symbol_headroom(ctx.sym_idx, active_override) {
             VenueHeadroom::Blocked => {
                 ctx.venue_cap_blocked_entries
                     .set(ctx.venue_cap_blocked_entries.get() + 1);

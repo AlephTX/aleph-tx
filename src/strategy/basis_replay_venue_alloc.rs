@@ -17,12 +17,12 @@ pub(super) struct ActiveAllocInput {
     pub(super) min_usd: f64,
 }
 
-#[derive(Clone)]
-struct VenueAllocCandidate {
+#[derive(Clone, Copy)]
+struct VenueAllocCandidate<'a> {
     sym_idx: usize,
     is_active: bool,
     is_priority_challenger: bool,
-    symbol: String,
+    symbol: &'a str,
     efficiency: f64,
     eff_imr: f64,
     requested_usd: f64,
@@ -426,10 +426,10 @@ fn resolve_without_venue_caps(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_with_venue_caps(
-    ctx: &same_kernel_portfolio::PortfolioGateContext<'_>,
+fn resolve_with_venue_caps<'a>(
+    ctx: &same_kernel_portfolio::PortfolioGateContext<'a>,
     norm_cfg: EdgePerQuotaConfig,
-    vc_view: &VenueCapsView<'_>,
+    vc_view: &VenueCapsView<'a>,
     observed_frames: &[Option<(NormalizedLegBook, NormalizedLegBook)>],
     active: ActiveAllocInput,
     active_override: ActiveSymbolOverride,
@@ -442,10 +442,9 @@ fn resolve_with_venue_caps(
 ) -> Option<f64> {
     let n = ctx.manifest.entries.len();
     let max_symbol_margin = cap_margin * norm_cfg.max_single_symbol_quota_share;
-    let empty_extra = BTreeMap::new();
-    let mut cands = Vec::with_capacity(n);
+    let mut cands: Vec<VenueAllocCandidate<'a>> = Vec::with_capacity(n);
 
-    let push_cand = |out: &mut Vec<VenueAllocCandidate>,
+    let push_cand = |out: &mut Vec<VenueAllocCandidate<'a>>,
                      sym_idx: usize,
                      is_active: bool,
                      net_edge: f64,
@@ -475,7 +474,7 @@ fn resolve_with_venue_caps(
             sym_idx,
             is_active,
             is_priority_challenger: ctx.active_rotation_challenger == Some(sym_idx),
-            symbol: ctx.manifest.entries[sym_idx].symbol.clone(),
+            symbol: ctx.manifest.entries[sym_idx].symbol.as_str(),
             efficiency,
             eff_imr,
             requested_usd: req_usd,
@@ -502,7 +501,7 @@ fn resolve_with_venue_caps(
             continue;
         };
         let mut ext_rem = port_rem_one_side;
-        match vc_view.symbol_headroom_with_extra(i, active_override, &empty_extra, &empty_extra) {
+        match vc_view.symbol_headroom(i, active_override) {
             VenueHeadroom::Blocked => continue,
             VenueHeadroom::Capped(v_rem) => {
                 ext_rem = Some(ext_rem.map_or(v_rem, |p| p.min(v_rem)));
@@ -543,27 +542,27 @@ fn resolve_with_venue_caps(
                     .partial_cmp(&a.efficiency)
                     .unwrap_or(Ordering::Equal)
             })
-            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.symbol.cmp(b.symbol))
     });
 
     let mut remaining_margin = avail_margin;
     let mut rem_port = ctx.active_rotation_challenger.and(port_rem_one_side);
-    let mut remaining_margin_by_symbol = BTreeMap::<String, f64>::new();
-    let mut extra_venue_notional = BTreeMap::<String, f64>::new();
-    let mut extra_venue_margin = BTreeMap::<String, f64>::new();
+    let mut remaining_margin_by_symbol = BTreeMap::<&str, f64>::new();
+    let mut extra_venue_notional = BTreeMap::<&str, f64>::new();
+    let mut extra_venue_margin = BTreeMap::<&str, f64>::new();
 
     for cand in cands {
         if remaining_margin <= 1e-9 {
             break;
         }
         let sym_margin = remaining_margin_by_symbol
-            .entry(cand.symbol.clone())
+            .entry(cand.symbol)
             .or_insert_with(|| (max_symbol_margin - cand.existing_symbol_margin_usd).max(0.0));
         if *sym_margin <= 1e-9 {
             continue;
         }
 
-        let venue_rem = match vc_view.symbol_headroom_with_extra(
+        let venue_rem = match vc_view.symbol_headroom_borrowed(
             cand.sym_idx,
             active_override,
             &extra_venue_notional,
@@ -658,7 +657,7 @@ fn resolve_with_venue_caps(
             *p = (*p - alloc_notional).max(0.0);
         }
         *sym_margin -= alloc_margin;
-        vc_view.record_virtual_allocation(
+        vc_view.record_virtual_allocation_borrowed(
             cand.sym_idx,
             alloc_notional,
             &mut extra_venue_notional,

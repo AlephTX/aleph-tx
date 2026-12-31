@@ -783,3 +783,6 @@ fn sequential_basis_and_sparse_depletion_zero_alloc_hotpath() {
         "expected 0 heap allocations in 10,000 SequentialBasisEngine + SlowBand + LatencyBudget + Depletion ticks, got {allocs}"
     );
 }
+
+#[path = "zero_alloc/track01.rs"]
+mod track01;

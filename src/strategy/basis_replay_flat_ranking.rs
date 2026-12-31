@@ -216,7 +216,6 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>, F>(
     let port_rem_one_side = manifest
         .portfolio_max_gross_notional_usd
         .map(|cap| 0.5 * (cap - total_reserved).max(0.0));
-    let empty_extra = BTreeMap::new();
 
     type BatchSortKey = (u8, bool, bool, f64, usize);
     let mut keyed: Vec<(BatchSortKey, (usize, F))> = Vec::with_capacity(tail.len());
@@ -248,7 +247,7 @@ pub(super) fn sort_batch_tail<'a, K: portfolio::PortfolioKernel<'a>, F>(
                             vc.sym_eq_delta_hedge[sym_idx],
                         ),
                     };
-                    match vc.symbol_headroom_with_extra(sym_idx, ov, &empty_extra, &empty_extra) {
+                    match vc.symbol_headroom(sym_idx, ov) {
                         VenueHeadroom::Blocked => return None,
                         VenueHeadroom::Capped(v_rem) => {
                             ext_rem = Some(ext_rem.map_or(v_rem, |p| p.min(v_rem)));
@@ -551,7 +550,6 @@ fn resolve_flat_ranked_notional(
     let n = ctx.manifest.entries.len();
     let has_venue_caps = ctx.venue_caps.is_some();
     let vc_ref = ctx.venue_caps.as_ref();
-    let empty_extra = BTreeMap::new();
     let active_gross = active_override.reserved_by_leg.0 + active_override.reserved_by_leg.1;
     let sym_gross_at = |i: usize| {
         if i == active_override.sym_idx {
@@ -610,7 +608,7 @@ fn resolve_flat_ranked_notional(
         };
         let mut ext_rem = port_rem_one_side;
         if let Some(vc) = vc_ref {
-            match vc.symbol_headroom_with_extra(i, active_override, &empty_extra, &empty_extra) {
+            match vc.symbol_headroom(i, active_override) {
                 VenueHeadroom::Blocked => continue,
                 VenueHeadroom::Capped(v_rem) => {
                     ext_rem = Some(ext_rem.map_or(v_rem, |p| p.min(v_rem)));
@@ -680,12 +678,12 @@ fn resolve_flat_ranked_notional(
     });
 
     let mut rem_port = port_rem_one_side;
-    let mut extra_venue_notional = BTreeMap::<String, f64>::new();
-    let mut extra_venue_margin = BTreeMap::<String, f64>::new();
+    let mut extra_venue_notional = BTreeMap::<&str, f64>::new();
+    let mut extra_venue_margin = BTreeMap::<&str, f64>::new();
 
     for c in cands {
         let venue_rem = if let Some(vc) = vc_ref {
-            match vc.symbol_headroom_with_extra(
+            match vc.symbol_headroom_borrowed(
                 c.sym_idx,
                 active_override,
                 &extra_venue_notional,
@@ -771,7 +769,7 @@ fn resolve_flat_ranked_notional(
             *p = (*p - claimed).max(0.0);
         }
         if let Some(vc) = vc_ref {
-            vc.record_virtual_allocation(
+            vc.record_virtual_allocation_borrowed(
                 c.sym_idx,
                 claimed,
                 &mut extra_venue_notional,
