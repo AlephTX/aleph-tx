@@ -1,12 +1,16 @@
 use aleph_tx::strategy::basis_replay::{
-    run_basis_replay_cli_args, run_portfolio_ablation_cli_args, run_portfolio_replay_cli_args,
+    run_basis_replay_cli_args, run_portfolio_ablation_cli_args,
+    run_portfolio_calibrate_risk_cli_args, run_portfolio_replay_cli_args,
 };
 use anyhow::Result;
 
 pub(super) fn handles(command: &str) -> bool {
     matches!(
         command,
-        "basis-replay" | "basis-portfolio-replay" | "basis-portfolio-ablation"
+        "basis-replay"
+            | "basis-portfolio-replay"
+            | "basis-portfolio-ablation"
+            | "basis-portfolio-calibrate-risk"
     )
 }
 
@@ -15,6 +19,7 @@ pub(super) fn run(command: &str, rest: &[String]) -> Result<serde_json::Value> {
         "basis-replay" => run_basis_replay_cli_args(rest),
         "basis-portfolio-replay" => run_portfolio_replay_cli_args(rest),
         "basis-portfolio-ablation" => run_portfolio_ablation_cli_args(rest),
+        "basis-portfolio-calibrate-risk" => run_portfolio_calibrate_risk_cli_args(rest),
         other => anyhow::bail!("unknown basis CLI command '{other}'"),
     }
 }

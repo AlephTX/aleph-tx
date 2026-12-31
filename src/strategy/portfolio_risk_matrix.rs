@@ -8,7 +8,7 @@
 //!   the off-diagonal floor minimally to `rho*(floor) >= floor` so `max(R, rho*)` stays PSD and
 //!   strictly monotone in `stress_rho_floor`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::portfolio_risk::PortfolioRiskError;
 
@@ -21,7 +21,7 @@ const COND_SINGULAR_RATIO: f64 = 1e-12;
 const JACOBI_MAX_SWEEPS: usize = 100;
 
 /// Spectral and conditioning diagnostics for a correlation matrix.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorrMatrixDiagnostics {
     pub dimension: usize,
     pub min_eigenvalue: f64,
