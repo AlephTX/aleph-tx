@@ -18,12 +18,13 @@ use super::dossier::{
 };
 use super::promotion::PromotionVerdict;
 use super::stats_math::{SplitMix64, quantile_sorted};
+use super::stress::WalkForwardStressScenario;
 use super::*;
 pub use cli::run_portfolio_compare_dossiers_cli_args;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub use verify::verify_dossier_comparison_digest;
-use verify::{ComparisonGateInputs, evaluate_comparison_regressions};
+use verify::{ComparisonGateInputs, evaluate_comparison_regressions, f64_close};
 
 /// Schema version tag embedded in every serialized [`DossierComparisonReport`].
 pub const DOSSIER_COMPARISON_SCHEMA_VERSION: &str = "alephtx_dossier_comparison_v1";
@@ -34,6 +35,29 @@ const MAX_COMPARE_BOOTSTRAP_SAMPLES: usize = 50_000;
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// Returns `true` iff `chal` tests the exact same additive cost/latency shock as `champ` and
+/// enforces survival thresholds at least as strict as `champ` (preventing label-matching bypasses
+/// via watered-down shock or survival parameters).
+fn stress_scenario_compatible(
+    champ: &WalkForwardStressScenario,
+    chal: &WalkForwardStressScenario,
+) -> bool {
+    let min_eq_tol = 1e-12_f64.max(
+        1e-12
+            * champ
+                .min_survival_equity_usd
+                .abs()
+                .max(chal.min_survival_equity_usd.abs()),
+    );
+    f64_close(champ.extra_fee_bps_per_leg, chal.extra_fee_bps_per_leg)
+        && champ.add_primary_order_delay_ms == chal.add_primary_order_delay_ms
+        && champ.add_hedge_order_delay_ms == chal.add_hedge_order_delay_ms
+        && champ.add_primary_feed_delay_ms == chal.add_primary_feed_delay_ms
+        && champ.add_hedge_feed_delay_ms == chal.add_hedge_feed_delay_ms
+        && chal.min_survival_equity_usd + min_eq_tol >= champ.min_survival_equity_usd
+        && chal.max_survival_orphans <= champ.max_survival_orphans
 }
 
 /// Anti-regression and paired-bootstrap policy governing [`compare_verified_dossiers`].
@@ -387,7 +411,10 @@ pub fn compare_verified_dossiers(
     let mut unmatched_champion_scenarios = 0_usize;
     for c_sc in &champion.stress_report.scenarios {
         let lbl = c_sc.scenario.label.trim();
-        if let Some(n_sc) = chal_sc_map.get(lbl) {
+        if let Some(n_sc) = chal_sc_map
+            .get(lbl)
+            .filter(|n_sc| stress_scenario_compatible(&c_sc.scenario, &n_sc.scenario))
+        {
             let d_eq = n_sc.target_cum_equity_usd - c_sc.target_cum_equity_usd;
             let d_dd = n_sc.target_stitched_drawdown_usd - c_sc.target_stitched_drawdown_usd;
             ensure!(

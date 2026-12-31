@@ -85,9 +85,12 @@ fn safe_rms(xs: &[f64]) -> Result<f64> {
         let r = x / scale;
         sum_sq += r * r;
     }
-    let rms = scale * (sum_sq / (xs.len() as f64)).sqrt();
+    let mut rms = scale * (sum_sq / (xs.len() as f64)).sqrt();
+    if rms == 0.0 {
+        rms = f64::from_bits(1);
+    }
     ensure!(
-        rms.is_finite() && rms >= 0.0,
+        rms.is_finite() && rms > 0.0,
         "safe_rms produced non-finite value"
     );
     Ok(rms)
@@ -119,6 +122,8 @@ pub fn compute_arm_tail_risk_audit(
     let mut underwaters = Vec::with_capacity(k);
     let mut stitched_eq = 0.0_f64;
     let mut stitched_peak = 0.0_f64;
+    let mut max_abs_step = 0.0_f64;
+    let k_tol_factor = 64.0 * f64::EPSILON * (k as f64).min(1024.0);
     let mut cur_dd_dur = 0_usize;
     let mut max_dd_dur = 0_usize;
 
@@ -147,14 +152,16 @@ pub fn compute_arm_tail_risk_audit(
         eqs.push(eq);
         downsides.push(if eq < 0.0 { -eq } else { 0.0 });
 
+        max_abs_step = max_abs_step.max(eq.abs());
         stitched_eq += eq;
         ensure!(
             stitched_eq.is_finite(),
             "non-finite stitched equity in tail risk audit for arm '{}'",
             arm.name
         );
-        if stitched_eq >= stitched_peak {
-            stitched_peak = stitched_eq;
+        let dd_tol = k_tol_factor * max_abs_step.max(stitched_peak.abs());
+        if stitched_peak - stitched_eq <= dd_tol {
+            stitched_peak = stitched_peak.max(stitched_eq);
             cur_dd_dur = 0;
             underwaters.push(0.0);
         } else {

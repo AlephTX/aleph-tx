@@ -10,9 +10,10 @@ use super::{
     ScenarioComparisonDiff, checked_i64_diff, compute_canonical_comparison_sha256,
 };
 use anyhow::{Result, ensure};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-fn f64_close(a: f64, b: f64) -> bool {
+pub(super) fn f64_close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
 }
 
@@ -39,6 +40,14 @@ pub(super) fn evaluate_comparison_regressions(inp: &ComparisonGateInputs<'_>) ->
             || inp.unmatched_champion_scenarios > 0)
     {
         regression_reasons.push("inputs_windows_or_scenarios_diverged".to_owned());
+    }
+    if (policy.require_challenger_retain
+        || policy.forbid_orphan_regression
+        || policy.min_equity_delta_usd.is_some()
+        || policy.max_drawdown_regression_usd.is_some())
+        && !inp.windows_aligned
+    {
+        regression_reasons.push("unaligned_baseline_windows".to_owned());
     }
     if policy.require_challenger_retain
         && (inp.challenger_joint_verdict != PromotionVerdict::Retain
@@ -161,18 +170,32 @@ pub fn verify_dossier_comparison_digest(report: &DossierComparisonReport) -> Res
             "identical_inputs_bundle=true contradicts differing inputs_bundle_sha256 digests"
         );
     }
+    if report.champion_dossier_sha256 == report.challenger_dossier_sha256 {
+        ensure!(
+            report.identical_inputs_bundle,
+            "identical champion/challenger dossier_sha256 requires identical_inputs_bundle=true"
+        );
+    }
     ensure!(
         report.champion_window_count >= 1
             && report.challenger_window_count >= 1
             && report.champion_effective_trials >= 1
-            && report.challenger_effective_trials >= 1,
-        "dossier comparison window and trial counts must be >= 1"
+            && report.challenger_effective_trials >= 1
+            && report
+                .scenario_diffs
+                .len()
+                .saturating_add(report.unmatched_champion_scenarios)
+                >= 1,
+        "dossier comparison window, trial, and scenario counts must be >= 1"
     );
     ensure!(
-        f64_close(
-            report.delta_baseline_cum_equity_usd,
-            report.challenger_baseline_cum_equity_usd - report.champion_baseline_cum_equity_usd
-        ) && report.champion_baseline_stitched_drawdown_usd.is_finite()
+        report.champion_baseline_cum_equity_usd.is_finite()
+            && report.challenger_baseline_cum_equity_usd.is_finite()
+            && f64_close(
+                report.delta_baseline_cum_equity_usd,
+                report.challenger_baseline_cum_equity_usd - report.champion_baseline_cum_equity_usd
+            )
+            && report.champion_baseline_stitched_drawdown_usd.is_finite()
             && report.champion_baseline_stitched_drawdown_usd >= 0.0
             && report.challenger_baseline_stitched_drawdown_usd.is_finite()
             && report.challenger_baseline_stitched_drawdown_usd >= 0.0
@@ -188,6 +211,19 @@ pub fn verify_dossier_comparison_digest(report: &DossierComparisonReport) -> Res
                 )?,
         "dossier comparison baseline delta fields are inconsistent"
     );
+    if report.champion_joint_verdict == PromotionVerdict::Retain {
+        ensure!(
+            report.champion_stress_survived_all && report.champion_baseline_cum_equity_usd > 0.0,
+            "champion_joint_verdict=RETAIN contradicts stress survival or non-positive baseline equity"
+        );
+    }
+    if report.challenger_joint_verdict == PromotionVerdict::Retain {
+        ensure!(
+            report.challenger_stress_survived_all
+                && report.challenger_baseline_cum_equity_usd > 0.0,
+            "challenger_joint_verdict=RETAIN contradicts stress survival or non-positive baseline equity"
+        );
+    }
     ensure!(
         report
             .champion_baseline_breakeven_bps
@@ -218,34 +254,61 @@ pub fn verify_dossier_comparison_digest(report: &DossierComparisonReport) -> Res
             "paired bootstrap fields must be None when paired_window_count == 0"
         );
     } else {
+        let p = report
+            .prob_challenger_beats_champion
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .ok_or_else(|| {
+                anyhow::anyhow!("paired bootstrap probability missing or out of [0, 1]")
+            })?;
         ensure!(
             report.paired_window_count == report.champion_window_count
                 && report.paired_window_count == report.challenger_window_count
-                && report.challenger_win_windows <= report.paired_window_count
-                && report
-                    .prob_challenger_beats_champion
-                    .is_some_and(|p| p.is_finite() && (0.0..=1.0).contains(&p)),
-            "paired bootstrap probability/window count invariants violated"
+                && report.challenger_win_windows <= report.paired_window_count,
+            "paired bootstrap window count invariants violated"
         );
-        match (
+        let (Some(lo), Some(hi)) = (
             report.paired_delta_ci90_low_usd,
             report.paired_delta_ci90_high_usd,
-        ) {
-            (Some(lo), Some(hi)) => ensure!(
-                lo.is_finite() && hi.is_finite() && lo <= hi + 1e-9,
-                "paired bootstrap CI90 bounds are invalid ({lo}..{hi})"
-            ),
-            _ => anyhow::bail!("paired bootstrap CI90 bounds missing when paired_window_count > 0"),
+        ) else {
+            anyhow::bail!("paired bootstrap CI90 bounds missing when paired_window_count > 0");
+        };
+        let scale_tol = 1e-9_f64.max(
+            1e-9 * report
+                .champion_baseline_cum_equity_usd
+                .abs()
+                .max(report.challenger_baseline_cum_equity_usd.abs()),
+        );
+        ensure!(
+            lo.is_finite() && hi.is_finite() && lo <= hi + scale_tol,
+            "paired bootstrap CI90 bounds are invalid ({lo}..{hi})"
+        );
+        if report.challenger_win_windows == 0 {
+            ensure!(
+                report.delta_baseline_cum_equity_usd <= scale_tol
+                    && f64_close(p, 0.0)
+                    && hi <= scale_tol,
+                "paired bootstrap fields contradict challenger_win_windows == 0"
+            );
+        } else if report.challenger_win_windows == report.paired_window_count {
+            ensure!(
+                report.delta_baseline_cum_equity_usd >= -scale_tol && f64_close(p, 1.0) && lo > 0.0,
+                "paired bootstrap fields contradict challenger_win_windows == paired_window_count"
+            );
         }
     }
+    let mut seen_labels = BTreeSet::new();
     for sc in &report.scenario_diffs {
+        let lbl = sc.label.trim();
+        ensure!(!lbl.is_empty(), "scenario comparison label cannot be blank");
         ensure!(
-            !sc.label.trim().is_empty(),
-            "scenario comparison label cannot be blank"
+            seen_labels.insert(lbl.to_owned()),
+            "duplicate scenario comparison label '{lbl}'"
         );
         validate_unsealed_identifier("comparison.scenario.label", &sc.label)?;
         ensure!(
-            sc.survival_regressed == (sc.champion_survived && !sc.challenger_survived)
+            sc.champion_cum_equity_usd.is_finite()
+                && sc.challenger_cum_equity_usd.is_finite()
+                && sc.survival_regressed == (sc.champion_survived && !sc.challenger_survived)
                 && f64_close(
                     sc.delta_cum_equity_usd,
                     sc.challenger_cum_equity_usd - sc.champion_cum_equity_usd
@@ -262,6 +325,18 @@ pub fn verify_dossier_comparison_digest(report: &DossierComparisonReport) -> Res
                     == checked_i64_diff(sc.challenger_orphans, sc.champion_orphans)?,
             "scenario comparison '{}' fields are inconsistent",
             sc.label
+        );
+    }
+    if report.champion_stress_survived_all {
+        ensure!(
+            report.scenario_diffs.iter().all(|s| s.champion_survived),
+            "champion_stress_survived_all=true contradicts failed scenario_diffs"
+        );
+    }
+    if report.challenger_stress_survived_all {
+        ensure!(
+            report.scenario_diffs.iter().all(|s| s.challenger_survived),
+            "challenger_stress_survived_all=true contradicts failed scenario_diffs"
         );
     }
     ensure!(
