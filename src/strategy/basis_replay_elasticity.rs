@@ -204,10 +204,12 @@ pub fn compute_stress_sensitivity_audit(
     let mut max_survived_delay_ms = 0_u64;
     for sc in scenarios {
         ensure!(
-            sc.target_cum_equity_usd.is_finite()
+            sc.scenario.extra_fee_bps_per_leg.is_finite()
+                && sc.scenario.extra_fee_bps_per_leg >= 0.0
+                && sc.target_cum_equity_usd.is_finite()
                 && sc.target_stitched_drawdown_usd.is_finite()
                 && sc.target_stitched_drawdown_usd >= 0.0,
-            "stress sensitivity audit scenario '{}' has invalid equity or drawdown",
+            "stress sensitivity audit scenario '{}' has invalid fee, equity, or drawdown",
             sc.scenario.label
         );
         if sc.scenario_survived {

@@ -118,7 +118,7 @@ fn hash_len_prefixed(hasher: &mut Sha256, s: &str) {
     hasher.update(s.as_bytes());
 }
 
-fn compute_inputs_bundle_sha256(digests: &[InputFileDigest]) -> String {
+pub(crate) fn compute_inputs_bundle_sha256(digests: &[InputFileDigest]) -> String {
     let mut hasher = Sha256::new();
     hasher.update((digests.len() as u64).to_le_bytes());
     for d in digests {

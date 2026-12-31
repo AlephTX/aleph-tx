@@ -394,19 +394,20 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
     let mk_dossier = |cohort: &str,
                       range: std::ops::Range<usize>,
                       trials: u64,
+                      total_cap_usd: f64,
                       elast: Option<StressElasticityPolicy>,
                       name: &str| {
         let spec = WalkForwardStressSpec {
             evaluator_sha256: None,
             min_m_cum_trials: Some(trials),
             elasticity_policy: elast,
-            target_arm: Some("m27a_risk_cap_plan_only".to_owned()),
+            target_arm: Some("baseline_fifo".to_owned()),
             walkforward: WalkForwardSpec {
                 evaluator_sha256: None,
                 min_m_cum_trials: Some(trials),
                 calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
                 calibration: BasisPortfolioRiskCalibrationConfig {
-                    total_cap_usd: 220.0,
+                    total_cap_usd,
                     min_symbol_cap_usd: 50.0,
                     max_symbol_cap_usd: 160.0,
                     clip_fraction: 0.5,
@@ -416,7 +417,7 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
                     min_sigma_bps: 0.10,
                     calibration_end_ms: None,
                 },
-                ablate_risk_cap_plan: true,
+                ablate_risk_cap_plan: false,
                 include_pair_rotation: false,
                 promotion_policy: Some(WalkForwardPromotionPolicy {
                     min_windows: 5,
@@ -462,14 +463,16 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
         (sp, dp, dossier)
     };
 
-    // Cohort A (earlier, W34..W38, trials=10) & Cohort B (later HEAD, W47..W51, trials=20)
-    // with active Pillar 39A elasticity gate!
+    // Cohort A (earlier, W34..W38, trials=10), Cohort B Champion (W47..W51, tighter cap=180),
+    // and Cohort B Challenger HEAD (W47..W51, cap=240, trials=20) with active Pillar 39A gate!
     let elast_ok = Some(StressElasticityPolicy {
         min_stress_equity_retention: Some(0.10),
         max_stress_drawdown_amplification: Some(5.0),
     });
-    let (_sp_a, dp_a, d_a) = mk_dossier("cohort_A", 0..5, 10, elast_ok, "a");
-    let (sp_b, dp_b, d_b) = mk_dossier("cohort_B", 5..10, 20, elast_ok, "b");
+    let (_sp_a, dp_a, d_a) = mk_dossier("cohort_A", 0..5, 10, 220.0, elast_ok, "a");
+    let (_sp_b_champ, dp_b_champ, _d_b_champ) =
+        mk_dossier("cohort_B_champ", 5..10, 20, 180.0, elast_ok, "b_champ");
+    let (sp_b, dp_b, d_b) = mk_dossier("cohort_B", 5..10, 20, 240.0, elast_ok, "b");
     assert!(d_b.stress_report.sensitivity_audit.is_some());
     assert!(
         d_b.summary_markdown()
@@ -528,14 +531,14 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
     let bundle_b: OfflinePromotionBundleAuditReport =
         serde_json::from_str(&fs::read_to_string(&bundle_b_path).unwrap()).unwrap();
 
-    // Champion(B) vs Challenger(B) self-comparison & Ledger(A -> B)
+    // Distinct window-aligned Champion(B_champ) vs Challenger(B) comparison & Ledger(A -> B)
     let cmp_path = dir.join("cmp_b.json");
     let cmp_val = run_portfolio_compare_dossiers_cli_args(&[
         "--champion".into(),
-        dp_b.to_string_lossy().into_owned(),
+        dp_b_champ.to_string_lossy().into_owned(),
         "--challenger".into(),
         dp_b.to_string_lossy().into_owned(),
-        "--require-identical-inputs".into(),
+        "--require-challenger-retain".into(),
         "--forbid-orphan-regression".into(),
         "--bootstrap-samples=100".into(),
         "--bootstrap-block-len=1".into(),
@@ -559,7 +562,7 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
     .unwrap();
     let ledger_ab: PromotionLedgerReport = serde_json::from_value(led_val).unwrap();
 
-    // 1. Clean cross-bound 3-artifact release packet passes --require-all-three and verifies!
+    // 1. Clean cross-bound 3-artifact release packet passes --require-all-three --require-ready!
     let pkt_json = dir.join("packet.json");
     let pkt_md = dir.join("packet.md");
     let pkt_val = run_portfolio_verify_packet_cli_args(&[
@@ -576,6 +579,7 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
         "--expected-ledger-sha256".into(),
         ledger_ab.ledger_sha256.clone(),
         "--require-all-three".into(),
+        "--require-ready".into(),
         "--json-out".into(),
         pkt_json.to_string_lossy().into_owned(),
         "--markdown-out".into(),
@@ -586,7 +590,8 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
     assert_eq!(pkt.schema_version, RELEASE_PACKET_AUDIT_SCHEMA_VERSION);
     assert!(!pkt.live_authorized);
     assert!(pkt.all_cross_bindings_ok);
-    assert_eq!(pkt.champion_tracked_in_ledger, Some(true));
+    assert!(pkt.packet_ready_for_human_signoff);
+    assert_eq!(pkt.champion_tracked_in_ledger, Some(false));
     assert_eq!(
         pkt.bundle.as_ref().unwrap().dossier_sha256,
         d_b.dossier_sha256
@@ -596,6 +601,66 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
         serde_json::from_str(&fs::read_to_string(&pkt_json).unwrap()).unwrap();
     verify_release_packet_audit_digest(&reloaded).unwrap();
     assert_eq!(fs::read_to_string(&pkt_md).unwrap(), pkt.summary_markdown());
+
+    // 1b. [P1-1] Degenerate self-comparison (B vs B) and unaligned comparison (A vs B) MUST fail
+    //     --require-ready!
+    let self_cmp_path = dir.join("cmp_self.json");
+    run_portfolio_compare_dossiers_cli_args(&[
+        "--champion".into(),
+        dp_b.to_string_lossy().into_owned(),
+        "--challenger".into(),
+        dp_b.to_string_lossy().into_owned(),
+        "--bootstrap-samples=100".into(),
+        "--bootstrap-block-len=1".into(),
+        "--json-out".into(),
+        self_cmp_path.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    let self_err = run_portfolio_verify_packet_cli_args(&[
+        "--bundle".into(),
+        bundle_b_path.to_string_lossy().into_owned(),
+        "--comparison".into(),
+        self_cmp_path.to_string_lossy().into_owned(),
+        "--ledger".into(),
+        ledger_path.to_string_lossy().into_owned(),
+        "--require-all-three".into(),
+        "--require-ready".into(),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        self_err.contains("comparison_self_comparison_degenerate"),
+        "self-comparison must fail --require-ready, got: {self_err}"
+    );
+
+    let unaligned_cmp_path = dir.join("cmp_unaligned.json");
+    run_portfolio_compare_dossiers_cli_args(&[
+        "--champion".into(),
+        dp_a.to_string_lossy().into_owned(),
+        "--challenger".into(),
+        dp_b.to_string_lossy().into_owned(),
+        "--bootstrap-samples=100".into(),
+        "--bootstrap-block-len=1".into(),
+        "--json-out".into(),
+        unaligned_cmp_path.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    let unaligned_err = run_portfolio_verify_packet_cli_args(&[
+        "--bundle".into(),
+        bundle_b_path.to_string_lossy().into_owned(),
+        "--comparison".into(),
+        unaligned_cmp_path.to_string_lossy().into_owned(),
+        "--ledger".into(),
+        ledger_path.to_string_lossy().into_owned(),
+        "--require-all-three".into(),
+        "--require-ready".into(),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        unaligned_err.contains("comparison_unaligned_windows"),
+        "unaligned comparison must fail --require-ready, got: {unaligned_err}"
+    );
 
     // 2. Mix-and-match spoofing: Bundle(A) paired with Comparison(B) & Ledger(A->B) MUST fail!
     let spoof_err = run_portfolio_verify_packet_cli_args(&[
@@ -641,7 +706,7 @@ fn m39_b_unified_release_packet_cli_end_to_end_cross_binding_spoofing_and_forger
     assert!(verify_release_packet_audit_digest(&resign_packet(forged_ready)).is_err());
 
     let mut forged_champ = reloaded;
-    forged_champ.champion_tracked_in_ledger = Some(false);
+    forged_champ.champion_tracked_in_ledger = Some(true);
     assert!(verify_release_packet_audit_digest(&resign_packet(forged_champ)).is_err());
 
     // 5. Symlinked ancestor directory into sealed W42 fails on --json-out!

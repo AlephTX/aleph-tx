@@ -7,7 +7,7 @@ use super::super::ablation::guard::{validate_unsealed_identifier, validate_unsea
 use super::super::concentration::concentration_audits_match;
 use super::super::efficiency::efficiency_audits_match;
 use super::super::elasticity::{
-    StressElasticityPolicy, compute_stress_sensitivity_audit, stress_sensitivity_audits_match,
+    compute_stress_sensitivity_audit, stress_sensitivity_audits_match,
     verify_elasticity_policy_matches_or_tightens,
 };
 use super::super::fdr::multiple_testing_audits_match;
@@ -271,18 +271,16 @@ fn verify_stress_report_semantics(dossier: &WalkForwardPromotionDossier) -> Resu
         .scenarios
         .iter()
         .all(|s| s.walkforward.all_conservation_passed);
-    let elasticity_failures_empty = match &sr.sensitivity_audit {
-        None => true,
-        Some(stored_sens) => {
-            let recomputed_sens =
-                compute_stress_sensitivity_audit(&sr.scenarios, stored_sens.policy)?;
-            ensure!(
-                stress_sensitivity_audits_match(stored_sens, &recomputed_sens),
-                "stress_report sensitivity_audit is inconsistent with scenarios"
-            );
-            recomputed_sens.elasticity_gate_failures.is_empty()
-        }
-    };
+    let stored_sens = sr
+        .sensitivity_audit
+        .as_ref()
+        .context("stress_report missing required sensitivity_audit")?;
+    let recomputed_sens = compute_stress_sensitivity_audit(&sr.scenarios, stored_sens.policy)?;
+    ensure!(
+        stress_sensitivity_audits_match(stored_sens, &recomputed_sens),
+        "stress_report sensitivity_audit is inconsistent with scenarios"
+    );
+    let elasticity_failures_empty = recomputed_sens.elasticity_gate_failures.is_empty();
     let survived_all =
         sr.scenarios.iter().all(|s| s.scenario_survived) && elasticity_failures_empty;
     let worst_label = sr.scenarios[worst_idx].scenario.label.trim();
@@ -605,7 +603,8 @@ pub(super) fn verify_dossier_matches_stress_spec(
     let dossier_elast = sr
         .sensitivity_audit
         .as_ref()
-        .map_or_else(StressElasticityPolicy::default, |s| s.policy);
+        .context("dossier stress_report missing required sensitivity_audit")?
+        .policy;
     verify_elasticity_policy_matches_or_tightens(&dossier_elast, &spec_elast)?;
     Ok(())
 }

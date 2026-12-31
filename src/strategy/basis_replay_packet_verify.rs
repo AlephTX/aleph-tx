@@ -116,6 +116,15 @@ pub(super) fn evaluate_packet_blocking_reasons(
         {
             reasons.push("comparison_challenger_not_retain".to_owned());
         }
+        if c.champion_dossier_sha256 == c.challenger_dossier_sha256 {
+            reasons.push("comparison_self_comparison_degenerate".to_owned());
+        }
+        if c.paired_window_count == 0 || c.paired_window_count != c.challenger_window_count {
+            reasons.push("comparison_unaligned_windows".to_owned());
+        }
+        if c.unmatched_champion_scenarios > 0 {
+            reasons.push("comparison_unmatched_champion_scenarios".to_owned());
+        }
     }
     if let Some(l) = ledger {
         if !l.all_cohorts_parity_passed {
@@ -217,13 +226,18 @@ fn validate_comparison_summary(c: &PacketComparisonSummary) -> Result<()> {
     )?;
     validate_unsealed_identifier("packet.comparison.challenger_arm", &c.challenger_target_arm)?;
     ensure!(
-        c.challenger_window_count >= 1 && c.challenger_effective_trials >= 1,
-        "packet comparison counts must be >= 1"
+        c.challenger_window_count >= 1
+            && c.challenger_effective_trials >= 1
+            && (c.paired_window_count == 0 || c.paired_window_count == c.challenger_window_count),
+        "packet comparison window or trial counts are out of domain"
     );
     if c.champion_dossier_sha256 == c.challenger_dossier_sha256 {
         ensure!(
-            c.identical_inputs_bundle,
-            "packet comparison equal champion/challenger dossier_sha256 requires identical_inputs_bundle=true"
+            c.identical_inputs_bundle
+                && c.champion_cohort_label == c.challenger_cohort_label
+                && c.paired_window_count == c.challenger_window_count
+                && c.unmatched_champion_scenarios == 0,
+            "packet comparison equal champion/challenger dossier_sha256 contradicts identical_inputs, labels, windows, or scenarios"
         );
     }
     if c.challenger_joint_verdict == PromotionVerdict::Retain {
@@ -307,6 +321,25 @@ fn validate_ledger_summary(l: &PacketLedgerSummary) -> Result<()> {
             "packet ledger non-RETAIN head cohort contradicts retain_cohort_count == cohort_count"
         );
     }
+    if l.cohort_count == 1 {
+        ensure!(
+            l.non_decreasing_trials
+                && l.duplicate_window_labels == 0
+                && l.all_cohorts_stress_survived == l.head_stress_survived_all,
+            "packet ledger single-cohort summary invariants violated"
+        );
+    } else if l.non_decreasing_trials {
+        ensure!(
+            l.head_m_cum_trials_applied.is_some(),
+            "packet ledger multi-cohort non_decreasing_trials=true requires head_m_cum_trials_applied=Some(..)"
+        );
+    }
+    if !l.all_cohorts_stress_survived || !l.all_cohorts_parity_passed {
+        ensure!(
+            l.retain_cohort_count < l.cohort_count,
+            "packet ledger failed cohort stress or parity contradicts retain_cohort_count == cohort_count"
+        );
+    }
     if l.all_cohorts_stress_survived {
         ensure!(
             l.head_stress_survived_all,
@@ -355,6 +388,24 @@ pub fn verify_release_packet_audit_digest(report: &OfflineReleasePacketAuditRepo
         report.champion_tracked_in_ledger == expected_champ_tracked,
         "release packet champion_tracked_in_ledger inconsistent with comparison and ledger"
     );
+    if let (Some(c), Some(l), Some(true)) =
+        (&report.comparison, &report.ledger, expected_champ_tracked)
+    {
+        let same_digest = c.champion_dossier_sha256 == l.head_dossier_sha256;
+        let same_label = c.champion_cohort_label == l.head_cohort_label;
+        ensure!(
+            same_digest == same_label,
+            "release packet ledger-tracked champion digest/label identity contradicts ledger head"
+        );
+        if !same_digest {
+            ensure!(
+                !c.champion_cohort_label
+                    .trim()
+                    .eq_ignore_ascii_case(l.head_cohort_label.trim()),
+                "release packet distinct ledger-tracked champion collides case-insensitively with ledger head cohort_label"
+            );
+        }
+    }
 
     let expected_cross = evaluate_packet_cross_bindings(
         report.bundle.as_ref(),
