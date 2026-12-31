@@ -5130,6 +5130,9 @@ pub mod efficiency;
 #[path = "basis_replay_tail.rs"]
 pub mod tail;
 
+#[path = "basis_replay_regime.rs"]
+pub mod regime;
+
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
 
@@ -5156,6 +5159,10 @@ pub use risk_verify::run_portfolio_verify_risk_caps_cli_args;
 #[path = "basis_replay_bundle_audit.rs"]
 pub mod bundle_audit;
 pub use bundle_audit::run_portfolio_audit_bundle_cli_args;
+
+#[path = "basis_replay_ledger.rs"]
+pub mod ledger;
+pub use ledger::run_portfolio_audit_ledger_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

@@ -96,7 +96,9 @@ impl WalkForwardPromotionOverrides {
                 || self.max_delayed_miss_rate.is_some()
                 || self.max_window_cvar95_loss_usd.is_some()
                 || self.max_ulcer_index_usd.is_some()
-                || self.max_drawdown_duration_windows.is_some())
+                || self.max_drawdown_duration_windows.is_some()
+                || self.require_both_regimes_positive
+                || self.max_regime_dominance_share.is_some())
         {
             effective = Some(WalkForwardPromotionPolicy::default());
         }
@@ -145,6 +147,12 @@ impl WalkForwardPromotionOverrides {
             }
             if let Some(dd_dur) = self.max_drawdown_duration_windows {
                 p.max_drawdown_duration_windows = Some(dd_dur);
+            }
+            if self.require_both_regimes_positive {
+                p.require_both_regimes_positive = true;
+            }
+            if let Some(dom) = self.max_regime_dominance_share {
+                p.max_regime_dominance_share = Some(dom);
             }
             p.validate()?;
         }
@@ -245,11 +253,23 @@ impl WalkForwardPromotionOverrides {
                 idx,
                 usage,
             )?
+            || parse_opt_f64_flag(
+                &mut self.max_regime_dominance_share,
+                "--max-regime-dominance-share",
+                args,
+                idx,
+                usage,
+            )?
         {
             return Ok(true);
         }
         if args[*idx] == "--require-positive-late-half" {
             self.require_positive_late_half = true;
+            *idx += 1;
+            return Ok(true);
+        }
+        if args[*idx] == "--require-both-regimes-positive" {
+            self.require_both_regimes_positive = true;
             *idx += 1;
             return Ok(true);
         }

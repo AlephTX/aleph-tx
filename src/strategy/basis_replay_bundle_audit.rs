@@ -18,6 +18,7 @@ use super::efficiency::{
     ArmExecutionEfficiencyAudit, format_profit_factor, validate_efficiency_audit_invariants,
 };
 use super::promotion::PromotionVerdict;
+use super::regime::{ArmRegimeAudit, validate_regime_audit_invariants};
 use super::risk_verify::{
     RiskCapDryRunPreview, load_and_verify_risk_cap_patch_file,
     preview_risk_cap_patch_on_manifest_file, verify_patch_against_dossier,
@@ -76,6 +77,8 @@ pub struct OfflinePromotionBundleAuditReport {
     pub target_arm_efficiency: Option<ArmExecutionEfficiencyAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_arm_tail_risk: Option<ArmTailRiskAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_arm_regime: Option<ArmRegimeAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run_preview: Option<RiskCapDryRunPreview>,
     pub blocking_reasons: Vec<String>,
@@ -324,6 +327,9 @@ pub fn verify_bundle_audit_digest(report: &OfflinePromotionBundleAuditReport) ->
     }
     if let Some(tl) = &report.target_arm_tail_risk {
         validate_tail_audit_invariants(tl, report.window_count)?;
+    }
+    if let Some(rg) = &report.target_arm_regime {
+        validate_regime_audit_invariants(rg, report.window_count)?;
     }
     let expected_ready = report.joint_verdict == PromotionVerdict::Retain
         && report.baseline_verdict == PromotionVerdict::Retain
@@ -617,6 +623,7 @@ pub fn audit_offline_promotion_bundle(
         target_arm_stability: target_arm_audit.and_then(|a| a.stability.clone()),
         target_arm_efficiency: target_arm_audit.and_then(|a| a.efficiency.clone()),
         target_arm_tail_risk: target_arm_audit.and_then(|a| a.tail_risk.clone()),
+        target_arm_regime: target_arm_audit.and_then(|a| a.regime.clone()),
         dry_run_preview,
         blocking_reasons,
         bundle_audit_sha256: String::new(),

@@ -23,6 +23,10 @@ use super::fdr::{
 use super::pbo::{
     PboObjective, WalkForwardPboAudit, WalkForwardPboConfig, evaluate_walkforward_cscv_pbo,
 };
+use super::regime::{
+    ArmRegimeAudit, compute_arm_regime_audit, evaluate_regime_gates,
+    summary_markdown as regime_summary_markdown, validate_regime_policy,
+};
 use super::stability::{
     ArmChronologicalStabilityAudit, compute_arm_stability_audit, evaluate_stability_gates,
     summary_markdown as stability_summary_markdown, validate_stability_policy,
@@ -162,6 +166,14 @@ pub struct WalkForwardPromotionPolicy {
     /// Optional cap on longest contiguous stitched drawdown duration in windows (`Milestone 37A`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_drawdown_duration_windows: Option<usize>,
+    /// Optional causal regime-stratification guard requiring strictly positive cumulative equity
+    /// in BOTH Quiet and Active regimes (`Milestone 38A`, default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_both_regimes_positive: bool,
+    /// Optional cap in `(0.5, 1.0)` on the dominant regime's share of positive regime equity
+    /// (`Milestone 38A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_regime_dominance_share: Option<f64>,
 }
 
 /// Optional CLI overrides merged onto a spec's `promotion_policy` without clobbering custom
@@ -184,6 +196,8 @@ pub struct WalkForwardPromotionOverrides {
     pub max_window_cvar95_loss_usd: Option<f64>,
     pub max_ulcer_index_usd: Option<f64>,
     pub max_drawdown_duration_windows: Option<usize>,
+    pub require_both_regimes_positive: bool,
+    pub max_regime_dominance_share: Option<f64>,
 }
 
 impl Default for WalkForwardPromotionPolicy {
@@ -219,6 +233,8 @@ impl Default for WalkForwardPromotionPolicy {
             max_window_cvar95_loss_usd: None,
             max_ulcer_index_usd: None,
             max_drawdown_duration_windows: None,
+            require_both_regimes_positive: false,
+            max_regime_dominance_share: None,
         }
     }
 }
@@ -285,6 +301,7 @@ impl WalkForwardPromotionPolicy {
         validate_stability_policy(self)?;
         validate_efficiency_policy(self)?;
         validate_tail_policy(self)?;
+        validate_regime_policy(self)?;
         Ok(())
     }
 }
@@ -316,6 +333,8 @@ pub struct ArmPromotionAudit {
     pub efficiency: Option<ArmExecutionEfficiencyAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_risk: Option<ArmTailRiskAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime: Option<ArmRegimeAudit>,
     pub elimination_reasons: Vec<String>,
     pub hold_reasons: Vec<String>,
 }
@@ -391,6 +410,7 @@ impl WalkForwardPromotionAudit {
         out.push_str(&stability_summary_markdown(&self.arms));
         out.push_str(&efficiency_summary_markdown(&self.arms));
         out.push_str(&tail_summary_markdown(&self.arms));
+        out.push_str(&regime_summary_markdown(&self.arms));
         out
     }
 }
@@ -597,6 +617,8 @@ pub fn evaluate_walkforward_promotion(
         let efficiency_hold = evaluate_efficiency_gates(&efficiency_audit, policy);
         let tail_audit = compute_arm_tail_risk_audit(&report.windows, a_idx, arm)?;
         let tail_hold = evaluate_tail_gates(&tail_audit, policy);
+        let regime_audit = compute_arm_regime_audit(&report.windows, a_idx, arm)?;
+        let regime_hold = evaluate_regime_gates(&regime_audit, policy);
         let mut hold_reasons = Vec::new();
         if elimination_reasons.is_empty() {
             hold_reasons.extend(conc_holds_all[a_idx].iter().cloned());
@@ -604,6 +626,7 @@ pub fn evaluate_walkforward_promotion(
             hold_reasons.extend(stability_hold);
             hold_reasons.extend(efficiency_hold);
             hold_reasons.extend(tail_hold);
+            hold_reasons.extend(regime_hold);
             if arm.window_count < policy.min_windows {
                 hold_reasons.push(format!(
                     "insufficient_windows({}<{})",
@@ -679,6 +702,7 @@ pub fn evaluate_walkforward_promotion(
             stability: Some(stability_audit),
             efficiency: Some(efficiency_audit),
             tail_risk: Some(tail_audit),
+            regime: Some(regime_audit),
             elimination_reasons,
             hold_reasons,
         });

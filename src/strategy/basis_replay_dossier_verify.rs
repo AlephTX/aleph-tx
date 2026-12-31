@@ -11,6 +11,7 @@ use super::super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
     verify_report_aggregates,
 };
+use super::super::regime::regime_audits_match;
 use super::super::stability::stability_audits_match;
 use super::super::stress::{
     WalkForwardStressScenario, WalkForwardStressSpec, is_worse_scenario_outcome,
@@ -103,7 +104,8 @@ fn verify_promotion_audit_matches(
                 && multiple_testing_audits_match(sa.fdr.as_ref(), ra.fdr.as_ref())
                 && stability_audits_match(sa.stability.as_ref(), ra.stability.as_ref())
                 && efficiency_audits_match(sa.efficiency.as_ref(), ra.efficiency.as_ref())
-                && tail_risk_audits_match(sa.tail_risk.as_ref(), ra.tail_risk.as_ref()),
+                && tail_risk_audits_match(sa.tail_risk.as_ref(), ra.tail_risk.as_ref())
+                && regime_audits_match(sa.regime.as_ref(), ra.regime.as_ref()),
             "{label}: stored arm promotion audit '{}' is inconsistent with walkforward windows",
             ra.name
         );
@@ -426,6 +428,8 @@ fn verify_policy_matches_or_tightens_spec(
             .max_drawdown_duration_windows
             .is_some_and(|dc| dc <= sc),
     };
+    let both_regimes_ok =
+        !spec_pol.require_both_regimes_positive || dossier_pol.require_both_regimes_positive;
     ensure!(
         fixed_match
             && embargo_ok
@@ -433,6 +437,7 @@ fn verify_policy_matches_or_tightens_spec(
             && consec_ok
             && trail_ok
             && dd_dur_ok
+            && both_regimes_ok
             && cap_at_least_as_strict(dossier_pol.max_pbo, spec_pol.max_pbo)
             && cap_at_least_as_strict(
                 dossier_pol.max_top_window_share,
@@ -464,6 +469,10 @@ fn verify_policy_matches_or_tightens_spec(
             && cap_at_least_as_strict(
                 dossier_pol.max_ulcer_index_usd,
                 spec_pol.max_ulcer_index_usd
+            )
+            && cap_at_least_as_strict(
+                dossier_pol.max_regime_dominance_share,
+                spec_pol.max_regime_dominance_share
             ),
         "dossier promotion_policy is weaker than or inconsistent with preregistered stress spec"
     );

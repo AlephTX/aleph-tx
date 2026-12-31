@@ -11,7 +11,7 @@ use super::super::promotion::WalkForwardPromotionOverrides;
 use super::super::*;
 use super::run_walkforward_stress_from_spec_file_with_options;
 
-const STRESS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] <STRESS_SPEC>";
+const STRESS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] [--require-both-regimes-positive] [--max-regime-dominance-share <FLOAT>] <STRESS_SPEC>";
 
 #[derive(Debug, Clone)]
 struct StressCliArgs {
