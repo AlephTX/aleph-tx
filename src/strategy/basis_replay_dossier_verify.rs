@@ -5,6 +5,7 @@
 
 use super::super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::super::concentration::concentration_audits_match;
+use super::super::efficiency::efficiency_audits_match;
 use super::super::fdr::multiple_testing_audits_match;
 use super::super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
@@ -99,7 +100,8 @@ fn verify_promotion_audit_matches(
                 && f64_close(sa.delta_eq_ci90_high_usd, ra.delta_eq_ci90_high_usd)
                 && concentration_audits_match(sa.concentration.as_ref(), ra.concentration.as_ref())
                 && multiple_testing_audits_match(sa.fdr.as_ref(), ra.fdr.as_ref())
-                && stability_audits_match(sa.stability.as_ref(), ra.stability.as_ref()),
+                && stability_audits_match(sa.stability.as_ref(), ra.stability.as_ref())
+                && efficiency_audits_match(sa.efficiency.as_ref(), ra.efficiency.as_ref()),
             "{label}: stored arm promotion audit '{}' is inconsistent with walkforward windows",
             ra.name
         );
@@ -352,6 +354,13 @@ fn cap_at_least_as_strict(dossier_cap: Option<f64>, spec_cap: Option<f64>) -> bo
     }
 }
 
+fn floor_at_least_as_strict(dossier_floor: Option<f64>, spec_floor: Option<f64>) -> bool {
+    match spec_floor {
+        None => true,
+        Some(sf) => dossier_floor.is_some_and(|df| df.is_finite() && df + 1e-12 >= sf),
+    }
+}
+
 fn verify_policy_matches_or_tightens_spec(
     dossier_pol: &WalkForwardPromotionPolicy,
     spec_pol: &WalkForwardPromotionPolicy,
@@ -425,7 +434,20 @@ fn verify_policy_matches_or_tightens_spec(
                 spec_pol.max_top_symbol_share
             )
             && cap_at_least_as_strict(dossier_pol.max_by_fdr_q, spec_pol.max_by_fdr_q)
-            && cap_at_least_as_strict(dossier_pol.max_holm_fwer_p, spec_pol.max_holm_fwer_p),
+            && cap_at_least_as_strict(dossier_pol.max_holm_fwer_p, spec_pol.max_holm_fwer_p)
+            && cap_at_least_as_strict(
+                dossier_pol.max_fee_to_gross_edge_ratio,
+                spec_pol.max_fee_to_gross_edge_ratio,
+            )
+            && floor_at_least_as_strict(dossier_pol.min_net_edge_bps, spec_pol.min_net_edge_bps)
+            && floor_at_least_as_strict(
+                dossier_pol.min_window_profit_factor,
+                spec_pol.min_window_profit_factor,
+            )
+            && cap_at_least_as_strict(
+                dossier_pol.max_delayed_miss_rate,
+                spec_pol.max_delayed_miss_rate,
+            ),
         "dossier promotion_policy is weaker than or inconsistent with preregistered stress spec"
     );
     Ok(())

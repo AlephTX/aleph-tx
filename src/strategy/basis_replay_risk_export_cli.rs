@@ -2,7 +2,7 @@
 //! (`Milestone 34B`). Strictly offline, fail-closed on non-`RETAIN` dossiers (unless
 //! `--allow-non-retain`), tampered digests, symlinked files, and sealed holdout paths.
 
-use super::super::ablation::guard::{validate_unsealed_path, write_artifact_file};
+use super::super::ablation::guard::write_artifact_file;
 use super::super::dossier::{load_and_verify_dossier_with_options, validate_optional_sha256_hex};
 use super::super::*;
 use super::export_verified_risk_cap_patch;
@@ -149,7 +149,7 @@ fn parse_export_risk_caps_cli_args(args: &[String]) -> Result<ExportRiskCapsCliA
 pub fn run_portfolio_export_risk_caps_cli_args(args: &[String]) -> Result<serde_json::Value> {
     let parsed = parse_export_risk_caps_cli_args(args)?;
     if let Some(out_path) = &parsed.out {
-        validate_unsealed_path("out", out_path)?;
+        super::super::risk_verify::validate_canonical_output_path("out", out_path)?;
     }
     let (dossier, spec_inputs_reverified) = load_and_verify_dossier_with_options(
         &parsed.dossier_json,

@@ -4,7 +4,160 @@
 use super::super::walkforward::{
     WalkForwardArmAggregate, WalkForwardReport, aggregate_arms_across_windows,
 };
-use anyhow::{Result, ensure};
+use super::WalkForwardPromotionOverrides;
+use anyhow::{Context, Result, ensure};
+
+fn parse_opt_f64_flag(
+    slot: &mut Option<f64>,
+    flag: &str,
+    args: &[String],
+    idx: &mut usize,
+    usage: &str,
+) -> Result<bool> {
+    let arg = args[*idx].as_str();
+    let eq_prefix = format!("{flag}=");
+    if let Some(raw) = arg.strip_prefix(&eq_prefix) {
+        ensure!(slot.is_none(), "duplicate {flag} flag");
+        *slot = Some(
+            raw.parse::<f64>()
+                .with_context(|| format!("invalid {flag} '{raw}'"))?,
+        );
+        *idx += 1;
+        return Ok(true);
+    }
+    if arg == flag {
+        ensure!(slot.is_none(), "duplicate {flag} flag");
+        let raw = args
+            .get(*idx + 1)
+            .with_context(|| format!("{flag} requires a float; {usage}"))?;
+        *slot = Some(
+            raw.parse::<f64>()
+                .with_context(|| format!("invalid {flag} '{raw}'"))?,
+        );
+        *idx += 2;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_opt_usize_flag(
+    slot: &mut Option<usize>,
+    flag: &str,
+    args: &[String],
+    idx: &mut usize,
+    usage: &str,
+) -> Result<bool> {
+    let arg = args[*idx].as_str();
+    let eq_prefix = format!("{flag}=");
+    if let Some(raw) = arg.strip_prefix(&eq_prefix) {
+        ensure!(slot.is_none(), "duplicate {flag} flag");
+        *slot = Some(
+            raw.parse::<usize>()
+                .with_context(|| format!("invalid {flag} '{raw}'"))?,
+        );
+        *idx += 1;
+        return Ok(true);
+    }
+    if arg == flag {
+        ensure!(slot.is_none(), "duplicate {flag} flag");
+        let raw = args
+            .get(*idx + 1)
+            .with_context(|| format!("{flag} requires an integer; {usage}"))?;
+        *slot = Some(
+            raw.parse::<usize>()
+                .with_context(|| format!("invalid {flag} '{raw}'"))?,
+        );
+        *idx += 2;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+impl WalkForwardPromotionOverrides {
+    /// Parse a shared promotion-gate CLI override flag at `args[*idx]`, advancing `*idx` and
+    /// returning `Ok(true)` when consumed (`Milestone 36A`).
+    pub(in super::super) fn try_parse_cli_arg(
+        &mut self,
+        args: &[String],
+        idx: &mut usize,
+        usage: &str,
+    ) -> Result<bool> {
+        if parse_opt_f64_flag(&mut self.max_pbo, "--max-pbo", args, idx, usage)?
+            || parse_opt_usize_flag(
+                &mut self.pbo_embargo_windows,
+                "--pbo-embargo",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.max_top_window_share,
+                "--max-top-window-share",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.max_top_symbol_share,
+                "--max-top-symbol-share",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(&mut self.max_by_fdr_q, "--max-by-fdr-q", args, idx, usage)?
+            || parse_opt_f64_flag(
+                &mut self.max_holm_fwer_p,
+                "--max-holm-fwer-p",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_usize_flag(
+                &mut self.max_trailing_losing_windows,
+                "--max-trailing-losing-windows",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.max_fee_to_gross_edge_ratio,
+                "--max-fee-to-gross-edge-ratio",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.min_net_edge_bps,
+                "--min-net-edge-bps",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.min_window_profit_factor,
+                "--min-window-profit-factor",
+                args,
+                idx,
+                usage,
+            )?
+            || parse_opt_f64_flag(
+                &mut self.max_delayed_miss_rate,
+                "--max-delayed-miss-rate",
+                args,
+                idx,
+                usage,
+            )?
+        {
+            return Ok(true);
+        }
+        if args[*idx] == "--require-positive-late-half" {
+            self.require_positive_late_half = true;
+            *idx += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
 
 fn finite_close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * b.abs())

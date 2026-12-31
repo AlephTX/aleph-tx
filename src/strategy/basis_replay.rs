@@ -5124,6 +5124,9 @@ pub mod fdr;
 #[path = "basis_replay_stability.rs"]
 pub mod stability;
 
+#[path = "basis_replay_efficiency.rs"]
+pub mod efficiency;
+
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
 
@@ -5142,6 +5145,10 @@ pub use risk_export::run_portfolio_export_risk_caps_cli_args;
 #[path = "basis_replay_risk_verify.rs"]
 pub mod risk_verify;
 pub use risk_verify::run_portfolio_verify_risk_caps_cli_args;
+
+#[path = "basis_replay_bundle_audit.rs"]
+pub mod bundle_audit;
+pub use bundle_audit::run_portfolio_audit_bundle_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

@@ -12,6 +12,10 @@ use super::concentration::{
     ArmConcentrationAudit, compute_arm_concentration_audit, evaluate_concentration_gates,
     summary_markdown as concentration_summary_markdown, validate_concentration_policy,
 };
+use super::efficiency::{
+    ArmExecutionEfficiencyAudit, compute_arm_efficiency_audit, evaluate_efficiency_gates,
+    summary_markdown as efficiency_summary_markdown, validate_efficiency_policy,
+};
 use super::fdr::{
     ArmMultipleTestingAudit, compute_family_multiple_testing_audits, evaluate_fdr_gates,
     summary_markdown as fdr_summary_markdown, validate_fdr_policy,
@@ -133,6 +137,18 @@ pub struct WalkForwardPromotionPolicy {
     /// Optional cap on trailing contiguous losing windows ending at the latest window (`M35B`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_trailing_losing_windows: Option<usize>,
+    /// Optional cap in `(0, 1)` on fees as a share of pre-fee gross edge (`Milestone 36A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fee_to_gross_edge_ratio: Option<f64>,
+    /// Optional floor (`>= 0`) on realized net edge per traded notional in bps (`Milestone 36A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_net_edge_bps: Option<f64>,
+    /// Optional floor (`> 1`) on window-level profit factor (`Milestone 36A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_window_profit_factor: Option<f64>,
+    /// Optional cap in `(0, 1)` on delayed order miss rate (`Milestone 36A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delayed_miss_rate: Option<f64>,
 }
 
 /// Optional CLI overrides merged onto a spec's `promotion_policy` without clobbering custom
@@ -148,6 +164,10 @@ pub struct WalkForwardPromotionOverrides {
     pub max_holm_fwer_p: Option<f64>,
     pub require_positive_late_half: bool,
     pub max_trailing_losing_windows: Option<usize>,
+    pub max_fee_to_gross_edge_ratio: Option<f64>,
+    pub min_net_edge_bps: Option<f64>,
+    pub min_window_profit_factor: Option<f64>,
+    pub max_delayed_miss_rate: Option<f64>,
 }
 
 impl WalkForwardPromotionOverrides {
@@ -166,7 +186,11 @@ impl WalkForwardPromotionOverrides {
                 || self.max_by_fdr_q.is_some()
                 || self.max_holm_fwer_p.is_some()
                 || self.require_positive_late_half
-                || self.max_trailing_losing_windows.is_some())
+                || self.max_trailing_losing_windows.is_some()
+                || self.max_fee_to_gross_edge_ratio.is_some()
+                || self.min_net_edge_bps.is_some()
+                || self.min_window_profit_factor.is_some()
+                || self.max_delayed_miss_rate.is_some())
         {
             effective = Some(WalkForwardPromotionPolicy::default());
         }
@@ -194,6 +218,18 @@ impl WalkForwardPromotionOverrides {
             }
             if let Some(mt) = self.max_trailing_losing_windows {
                 p.max_trailing_losing_windows = Some(mt);
+            }
+            if let Some(fr) = self.max_fee_to_gross_edge_ratio {
+                p.max_fee_to_gross_edge_ratio = Some(fr);
+            }
+            if let Some(bps) = self.min_net_edge_bps {
+                p.min_net_edge_bps = Some(bps);
+            }
+            if let Some(pf) = self.min_window_profit_factor {
+                p.min_window_profit_factor = Some(pf);
+            }
+            if let Some(mr) = self.max_delayed_miss_rate {
+                p.max_delayed_miss_rate = Some(mr);
             }
             p.validate()?;
         }
@@ -227,6 +263,10 @@ impl Default for WalkForwardPromotionPolicy {
             require_positive_late_half: false,
             max_consecutive_losing_windows: None,
             max_trailing_losing_windows: None,
+            max_fee_to_gross_edge_ratio: None,
+            min_net_edge_bps: None,
+            min_window_profit_factor: None,
+            max_delayed_miss_rate: None,
         }
     }
 }
@@ -291,6 +331,7 @@ impl WalkForwardPromotionPolicy {
         validate_concentration_policy(self)?;
         validate_fdr_policy(self)?;
         validate_stability_policy(self)?;
+        validate_efficiency_policy(self)?;
         Ok(())
     }
 }
@@ -318,6 +359,8 @@ pub struct ArmPromotionAudit {
     pub fdr: Option<ArmMultipleTestingAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stability: Option<ArmChronologicalStabilityAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<ArmExecutionEfficiencyAudit>,
     pub elimination_reasons: Vec<String>,
     pub hold_reasons: Vec<String>,
 }
@@ -391,6 +434,7 @@ impl WalkForwardPromotionAudit {
         out.push_str(&fdr_summary_markdown(&self.arms));
         out.push_str(&concentration_summary_markdown(&self.arms));
         out.push_str(&stability_summary_markdown(&self.arms));
+        out.push_str(&efficiency_summary_markdown(&self.arms));
         out
     }
 }
@@ -593,11 +637,14 @@ pub fn evaluate_walkforward_promotion(
         let fdr_hold = evaluate_fdr_gates(&fdr_audit, policy);
         let stability_audit = compute_arm_stability_audit(&report.windows, a_idx)?;
         let stability_hold = evaluate_stability_gates(&stability_audit, policy);
+        let efficiency_audit = compute_arm_efficiency_audit(&report.windows, a_idx, arm)?;
+        let efficiency_hold = evaluate_efficiency_gates(&efficiency_audit, policy);
         let mut hold_reasons = Vec::new();
         if elimination_reasons.is_empty() {
             hold_reasons.extend(conc_holds_all[a_idx].iter().cloned());
             hold_reasons.extend(fdr_hold);
             hold_reasons.extend(stability_hold);
+            hold_reasons.extend(efficiency_hold);
             if arm.window_count < policy.min_windows {
                 hold_reasons.push(format!(
                     "insufficient_windows({}<{})",
@@ -671,6 +718,7 @@ pub fn evaluate_walkforward_promotion(
             concentration: Some(conc),
             fdr: Some(fdr_audit),
             stability: Some(stability_audit),
+            efficiency: Some(efficiency_audit),
             elimination_reasons,
             hold_reasons,
         });

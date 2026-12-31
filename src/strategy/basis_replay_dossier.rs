@@ -453,8 +453,16 @@ impl WalkForwardPromotionDossier {
         let _ = writeln!(out, "## Executive Promotion Verdict\n");
         let _ = writeln!(out, "| Field | Value |");
         let _ = writeln!(out, "| --- | --- |");
-        let _ = writeln!(out, "| Cohort | `{}` |", self.cohort_label);
-        let _ = writeln!(out, "| Target Arm | `{}` |", self.evaluated_target_arm);
+        let _ = writeln!(
+            out,
+            "| Cohort | `{}` |",
+            super::stability::sanitize_md_cell(&self.cohort_label)
+        );
+        let _ = writeln!(
+            out,
+            "| Target Arm | `{}` |",
+            super::stability::sanitize_md_cell(&self.evaluated_target_arm)
+        );
         let _ = writeln!(
             out,
             "| Joint Verdict | **{}** |",
@@ -494,7 +502,7 @@ impl WalkForwardPromotionDossier {
             let _ = writeln!(
                 out,
                 "| Blocking Reasons | {} |",
-                self.blocking_reasons.join(", ")
+                super::stability::sanitize_md_cell(&self.blocking_reasons.join(", "))
             );
         }
 
@@ -505,7 +513,10 @@ impl WalkForwardPromotionDossier {
             let _ = writeln!(
                 out,
                 "| `{}` | `{}` | {} | `{}` |",
-                d.role, d.logical_ref, d.byte_len, d.sha256
+                super::stability::sanitize_md_cell(&d.role),
+                super::stability::sanitize_md_cell(&d.logical_ref),
+                d.byte_len,
+                super::stability::sanitize_md_cell(&d.sha256)
             );
         }
 

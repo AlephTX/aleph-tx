@@ -281,7 +281,7 @@ impl WalkForwardStressReport {
         let _ = writeln!(
             out,
             "## Attack-5 Stress Envelope Scorecard (Target Arm: `{}` — Overall: {})\n",
-            self.evaluated_target_arm,
+            super::stability::sanitize_md_cell(&self.evaluated_target_arm),
             if self.survived_all_scenarios {
                 "SURVIVED"
             } else {
@@ -317,7 +317,7 @@ impl WalkForwardStressReport {
             let _ = writeln!(
                 out,
                 "| `{}` | +{:.2} | +{} | +{} | {:+.4} | {:.4} | {} | {} | {} | {} |",
-                s.label.trim(),
+                super::stability::sanitize_md_cell(s.label.trim()),
                 s.extra_fee_bps_per_leg,
                 ord_d,
                 feed_d,

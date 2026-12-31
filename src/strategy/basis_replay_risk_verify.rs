@@ -95,7 +95,7 @@ pub struct RiskCapPatchVerificationReport {
     pub dry_run_preview: Option<RiskCapDryRunPreview>,
 }
 
-fn validate_canonical_output_path(label: &str, out_path: &Path) -> Result<()> {
+pub(super) fn validate_canonical_output_path(label: &str, out_path: &Path) -> Result<()> {
     validate_unsealed_path(label, out_path)?;
     if let Ok(meta) = fs::symlink_metadata(out_path) {
         ensure!(
@@ -668,36 +668,29 @@ fn parse_verify_risk_caps_cli_args(args: &[String]) -> Result<VerifyRiskCapsCliA
     })
 }
 
-/// Execute `cross_venue basis-portfolio-verify-risk-caps [--expected-patch-sha256 <HEX64>]
-/// [--verify-dossier <DOSSIER_JSON>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain]
-/// [--preview-manifest <MANIFEST_JSON>] [--use-conservative-envelope] [--markdown-out <PATH>]
-/// <PATCH_JSON>` (`Milestone 35A`).
-pub fn run_portfolio_verify_risk_caps_cli_args(args: &[String]) -> Result<serde_json::Value> {
-    let parsed = parse_verify_risk_caps_cli_args(args)?;
-    validate_unsealed_path("patch_json", &parsed.patch_json)?;
-    if let Some(md) = &parsed.markdown_out {
-        validate_canonical_output_path("markdown_out", md)?;
-    }
-    let byte_len = reject_symlink_and_check_regular_file(&parsed.patch_json, "patch_json")?;
+/// Fail-closed loader + cryptographic/semantic verifier for a serialized [`VerifiedRiskCapPatch`]
+/// file shared by `basis-portfolio-verify-risk-caps` and `basis-portfolio-audit-bundle`.
+pub(super) fn load_and_verify_risk_cap_patch_file(
+    patch_json: &Path,
+    expected_patch_sha256: Option<&str>,
+) -> Result<VerifiedRiskCapPatch> {
+    validate_unsealed_path("patch_json", patch_json)?;
+    validate_optional_sha256_hex("--expected-patch-sha256", expected_patch_sha256)?;
+    let byte_len = reject_symlink_and_check_regular_file(patch_json, "patch_json")?;
     ensure!(
         byte_len <= MAX_DOSSIER_JSON_BYTES,
         "patch_json '{}' exceeds maximum allowed size ({byte_len} > {MAX_DOSSIER_JSON_BYTES} bytes)",
-        parsed.patch_json.display()
+        patch_json.display()
     );
-    let patch_canon = fs::canonicalize(&parsed.patch_json)
-        .with_context(|| format!("canonicalize patch_json '{}'", parsed.patch_json.display()))?;
+    let patch_canon = fs::canonicalize(patch_json)
+        .with_context(|| format!("canonicalize patch_json '{}'", patch_json.display()))?;
     validate_unsealed_path("patch_json_canonical", &patch_canon)?;
-    let raw = fs::read_to_string(&parsed.patch_json)
-        .with_context(|| format!("read patch_json '{}'", parsed.patch_json.display()))?;
-    let patch: VerifiedRiskCapPatch = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "parse VerifiedRiskCapPatch '{}'",
-            parsed.patch_json.display()
-        )
-    })?;
+    let raw = fs::read_to_string(patch_json)
+        .with_context(|| format!("read patch_json '{}'", patch_json.display()))?;
+    let patch: VerifiedRiskCapPatch = serde_json::from_str(&raw)
+        .with_context(|| format!("parse VerifiedRiskCapPatch '{}'", patch_json.display()))?;
     verify_risk_cap_patch_digest(&patch)?;
-
-    if let Some(exp) = &parsed.expected_patch_sha256 {
+    if let Some(exp) = expected_patch_sha256 {
         let exp_norm = exp.trim().to_ascii_lowercase();
         ensure!(
             patch.patch_sha256 == exp_norm,
@@ -705,6 +698,22 @@ pub fn run_portfolio_verify_risk_caps_cli_args(args: &[String]) -> Result<serde_
             patch.patch_sha256
         );
     }
+    Ok(patch)
+}
+
+/// Execute `cross_venue basis-portfolio-verify-risk-caps [--expected-patch-sha256 <HEX64>]
+/// [--verify-dossier <DOSSIER_JSON>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain]
+/// [--preview-manifest <MANIFEST_JSON>] [--use-conservative-envelope] [--markdown-out <PATH>]
+/// <PATCH_JSON>` (`Milestone 35A`).
+pub fn run_portfolio_verify_risk_caps_cli_args(args: &[String]) -> Result<serde_json::Value> {
+    let parsed = parse_verify_risk_caps_cli_args(args)?;
+    if let Some(md) = &parsed.markdown_out {
+        validate_canonical_output_path("markdown_out", md)?;
+    }
+    let patch = load_and_verify_risk_cap_patch_file(
+        &parsed.patch_json,
+        parsed.expected_patch_sha256.as_deref(),
+    )?;
 
     if parsed.require_retain {
         ensure!(
