@@ -375,6 +375,98 @@ class SealedEvalGatewayTests(unittest.TestCase):
             finally:
                 os.chmod(cfg_file, 0o600)
 
+            # (7) Nested manifest key containing "tape"/"data" MUST still enforce config_roots
+            # and reject_writable_roots (no classification-precedence bypass!).
+            with self.assertRaisesRegex(ValueError, "escapes allowed roots"):
+                _verify_cross_venue_manifest(
+                    {"tape_manifest_path": str(rogue_manifest)},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=False,
+                )
+            writable_spec = sub_dir / "writable_spec.json"
+            writable_spec.write_text("{}", encoding="utf-8")
+            os.chmod(writable_spec, 0o666)
+            try:
+                with self.assertRaisesRegex(PermissionError, "group/world-writable"):
+                    _verify_cross_venue_manifest(
+                        {"data_spec_path": "w34/writable_spec.json"},
+                        spec_path,
+                        prereg_root=cfg_root,
+                        config_roots=(cfg_root,),
+                        tape_roots=(tape_root,),
+                        reject_writable_roots=(cfg_root,),
+                        require_hashes=False,
+                    )
+            finally:
+                os.chmod(writable_spec, 0o600)
+
+            # (8) Symlinked nested manifest file OR symlinked intermediate directory MUST fail!
+            other_dir = cfg_root / "other"
+            other_dir.mkdir()
+            real_nested = other_dir / "real_manifest.json"
+            real_nested.write_text("{}", encoding="utf-8")
+            os.chmod(real_nested, 0o600)
+            link_nested = sub_dir / "link_manifest.json"
+            link_nested.symlink_to(real_nested)
+            with self.assertRaisesRegex(ValueError, "symlinked nested"):
+                _verify_cross_venue_manifest(
+                    {"manifest_path": "w34/link_manifest.json"},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=False,
+                )
+            link_dir = cfg_root / "link_dir"
+            link_dir.symlink_to(other_dir)
+            with self.assertRaisesRegex(ValueError, "symlinked directory"):
+                _verify_cross_venue_manifest(
+                    {"manifest_path": "link_dir/real_manifest.json"},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=False,
+                )
+
+            # (9) Non-UTF-8 nested manifest and oversized nested manifest MUST normalize to ValueError!
+            bad_utf8 = sub_dir / "bad_utf8_manifest.json"
+            bad_utf8.write_bytes(b"\xff\xfe\xfd")
+            os.chmod(bad_utf8, 0o600)
+            with self.assertRaisesRegex(ValueError, "malformed or unreadable nested"):
+                _verify_cross_venue_manifest(
+                    {"manifest_path": "w34/bad_utf8_manifest.json"},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=False,
+                )
+            import aleph_sealed_eval_gateway as gw
+
+            orig_limit = gw.MAX_CROSS_VENUE_MANIFEST_BYTES
+            gw.MAX_CROSS_VENUE_MANIFEST_BYTES = 16
+            try:
+                with self.assertRaisesRegex(ValueError, "exceeds maximum size"):
+                    _verify_cross_venue_manifest(
+                        {"manifest_path": "w34/manifest.json"},
+                        spec_path,
+                        prereg_root=cfg_root,
+                        config_roots=(cfg_root,),
+                        tape_roots=(tape_root,),
+                        reject_writable_roots=(cfg_root,),
+                        require_hashes=False,
+                    )
+            finally:
+                gw.MAX_CROSS_VENUE_MANIFEST_BYTES = orig_limit
+
 
 if __name__ == "__main__":
     unittest.main()

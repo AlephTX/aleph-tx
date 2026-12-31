@@ -359,6 +359,35 @@ def _verify_manifest_evaluator_sha256(
 
 
 MAX_CROSS_VENUE_MANIFEST_DEPTH = 8
+MAX_CROSS_VENUE_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+def _reject_symlink_inside_roots(
+    candidate: Path,
+    allowed_roots: Sequence[Path],
+    *,
+    label: str,
+) -> None:
+    """Reject symlinks on a nested manifest path or any intermediate directory below allowed_roots
+    so Python's resolved parent directory can never diverge from Rust's lexical `Path::parent()`."""
+    resolved_roots = [r.resolve(strict=False) for r in allowed_roots]
+    if candidate.is_symlink():
+        raise ValueError(
+            f"{label}: symlinked nested cross_venue manifest is forbidden: {candidate}"
+        )
+    cur = candidate.parent
+    while True:
+        cur_resolved = cur.resolve(strict=False)
+        if not any(cur_resolved.is_relative_to(r) and cur_resolved != r for r in resolved_roots):
+            break
+        if cur.is_symlink():
+            raise ValueError(
+                f"{label}: symlinked directory component in nested cross_venue manifest path "
+                f"is forbidden: {cur}"
+            )
+        if cur.parent == cur:
+            break
+        cur = cur.parent
 
 
 def _verify_cross_venue_manifest(
@@ -376,7 +405,8 @@ def _verify_cross_venue_manifest(
     Traverses nested JSON manifests/specs (`manifest_path`, `calibration_manifest_path`,
     `spec_path`, etc.) up to `MAX_CROSS_VENUE_MANIFEST_DEPTH`, resolving child relative paths
     against each child manifest's parent directory (matching Rust `resolve_manifest_path`),
-    blocking cyclic references while permitting valid DAG reuse (e.g., `PriorWindow` sharing).
+    rejecting symlinks on nested manifest paths so parent directories cannot diverge, blocking
+    cyclic references while permitting valid DAG reuse (e.g., `PriorWindow` sharing).
     """
     combined_roots = tuple(dict.fromkeys([*config_roots, *tape_roots]))
     top_resolved = resolved_manifest.resolve(strict=False)
@@ -410,12 +440,12 @@ def _verify_cross_venue_manifest(
             if not is_path_field:
                 continue
             is_nested_manifest = "manifest" in key_lower or "spec" in key_lower
-            if "tape" in key_lower or "input" in key_lower or "data" in key_lower or "capture" in key_lower:
-                roots = tape_roots
-                no_write: Sequence[Path] = ()
-            elif is_nested_manifest or "config" in key_lower:
+            if is_nested_manifest or "config" in key_lower:
                 roots = config_roots
                 no_write = reject_writable_roots
+            elif "tape" in key_lower or "input" in key_lower or "data" in key_lower or "capture" in key_lower:
+                roots = tape_roots
+                no_write = ()
             else:
                 roots = combined_roots
                 no_write = reject_writable_roots
@@ -427,6 +457,17 @@ def _verify_cross_venue_manifest(
                 label=label,
                 reject_writable_roots=no_write,
             )
+            if is_nested_manifest:
+                raw_p = Path(val.strip())
+                lexical_candidate = (
+                    raw_p if raw_p.is_absolute() else (base_dir.resolve(strict=False) / raw_p)
+                )
+                _reject_symlink_inside_roots(lexical_candidate, roots, label=label)
+                if lexical_candidate.parent.resolve(strict=False) != resolved.parent:
+                    raise ValueError(
+                        f"{label}: nested cross_venue manifest parent diverges from resolved "
+                        f"target parent: {val}"
+                    )
             if sha_key in node or require_hashes:
                 expected_sha = _require_hex64_field(node, sha_key, label=prefix)
                 actual_sha = _sha256_file(resolved)
@@ -443,10 +484,22 @@ def _verify_cross_venue_manifest(
                 if resolved in verified_nested:
                     continue
                 try:
-                    child_obj = json.loads(resolved.read_text(encoding="utf-8"))
-                except json.JSONDecodeError as exc:
+                    file_size = resolved.stat().st_size
+                except OSError as exc:
                     raise ValueError(
-                        f"{label}: malformed nested cross_venue JSON manifest {resolved}: {exc}"
+                        f"{label}: unable to stat nested cross_venue manifest {resolved}: {exc}"
+                    ) from exc
+                if file_size > MAX_CROSS_VENUE_MANIFEST_BYTES:
+                    raise ValueError(
+                        f"{label}: nested cross_venue manifest exceeds maximum size "
+                        f"({file_size} > {MAX_CROSS_VENUE_MANIFEST_BYTES} bytes): {resolved}"
+                    )
+                try:
+                    child_obj = json.loads(resolved.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f"{label}: malformed or unreadable nested cross_venue JSON manifest "
+                        f"{resolved}: {exc}"
                     ) from exc
                 if not isinstance(child_obj, dict):
                     raise ValueError(

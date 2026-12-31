@@ -11,7 +11,9 @@ mod cli;
 use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::ablation::{ParityTolerance, run_ablation_matrix_from_loaded_manifest};
 use super::dossier::{validate_optional_sha256_hex, verify_optional_file_sha256};
-use super::promotion::{WalkForwardPromotionOverrides, evaluate_walkforward_promotion};
+use super::promotion::{
+    PromotionVerdict, WalkForwardPromotionOverrides, evaluate_walkforward_promotion,
+};
 use super::risk_calibrator::{
     calibrate_basis_portfolio_risk_from_manifest_file,
     calibrate_prior_manifest_file_for_target_eval_start,
@@ -353,7 +355,9 @@ pub(super) fn is_worse_scenario_outcome(
     }
 }
 
-fn pick_best_arm_index(arms: &[super::walkforward::WalkForwardArmAggregate]) -> Option<usize> {
+pub(super) fn pick_best_arm_index(
+    arms: &[super::walkforward::WalkForwardArmAggregate],
+) -> Option<usize> {
     let mut best: Option<(usize, f64, f64)> = None;
     for (idx, arm) in arms.iter().enumerate() {
         if !arm.all_windows_parity_passed
@@ -380,6 +384,34 @@ fn pick_best_arm_index(arms: &[super::walkforward::WalkForwardArmAggregate]) -> 
         }
     }
     best.map(|(idx, _, _)| idx)
+}
+
+pub(super) fn select_default_target_arm(baseline_wf: &WalkForwardReport) -> String {
+    if let Some(promo) = &baseline_wf.promotion_audit {
+        if let Some(best_ret) = &promo.best_retained_arm
+            && baseline_wf.arms.iter().any(|a| a.name == *best_ret)
+        {
+            return best_ret.clone();
+        }
+        let hold_arms: Vec<super::walkforward::WalkForwardArmAggregate> = baseline_wf
+            .arms
+            .iter()
+            .filter(|arm| {
+                promo
+                    .arms
+                    .iter()
+                    .any(|p| p.name == arm.name && p.verdict == PromotionVerdict::Hold)
+            })
+            .cloned()
+            .collect();
+        if let Some(best_hold) = pick_best_arm_index(&hold_arms) {
+            return hold_arms[best_hold].name.clone();
+        }
+    }
+    pick_best_arm_index(&baseline_wf.arms).map_or_else(
+        || baseline_wf.arms[0].name.clone(),
+        |idx| baseline_wf.arms[idx].name.clone(),
+    )
 }
 
 /// Execute an in-memory Attack-5 walk-forward stress-envelope study from an unsealed on-disk
@@ -625,18 +657,16 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
     }
 
     // (4) Resolve the SINGLE consistent target arm audited across ALL scenarios.
-    let baseline_arms = &scenario_wf_reports[0].1.arms;
+    let baseline_wf = &scenario_wf_reports[0].1;
     let evaluated_target_arm = if let Some(explicit) = &spec.target_arm {
         let name = explicit.trim();
         ensure!(
-            baseline_arms.iter().any(|a| a.name == name),
+            baseline_wf.arms.iter().any(|a| a.name == name),
             "stress spec target_arm '{name}' not found in walk-forward arms"
         );
         name.to_owned()
-    } else if let Some(best_idx) = pick_best_arm_index(baseline_arms) {
-        baseline_arms[best_idx].name.clone()
     } else {
-        baseline_arms[0].name.clone()
+        select_default_target_arm(baseline_wf)
     };
 
     // (5) Compute per-scenario and cross-scenario Attack-5 survival envelope on the target arm.

@@ -9,6 +9,8 @@
 
 #[path = "basis_replay_dossier_cli.rs"]
 mod cli;
+#[path = "basis_replay_dossier_verify.rs"]
+mod verify;
 use super::ablation::ParityTolerance;
 use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::promotion::{PromotionVerdict, WalkForwardPromotionOverrides};
@@ -22,6 +24,7 @@ pub use cli::run_portfolio_dossier_cli_args;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::Read as _;
+pub use verify::verify_dossier_digest;
 
 /// Schema version tag embedded in every serialized [`WalkForwardPromotionDossier`].
 pub const PROMOTION_DOSSIER_SCHEMA_VERSION: &str = "alephtx_promotion_dossier_v1";
@@ -98,6 +101,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Cryptographic provenance record for one offline input file consumed by the promotion dossier.
 /// Uses portable logical references (never leaks host-specific absolute directory prefixes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputFileDigest {
     pub role: String,
     pub logical_ref: String,
@@ -105,17 +109,19 @@ pub struct InputFileDigest {
     pub sha256: String,
 }
 
+fn hash_len_prefixed(hasher: &mut Sha256, s: &str) {
+    hasher.update((s.len() as u64).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
 fn compute_inputs_bundle_sha256(digests: &[InputFileDigest]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update((digests.len() as u64).to_le_bytes());
     for d in digests {
-        hasher.update(d.role.as_bytes());
-        hasher.update(b"\x00");
-        hasher.update(d.logical_ref.as_bytes());
-        hasher.update(b"\x00");
+        hash_len_prefixed(&mut hasher, &d.role);
+        hash_len_prefixed(&mut hasher, &d.logical_ref);
         hasher.update(d.byte_len.to_le_bytes());
-        hasher.update(b"\x00");
-        hasher.update(d.sha256.as_bytes());
-        hasher.update(b"\n");
+        hash_len_prefixed(&mut hasher, &d.sha256);
     }
     hex_lower(&hasher.finalize())
 }
@@ -155,29 +161,29 @@ fn collect_stress_spec_input_digests(
 
         let (eval_manifest, _) = load_manifest_and_configs(&calib_label, &eval_manifest_path)?;
         let eval_dir = eval_manifest_path.parent();
-        for entry in &eval_manifest.entries {
+        for (e_idx, entry) in eval_manifest.entries.iter().enumerate() {
             let sym = entry.symbol.trim();
             let cfg_p = resolve_manifest_path(eval_dir, &entry.config_path);
             let tape_p = resolve_manifest_path(eval_dir, &entry.tape_path);
             let (c_sha, c_len) = verify_optional_file_sha256(
-                &format!("window[{w_label}].sym[{sym}].config_sha256"),
+                &format!("window[{w_label}].entry[{e_idx}:{sym}].config_sha256"),
                 &cfg_p,
                 entry.config_sha256.as_deref(),
             )?;
             digests.push(InputFileDigest {
                 role: "symbol_config".to_owned(),
-                logical_ref: format!("window[{w_label}].sym[{sym}].config"),
+                logical_ref: format!("window[{w_label}].entry[{e_idx}:{sym}].config"),
                 byte_len: c_len,
                 sha256: c_sha,
             });
             let (t_sha, t_len) = verify_optional_file_sha256(
-                &format!("window[{w_label}].sym[{sym}].tape_sha256"),
+                &format!("window[{w_label}].entry[{e_idx}:{sym}].tape_sha256"),
                 &tape_p,
                 entry.tape_sha256.as_deref(),
             )?;
             digests.push(InputFileDigest {
                 role: "symbol_tape".to_owned(),
-                logical_ref: format!("window[{w_label}].sym[{sym}].tape"),
+                logical_ref: format!("window[{w_label}].entry[{e_idx}:{sym}].tape"),
                 byte_len: t_len,
                 sha256: t_sha,
             });
@@ -203,29 +209,29 @@ fn collect_stress_spec_input_digests(
             });
             let (prior_manifest, _) = load_manifest_and_configs(&calib_label, &cp)?;
             let prior_dir = cp.parent();
-            for entry in &prior_manifest.entries {
+            for (e_idx, entry) in prior_manifest.entries.iter().enumerate() {
                 let sym = entry.symbol.trim();
                 let cfg_p = resolve_manifest_path(prior_dir, &entry.config_path);
                 let tape_p = resolve_manifest_path(prior_dir, &entry.tape_path);
                 let (c_sha, c_len) = verify_optional_file_sha256(
-                    &format!("window[{w_label}].prior_sym[{sym}].config_sha256"),
+                    &format!("window[{w_label}].prior_entry[{e_idx}:{sym}].config_sha256"),
                     &cfg_p,
                     entry.config_sha256.as_deref(),
                 )?;
                 digests.push(InputFileDigest {
                     role: "calibration_symbol_config".to_owned(),
-                    logical_ref: format!("window[{w_label}].prior_sym[{sym}].config"),
+                    logical_ref: format!("window[{w_label}].prior_entry[{e_idx}:{sym}].config"),
                     byte_len: c_len,
                     sha256: c_sha,
                 });
                 let (t_sha, t_len) = verify_optional_file_sha256(
-                    &format!("window[{w_label}].prior_sym[{sym}].tape_sha256"),
+                    &format!("window[{w_label}].prior_entry[{e_idx}:{sym}].tape_sha256"),
                     &tape_p,
                     entry.tape_sha256.as_deref(),
                 )?;
                 digests.push(InputFileDigest {
                     role: "calibration_symbol_tape".to_owned(),
-                    logical_ref: format!("window[{w_label}].prior_sym[{sym}].tape"),
+                    logical_ref: format!("window[{w_label}].prior_entry[{e_idx}:{sym}].tape"),
                     byte_len: t_len,
                     sha256: t_sha,
                 });
@@ -239,6 +245,7 @@ fn collect_stress_spec_input_digests(
 /// promotion gating with full Attack-5 cost/latency stress survival and cryptographic input
 /// provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalkForwardPromotionDossier {
     pub schema_version: String,
     pub cohort_label: String,
@@ -246,6 +253,8 @@ pub struct WalkForwardPromotionDossier {
     pub joint_verdict: PromotionVerdict,
     pub blocking_reasons: Vec<String>,
     pub effective_trials_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m_cum_trials_applied: Option<u64>,
     pub baseline_verdict: PromotionVerdict,
     pub stress_survived_all: bool,
     pub all_scenarios_parity_passed: bool,
@@ -333,63 +342,99 @@ fn evaluate_joint_verdict(
     ))
 }
 
-fn compute_canonical_dossier_sha256(dossier: &WalkForwardPromotionDossier) -> Result<String> {
+pub(super) fn compute_canonical_dossier_sha256(
+    dossier: &WalkForwardPromotionDossier,
+) -> Result<String> {
     let mut canonical = dossier.clone();
     canonical.dossier_sha256.clear();
     let bytes = serde_json::to_vec(&canonical).context("serialize canonical promotion dossier")?;
     Ok(hex_lower(&Sha256::digest(&bytes)))
 }
 
-/// Cryptographically and logically verify a serialized [`WalkForwardPromotionDossier`]: checks
-/// schema tag, `inputs_bundle_sha256`, canonical `dossier_sha256`, and consistency of `joint_verdict`
-/// and top-level flags against `stress_report`.
-pub fn verify_dossier_digest(dossier: &WalkForwardPromotionDossier) -> Result<()> {
-    ensure!(
-        dossier.schema_version == PROMOTION_DOSSIER_SCHEMA_VERSION,
-        "unsupported dossier schema_version '{}'",
-        dossier.schema_version
-    );
-    validate_optional_sha256_hex(
-        "dossier.inputs_bundle_sha256",
-        Some(&dossier.inputs_bundle_sha256),
-    )?;
-    validate_optional_sha256_hex("dossier.dossier_sha256", Some(&dossier.dossier_sha256))?;
-    ensure!(
-        !dossier.input_digests.is_empty(),
-        "dossier input_digests cannot be empty"
-    );
-    for d in &dossier.input_digests {
-        validate_optional_sha256_hex(
-            &format!("input_digests[{}].sha256", d.logical_ref),
-            Some(&d.sha256),
-        )?;
-    }
-    let expected_inputs_sha = compute_inputs_bundle_sha256(&dossier.input_digests);
-    ensure!(
-        dossier.inputs_bundle_sha256 == expected_inputs_sha,
-        "dossier inputs_bundle_sha256 mismatch: stored={} recomputed={expected_inputs_sha}",
-        dossier.inputs_bundle_sha256
-    );
-    let expected_dossier_sha = compute_canonical_dossier_sha256(dossier)?;
-    ensure!(
-        dossier.dossier_sha256 == expected_dossier_sha,
-        "dossier_sha256 mismatch: stored={} recomputed={expected_dossier_sha}",
-        dossier.dossier_sha256
-    );
+fn is_serde_json_f64_fixed_point(x: f64) -> bool {
+    x.is_finite()
+        && serde_json::to_string(&x)
+            .ok()
+            .and_then(|s| serde_json::from_str::<f64>(&s).ok())
+            .is_some_and(|y| y.to_bits() == x.to_bits())
+}
 
-    let (joint, base_v, trials, reasons) = evaluate_joint_verdict(&dossier.stress_report)?;
+fn stabilize_f64_for_serde_json(f: f64) -> f64 {
+    if !f.is_finite() || f == 0.0 {
+        return f;
+    }
+    let mut cur = f;
+    for _ in 0..4 {
+        if is_serde_json_f64_fixed_point(cur) {
+            return cur;
+        }
+        let Ok(s) = serde_json::to_string(&cur) else {
+            break;
+        };
+        let Ok(next) = serde_json::from_str::<f64>(&s) else {
+            break;
+        };
+        cur = next;
+    }
+    for prec in (1..=14).rev() {
+        if let Ok(mut cand) = serde_json::from_str::<f64>(&format!("{f:.prec$e}")) {
+            for _ in 0..2 {
+                if is_serde_json_f64_fixed_point(cand) {
+                    return cand;
+                }
+                if let Ok(s) = serde_json::to_string(&cand)
+                    && let Ok(next) = serde_json::from_str::<f64>(&s)
+                {
+                    cand = next;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if f.abs() < 1e-15 {
+        return 0.0;
+    }
+    cur
+}
+
+fn stabilize_json_value_floats(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                stabilize_json_value_floats(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                stabilize_json_value_floats(item);
+            }
+        }
+        serde_json::Value::Number(num) => {
+            if let Some(f) = num.as_f64()
+                && num.as_i64().is_none()
+                && num.as_u64().is_none()
+                && f.is_finite()
+                && let Some(n) = serde_json::Number::from_f64(stabilize_f64_for_serde_json(f))
+            {
+                *num = n;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stabilize_dossier_json_roundtrip(dossier: &mut WalkForwardPromotionDossier) -> Result<()> {
+    let mut val =
+        serde_json::to_value(&*dossier).context("serialize dossier for JSON stabilization")?;
+    stabilize_json_value_floats(&mut val);
+    *dossier = serde_json::from_value(val).context("deserialize stabilized promotion dossier")?;
+    let bytes = serde_json::to_vec(&*dossier).context("re-serialize stabilized dossier")?;
+    let reparsed: WalkForwardPromotionDossier =
+        serde_json::from_slice(&bytes).context("re-parse stabilized promotion dossier")?;
     ensure!(
-        dossier.evaluated_target_arm == dossier.stress_report.evaluated_target_arm
-            && dossier.joint_verdict == joint
-            && dossier.baseline_verdict == base_v
-            && dossier.effective_trials_count == trials
-            && dossier.stress_survived_all == dossier.stress_report.survived_all_scenarios
-            && dossier.all_scenarios_parity_passed
-                == dossier.stress_report.all_scenarios_parity_passed
-            && dossier.all_scenarios_conservation_passed
-                == dossier.stress_report.all_scenarios_conservation_passed
-            && dossier.blocking_reasons == reasons,
-        "dossier top-level summary fields are inconsistent with stress_report"
+        reparsed == *dossier,
+        "promotion dossier failed deterministic JSON round-trip stabilization"
     );
     Ok(())
 }
@@ -512,6 +557,16 @@ pub fn run_promotion_dossier_from_stress_spec_file(
         tol,
     )?;
 
+    // Post-replay TOCTOU integrity re-check: guarantee no input spec/manifest/config/tape changed
+    // between pre-replay hashing and stress-envelope completion.
+    let post_digests = collect_stress_spec_input_digests(cohort_label, spec_path, &spec)?;
+    ensure!(
+        post_digests == input_digests,
+        "TOCTOU input file mutation detected during promotion dossier replay for cohort '{}'",
+        cohort_label
+    );
+
+    let m_cum_trials_applied = effective_mcum_trials(m_cum_trials_env, max_min_trials);
     let (joint_verdict, baseline_verdict, effective_trials_count, blocking_reasons) =
         evaluate_joint_verdict(&stress_report)?;
 
@@ -522,6 +577,7 @@ pub fn run_promotion_dossier_from_stress_spec_file(
         joint_verdict,
         blocking_reasons,
         effective_trials_count,
+        m_cum_trials_applied,
         baseline_verdict,
         stress_survived_all: stress_report.survived_all_scenarios,
         all_scenarios_parity_passed: stress_report.all_scenarios_parity_passed,
@@ -531,6 +587,7 @@ pub fn run_promotion_dossier_from_stress_spec_file(
         input_digests,
         stress_report,
     };
+    stabilize_dossier_json_roundtrip(&mut dossier)?;
     dossier.dossier_sha256 = compute_canonical_dossier_sha256(&dossier)?;
     verify_dossier_digest(&dossier)?;
     Ok((dossier, max_min_trials))

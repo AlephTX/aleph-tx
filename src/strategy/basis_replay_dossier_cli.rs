@@ -168,7 +168,7 @@ pub fn run_portfolio_dossier_cli_args(args: &[String]) -> Result<serde_json::Val
     }
 
     let env_trials = read_mcum_trials_env();
-    let (dossier, max_min_trials) = run_promotion_dossier_from_stress_spec_file(
+    let (dossier, _max_min_trials) = run_promotion_dossier_from_stress_spec_file(
         &parsed.cohort,
         &parsed.spec,
         parsed.include_pair_rotation,
@@ -201,12 +201,9 @@ pub fn run_portfolio_dossier_cli_args(args: &[String]) -> Result<serde_json::Val
         );
     }
 
-    let out_json = attach_mcum_trials_json(
-        serde_json::to_value(&dossier)?,
-        effective_mcum_trials(env_trials, max_min_trials),
-    );
+    let out_json = serde_json::to_value(&dossier)?;
     if let Some(js_path) = &parsed.json_out {
-        let mut pretty = serde_json::to_string_pretty(&out_json)?;
+        let mut pretty = serde_json::to_string_pretty(&dossier)?;
         pretty.push('\n');
         write_artifact_file(js_path, &pretty, "json_out")?;
     }
