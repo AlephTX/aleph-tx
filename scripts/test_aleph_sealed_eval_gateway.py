@@ -592,6 +592,89 @@ class SealedEvalGatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "refusing symlinked methodology inventory"):
                 _resolve_methodology_trial_budget(link_inv)
 
+            # (6) [P1-3] Journal-less inventory MUST fail closed on duplicate-key clobbering,
+            # invalid/negative/string m_cum_effective, non-newline truncation, and malformed JSON!
+            dup_inv = root / "dup_inv.ndjson"
+            dup_inv.write_text('{"m_cum_effective": 5000, "m_cum_effective": 1}\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "duplicate JSON object key"):
+                _resolve_methodology_trial_budget(dup_inv)
+
+            str_floor = root / "str_floor.ndjson"
+            str_floor.write_text('{"m_cum_effective": "5000"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "invalid m_cum_effective"):
+                _resolve_methodology_trial_budget(str_floor)
+
+            neg_floor = root / "neg_floor.ndjson"
+            neg_floor.write_text('{"m_cum_effective": -5}\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "invalid m_cum_effective"):
+                _resolve_methodology_trial_budget(neg_floor)
+
+            trunc_inv = root / "trunc_inv.ndjson"
+            trunc_inv.write_text('{"trial": 1}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "truncated non-newline-terminated"):
+                _resolve_methodology_trial_budget(trunc_inv)
+
+            # (7) [P2-1] Named pipe (FIFO) MUST fail immediately without blocking, and non-hex
+            # 64-char DISCLOSURE/RESERVED digests MUST fail closed!
+            fifo_inv = root / "pipe_inv.ndjson"
+            os.mkfifo(fifo_inv)
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                _resolve_methodology_trial_budget(fifo_inv)
+
+            bad_hex_inv = root / "bad_hex.ndjson"
+            bad_hex_inv.write_text("", encoding="utf-8")
+            bad_hex_j = bad_hex_inv.with_name(bad_hex_inv.name + ".trials.ndjson")
+            bad_hex_j.write_text(
+                json.dumps(
+                    {
+                        "attempt_id": "a1",
+                        "batch_sha256": "z" * 64,
+                        "cumulative_trials": 5,
+                        "declared_floor": None,
+                        "event": "RESERVED",
+                        "legacy_floor": 0,
+                        "legacy_rows": 0,
+                        "new_trials": 5,
+                        "trial_count": 5,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "invalid batch_sha256 digest"):
+                _resolve_methodology_trial_budget(bad_hex_inv)
+
+            bad_disc_j = bad_hex_inv.with_name(bad_hex_inv.name + ".trials.ndjson")
+            bad_disc_j.write_text(
+                json.dumps(
+                    {
+                        "attempt_id": "a1",
+                        "batch_sha256": "a" * 64,
+                        "cumulative_trials": 5,
+                        "declared_floor": None,
+                        "event": "RESERVED",
+                        "legacy_floor": 0,
+                        "legacy_rows": 0,
+                        "new_trials": 5,
+                        "trial_count": 5,
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "attempt_id": "a1",
+                        "event": "DISCLOSURE",
+                        "manifest_sha256": "Z" * 64,
+                        "record_sha256": "b" * 64,
+                        "evidence_sha256": "c" * 64,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "DISCLOSURE missing 64-char hex"):
+                _resolve_methodology_trial_budget(bad_hex_inv)
+
 
 if __name__ == "__main__":
     unittest.main()

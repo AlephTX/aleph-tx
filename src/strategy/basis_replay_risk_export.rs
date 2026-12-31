@@ -12,12 +12,12 @@
 //! (`W22`, `W28`, `W41–W46`), and fails closed unless `joint_verdict == RETAIN` (or the caller
 //! explicitly requests a diagnostic non-retain export via `--allow-non-retain`).
 
-use super::ablation::guard::{
-    validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
-};
+#[path = "basis_replay_risk_export_cli.rs"]
+mod cli;
+use super::ablation::guard::validate_unsealed_identifier;
 use super::dossier::{
-    WalkForwardPromotionDossier, hex_lower, load_and_verify_dossier_with_options,
-    stabilize_json_value_floats, validate_optional_sha256_hex, verify_dossier_digest,
+    WalkForwardPromotionDossier, hex_lower, stabilize_json_value_floats,
+    validate_optional_sha256_hex, verify_dossier_digest,
 };
 use super::promotion::PromotionVerdict;
 use super::walkforward::WalkForwardCalibrationMode;
@@ -26,13 +26,12 @@ use crate::strategy::portfolio_risk::{
     BasisPortfolioCapPlan, BasisPortfolioCapRequest, allocate_basis_portfolio_caps,
 };
 use crate::strategy::portfolio_risk_apply::canonical_risk_base_symbol;
+pub use cli::run_portfolio_export_risk_caps_cli_args;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema version tag embedded in every serialized [`VerifiedRiskCapPatch`].
 pub const RISK_CAP_PATCH_SCHEMA_VERSION: &str = "alephtx_risk_cap_patch_v1";
-
-const EXPORT_RISK_CAPS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-export-risk-caps [--expected-dossier-sha256 <HEX64>] [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--allow-non-retain] [--out <PATCH_JSON>] <DOSSIER_JSON>";
 
 /// Per-symbol cross-window conservative risk-cap summary aggregated across all baseline
 /// walk-forward calibration windows.
@@ -71,6 +70,11 @@ pub struct VerifiedRiskCapPatch {
     pub promotion_status: String,
     pub source_cohort_label: String,
     pub evaluated_target_arm: String,
+    /// Name of a calibrated risk-cap arm proven to apply every window's `calibration.plan` across
+    /// all scenarios, avoid `ELIMINATE`, and survive all Attack-5 stress scenarios (required for
+    /// `"RETAIN_VERIFIED"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_calibrated_arm: Option<String>,
     pub joint_verdict: PromotionVerdict,
     pub effective_trials_count: u64,
     pub calibration_mode: WalkForwardCalibrationMode,
@@ -94,6 +98,40 @@ fn f64_close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * a.abs().max(b.abs()))
 }
 
+fn plans_match(a: &BasisPortfolioCapPlan, b: &BasisPortfolioCapPlan) -> bool {
+    f64_close(a.total_cap_usd, b.total_cap_usd)
+        && f64_close(a.allocated_total_usd, b.allocated_total_usd)
+        && f64_close(a.stress_rho_floor, b.stress_rho_floor)
+        && f64_close(a.base_portfolio_vol_bps, b.base_portfolio_vol_bps)
+        && f64_close(a.stressed_portfolio_vol_bps, b.stressed_portfolio_vol_bps)
+        && f64_close(a.vol_stress_multiplier, b.vol_stress_multiplier)
+        && f64_close(
+            a.max_stressed_risk_contribution,
+            b.max_stressed_risk_contribution,
+        )
+        && a.stressed_corr.len() == b.stressed_corr.len()
+        && a.stressed_corr
+            .iter()
+            .zip(b.stressed_corr.iter())
+            .all(|(r1, r2)| {
+                r1.len() == r2.len() && r1.iter().zip(r2.iter()).all(|(&x, &y)| f64_close(x, y))
+            })
+        && a.allocations.len() == b.allocations.len()
+        && a.allocations
+            .iter()
+            .zip(b.allocations.iter())
+            .all(|(x, y)| {
+                x.symbol == y.symbol
+                    && f64_close(x.sigma_bps, y.sigma_bps)
+                    && f64_close(x.inverse_vol_weight, y.inverse_vol_weight)
+                    && f64_close(x.weight, y.weight)
+                    && f64_close(x.max_notional_usd, y.max_notional_usd)
+                    && f64_close(x.clip_usd, y.clip_usd)
+                    && f64_close(x.base_risk_contribution, y.base_risk_contribution)
+                    && f64_close(x.stressed_risk_contribution, y.stressed_risk_contribution)
+            })
+}
+
 fn verify_plan_matches_request(
     label: &str,
     request: &BasisPortfolioCapRequest,
@@ -102,45 +140,91 @@ fn verify_plan_matches_request(
     let solved = allocate_basis_portfolio_caps(request)
         .map_err(|e| anyhow::anyhow!("{label}: invalid BasisPortfolioCapRequest: {e}"))?;
     ensure!(
-        f64_close(plan.total_cap_usd, solved.total_cap_usd)
-            && f64_close(plan.allocated_total_usd, solved.allocated_total_usd)
-            && f64_close(plan.stress_rho_floor, solved.stress_rho_floor)
-            && f64_close(plan.base_portfolio_vol_bps, solved.base_portfolio_vol_bps)
-            && f64_close(
-                plan.stressed_portfolio_vol_bps,
-                solved.stressed_portfolio_vol_bps
-            )
-            && f64_close(plan.vol_stress_multiplier, solved.vol_stress_multiplier)
-            && f64_close(
-                plan.max_stressed_risk_contribution,
-                solved.max_stressed_risk_contribution
-            )
-            && plan.stressed_corr.len() == solved.stressed_corr.len()
-            && plan
-                .stressed_corr
-                .iter()
-                .zip(solved.stressed_corr.iter())
-                .all(|(r1, r2)| {
-                    r1.len() == r2.len() && r1.iter().zip(r2.iter()).all(|(&x, &y)| f64_close(x, y))
-                })
-            && plan.allocations.len() == solved.allocations.len()
-            && plan
-                .allocations
-                .iter()
-                .zip(solved.allocations.iter())
-                .all(|(a, b)| {
-                    a.symbol == b.symbol
-                        && f64_close(a.sigma_bps, b.sigma_bps)
-                        && f64_close(a.inverse_vol_weight, b.inverse_vol_weight)
-                        && f64_close(a.weight, b.weight)
-                        && f64_close(a.max_notional_usd, b.max_notional_usd)
-                        && f64_close(a.clip_usd, b.clip_usd)
-                        && f64_close(a.base_risk_contribution, b.base_risk_contribution)
-                        && f64_close(a.stressed_risk_contribution, b.stressed_risk_contribution)
-                }),
+        plans_match(plan, &solved),
         "{label}: stored BasisPortfolioCapPlan is inconsistent with BasisPortfolioCapRequest"
     );
     Ok(())
+}
+
+/// Find a calibrated risk-cap arm that actually applied every baseline window's `calibration.plan`
+/// across all stress scenarios, avoided `ELIMINATE` in baseline promotion, and survived all
+/// Attack-5 stress scenarios.
+fn find_verified_calibrated_arm(dossier: &WalkForwardPromotionDossier) -> Option<String> {
+    let sr = &dossier.stress_report;
+    let base_wf = &sr.scenarios.first()?.walkforward;
+    let promo = base_wf.promotion_audit.as_ref()?;
+    let k = base_wf.windows.len();
+    let mut best: Option<(bool, bool, f64, f64, String)> = None;
+
+    for (a_idx, arm_agg) in base_wf.arms.iter().enumerate() {
+        let Some(promo_arm) = promo.arms.get(a_idx) else {
+            continue;
+        };
+        if promo_arm.name != arm_agg.name || promo_arm.verdict == PromotionVerdict::Eliminate {
+            continue;
+        }
+        let mut all_ok = true;
+        for sc in &sr.scenarios {
+            if sc.walkforward.windows.len() != k {
+                all_ok = false;
+                break;
+            }
+            let Some(sc_agg) = sc.walkforward.arms.get(a_idx) else {
+                all_ok = false;
+                break;
+            };
+            if sc_agg.name != arm_agg.name
+                || !sc_agg.all_windows_parity_passed
+                || !sc_agg.all_windows_conservation_passed
+                || !sc_agg.cumulative_terminal_equity_usd.is_finite()
+                || sc_agg.cumulative_terminal_equity_usd <= sc.scenario.min_survival_equity_usd
+                || sc_agg.total_single_leg_orphans > sc.scenario.max_survival_orphans
+            {
+                all_ok = false;
+                break;
+            }
+            for w_idx in 0..k {
+                let Some(w_arm) = sc.walkforward.windows[w_idx].ablation.arms.get(a_idx) else {
+                    all_ok = false;
+                    break;
+                };
+                let applied_ok = w_arm
+                    .same_kernel
+                    .applied_risk_cap_plan
+                    .as_ref()
+                    .is_some_and(|ap| plans_match(ap, &base_wf.windows[w_idx].calibration.plan));
+                if !applied_ok
+                    || !w_arm.parity.parity_passed
+                    || !w_arm.parity.rotation_conservation_ok
+                {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                break;
+            }
+        }
+        if !all_ok {
+            continue;
+        }
+        let is_target = arm_agg.name == dossier.evaluated_target_arm;
+        let is_retain = promo_arm.verdict == PromotionVerdict::Retain;
+        let eq = arm_agg.cumulative_terminal_equity_usd;
+        let dd = arm_agg.stitched_close_max_drawdown_usd;
+        let better = match &best {
+            None => true,
+            Some((bt, br, beq, bdd, _)) => {
+                (is_target, is_retain) > (*bt, *br)
+                    || ((is_target, is_retain) == (*bt, *br)
+                        && (eq > beq + 1e-12 || ((eq - beq).abs() <= 1e-12 && dd < bdd - 1e-12)))
+            }
+        };
+        if better {
+            best = Some((is_target, is_retain, eq, dd, arm_agg.name.clone()));
+        }
+    }
+    best.map(|(_, _, _, _, name)| name)
 }
 
 pub(super) fn compute_canonical_patch_sha256(patch: &VerifiedRiskCapPatch) -> Result<String> {
@@ -178,6 +262,7 @@ pub fn verify_risk_cap_patch_digest(patch: &VerifiedRiskCapPatch) -> Result<()> 
     );
     let expected_status = if patch.joint_verdict == PromotionVerdict::Retain
         && patch.symbols_consistent_across_all_windows
+        && patch.verified_calibrated_arm.is_some()
     {
         "RETAIN_VERIFIED"
     } else {
@@ -185,12 +270,30 @@ pub fn verify_risk_cap_patch_digest(patch: &VerifiedRiskCapPatch) -> Result<()> 
     };
     ensure!(
         patch.promotion_status == expected_status,
-        "risk cap patch promotion_status '{}' inconsistent with joint_verdict {} and symbol consistency",
+        "risk cap patch promotion_status '{}' inconsistent with joint_verdict {}, symbol consistency, and verified_calibrated_arm",
         patch.promotion_status,
         patch.joint_verdict.as_str()
     );
+    ensure!(
+        !patch.source_cohort_label.trim().is_empty()
+            && !patch.evaluated_target_arm.trim().is_empty()
+            && !patch.latest_window_label.trim().is_empty(),
+        "risk cap patch identifier labels cannot be blank"
+    );
+    ensure!(
+        patch.effective_trials_count >= 1,
+        "risk cap patch effective_trials_count must be >= 1"
+    );
     validate_unsealed_identifier("patch.source_cohort_label", &patch.source_cohort_label)?;
+    validate_unsealed_identifier("patch.evaluated_target_arm", &patch.evaluated_target_arm)?;
     validate_unsealed_identifier("patch.latest_window_label", &patch.latest_window_label)?;
+    if let Some(cal_arm) = &patch.verified_calibrated_arm {
+        ensure!(
+            !cal_arm.trim().is_empty(),
+            "patch.verified_calibrated_arm cannot be blank when present"
+        );
+        validate_unsealed_identifier("patch.verified_calibrated_arm", cal_arm)?;
+    }
     validate_optional_sha256_hex(
         "patch.source_dossier_sha256",
         Some(&patch.source_dossier_sha256),
@@ -320,8 +423,8 @@ pub fn verify_risk_cap_patch_digest(patch: &VerifiedRiskCapPatch) -> Result<()> 
     );
     if patch.promotion_status == "RETAIN_VERIFIED" {
         ensure!(
-            patch.symbols_consistent_across_all_windows,
-            "RETAIN_VERIFIED risk cap patch requires consistent symbols across all windows"
+            patch.symbols_consistent_across_all_windows && patch.verified_calibrated_arm.is_some(),
+            "RETAIN_VERIFIED risk cap patch requires consistent symbols and a verified calibrated arm"
         );
     }
     let expected_alloc = sum_min_notional.min(patch.conservative_total_cap_usd);
@@ -377,7 +480,7 @@ pub fn export_verified_risk_cap_patch(
     let k = baseline_wf.windows.len();
     ensure!(k >= 1, "dossier baseline walkforward contains zero windows");
 
-    let mut prev_eval_end: Option<u64> = None;
+    let mut prev_drain_end: Option<u64> = None;
     let mut conservative_total_cap_usd = f64::INFINITY;
     let mut by_sym: BTreeMap<String, SymbolAcc> = BTreeMap::new();
 
@@ -387,20 +490,23 @@ pub fn export_verified_risk_cap_patch(
             "window '{}' has invalid evaluation/drain bounds",
             w.window_label
         );
-        if let Some(prev_end) = prev_eval_end {
+        if let Some(prev_end) = prev_drain_end {
             ensure!(
                 w.eval_start_ms >= prev_end,
-                "baseline walkforward windows are not chronologically non-overlapping at '{}'",
+                "baseline walkforward windows overlap previous drain_end_ms ({} < {prev_end}) at '{}'",
+                w.eval_start_ms,
                 w.window_label
             );
         }
-        prev_eval_end = Some(w.eval_end_ms);
+        prev_drain_end = Some(w.drain_end_ms);
         ensure!(
-            w.calibration.calibration_start_ms < w.calibration.calibration_end_ms
+            w.calibration.calibration_start_ms < w.calibration.effective_bucket_cutoff_ms
+                && w.calibration.effective_bucket_cutoff_ms <= w.calibration.calibration_end_ms
                 && w.calibration.calibration_end_ms <= w.eval_start_ms,
-            "window '{}' calibration cutoff violates causality ({}..{} vs eval_start {})",
+            "window '{}' calibration cutoff violates causality ({}..{}..{} vs eval_start {})",
             w.window_label,
             w.calibration.calibration_start_ms,
+            w.calibration.effective_bucket_cutoff_ms,
             w.calibration.calibration_end_ms,
             w.eval_start_ms
         );
@@ -463,9 +569,15 @@ pub fn export_verified_risk_cap_patch(
         );
     }
 
+    let verified_calibrated_arm = find_verified_calibrated_arm(dossier);
     let symbols_consistent_across_all_windows =
         !by_sym.is_empty() && by_sym.values().all(|acc| acc.windows_present == k);
     if !allow_non_retain {
+        ensure!(
+            verified_calibrated_arm.is_some(),
+            "refusing to export risk caps as RETAIN_VERIFIED for '{}': no ablation arm applied every window's calibration.plan across all scenarios, avoided ELIMINATE, and survived Attack-5 stress; pass --allow-non-retain only for offline diagnostics",
+            dossier.cohort_label
+        );
         ensure!(
             symbols_consistent_across_all_windows,
             "cannot export RETAIN risk cap patch when calibrated symbol universe varies across walk-forward windows"
@@ -501,6 +613,7 @@ pub fn export_verified_risk_cap_patch(
 
     let promotion_status = if dossier.joint_verdict == PromotionVerdict::Retain
         && symbols_consistent_across_all_windows
+        && verified_calibrated_arm.is_some()
     {
         "RETAIN_VERIFIED".to_owned()
     } else {
@@ -514,6 +627,7 @@ pub fn export_verified_risk_cap_patch(
         promotion_status,
         source_cohort_label: dossier.cohort_label.clone(),
         evaluated_target_arm: dossier.evaluated_target_arm.clone(),
+        verified_calibrated_arm,
         joint_verdict: dossier.joint_verdict,
         effective_trials_count: dossier.effective_trials_count,
         calibration_mode: baseline_wf.calibration_mode,
@@ -536,163 +650,4 @@ pub fn export_verified_risk_cap_patch(
     patch.patch_sha256 = compute_canonical_patch_sha256(&patch)?;
     verify_risk_cap_patch_digest(&patch)?;
     Ok(patch)
-}
-
-#[derive(Debug, Clone)]
-struct ExportRiskCapsCliArgs {
-    dossier_json: PathBuf,
-    expected_dossier_sha256: Option<String>,
-    expected_inputs_sha256: Option<String>,
-    verify_spec_inputs: Option<PathBuf>,
-    allow_non_retain: bool,
-    out: Option<PathBuf>,
-}
-
-fn parse_export_risk_caps_cli_args(args: &[String]) -> Result<ExportRiskCapsCliArgs> {
-    let mut dossier_json: Option<PathBuf> = None;
-    let mut expected_dossier_sha256: Option<String> = None;
-    let mut expected_inputs_sha256: Option<String> = None;
-    let mut verify_spec_inputs: Option<PathBuf> = None;
-    let mut allow_non_retain = false;
-    let mut out: Option<PathBuf> = None;
-    let mut idx = 0;
-
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if let Some(raw) = arg.strip_prefix("--expected-dossier-sha256=") {
-            ensure!(
-                expected_dossier_sha256.is_none(),
-                "duplicate --expected-dossier-sha256 flag"
-            );
-            expected_dossier_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-dossier-sha256" {
-            ensure!(
-                expected_dossier_sha256.is_none(),
-                "duplicate --expected-dossier-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-dossier-sha256 requires a hex64 digest; {EXPORT_RISK_CAPS_CLI_USAGE}"
-                )
-            })?;
-            expected_dossier_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--expected-inputs-sha256=") {
-            ensure!(
-                expected_inputs_sha256.is_none(),
-                "duplicate --expected-inputs-sha256 flag"
-            );
-            expected_inputs_sha256 = Some(raw.to_owned());
-            idx += 1;
-        } else if arg == "--expected-inputs-sha256" {
-            ensure!(
-                expected_inputs_sha256.is_none(),
-                "duplicate --expected-inputs-sha256 flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!(
-                    "--expected-inputs-sha256 requires a hex64 digest; {EXPORT_RISK_CAPS_CLI_USAGE}"
-                )
-            })?;
-            expected_inputs_sha256 = Some(raw.clone());
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--verify-spec-inputs=") {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--verify-spec-inputs" {
-            ensure!(
-                verify_spec_inputs.is_none(),
-                "duplicate --verify-spec-inputs flag"
-            );
-            let raw = args.get(idx + 1).with_context(|| {
-                format!("--verify-spec-inputs requires a path; {EXPORT_RISK_CAPS_CLI_USAGE}")
-            })?;
-            ensure!(
-                !raw.trim().is_empty(),
-                "--verify-spec-inputs path cannot be empty"
-            );
-            verify_spec_inputs = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if let Some(raw) = arg.strip_prefix("--out=") {
-            ensure!(out.is_none(), "duplicate --out flag");
-            ensure!(!raw.trim().is_empty(), "--out path cannot be empty");
-            out = Some(PathBuf::from(raw));
-            idx += 1;
-        } else if arg == "--out" {
-            ensure!(out.is_none(), "duplicate --out flag");
-            let raw = args
-                .get(idx + 1)
-                .with_context(|| format!("--out requires a path; {EXPORT_RISK_CAPS_CLI_USAGE}"))?;
-            ensure!(!raw.trim().is_empty(), "--out path cannot be empty");
-            out = Some(PathBuf::from(raw));
-            idx += 2;
-        } else if arg == "--allow-non-retain" {
-            allow_non_retain = true;
-            idx += 1;
-        } else if arg.starts_with('-') {
-            anyhow::bail!(
-                "unknown basis-portfolio-export-risk-caps flag '{arg}'; {EXPORT_RISK_CAPS_CLI_USAGE}"
-            );
-        } else {
-            ensure!(
-                dossier_json.is_none(),
-                "unexpected extra positional argument '{arg}'; {EXPORT_RISK_CAPS_CLI_USAGE}"
-            );
-            dossier_json = Some(PathBuf::from(arg));
-            idx += 1;
-        }
-    }
-
-    let dossier_json = dossier_json
-        .with_context(|| format!("missing DOSSIER_JSON; {EXPORT_RISK_CAPS_CLI_USAGE}"))?;
-    validate_optional_sha256_hex(
-        "--expected-dossier-sha256",
-        expected_dossier_sha256.as_deref(),
-    )?;
-    validate_optional_sha256_hex(
-        "--expected-inputs-sha256",
-        expected_inputs_sha256.as_deref(),
-    )?;
-    Ok(ExportRiskCapsCliArgs {
-        dossier_json,
-        expected_dossier_sha256,
-        expected_inputs_sha256,
-        verify_spec_inputs,
-        allow_non_retain,
-        out,
-    })
-}
-
-/// Execute `cross_venue basis-portfolio-export-risk-caps [--expected-dossier-sha256 <HEX64>]
-/// [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--allow-non-retain]
-/// [--out <PATCH_JSON>] <DOSSIER_JSON>` (`Milestone 34B`).
-pub fn run_portfolio_export_risk_caps_cli_args(args: &[String]) -> Result<serde_json::Value> {
-    let parsed = parse_export_risk_caps_cli_args(args)?;
-    if let Some(out_path) = &parsed.out {
-        validate_unsealed_path("out", out_path)?;
-    }
-    let (dossier, spec_inputs_reverified) = load_and_verify_dossier_with_options(
-        &parsed.dossier_json,
-        parsed.expected_dossier_sha256.as_deref(),
-        parsed.expected_inputs_sha256.as_deref(),
-        parsed.verify_spec_inputs.as_deref(),
-    )?;
-    let patch =
-        export_verified_risk_cap_patch(&dossier, spec_inputs_reverified, parsed.allow_non_retain)?;
-    let out_json = serde_json::to_value(&patch)?;
-    if let Some(out_path) = &parsed.out {
-        let mut pretty = serde_json::to_string_pretty(&patch)?;
-        pretty.push('\n');
-        write_artifact_file(out_path, &pretty, "out")?;
-    }
-    Ok(out_json)
 }

@@ -550,13 +550,27 @@ pub fn evaluate_walkforward_promotion(
         .collect();
 
     let effective_trials_count = m_cum_trials.unwrap_or(1).max(arm_count as u64);
-    let integrity_flags: Vec<bool> = verified_arms
-        .iter()
-        .map(|a| a.all_windows_parity_passed && a.all_windows_conservation_passed)
-        .collect();
+    let mut conc_audits = Vec::with_capacity(arm_count);
+    let mut elim_reasons_all = Vec::with_capacity(arm_count);
+    let mut conc_holds_all = Vec::with_capacity(arm_count);
+    let mut fdr_eligible_flags = Vec::with_capacity(arm_count);
+    for (a_idx, arm) in verified_arms.iter().enumerate() {
+        let conc = compute_arm_concentration_audit(&report.windows, a_idx)?;
+        let (conc_elim, conc_hold) = evaluate_concentration_gates(&conc, policy);
+        let mut elim = collect_elimination_reasons(arm, policy);
+        elim.extend(conc_elim);
+        // Only arms that survive all hard elimination gates (parity, conservation, positive
+        // equity, breakeven floor, drawdown/orphan caps, Attack-2/3 concentration) may enter
+        // step-up BH/BY ranking, preventing scale-inflated eliminated arms from subsidizing
+        // surviving candidates' ranks while keeping all arms counted in M_eff.
+        fdr_eligible_flags.push(elim.is_empty());
+        conc_audits.push(conc);
+        elim_reasons_all.push(elim);
+        conc_holds_all.push(conc_hold);
+    }
     let fdr_audits = compute_family_multiple_testing_audits(
         &series_stats,
-        &integrity_flags,
+        &fdr_eligible_flags,
         k,
         effective_trials_count,
     )?;
@@ -657,15 +671,13 @@ pub fn evaluate_walkforward_promotion(
             _ => None,
         };
 
-        let conc = compute_arm_concentration_audit(&report.windows, a_idx)?;
-        let (conc_elim, conc_hold) = evaluate_concentration_gates(&conc, policy);
+        let conc = conc_audits[a_idx].clone();
+        let elimination_reasons = elim_reasons_all[a_idx].clone();
         let fdr_audit = fdr_audits[a_idx].clone();
         let fdr_hold = evaluate_fdr_gates(&fdr_audit, policy);
-        let mut elimination_reasons = collect_elimination_reasons(arm, policy);
-        elimination_reasons.extend(conc_elim);
         let mut hold_reasons = Vec::new();
         if elimination_reasons.is_empty() {
-            hold_reasons.extend(conc_hold);
+            hold_reasons.extend(conc_holds_all[a_idx].iter().cloned());
             hold_reasons.extend(fdr_hold);
             if arm.window_count < policy.min_windows {
                 hold_reasons.push(format!(

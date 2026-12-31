@@ -1657,10 +1657,21 @@ def _iter_strict_ndjson_rows(handle: Any, label: str) -> list[dict[str, Any]]:
 
 
 def _open_regular_nofollow(path: Path, label: str) -> tuple[int, os.stat_result]:
-    if path.is_symlink():
-        raise ValueError(f"refusing symlinked {label}: {path.name}")
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        linfo = os.lstat(path)
+    except OSError as exc:
+        raise RuntimeError(f"cannot stat {label} '{path.name}': {exc}") from exc
+    if stat.S_ISLNK(linfo.st_mode):
+        raise ValueError(f"refusing symlinked {label}: {path.name}")
+    if not stat.S_ISREG(linfo.st_mode):
+        raise ValueError(f"{label} is not a regular file: {path.name}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
     except OSError as exc:
         raise RuntimeError(f"cannot open {label} '{path.name}': {exc}") from exc
     try:
@@ -1713,7 +1724,17 @@ def _audit_trial_journal(journal_path: Path, inventory_path: Path) -> dict[str, 
                 n = row["trial_count"]
                 legacy = row["legacy_rows"]
                 declared = row.get("declared_floor")
-                _require(isinstance(name, str) and type(n) is int and n > 0, "invalid trial_count")
+                _require(
+                    isinstance(name, str) and bool(_HEX64_RE.match(name)),
+                    "invalid batch_sha256 digest",
+                )
+                sel = row.get("selection_sha256")
+                if sel is not None:
+                    _require(
+                        isinstance(sel, str) and bool(_HEX64_RE.match(sel)),
+                        "invalid selection_sha256 digest",
+                    )
+                _require(type(n) is int and n > 0, "invalid trial_count")
                 _require(type(legacy) is int and legacy >= historical, "legacy_rows regressed")
                 _require(
                     declared is None or (type(declared) is int and declared > 0),
@@ -1734,10 +1755,10 @@ def _audit_trial_journal(journal_path: Path, inventory_path: Path) -> dict[str, 
                 _require(last_event.get(key) == "RESERVED", "DISCLOSURE without RESERVED")
                 _require(
                     all(
-                        isinstance(row.get(k), str) and len(row[k]) == 64
+                        isinstance(row.get(k), str) and bool(_HEX64_RE.match(row[k]))
                         for k in ("manifest_sha256", "record_sha256", "evidence_sha256")
                     ),
-                    "DISCLOSURE missing 64-char sha256 digests",
+                    "DISCLOSURE missing 64-char hex sha256 digests",
                 )
                 disclosed[key] = row
             elif event == "PUBLISHED":
@@ -1841,16 +1862,7 @@ def _resolve_methodology_trial_budget(inventory_path: Path) -> tuple[int, dict[s
     legacy_floor = 0
     with os.fdopen(i_fd, "r", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-        for raw in handle:
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                rec = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
+        for rec in _iter_strict_ndjson_rows(handle, "methodology inventory"):
             if "trial_accounting" in rec:
                 raise RuntimeError(
                     f"methodology inventory '{inventory_path.name}' contains trial_accounting rows "
@@ -1858,12 +1870,15 @@ def _resolve_methodology_trial_budget(inventory_path: Path) -> tuple[int, dict[s
                 )
             row_count += 1
             prior_floor = rec.get("m_cum_effective")
-            if (
-                prior_floor is not None
-                and type(prior_floor) in (int, float)
-                and math.isfinite(prior_floor)
-                and prior_floor >= 0
-            ):
+            if prior_floor is not None:
+                if not (
+                    type(prior_floor) in (int, float)
+                    and math.isfinite(prior_floor)
+                    and prior_floor >= 0
+                ):
+                    raise RuntimeError(
+                        f"invalid m_cum_effective in methodology inventory '{inventory_path.name}': {prior_floor!r}"
+                    )
                 legacy_floor = max(legacy_floor, math.ceil(prior_floor))
     effective = max(row_count, legacy_floor)
     return effective, {

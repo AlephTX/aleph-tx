@@ -449,8 +449,6 @@ class SealedEvalGatewayTests(unittest.TestCase):
                     [
                         json.dumps({"trial": 1, "family": "track02"}),
                         "",
-                        "not-json-skip-me",
-                        "[1, 2, 3]",
                         json.dumps({"trial": 2, "family": "track03"}),
                         json.dumps({"trial": 3, "family": "track01"}),
                     ]
@@ -480,6 +478,25 @@ class SealedEvalGatewayTests(unittest.TestCase):
             self.assertEqual(receipt["m_cum"], 3)
             self.assertEqual(receipt["dsr_eff_trial_count"], 3)
             self.assertEqual(receipt["verdict"]["mcum"], "3")
+
+            # Malformed or non-object rows in methodology inventory MUST fail closed (never drop!).
+            inv.write_text(
+                json.dumps({"trial": 1}) + "\nnot-json-fail-closed\n",
+                encoding="utf-8",
+            )
+            manifest2 = root / "prereg2.json"
+            manifest2.write_text('{"arm":"v6_corrupt"}\n', encoding="utf-8")
+            sha2 = hashlib.sha256(manifest2.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(RuntimeError, "malformed methodology inventory"):
+                run_blind_eval_gateway(
+                    prereg_manifest=manifest2,
+                    expected_manifest_sha256=sha2,
+                    ledger_path=ledger,
+                    runs_root=runs_root,
+                    eval_command=[sys.executable, "-c", "print('{}')"],
+                    repo_root=root,
+                    skip_git_clean_check=True,
+                )
 
     def test_concurrent_flock_serializes_and_blocks_duplicate_single_shot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
