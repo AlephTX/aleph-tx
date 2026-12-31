@@ -7,11 +7,79 @@ use super::super::ablation::ParityTolerance;
 use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
+use super::super::elasticity::{
+    StressElasticityPolicy, summary_markdown as elasticity_summary_markdown,
+};
 use super::super::promotion::WalkForwardPromotionOverrides;
 use super::super::*;
-use super::run_walkforward_stress_from_spec_file_with_options;
+use super::{WalkForwardStressReport, run_walkforward_stress_from_spec_file_with_elasticity};
+use std::fmt::Write as _;
 
-const STRESS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] [--require-both-regimes-positive] [--max-regime-dominance-share <FLOAT>] <STRESS_SPEC>";
+const STRESS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] [--require-both-regimes-positive] [--max-regime-dominance-share <FLOAT>] [--min-stress-equity-retention <FLOAT>] [--max-stress-drawdown-amplification <FLOAT>] <STRESS_SPEC>";
+
+impl WalkForwardStressReport {
+    /// Render a compact Markdown Attack-5 survival scorecard across all stress scenarios plus
+    /// optional Attack-5 elasticity & retention diagnostics.
+    #[must_use]
+    pub fn summary_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "## Attack-5 Stress Envelope Scorecard (Target Arm: `{}` — Overall: {})\n",
+            super::super::stability::sanitize_md_cell(&self.evaluated_target_arm),
+            if self.survived_all_scenarios {
+                "SURVIVED"
+            } else {
+                "BREAKER_KILLED"
+            },
+        );
+        let _ = writeln!(
+            out,
+            "| Scenario | +Fee/Leg(bp) | +OrdDelay(ms) | +FeedDelay(ms) | TargetEq(\\$) | StitchDD(\\$) | AggBE(bp) | Orph | Parity | Survival |"
+        );
+        let _ = writeln!(
+            out,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |"
+        );
+        for sc in &self.scenarios {
+            let s = &sc.scenario;
+            let ord_d = s.add_primary_order_delay_ms.max(s.add_hedge_order_delay_ms);
+            let feed_d = s.add_primary_feed_delay_ms.max(s.add_hedge_feed_delay_ms);
+            let be_str = sc
+                .target_aggregate_breakeven_extra_bps
+                .map_or_else(|| "-".into(), |v| format!("{v:+.2}"));
+            let parity_str =
+                if sc.walkforward.all_parity_passed && sc.walkforward.all_conservation_passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+            let surv_str = if sc.scenario_survived {
+                "SURVIVED"
+            } else {
+                "FAILED"
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` | +{:.2} | +{} | +{} | {:+.4} | {:.4} | {} | {} | {} | {} |",
+                super::super::stability::sanitize_md_cell(s.label.trim()),
+                s.extra_fee_bps_per_leg,
+                ord_d,
+                feed_d,
+                sc.target_cum_equity_usd,
+                sc.target_stitched_drawdown_usd,
+                be_str,
+                sc.target_total_orphans,
+                parity_str,
+                surv_str,
+            );
+        }
+        if let Some(sens) = &self.sensitivity_audit {
+            out.push_str(&elasticity_summary_markdown(sens));
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 struct StressCliArgs {
@@ -23,6 +91,7 @@ struct StressCliArgs {
     require_survival: bool,
     include_pair_rotation: bool,
     promotion_overrides: WalkForwardPromotionOverrides,
+    elasticity_overrides: StressElasticityPolicy,
 }
 
 fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
@@ -34,6 +103,7 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
     let mut require_survival = false;
     let mut include_pair_rotation = false;
     let mut promotion_overrides = WalkForwardPromotionOverrides::default();
+    let mut elasticity_overrides = StressElasticityPolicy::default();
     let mut idx = 0;
 
     while idx < args.len() {
@@ -81,8 +151,10 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
             ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
             json_out = Some(PathBuf::from(raw));
             idx += 2;
-        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, STRESS_CLI_USAGE)? {
-            // Consumed shared promotion-gate override flag.
+        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, STRESS_CLI_USAGE)?
+            || elasticity_overrides.try_parse_cli_arg(args, &mut idx, STRESS_CLI_USAGE)?
+        {
+            // Consumed shared promotion-gate or stress-elasticity override flag.
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -118,6 +190,7 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
         require_survival,
         include_pair_rotation,
         promotion_overrides,
+        elasticity_overrides,
     })
 }
 
@@ -139,11 +212,12 @@ pub fn run_portfolio_stress_cli_args(args: &[String]) -> Result<serde_json::Valu
     }
 
     let env_trials = read_mcum_trials_env();
-    let (report, max_min_trials) = run_walkforward_stress_from_spec_file_with_options(
+    let (report, max_min_trials) = run_walkforward_stress_from_spec_file_with_elasticity(
         &parsed.cohort,
         &parsed.spec,
         parsed.include_pair_rotation,
         parsed.promotion_overrides,
+        parsed.elasticity_overrides,
         env_trials,
         ParityTolerance::default(),
     )?;

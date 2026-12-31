@@ -325,6 +325,7 @@ fn m37_b_compare_dossiers_cli_paired_bootstrap_identical_inputs_and_forgery_guar
         WalkForwardStressSpec {
             evaluator_sha256: None,
             min_m_cum_trials: Some(5),
+            elasticity_policy: None,
             target_arm: target_arm.map(str::to_owned),
             walkforward: WalkForwardSpec {
                 evaluator_sha256: None,

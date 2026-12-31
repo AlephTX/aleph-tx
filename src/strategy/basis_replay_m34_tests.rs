@@ -438,6 +438,7 @@ fn m34_b_verified_risk_cap_export_cli_envelope_tamper_and_non_retain_guards() {
     let stress_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: Some(2),
+        elasticity_policy: None,
         target_arm: None,
         walkforward: WalkForwardSpec {
             evaluator_sha256: None,

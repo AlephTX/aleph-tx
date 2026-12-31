@@ -7,17 +7,18 @@ use super::super::ablation::ParityTolerance;
 use super::super::ablation::guard::{
     validate_unsealed_identifier, validate_unsealed_path, write_artifact_file,
 };
+use super::super::elasticity::StressElasticityPolicy;
 use super::super::promotion::{PromotionVerdict, WalkForwardPromotionOverrides};
 use super::super::stress::WalkForwardStressSpec;
 use super::super::*;
 use super::verify::verify_dossier_matches_stress_spec;
 use super::{
     WalkForwardPromotionDossier, collect_stress_spec_input_digests, compute_inputs_bundle_sha256,
-    run_promotion_dossier_from_stress_spec_file, validate_optional_sha256_hex,
+    run_promotion_dossier_from_stress_spec_file_with_elasticity, validate_optional_sha256_hex,
     verify_dossier_digest,
 };
 
-const DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-dossier --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-retain] [--include-pair-rotation] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] [--require-both-regimes-positive] [--max-regime-dominance-share <FLOAT>] <STRESS_SPEC>";
+const DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-dossier --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-retain] [--include-pair-rotation] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] [--max-by-fdr-q <FLOAT>] [--max-holm-fwer-p <FLOAT>] [--require-positive-late-half] [--max-trailing-losing-windows <USIZE>] [--max-fee-to-gross-edge-ratio <FLOAT>] [--min-net-edge-bps <FLOAT>] [--min-window-profit-factor <FLOAT>] [--max-delayed-miss-rate <FLOAT>] [--max-window-cvar95-loss-usd <FLOAT>] [--max-ulcer-index-usd <FLOAT>] [--max-drawdown-duration-windows <USIZE>] [--require-both-regimes-positive] [--max-regime-dominance-share <FLOAT>] [--min-stress-equity-retention <FLOAT>] [--max-stress-drawdown-amplification <FLOAT>] <STRESS_SPEC>";
 const VERIFY_DOSSIER_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-verify-dossier [--expected-dossier-sha256 <HEX64>] [--expected-inputs-sha256 <HEX64>] [--verify-spec-inputs <STRESS_SPEC>] [--require-retain] <DOSSIER_JSON>";
 pub(in super::super) const MAX_DOSSIER_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -31,6 +32,7 @@ struct DossierCliArgs {
     require_retain: bool,
     include_pair_rotation: bool,
     promotion_overrides: WalkForwardPromotionOverrides,
+    elasticity_overrides: StressElasticityPolicy,
 }
 
 fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
@@ -45,6 +47,7 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
         evaluate_promotion: true,
         ..WalkForwardPromotionOverrides::default()
     };
+    let mut elasticity_overrides = StressElasticityPolicy::default();
     let mut idx = 0;
 
     while idx < args.len() {
@@ -92,8 +95,10 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
             ensure!(!raw.trim().is_empty(), "--json-out path cannot be empty");
             json_out = Some(PathBuf::from(raw));
             idx += 2;
-        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, DOSSIER_CLI_USAGE)? {
-            // Consumed shared promotion-gate override flag.
+        } else if promotion_overrides.try_parse_cli_arg(args, &mut idx, DOSSIER_CLI_USAGE)?
+            || elasticity_overrides.try_parse_cli_arg(args, &mut idx, DOSSIER_CLI_USAGE)?
+        {
+            // Consumed shared promotion-gate or stress-elasticity override flag.
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -126,6 +131,7 @@ fn parse_dossier_cli_args(args: &[String]) -> Result<DossierCliArgs> {
         require_retain,
         include_pair_rotation,
         promotion_overrides,
+        elasticity_overrides,
     })
 }
 
@@ -147,11 +153,12 @@ pub fn run_portfolio_dossier_cli_args(args: &[String]) -> Result<serde_json::Val
     }
 
     let env_trials = read_mcum_trials_env();
-    let (dossier, _max_min_trials) = run_promotion_dossier_from_stress_spec_file(
+    let (dossier, _max_min_trials) = run_promotion_dossier_from_stress_spec_file_with_elasticity(
         &parsed.cohort,
         &parsed.spec,
         parsed.include_pair_rotation,
         parsed.promotion_overrides,
+        parsed.elasticity_overrides,
         env_trials,
         ParityTolerance::default(),
     )?;

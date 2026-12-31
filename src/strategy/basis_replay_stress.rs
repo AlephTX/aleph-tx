@@ -11,6 +11,9 @@ mod cli;
 use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::ablation::{ParityTolerance, run_ablation_matrix_from_loaded_manifest};
 use super::dossier::{validate_optional_sha256_hex, verify_optional_file_sha256};
+use super::elasticity::{
+    StressElasticityPolicy, StressSensitivityAudit, compute_stress_sensitivity_audit,
+};
 use super::promotion::{
     PromotionVerdict, WalkForwardPromotionOverrides, evaluate_walkforward_promotion,
 };
@@ -26,7 +29,6 @@ use super::walkforward::{
 use super::*;
 pub use cli::run_portfolio_stress_cli_args;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
 /// One additive cost and execution/feed latency stress scenario (Attack-5 sensitivity point).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +199,9 @@ pub struct WalkForwardStressSpec {
     /// `target_arm` is `None`). Defaults to [`default_attack5_scenarios`] when omitted.
     #[serde(default = "default_attack5_scenarios")]
     pub scenarios: Vec<WalkForwardStressScenario>,
+    /// Optional Attack-5 stress-elasticity survival policy (`Milestone 39A`, default `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elasticity_policy: Option<StressElasticityPolicy>,
 }
 
 impl WalkForwardStressSpec {
@@ -209,6 +214,9 @@ impl WalkForwardStressSpec {
             ensure!(m >= 1, "stress_spec.min_m_cum_trials must be >= 1 when set");
         }
         self.walkforward.validate()?;
+        if let Some(ep) = &self.elasticity_policy {
+            ep.validate()?;
+        }
         if let Some(target) = &self.target_arm {
             ensure!(
                 !target.trim().is_empty(),
@@ -270,67 +278,9 @@ pub struct WalkForwardStressReport {
     pub worst_scenario_label: String,
     pub worst_target_cum_equity_usd: f64,
     pub worst_target_stitched_drawdown_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity_audit: Option<StressSensitivityAudit>,
     pub scenarios: Vec<WalkForwardStressScenarioReport>,
-}
-
-impl WalkForwardStressReport {
-    /// Render a compact Markdown Attack-5 survival scorecard across all stress scenarios.
-    #[must_use]
-    pub fn summary_markdown(&self) -> String {
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "## Attack-5 Stress Envelope Scorecard (Target Arm: `{}` — Overall: {})\n",
-            super::stability::sanitize_md_cell(&self.evaluated_target_arm),
-            if self.survived_all_scenarios {
-                "SURVIVED"
-            } else {
-                "BREAKER_KILLED"
-            },
-        );
-        let _ = writeln!(
-            out,
-            "| Scenario | +Fee/Leg(bp) | +OrdDelay(ms) | +FeedDelay(ms) | TargetEq(\\$) | StitchDD(\\$) | AggBE(bp) | Orph | Parity | Survival |"
-        );
-        let _ = writeln!(
-            out,
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |"
-        );
-        for sc in &self.scenarios {
-            let s = &sc.scenario;
-            let ord_d = s.add_primary_order_delay_ms.max(s.add_hedge_order_delay_ms);
-            let feed_d = s.add_primary_feed_delay_ms.max(s.add_hedge_feed_delay_ms);
-            let be_str = sc
-                .target_aggregate_breakeven_extra_bps
-                .map_or_else(|| "-".into(), |v| format!("{v:+.2}"));
-            let parity_str =
-                if sc.walkforward.all_parity_passed && sc.walkforward.all_conservation_passed {
-                    "PASS"
-                } else {
-                    "FAIL"
-                };
-            let surv_str = if sc.scenario_survived {
-                "SURVIVED"
-            } else {
-                "FAILED"
-            };
-            let _ = writeln!(
-                out,
-                "| `{}` | +{:.2} | +{} | +{} | {:+.4} | {:.4} | {} | {} | {} | {} |",
-                super::stability::sanitize_md_cell(s.label.trim()),
-                s.extra_fee_bps_per_leg,
-                ord_d,
-                feed_d,
-                sc.target_cum_equity_usd,
-                sc.target_stitched_drawdown_usd,
-                be_str,
-                sc.target_total_orphans,
-                parity_str,
-                surv_str,
-            );
-        }
-        out
-    }
 }
 
 /// Rank two scenario outcomes for worst-scenario selection: failed scenarios ALWAYS rank worse
@@ -424,6 +374,28 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
     m_cum_trials_env: Option<u64>,
     tol: ParityTolerance,
 ) -> Result<(WalkForwardStressReport, Option<u64>)> {
+    run_walkforward_stress_from_spec_file_with_elasticity(
+        cohort_label,
+        spec_path,
+        include_pair_rotation_override,
+        promotion_overrides,
+        StressElasticityPolicy::default(),
+        m_cum_trials_env,
+        tol,
+    )
+}
+
+/// Execute a full in-memory Attack-5 stress sweep with explicit promotion and stress-elasticity
+/// override policies (`Milestone 39A`).
+pub fn run_walkforward_stress_from_spec_file_with_elasticity(
+    cohort_label: &str,
+    spec_path: &Path,
+    include_pair_rotation_override: bool,
+    promotion_overrides: WalkForwardPromotionOverrides,
+    elasticity_overrides: StressElasticityPolicy,
+    m_cum_trials_env: Option<u64>,
+    tol: ParityTolerance,
+) -> Result<(WalkForwardStressReport, Option<u64>)> {
     validate_unsealed_identifier("cohort_label", cohort_label)?;
     validate_unsealed_path("stress_spec_path", spec_path)?;
     tol.validate()?;
@@ -440,6 +412,7 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
 
     let wf = &spec.walkforward;
     let effective_policy = promotion_overrides.resolve(wf.promotion_policy)?;
+    let effective_elasticity = elasticity_overrides.resolve(spec.elasticity_policy)?;
     let spec_dir = spec_path.parent();
 
     struct PreloadedStressWindow {
@@ -750,7 +723,10 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
     let all_scenarios_conservation_passed = scenario_reports
         .iter()
         .all(|s| s.walkforward.all_conservation_passed);
-    let survived_all_scenarios = scenario_reports.iter().all(|s| s.scenario_survived);
+    let sensitivity_audit =
+        compute_stress_sensitivity_audit(&scenario_reports, effective_elasticity)?;
+    let survived_all_scenarios = scenario_reports.iter().all(|s| s.scenario_survived)
+        && sensitivity_audit.elasticity_gate_failures.is_empty();
     let worst_scenario_label = scenario_reports[worst_idx].scenario.label.trim().to_owned();
     ensure!(
         worst_eq.is_finite() && worst_dd.is_finite(),
@@ -769,6 +745,7 @@ pub fn run_walkforward_stress_from_spec_file_with_options(
             worst_scenario_label,
             worst_target_cum_equity_usd: worst_eq,
             worst_target_stitched_drawdown_usd: worst_dd,
+            sensitivity_audit: Some(sensitivity_audit),
             scenarios: scenario_reports,
         },
         max_min_m_cum_trials,

@@ -281,6 +281,7 @@ fn m35_a_verify_risk_caps_cli_dossier_binding_dry_run_preview_and_adversarial_gu
     let spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: Some(2),
+        elasticity_policy: None,
         target_arm: None,
         walkforward: WalkForwardSpec {
             evaluator_sha256: None,

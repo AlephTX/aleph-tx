@@ -226,6 +226,7 @@ fn m31_r2_p1_3_p1_4_and_p2_1_stress_baseline_pbo_override_and_worst_scenario_gua
     let stressed_first_no_target = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: wf_spec.clone(),
         target_arm: None,
         scenarios: vec![WalkForwardStressScenario {
@@ -242,6 +243,7 @@ fn m31_r2_p1_3_p1_4_and_p2_1_stress_baseline_pbo_override_and_worst_scenario_gua
     let stressed_first_explicit = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: wf_spec,
         target_arm: Some("baseline_fifo".into()),
         scenarios: vec![WalkForwardStressScenario {

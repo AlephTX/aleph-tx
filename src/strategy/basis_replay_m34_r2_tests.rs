@@ -256,6 +256,7 @@ fn m34_r2_p1_2_and_p2_1_untested_risk_cap_drain_overlap_and_patch_identifier_gua
     let spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: Some(2),
+        elasticity_policy: None,
         target_arm: None,
         walkforward: WalkForwardSpec {
             evaluator_sha256: None,

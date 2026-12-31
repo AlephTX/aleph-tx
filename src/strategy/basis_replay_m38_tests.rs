@@ -366,6 +366,7 @@ fn m38_b_multi_cohort_promotion_ledger_cli_overlaps_trials_chain_and_forgery_gua
         let spec = WalkForwardStressSpec {
             evaluator_sha256: None,
             min_m_cum_trials: Some(trials),
+            elasticity_policy: None,
             target_arm: Some("baseline_fifo".to_owned()),
             walkforward: WalkForwardSpec {
                 evaluator_sha256: None,

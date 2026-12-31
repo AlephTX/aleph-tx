@@ -334,6 +334,7 @@ fn m37_r2_p1_1_and_p1_2_watered_stress_dropped_windows_and_forged_resigned_invar
     let mk_spec = |win_count: usize, harsh_fee_bps: f64| WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: Some(5),
+        elasticity_policy: None,
         target_arm: Some("baseline_fifo".to_owned()),
         walkforward: WalkForwardSpec {
             evaluator_sha256: None,

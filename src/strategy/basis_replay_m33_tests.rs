@@ -422,6 +422,7 @@ fn m33_b_standalone_verify_dossier_cli_provenance_tamper_and_symlink_guards() {
     let retain_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: Some(10),
+        elasticity_policy: None,
         walkforward: WalkForwardSpec {
             evaluator_sha256: None,
             min_m_cum_trials: None,
@@ -567,6 +568,13 @@ fn m33_b_standalone_verify_dossier_cli_provenance_tamper_and_symlink_guards() {
     dropped_sc.stress_report.worst_scenario_label = sc0.scenario.label.clone();
     dropped_sc.stress_report.worst_target_cum_equity_usd = sc0.target_cum_equity_usd;
     dropped_sc.stress_report.worst_target_stitched_drawdown_usd = sc0.target_stitched_drawdown_usd;
+    dropped_sc.stress_report.sensitivity_audit = Some(
+        crate::strategy::basis_replay::elasticity::compute_stress_sensitivity_audit(
+            &dropped_sc.stress_report.scenarios,
+            Default::default(),
+        )
+        .unwrap(),
+    );
     dropped_sc.dossier_sha256 = compute_canonical_dossier_sha256(&dropped_sc).unwrap();
     verify_dossier_digest(&dropped_sc)
         .expect("self-consistent 1-scenario dossier verifies standalone");

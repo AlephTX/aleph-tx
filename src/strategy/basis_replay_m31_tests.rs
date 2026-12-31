@@ -528,6 +528,7 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
     let pass_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: base_wf_spec.clone(),
         target_arm: None,
         scenarios: vec![
@@ -602,6 +603,7 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
     let kill_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: base_wf_spec.clone(),
         target_arm: Some(report.evaluated_target_arm.clone()),
         scenarios: vec![
@@ -665,6 +667,7 @@ fn m31_b_attack5_walkforward_stress_cli_in_memory_survival_and_fail_closed_guard
     let missing_arm_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: base_wf_spec,
         target_arm: Some("nonexistent_arm".into()),
         scenarios: vec![WalkForwardStressScenario::default()],

@@ -16,7 +16,7 @@ use super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_pat
 use super::promotion::{PromotionVerdict, WalkForwardPromotionOverrides};
 use super::stress::{
     WalkForwardStressReport, WalkForwardStressSpec,
-    run_walkforward_stress_from_spec_file_with_options,
+    run_walkforward_stress_from_spec_file_with_elasticity,
 };
 use super::walkforward::{WalkForwardCalibrationMode, load_manifest_and_configs};
 use super::*;
@@ -318,6 +318,11 @@ fn evaluate_joint_verdict(
             "attack5_stress_survival_failed({})",
             stress_report.worst_scenario_label
         ));
+        if let Some(sens) = &stress_report.sensitivity_audit {
+            for r in &sens.elasticity_gate_failures {
+                elim_reasons.push(format!("attack5_elasticity:{r}"));
+            }
+        }
     }
     if target_promo.verdict == PromotionVerdict::Hold {
         for r in &target_promo.hold_reasons {
@@ -534,7 +539,29 @@ pub fn run_promotion_dossier_from_stress_spec_file(
     cohort_label: &str,
     spec_path: &Path,
     include_pair_rotation_override: bool,
+    promotion_overrides: WalkForwardPromotionOverrides,
+    m_cum_trials_env: Option<u64>,
+    tol: ParityTolerance,
+) -> Result<(WalkForwardPromotionDossier, Option<u64>)> {
+    run_promotion_dossier_from_stress_spec_file_with_elasticity(
+        cohort_label,
+        spec_path,
+        include_pair_rotation_override,
+        promotion_overrides,
+        super::elasticity::StressElasticityPolicy::default(),
+        m_cum_trials_env,
+        tol,
+    )
+}
+
+/// Execute a unified offline promotion dossier with explicit promotion and stress-elasticity
+/// override policies (`Milestone 39A`).
+pub fn run_promotion_dossier_from_stress_spec_file_with_elasticity(
+    cohort_label: &str,
+    spec_path: &Path,
+    include_pair_rotation_override: bool,
     mut promotion_overrides: WalkForwardPromotionOverrides,
+    elasticity_overrides: super::elasticity::StressElasticityPolicy,
     m_cum_trials_env: Option<u64>,
     tol: ParityTolerance,
 ) -> Result<(WalkForwardPromotionDossier, Option<u64>)> {
@@ -563,11 +590,12 @@ pub fn run_promotion_dossier_from_stress_spec_file(
 
     // Promotion dossier ALWAYS evaluates baseline DSR/Bootstrap (+ optional PBO) promotion audit.
     promotion_overrides.evaluate_promotion = true;
-    let (stress_report, max_min_trials) = run_walkforward_stress_from_spec_file_with_options(
+    let (stress_report, max_min_trials) = run_walkforward_stress_from_spec_file_with_elasticity(
         cohort_label,
         spec_path,
         include_pair_rotation_override,
         promotion_overrides,
+        elasticity_overrides,
         m_cum_trials_env,
         tol,
     )?;

@@ -5136,6 +5136,9 @@ pub mod regime;
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
 
+#[path = "basis_replay_elasticity.rs"]
+pub mod elasticity;
+
 #[path = "basis_replay_stress.rs"]
 pub mod stress;
 pub use stress::run_portfolio_stress_cli_args;
@@ -5163,6 +5166,10 @@ pub use bundle_audit::run_portfolio_audit_bundle_cli_args;
 #[path = "basis_replay_ledger.rs"]
 pub mod ledger;
 pub use ledger::run_portfolio_audit_ledger_cli_args;
+
+#[path = "basis_replay_packet.rs"]
+pub mod packet;
+pub use packet::run_portfolio_verify_packet_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

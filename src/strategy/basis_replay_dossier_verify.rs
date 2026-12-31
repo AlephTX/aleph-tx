@@ -6,6 +6,10 @@
 use super::super::ablation::guard::{validate_unsealed_identifier, validate_unsealed_path};
 use super::super::concentration::concentration_audits_match;
 use super::super::efficiency::efficiency_audits_match;
+use super::super::elasticity::{
+    StressElasticityPolicy, compute_stress_sensitivity_audit, stress_sensitivity_audits_match,
+    verify_elasticity_policy_matches_or_tightens,
+};
 use super::super::fdr::multiple_testing_audits_match;
 use super::super::promotion::{
     WalkForwardPromotionAudit, WalkForwardPromotionPolicy, evaluate_walkforward_promotion,
@@ -267,7 +271,20 @@ fn verify_stress_report_semantics(dossier: &WalkForwardPromotionDossier) -> Resu
         .scenarios
         .iter()
         .all(|s| s.walkforward.all_conservation_passed);
-    let survived_all = sr.scenarios.iter().all(|s| s.scenario_survived);
+    let elasticity_failures_empty = match &sr.sensitivity_audit {
+        None => true,
+        Some(stored_sens) => {
+            let recomputed_sens =
+                compute_stress_sensitivity_audit(&sr.scenarios, stored_sens.policy)?;
+            ensure!(
+                stress_sensitivity_audits_match(stored_sens, &recomputed_sens),
+                "stress_report sensitivity_audit is inconsistent with scenarios"
+            );
+            recomputed_sens.elasticity_gate_failures.is_empty()
+        }
+    };
+    let survived_all =
+        sr.scenarios.iter().all(|s| s.scenario_survived) && elasticity_failures_empty;
     let worst_label = sr.scenarios[worst_idx].scenario.label.trim();
     ensure!(
         sr.all_scenarios_parity_passed == all_parity
@@ -584,5 +601,11 @@ pub(super) fn verify_dossier_matches_stress_spec(
         })?;
         verify_policy_matches_or_tightens_spec(&promo.policy, &expected_base_pol)?;
     }
+    let spec_elast = spec.elasticity_policy.unwrap_or_default();
+    let dossier_elast = sr
+        .sensitivity_audit
+        .as_ref()
+        .map_or_else(StressElasticityPolicy::default, |s| s.policy);
+    verify_elasticity_policy_matches_or_tightens(&dossier_elast, &spec_elast)?;
     Ok(())
 }

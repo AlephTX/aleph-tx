@@ -4,8 +4,8 @@ use aleph_tx::strategy::basis_replay::{
     run_portfolio_calibrate_risk_cli_args, run_portfolio_compare_dossiers_cli_args,
     run_portfolio_dossier_cli_args, run_portfolio_export_risk_caps_cli_args,
     run_portfolio_replay_cli_args, run_portfolio_stress_cli_args,
-    run_portfolio_verify_dossier_cli_args, run_portfolio_verify_risk_caps_cli_args,
-    run_portfolio_walkforward_cli_args,
+    run_portfolio_verify_dossier_cli_args, run_portfolio_verify_packet_cli_args,
+    run_portfolio_verify_risk_caps_cli_args, run_portfolio_walkforward_cli_args,
 };
 use anyhow::Result;
 
@@ -25,6 +25,7 @@ pub(super) fn handles(command: &str) -> bool {
             | "basis-portfolio-verify-risk-caps"
             | "basis-portfolio-audit-bundle"
             | "basis-portfolio-audit-ledger"
+            | "basis-portfolio-verify-packet"
     )
 }
 
@@ -43,6 +44,7 @@ pub(super) fn run(command: &str, rest: &[String]) -> Result<serde_json::Value> {
         "basis-portfolio-verify-risk-caps" => run_portfolio_verify_risk_caps_cli_args(rest),
         "basis-portfolio-audit-bundle" => run_portfolio_audit_bundle_cli_args(rest),
         "basis-portfolio-audit-ledger" => run_portfolio_audit_ledger_cli_args(rest),
+        "basis-portfolio-verify-packet" => run_portfolio_verify_packet_cli_args(rest),
         other => anyhow::bail!("unknown basis CLI command '{other}'"),
     }
 }

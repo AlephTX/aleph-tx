@@ -176,6 +176,7 @@ fn m32_a_promotion_dossier_sha256_provenance_tamper_detection_and_joint_verdicts
     let hold_spec = WalkForwardStressSpec {
         evaluator_sha256: Some("b".repeat(64)),
         min_m_cum_trials: Some(500),
+        elasticity_policy: None,
         walkforward: base_wf.clone(),
         target_arm: None,
         scenarios: vec![
@@ -312,6 +313,7 @@ fn m32_a_promotion_dossier_sha256_provenance_tamper_detection_and_joint_verdicts
     let elim_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: Some(10),
+        elasticity_policy: None,
         walkforward: base_wf.clone(),
         target_arm: Some(dossier.evaluated_target_arm.clone()),
         scenarios: vec![
@@ -379,6 +381,7 @@ fn m32_a_promotion_dossier_sha256_provenance_tamper_detection_and_joint_verdicts
     let retain_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: retain_wf,
         target_arm: Some("baseline_fifo".into()),
         scenarios: vec![
@@ -415,6 +418,7 @@ fn m32_a_promotion_dossier_sha256_provenance_tamper_detection_and_joint_verdicts
     let stressed_base_spec = WalkForwardStressSpec {
         evaluator_sha256: None,
         min_m_cum_trials: None,
+        elasticity_policy: None,
         walkforward: base_wf.clone(),
         target_arm: Some("baseline_fifo".into()),
         scenarios: vec![WalkForwardStressScenario {

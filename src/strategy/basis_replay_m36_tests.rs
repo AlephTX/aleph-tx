@@ -434,6 +434,7 @@ fn m36_b_atomic_promotion_bundle_audit_cli_trials_floor_preview_and_adversarial_
         evaluator_sha256: None,
         target_arm: None,
         min_m_cum_trials: Some(25),
+        elasticity_policy: None,
         walkforward: WalkForwardSpec {
             evaluator_sha256: None,
             calibration_mode: WalkForwardCalibrationMode::WarmupSelf,
