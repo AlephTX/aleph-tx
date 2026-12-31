@@ -105,14 +105,14 @@ impl WalkForwardPromotionPolicy {
             "promotion_policy.max_window_drawdown_usd must be finite and >= 0"
         );
         ensure!(
-            self.min_dsr_prob.is_finite() && self.min_dsr_prob > 0.0 && self.min_dsr_prob < 1.0,
-            "promotion_policy.min_dsr_prob must be finite and in (0, 1)"
+            self.min_dsr_prob.is_finite() && self.min_dsr_prob >= 0.5 && self.min_dsr_prob < 1.0,
+            "promotion_policy.min_dsr_prob must be finite and in [0.5, 1)"
         );
         ensure!(
             self.min_prob_beat_baseline.is_finite()
-                && self.min_prob_beat_baseline > 0.0
+                && self.min_prob_beat_baseline >= 0.5
                 && self.min_prob_beat_baseline < 1.0,
-            "promotion_policy.min_prob_beat_baseline must be finite and in (0, 1)"
+            "promotion_policy.min_prob_beat_baseline must be finite and in [0.5, 1)"
         );
         ensure!(
             (MIN_BOOTSTRAP_SAMPLES..=MAX_BOOTSTRAP_SAMPLES).contains(&self.bootstrap_samples),
@@ -445,6 +445,120 @@ fn collect_elimination_reasons(
     reasons
 }
 
+fn finite_close(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9_f64.max(1e-9 * b.abs())
+}
+
+fn opt_finite_close(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => finite_close(x, y),
+        _ => false,
+    }
+}
+
+fn verify_report_aggregates(report: &WalkForwardReport) -> Result<Vec<WalkForwardArmAggregate>> {
+    ensure!(
+        !report.windows.is_empty() && !report.arms.is_empty(),
+        "promotion audit requires at least one walk-forward window and arm"
+    );
+    ensure!(
+        report.window_count == report.windows.len(),
+        "report.window_count ({}) does not match windows.len() ({})",
+        report.window_count,
+        report.windows.len()
+    );
+    for w in &report.windows {
+        let w_parity = w.ablation.arms.iter().all(|a| a.parity.parity_passed);
+        let w_cons = w
+            .ablation
+            .arms
+            .iter()
+            .all(|a| a.parity.rotation_conservation_ok);
+        ensure!(
+            w.ablation.all_parity_passed == w_parity
+                && w.ablation.all_conservation_passed == w_cons,
+            "window '{}' top-level parity/conservation summary inconsistent with arms",
+            w.window_label
+        );
+    }
+    let verified = super::walkforward::aggregate_arms_across_windows(&report.windows)?;
+    ensure!(
+        report.arms.len() == verified.len(),
+        "report.arms.len() ({}) does not match verified arm count ({})",
+        report.arms.len(),
+        verified.len()
+    );
+    let top_parity = verified.iter().all(|a| a.all_windows_parity_passed);
+    let top_cons = verified.iter().all(|a| a.all_windows_conservation_passed);
+    ensure!(
+        report.all_parity_passed == top_parity && report.all_conservation_passed == top_cons,
+        "report top-level parity/conservation summary inconsistent with windows"
+    );
+    for (rep, ver) in report.arms.iter().zip(verified.iter()) {
+        let integers_and_flags_match = rep.name == ver.name
+            && rep.window_count == ver.window_count
+            && rep.positive_equity_windows == ver.positive_equity_windows
+            && rep.total_entries_filled == ver.total_entries_filled
+            && rep.total_exits_filled == ver.total_exits_filled
+            && rep.total_delayed_order_misses == ver.total_delayed_order_misses
+            && rep.total_single_leg_orphans == ver.total_single_leg_orphans
+            && rep.total_orphan_unwind_fills == ver.total_orphan_unwind_fills
+            && rep.total_venue_cap_blocked_entries == ver.total_venue_cap_blocked_entries
+            && rep.total_portfolio_downsized_entries == ver.total_portfolio_downsized_entries
+            && rep.total_rotations == ver.total_rotations
+            && rep.total_challengers_filled == ver.total_challengers_filled
+            && rep.total_priority_windows_expired == ver.total_priority_windows_expired
+            && rep.all_windows_parity_passed == ver.all_windows_parity_passed
+            && rep.all_windows_conservation_passed == ver.all_windows_conservation_passed;
+        let floats_match = finite_close(
+            rep.cumulative_realized_pnl_usd,
+            ver.cumulative_realized_pnl_usd,
+        ) && finite_close(rep.cumulative_fees_usd, ver.cumulative_fees_usd)
+            && finite_close(rep.cumulative_net_cash_usd, ver.cumulative_net_cash_usd)
+            && finite_close(
+                rep.cumulative_net_cash_with_funding_usd,
+                ver.cumulative_net_cash_with_funding_usd,
+            )
+            && finite_close(
+                rep.cumulative_terminal_equity_usd,
+                ver.cumulative_terminal_equity_usd,
+            )
+            && finite_close(
+                rep.delta_cumulative_equity_vs_baseline_usd,
+                ver.delta_cumulative_equity_vs_baseline_usd,
+            )
+            && finite_close(
+                rep.cumulative_traded_notional_usd,
+                ver.cumulative_traded_notional_usd,
+            )
+            && opt_finite_close(
+                rep.aggregate_breakeven_extra_bps,
+                ver.aggregate_breakeven_extra_bps,
+            )
+            && finite_close(
+                rep.peak_portfolio_gross_notional_usd,
+                ver.peak_portfolio_gross_notional_usd,
+            )
+            && finite_close(rep.worst_window_drawdown_usd, ver.worst_window_drawdown_usd)
+            && finite_close(
+                rep.stitched_close_max_drawdown_usd,
+                ver.stitched_close_max_drawdown_usd,
+            )
+            && finite_close(rep.mean_window_equity_usd, ver.mean_window_equity_usd)
+            && opt_finite_close(rep.std_window_equity_usd, ver.std_window_equity_usd)
+            && opt_finite_close(rep.t_stat_window_equity, ver.t_stat_window_equity)
+            && finite_close(rep.worst_window_equity_usd, ver.worst_window_equity_usd)
+            && finite_close(rep.best_window_equity_usd, ver.best_window_equity_usd);
+        ensure!(
+            integers_and_flags_match && floats_match,
+            "report.arms['{}'] aggregate summary is inconsistent with report.windows",
+            ver.name
+        );
+    }
+    Ok(verified)
+}
+
 /// Evaluate multiple-testing DSR, deterministic paired circular block-bootstrap confidence intervals,
 /// and three-tier (`RETAIN`/`HOLD`/`ELIMINATE`) promotion verdicts across all arms of a
 /// [`WalkForwardReport`].
@@ -458,42 +572,9 @@ pub fn evaluate_walkforward_promotion(
         m_cum_trials.is_none_or(|m| m >= 1),
         "m_cum_trials must be >= 1 when provided"
     );
-    ensure!(
-        !report.windows.is_empty() && !report.arms.is_empty(),
-        "promotion audit requires at least one walk-forward window and arm"
-    );
+    let verified_arms = verify_report_aggregates(report)?;
     let k = report.windows.len();
-    let arm_count = report.arms.len();
-    ensure!(
-        report.window_count == k,
-        "report.window_count ({}) does not match windows.len() ({k})",
-        report.window_count
-    );
-    for arm in &report.arms {
-        ensure!(
-            arm.window_count == k,
-            "arm '{}' window_count ({}) does not match windows.len() ({k})",
-            arm.name,
-            arm.window_count
-        );
-    }
-    for w in &report.windows {
-        ensure!(
-            w.ablation.arms.len() == arm_count,
-            "window '{}' arm count ({}) does not match aggregate arm count ({arm_count})",
-            w.window_label,
-            w.ablation.arms.len()
-        );
-        for (a_idx, arm) in w.ablation.arms.iter().enumerate() {
-            ensure!(
-                arm.name == report.arms[a_idx].name,
-                "window '{}' arm[{a_idx}] name '{}' != aggregate arm '{}'",
-                w.window_label,
-                arm.name,
-                report.arms[a_idx].name
-            );
-        }
-    }
+    let arm_count = verified_arms.len();
 
     let mut per_arm_equities: Vec<Vec<f64>> = vec![Vec::with_capacity(k); arm_count];
     for w in &report.windows {
@@ -507,29 +588,6 @@ pub fn evaluate_walkforward_promotion(
             );
             per_arm_equities[a_idx].push(eq);
         }
-    }
-
-    for (a_idx, arm) in report.arms.iter().enumerate() {
-        let windows_parity_ok = report
-            .windows
-            .iter()
-            .all(|w| w.ablation.arms[a_idx].parity.parity_passed);
-        let windows_cons_ok = report
-            .windows
-            .iter()
-            .all(|w| w.ablation.arms[a_idx].parity.rotation_conservation_ok);
-        ensure!(
-            arm.all_windows_parity_passed == windows_parity_ok,
-            "arm '{}' all_windows_parity_passed ({}) inconsistent with windows ({windows_parity_ok})",
-            arm.name,
-            arm.all_windows_parity_passed
-        );
-        ensure!(
-            arm.all_windows_conservation_passed == windows_cons_ok,
-            "arm '{}' all_windows_conservation_passed ({}) inconsistent with windows ({windows_cons_ok})",
-            arm.name,
-            arm.all_windows_conservation_passed
-        );
     }
 
     let series_stats: Vec<Option<WindowSeriesStats>> = per_arm_equities
@@ -548,8 +606,9 @@ pub fn evaluate_walkforward_promotion(
     } else {
         None
     };
-    let baseline_integrity_ok =
-        report.arms[0].all_windows_parity_passed && report.arms[0].all_windows_conservation_passed;
+    let baseline_integrity_ok = verified_arms[0].all_windows_parity_passed
+        && verified_arms[0].all_windows_conservation_passed;
+    let baseline_cum_eq = verified_arms[0].cumulative_terminal_equity_usd;
 
     // Deterministic paired circular block bootstrap across windows (identical draw indices per arm).
     let effective_block_len = policy.bootstrap_block_len.clamp(1, k);
@@ -563,7 +622,7 @@ pub fn evaluate_walkforward_promotion(
     for _ in 0..b_draws {
         draw_indices.clear();
         while draw_indices.len() < k {
-            let start = (rng.next_u64() as usize) % k;
+            let start = (rng.next_u64() % (k as u64)) as usize;
             for offset in 0..effective_block_len {
                 if draw_indices.len() == k {
                     break;
@@ -575,12 +634,21 @@ pub fn evaluate_walkforward_promotion(
             .iter()
             .map(|&idx| per_arm_equities[0][idx])
             .sum();
+        ensure!(
+            base_sum.is_finite(),
+            "non-finite bootstrap baseline cumulative equity sum"
+        );
         for a_idx in 0..arm_count {
             let arm_sum: f64 = draw_indices
                 .iter()
                 .map(|&idx| per_arm_equities[a_idx][idx])
                 .sum();
             let delta = arm_sum - base_sum;
+            ensure!(
+                arm_sum.is_finite() && delta.is_finite(),
+                "non-finite bootstrap equity sum/delta on arm '{}'",
+                verified_arms[a_idx].name
+            );
             boot_cum[a_idx].push(arm_sum);
             boot_delta[a_idx].push(delta);
             if a_idx > 0 && delta > 0.0 {
@@ -592,13 +660,21 @@ pub fn evaluate_walkforward_promotion(
     let mut arm_audits = Vec::with_capacity(arm_count);
     let mut best_retained: Option<(usize, f64, f64)> = None;
 
-    for (a_idx, arm) in report.arms.iter().enumerate() {
+    for (a_idx, arm) in verified_arms.iter().enumerate() {
         boot_cum[a_idx].sort_by(f64::total_cmp);
         boot_delta[a_idx].sort_by(f64::total_cmp);
         let cum_eq_ci90_low_usd = quantile_sorted(&boot_cum[a_idx], 0.05);
         let cum_eq_ci90_high_usd = quantile_sorted(&boot_cum[a_idx], 0.95);
         let delta_eq_ci90_low_usd = quantile_sorted(&boot_delta[a_idx], 0.05);
         let delta_eq_ci90_high_usd = quantile_sorted(&boot_delta[a_idx], 0.95);
+        ensure!(
+            cum_eq_ci90_low_usd.is_finite()
+                && cum_eq_ci90_high_usd.is_finite()
+                && delta_eq_ci90_low_usd.is_finite()
+                && delta_eq_ci90_high_usd.is_finite(),
+            "non-finite bootstrap CI90 quantile on arm '{}'",
+            arm.name
+        );
         let prob_beat_baseline =
             (a_idx > 0).then(|| (beat_counts[a_idx] as f64) / (b_draws as f64));
         let observed_window_sharpe = series_stats[a_idx].as_ref().map(|s| s.observed_sharpe);
@@ -619,13 +695,19 @@ pub fn evaluate_walkforward_promotion(
             if dsr_prob.is_none_or(|p| !p.is_finite() || p < policy.min_dsr_prob) {
                 hold_reasons.push("dsr_below_threshold".to_owned());
             }
-            if a_idx > 0 && !baseline_integrity_ok {
-                hold_reasons.push("baseline_parity_or_conservation_failed".to_owned());
-            } else if a_idx > 0
-                && prob_beat_baseline
-                    .is_none_or(|p| !p.is_finite() || p < policy.min_prob_beat_baseline)
-            {
-                hold_reasons.push("prob_beat_baseline_below_threshold".to_owned());
+            if a_idx > 0 {
+                if !baseline_integrity_ok {
+                    hold_reasons.push("baseline_parity_or_conservation_failed".to_owned());
+                } else {
+                    if arm.cumulative_terminal_equity_usd <= baseline_cum_eq {
+                        hold_reasons.push("non_positive_uplift_vs_baseline".to_owned());
+                    }
+                    if prob_beat_baseline
+                        .is_none_or(|p| !p.is_finite() || p < policy.min_prob_beat_baseline)
+                    {
+                        hold_reasons.push("prob_beat_baseline_below_threshold".to_owned());
+                    }
+                }
             }
         }
 

@@ -573,3 +573,137 @@ fn m30_b_cli_evaluate_promotion_markdown_mcum_propagation_and_backcompat() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m30_r2_tampered_aggregates_negative_uplift_overflow_and_policy_floors() {
+    let policy = WalkForwardPromotionPolicy {
+        min_windows: 5,
+        min_breakeven_extra_bps: 0.25,
+        max_stitched_drawdown_usd: 20.0,
+        max_window_drawdown_usd: 10.0,
+        max_total_orphans: 0,
+        min_dsr_prob: 0.95,
+        min_prob_beat_baseline: 0.50,
+        bootstrap_samples: 1_000,
+        bootstrap_block_len: 1,
+        bootstrap_seed: 42,
+        historical_trial_sr_std: None,
+    };
+
+    // [P1-2] Policy probability thresholds < 0.50 must fail closed.
+    let mut sub_half = policy;
+    sub_half.min_dsr_prob = 0.49;
+    assert!(sub_half.validate().is_err());
+    sub_half.min_dsr_prob = 0.95;
+    sub_half.min_prob_beat_baseline = 0.49;
+    assert!(sub_half.validate().is_err());
+
+    // [P1-1] Forged report.arms or top-level parity/conservation summaries MUST fail closed.
+    let base_eqs = [1.0, 1.5, 0.8, 1.4, 1.2, 1.6, 1.1];
+    let strong_eqs = [4.8, 5.4, 4.5, 5.2, 5.0, 5.6, 4.9];
+    let windows: Vec<WalkForwardWindowReport> = (0..7)
+        .map(|i| {
+            mk_dummy_window_report(
+                &format!("W{}", 34 + i),
+                &[
+                    ("baseline", base_eqs[i], 10_000.0, 0.5, 0, true),
+                    ("candidate", strong_eqs[i], 10_000.0, 0.4, 0, true),
+                ],
+            )
+        })
+        .collect();
+    let clean = build_synthetic_wf(windows);
+    assert!(evaluate_walkforward_promotion(&clean, Some(10), &policy).is_ok());
+
+    // Tamper 1: window[2] has 2 orphans & 100 USD drawdown while report.arms[1] hides them.
+    let mut forged_risk = clean.clone();
+    forged_risk.windows[2].ablation.arms[1]
+        .same_kernel
+        .total_single_leg_orphans = 2;
+    forged_risk.windows[2].ablation.arms[1]
+        .same_kernel
+        .max_portfolio_drawdown_usd = 100.0;
+    assert!(
+        evaluate_walkforward_promotion(&forged_risk, Some(10), &policy).is_err(),
+        "stale/forged report.arms hiding window orphans & drawdown must fail closed"
+    );
+
+    // Tamper 2: negative window equities masked by forged positive cumulative equity in report.arms.
+    let mut forged_eq = clean.clone();
+    for w in &mut forged_eq.windows {
+        w.ablation.arms[1]
+            .same_kernel
+            .portfolio_terminal_net_equity_delta_usd = -5.0;
+    }
+    assert!(
+        evaluate_walkforward_promotion(&forged_eq, Some(10), &policy).is_err(),
+        "forged positive report.arms equity contradicting negative windows must fail closed"
+    );
+
+    // Tamper 3: top-level report.all_parity_passed disagrees with arms.
+    let mut forged_top = clean;
+    forged_top.all_parity_passed = false;
+    assert!(
+        evaluate_walkforward_promotion(&forged_top, Some(10), &policy).is_err(),
+        "inconsistent top-level all_parity_passed must fail closed"
+    );
+
+    // [P1-2] Non-baseline arm with high DSR & P(>Base) >= 0.50 on a left-skewed delta series
+    // (realized cumulative uplift -0.10 < 0, bootstrap P(>Base) = 0.540 >= 0.50) MUST NOT achieve
+    // RETAIN and must fail closed to HOLD solely via `non_positive_uplift_vs_baseline`!
+    let deltas = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, -0.5, -7.1]; // sum = -0.10
+    let cand_trailing = [4.0, 4.2, 3.8, 4.1, 3.9, 4.3, 3.7, 4.0, 3.9, 4.1]; // sum = +40.00
+    let skew_windows: Vec<WalkForwardWindowReport> = (0..10)
+        .map(|i| {
+            let base_i = cand_trailing[i] - deltas[i]; // sum = +40.10
+            mk_dummy_window_report(
+                &format!("W{}", 30 + i),
+                &[
+                    ("baseline", base_i, 10_000.0, 0.4, 0, true),
+                    ("candidate", cand_trailing[i], 10_000.0, 0.4, 0, true),
+                ],
+            )
+        })
+        .collect();
+    let skew_report = build_synthetic_wf(skew_windows);
+    let skew_audit = evaluate_walkforward_promotion(&skew_report, Some(10), &policy).unwrap();
+    assert!(
+        skew_audit.arms[1].prob_beat_baseline.unwrap() >= 0.50,
+        "left-skewed fixture should have P(>Base) >= 0.50, got {:?}",
+        skew_audit.arms[1].prob_beat_baseline
+    );
+    assert!(skew_audit.arms[1].dsr_prob.unwrap() >= policy.min_dsr_prob);
+    assert_eq!(skew_audit.arms[1].verdict, PromotionVerdict::Hold);
+    assert_eq!(
+        skew_audit.arms[1].hold_reasons,
+        vec!["non_positive_uplift_vs_baseline".to_owned()],
+        "candidate trailing baseline on realized cumulative equity must HOLD via uplift gate"
+    );
+
+    // [P1-2] Finite window sum (5e307 + 4.0 < f64::MAX) that overflows to +inf/NaN under bootstrap
+    // resampling (picking 5e307 >= 4 times) MUST fail closed inside the bootstrap loop!
+    let huge_windows: Vec<WalkForwardWindowReport> = (0..5)
+        .map(|i| {
+            let eq = if i == 0 { 5e307 } else { 1.0 };
+            mk_dummy_window_report(
+                &format!("W{}", 34 + i),
+                &[
+                    ("baseline", eq, 10_000.0, 0.1, 0, true),
+                    ("candidate", eq, 10_000.0, 0.1, 0, true),
+                ],
+            )
+        })
+        .collect();
+    let huge_report = build_synthetic_wf(huge_windows);
+    assert!(
+        huge_report.arms[0]
+            .cumulative_terminal_equity_usd
+            .is_finite()
+    );
+    let overflow_err = evaluate_walkforward_promotion(&huge_report, Some(10), &policy)
+        .expect_err("bootstrap sum overflow to +inf/NaN must fail closed");
+    assert!(
+        overflow_err.to_string().contains("non-finite bootstrap"),
+        "expected bootstrap overflow error, got: {overflow_err}"
+    );
+}
