@@ -1,6 +1,8 @@
 //! Cross-venue replay, market discovery, and explicit Arcus REST operations.
 #[path = "cross_venue/arcus_cli.rs"]
 mod arcus_cli;
+#[path = "cross_venue/basis_cli.rs"]
+mod basis_cli;
 #[path = "cross_venue/dst_cli.rs"]
 mod dst_cli;
 #[path = "cross_venue/funding_cli.rs"]
@@ -9,9 +11,7 @@ use aleph_tx::{
     capture::{CaptureConfig, compile_with_options as compile_capture},
     exchanges::{arcus, bulk, hyperliquid, variational},
     hedging::{HedgeAction, HedgeMachine, HedgePlan, OrderUpdate},
-    strategy::basis_replay::{
-        run_basis_benchmark, run_basis_replay_cli_args, run_portfolio_replay_cli_args,
-    },
+    strategy::basis_replay::run_basis_benchmark,
     strategy::cross_venue::{
         PlanKind, PlanRejection, PlannerConfig, TradePlan, VenueSnapshot, evaluate_pair,
     },
@@ -352,11 +352,8 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        [command, rest @ ..] if command == "basis-replay" => {
-            print(&run_basis_replay_cli_args(rest)?)
-        }
-        [command, rest @ ..] if command == "basis-portfolio-replay" => {
-            print(&run_portfolio_replay_cli_args(rest)?)
+        [command, rest @ ..] if basis_cli::handles(command) => {
+            print(&basis_cli::run(command, rest)?)
         }
         [command, venue, tier, asset_class] if command == "capability-check" => {
             print(&registry.resolve_execution_capability(venue, tier, asset_class)?)
@@ -574,7 +571,7 @@ async fn main() -> Result<()> {
             }
         },
         _ => anyhow::bail!(
-            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | dst-sim (--seed SEED | --seeds START..=END [--threads N]) [--steps N] | router-fault-bench | glft-bench | pipeline-bench | basis-bench | track02-parity | pipeline-replay CONFIG TAPE | basis-replay [--legacy-replay] CONFIG TAPE | basis-portfolio-replay [--legacy-replay] MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-observe VENUE POLICY SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
+            "Usage: cross_venue venues | capabilities | capability-check VENUE TIER ASSET_CLASS | dst-sim (--seed SEED | --seeds START..=END [--threads N]) [--steps N] | router-fault-bench | glft-bench | pipeline-bench | basis-bench | track02-parity | pipeline-replay CONFIG TAPE | basis-replay [--legacy-replay] CONFIG TAPE | basis-portfolio-replay [--legacy-replay] MANIFEST | basis-portfolio-ablation --cohort LABEL [--markdown-out PATH] [--json-out PATH] [--strict-parity] [--include-pair-rotation] MANIFEST | multiday-carry FILE | multiday-carry-portfolio FILE | portfolio-risk FILE | basis-portfolio-caps CONFIG_JSON | hedge-journal-audit JOURNAL [EVIDENCE] | hedge-fee-view JOURNAL EVIDENCE TELEMETRY CLOID | hedge-fee-coverage JOURNAL EVIDENCE TELEMETRY | replay FILE | hedge-replay FILE | perp-replay FILE | matched-settlement FILE | maker-first-preflight CONFIG | maker-first-replay CONFIG TAPE | perp-compile CONFIG INPUT OUTPUT [LIGHTER_PROOF HYPERLIQUID_PROOF] | perp-funding-proof VENUE POLICY FIRST_SLOT_MS LAST_SLOT_MS | perp-funding-observe VENUE POLICY SLOT_MS | perp-funding-audit VENUE PROOF | markets VENUE | bbo VENUE MARKET | arcus <testnet|mainnet> COMMAND"
         ),
     }
 }

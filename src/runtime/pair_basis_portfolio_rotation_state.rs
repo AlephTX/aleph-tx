@@ -1,12 +1,21 @@
 //! Stateful per-portfolio rotation cooldown, challenger priority, passive preemption, and
 //! closed-loop structured attribution tracking (`Milestone 22A + 23B + 24B + 25A`).
 
+use super::super::budget::{slot_effective_imr, uses_per_leg_venue_open};
+use super::super::ranking::estimate_fast_net_entry_edge_bp_with_policy;
+use super::super::{PortfolioTelemetry, SiblingBudgetSnapshot, VirtualSweepOverlay};
+use super::{ChallengerMeta, IncumbentReleaseRef};
+use crate::daily_loss::{DailyLossGuard, utc_day_from_ms};
+use crate::runtime::pair_basis_portfolio::{PortfolioLoopPolicy, PortfolioRiskCaps};
 use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_rotation::{
     ChallengerCaptureFill, PendingChallengerCapture, RotationAttributionAccumulator,
-    RotationAttributionSummary, RotationDecision, RotationEvent,
+    RotationAttributionSummary, RotationDecision, RotationEvent, RotationPlan,
 };
-use crate::strategy::pair_basis::{PairBasisCoordinator, PairStepOutcome};
+use crate::strategy::pair_basis::{
+    EntryGateDecision, FxQuote, PairBasisCoordinator, PairStepOutcome,
+    effective_equity_after_reserve,
+};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
@@ -15,10 +24,10 @@ use rust_decimal::prelude::ToPrimitive;
 pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRotationState {
     pub(super) last_rotation_ms: Option<u64>,
     reentry_blocked_until_ms: Vec<u64>,
-    pending_challenger: Option<(usize, usize, u64)>,
+    pending_challenger: Option<(Vec<usize>, usize, u64)>,
     pub(super) pending_passive_preempt: Option<(usize, usize)>,
     pending_passive_rotation: Option<(usize, RotationDecision, f64, Decimal, u64, u64)>,
-    active_capture: Option<PendingChallengerCapture>,
+    active_captures: Vec<PendingChallengerCapture>,
     attribution: RotationAttributionAccumulator,
 }
 
@@ -166,9 +175,268 @@ impl PortfolioRotationState {
             pending_challenger: None,
             pending_passive_preempt: None,
             pending_passive_rotation: None,
-            active_capture: None,
+            active_captures: Vec::new(),
             attribution: RotationAttributionAccumulator::default(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_live_challenger_gate<P: VenuePort, H: VenuePort>(
+        &self,
+        chal_idx: usize,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        virtual_overlay: Option<VirtualSweepOverlay<'_>>,
+        now_ms: u64,
+    ) -> Option<(ChallengerMeta, EntryGateDecision)> {
+        let coord = coords.get(chal_idx)?;
+        if coord.has_open_position()
+            || coord.is_halted()
+            || coord.entry_cooldown_active(now_ms)
+            || self.is_reentry_blocked(chal_idx, now_ms)
+            || slot_retry_after_ms.get(chal_idx).copied().unwrap_or(0) > now_ms
+            || coord
+                .incomplete_cash_or_reserve_entry_block(now_ms, None)
+                .is_some()
+        {
+            return None;
+        }
+        let eff_eq = effective_equity_after_reserve(
+            telemetry.total_equity_usd(),
+            telemetry.portfolio_equity_deduction_usd(coords),
+        );
+        if daily_loss.would_breach(eff_eq, utc_day_from_ms(now_ms)) {
+            return None;
+        }
+        let cfg = coord.config();
+        let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
+        if telemetry.venue_in_cooldown(p_venue, now_ms)
+            || telemetry.venue_in_cooldown(h_venue, now_ms)
+        {
+            return None;
+        }
+        let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let mut siblings =
+            SiblingBudgetSnapshot::capture_with_mode(coords, chal_idx, p_venue, h_venue, per_leg);
+        let mut extra_margin = (0.0_f64, 0.0_f64);
+        if let Some(ov) = virtual_overlay {
+            siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
+            if let Some(vo) = ov.venue_open {
+                siblings.primary_venue_open = (siblings.primary_venue_open
+                    + vo.get(p_venue).copied().unwrap_or(0.0))
+                .max(0.0);
+                siblings.hedge_venue_open =
+                    (siblings.hedge_venue_open + vo.get(h_venue).copied().unwrap_or(0.0)).max(0.0);
+            }
+            if let Some(vm) = ov.venue_margin {
+                extra_margin = (
+                    vm.get(p_venue).copied().unwrap_or(0.0),
+                    vm.get(h_venue).copied().unwrap_or(0.0),
+                );
+            }
+        }
+        let min_entry_usd = cfg
+            .primary
+            .min_order_notional_usd
+            .max(cfg.hedge.min_order_notional_usd);
+        let eff_imr = slot_effective_imr(
+            cfg,
+            caps.max_venue_leverage,
+            policy.flat_ranking_mode,
+            now_ms,
+        );
+        let venue_deductions = telemetry.venue_equity_deductions_for_pair(coords, p_venue, h_venue);
+        let slot_val = coord.slot_valuation();
+        let dec = telemetry.resolve_entry_budget_with_policy_and_deductions(
+            siblings,
+            slot_val,
+            now_ms,
+            cfg.clip_usd,
+            min_entry_usd,
+            (p_venue, h_venue),
+            extra_margin,
+            venue_deductions,
+            caps,
+            policy,
+            Some(eff_imr),
+        );
+        Some((
+            ChallengerMeta {
+                slot_idx: chal_idx,
+                p_venue,
+                h_venue,
+                clip_usd: cfg.clip_usd,
+                min_entry_usd,
+                requested_usd: cfg.clip_usd,
+                min_exec_usd: min_entry_usd,
+                full_net_edge_bp: 0.0,
+                eff_imr,
+                siblings,
+                slot_val,
+                extra_margin,
+                venue_deductions,
+            },
+            dec,
+        ))
+    }
+
+    /// Verify that a previously preempted challenger is still flat, uncooled, budget-admissible,
+    /// and actionable right after an incumbent's resting passive exit settled with a maker fill
+    /// (`Round 8 P1-2`). Prevents vanished challengers from arming `cooldown_ms` or priority.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn is_challenger_actionable_now<P, H, F>(
+        &self,
+        chal_idx: usize,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        virtual_overlay: Option<VirtualSweepOverlay<'_>>,
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) -> bool
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    {
+        let Some((meta, dec)) = self.capture_live_challenger_gate(
+            chal_idx,
+            coords,
+            telemetry,
+            daily_loss,
+            caps,
+            policy,
+            slot_retry_after_ms,
+            virtual_overlay,
+            now_ms,
+        ) else {
+            return false;
+        };
+        let cap_opt = match dec {
+            EntryGateDecision::Allow => Some(meta.clip_usd),
+            EntryGateDecision::AllowCapped(c) => Some(c),
+            EntryGateDecision::Block(_) => return false,
+        };
+        let Some(score) = estimate_fast_net_entry_edge_bp_with_policy(
+            &coords[chal_idx],
+            now_ms,
+            fx_provider,
+            cap_opt.map(|c| c + 1e-6),
+            policy.funding_carry_ranking,
+        ) else {
+            return false;
+        };
+        score.actionable && score.net_edge_bp.is_finite() && score.net_edge_bp > 0.0
+    }
+
+    /// Re-verify before firing leg 2 of a two-incumbent split-release rotation (`Milestone 26A`)
+    /// that the promoted challenger is still flat, uncooled, cap-blocked (or under-funded vs its
+    /// post-leg-2 headroom), and actionable once leg 2's planned tranche is released.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::pair_basis_portfolio) fn is_second_leg_still_needed<P, H, F>(
+        &self,
+        leg_b: RotationDecision,
+        coords: &[PairBasisCoordinator<P, H>],
+        telemetry: &PortfolioTelemetry,
+        daily_loss: &DailyLossGuard,
+        caps: PortfolioRiskCaps,
+        policy: PortfolioLoopPolicy,
+        slot_retry_after_ms: &[u64],
+        virtual_overlay: Option<VirtualSweepOverlay<'_>>,
+        now_ms: u64,
+        fx_provider: &mut F,
+    ) -> bool
+    where
+        P: VenuePort,
+        H: VenuePort,
+        F: FnMut(&str, &str, u64) -> Option<FxQuote>,
+    {
+        let (inc_idx, chal_idx) = (leg_b.incumbent_slot_idx, leg_b.challenger_slot_idx);
+        let Some(inc_coord) = coords.get(inc_idx) else {
+            return false;
+        };
+        if !inc_coord.has_open_position()
+            || inc_coord.is_halted()
+            || inc_coord.has_active_passive_exit()
+        {
+            return false;
+        }
+        let Some((meta_chal, dec)) = self.capture_live_challenger_gate(
+            chal_idx,
+            coords,
+            telemetry,
+            daily_loss,
+            caps,
+            policy,
+            slot_retry_after_ms,
+            virtual_overlay,
+            now_ms,
+        ) else {
+            return false;
+        };
+        let cur_cap = match dec {
+            EntryGateDecision::Allow => return false,
+            EntryGateDecision::AllowCapped(c) => c,
+            EntryGateDecision::Block("portfolio_notional_cap") => 0.0,
+            EntryGateDecision::Block(_) => return false,
+        };
+        let inc_open = inc_coord.open_notional_usd();
+        if !inc_open.is_finite() || inc_open <= 0.0 {
+            return false;
+        }
+        let rel_frac = match leg_b.max_close_qty {
+            Some(q) => {
+                let inv_abs = inc_coord
+                    .core()
+                    .inv_primary()
+                    .abs()
+                    .min(inc_coord.core().inv_hedge().abs());
+                if inv_abs <= Decimal::ZERO {
+                    return false;
+                }
+                (q / inv_abs).to_f64().unwrap_or(1.0).clamp(0.0, 1.0)
+            }
+            None => 1.0,
+        };
+        let inc_cfg = inc_coord.config();
+        let rel_ref = IncumbentReleaseRef {
+            pair_id: &inc_cfg.pair_id,
+            p_venue: inc_cfg.primary.venue.as_str(),
+            h_venue: inc_cfg.hedge.venue.as_str(),
+            open_notional_usd: inc_open,
+        };
+        let Some(post_cap) = telemetry.unlocked_cap_for_releases(
+            &[(rel_ref, rel_frac)],
+            &meta_chal,
+            now_ms,
+            caps,
+            policy,
+        ) else {
+            return false;
+        };
+        if post_cap <= cur_cap + 1e-6 {
+            return false;
+        }
+        let Some(score) = estimate_fast_net_entry_edge_bp_with_policy(
+            &coords[chal_idx],
+            now_ms,
+            fx_provider,
+            Some(post_cap + 1e-6),
+            policy.funding_carry_ranking,
+        ) else {
+            return false;
+        };
+        score.actionable
+            && score.net_edge_bp.is_finite()
+            && score.net_edge_bp > 0.0
+            && score.executable_notional_usd > cur_cap + 1e-6
     }
 
     pub(in crate::runtime::pair_basis_portfolio) fn reentry_blocked_until_ms(&self) -> &[u64] {
@@ -197,7 +465,17 @@ impl PortfolioRotationState {
         if let Some(slot) = self.reentry_blocked_until_ms.get_mut(incumbent_idx) {
             *slot = (*slot).max(until);
         }
-        self.pending_challenger = Some((incumbent_idx, challenger_idx, until));
+        match &mut self.pending_challenger {
+            Some((incs, chal, prev_until)) if *chal == challenger_idx => {
+                if !incs.contains(&incumbent_idx) {
+                    incs.push(incumbent_idx);
+                }
+                *prev_until = (*prev_until).max(until);
+            }
+            slot => {
+                *slot = Some((vec![incumbent_idx], challenger_idx, until));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -218,7 +496,8 @@ impl PortfolioRotationState {
         now_ms: u64,
     ) -> Option<usize> {
         self.pending_challenger
-            .and_then(|(_, chal, until)| (now_ms < until).then_some(chal))
+            .as_ref()
+            .and_then(|(_, chal, until)| (now_ms < *until).then_some(*chal))
     }
 
     pub(in crate::runtime::pair_basis_portfolio) fn pending_passive_preempt_challenger(
@@ -231,21 +510,40 @@ impl PortfolioRotationState {
         }
     }
 
-    fn expire_stale_active_capture(&mut self, now_ms: u64) {
-        if let Some(cap) = self.active_capture
-            && !cap.is_within_window(now_ms)
-        {
-            self.active_capture = None;
-            self.attribution.record_priority_window_expired(cap);
+    fn expire_stale_active_captures(&mut self, now_ms: u64) {
+        let mut kept = Vec::with_capacity(self.active_captures.len());
+        for cap in self.active_captures.drain(..) {
+            if cap.is_within_window(now_ms) {
+                kept.push(cap);
+            } else {
+                self.attribution.record_priority_window_expired(cap);
+            }
         }
+        self.active_captures = kept;
     }
 
     fn open_active_capture(&mut self, cap: PendingChallengerCapture, now_ms: u64) {
-        if let Some(prev) = self.active_capture.take() {
-            self.attribution.record_priority_window_expired(prev);
+        let mut kept = Vec::with_capacity(self.active_captures.len() + 1);
+        for mut prev in self.active_captures.drain(..) {
+            let same_wave = prev.challenger_slot_idx == cap.challenger_slot_idx
+                && prev.incumbent_slot_idx != cap.incumbent_slot_idx;
+            if same_wave {
+                prev.until_ms = prev.until_ms.max(cap.until_ms);
+                if cap.until_ms == cap.armed_ms {
+                    prev.armed_ms = prev.armed_ms.max(cap.armed_ms);
+                }
+                if prev.is_within_window(now_ms) {
+                    kept.push(prev);
+                } else {
+                    self.attribution.record_priority_window_expired(prev);
+                }
+            } else {
+                self.attribution.record_priority_window_expired(prev);
+            }
         }
+        self.active_captures = kept;
         if cap.is_within_window(now_ms) {
-            self.active_capture = Some(cap);
+            self.active_captures.push(cap);
         } else {
             self.attribution.record_priority_window_expired(cap);
         }
@@ -258,7 +556,7 @@ impl PortfolioRotationState {
     >(
         &mut self,
         idx: usize,
-        rot_plan: Option<RotationDecision>,
+        rot_plan: Option<&RotationPlan>,
         coord: &PairBasisCoordinator<P, H>,
         outcome: Option<&PairStepOutcome>,
         before_rot_emitted: u64,
@@ -268,8 +566,8 @@ impl PortfolioRotationState {
         preempt_chal_still_actionable: bool,
         now_ms: u64,
         cooldown_ms: u64,
-    ) {
-        self.expire_stale_active_capture(now_ms);
+    ) -> bool {
+        self.expire_stale_active_captures(now_ms);
         let is_exit_outcome = matches!(
             outcome,
             Some(
@@ -309,7 +607,13 @@ impl PortfolioRotationState {
                     armed_ms: p_armed_ms,
                     until_ms: p_until_ms,
                 };
-                if self.pending_challenger == Some((inc, pdec.challenger_slot_idx, p_until_ms)) {
+                if self
+                    .pending_challenger
+                    .as_ref()
+                    .is_some_and(|(incs, chal, u)| {
+                        incs.contains(&inc) && *chal == pdec.challenger_slot_idx && *u == p_until_ms
+                    })
+                {
                     self.open_active_capture(cap, now_ms);
                 } else {
                     self.attribution.record_priority_window_expired(cap);
@@ -326,11 +630,12 @@ impl PortfolioRotationState {
                 && preempt_chal_still_actionable
             {
                 self.record_rotation_for_challenger(inc, chal, now_ms, cooldown_ms);
+                return true;
             }
-            return;
+            return false;
         }
-        let Some(dec) = rot_plan.filter(|d| d.incumbent_slot_idx == idx) else {
-            return;
+        let Some(dec) = rot_plan.and_then(|p| p.leg_for_slot(idx)) else {
+            return false;
         };
         let m = coord.metrics();
         let emitted = m.cap_rotation_exits_emitted > before_rot_emitted;
@@ -373,12 +678,14 @@ impl PortfolioRotationState {
                     now_ms,
                 );
             }
+            return true;
         } else if emitted && coord.has_active_passive_exit() {
             self.pending_passive_preempt = None;
             let until_ms = now_ms.saturating_add(cooldown_ms);
             self.pending_passive_rotation =
                 Some((idx, dec, before_open_ntl, before_inv_abs, now_ms, until_ms));
             self.record_rotation_for_challenger(idx, dec.challenger_slot_idx, now_ms, cooldown_ms);
+            return true;
         } else if preempted {
             if coord.has_active_passive_exit() {
                 self.pending_passive_preempt = Some((idx, dec.challenger_slot_idx));
@@ -390,8 +697,10 @@ impl PortfolioRotationState {
                     now_ms,
                     cooldown_ms,
                 );
+                return true;
             }
         }
+        false
     }
 
     pub(in crate::runtime::pair_basis_portfolio) fn take_pending_passive_preempt(
@@ -434,27 +743,38 @@ impl PortfolioRotationState {
         shadow_virtual: bool,
         now_ms: u64,
     ) {
-        self.expire_stale_active_capture(now_ms);
+        self.expire_stale_active_captures(now_ms);
         if matches!(outcome, Some(PairStepOutcome::Hold { reason }) if reason == "reconcile_due") {
             return;
         }
-        if let Some(cap) = self.active_capture
-            && idx == cap.challenger_slot_idx
-            && (shadow_virtual
-                || coords
-                    .get(cap.incumbent_slot_idx)
-                    .is_none_or(|c| !c.has_active_passive_exit()))
+        if !self.active_captures.is_empty()
+            && self.active_captures[0].challenger_slot_idx == idx
+            && self.active_captures.iter().all(|c| {
+                shadow_virtual
+                    || coords
+                        .get(c.incumbent_slot_idx)
+                        .is_none_or(|coord| !coord.has_active_passive_exit())
+            })
         {
-            self.active_capture = None;
+            let caps = std::mem::take(&mut self.active_captures);
             if let Some(fill) = compute_live_or_shadow_challenger_fill(&coords[idx], outcome) {
-                self.attribution.record_challenger_capture(cap, fill);
+                self.attribution.record_challenger_captures(&caps, fill);
             } else {
-                self.attribution.record_priority_window_expired(cap);
+                for cap in caps {
+                    self.attribution.record_priority_window_expired(cap);
+                }
             }
         }
-        if let Some((inc, chal, _)) = self.pending_challenger
-            && idx == chal
-            && (shadow_virtual || coords.get(inc).is_none_or(|c| !c.has_active_passive_exit()))
+        if self
+            .pending_challenger
+            .as_ref()
+            .is_some_and(|(incs, chal, _)| {
+                *chal == idx
+                    && incs.iter().all(|&inc| {
+                        shadow_virtual
+                            || coords.get(inc).is_none_or(|c| !c.has_active_passive_exit())
+                    })
+            })
         {
             self.pending_challenger = None;
         }
@@ -470,6 +790,6 @@ impl PortfolioRotationState {
     ) -> Option<RotationAttributionSummary> {
         let names: Vec<&str> = coords.iter().map(|c| c.config().pair_id.as_str()).collect();
         self.attribution
-            .finalize_with_unresolved(&names, self.active_capture.as_slice())
+            .finalize_with_unresolved(&names, &self.active_captures)
     }
 }

@@ -5004,6 +5004,7 @@ struct SameKernelStats {
 
 #[path = "basis_replay_ablation.rs"]
 pub mod ablation;
+pub use ablation::run_portfolio_ablation_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

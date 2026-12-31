@@ -85,6 +85,7 @@ fn m25_a_dual_kernel_closed_loop_conversion_zero_and_delayed_and_exact_identity(
                 allow_partial_tranche: false,
                 preempt_resting_passive_exit: false,
                 allow_downsized_challenger: false,
+                ..Default::default()
             },
             entries: vec![mk_spec("SYM_A"), mk_spec("SYM_B")],
             ..Default::default()
@@ -240,6 +241,7 @@ fn m25_a_dual_kernel_delayed_challenger_miss_plus_same_frame_reentry_does_not_fa
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         },
         entries: vec![mk_spec("SYM_A"), mk_spec("SYM_B")],
         ..Default::default()
@@ -391,6 +393,7 @@ fn m25_a_dual_kernel_overlapping_rotations_preserve_in_flight_captures_and_zero_
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         },
         entries: vec![
             mk_spec("SYM_A"),
@@ -510,6 +513,7 @@ fn m25_a_dual_kernel_overlapping_rotations_preserve_in_flight_captures_and_zero_
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         },
         entries: vec![mk_spec("SYM_A"), mk_spec("SYM_B")],
         ..Default::default()
@@ -623,6 +627,7 @@ fn m25_r2_p1_2_legacy_awaiting_hedge_recovery_zero_delay_converts_and_does_not_e
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         },
         entries: vec![mk_spec("SYM_A"), mk_spec("SYM_B")],
         ..Default::default()

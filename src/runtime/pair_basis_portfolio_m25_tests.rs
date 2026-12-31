@@ -150,6 +150,7 @@ async fn m25_a_live_and_shadow_closed_loop_conversion_orphan_expiration_and_pass
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         };
         let t_rot = t0 + 6_000;
         clock.set(t_rot);
@@ -330,6 +331,7 @@ async fn m25_a_live_and_shadow_closed_loop_conversion_orphan_expiration_and_pass
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         };
         let t_rot = t0 + 6_000;
         clock.set(t_rot);
@@ -446,6 +448,7 @@ async fn m25_a_live_and_shadow_closed_loop_conversion_orphan_expiration_and_pass
                 allow_partial_tranche: false,
                 preempt_resting_passive_exit: false,
                 allow_downsized_challenger: false,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -611,6 +614,7 @@ async fn m25_a_live_and_shadow_closed_loop_conversion_orphan_expiration_and_pass
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         };
         let t_rot = t0 + 6_000;
         clock.set(t_rot);

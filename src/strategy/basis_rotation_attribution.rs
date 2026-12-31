@@ -283,6 +283,53 @@ impl RotationAttributionAccumulator {
         }
     }
 
+    /// Record a closed-loop challenger conversion against one or more open
+    /// [`PendingChallengerCapture`] legs (`Milestone 25A + 26A`). For multi-incumbent split
+    /// releases, splits `fill.captured_notional_usd` pro-rata by `rotated_notional_usd` so total
+    /// captured notional is conserved with zero double-counting and per-leg scale ratios match
+    /// the joint conversion ratio.
+    pub(crate) fn record_challenger_captures(
+        &mut self,
+        caps: &[PendingChallengerCapture],
+        fill: ChallengerCaptureFill,
+    ) {
+        if caps.is_empty() {
+            return;
+        }
+        if caps.len() == 1 {
+            self.record_challenger_capture(caps[0], fill);
+            return;
+        }
+        let sum_rot: f64 = caps
+            .iter()
+            .map(|c| c.rotated_notional_usd)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .sum();
+        if !fill.captured_notional_usd.is_finite()
+            || fill.captured_notional_usd <= 0.0
+            || !sum_rot.is_finite()
+            || sum_rot <= 0.0
+        {
+            for &cap in caps {
+                self.record_priority_window_expired(cap);
+            }
+            return;
+        }
+        for &cap in caps {
+            if !cap.rotated_notional_usd.is_finite() || cap.rotated_notional_usd <= 0.0 {
+                continue;
+            }
+            let share_usd = fill.captured_notional_usd * (cap.rotated_notional_usd / sum_rot);
+            self.record_challenger_capture(
+                cap,
+                ChallengerCaptureFill {
+                    captured_notional_usd: share_usd,
+                    realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
+                },
+            );
+        }
+    }
+
     /// Record an expired / unconverted rotation priority window (realizing `-realized_sacrifice_bps`).
     pub(crate) fn record_priority_window_expired(&mut self, cap: PendingChallengerCapture) {
         if !cap.rotated_notional_usd.is_finite() || cap.rotated_notional_usd <= 0.0 {

@@ -93,7 +93,7 @@ async fn m25_r2_p1_1_reconcile_due_preserves_active_capture_and_priority_until_d
     let retry = vec![0_u64; 2];
     let clock = StepClock::new(t0 + 1_000);
     let mut fx = |_: &str, _: &str, ts: u64| Some(FxQuote::new(1.0, 1.0, ts));
-    let mut rot_plan = rot_state.plan_tick_with_overlay(
+    let mut rot_plan = rot_state.plan_tick_plan_with_overlay(
         &coords,
         &tele,
         &dl,

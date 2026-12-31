@@ -362,7 +362,7 @@ where
 
         let any_confirmed_residual = reconcile::has_confirmed_residual(&coords);
         let mut rot_plan = if !draining && !sweep_active && !any_confirmed_residual {
-            rotation_state.plan_tick(
+            rotation_state.plan_tick_plan(
                 &coords,
                 &telemetry,
                 &portfolio_daily_loss,

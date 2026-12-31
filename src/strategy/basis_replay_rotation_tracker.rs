@@ -4,7 +4,7 @@
 use super::super::*;
 use crate::strategy::basis_rotation::{
     ChallengerCaptureFill, PendingChallengerCapture, RotationAttributionAccumulator,
-    RotationAttributionSummary, RotationDecision, RotationEvent,
+    RotationAttributionSummary, RotationDecision, RotationEvent, RotationPlan,
 };
 use std::collections::BTreeMap;
 
@@ -88,20 +88,21 @@ struct PendingInFlightRotation {
     dec: RotationDecision,
     start_abs_inv: Decimal,
     start_one_side_usd: f64,
+    planned_frac: f64,
     armed_ms: u64,
     until_ms: u64,
 }
 
 /// Stateful per-replay rotation cooldown, priority-challenger, resting passive preempt, and
-/// closed-loop structured per-pair attribution tracker (`M22A + M23B + M24B + M25A`).
+/// closed-loop structured per-pair attribution tracker (`M22A + M23B + M24B + M25A + M26A`).
 pub(in crate::strategy::basis_replay) struct ReplayRotationTracker {
     pub(in crate::strategy::basis_replay) last_rotation_ms: Option<u64>,
     pub(in crate::strategy::basis_replay) reentry_until_ms: Vec<u64>,
-    active_challenger: Option<(usize, usize, u64)>,
+    active_challenger: Option<(Vec<usize>, usize, u64)>,
     pending_passive_preempt: Option<(usize, Option<RotationDecision>)>,
     pending_in_flight: BTreeMap<usize, PendingInFlightRotation>,
-    active_capture: Option<PendingChallengerCapture>,
-    in_flight_captures: BTreeMap<usize, PendingChallengerCapture>,
+    active_captures: Vec<PendingChallengerCapture>,
+    in_flight_captures: BTreeMap<usize, Vec<PendingChallengerCapture>>,
     attribution: RotationAttributionAccumulator,
 }
 
@@ -113,19 +114,33 @@ impl ReplayRotationTracker {
             active_challenger: None,
             pending_passive_preempt: None,
             pending_in_flight: BTreeMap::new(),
-            active_capture: None,
+            active_captures: Vec::new(),
             in_flight_captures: BTreeMap::new(),
             attribution: RotationAttributionAccumulator::default(),
         }
     }
 
-    fn expire_stale_active_capture(&mut self, now_ms: u64) {
-        if let Some(cap) = self.active_capture
-            && !cap.is_within_window(now_ms)
-        {
-            self.active_capture = None;
-            self.attribution.record_priority_window_expired(cap);
+    pub(in crate::strategy::basis_replay) fn prior_in_flight_releases_for(
+        &self,
+        chal_idx: usize,
+    ) -> Vec<(usize, f64)> {
+        self.pending_in_flight
+            .iter()
+            .filter(|(_, p)| p.dec.challenger_slot_idx == chal_idx)
+            .map(|(&inc, p)| (inc, p.planned_frac))
+            .collect()
+    }
+
+    fn expire_stale_active_captures(&mut self, now_ms: u64) {
+        let mut kept = Vec::with_capacity(self.active_captures.len());
+        for cap in self.active_captures.drain(..) {
+            if cap.is_within_window(now_ms) {
+                kept.push(cap);
+            } else {
+                self.attribution.record_priority_window_expired(cap);
+            }
         }
+        self.active_captures = kept;
     }
 
     fn open_active_capture<'a, K: portfolio::PortfolioKernel<'a>>(
@@ -134,15 +149,33 @@ impl ReplayRotationTracker {
         now_ms: u64,
         sessions: &[K],
     ) {
-        if let Some(prev) = self.active_capture.take() {
-            self.attribution.record_priority_window_expired(prev);
+        let mut kept = Vec::with_capacity(self.active_captures.len() + 1);
+        for mut prev in self.active_captures.drain(..) {
+            let same_wave = prev.challenger_slot_idx == cap.challenger_slot_idx
+                && prev.incumbent_slot_idx != cap.incumbent_slot_idx;
+            if same_wave {
+                prev.until_ms = prev.until_ms.max(cap.until_ms);
+                if cap.until_ms == cap.armed_ms {
+                    prev.armed_ms = prev.armed_ms.max(cap.armed_ms);
+                }
+                if prev.is_within_window(now_ms) {
+                    kept.push(prev);
+                } else {
+                    self.attribution.record_priority_window_expired(prev);
+                }
+            } else {
+                self.attribution.record_priority_window_expired(prev);
+            }
         }
+        self.active_captures = kept;
         let chal = cap.challenger_slot_idx;
         let still_viable = cap.is_within_window(now_ms)
-            && self.active_challenger == Some((cap.incumbent_slot_idx, chal, cap.until_ms))
+            && self.active_challenger.as_ref().is_some_and(|(incs, c, u)| {
+                *c == chal && incs.contains(&cap.incumbent_slot_idx) && *u >= cap.until_ms
+            })
             && !sessions[chal].is_open_or_active();
         if still_viable {
-            self.active_capture = Some(cap);
+            self.active_captures.push(cap);
         } else {
             self.attribution.record_priority_window_expired(cap);
         }
@@ -156,20 +189,25 @@ impl ReplayRotationTracker {
         batch_ms: u64,
         sessions: &[K],
     ) -> Option<usize> {
-        self.expire_stale_active_capture(batch_ms);
-        if let Some((_, chal_i, until_ms)) = self.active_challenger
-            && (batch_ms >= until_ms || sessions[chal_i].is_open_or_active())
-        {
-            self.active_challenger = None;
-            if let Some(cap) = self.active_capture
-                && cap.challenger_slot_idx == chal_i
-                && sessions[chal_i].is_open_or_active()
-            {
-                self.active_capture = None;
-                self.attribution.record_priority_window_expired(cap);
+        self.expire_stale_active_captures(batch_ms);
+        if let Some((_, chal_i, until_ms)) = self.active_challenger.as_ref() {
+            let (chal_i, until_ms) = (*chal_i, *until_ms);
+            if batch_ms >= until_ms || sessions[chal_i].is_open_or_active() {
+                self.active_challenger = None;
+                if sessions[chal_i].is_open_or_active() {
+                    let mut kept = Vec::with_capacity(self.active_captures.len());
+                    for cap in self.active_captures.drain(..) {
+                        if cap.challenger_slot_idx == chal_i {
+                            self.attribution.record_priority_window_expired(cap);
+                        } else {
+                            kept.push(cap);
+                        }
+                    }
+                    self.active_captures = kept;
+                }
             }
         }
-        self.active_challenger.map(|(_, c, _)| c)
+        self.active_challenger.as_ref().map(|(_, c, _)| *c)
     }
 
     pub(in crate::strategy::basis_replay) fn can_plan_batch<
@@ -179,9 +217,11 @@ impl ReplayRotationTracker {
         &self,
         sessions: &[K],
     ) -> bool {
-        !self.pending_passive_preempt.is_some_and(|(inc, _)| {
-            sessions[inc].has_resting_passive_exit() || sessions[inc].has_latched_passive_rotation()
-        })
+        self.pending_in_flight.is_empty()
+            && !self.pending_passive_preempt.is_some_and(|(inc, _)| {
+                sessions[inc].has_resting_passive_exit()
+                    || sessions[inc].has_latched_passive_rotation()
+            })
     }
 
     pub(in crate::strategy::basis_replay) fn is_pending_passive_preempt_target(
@@ -211,7 +251,8 @@ impl ReplayRotationTracker {
         sessions: &[K],
     ) -> Option<usize> {
         self.active_challenger
-            .and_then(|(_, c, u)| (now_ms < u && !sessions[c].is_open_or_active()).then_some(c))
+            .as_ref()
+            .and_then(|(_, c, u)| (now_ms < *u && !sessions[*c].is_open_or_active()).then_some(*c))
     }
 
     fn settle_rotation_fill(
@@ -265,7 +306,7 @@ impl ReplayRotationTracker {
         sym_idx: usize,
         now_ms: u64,
         cooldown_ms: u64,
-        batch_rot_plan: Option<RotationDecision>,
+        batch_rot_plan: Option<&RotationPlan>,
         sessions: &[K],
         before_rot_emitted: u64,
         before_rot_preempts: u64,
@@ -277,31 +318,39 @@ impl ReplayRotationTracker {
         // check `pre_decision_entry_settled()` strictly before `post_decision_entry_fill()` so
         // same-frame delayed misses stay immune to opposite re-entries while `delay == 0`
         // `awaiting_hedge_recovery` completions still convert cleanly (`Round 10 P1-2`).
-        if let Some(cap) = self.in_flight_captures.get(&sym_idx).copied() {
+        if self.in_flight_captures.contains_key(&sym_idx) {
             if let Some(fill) = sessions[sym_idx].pre_decision_entry_fill() {
-                self.in_flight_captures.remove(&sym_idx);
-                self.attribution.record_challenger_capture(
-                    cap,
-                    ChallengerCaptureFill {
-                        captured_notional_usd: fill.one_side_notional_usd,
-                        realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
-                    },
-                );
+                if let Some(caps) = self.in_flight_captures.remove(&sym_idx) {
+                    self.attribution.record_challenger_captures(
+                        &caps,
+                        ChallengerCaptureFill {
+                            captured_notional_usd: fill.one_side_notional_usd,
+                            realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
+                        },
+                    );
+                }
             } else if sessions[sym_idx].pre_decision_entry_settled() {
-                self.in_flight_captures.remove(&sym_idx);
-                self.attribution.record_priority_window_expired(cap);
+                if let Some(caps) = self.in_flight_captures.remove(&sym_idx) {
+                    for cap in caps {
+                        self.attribution.record_priority_window_expired(cap);
+                    }
+                }
             } else if let Some(fill) = sessions[sym_idx].post_decision_entry_fill() {
-                self.in_flight_captures.remove(&sym_idx);
-                self.attribution.record_challenger_capture(
-                    cap,
-                    ChallengerCaptureFill {
-                        captured_notional_usd: fill.one_side_notional_usd,
-                        realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
-                    },
-                );
-            } else if !sessions[sym_idx].has_in_flight_entry() {
-                self.in_flight_captures.remove(&sym_idx);
-                self.attribution.record_priority_window_expired(cap);
+                if let Some(caps) = self.in_flight_captures.remove(&sym_idx) {
+                    self.attribution.record_challenger_captures(
+                        &caps,
+                        ChallengerCaptureFill {
+                            captured_notional_usd: fill.one_side_notional_usd,
+                            realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
+                        },
+                    );
+                }
+            } else if !sessions[sym_idx].has_in_flight_entry()
+                && let Some(caps) = self.in_flight_captures.remove(&sym_idx)
+            {
+                for cap in caps {
+                    self.attribution.record_priority_window_expired(cap);
+                }
             }
         }
 
@@ -341,18 +390,34 @@ impl ReplayRotationTracker {
             let until = now_ms.saturating_add(cooldown_ms);
             this.last_rotation_ms = Some(now_ms);
             this.reentry_until_ms[inc] = this.reentry_until_ms[inc].max(until);
-            this.active_challenger = Some((inc, chal, until));
+            match &mut this.active_challenger {
+                Some((incs, c, prev_u)) if *c == chal => {
+                    if !incs.contains(&inc) {
+                        incs.push(inc);
+                    }
+                    *prev_u = (*prev_u).max(until);
+                }
+                slot => {
+                    *slot = Some((vec![inc], chal, until));
+                }
+            }
             until
         };
         let track_or_settle = |this: &mut Self, inc: usize, dec: RotationDecision, until: u64| {
             let one_side = 0.5 * prev_gross;
             if sessions[inc].has_in_flight_exit() {
+                let planned_frac = if one_side.is_finite() && one_side > 0.0 {
+                    (dec.planned_tranche_notional_usd / one_side).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 this.pending_in_flight.insert(
                     inc,
                     PendingInFlightRotation {
                         dec,
                         start_abs_inv: prev_abs_inv,
                         start_one_side_usd: one_side,
+                        planned_frac,
                         armed_ms: now_ms,
                         until_ms: until,
                     },
@@ -388,7 +453,7 @@ impl ReplayRotationTracker {
                 let _ = arm(self, inc, dec.challenger_slot_idx);
                 rot_dispatched = true;
             }
-        } else if let Some(dec) = batch_rot_plan.filter(|d| d.incumbent_slot_idx == sym_idx) {
+        } else if let Some(dec) = batch_rot_plan.and_then(|p| p.leg_for_slot(sym_idx)) {
             if preempted {
                 self.attribution
                     .record_passive_preempt(sym_idx, dec.challenger_slot_idx);
@@ -412,32 +477,52 @@ impl ReplayRotationTracker {
         }
 
         // Step D: Observe promoted challenger step for immediate fill, in-flight dispatch, or miss.
-        self.expire_stale_active_capture(now_ms);
-        if let Some(cap) = self.active_capture
-            && sym_idx == cap.challenger_slot_idx
-            && !sessions[cap.incumbent_slot_idx].has_in_flight_exit()
+        self.expire_stale_active_captures(now_ms);
+        let any_pending_for_sym = self
+            .pending_in_flight
+            .values()
+            .any(|p| p.dec.challenger_slot_idx == sym_idx);
+        if !self.active_captures.is_empty()
+            && self.active_captures[0].challenger_slot_idx == sym_idx
         {
-            self.active_capture = None;
+            let all_incs_settled = !any_pending_for_sym
+                && self
+                    .active_captures
+                    .iter()
+                    .all(|c| !sessions[c.incumbent_slot_idx].has_in_flight_exit());
             if let Some(fill) = sessions[sym_idx].post_decision_entry_fill() {
-                self.attribution.record_challenger_capture(
-                    cap,
+                let caps = std::mem::take(&mut self.active_captures);
+                self.attribution.record_challenger_captures(
+                    &caps,
                     ChallengerCaptureFill {
                         captured_notional_usd: fill.one_side_notional_usd,
                         realized_net_entry_edge_bps: fill.realized_net_entry_edge_bps,
                     },
                 );
             } else if sessions[sym_idx].has_in_flight_entry() {
-                if let Some(prev) = self.in_flight_captures.insert(sym_idx, cap) {
-                    self.attribution.record_priority_window_expired(prev);
+                let caps = std::mem::take(&mut self.active_captures);
+                if let Some(prev) = self.in_flight_captures.insert(sym_idx, caps) {
+                    for cap in prev {
+                        self.attribution.record_priority_window_expired(cap);
+                    }
                 }
-            } else {
-                self.attribution.record_priority_window_expired(cap);
+            } else if all_incs_settled {
+                let caps = std::mem::take(&mut self.active_captures);
+                for cap in caps {
+                    self.attribution.record_priority_window_expired(cap);
+                }
             }
         }
 
-        if let Some((inc_i, chal_i, _)) = self.active_challenger
-            && sym_idx == chal_i
-            && !sessions[inc_i].has_in_flight_exit()
+        if self
+            .active_challenger
+            .as_ref()
+            .is_some_and(|(incs, chal_i, _)| {
+                *chal_i == sym_idx
+                    && (sessions[sym_idx].is_open_or_active()
+                        || (!any_pending_for_sym
+                            && incs.iter().all(|&i| !sessions[i].has_in_flight_exit())))
+            })
         {
             self.active_challenger = None;
         }
@@ -465,12 +550,14 @@ impl ReplayRotationTracker {
     }
 
     pub(in crate::strategy::basis_replay) fn flush_pending_captures(&mut self) {
-        if let Some(cap) = self.active_capture.take() {
+        for cap in self.active_captures.drain(..) {
             self.attribution.record_priority_window_expired(cap);
         }
         let pending = std::mem::take(&mut self.in_flight_captures);
-        for (_, cap) in pending {
-            self.attribution.record_priority_window_expired(cap);
+        for (_, caps) in pending {
+            for cap in caps {
+                self.attribution.record_priority_window_expired(cap);
+            }
         }
     }
 

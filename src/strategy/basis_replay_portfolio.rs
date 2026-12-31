@@ -358,7 +358,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                         &sym_off_hours,
                     )
                 });
-                rotation::select_replay_cap_rotation(
+                rotation::select_replay_cap_rotation_plan(
                     rotation::ReplayRotationInputs {
                         manifest,
                         configs,
@@ -493,9 +493,18 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
 
             if cap_rot.enabled {
                 let reval_passive = rot_tracker.is_pending_passive_preempt_target(sym_idx);
-                let refresh_plan = batch_inv_reduced
-                    && batch_rot_plan.is_some_and(|d| d.incumbent_slot_idx == sym_idx);
-                if reval_passive || refresh_plan {
+                let needs_check = reval_passive
+                    || batch_rot_plan.as_ref().is_some_and(|p| {
+                        p.contains_incumbent(sym_idx) && (p.first_leg_fired || batch_inv_reduced)
+                    });
+                if needs_check {
+                    let prior = batch_rot_plan
+                        .as_ref()
+                        .filter(|p| p.first_leg_fired)
+                        .and_then(|p| p.leg_for_slot(sym_idx))
+                        .map_or_else(Vec::new, |leg| {
+                            rot_tracker.prior_in_flight_releases_for(leg.challenger_slot_idx)
+                        });
                     let vc = venue_caps_rt.as_ref().map(|rt| {
                         rt.view(
                             &sym_reserved_primary,
@@ -505,7 +514,10 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                             &sym_off_hours,
                         )
                     });
-                    let fresh = rotation::select_replay_cap_rotation(
+                    if let Some(passive_dec) = rotation::revalidate_symbol_rotation_plan(
+                        sym_idx,
+                        batch_inv_reduced,
+                        reval_passive,
                         rotation::ReplayRotationInputs {
                             manifest,
                             configs,
@@ -526,21 +538,11 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                             total_capital_usd,
                             revalidate_canceling_slot: reval_passive.then_some(sym_idx),
                         },
-                        &sessions,
-                        &[sym_idx],
-                    )
-                    .filter(|d| d.incumbent_slot_idx == sym_idx);
-                    if reval_passive {
-                        if let Some(d) = fresh {
-                            sessions[sym_idx]
-                                .set_latched_passive_rotation_override(Some(d.to_exit_override()));
-                            rot_tracker.update_pending_passive_preempt_decision(sym_idx, Some(d));
-                        } else {
-                            sessions[sym_idx].set_latched_passive_rotation_override(None);
-                            rot_tracker.update_pending_passive_preempt_decision(sym_idx, None);
-                        }
-                    } else {
-                        batch_rot_plan = fresh;
+                        &mut sessions,
+                        &prior,
+                        &mut batch_rot_plan,
+                    ) {
+                        rot_tracker.update_pending_passive_preempt_decision(sym_idx, passive_dec);
                     }
                 }
             }
@@ -583,7 +585,8 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 venue_cap_blocked_entries: &venue_cap_blocked_entries,
             };
             let rot_ov = batch_rot_plan
-                .filter(|d| d.incumbent_slot_idx == sym_idx)
+                .as_ref()
+                .and_then(|p| p.leg_for_slot(sym_idx))
                 .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
             let before_rot_emitted = sessions[sym_idx].cap_rotation_exits_emitted();
             let before_rot_preempts = sessions[sym_idx].cap_rotation_passive_preempts();
@@ -604,7 +607,7 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 sym_idx,
                 frame.now_ms,
                 cap_rot.cooldown_ms,
-                batch_rot_plan,
+                batch_rot_plan.as_ref(),
                 &sessions,
                 before_rot_emitted,
                 before_rot_preempts,
@@ -612,6 +615,20 @@ pub(super) fn run<'a, K: PortfolioKernel<'a>>(
                 m.abs_inv,
                 sym_gross[sym_idx],
             );
+            if let Some(plan) = batch_rot_plan.as_mut()
+                && plan.contains_incumbent(sym_idx)
+            {
+                if rot_dispatched {
+                    plan.remove_incumbent(sym_idx);
+                    if plan.legs.is_empty() {
+                        batch_rot_plan = None;
+                    } else {
+                        plan.first_leg_fired = true;
+                    }
+                } else if plan.is_pair() || plan.first_leg_fired {
+                    batch_rot_plan = None;
+                }
+            }
             sym_abs_inv[sym_idx] = m.abs_inv;
             if m.abs_inv < prev_abs_inv {
                 batch_inv_reduced = true;

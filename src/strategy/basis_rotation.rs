@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 pub mod attribution;
 #[path = "basis_rotation_cosize.rs"]
 mod cosize;
+#[path = "basis_rotation_pair.rs"]
+mod pair;
 pub(crate) use attribution::{
     ChallengerCaptureFill, PendingChallengerCapture, RotationAttributionAccumulator, RotationEvent,
 };
@@ -30,6 +32,14 @@ pub use attribution::{RotationAttributionSummary, RotationPairAttribution};
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_one(v: &usize) -> bool {
+    *v == 1
+}
+
+fn default_max_incumbents_per_rotation() -> usize {
+    1
 }
 
 fn default_true() -> bool {
@@ -103,6 +113,15 @@ pub struct CapRotationConfig {
     /// `>= min_executable_notional_usd` (`Milestone 24A`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_downsized_challenger: bool,
+    /// Maximum number of balanced open incumbents allowed to unwind together to fund one
+    /// high-edge cap-blocked challenger (`1` = default single-incumbent behavior; `2` = opt-in
+    /// bounded two-incumbent split-release fallback when no single incumbent suffices,
+    /// `Milestone 26A`).
+    #[serde(
+        default = "default_max_incumbents_per_rotation",
+        skip_serializing_if = "is_one"
+    )]
+    pub max_incumbents_per_rotation: usize,
 }
 
 impl Default for CapRotationConfig {
@@ -118,6 +137,7 @@ impl Default for CapRotationConfig {
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            max_incumbents_per_rotation: default_max_incumbents_per_rotation(),
         }
     }
 }
@@ -151,6 +171,10 @@ impl CapRotationConfig {
         ensure!(
             self.cooldown_ms <= 86_400_000,
             "cap_rotation.cooldown_ms must be <= 86_400_000 ms"
+        );
+        ensure!(
+            (1..=2).contains(&self.max_incumbents_per_rotation),
+            "cap_rotation.max_incumbents_per_rotation must be in 1..=2"
         );
         if self.enabled {
             ensure!(
@@ -356,6 +380,59 @@ impl RotationDecision {
             force_ioc: self.force_ioc,
             max_close_qty: self.max_close_qty,
         }
+    }
+}
+
+/// Selected single- or bounded two-incumbent rotation plan targeting one challenger
+/// (`Milestone 22A + Milestone 26A`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RotationPlan {
+    pub(crate) legs: Vec<RotationDecision>,
+    pub(crate) joint_net_rotation_gain_bps: f64,
+    /// True once the first leg of a two-incumbent plan has dispatched/filled in the current tick.
+    pub(crate) first_leg_fired: bool,
+}
+
+impl RotationPlan {
+    #[must_use]
+    pub(crate) fn single(dec: RotationDecision) -> Self {
+        Self {
+            joint_net_rotation_gain_bps: dec.net_rotation_gain_bps,
+            legs: vec![dec],
+            first_leg_fired: false,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn into_single(mut self) -> Option<RotationDecision> {
+        (self.legs.len() == 1).then(|| self.legs.remove(0))
+    }
+
+    #[must_use]
+    pub(crate) fn leg_for_slot(&self, slot_idx: usize) -> Option<RotationDecision> {
+        self.legs
+            .iter()
+            .find(|d| d.incumbent_slot_idx == slot_idx)
+            .copied()
+    }
+
+    #[must_use]
+    pub(crate) fn contains_incumbent(&self, slot_idx: usize) -> bool {
+        self.legs.iter().any(|d| d.incumbent_slot_idx == slot_idx)
+    }
+
+    #[must_use]
+    pub(crate) fn is_pair(&self) -> bool {
+        self.legs.len() > 1
+    }
+
+    pub(crate) fn remove_incumbent(&mut self, slot_idx: usize) -> Option<RotationDecision> {
+        let pos = self
+            .legs
+            .iter()
+            .position(|d| d.incumbent_slot_idx == slot_idx)?;
+        Some(self.legs.remove(pos))
     }
 }
 
@@ -604,6 +681,59 @@ where
     best.map(|(_, d)| d)
 }
 
+/// Select a single-incumbent rotation plan, falling back to a bounded two-incumbent split-release
+/// plan ONLY when `cfg.max_incumbents_per_rotation >= 2` and no single incumbent qualifies
+/// (`Milestone 26A`).
+///
+/// - `inc_pair_eligible` is aligned with `incumbents` and marks which balanced incumbents are
+///   allowed inside a two-incumbent split-release (`false` for resting passive exits).
+/// - `post_close_unlocked_releases(releases, chal_slot_idx)` evaluates post-release challenger
+///   headroom when releasing `releases: &[(inc_slot_idx, release_frac)]` simultaneously.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_cap_rotation_plan<F, E>(
+    cfg: &CapRotationConfig,
+    now_ms: u64,
+    last_rotation_ms: Option<u64>,
+    incumbents: &[RotationIncumbentCandidate],
+    inc_pair_eligible: &[bool],
+    challengers: &[RotationChallengerCandidate],
+    mut post_close_unlocked_releases: F,
+    mut eval_partial_close_edges: E,
+) -> Option<RotationPlan>
+where
+    F: FnMut(&[(usize, f64)], usize) -> Option<UnlockedChallengerAllocation>,
+    E: FnMut(usize, Decimal) -> Option<(f64, f64)>,
+{
+    if let Some(single) = select_cap_rotation_with_tranches(
+        cfg,
+        now_ms,
+        last_rotation_ms,
+        incumbents,
+        challengers,
+        |inc_idx, chal_idx, frac| post_close_unlocked_releases(&[(inc_idx, frac)], chal_idx),
+        &mut eval_partial_close_edges,
+    ) {
+        return Some(RotationPlan::single(single));
+    }
+    if cfg.max_incumbents_per_rotation < 2 {
+        return None;
+    }
+    pair::select_two_incumbent_rotation(
+        cfg,
+        now_ms,
+        last_rotation_ms,
+        incumbents,
+        inc_pair_eligible,
+        challengers,
+        &mut post_close_unlocked_releases,
+        &mut eval_partial_close_edges,
+    )
+}
+
 #[cfg(test)]
 #[path = "basis_rotation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "basis_rotation_m26_tests.rs"]
+mod m26_tests;

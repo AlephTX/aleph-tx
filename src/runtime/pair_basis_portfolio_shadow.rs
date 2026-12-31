@@ -354,7 +354,7 @@ where
         .iter()
         .any(|c| c.confirmed_unplanned_residual_since_ms().is_some());
     let mut rot_plan = if !any_confirmed_residual {
-        rotation_state.plan_tick(
+        rotation_state.plan_tick_plan(
             coords,
             telemetry,
             daily_loss,

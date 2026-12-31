@@ -621,3 +621,6 @@ mod r2;
 
 #[path = "pair_basis_portfolio_m25_tests.rs"]
 mod m25;
+
+#[path = "pair_basis_portfolio_m26_tests.rs"]
+mod m26;

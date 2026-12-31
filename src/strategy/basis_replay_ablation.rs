@@ -6,12 +6,15 @@
 //! filesystem paths.
 
 use super::*;
+#[path = "basis_replay_ablation_cli.rs"]
+mod cli;
 #[path = "basis_replay_ablation_guard.rs"]
 mod guard;
 use crate::strategy::basis_funding_ranking::{
     FundingCarryRankingConfig, ImminentFundingExitConfig,
 };
 use crate::strategy::basis_rotation::{CapRotationConfig, RotationAttributionSummary};
+pub use cli::run_portfolio_ablation_cli_args;
 use guard::validate_unsealed_path;
 pub use guard::{validate_unsealed_identifier, validate_unsealed_manifest};
 use std::fmt::Write as _;
@@ -163,6 +166,37 @@ pub fn default_m19_m25_ablation_arms(
     ]
 }
 
+/// Extended 10-arm M19–M26 ablation matrix appending opt-in bounded two-incumbent split-release
+/// co-sizing (`m26a_cap_rotation_pair`) and upgrading the joint full-stack arm to
+/// `max_incumbents_per_rotation = 2` (`Milestone 26A + 26B`).
+#[must_use]
+pub fn default_m19_m26_ablation_arms(
+    funding_carry: FundingCarryRankingConfig,
+    imminent_exit: ImminentFundingExitConfig,
+    base_rotation: CapRotationConfig,
+) -> Vec<AblationArmSpec> {
+    let mut arms = default_m19_m25_ablation_arms(funding_carry, imminent_exit, base_rotation);
+    let mut joint = arms.pop().expect("9-arm matrix always ends with joint arm");
+    let mut rot_pair = base_rotation;
+    rot_pair.enabled = true;
+    rot_pair.allow_partial_tranche = true;
+    rot_pair.allow_downsized_challenger = true;
+    rot_pair.preempt_resting_passive_exit = false;
+    rot_pair.max_incumbents_per_rotation = 2;
+    arms.push(AblationArmSpec {
+        name: "m26a_cap_rotation_pair".into(),
+        flat_ranking_mode: Some(ReplayFlatRankingMode::NetEdgeBps),
+        funding_carry_ranking: FundingCarryRankingConfig::default(),
+        imminent_funding_exit: ImminentFundingExitConfig::default(),
+        cap_rotation: rot_pair,
+        allow_remaining_headroom_downsizing: true,
+    });
+    joint.name = "m19_m26_joint_full_stack".into();
+    joint.cap_rotation.max_incumbents_per_rotation = 2;
+    arms.push(joint);
+    arms
+}
+
 /// Numerical tolerances for dual-kernel (`Legacy` vs `SameKernel`) parity verification.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ParityTolerance {
@@ -254,9 +288,15 @@ pub struct DualKernelParityCheck {
     pub exits_filled_match: bool,
     pub imminent_exits_match: bool,
     pub cap_rotation_exits_match: bool,
+    #[serde(default)]
+    pub realized_pnl_abs_diff_usd: f64,
     pub net_cash_abs_diff_usd: f64,
+    #[serde(default)]
+    pub net_cash_with_realized_funding_abs_diff_usd: f64,
     pub terminal_equity_abs_diff_usd: f64,
     pub peak_gross_abs_diff_usd: f64,
+    #[serde(default)]
+    pub max_drawdown_abs_diff_usd: f64,
     pub rotation_conservation_ok: bool,
     pub rotation_attribution_parity_ok: bool,
     pub parity_passed: bool,
@@ -334,14 +374,22 @@ fn evaluate_dual_kernel_parity(
         == same_kernel.total_imminent_funding_exits_emitted;
     let cap_rotation_exits_match =
         legacy.total_cap_rotation_exits_emitted == same_kernel.total_cap_rotation_exits_emitted;
+    let realized_pnl_abs_diff_usd =
+        (legacy.portfolio_realized_pnl_usd - same_kernel.portfolio_realized_pnl_usd).abs();
     let net_cash_abs_diff_usd =
         (legacy.portfolio_net_cash_usd - same_kernel.portfolio_net_cash_usd).abs();
+    let net_cash_with_realized_funding_abs_diff_usd = (legacy
+        .portfolio_net_cash_with_realized_funding_usd
+        - same_kernel.portfolio_net_cash_with_realized_funding_usd)
+        .abs();
     let terminal_equity_abs_diff_usd = (legacy.portfolio_terminal_net_equity_delta_usd
         - same_kernel.portfolio_terminal_net_equity_delta_usd)
         .abs();
     let peak_gross_abs_diff_usd = (legacy.peak_portfolio_gross_notional_usd
         - same_kernel.peak_portfolio_gross_notional_usd)
         .abs();
+    let max_drawdown_abs_diff_usd =
+        (legacy.max_portfolio_drawdown_usd - same_kernel.max_portfolio_drawdown_usd).abs();
     let rotation_conservation_ok = legacy
         .rotation_attribution
         .as_ref()
@@ -359,12 +407,18 @@ fn evaluate_dual_kernel_parity(
         && exits_filled_match
         && imminent_exits_match
         && cap_rotation_exits_match
+        && realized_pnl_abs_diff_usd.is_finite()
+        && realized_pnl_abs_diff_usd <= tol.pnl_usd
         && net_cash_abs_diff_usd.is_finite()
         && net_cash_abs_diff_usd <= tol.pnl_usd
+        && net_cash_with_realized_funding_abs_diff_usd.is_finite()
+        && net_cash_with_realized_funding_abs_diff_usd <= tol.pnl_usd
         && terminal_equity_abs_diff_usd.is_finite()
         && terminal_equity_abs_diff_usd <= tol.pnl_usd
         && peak_gross_abs_diff_usd.is_finite()
         && peak_gross_abs_diff_usd <= tol.gross_notional_usd
+        && max_drawdown_abs_diff_usd.is_finite()
+        && max_drawdown_abs_diff_usd <= tol.pnl_usd
         && rotation_conservation_ok
         && rotation_attribution_parity_ok;
     DualKernelParityCheck {
@@ -372,9 +426,12 @@ fn evaluate_dual_kernel_parity(
         exits_filled_match,
         imminent_exits_match,
         cap_rotation_exits_match,
+        realized_pnl_abs_diff_usd,
         net_cash_abs_diff_usd,
+        net_cash_with_realized_funding_abs_diff_usd,
         terminal_equity_abs_diff_usd,
         peak_gross_abs_diff_usd,
+        max_drawdown_abs_diff_usd,
         rotation_conservation_ok,
         rotation_attribution_parity_ok,
         parity_passed,

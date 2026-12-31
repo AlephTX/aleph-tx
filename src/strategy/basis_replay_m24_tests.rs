@@ -648,3 +648,6 @@ mod r2;
 
 #[path = "basis_replay_m25_tests.rs"]
 mod m25;
+
+#[path = "basis_replay_m26_tests.rs"]
+mod m26;

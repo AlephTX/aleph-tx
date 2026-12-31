@@ -90,7 +90,7 @@ pub(super) fn evaluate_tranche_decision(
     })
 }
 
-fn partial_unit_bounds(
+pub(super) fn partial_unit_bounds(
     cfg: &CapRotationConfig,
     inc: &RotationIncumbentCandidate,
 ) -> Option<(RotationIncumbentPartialSpec, u64, u64)> {
@@ -125,7 +125,7 @@ fn partial_unit_bounds(
         .filter(|&(_, lo, hi)| lo <= hi)
 }
 
-fn qty_and_frac(ps: RotationIncumbentPartialSpec, units: u64) -> Option<(Decimal, f64)> {
+pub(super) fn qty_and_frac(ps: RotationIncumbentPartialSpec, units: u64) -> Option<(Decimal, f64)> {
     let qty = (Decimal::from(units) * ps.shared_step).normalize();
     let rem = (ps.close_qty - qty).max(Decimal::ZERO);
     if qty < ps.close_qty

@@ -269,6 +269,7 @@ fn m25_b_ablation_nine_arm_m19_m25_matrix_dual_kernel_parity_and_markdown() {
             allow_partial_tranche: false,
             preempt_resting_passive_exit: false,
             allow_downsized_challenger: false,
+            ..Default::default()
         },
     );
     assert_eq!(arms.len(), 9);

@@ -312,12 +312,12 @@ impl VenueCapsView<'_> {
         }
         max_imr
     }
-    fn single_venue_headroom_with_extra(
+    fn single_venue_headroom_with_overrides(
         &self,
         venue: &str,
         sym_idx: usize,
         legs_on_venue: f64,
-        active_override: ActiveSymbolOverride,
+        active_overrides: &[ActiveSymbolOverride],
         extra_notional: &BTreeMap<String, f64>,
         extra_margin: &BTreeMap<String, f64>,
     ) -> VenueHeadroom {
@@ -332,11 +332,11 @@ impl VenueCapsView<'_> {
         let mut used_margin = extra_margin.get(venue).copied().unwrap_or(0.0);
         let mut venue_eq_delta = 0.0_f64;
         for j in 0..self.sym_venues.len() {
-            let (rp, rh) = if j == active_override.sym_idx {
-                active_override.reserved_by_leg
-            } else {
-                (self.sym_reserved_primary[j], self.sym_reserved_hedge[j])
-            };
+            let ov_j = active_overrides.iter().find(|o| o.sym_idx == j);
+            let (rp, rh) = ov_j.map_or(
+                (self.sym_reserved_primary[j], self.sym_reserved_hedge[j]),
+                |o| o.reserved_by_leg,
+            );
             let mut leg_ntl = 0.0_f64;
             if self.sym_venues[j].0 == venue {
                 leg_ntl += rp;
@@ -356,11 +356,10 @@ impl VenueCapsView<'_> {
                 used_margin += leg_ntl * imr_j;
             }
             if self.dynamic_venue_equity {
-                let (eq_p, eq_h) = if j == active_override.sym_idx {
-                    active_override.eq_delta_by_leg
-                } else {
-                    (self.sym_eq_delta_primary[j], self.sym_eq_delta_hedge[j])
-                };
+                let (eq_p, eq_h) = ov_j.map_or(
+                    (self.sym_eq_delta_primary[j], self.sym_eq_delta_hedge[j]),
+                    |o| o.eq_delta_by_leg,
+                );
                 if self.sym_venues[j].0 == venue {
                     venue_eq_delta += eq_p;
                 }
@@ -407,37 +406,37 @@ impl VenueCapsView<'_> {
         VenueHeadroom::Capped(rem)
     }
 
-    pub(super) fn symbol_headroom_with_extra(
+    pub(super) fn symbol_headroom_with_overrides(
         &self,
         sym_idx: usize,
-        active_override: ActiveSymbolOverride,
+        active_overrides: &[ActiveSymbolOverride],
         extra_notional: &BTreeMap<String, f64>,
         extra_margin: &BTreeMap<String, f64>,
     ) -> VenueHeadroom {
         let (ref p_venue, ref h_venue) = self.sym_venues[sym_idx];
         if p_venue == h_venue {
-            return self.single_venue_headroom_with_extra(
+            return self.single_venue_headroom_with_overrides(
                 p_venue,
                 sym_idx,
                 2.0,
-                active_override,
+                active_overrides,
                 extra_notional,
                 extra_margin,
             );
         }
-        let p_head = self.single_venue_headroom_with_extra(
+        let p_head = self.single_venue_headroom_with_overrides(
             p_venue,
             sym_idx,
             1.0,
-            active_override,
+            active_overrides,
             extra_notional,
             extra_margin,
         );
-        let h_head = self.single_venue_headroom_with_extra(
+        let h_head = self.single_venue_headroom_with_overrides(
             h_venue,
             sym_idx,
             1.0,
-            active_override,
+            active_overrides,
             extra_notional,
             extra_margin,
         );
@@ -448,6 +447,21 @@ impl VenueCapsView<'_> {
             | (VenueHeadroom::Unbounded, VenueHeadroom::Capped(a)) => VenueHeadroom::Capped(a),
             (VenueHeadroom::Unbounded, VenueHeadroom::Unbounded) => VenueHeadroom::Unbounded,
         }
+    }
+
+    pub(super) fn symbol_headroom_with_extra(
+        &self,
+        sym_idx: usize,
+        active_override: ActiveSymbolOverride,
+        extra_notional: &BTreeMap<String, f64>,
+        extra_margin: &BTreeMap<String, f64>,
+    ) -> VenueHeadroom {
+        self.symbol_headroom_with_overrides(
+            sym_idx,
+            &[active_override],
+            extra_notional,
+            extra_margin,
+        )
     }
 
     /// Deduct a sibling's allocated one-side notional (2x if `primary_venue == hedge_venue`)

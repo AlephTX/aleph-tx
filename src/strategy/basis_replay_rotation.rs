@@ -7,8 +7,10 @@
 //! notional/margin while preserving its realized equity delta), portfolio gross cap, and optional
 //! `EdgePerQuotaAllocator` margin budgets.
 
-use super::venue_caps::{ActiveSymbolOverride, VenueCapsView, VenueHeadroom};
+use super::venue_caps::VenueCapsView;
 use super::*;
+#[path = "basis_replay_rotation_headroom.rs"]
+mod headroom;
 #[path = "basis_replay_rotation_priority.rs"]
 pub(super) mod priority;
 use crate::strategy::basis_core::exit_sizing::l2::book_l2_order_valid;
@@ -16,14 +18,14 @@ use crate::strategy::basis_funding_ranking::{
     evaluate_imminent_adverse_funding_exit, funding_carry_adjustment_bps,
 };
 use crate::strategy::basis_rotation::{
-    RotationChallengerCandidate, RotationDecision, RotationExitOverride,
-    RotationIncumbentCandidate, UnlockedChallengerAllocation, build_incumbent_partial_spec,
-    evaluate_incumbent_close_edges, evaluate_incumbent_l1_close_edge,
-    select_cap_rotation_with_tranches,
+    RotationChallengerCandidate, RotationExitOverride, RotationIncumbentCandidate, RotationPlan,
+    UnlockedChallengerAllocation, build_incumbent_partial_spec, evaluate_incumbent_close_edges,
+    evaluate_incumbent_l1_close_edge, select_cap_rotation_plan,
 };
 use crate::strategy::pair_basis::scale_book_prices_sided;
 use crate::strategy::sequential_basis::PortfolioEntryGateDecision;
 use crate::strategy::track02_allocator::EdgePerQuotaAllocator;
+pub(super) use headroom::{challenger_headroom_usd, revalidate_symbol_rotation_plan};
 pub(super) use priority::{
     ActiveEntryAccum, ReplayEntryFillSnapshot, ReplayRotationTracker,
     apply_fifo_challenger_headroom_reservation, build_fifo_challenger_competitors,
@@ -271,6 +273,7 @@ struct ReplayIncumbentMeta {
     vh: NormalizedLegBook,
     pos_sign: i8,
     eff_slippage_bps: f64,
+    resting_passive: bool,
 }
 
 struct ReplayChallengerMeta {
@@ -280,115 +283,6 @@ struct ReplayChallengerMeta {
     full_net_edge_bp: f64,
     comp_state: same_kernel_portfolio::ReplayCompetitorState,
     sibling_fx: Option<crate::strategy::pair_basis::FxScaleTriple>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn challenger_headroom_usd(
-    manifest: &PortfolioReplayManifest,
-    sym_reserved_gross: &[f64],
-    sym_off_hours: &[bool],
-    sym_imrs: &[f64],
-    total_capital_usd: f64,
-    vc_view: Option<&VenueCapsView<'_>>,
-    chal_idx: usize,
-    exclude_inc: Option<(usize, f64)>,
-) -> Option<f64> {
-    let gross_cap = manifest.portfolio_max_gross_notional_usd;
-    let alloc_norm = manifest
-        .track02_allocator
-        .map(|ac| EdgePerQuotaAllocator::new(ac).config());
-    if gross_cap.is_none() && vc_view.is_none() && alloc_norm.is_none() {
-        return None;
-    }
-
-    let mut limit: Option<f64> = None;
-    let mut tighten = |val: f64| -> bool {
-        if !val.is_finite() || val <= 1e-9 {
-            return false;
-        }
-        limit = Some(limit.map_or(val, |cur| cur.min(val)));
-        true
-    };
-
-    let sym_gross_eff = |i: usize| match exclude_inc {
-        Some((inc, frac)) if inc == i => {
-            sym_reserved_gross[i] * (1.0 - frac.clamp(0.0, 1.0)).max(0.0)
-        }
-        _ => sym_reserved_gross[i],
-    };
-    let total_reserved: f64 = (0..sym_reserved_gross.len()).map(sym_gross_eff).sum();
-    if let Some(cap) = gross_cap {
-        let port_rem = 0.5 * (cap - total_reserved).max(0.0);
-        if !tighten(port_rem) {
-            return Some(0.0);
-        }
-    }
-
-    if let Some(vc) = vc_view {
-        let empty = BTreeMap::new();
-        let ov = match exclude_inc {
-            Some((inc, frac)) => {
-                let keep = (1.0 - frac.clamp(0.0, 1.0)).max(0.0);
-                ActiveSymbolOverride {
-                    sym_idx: inc,
-                    reserved_by_leg: (
-                        vc.sym_reserved_primary[inc] * keep,
-                        vc.sym_reserved_hedge[inc] * keep,
-                    ),
-                    eq_delta_by_leg: (vc.sym_eq_delta_primary[inc], vc.sym_eq_delta_hedge[inc]),
-                }
-            }
-            None => ActiveSymbolOverride {
-                sym_idx: chal_idx,
-                reserved_by_leg: (
-                    vc.sym_reserved_primary[chal_idx],
-                    vc.sym_reserved_hedge[chal_idx],
-                ),
-                eq_delta_by_leg: (
-                    vc.sym_eq_delta_primary[chal_idx],
-                    vc.sym_eq_delta_hedge[chal_idx],
-                ),
-            },
-        };
-        match vc.symbol_headroom_with_extra(chal_idx, ov, &empty, &empty) {
-            VenueHeadroom::Blocked => return Some(0.0),
-            VenueHeadroom::Capped(v_rem) => {
-                if !tighten(v_rem) {
-                    return Some(0.0);
-                }
-            }
-            VenueHeadroom::Unbounded => {}
-        }
-    }
-
-    if let Some(ac) = alloc_norm {
-        let sym_margin = |i: usize| {
-            let mult = if sym_off_hours[i] {
-                ac.off_hours_imr_multiplier
-            } else {
-                1.0
-            };
-            0.5 * sym_gross_eff(i) * sym_imrs[i] * mult
-        };
-        let used_margin: f64 = (0..sym_reserved_gross.len()).map(sym_margin).sum();
-        let cap_margin = gross_cap.map_or(total_capital_usd * 0.20, |cap| 0.5 * cap * 0.20);
-        let avail_margin = (cap_margin - used_margin).max(0.0);
-        let chal_mult = if sym_off_hours[chal_idx] {
-            ac.off_hours_imr_multiplier
-        } else {
-            1.0
-        };
-        let chal_imr = (sym_imrs[chal_idx] * chal_mult).max(1e-4);
-        let sym_cap_rem = (cap_margin * ac.max_single_symbol_quota_share - sym_margin(chal_idx))
-            .max(0.0)
-            .min(avail_margin);
-        let alloc_rem = sym_cap_rem / chal_imr;
-        if !tighten(alloc_rem) {
-            return Some(0.0);
-        }
-    }
-
-    limit
 }
 
 pub(super) struct ReplayRotationInputs<'a> {
@@ -412,13 +306,14 @@ pub(super) struct ReplayRotationInputs<'a> {
     pub(super) revalidate_canceling_slot: Option<usize>,
 }
 
-/// Evaluate whether any open balanced incumbent in `incumbent_indices` should proactively rotate
-/// out at `batch_ms` to unlock a currently cap-blocked actionable flat sibling.
-pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
+/// Evaluate whether one (or up to two when `max_incumbents_per_rotation >= 2`) open balanced
+/// incumbent in `incumbent_indices` should proactively rotate out at `batch_ms` to unlock a
+/// currently cap-blocked actionable flat sibling.
+pub(super) fn select_replay_cap_rotation_plan<'a, K: portfolio::PortfolioKernel<'a>>(
     inp: ReplayRotationInputs<'_>,
     sessions: &[K],
     incumbent_indices: &[usize],
-) -> Option<RotationDecision> {
+) -> Option<RotationPlan> {
     let ReplayRotationInputs {
         manifest,
         configs,
@@ -602,6 +497,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             vh: vh.clone(),
             pos_sign,
             eff_slippage_bps,
+            resting_passive: sessions[sym_idx].has_resting_passive_exit(),
         });
     }
     if incumbents.is_empty() {
@@ -689,7 +585,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
             total_capital_usd,
             vc_view,
             j,
-            None,
+            &[],
         ) else {
             continue;
         };
@@ -721,13 +617,15 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
         return None;
     }
 
-    select_cap_rotation_with_tranches(
+    let inc_pair_eligible: Vec<bool> = inc_meta.iter().map(|m| !m.resting_passive).collect();
+    select_cap_rotation_plan(
         &rot_cfg,
         batch_ms,
         last_rotation_ms,
         &incumbents,
+        &inc_pair_eligible,
         &challengers,
-        |inc_idx, chal_idx, release_frac| {
+        |releases, chal_idx| {
             let meta = chal_meta.iter().find(|m| m.sym_idx == chal_idx)?;
             let post_rem = challenger_headroom_usd(
                 manifest,
@@ -737,7 +635,7 @@ pub(super) fn select_replay_cap_rotation<'a, K: portfolio::PortfolioKernel<'a>>(
                 total_capital_usd,
                 vc_view,
                 chal_idx,
-                Some((inc_idx, release_frac)),
+                releases,
             )?;
             if !post_rem.is_finite() || post_rem + 1e-6 < meta.min_req_usd {
                 return None;

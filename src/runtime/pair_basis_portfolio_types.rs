@@ -377,7 +377,7 @@ impl RotationStepCtx<'_> {
         &self,
         idx: usize,
         dirty: &mut bool,
-        rot_plan: &mut Option<crate::strategy::basis_rotation::RotationDecision>,
+        rot_plan: &mut Option<crate::strategy::basis_rotation::RotationPlan>,
         coords: &mut [crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
         rotation_state: &mut super::telemetry::PortfolioRotationState,
         clock: &C,
@@ -387,17 +387,40 @@ impl RotationStepCtx<'_> {
     ) -> anyhow::Result<crate::strategy::pair_basis::PairStepOutcome> {
         coords[idx].set_funding_carry_ranking(self.policy.funding_carry_ranking);
         let now_ms = clock.now_unix_ms();
-        self.refresh_plan_if_dirty(
-            idx,
-            dirty,
-            rot_plan,
-            coords,
-            rotation_state,
-            now_ms,
-            fx_provider,
-        );
+        if let Some(leg_b) = rot_plan
+            .as_ref()
+            .filter(|p| p.first_leg_fired)
+            .and_then(|p| p.leg_for_slot(idx))
+        {
+            if !rotation_state.is_second_leg_still_needed(
+                leg_b,
+                coords,
+                self.telemetry,
+                self.daily_loss,
+                self.caps,
+                self.policy,
+                self.slot_retry_after_ms,
+                self.virtual_overlay,
+                now_ms,
+                fx_provider,
+            ) {
+                *rot_plan = None;
+            }
+            *dirty = false;
+        } else {
+            self.refresh_plan_if_dirty(
+                idx,
+                dirty,
+                rot_plan,
+                coords,
+                rotation_state,
+                now_ms,
+                fx_provider,
+            );
+        }
         let rot_ov = rot_plan
-            .filter(|d| d.incumbent_slot_idx == idx)
+            .as_ref()
+            .and_then(|p| p.leg_for_slot(idx))
             .map(crate::strategy::basis_rotation::RotationDecision::to_exit_override);
         let before_rot_emitted = coords[idx].metrics().cap_rotation_exits_emitted;
         let before_rot_preempts = coords[idx].metrics().cap_rotation_passive_preempts;
@@ -415,7 +438,7 @@ impl RotationStepCtx<'_> {
             .step_live_with_entry_gate(clock, &mut *fx_provider, self.external_daily_loss, gate)
             .await;
         coords[idx].set_rotation_exit_override(None);
-        let mut step_rot_plan = *rot_plan;
+        let mut step_rot_plan = rot_plan.clone();
         self.revalidate_passive_preempt(
             idx,
             coords,
@@ -458,9 +481,9 @@ impl RotationStepCtx<'_> {
         } else {
             false
         };
-        rotation_state.record_step_rotation_outcome(
+        let leg_dispatched = rotation_state.record_step_rotation_outcome(
             idx,
-            step_rot_plan,
+            step_rot_plan.as_ref(),
             &coords[idx],
             step.as_ref().ok(),
             before_rot_emitted,
@@ -471,6 +494,20 @@ impl RotationStepCtx<'_> {
             settle_ms,
             self.policy.cap_rotation.cooldown_ms,
         );
+        if let Some(plan) = rot_plan.as_mut()
+            && plan.contains_incumbent(idx)
+        {
+            if leg_dispatched {
+                plan.remove_incumbent(idx);
+                if plan.legs.is_empty() {
+                    *rot_plan = None;
+                } else {
+                    plan.first_leg_fired = true;
+                }
+            } else if plan.is_pair() || plan.first_leg_fired {
+                *rot_plan = None;
+            }
+        }
         step
     }
 
@@ -483,14 +520,18 @@ impl RotationStepCtx<'_> {
         &self,
         idx: usize,
         dirty: &mut bool,
-        rot_plan: &mut Option<crate::strategy::basis_rotation::RotationDecision>,
+        rot_plan: &mut Option<crate::strategy::basis_rotation::RotationPlan>,
         coords: &[crate::strategy::pair_basis::PairBasisCoordinator<P, H>],
         rotation_state: &super::telemetry::PortfolioRotationState,
         now_ms: u64,
         fx_provider: &mut F,
     ) {
-        if *dirty && rot_plan.is_some_and(|d| d.incumbent_slot_idx == idx) {
-            *rot_plan = rotation_state.plan_tick_with_overlay(
+        if *dirty
+            && rot_plan
+                .as_ref()
+                .is_some_and(|p| !p.first_leg_fired && p.contains_incumbent(idx))
+        {
+            *rot_plan = rotation_state.plan_tick_plan_with_overlay(
                 coords,
                 self.telemetry,
                 self.daily_loss,
@@ -519,7 +560,7 @@ impl RotationStepCtx<'_> {
         clock: &C,
         fx_provider: &mut F,
         step: &mut anyhow::Result<crate::strategy::pair_basis::PairStepOutcome>,
-        step_rot_plan: &mut Option<crate::strategy::basis_rotation::RotationDecision>,
+        step_rot_plan: &mut Option<crate::strategy::basis_rotation::RotationPlan>,
     ) {
         if matches!(
             step,
@@ -531,7 +572,7 @@ impl RotationStepCtx<'_> {
         {
             let re_ms = clock.now_unix_ms();
             if let Some(fresh_dec) = rotation_state
-                .plan_tick_with_overlay(
+                .plan_tick_plan_with_overlay(
                     coords,
                     self.telemetry,
                     self.daily_loss,
@@ -542,7 +583,7 @@ impl RotationStepCtx<'_> {
                     re_ms,
                     fx_provider,
                 )
-                .filter(|d| d.incumbent_slot_idx == idx)
+                .and_then(|p| p.leg_for_slot(idx))
             {
                 coords[idx].set_rotation_exit_override(Some(fresh_dec.to_exit_override()));
                 *step = coords[idx]
@@ -558,7 +599,9 @@ impl RotationStepCtx<'_> {
                     )
                     .await;
                 coords[idx].set_rotation_exit_override(None);
-                *step_rot_plan = Some(fresh_dec);
+                *step_rot_plan = Some(crate::strategy::basis_rotation::RotationPlan::single(
+                    fresh_dec,
+                ));
             }
         }
     }
