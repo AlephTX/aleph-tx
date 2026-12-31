@@ -270,6 +270,7 @@ fn m31_r2_p1_3_p1_4_and_p2_1_stress_baseline_pbo_override_and_worst_scenario_gua
             evaluate_promotion: false,
             max_pbo: None,
             pbo_embargo_windows: Some(0),
+            ..WalkForwardPromotionOverrides::default()
         }
         .resolve(None)
         .is_err(),

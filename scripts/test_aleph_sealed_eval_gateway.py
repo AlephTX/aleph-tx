@@ -262,8 +262,9 @@ class SealedEvalGatewayTests(unittest.TestCase):
             spec_path.write_text(json.dumps(spec_obj), encoding="utf-8")
             os.chmod(spec_path, 0o600)
 
-            # (1) Valid nested stress spec passes with require_hashes=True & reject_writable_roots.
-            _verify_cross_venue_manifest(
+            # (1) Valid nested stress spec passes with require_hashes=True & reject_writable_roots
+            # and returns deterministic provenance counts + bundle SHA-256.
+            prov = _verify_cross_venue_manifest(
                 spec_obj,
                 spec_path,
                 prereg_root=cfg_root,
@@ -272,6 +273,22 @@ class SealedEvalGatewayTests(unittest.TestCase):
                 reject_writable_roots=(cfg_root,),
                 require_hashes=True,
             )
+            self.assertEqual(prov["verified_manifests"], 2)
+            self.assertEqual(prov["verified_configs"], 1)
+            self.assertEqual(prov["verified_tapes"], 1)
+            self.assertEqual(len(prov["inputs_bundle_sha256"]), 64)
+
+            # Empty tape-free shell manifest MUST fail closed in production mode (require_hashes=True).
+            with self.assertRaisesRegex(ValueError, "verified 0 tape inputs"):
+                _verify_cross_venue_manifest(
+                    {"min_m_cum_trials": 100},
+                    spec_path,
+                    prereg_root=cfg_root,
+                    config_roots=(cfg_root,),
+                    tape_roots=(tape_root,),
+                    reject_writable_roots=(cfg_root,),
+                    require_hashes=True,
+                )
 
             # (2) Tampering a nested leaf tape (2 levels deep!) MUST fail closed!
             tape_file.write_text('{"now_ms": 9999}\n', encoding="utf-8")

@@ -59,6 +59,7 @@ fn mk_dummy_window_report(
             total_cap_rotation_exits_emitted: 0,
             rotation_attribution: None,
             applied_risk_cap_plan: None,
+            symbol_equity_deltas: Vec::new(),
         };
         let parity = DualKernelParityCheck {
             entries_filled_match: parity_ok,
@@ -82,6 +83,7 @@ fn mk_dummy_window_report(
             rotation_conservation_ok: parity_ok,
             rotation_attribution_parity_ok: parity_ok,
             applied_risk_cap_plan_match: true,
+            symbol_equity_deltas_match: parity_ok,
             parity_passed: parity_ok,
         };
         arms.push(AblationArmReport {

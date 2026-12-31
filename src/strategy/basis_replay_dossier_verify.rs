@@ -3,6 +3,7 @@
 //! dossier SHA-256, per-scenario walk-forward aggregate invariants, Attack-5 survival flags,
 //! worst-scenario ranking, and full baseline/scenario DSR+Bootstrap+PBO promotion recomputation.
 
+use super::super::concentration::concentration_audits_match;
 use super::super::promotion::{
     WalkForwardPromotionAudit, evaluate_walkforward_promotion, verify_report_aggregates,
 };
@@ -87,7 +88,8 @@ fn verify_promotion_audit_matches(
                 && f64_close(sa.cum_eq_ci90_low_usd, ra.cum_eq_ci90_low_usd)
                 && f64_close(sa.cum_eq_ci90_high_usd, ra.cum_eq_ci90_high_usd)
                 && f64_close(sa.delta_eq_ci90_low_usd, ra.delta_eq_ci90_low_usd)
-                && f64_close(sa.delta_eq_ci90_high_usd, ra.delta_eq_ci90_high_usd),
+                && f64_close(sa.delta_eq_ci90_high_usd, ra.delta_eq_ci90_high_usd)
+                && concentration_audits_match(sa.concentration.as_ref(), ra.concentration.as_ref()),
             "{label}: stored arm promotion audit '{}' is inconsistent with walkforward windows",
             ra.name
         );

@@ -42,6 +42,16 @@ impl ParityTolerance {
     }
 }
 
+/// Compact per-symbol equity & notional breakdown inside [`AblationKernelMetrics`]
+/// (`Milestone 33A`, sorted deterministically by `(symbol, venue_pair)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SymbolEquitySummary {
+    pub symbol: String,
+    pub venue_pair: String,
+    pub terminal_net_equity_delta_usd: f64,
+    pub traded_notional_usd: f64,
+}
+
 /// Compact per-kernel summary metrics extracted from [`PortfolioBasisReplayReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AblationKernelMetrics {
@@ -75,10 +85,27 @@ pub struct AblationKernelMetrics {
     pub rotation_attribution: Option<RotationAttributionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_risk_cap_plan: Option<crate::strategy::portfolio_risk::BasisPortfolioCapPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_equity_deltas: Vec<SymbolEquitySummary>,
 }
 
 impl AblationKernelMetrics {
     pub(super) fn from_report(r: &PortfolioBasisReplayReport) -> Self {
+        let mut symbol_equity_deltas: Vec<SymbolEquitySummary> = r
+            .symbols
+            .iter()
+            .map(|s| SymbolEquitySummary {
+                symbol: s.symbol.clone(),
+                venue_pair: s.venue_pair.clone(),
+                terminal_net_equity_delta_usd: s.report.terminal_net_equity_delta_usd,
+                traded_notional_usd: s.report.traded_notional_usd,
+            })
+            .collect();
+        symbol_equity_deltas.sort_by(|a, b| {
+            a.symbol
+                .cmp(&b.symbol)
+                .then_with(|| a.venue_pair.cmp(&b.venue_pair))
+        });
         Self {
             total_entries_filled: r.total_entries_filled,
             total_exits_filled: r.total_exits_filled,
@@ -101,6 +128,7 @@ impl AblationKernelMetrics {
             total_cap_rotation_exits_emitted: r.total_cap_rotation_exits_emitted,
             rotation_attribution: r.rotation_attribution.clone(),
             applied_risk_cap_plan: r.applied_risk_cap_plan.clone(),
+            symbol_equity_deltas,
         }
     }
 }
@@ -156,7 +184,28 @@ pub struct DualKernelParityCheck {
     pub rotation_attribution_parity_ok: bool,
     #[serde(default = "default_true")]
     pub applied_risk_cap_plan_match: bool,
+    #[serde(default = "default_true")]
+    pub symbol_equity_deltas_match: bool,
     pub parity_passed: bool,
+}
+
+fn symbol_equity_deltas_match(
+    a: &[SymbolEquitySummary],
+    b: &[SymbolEquitySummary],
+    tol: ParityTolerance,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.symbol == y.symbol
+                && x.venue_pair == y.venue_pair
+                && x.terminal_net_equity_delta_usd.is_finite()
+                && y.terminal_net_equity_delta_usd.is_finite()
+                && (x.terminal_net_equity_delta_usd - y.terminal_net_equity_delta_usd).abs()
+                    <= tol.pnl_usd
+                && x.traded_notional_usd.is_finite()
+                && y.traded_notional_usd.is_finite()
+                && (x.traded_notional_usd - y.traded_notional_usd).abs() <= tol.gross_notional_usd
+        })
 }
 
 fn attribution_summaries_match(
@@ -285,6 +334,11 @@ pub fn evaluate_dual_kernel_parity(
     );
     let applied_risk_cap_plan_match =
         legacy.applied_risk_cap_plan == same_kernel.applied_risk_cap_plan;
+    let symbol_equity_deltas_match = symbol_equity_deltas_match(
+        &legacy.symbol_equity_deltas,
+        &same_kernel.symbol_equity_deltas,
+        tol,
+    );
     let parity_passed = entries_filled_match
         && exits_filled_match
         && imminent_exits_match
@@ -313,7 +367,8 @@ pub fn evaluate_dual_kernel_parity(
         && downsized_entries_match
         && rotation_conservation_ok
         && rotation_attribution_parity_ok
-        && applied_risk_cap_plan_match;
+        && applied_risk_cap_plan_match
+        && symbol_equity_deltas_match;
     DualKernelParityCheck {
         entries_filled_match,
         exits_filled_match,
@@ -336,6 +391,7 @@ pub fn evaluate_dual_kernel_parity(
         rotation_conservation_ok,
         rotation_attribution_parity_ok,
         applied_risk_cap_plan_match,
+        symbol_equity_deltas_match,
         parity_passed,
     }
 }

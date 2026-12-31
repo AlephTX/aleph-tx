@@ -399,7 +399,7 @@ def _verify_cross_venue_manifest(
     tape_roots: Sequence[Path],
     reject_writable_roots: Sequence[Path],
     require_hashes: bool,
-) -> None:
+) -> dict[str, Any]:
     """Enforce root containment and recursive SHA-256 verification for cross_venue manifests.
 
     Traverses nested JSON manifests/specs (`manifest_path`, `calibration_manifest_path`,
@@ -407,11 +407,16 @@ def _verify_cross_venue_manifest(
     against each child manifest's parent directory (matching Rust `resolve_manifest_path`),
     rejecting symlinks on nested manifest paths so parent directories cannot diverge, blocking
     cyclic references while permitting valid DAG reuse (e.g., `PriorWindow` sharing).
+
+    Returns a portable cryptographic provenance summary (no host-specific paths) and, when
+    `require_hashes=True` (production sealed mode), fails closed if zero tape files were verified.
     """
     combined_roots = tuple(dict.fromkeys([*config_roots, *tape_roots]))
     top_resolved = resolved_manifest.resolve(strict=False)
     active_stack: set[Path] = {top_resolved}
     verified_nested: set[Path] = set()
+    provenance_records: list[tuple[str, str, int, str]] = []
+    counts = {"manifests": 0, "configs": 0, "tapes": 0, "other": 0}
 
     def _walk_file(node: Any, current_file: Path, prefix: str, depth: int) -> None:
         if depth > MAX_CROSS_VENUE_MANIFEST_DEPTH:
@@ -428,7 +433,7 @@ def _verify_cross_venue_manifest(
         base_dir = current_file.parent if current_file != top_resolved else (
             current_file.parent if current_file.parent.exists() else prereg_root
         )
-        for key, val in node.items():
+        for key, val in sorted(node.items()):
             label = f"{prefix}.{key}"
             if isinstance(val, (dict, list)):
                 _walk_file(val, current_file, label, depth)
@@ -440,13 +445,20 @@ def _verify_cross_venue_manifest(
             if not is_path_field:
                 continue
             is_nested_manifest = "manifest" in key_lower or "spec" in key_lower
-            if is_nested_manifest or "config" in key_lower:
+            if is_nested_manifest:
+                role = "manifests"
+                roots = config_roots
+                no_write = reject_writable_roots
+            elif "config" in key_lower:
+                role = "configs"
                 roots = config_roots
                 no_write = reject_writable_roots
             elif "tape" in key_lower or "input" in key_lower or "data" in key_lower or "capture" in key_lower:
+                role = "tapes"
                 roots = tape_roots
                 no_write = ()
             else:
+                role = "other"
                 roots = combined_roots
                 no_write = reject_writable_roots
             sha_key = key[:-5] + "_sha256" if key_lower.endswith("_path") else "sha256"
@@ -468,6 +480,7 @@ def _verify_cross_venue_manifest(
                         f"{label}: nested cross_venue manifest parent diverges from resolved "
                         f"target parent: {val}"
                     )
+            actual_sha: str | None = None
             if sha_key in node or require_hashes:
                 expected_sha = _require_hex64_field(node, sha_key, label=prefix)
                 actual_sha = _sha256_file(resolved)
@@ -476,6 +489,16 @@ def _verify_cross_venue_manifest(
                         f"{prefix} {sha_key} mismatch for {current_file}: "
                         f"expected={expected_sha} actual={actual_sha}"
                     )
+            else:
+                actual_sha = _sha256_file(resolved)
+            try:
+                byte_len = resolved.stat().st_size
+            except OSError as exc:
+                raise ValueError(
+                    f"{label}: unable to stat verified cross_venue input {resolved}: {exc}"
+                ) from exc
+            counts[role] += 1
+            provenance_records.append((role, label, byte_len, actual_sha))
             if is_nested_manifest:
                 if resolved in active_stack:
                     raise ValueError(
@@ -483,16 +506,10 @@ def _verify_cross_venue_manifest(
                     )
                 if resolved in verified_nested:
                     continue
-                try:
-                    file_size = resolved.stat().st_size
-                except OSError as exc:
-                    raise ValueError(
-                        f"{label}: unable to stat nested cross_venue manifest {resolved}: {exc}"
-                    ) from exc
-                if file_size > MAX_CROSS_VENUE_MANIFEST_BYTES:
+                if byte_len > MAX_CROSS_VENUE_MANIFEST_BYTES:
                     raise ValueError(
                         f"{label}: nested cross_venue manifest exceeds maximum size "
-                        f"({file_size} > {MAX_CROSS_VENUE_MANIFEST_BYTES} bytes): {resolved}"
+                        f"({byte_len} > {MAX_CROSS_VENUE_MANIFEST_BYTES} bytes): {resolved}"
                     )
                 try:
                     child_obj = json.loads(resolved.read_text(encoding="utf-8"))
@@ -513,6 +530,27 @@ def _verify_cross_venue_manifest(
                 verified_nested.add(resolved)
 
     _walk_file(manifest_obj, top_resolved, "manifest", 0)
+    if require_hashes and counts["tapes"] == 0:
+        raise ValueError(
+            f"cross_venue prereg manifest verified 0 tape inputs in production mode: {resolved_manifest}"
+        )
+
+    bundle_hasher = hashlib.sha256()
+    bundle_hasher.update(len(provenance_records).to_bytes(8, "little"))
+    for role, rec_label, byte_len, rec_sha in provenance_records:
+        for field in (role, rec_label, rec_sha):
+            encoded = field.encode("utf-8")
+            bundle_hasher.update(len(encoded).to_bytes(8, "little"))
+            bundle_hasher.update(encoded)
+        bundle_hasher.update(byte_len.to_bytes(8, "little"))
+    return {
+        "verified_manifests": counts["manifests"],
+        "verified_configs": counts["configs"],
+        "verified_tapes": counts["tapes"],
+        "verified_other": counts["other"],
+        "verified_total_inputs": len(provenance_records),
+        "inputs_bundle_sha256": bundle_hasher.hexdigest(),
+    }
 
 
 def _parse_shadow_manifest(
@@ -1692,6 +1730,7 @@ def run_blind_eval_gateway(
     multi_window_mode = False
     initial_capital_usd = 400.0
     window_specs: list[dict[str, Any]] = []
+    cross_venue_provenance: dict[str, Any] | None = None
     if eval_command is None:
         base_cmd = ALLOWED_EVALUATORS.get(evaluator)
         if base_cmd is None:
@@ -1738,7 +1777,7 @@ def run_blind_eval_gateway(
                         require_evaluator_sha256=production_mode,
                     )
                     if evaluator == "cross_venue":
-                        _verify_cross_venue_manifest(
+                        cross_venue_provenance = _verify_cross_venue_manifest(
                             manifest_obj,
                             resolved_manifest,
                             prereg_root=prereg_root,
@@ -1959,6 +1998,8 @@ def run_blind_eval_gateway(
         }
         if release_meta is not None:
             receipt.update(release_meta)
+        if cross_venue_provenance is not None:
+            receipt["cross_venue_verified_inputs"] = cross_venue_provenance
         payload = (json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         os.lseek(lock_fd, 0, os.SEEK_END)
         _write_all(lock_fd, payload)

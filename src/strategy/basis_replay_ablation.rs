@@ -21,7 +21,8 @@ use guard::validate_unsealed_path;
 pub use guard::{validate_unsealed_identifier, validate_unsealed_manifest};
 pub use metrics::{
     AblationArmReport, AblationBaselineDeltas, AblationKernelMetrics, DualKernelParityCheck,
-    ParityTolerance, PortfolioAblationMatrixReport, evaluate_dual_kernel_parity,
+    ParityTolerance, PortfolioAblationMatrixReport, SymbolEquitySummary,
+    evaluate_dual_kernel_parity,
 };
 
 /// Risk-cap allocation plan override mode for one arm of a multi-feature ablation matrix

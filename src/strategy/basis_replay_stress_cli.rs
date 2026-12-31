@@ -11,7 +11,7 @@ use super::super::promotion::WalkForwardPromotionOverrides;
 use super::super::*;
 use super::run_walkforward_stress_from_spec_file_with_options;
 
-const STRESS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] <STRESS_SPEC>";
+const STRESS_CLI_USAGE: &str = "Usage: cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>] [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation] [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] <STRESS_SPEC>";
 
 #[derive(Debug, Clone)]
 struct StressCliArgs {
@@ -25,6 +25,8 @@ struct StressCliArgs {
     evaluate_promotion: bool,
     max_pbo: Option<f64>,
     pbo_embargo: Option<usize>,
+    max_top_window_share: Option<f64>,
+    max_top_symbol_share: Option<f64>,
 }
 
 fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
@@ -38,6 +40,8 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
     let mut evaluate_promotion = false;
     let mut max_pbo: Option<f64> = None;
     let mut pbo_embargo: Option<usize> = None;
+    let mut max_top_window_share: Option<f64> = None;
+    let mut max_top_symbol_share: Option<f64> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -119,6 +123,52 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
                     .with_context(|| format!("invalid --pbo-embargo '{raw}'"))?,
             );
             idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-top-window-share=") {
+            ensure!(
+                max_top_window_share.is_none(),
+                "duplicate --max-top-window-share flag"
+            );
+            max_top_window_share = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-top-window-share '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-top-window-share" {
+            ensure!(
+                max_top_window_share.is_none(),
+                "duplicate --max-top-window-share flag"
+            );
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--max-top-window-share requires a float; {STRESS_CLI_USAGE}")
+            })?;
+            max_top_window_share = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-top-window-share '{raw}'"))?,
+            );
+            idx += 2;
+        } else if let Some(raw) = arg.strip_prefix("--max-top-symbol-share=") {
+            ensure!(
+                max_top_symbol_share.is_none(),
+                "duplicate --max-top-symbol-share flag"
+            );
+            max_top_symbol_share = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-top-symbol-share '{raw}'"))?,
+            );
+            idx += 1;
+        } else if arg == "--max-top-symbol-share" {
+            ensure!(
+                max_top_symbol_share.is_none(),
+                "duplicate --max-top-symbol-share flag"
+            );
+            let raw = args.get(idx + 1).with_context(|| {
+                format!("--max-top-symbol-share requires a float; {STRESS_CLI_USAGE}")
+            })?;
+            max_top_symbol_share = Some(
+                raw.parse::<f64>()
+                    .with_context(|| format!("invalid --max-top-symbol-share '{raw}'"))?,
+            );
+            idx += 2;
         } else if arg == "--strict-parity" {
             strict_parity = true;
             idx += 1;
@@ -156,12 +206,15 @@ fn parse_stress_cli_args(args: &[String]) -> Result<StressCliArgs> {
         evaluate_promotion,
         max_pbo,
         pbo_embargo,
+        max_top_window_share,
+        max_top_symbol_share,
     })
 }
 
 /// Execute `cross_venue basis-portfolio-stress --cohort <LABEL> [--markdown-out <PATH>]
 /// [--json-out <PATH>] [--strict-parity] [--require-survival] [--include-pair-rotation]
-/// [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>] <STRESS_SPEC>`.
+/// [--evaluate-promotion] [--max-pbo <FLOAT>] [--pbo-embargo <USIZE>]
+/// [--max-top-window-share <FLOAT>] [--max-top-symbol-share <FLOAT>] <STRESS_SPEC>`.
 pub fn run_portfolio_stress_cli_args(args: &[String]) -> Result<serde_json::Value> {
     let parsed = parse_stress_cli_args(args)?;
     validate_unsealed_identifier("cohort_label", &parsed.cohort)?;
@@ -182,6 +235,8 @@ pub fn run_portfolio_stress_cli_args(args: &[String]) -> Result<serde_json::Valu
             evaluate_promotion: parsed.evaluate_promotion,
             max_pbo: parsed.max_pbo,
             pbo_embargo_windows: parsed.pbo_embargo,
+            max_top_window_share: parsed.max_top_window_share,
+            max_top_symbol_share: parsed.max_top_symbol_share,
         },
         env_trials,
         ParityTolerance::default(),

@@ -5,6 +5,10 @@
 //! Strictly offline, zero external dependencies, zero I/O, zero `.unwrap()`/`.expect()`, and
 //! fail-closed on non-finite inputs, insufficient windows, parity breaches, or risk limit violations.
 
+use super::concentration::{
+    ArmConcentrationAudit, compute_arm_concentration_audit, evaluate_concentration_gates,
+    summary_markdown as concentration_summary_markdown, validate_concentration_policy,
+};
 use super::pbo::{
     PboObjective, WalkForwardPboAudit, WalkForwardPboConfig, evaluate_walkforward_cscv_pbo,
 };
@@ -82,6 +86,18 @@ pub struct WalkForwardPromotionPolicy {
     /// Ranking metric for CSCV/PBO when `max_pbo` is enabled (default `WindowSharpe`).
     #[serde(default, skip_serializing_if = "PboObjective::is_default")]
     pub pbo_objective: PboObjective,
+    /// Optional Attack-3 cap on single-window share of positive window equities in `(0, 1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_top_window_share: Option<f64>,
+    /// Optional Attack-3 floor on Leave-One-Window-Out cumulative equity in USD (strictly `>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ex_best_window_equity_usd: Option<f64>,
+    /// Optional Attack-2 cap on single-symbol share of positive symbol equities in `(0, 1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_top_symbol_share: Option<f64>,
+    /// Optional Attack-2 floor on Leave-One-Symbol-Out cumulative equity in USD (strictly `>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ex_best_symbol_equity_usd: Option<f64>,
 }
 
 /// Optional CLI overrides merged onto a spec's `promotion_policy` without clobbering custom
@@ -91,6 +107,8 @@ pub struct WalkForwardPromotionOverrides {
     pub evaluate_promotion: bool,
     pub max_pbo: Option<f64>,
     pub pbo_embargo_windows: Option<usize>,
+    pub max_top_window_share: Option<f64>,
+    pub max_top_symbol_share: Option<f64>,
 }
 
 impl WalkForwardPromotionOverrides {
@@ -103,7 +121,9 @@ impl WalkForwardPromotionOverrides {
         if effective.is_none()
             && (self.evaluate_promotion
                 || self.max_pbo.is_some()
-                || self.pbo_embargo_windows.is_some())
+                || self.pbo_embargo_windows.is_some()
+                || self.max_top_window_share.is_some()
+                || self.max_top_symbol_share.is_some())
         {
             effective = Some(WalkForwardPromotionPolicy::default());
         }
@@ -113,6 +133,12 @@ impl WalkForwardPromotionOverrides {
             }
             if let Some(emb) = self.pbo_embargo_windows {
                 p.pbo_embargo_windows = Some(emb);
+            }
+            if let Some(w) = self.max_top_window_share {
+                p.max_top_window_share = Some(w);
+            }
+            if let Some(s) = self.max_top_symbol_share {
+                p.max_top_symbol_share = Some(s);
             }
             p.validate()?;
         }
@@ -137,6 +163,10 @@ impl Default for WalkForwardPromotionPolicy {
             max_pbo: None,
             pbo_embargo_windows: None,
             pbo_objective: PboObjective::WindowSharpe,
+            max_top_window_share: None,
+            min_ex_best_window_equity_usd: None,
+            max_top_symbol_share: None,
+            min_ex_best_symbol_equity_usd: None,
         }
     }
 }
@@ -198,6 +228,7 @@ impl WalkForwardPromotionPolicy {
                 "promotion_policy.pbo_objective requires promotion_policy.max_pbo to be set"
             );
         }
+        validate_concentration_policy(self)?;
         Ok(())
     }
 }
@@ -219,6 +250,8 @@ pub struct ArmPromotionAudit {
     pub cum_eq_ci90_high_usd: f64,
     pub delta_eq_ci90_low_usd: f64,
     pub delta_eq_ci90_high_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concentration: Option<ArmConcentrationAudit>,
     pub elimination_reasons: Vec<String>,
     pub hold_reasons: Vec<String>,
 }
@@ -289,6 +322,7 @@ impl WalkForwardPromotionAudit {
         if let Some(pbo) = &self.pbo_audit {
             out.push_str(&pbo.summary_markdown());
         }
+        out.push_str(&concentration_summary_markdown(&self.arms));
         out
     }
 }
@@ -639,9 +673,13 @@ pub fn evaluate_walkforward_promotion(
             _ => None,
         };
 
-        let elimination_reasons = collect_elimination_reasons(arm, policy);
+        let conc = compute_arm_concentration_audit(&report.windows, a_idx)?;
+        let (conc_elim, conc_hold) = evaluate_concentration_gates(&conc, policy);
+        let mut elimination_reasons = collect_elimination_reasons(arm, policy);
+        elimination_reasons.extend(conc_elim);
         let mut hold_reasons = Vec::new();
         if elimination_reasons.is_empty() {
+            hold_reasons.extend(conc_hold);
             if arm.window_count < policy.min_windows {
                 hold_reasons.push(format!(
                     "insufficient_windows({}<{})",
@@ -712,6 +750,7 @@ pub fn evaluate_walkforward_promotion(
             cum_eq_ci90_high_usd,
             delta_eq_ci90_low_usd,
             delta_eq_ci90_high_usd,
+            concentration: Some(conc),
             elimination_reasons,
             hold_reasons,
         });

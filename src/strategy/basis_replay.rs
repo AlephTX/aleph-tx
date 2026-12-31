@@ -5115,6 +5115,9 @@ pub mod stats_math;
 #[path = "basis_replay_pbo.rs"]
 pub mod pbo;
 
+#[path = "basis_replay_concentration.rs"]
+pub mod concentration;
+
 #[path = "basis_replay_promotion.rs"]
 pub mod promotion;
 
@@ -5124,7 +5127,7 @@ pub use stress::run_portfolio_stress_cli_args;
 
 #[path = "basis_replay_dossier.rs"]
 pub mod dossier;
-pub use dossier::run_portfolio_dossier_cli_args;
+pub use dossier::{run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args};
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;

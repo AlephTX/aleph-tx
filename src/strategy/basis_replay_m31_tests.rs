@@ -65,6 +65,7 @@ pub(super) fn mk_pbo_window_report(
             total_cap_rotation_exits_emitted: 0,
             rotation_attribution: None,
             applied_risk_cap_plan: None,
+            symbol_equity_deltas: Vec::new(),
         };
         let parity = DualKernelParityCheck {
             entries_filled_match: parity_ok,
@@ -88,6 +89,7 @@ pub(super) fn mk_pbo_window_report(
             rotation_conservation_ok: parity_ok,
             rotation_attribution_parity_ok: parity_ok,
             applied_risk_cap_plan_match: parity_ok,
+            symbol_equity_deltas_match: parity_ok,
             parity_passed: parity_ok,
         };
         arms.push(AblationArmReport {
@@ -337,6 +339,7 @@ fn m31_a_cscv_pbo_overfit_vs_robust_prior_window_embargo_and_promotion_gate() {
         max_pbo: Some(0.50),
         pbo_embargo_windows: None,
         pbo_objective: PboObjective::WindowSharpe,
+        ..WalkForwardPromotionPolicy::default()
     };
     let robust_promo = evaluate_walkforward_promotion(&robust_wf, Some(10), &promo_policy).unwrap();
     assert_eq!(
@@ -379,6 +382,7 @@ fn m31_a_cscv_pbo_overfit_vs_robust_prior_window_embargo_and_promotion_gate() {
         evaluate_promotion: true,
         max_pbo: Some(0.45),
         pbo_embargo_windows: Some(1),
+        ..WalkForwardPromotionOverrides::default()
     }
     .resolve(Some(custom_spec_pol))
     .unwrap()

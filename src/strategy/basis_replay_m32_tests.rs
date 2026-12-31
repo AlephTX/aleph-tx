@@ -537,6 +537,7 @@ fn m32_b_default_target_arm_prefers_retained_and_hold_over_eliminated_high_equit
         cum_eq_ci90_high_usd: 20.0,
         delta_eq_ci90_low_usd: 0.0,
         delta_eq_ci90_high_usd: 0.0,
+        concentration: None,
         elimination_reasons: Vec::new(),
         hold_reasons: Vec::new(),
     };
