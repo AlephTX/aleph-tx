@@ -3,6 +3,7 @@ use aleph_tx::strategy::basis_replay::{
     run_portfolio_audit_bundle_cli_args, run_portfolio_audit_ledger_cli_args,
     run_portfolio_calibrate_risk_cli_args, run_portfolio_compare_dossiers_cli_args,
     run_portfolio_dossier_cli_args, run_portfolio_export_risk_caps_cli_args,
+    run_portfolio_freeze_spec_cli_args, run_portfolio_lint_spec_cli_args,
     run_portfolio_replay_cli_args, run_portfolio_stress_cli_args,
     run_portfolio_verify_dossier_cli_args, run_portfolio_verify_packet_cli_args,
     run_portfolio_verify_risk_caps_cli_args, run_portfolio_walkforward_cli_args,
@@ -26,6 +27,8 @@ pub(super) fn handles(command: &str) -> bool {
             | "basis-portfolio-audit-bundle"
             | "basis-portfolio-audit-ledger"
             | "basis-portfolio-verify-packet"
+            | "basis-portfolio-lint-spec"
+            | "basis-portfolio-freeze-spec"
     )
 }
 
@@ -45,6 +48,8 @@ pub(super) fn run(command: &str, rest: &[String]) -> Result<serde_json::Value> {
         "basis-portfolio-audit-bundle" => run_portfolio_audit_bundle_cli_args(rest),
         "basis-portfolio-audit-ledger" => run_portfolio_audit_ledger_cli_args(rest),
         "basis-portfolio-verify-packet" => run_portfolio_verify_packet_cli_args(rest),
+        "basis-portfolio-lint-spec" => run_portfolio_lint_spec_cli_args(rest),
+        "basis-portfolio-freeze-spec" => run_portfolio_freeze_spec_cli_args(rest),
         other => anyhow::bail!("unknown basis CLI command '{other}'"),
     }
 }

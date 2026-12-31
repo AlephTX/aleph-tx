@@ -5127,49 +5127,44 @@ pub mod stability;
 #[path = "basis_replay_efficiency.rs"]
 pub mod efficiency;
 
-#[path = "basis_replay_tail.rs"]
-pub mod tail;
-
-#[path = "basis_replay_regime.rs"]
-pub mod regime;
-
-#[path = "basis_replay_promotion.rs"]
-pub mod promotion;
-
 #[path = "basis_replay_elasticity.rs"]
 pub mod elasticity;
-
+#[path = "basis_replay_promotion.rs"]
+pub mod promotion;
+#[path = "basis_replay_regime.rs"]
+pub mod regime;
 #[path = "basis_replay_stress.rs"]
 pub mod stress;
+#[path = "basis_replay_tail.rs"]
+pub mod tail;
 pub use stress::run_portfolio_stress_cli_args;
-
 #[path = "basis_replay_dossier.rs"]
 pub mod dossier;
 pub use dossier::{run_portfolio_dossier_cli_args, run_portfolio_verify_dossier_cli_args};
-
 #[path = "basis_replay_dossier_diff.rs"]
 pub mod dossier_diff;
 pub use dossier_diff::run_portfolio_compare_dossiers_cli_args;
-
 #[path = "basis_replay_risk_export.rs"]
 pub mod risk_export;
 pub use risk_export::run_portfolio_export_risk_caps_cli_args;
-
 #[path = "basis_replay_risk_verify.rs"]
 pub mod risk_verify;
 pub use risk_verify::run_portfolio_verify_risk_caps_cli_args;
-
 #[path = "basis_replay_bundle_audit.rs"]
 pub mod bundle_audit;
 pub use bundle_audit::run_portfolio_audit_bundle_cli_args;
-
 #[path = "basis_replay_ledger.rs"]
 pub mod ledger;
 pub use ledger::run_portfolio_audit_ledger_cli_args;
-
 #[path = "basis_replay_packet.rs"]
 pub mod packet;
 pub use packet::run_portfolio_verify_packet_cli_args;
+#[path = "basis_replay_lint.rs"]
+pub mod lint;
+pub use lint::run_portfolio_lint_spec_cli_args;
+#[path = "basis_replay_freeze.rs"]
+pub mod freeze;
+pub use freeze::run_portfolio_freeze_spec_cli_args;
 
 #[path = "basis_replay_decision_clock.rs"]
 mod decision_clock;
