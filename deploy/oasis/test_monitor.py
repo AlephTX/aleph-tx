@@ -1923,6 +1923,61 @@ class Wave3MonitorUpgradeTest(unittest.TestCase):
         self.assertEqual(parsed["metrics"]["alephtx_feeder_up"], 1.0)
         self.assertEqual(parsed["venues"]["arcus"]["alephtx_feeder_venue_bbo_writes_total"], 42.0)
 
+    def test_lean_trading_only_capture_disabled_skips_capture_dir_and_flywheel_subprocess(self) -> None:
+        import sync_monitor_env
+
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as td:
+            cap_dir = Path(td) / "captures"
+            tel_dir = Path(td) / "telemetry"
+            cap_dir.mkdir()
+            tel_dir.mkdir()
+            usage_19g = mock.Mock(free=19 * gib, total=30 * gib)
+            with (
+                mock.patch.object(monitor, "CAPTURE_DIR", str(cap_dir)),
+                mock.patch.object(monitor, "TELEMETRY_DIR", str(tel_dir)),
+                mock.patch.object(monitor, "CAPTURE_ENABLED", False),
+                mock.patch.object(monitor, "DISK_WARN_FREE_GIB", 8.0),
+                mock.patch.object(monitor.shutil, "disk_usage", return_value=usage_19g),
+                mock.patch.object(monitor.subprocess, "run", side_effect=AssertionError("must not shell out")),
+            ):
+                disk = monitor.disk_status()
+                assert disk is not None
+                self.assertEqual(disk["path"], str(tel_dir))
+                self.assertEqual(disk["severity"], "ok")
+                self.assertEqual(disk["warn_free_gib"], 8.0)
+
+                fw = monitor.flywheel_status()
+                self.assertEqual(fw, {"enabled": False, "state": "disabled"})
+
+                prom = monitor.format_prometheus_metrics(
+                    service_map={},
+                    market_rows=[],
+                    disk=disk,
+                    clock={},
+                    cpu_stat={},
+                    alerts=[],
+                    summary={},
+                    flywheel=fw,
+                )
+                self.assertFalse(
+                    any(line.startswith("alephtx_flywheel_") for line in prom.splitlines())
+                )
+
+        # sync_monitor_env preserves both lean-node monitor knobs across re-syncs.
+        pairs = sync_monitor_env.build_monitor_env(
+            {"HYPERLIQUID_ACCOUNT_ADDRESS": "0x" + "11" * 20, "ARCUS_PRIVATE_KEY": "secret"},
+            {
+                "ALEPH_MONITOR_CAPTURE_ENABLED": "0",
+                "ALEPH_MONITOR_DISK_WARN_FREE_GIB": "8",
+                "ALEPH_MONITOR_CONTROL_TOKEN": "tok",
+            },
+        )
+        as_dict = dict(pairs)
+        self.assertEqual(as_dict["ALEPH_MONITOR_CAPTURE_ENABLED"], "0")
+        self.assertEqual(as_dict["ALEPH_MONITOR_DISK_WARN_FREE_GIB"], "8")
+        self.assertNotIn("ARCUS_PRIVATE_KEY", as_dict)
+
 
 if __name__ == "__main__":
     unittest.main()

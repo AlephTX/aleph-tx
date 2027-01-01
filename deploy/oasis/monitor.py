@@ -33,12 +33,28 @@ except ModuleNotFoundError:  # pragma: no cover
     tomllib = None
 
 if __package__:
-    from .alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, disk_severity, evaluate, parse_heartbeat_interval
+    from .alerts import (
+        QUOTE_STALE_MS,
+        Alerter,
+        DeadManHeartbeat,
+        disk_severity,
+        evaluate,
+        parse_disk_warn_free_gib,
+        parse_heartbeat_interval,
+    )
     from .archive_health import archive_progress
     from .quote_consumption import invocation_digest, source_digest
     from .telemetry_store import TelemetryStore, is_mainnet_session
 else:
-    from alerts import QUOTE_STALE_MS, Alerter, DeadManHeartbeat, disk_severity, evaluate, parse_heartbeat_interval
+    from alerts import (
+        QUOTE_STALE_MS,
+        Alerter,
+        DeadManHeartbeat,
+        disk_severity,
+        evaluate,
+        parse_disk_warn_free_gib,
+        parse_heartbeat_interval,
+    )
     from archive_health import archive_progress
     from quote_consumption import invocation_digest, source_digest
     from telemetry_store import TelemetryStore, is_mainnet_session
@@ -80,8 +96,21 @@ FEEDER_CONFIG = os.environ.get("ALEPH_FEEDER_CONFIG", "/etc/aleph-tx/feeder.toml
 ACCOUNT_REFRESH = 20
 DEFAULT_STATIC = ROOT / "dashboard" if (ROOT / "dashboard").is_dir() else ROOT.parents[1] / "dashboard" / "dist"
 STATIC = Path(os.environ.get("ALEPH_DASHBOARD_DIR", DEFAULT_STATIC)).resolve()
+def _parse_bool_env(raw: str | None, *, default: bool) -> bool:
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm in ("0", "false", "no", "off"):
+        return False
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
 TELEMETRY_DIR = os.environ.get("ALEPH_TELEMETRY_DIR", "/var/lib/aleph-tx-telemetry")
 CAPTURE_DIR = os.environ.get("ALEPH_CAPTURE_DIR", "/var/lib/aleph-tx-captures")
+CAPTURE_ENABLED = _parse_bool_env(os.environ.get("ALEPH_MONITOR_CAPTURE_ENABLED"), default=True)
+DISK_WARN_FREE_GIB = parse_disk_warn_free_gib(os.environ.get("ALEPH_MONITOR_DISK_WARN_FREE_GIB"))
 DB_PATH = os.environ.get("ALEPH_MONITOR_DB", "/var/lib/aleph-tx-monitor/telemetry.sqlite3")
 CONTROL_TOKEN = os.environ.get("ALEPH_MONITOR_CONTROL_TOKEN", "")
 ALERT_WEBHOOK = os.environ.get("ALEPH_MONITOR_ALERT_WEBHOOK", "").strip()
@@ -1367,8 +1396,14 @@ def cgroup_cpu_status(path: str | Path | None = None) -> dict[str, Any]:
     return {"state": "ok", "path": str(target), **parsed}
 
 
-def disk_status(paths=(CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")):
-    candidates = [Path(candidate) for candidate in paths]
+def disk_status(paths=None):
+    if paths is None:
+        paths = (
+            (CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")
+            if CAPTURE_ENABLED and CAPTURE_DIR
+            else (TELEMETRY_DIR, DB_PATH, "/")
+        )
+    candidates = [Path(candidate) for candidate in paths if str(candidate)]
     if not candidates:
         return None
     target: Path | None = None
@@ -1396,8 +1431,14 @@ def disk_status(paths=(CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")):
     if usage.total <= 0:
         return {"state": "unavailable", "path": str(target), "error": "non_positive_total"}
     free_gib = round(usage.free / (1 << 30), 2)
-    severity, _ = disk_severity(free_gib, usage.free, capture=target == Path(CAPTURE_DIR))
-    return {
+    is_capture = CAPTURE_ENABLED and bool(CAPTURE_DIR) and target == Path(CAPTURE_DIR)
+    severity, warn_threshold = disk_severity(
+        free_gib,
+        usage.free,
+        capture=is_capture,
+        warn_free_gib=DISK_WARN_FREE_GIB,
+    )
+    out = {
         "state": "ok",
         "severity": severity,
         "path": str(target),
@@ -1406,6 +1447,9 @@ def disk_status(paths=(CAPTURE_DIR, TELEMETRY_DIR, DB_PATH, "/")):
         "total_gib": round(usage.total / (1 << 30), 2),
         "used_pct": round((usage.total - usage.free) / usage.total * 100.0, 1),
     }
+    if DISK_WARN_FREE_GIB is not None:
+        out["warn_free_gib"] = warn_threshold
+    return out
 
 
 def parse_flywheel_journal(text: str) -> dict[str, Any]:
@@ -1476,6 +1520,8 @@ def parse_flywheel_journal(text: str) -> dict[str, Any]:
 
 def flywheel_status(capture_dir: str | Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Read-only probe of flywheel upload failures and Drive backoff checkpoint."""
+    if capture_dir is None and not CAPTURE_ENABLED:
+        return {"enabled": False, "state": "disabled"}
     now_ts = time.time() if now is None else now
     target_dir = Path(CAPTURE_DIR if capture_dir is None else capture_dir)
     cache_key = _flywheel_cache_key(target_dir)

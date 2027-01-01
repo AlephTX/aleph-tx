@@ -590,6 +590,8 @@ async fn run_cli() -> Result<()> {
                     "status": "ok",
                     "portfolio_id": cfg.portfolio_id,
                     "portfolio_max_notional_usd": cfg.portfolio_max_notional_usd,
+                    "max_open_pairs": cfg.max_open_pairs,
+                    "max_open_slots_per_venue": cfg.max_open_slots_per_venue,
                     "pair_count": pairs.len(),
                     "verified_legacy_slots": verified_legacy_slots,
                     "pairs": pairs,

@@ -693,12 +693,8 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
     set_acct(&mut tele_cap, "trade_xyz", 100.0, 60.0);
     set_acct(&mut tele_cap, "entropy", 1_000.0, 1_000.0);
     let empty_sib = SiblingBudgetSnapshot {
-        pending_position_confirmation: false,
-        confirmed_unplanned_residual: false,
         valuation_window: Some((0, u64::MAX)),
-        agg_notional: 0.0,
-        primary_venue_open: 0.0,
-        hedge_venue_open: 0.0,
+        ..SiblingBudgetSnapshot::default()
     };
     let flat_slot = SlotValuation::new(0.0, Some((0, u64::MAX)));
     let tight = PortfolioRiskCaps {
@@ -771,6 +767,8 @@ fn m18_margin_efficiency_ranking_rth_vs_off_hours_post_trade_cap_and_validation(
         risk_cap_plan: None,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,
+        max_open_pairs: None,
+        max_open_slots_per_venue: Default::default(),
         non_blocking_passive_supervision: false,
         base: c_btc,
         pairs: vec![PairPortfolioSlotOverride {

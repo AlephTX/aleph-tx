@@ -371,6 +371,8 @@ where
     let mut virtual_agg_one_side_usd = 0.0_f64;
     let mut virtual_venue_open = BTreeMap::<&'static str, f64>::new();
     let mut virtual_venue_margin = BTreeMap::<&'static str, f64>::new();
+    let mut virtual_open_pairs_delta = 0_isize;
+    let mut virtual_venue_open_slots_delta = [0_isize; super::slot_caps::VENUE_SLOT_CAP_LEN];
     let mut outcomes = Vec::with_capacity(order.len());
     for pos in 0..order.len() {
         let idx = order[pos];
@@ -394,22 +396,20 @@ where
             .max(cfg.hedge.min_order_notional_usd);
         let (p_venue, h_venue) = (cfg.primary.venue.as_str(), cfg.hedge.venue.as_str());
         let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
+        let before_open_slot = super::slot_caps::slot_counts_as_open(&coords[idx]);
         let before_sib = SlotSiblingState::capture(&coords[idx]);
         coords[idx].observe_pre_step_funding_settlements(slot_now, fx_provider);
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
         let gate_budget = telemetry.capture_active_slot_gate_budget(coords, idx, p_venue, h_venue);
-        siblings.agg_notional = (siblings.agg_notional + virtual_agg_one_side_usd).max(0.0);
-        siblings.primary_venue_open = (siblings.primary_venue_open
-            + virtual_venue_open.get(p_venue).copied().unwrap_or(0.0))
-        .max(0.0);
-        siblings.hedge_venue_open = (siblings.hedge_venue_open
-            + virtual_venue_open.get(h_venue).copied().unwrap_or(0.0))
-        .max(0.0);
-        let extra_margin = (
-            virtual_venue_margin.get(p_venue).copied().unwrap_or(0.0),
-            virtual_venue_margin.get(h_venue).copied().unwrap_or(0.0),
-        );
+        let ov = VirtualSweepOverlay {
+            agg_one_side_usd: virtual_agg_one_side_usd,
+            venue_open: Some(&virtual_venue_open),
+            venue_margin: Some(&virtual_venue_margin),
+            open_pairs_delta: virtual_open_pairs_delta,
+            venue_open_slots_delta: Some(&virtual_venue_open_slots_delta),
+        };
+        let extra_margin = siblings.apply_virtual_overlay(ov, p_venue, h_venue);
         let before_fx_blocks = coords[idx].metrics().fx_blocks;
         let mut observed_fx: Option<(u64, Option<FxQuote>)> = None;
         let mut last_budget_block: Option<&'static str> = None;
@@ -461,11 +461,6 @@ where
                 last_budget_block = Some(reason);
             }
             dec
-        };
-        let ov = VirtualSweepOverlay {
-            agg_one_side_usd: virtual_agg_one_side_usd,
-            venue_open: Some(&virtual_venue_open),
-            venue_margin: Some(&virtual_venue_margin),
         };
         let rot_ctx = super::types::RotationStepCtx {
             telemetry,
@@ -520,6 +515,15 @@ where
                         *virtual_venue_margin.entry(p_venue).or_insert(0.0) += margin_usd;
                         *virtual_venue_margin.entry(h_venue).or_insert(0.0) += margin_usd;
                     }
+                    if !before_open_slot {
+                        super::slot_caps::apply_shadow_virtual_slot_delta(
+                            &mut virtual_open_pairs_delta,
+                            &mut virtual_venue_open_slots_delta,
+                            p_venue,
+                            h_venue,
+                            1,
+                        );
+                    }
                     mutated_virtual = true;
                 }
             }
@@ -538,6 +542,8 @@ where
                     &mut virtual_agg_one_side_usd,
                     &mut virtual_venue_open,
                     &mut virtual_venue_margin,
+                    &mut virtual_open_pairs_delta,
+                    &mut virtual_venue_open_slots_delta,
                 );
             }
             _ => {}
@@ -588,6 +594,8 @@ where
                     agg_one_side_usd: virtual_agg_one_side_usd,
                     venue_open: Some(&virtual_venue_open),
                     venue_margin: Some(&virtual_venue_margin),
+                    open_pairs_delta: virtual_open_pairs_delta,
+                    venue_open_slots_delta: Some(&virtual_venue_open_slots_delta),
                 };
                 let mut nb = telemetry.ranking_budget_with_policy(
                     coords,
@@ -676,6 +684,7 @@ pub async fn run_portfolio_shadow_with_options(
         flat_ranking_mode: cfg.flat_ranking_mode,
         funding_carry_ranking: cfg.funding_carry_ranking,
         cap_rotation: cfg.cap_rotation,
+        slot_caps: cfg.slot_caps(),
     };
     let mut rotation_state = PortfolioRotationState::new(coords.len());
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs);
@@ -735,61 +744,47 @@ pub async fn run_portfolio_shadow_with_options(
 }
 
 #[cfg(test)]
-#[path = "pair_basis_portfolio_shadow_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "pair_basis_portfolio_shadow_m14_tests.rs"]
 mod m14_tests;
-
 #[cfg(test)]
 #[path = "pair_basis_portfolio_shadow_m15_tests.rs"]
 mod m15_tests;
-
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m16_tests.rs"]
 mod m16_tests;
-
-#[cfg(test)]
-#[path = "pair_basis_portfolio_m18_tests.rs"]
-mod m18_tests;
-
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m18_r2_tests.rs"]
 mod m18_r2_tests;
-
 #[cfg(test)]
-#[path = "pair_basis_portfolio_m19_tests.rs"]
-mod m19_tests;
-
+#[path = "pair_basis_portfolio_m18_tests.rs"]
+mod m18_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m19_r2_tests.rs"]
 mod m19_r2_tests;
-
 #[cfg(test)]
-#[path = "pair_basis_portfolio_m20_tests.rs"]
-mod m20_tests;
-
+#[path = "pair_basis_portfolio_m19_tests.rs"]
+mod m19_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m20_r2_tests.rs"]
 mod m20_r2_tests;
-
 #[cfg(test)]
-#[path = "pair_basis_portfolio_m22_tests.rs"]
-mod m22_tests;
-
+#[path = "pair_basis_portfolio_m20_tests.rs"]
+mod m20_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m22_r2_tests.rs"]
 mod m22_r2_tests;
-
 #[cfg(test)]
-#[path = "pair_basis_portfolio_m23_tests.rs"]
-mod m23_tests;
-
+#[path = "pair_basis_portfolio_m22_tests.rs"]
+mod m22_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m23_r2_tests.rs"]
 mod m23_r2_tests;
-
+#[cfg(test)]
+#[path = "pair_basis_portfolio_m23_tests.rs"]
+mod m23_tests;
 #[cfg(test)]
 #[path = "pair_basis_portfolio_m24_tests.rs"]
 mod m24_tests;
+#[cfg(test)]
+#[path = "pair_basis_portfolio_shadow_tests.rs"]
+mod tests;

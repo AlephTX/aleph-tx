@@ -6,7 +6,10 @@ use crate::daily_loss::DailyLossGuard;
 use crate::runtime::pair_basis_portfolio::config::{
     PortfolioFlatRankingMode, PortfolioNotionalCapBasis,
 };
-use crate::runtime::pair_basis_portfolio::{PortfolioLoopPolicy, PortfolioRiskCaps};
+use crate::runtime::pair_basis_portfolio::slot_caps::{VENUE_SLOT_CAP_LEN, slot_counts_as_open};
+use crate::runtime::pair_basis_portfolio::{
+    PortfolioLoopPolicy, PortfolioRiskCaps, PortfolioSlotCaps,
+};
 use crate::runtime::venue_port::{LegRole, VenuePort};
 use crate::strategy::basis_core::session_regime_at;
 use crate::strategy::basis_funding_ranking::FundingCarryRankingConfig;
@@ -26,6 +29,7 @@ pub(in crate::runtime::pair_basis_portfolio) struct SlotSiblingState {
     val_window: Option<(u64, u64)>,
     open_notional_usd: f64,
     intra_equity_deduction_usd: f64,
+    open_slot: bool,
     pending_confirm: bool,
     confirmed_residual: bool,
 }
@@ -38,6 +42,7 @@ impl SlotSiblingState {
             val_window: c.open_valuation_valid_window(),
             open_notional_usd: c.open_notional_usd(),
             intra_equity_deduction_usd: c.total_intra_equity_deduction_usd(),
+            open_slot: slot_counts_as_open(c),
             pending_confirm: c.has_pending_position_confirmation(),
             confirmed_residual: c.confirmed_unplanned_residual_since_ms().is_some(),
         }
@@ -59,6 +64,7 @@ impl SlotSiblingState {
         fresh(self.val_window) != fresh(before.val_window)
             || (self.open_notional_usd - before.open_notional_usd).abs() > 1e-6
             || ded_changed
+            || self.open_slot != before.open_slot
             || self.pending_confirm != before.pending_confirm
             || self.confirmed_residual != before.confirmed_residual
     }
@@ -93,6 +99,9 @@ pub(in crate::runtime::pair_basis_portfolio) struct VirtualSweepOverlay<'a> {
         Option<&'a BTreeMap<&'static str, f64>>,
     pub(in crate::runtime::pair_basis_portfolio) venue_margin:
         Option<&'a BTreeMap<&'static str, f64>>,
+    pub(in crate::runtime::pair_basis_portfolio) open_pairs_delta: isize,
+    pub(in crate::runtime::pair_basis_portfolio) venue_open_slots_delta:
+        Option<&'a [isize; VENUE_SLOT_CAP_LEN]>,
 }
 
 /// Read-only live portfolio headroom and admission view passed into slot ranking so slots
@@ -106,6 +115,7 @@ pub(in crate::runtime::pair_basis_portfolio) struct PortfolioRankingBudget<'a> {
     pub(in crate::runtime::pair_basis_portfolio) notional_cap_basis: PortfolioNotionalCapBasis,
     pub(in crate::runtime::pair_basis_portfolio) flat_ranking_mode: PortfolioFlatRankingMode,
     pub(in crate::runtime::pair_basis_portfolio) funding_carry_ranking: FundingCarryRankingConfig,
+    pub(in crate::runtime::pair_basis_portfolio) slot_caps: PortfolioSlotCaps,
     pub(in crate::runtime::pair_basis_portfolio) slot_retry_after_ms: &'a [u64],
     pub(in crate::runtime::pair_basis_portfolio) rotation_reentry_until_ms: Option<&'a [u64]>,
     pub(in crate::runtime::pair_basis_portfolio) portfolio_unpriced_reserve_usd: f64,
@@ -132,7 +142,8 @@ pub(in crate::runtime::pair_basis_portfolio) fn validate_caps_and_policy(
     );
     policy.flat_ranking_mode.validate()?;
     policy.funding_carry_ranking.validate()?;
-    policy.cap_rotation.validate()
+    policy.cap_rotation.validate()?;
+    policy.slot_caps.validate()
 }
 
 /// Effective per-slot initial margin ratio from copied config fields (zero borrow across `gate`).
@@ -421,6 +432,13 @@ impl PortfolioTelemetry {
         if ts == 0 || !window.is_some_and(|(lo, hi)| ts >= lo && ts <= hi) {
             return EntryGateDecision::Block("stale_open_position_valuation");
         }
+        if let Some(reason) = policy.slot_caps.entry_block_reason(
+            siblings.open_pairs,
+            (venues.0, siblings.primary_venue_open_slots),
+            (venues.1, siblings.hedge_venue_open_slots),
+        ) {
+            return EntryGateDecision::Block(reason);
+        }
         if !total_open.is_finite()
             || total_open < 0.0
             || !caps.portfolio_max_notional_usd.is_finite()
@@ -615,6 +633,7 @@ impl PortfolioTelemetry {
             notional_cap_basis: policy.notional_cap_basis,
             flat_ranking_mode: policy.flat_ranking_mode,
             funding_carry_ranking: policy.funding_carry_ranking,
+            slot_caps: policy.slot_caps,
             slot_retry_after_ms,
             rotation_reentry_until_ms: None,
             portfolio_unpriced_reserve_usd,

@@ -108,7 +108,7 @@ impl LegRole {
 }
 
 /// Canonical exchange/domain identifier independent of any single venue runner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VenueKind {
     Hyperliquid,

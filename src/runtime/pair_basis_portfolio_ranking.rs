@@ -562,29 +562,9 @@ where
         let venue_deductions = b
             .telemetry
             .venue_equity_deductions_for_pair(coords, p_venue, h_venue);
-        let extra_margin = if let Some(ov) = b.virtual_overlay {
-            siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
-            siblings.primary_venue_open = (siblings.primary_venue_open
-                + ov.venue_open
-                    .and_then(|m| m.get(p_venue).copied())
-                    .unwrap_or(0.0))
-            .max(0.0);
-            siblings.hedge_venue_open = (siblings.hedge_venue_open
-                + ov.venue_open
-                    .and_then(|m| m.get(h_venue).copied())
-                    .unwrap_or(0.0))
-            .max(0.0);
-            (
-                ov.venue_margin
-                    .and_then(|m| m.get(p_venue).copied())
-                    .unwrap_or(0.0),
-                ov.venue_margin
-                    .and_then(|m| m.get(h_venue).copied())
-                    .unwrap_or(0.0),
-            )
-        } else {
-            (0.0, 0.0)
-        };
+        let extra_margin = b.virtual_overlay.map_or((0.0, 0.0), |ov| {
+            siblings.apply_virtual_overlay(ov, p_venue, h_venue)
+        });
         if siblings.pending_position_confirmation || siblings.confirmed_unplanned_residual {
             return None;
         }
@@ -599,6 +579,7 @@ where
             notional_cap_basis: b.notional_cap_basis,
             flat_ranking_mode: b.flat_ranking_mode,
             funding_carry_ranking: b.funding_carry_ranking,
+            slot_caps: b.slot_caps,
             ..PortfolioLoopPolicy::default()
         };
         let cap = match b.telemetry.resolve_entry_budget_with_policy_and_deductions(

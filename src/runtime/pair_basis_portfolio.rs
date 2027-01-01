@@ -20,6 +20,8 @@ pub(super) use reconcile::{completed_period_anchor, verify_single_after_shutdown
 pub(crate) mod recovery;
 #[path = "pair_basis_portfolio_shadow.rs"]
 pub(crate) mod shadow;
+#[path = "pair_basis_portfolio_slot_caps.rs"]
+pub(crate) mod slot_caps;
 #[path = "pair_basis_portfolio_startup.rs"]
 mod startup;
 #[path = "pair_basis_portfolio_telemetry.rs"]
@@ -39,6 +41,7 @@ pub use shadow::{
     PortfolioShadowReport, PortfolioShadowSlotReport, ShadowOptions, SingleShadowReport,
     run_portfolio_shadow, run_portfolio_shadow_with_options, run_single_shadow_with_options,
 };
+pub use slot_caps::PortfolioSlotCaps;
 pub use types::{
     PortfolioLiveSessionReport, PortfolioLiveSlotReport, PortfolioLoopPolicy, PortfolioRiskCaps,
 };

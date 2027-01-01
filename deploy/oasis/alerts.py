@@ -41,15 +41,42 @@ QUOTA_CRIT_THRESHOLD = 50
 DISK_WARN_FREE_GIB = 25.0
 CAPTURE_DISK_WARN_FREE_GIB = 41.0
 DISK_CRIT_FREE_GIB = 3.0
+MIN_DISK_WARN_FREE_GIB = 4.0
 ACCOUNT_DEGRADED_ALERT_THRESHOLD = 3
 
 
-def disk_severity(free_gib: float, free_bytes: int | None, *, capture: bool) -> tuple[str, float]:
+def parse_disk_warn_free_gib(raw: object) -> float | None:
+    """Parse optional ALEPH_MONITOR_DISK_WARN_FREE_GIB (>= 4 GiB, strictly above 3 GiB crit)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+    if not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value < MIN_DISK_WARN_FREE_GIB:
+        return None
+    return value
+
+
+def disk_severity(
+    free_gib: float,
+    free_bytes: int | None,
+    *,
+    capture: bool,
+    warn_free_gib: object = None,
+) -> tuple[str, float]:
     """Return the console severity and its alert boundary using unrounded space."""
     actual_free = free_bytes / (1 << 30) if type(free_bytes) is int and free_bytes >= 0 else free_gib
     if actual_free < DISK_CRIT_FREE_GIB:
         return CRITICAL, DISK_CRIT_FREE_GIB
-    warn_gib = CAPTURE_DISK_WARN_FREE_GIB if capture else DISK_WARN_FREE_GIB
+    override = parse_disk_warn_free_gib(warn_free_gib)
+    warn_gib = override if override is not None else (CAPTURE_DISK_WARN_FREE_GIB if capture else DISK_WARN_FREE_GIB)
     return (WARNING if actual_free < warn_gib else "ok"), warn_gib
 
 
@@ -492,7 +519,10 @@ def evaluate(status, summary, now_ms):
                 flywheel_disk = status_dict.get("flywheel")
                 capture_path = flywheel_disk.get("capture_dir") if isinstance(flywheel_disk, dict) else None
                 severity, threshold = disk_severity(
-                    free_gib, disk.get("free_bytes"), capture=bool(disk_target and disk_target == capture_path),
+                    free_gib,
+                    disk.get("free_bytes"),
+                    capture=bool(disk_target and disk_target == capture_path),
+                    warn_free_gib=disk.get("warn_free_gib"),
                 )
                 if severity != "ok":
                     level = "不足" if severity == CRITICAL else "偏低"
@@ -502,12 +532,13 @@ def evaluate(status, summary, now_ms):
                 hold_keys.add("disk_space_low")
 
     flywheel = status_dict.get("flywheel")
-    if not isinstance(flywheel, dict) or not isinstance(flywheel.get("progress"), dict):
+    flywheel_disabled = isinstance(flywheel, dict) and flywheel.get("enabled") is False
+    if not flywheel_disabled and (not isinstance(flywheel, dict) or not isinstance(flywheel.get("progress"), dict)):
         hold_prefixes.add("flywheel_stalled_")
         hold_keys.add("flywheel_queue_unassigned")
         hold_keys.add("flywheel_seal_failed")
         hold_keys.add("capture_quarantine_large")
-    if "flywheel" in status_dict:
+    if "flywheel" in status_dict and not flywheel_disabled:
         if not isinstance(flywheel, dict):
             hold_keys.add("flywheel_upload_failed")
         else:

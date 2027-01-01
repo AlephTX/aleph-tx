@@ -1,0 +1,148 @@
+# Lean Zero-Lighter 6-Slot Canary Portfolio (Hyperliquid xyz:/io: x Arcus)
+#
+# Designed for a lean trading-only Tokyo node (<= $90/mo GCP budget) with:
+#   - Physical exclusion of Lighter (0 Lighter legs, 0 Lighter credentials required)
+#   - Conservative two-leg gross portfolio cap ($100 gross = $50 one-side)
+#   - Hard concurrent open-slot ceilings (`max_open_pairs = 4`, `arcus = 2`) so worst-case
+#     Arcus shutdown finishes well inside E4 rate-limit budgets
+#   - Non-blocking tick-driven passive exit supervision so ADL residuals are never blocked
+#
+# Example defaults to `dry_run = true`; flip to `dry_run = false` ONLY on the host config
+# after `--portfolio-check`, `--portfolio-preflight`, and `--portfolio-shadow` pass cleanly.
+
+portfolio_id = "canary_zero_lighter_6sym"
+portfolio_max_notional_usd = 100.0
+notional_cap_basis = "two_leg_gross"
+max_venue_margin_util = 0.70
+max_venue_leverage = 1.5
+max_open_pairs = 4
+max_open_slots_per_venue = { arcus = 2 }
+non_blocking_passive_supervision = true
+
+[base]
+pair_id = "base"
+entry_bp = 2.5
+exit_bp = 0.0
+max_entry_bp = 80.0
+persist_ms = 250
+post_trade_refresh_lock = true
+
+clip_usd = 20.0
+max_notional_usd = 40.0
+max_order_usd = 50.0
+max_total_notional_usd = 40.0
+
+max_hold_ms = 43_200_000
+max_book_age_ms = 5_000
+max_venue_clock_skew_ms = 5_000
+slippage_bps = 8.0
+orphan_unwind_slippage_bps = 25.0
+daily_loss_limit_pct = 0.05
+dual_taker_required = true
+cross_stablecoin_max_depeg_bps = 30.0
+cross_stablecoin_max_fx_age_ms = 60_000
+dry_run = true
+
+first_leg_override = "hedge"
+shm_bbo_path = "/run/aleph-tx-market/aleph-matrix"
+shm_depth_path = "/run/aleph-tx-market/aleph-depth"
+leg1_edge_bounded_min_net_bps = 1.0
+passive_exit_wait_ms = 3_500
+passive_exit_improve_inside_spread = true
+passive_exit_cancel_edge_floor_bps = 0.5
+passive_exit_ioc_bypass_edge_bp = 2.0
+orphan_unwind_cooldown_ms = 30_000
+exit_taper_start_ms = 21_600_000
+exit_taper_floor_bp = 0.0
+timeout_exit_min_edge_bp = -3.0
+spread_cost_entry_coeff = 0.25
+
+[base.toxicity_guard]
+enabled = true
+max_entry_primary_age_ms = 2_000
+max_entry_hedge_age_ms = 2_000
+max_entry_combined_spread_bps = 25.0
+jump_window_ms = 3_000
+max_hedge_abs_move_bps = 15.0
+
+[base.primary]
+venue = "trade_xyz"
+market = "xyz:MU"
+asset_class = "equity"
+tier = "growth_mode"
+settlement_currency = "USDC"
+maker_fee_bps = 0.30
+taker_fee_bps = 0.90
+maker_delay_ms = 0
+taker_delay_ms = 0
+step_size = "0.001"
+min_order_size = "0.001"
+min_order_notional_usd = 10.0
+
+[base.hedge]
+venue = "entropy"
+market = "io:MU"
+asset_class = "equity"
+tier = "growth_mode"
+settlement_currency = "USDC"
+maker_fee_bps = 0.30
+taker_fee_bps = 0.90
+maker_delay_ms = 0
+taker_delay_ms = 0
+step_size = "0.001"
+min_order_size = "0.001"
+min_order_notional_usd = 10.0
+
+# Group 1: TradeXYZ (xyz:) <-> Entropy (io:) — 4 liquid equity perps (3.60 bp RT fee, zero FX peg risk)
+[[pairs]]
+pair_id = "xyz_io_mu"
+primary_market = "xyz:MU"
+hedge_market = "io:MU"
+shm_symbol_id = 1006
+
+[[pairs]]
+pair_id = "xyz_io_nvda"
+primary_market = "xyz:NVDA"
+hedge_market = "io:NVDA"
+shm_symbol_id = 1003
+
+[[pairs]]
+pair_id = "xyz_io_sndk"
+primary_market = "xyz:SNDK"
+hedge_market = "io:SNDK"
+shm_symbol_id = 1004
+
+[[pairs]]
+pair_id = "xyz_io_amd"
+primary_market = "xyz:AMD"
+hedge_market = "io:AMD"
+shm_symbol_id = 1018
+
+# Group 2: Arcus (-USD) <-> TradeXYZ (xyz:) — 2 disjoint symbols (6.30 bp RT fee, auto USDG/USDC peg guard)
+[[pairs]]
+pair_id = "arcus_xyz_rklb"
+primary_venue = "arcus"
+primary_market = "RKLB-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:RKLB"
+first_leg_override = "hedge"
+entry_bp = 4.2
+shm_symbol_id = 1030
+
+[[pairs]]
+pair_id = "arcus_xyz_wdc"
+primary_venue = "arcus"
+primary_market = "WDC-USD"
+primary_settlement_currency = "USDG"
+primary_maker_fee_bps = 0.0
+primary_taker_fee_bps = 2.25
+primary_min_order_notional_usd = 5.0
+hedge_venue = "trade_xyz"
+hedge_market = "xyz:WDC"
+first_leg_override = "hedge"
+entry_bp = 4.2
+shm_symbol_id = 1033

@@ -12,11 +12,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Per-symbol override inside a [`PairPortfolioConfig`].
-///
-/// Supports both homogeneous portfolios (`base` venues inherited) and heterogeneous multi-venue
-/// portfolios (e.g. `Arcus <-> TradeXYZ` alongside `TradeXYZ <-> Entropy` and `BULK <-> TradeXYZ`
-/// inside ONE process sharing a single HL nonce pool, private WS, and shared venue caches).
+/// Per-symbol override inside a [`PairPortfolioConfig`] (supports both homogeneous and
+/// heterogeneous multi-venue portfolios sharing one HL nonce pool, private WS, and caches).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairPortfolioSlotOverride {
@@ -171,20 +168,22 @@ pub struct PairPortfolioConfig {
     /// Optional saturated-cap open-position opportunity-cost rotation policy (default disabled).
     #[serde(default, skip_serializing_if = "CapRotationConfig::is_default")]
     pub cap_rotation: CapRotationConfig,
-    /// Optional inverse-volatility + stressed-correlation risk cap plan that strictly tightens
-    /// per-slot `clip_usd` / `max_notional_usd` caps at startup via [`crate::strategy::portfolio_risk::allocate_basis_portfolio_caps`].
+    /// Optional inverse-volatility + stressed-correlation cap plan applied at startup.
     #[serde(default)]
     pub risk_cap_plan: Option<crate::strategy::portfolio_risk::BasisPortfolioCapRequest>,
-    /// Block new entries on any slot when either leg's venue reports margin utilization at or above
-    /// this fraction (`(equity - available) / equity`, default `0.70`). Exits remain exempt.
+    /// Block new entries when either leg's venue margin util `>=` this fraction (default `0.70`).
     #[serde(default = "default_max_venue_margin_util")]
     pub max_venue_margin_util: f64,
-    /// Block new entries on any slot when either leg's venue open notional + `clip_usd` would exceed
-    /// `venue_equity_usd * max_venue_leverage` (default `1.5`). Exits remain exempt.
+    /// Block new entries when either leg's venue open + `clip_usd > equity * lev` (default `1.5`).
     #[serde(default = "default_max_venue_leverage")]
     pub max_venue_leverage: f64,
-    /// When `true`, enable non-blocking tick-driven passive `PostOnly` exit supervision across
-    /// all portfolio slots so resting passive exits never block sibling ADL residual service.
+    /// Optional max concurrent open pair slots across the portfolio (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_pairs: Option<usize>,
+    /// Optional per-venue max concurrent open pair slots (e.g. `{ arcus = 2 }`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub max_open_slots_per_venue: std::collections::BTreeMap<VenueKind, usize>,
+    /// Enable non-blocking tick-driven passive `PostOnly` exit supervision across all slots.
     #[serde(default)]
     pub non_blocking_passive_supervision: bool,
     pub base: PairBasisConfig,
@@ -204,6 +203,12 @@ pub(crate) fn sanitize_id(id: &str) -> Result<String> {
 }
 
 impl PairPortfolioConfig {
+    /// Materialize the zero-allocation runtime open-slot cap policy for this portfolio.
+    #[must_use]
+    pub fn slot_caps(&self) -> super::PortfolioSlotCaps {
+        super::PortfolioSlotCaps::from_config(self.max_open_pairs, &self.max_open_slots_per_venue)
+    }
+
     /// Expand and validate every symbol slot in this portfolio.
     pub fn expand_and_validate(&self) -> Result<Vec<(PairBasisConfig, PairCapabilityAudit)>> {
         let _ = sanitize_id(&self.portfolio_id)?;
@@ -224,6 +229,7 @@ impl PairPortfolioConfig {
         self.flat_ranking_mode.validate()?;
         self.funding_carry_ranking.validate()?;
         self.cap_rotation.validate()?;
+        self.slot_caps().validate()?;
         ensure!(
             !self.pairs.is_empty(),
             "portfolio must define at least 1 pair"

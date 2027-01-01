@@ -448,24 +448,9 @@ impl PortfolioRotationState {
             }
             let mut siblings =
                 SiblingBudgetSnapshot::capture_with_mode(coords, idx, p_venue, h_venue, per_leg);
-            let mut extra_margin = (0.0_f64, 0.0_f64);
-            if let Some(ov) = virtual_overlay {
-                siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
-                if let Some(vo) = ov.venue_open {
-                    siblings.primary_venue_open = (siblings.primary_venue_open
-                        + vo.get(p_venue).copied().unwrap_or(0.0))
-                    .max(0.0);
-                    siblings.hedge_venue_open = (siblings.hedge_venue_open
-                        + vo.get(h_venue).copied().unwrap_or(0.0))
-                    .max(0.0);
-                }
-                if let Some(vm) = ov.venue_margin {
-                    extra_margin = (
-                        vm.get(p_venue).copied().unwrap_or(0.0),
-                        vm.get(h_venue).copied().unwrap_or(0.0),
-                    );
-                }
-            }
+            let extra_margin = virtual_overlay.map_or((0.0, 0.0), |ov| {
+                siblings.apply_virtual_overlay(ov, p_venue, h_venue)
+            });
             let slot_val = coord.slot_valuation();
             let min_entry_usd = cfg
                 .primary
@@ -492,8 +477,13 @@ impl PortfolioRotationState {
                 policy,
                 Some(eff_imr),
             );
-            // Rotation ONLY triggers for challengers strictly blocked by portfolio/venue caps.
-            if !matches!(cur_dec, EntryGateDecision::Block("portfolio_notional_cap")) {
+            // Rotation ONLY triggers for challengers strictly blocked by portfolio/venue/slot caps.
+            if !matches!(
+                cur_dec,
+                EntryGateDecision::Block(
+                    "portfolio_notional_cap" | "portfolio_max_open_pairs" | "venue_max_open_slots"
+                )
+            ) {
                 continue;
             }
             let mut meta = ChallengerMeta {

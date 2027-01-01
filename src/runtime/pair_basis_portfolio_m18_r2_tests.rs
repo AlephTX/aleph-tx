@@ -163,12 +163,8 @@ async fn m18_r2_p1_1_margin_efficiency_same_venue_2x_notional_prevents_leverage_
     set_acct(&mut tele_unit, "entropy", 1_000.0, 1_000.0, now_ms);
 
     let empty_sib = SiblingBudgetSnapshot {
-        pending_position_confirmation: false,
-        confirmed_unplanned_residual: false,
         valuation_window: Some((0, u64::MAX)),
-        agg_notional: 0.0,
-        primary_venue_open: 0.0,
-        hedge_venue_open: 0.0,
+        ..SiblingBudgetSnapshot::default()
     };
     let flat_slot = SlotValuation::new(0.0, Some((0, u64::MAX)));
     // 1. Flat same-venue slot (clip=$80, equity=$100, lev=1.0 -> $50 one-side = $100 two-leg gross):
@@ -529,12 +525,8 @@ fn m18_r2_p1_2_margin_exit_clamped_to_per_slot_window_booking_across_rth_offhour
         max_venue_leverage: 5.0,
     };
     let empty_sib = SiblingBudgetSnapshot {
-        pending_position_confirmation: false,
-        confirmed_unplanned_residual: false,
         valuation_window: Some((0, u64::MAX)),
-        agg_notional: 0.0,
-        primary_venue_open: 0.0,
-        hedge_venue_open: 0.0,
+        ..SiblingBudgetSnapshot::default()
     };
     let flat_slot = SlotValuation::new(0.0, Some((0, u64::MAX)));
     // Remaining margin headroom = $30 - $15 (slot_b) = $15 -> at eff_imr=0.20 => AllowCapped($75.0)!

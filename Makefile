@@ -139,6 +139,7 @@ check-example-profiles:
 	"$(BIN_DIR)/pair_basis" --check config.pair_basis.bulk_hl_btc.example.toml
 	"$(BIN_DIR)/pair_basis" --check config.pair_basis.bulk_xyz_mu.example.toml
 	"$(BIN_DIR)/pair_basis" --portfolio-check config.pair_basis.multivenue_portfolio.example.toml
+	"$(BIN_DIR)/pair_basis" --portfolio-check config.pair_basis.canary_zero_lighter.example.toml
 	"$(BIN_DIR)/track01_track02_shadow" --track 1 --config examples/track01_lead_lag_shadow.toml --check
 	"$(BIN_DIR)/track01_track02_shadow" --track 2 --config examples/track02_shielded_maker_hedge_shadow.toml --check
 	"$(BIN_DIR)/track01_track02_shadow" --track 3 --config examples/track03_arcus_rwa_shadow.toml --check

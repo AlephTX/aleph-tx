@@ -1405,6 +1405,54 @@ class SystemdOnFailureAndHeartbeatTest(unittest.TestCase):
         self.assertTrue(bare.issubset(set(monitor.SERVICES)))
         self.assertEqual(set(telemetry_store.UNIT_EXCHANGE_FILTERS), bare)
 
+    def test_lean_trading_only_host_disk_override_and_disabled_flywheel_alerts(self):
+        import alerts as alerts_mod
+
+        # parse_disk_warn_free_gib enforces finite >= 4.0 GiB (strictly above 3 GiB crit).
+        self.assertEqual(alerts_mod.parse_disk_warn_free_gib("8"), 8.0)
+        self.assertEqual(alerts_mod.parse_disk_warn_free_gib(10.5), 10.5)
+        self.assertEqual(alerts_mod.parse_disk_warn_free_gib(4.0), 4.0)
+        for bad in (None, "", "  ", True, False, "abc", 3.99, 0, -5, float("nan"), float("inf")):
+            self.assertIsNone(alerts_mod.parse_disk_warn_free_gib(bad), f"expected None for {bad!r}")
+
+        gib = 1 << 30
+        base_st = status(live="inactive")
+        base_st["flywheel"] = {"enabled": False, "state": "disabled"}
+
+        # 19 GiB free on a 30 GB lean trading-only VM with warn_free_gib=8.0 -> clean (0 alerts, 0 flywheel holds).
+        base_st["disk"] = {
+            "state": "ok",
+            "path": "/var/lib/aleph-tx-telemetry",
+            "free_gib": 19.0,
+            "free_bytes": 19 * gib,
+            "warn_free_gib": 8.0,
+        }
+        ev_ok = evaluate(base_st, summary(), NOW)
+        self.assertEqual(keys(ev_ok), [])
+        self.assertNotIn("flywheel_upload_failed", ev_ok.hold_keys)
+        self.assertNotIn("flywheel_seal_failed", ev_ok.hold_keys)
+        self.assertNotIn("flywheel_stalled_", ev_ok.hold_prefixes)
+
+        # Dropping below 8 GiB triggers warning; dropping below 3 GiB triggers critical regardless of override.
+        base_st["disk"]["free_gib"] = 7.99
+        base_st["disk"]["free_bytes"] = 8 * gib - 1
+        ev_warn = evaluate(base_st, summary(), NOW)
+        self.assertEqual([(a["key"], a["severity"]) for a in ev_warn], [("disk_space_low", "warning")])
+        self.assertIn("< 8 GiB", ev_warn[0]["message"])
+
+        base_st["disk"]["free_gib"] = 2.99
+        base_st["disk"]["free_bytes"] = 3 * gib - 1
+        ev_crit = evaluate(base_st, summary(), NOW)
+        self.assertEqual([(a["key"], a["severity"]) for a in ev_crit], [("disk_space_low", "critical")])
+
+        # Invalid/too-low warn_free_gib in payload fails closed back to default 25 GiB threshold.
+        base_st["disk"]["free_gib"] = 19.0
+        base_st["disk"]["free_bytes"] = 19 * gib
+        base_st["disk"]["warn_free_gib"] = 1.0
+        ev_fc = evaluate(base_st, summary(), NOW)
+        self.assertEqual([(a["key"], a["severity"]) for a in ev_fc], [("disk_space_low", "warning")])
+        self.assertIn("< 25 GiB", ev_fc[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

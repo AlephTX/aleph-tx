@@ -110,6 +110,8 @@ fn portfolio_config_expands_and_rejects_duplicates() {
         funding_carry_ranking: Default::default(),
         cap_rotation: Default::default(),
         risk_cap_plan: None,
+        max_open_pairs: None,
+        max_open_slots_per_venue: Default::default(),
         non_blocking_passive_supervision: false,
         base: base_cfg(),
         pairs: vec![
@@ -155,6 +157,8 @@ fn heterogeneous_multi_venue_portfolio_expands_cleanly_and_blocks_overlapping_le
         funding_carry_ranking: Default::default(),
         cap_rotation: Default::default(),
         risk_cap_plan: None,
+        max_open_pairs: None,
+        max_open_slots_per_venue: Default::default(),
         non_blocking_passive_supervision: false,
         base,
         pairs: vec![

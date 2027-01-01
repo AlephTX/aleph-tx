@@ -752,6 +752,8 @@ async fn m19_p19b_carry_adjusted_ranking_modes_non_double_count_and_validation()
         risk_cap_plan: None,
         max_venue_margin_util: 0.70,
         max_venue_leverage: 1.5,
+        max_open_pairs: None,
+        max_open_slots_per_venue: Default::default(),
         non_blocking_passive_supervision: false,
         base: cfg_adv.clone(),
         pairs: vec![PairPortfolioSlotOverride {

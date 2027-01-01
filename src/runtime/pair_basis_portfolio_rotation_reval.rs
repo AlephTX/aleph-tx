@@ -132,6 +132,17 @@ impl PortfolioTelemetry {
                     adj_sib.hedge_venue_open = (adj_sib.hedge_venue_open - rel_ntl).max(0.0);
                 }
             }
+            if f >= 1.0 - 1e-9 {
+                adj_sib.open_pairs = adj_sib.open_pairs.saturating_sub(1);
+                if inc.p_venue == chal.p_venue || inc.h_venue == chal.p_venue {
+                    adj_sib.primary_venue_open_slots =
+                        adj_sib.primary_venue_open_slots.saturating_sub(1);
+                }
+                if inc.p_venue == chal.h_venue || inc.h_venue == chal.h_venue {
+                    adj_sib.hedge_venue_open_slots =
+                        adj_sib.hedge_venue_open_slots.saturating_sub(1);
+                }
+            }
             rel_margin_p += self.slot_booked_intra_margin(inc.pair_id, chal.p_venue) * f;
             rel_margin_h += self.slot_booked_intra_margin(inc.pair_id, chal.h_venue) * f;
         }
@@ -139,6 +150,17 @@ impl PortfolioTelemetry {
             adj_sib.with_slot_mode(chal.slot_val, per_leg && chal.p_venue == chal.h_venue);
         if now_ms == 0 || !window.is_some_and(|(lo, hi)| now_ms >= lo && now_ms <= hi) {
             return None;
+        }
+        if policy
+            .slot_caps
+            .entry_block_reason(
+                adj_sib.open_pairs,
+                (chal.p_venue, adj_sib.primary_venue_open_slots),
+                (chal.h_venue, adj_sib.hedge_venue_open_slots),
+            )
+            .is_some()
+        {
+            return Some(0.0);
         }
         let scale = match policy.notional_cap_basis {
             PortfolioNotionalCapBasis::LegacyOneSide => 1.0,
@@ -241,23 +263,9 @@ impl PortfolioRotationState {
         let per_leg = uses_per_leg_venue_open(policy.flat_ranking_mode);
         let mut siblings =
             SiblingBudgetSnapshot::capture_with_mode(coords, chal_idx, p_venue, h_venue, per_leg);
-        let mut extra_margin = (0.0_f64, 0.0_f64);
-        if let Some(ov) = virtual_overlay {
-            siblings.agg_notional = (siblings.agg_notional + ov.agg_one_side_usd).max(0.0);
-            if let Some(vo) = ov.venue_open {
-                siblings.primary_venue_open = (siblings.primary_venue_open
-                    + vo.get(p_venue).copied().unwrap_or(0.0))
-                .max(0.0);
-                siblings.hedge_venue_open =
-                    (siblings.hedge_venue_open + vo.get(h_venue).copied().unwrap_or(0.0)).max(0.0);
-            }
-            if let Some(vm) = ov.venue_margin {
-                extra_margin = (
-                    vm.get(p_venue).copied().unwrap_or(0.0),
-                    vm.get(h_venue).copied().unwrap_or(0.0),
-                );
-            }
-        }
+        let extra_margin = virtual_overlay.map_or((0.0, 0.0), |ov| {
+            siblings.apply_virtual_overlay(ov, p_venue, h_venue)
+        });
         let min_entry_usd = cfg
             .primary
             .min_order_notional_usd

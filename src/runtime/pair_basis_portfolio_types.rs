@@ -215,6 +215,7 @@ pub struct PortfolioLoopPolicy {
     pub flat_ranking_mode: PortfolioFlatRankingMode,
     pub funding_carry_ranking: FundingCarryRankingConfig,
     pub cap_rotation: CapRotationConfig,
+    pub slot_caps: super::PortfolioSlotCaps,
 }
 
 impl PortfolioRiskCaps {
@@ -263,8 +264,8 @@ pub(in crate::runtime::pair_basis_portfolio) fn promote_challenger_after_open_sl
     }
 }
 
-/// Apply virtual notional, venue-open, and booked intra-window margin releases when a `dry_run`
-/// shadow sweep emits `ShadowSignal { action_kind: "exit_pair_ioc", .. }` (`P1-1`).
+/// Apply virtual notional, venue-open, open-slot, and booked intra-window margin releases
+/// when a `dry_run` shadow sweep emits `ShadowSignal { action_kind: "exit_pair_ioc", .. }` (`P1-1`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::pair_basis_portfolio) fn apply_shadow_virtual_exit_release<
     P: crate::runtime::venue_port::VenuePort,
@@ -279,6 +280,8 @@ pub(in crate::runtime::pair_basis_portfolio) fn apply_shadow_virtual_exit_releas
     virtual_agg_one_side_usd: &mut f64,
     virtual_venue_open: &mut BTreeMap<&'static str, f64>,
     virtual_venue_margin: &mut BTreeMap<&'static str, f64>,
+    virtual_open_pairs_delta: &mut isize,
+    virtual_venue_open_slots_delta: &mut [isize; super::slot_caps::VENUE_SLOT_CAP_LEN],
 ) -> bool {
     use rust_decimal::Decimal;
     use rust_decimal::prelude::ToPrimitive;
@@ -306,6 +309,15 @@ pub(in crate::runtime::pair_basis_portfolio) fn apply_shadow_virtual_exit_releas
     *virtual_venue_open.entry(p_venue).or_insert(0.0) -= released_ntl;
     if per_leg || h_venue != p_venue {
         *virtual_venue_open.entry(h_venue).or_insert(0.0) -= released_ntl;
+    }
+    if frac >= 1.0 - 1e-9 {
+        super::slot_caps::apply_shadow_virtual_slot_delta(
+            virtual_open_pairs_delta,
+            virtual_venue_open_slots_delta,
+            p_venue,
+            h_venue,
+            -1,
+        );
     }
     let rel_p = telemetry.slot_booked_intra_margin(&cfg.pair_id, p_venue) * frac;
     if rel_p.is_finite() && rel_p > 0.0 {
